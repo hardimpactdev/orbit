@@ -29,8 +29,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::addons::{
-    API_CLIENT_ADDON_ID, LINKED_ITEMS_ADDON_ID, MCP_ADDON_ID, PULL_REQUEST_ADDON_ID,
-    TASKS_ADDON_ID, addon_from_orbit_panel,
+    API_CLIENT_ADDON_ID, LINKED_ITEMS_ADDON_ID, MCP_ADDON_ID, MISSION_CONTROL_ADDON_ID,
+    PULL_REQUEST_ADDON_ID, addon_from_orbit_panel,
 };
 use crate::orbit_tasks::OrbitTasksRuntime;
 use crate::web_bridge::{CAPABILITY_API_SEND, McpEditorScope, WebBridge};
@@ -257,7 +257,6 @@ fn stdio_fixture() -> McpServerDraft {
 fn a_bridged_registration_reaches_every_endpoint_at_its_registered_https_address() {
     let packaged = [
         API_CLIENT_ADDON_ID,
-        TASKS_ADDON_ID,
         PULL_REQUEST_ADDON_ID,
         LINKED_ITEMS_ADDON_ID,
         MCP_ADDON_ID,
@@ -744,9 +743,9 @@ impl Env {
     }
 }
 
-/// The source manifests of the five panels the Hub panel registry serves. The app bundle ships
+/// The source manifests of the four panels the Hub panel registry serves. The app bundle ships
 /// none of them; each is registered at its instance address ([`registered_config`]).
-const HOSTED_MANIFESTS: [(&str, &str); 5] = [
+const HOSTED_MANIFESTS: [(&str, &str); 4] = [
     (
         API_CLIENT_ADDON_ID,
         include_str!("../../../panels/api/conn-panel.json"),
@@ -762,10 +761,6 @@ const HOSTED_MANIFESTS: [(&str, &str); 5] = [
     (
         MCP_ADDON_ID,
         include_str!("../../../panels/mcp/conn-panel.json"),
-    ),
-    (
-        TASKS_ADDON_ID,
-        include_str!("../../../panels/tasks/conn-panel.json"),
     ),
 ];
 
@@ -818,17 +813,27 @@ fn registered_config(id: &str) -> (tempfile::TempDir, WebPanelConfig) {
     (temp, WebPanelConfig::for_addon(addon))
 }
 
-/// Tasks as the Hub panel registry serves it: `tasks-addon`, `api.send`, WebMCP.
-fn registered_tasks_config() -> (tempfile::TempDir, WebPanelConfig) {
-    let manifest = hosted_manifest(TASKS_ADDON_ID);
-    assert_eq!(manifest["needsProject"], false, "opens without a project");
-    assert_eq!(manifest["webmcp"], true, "WebMCP tools");
-    assert_eq!(
-        manifest["capabilities"],
-        json!([CAPABILITY_API_SEND]),
-        "api.send only"
+/// Mission Control as the profile registers it: the `orbit` panel with `api.send` and WebMCP.
+/// Its source package lives outside this repository.
+fn registered_mission_control_config() -> (tempfile::TempDir, WebPanelConfig) {
+    let temp = tempfile::tempdir().expect("panels");
+    let _user = crate::addons::set_test_panels_dir(temp.path().join("no-user-panels"));
+    let section = conn_desktop::orbit::parse_profile_panels(&json!({ "schema": 2, "items": [{
+        "id": MISSION_CONTROL_ADDON_ID, "driver": "orbit",
+        "url": "https://mission-control.orbit.test/",
+        "capabilities": [CAPABILITY_API_SEND], "webmcp": true,
+    }]}))
+    .expect("profile");
+    let addons = crate::addons::load_profile_addons(Some(&section), &section.orbit_descriptors());
+    let addon = addons
+        .iter()
+        .find(|addon| addon.manifest.id == MISSION_CONTROL_ADDON_ID)
+        .expect("Mission Control registered");
+    assert!(
+        addon.synced && !addon.bundled && addon.root_dir.is_none(),
+        "served from its registered address"
     );
-    registered_config(TASKS_ADDON_ID)
+    (temp, WebPanelConfig::for_addon(addon))
 }
 
 #[test]
@@ -855,7 +860,7 @@ fn without_registrations_no_hosted_panel_loads_from_a_packaged_copy() {
 }
 
 #[test]
-fn the_five_registered_manifests_load_and_each_gets_the_bridge() {
+fn the_four_registered_manifests_load_and_each_gets_the_bridge() {
     let ids = HOSTED_MANIFESTS.map(|(id, _)| id);
     let (_temp, addons) = registered_panels(&ids);
     for id in ids {
@@ -911,8 +916,8 @@ fn registered_api_panel_smoke_sends_a_request_from_the_mac() {
 }
 
 #[test]
-fn registered_tasks_panel_smoke_streams_orbit_task_updates() {
-    let (_temp, config) = registered_tasks_config();
+fn registered_mission_control_panel_smoke_streams_orbit_task_updates() {
+    let (_temp, config) = registered_mission_control_config();
     let env = start_env(&config);
     conn_ui::RT.block_on(async {
         let orbit = env.orbit.clone();

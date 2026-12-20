@@ -1066,10 +1066,6 @@ impl ConnApp {
                     app.open_task_agent(&environment, &thread, *task_id, window, cx);
                 }
                 crate::panels::RightPanelEvent::CloseTaskAgent => app.close_task_agent(cx),
-                // Navigation only: the Mission Control tab, never a connect or wake.
-                crate::panels::RightPanelEvent::ShowFleet => {
-                    app.select_right_panel_tab(RightPanelTab::Tasks, cx);
-                }
                 crate::panels::RightPanelEvent::BrowserTitleChanged => cx.notify(),
                 // A page navigates rarely; the save writes only when the layout changed.
                 crate::panels::RightPanelEvent::BrowserAddressChanged => {
@@ -1526,8 +1522,9 @@ fn agent_panel_tab(
         AgentPanelKind::Addon => match addon_id {
             Some(id) if !id.is_empty() => {
                 let resolved = crate::panels::addons::resolve_addon_id(id, addons);
-                if resolved == crate::panels::addons::TASKS_ADDON_ID {
-                    RightPanelTab::Tasks
+                if resolved == conn_state::RETIRED_TASKS_ADDON_ID {
+                    // Tasks moved into Mission Control.
+                    RightPanelTab::Addon(crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned())
                 } else if resolved == crate::panels::addons::PULL_REQUEST_ADDON_ID {
                     RightPanelTab::PullRequests
                 } else {

@@ -49,7 +49,7 @@ from typing import Any
 
 # ---- Fixed release & trust constants (never caller-overridable in prod) -----
 
-SCHEMA_EVIDENCE = "conn-ios-unsigned-release-evidence/1"
+SCHEMA_EVIDENCE = "conn-ios-unsigned-release-evidence/2"
 SCHEMA_RESULT = "conn-ios-polar-release-result/1"
 SCHEMA_STATE = "conn-ios-polar-release-state/1"
 SCHEMA_POLAR_CONFIG = 1
@@ -60,8 +60,6 @@ ALLOWED_SCHEME = "Conn"
 ALLOWED_CONFIGURATION = "Release"
 ALLOWED_PROJECT_PATH = "conn/apps/ios/Conn.xcodeproj"
 ALLOWED_CI_WORKFLOW = ".github/workflows/ci.yml"
-# Exact approved private DesignKit commit pin (never includes DesignKit content in git/CI).
-APPROVED_DESIGNKIT_COMMIT = "74bd1a005da9718a6f100479e91149bcc96822c1"
 # Dedicated release entitlements file on nick (omits get-task-allow; preserves legacy Conn.xcent).
 RELEASE_XCENT_FILENAME = "Conn-Release.xcent"
 # Apple provisioning profiles may include literal com.apple.token alongside TEAM.* grants;
@@ -1153,9 +1151,11 @@ class ReleaseEvidence:
     release_id: str
     created_at: datetime
     commit: str
-    designkit_commit: str
+    ci_artifact_id: int
+    ci_unsigned_sha256: str
     build_host: str
     ci_run_id: int
+    ci_run_attempt: int
     filename: str
     marketing_version: str
     build_number: str
@@ -1228,11 +1228,12 @@ def load_and_validate_evidence(
         raise ReleaseError("source_refused", "release evidence configuration must be Release")
     if source.get("project_path") != ALLOWED_PROJECT_PATH:
         raise ReleaseError("source_refused", "release evidence project_path must be conn/apps/ios/Conn.xcodeproj")
-    designkit_commit = source.get("designkit_commit")
-    if not isinstance(designkit_commit, str) or not HEX40_RE.match(designkit_commit):
-        raise ReleaseError("source_refused", "release evidence designkit_commit must be a 40-char lowercase hex SHA")
-    if designkit_commit != APPROVED_DESIGNKIT_COMMIT:
-        raise ReleaseError("source_refused", "release evidence designkit_commit does not match approved DesignKit pin")
+    ci_artifact_id = source.get("ci_artifact_id")
+    if type(ci_artifact_id) is not int or ci_artifact_id <= 0:
+        raise ReleaseError("source_refused", "release evidence ci_artifact_id must be a positive integer")
+    ci_unsigned_sha256 = source.get("ci_unsigned_sha256")
+    if not isinstance(ci_unsigned_sha256, str) or not HEX64_RE.match(ci_unsigned_sha256):
+        raise ReleaseError("source_refused", "release evidence ci_unsigned_sha256 must be a 64-char lowercase hex SHA-256")
     build_host = source.get("build_host")
     if not isinstance(build_host, str) or not BUILD_HOST_RE.match(build_host):
         raise ReleaseError("source_refused", "release evidence build_host is invalid")
@@ -1256,6 +1257,9 @@ def load_and_validate_evidence(
     ci_run_id = checks.get("ci_run_id")
     if type(ci_run_id) is not int or ci_run_id <= 0:
         raise ReleaseError("checks_refused", "release evidence ci_run_id must be a positive integer")
+    ci_run_attempt = checks.get("ci_run_attempt")
+    if type(ci_run_attempt) is not int or ci_run_attempt <= 0:
+        raise ReleaseError("checks_refused", "release evidence ci_run_attempt must be a positive integer")
 
     # Artifact
     artifact = data.get("artifact")
@@ -1316,9 +1320,11 @@ def load_and_validate_evidence(
         release_id=release_id,
         created_at=created_at,
         commit=commit,
-        designkit_commit=designkit_commit,
+        ci_artifact_id=ci_artifact_id,
+        ci_unsigned_sha256=ci_unsigned_sha256,
         build_host=build_host,
         ci_run_id=ci_run_id,
+        ci_run_attempt=ci_run_attempt,
         filename=filename,
         marketing_version=marketing_version,
         build_number=build_number,
@@ -2676,7 +2682,8 @@ def _execute_release_staged(
                 "previous_build_number": installed_before.build_number,
                 "release_id": evidence.release_id,
                 "commit": evidence.commit,
-                "designkit_commit": evidence.designkit_commit,
+                "ci_artifact_id": evidence.ci_artifact_id,
+                "ci_unsigned_sha256": evidence.ci_unsigned_sha256,
                 "unsigned_archive_sha256": actual_sha,
                 "signed_archive_sha256": last_install["signed_archive_sha256"],
                 "signed_archive_path": last_install["signed_archive_path"],
@@ -2698,7 +2705,8 @@ def _execute_release_staged(
                 "version": evidence.marketing_version,
                 "build_number": evidence.build_number,
                 "commit": evidence.commit,
-                "designkit_commit": evidence.designkit_commit,
+                "ci_artifact_id": evidence.ci_artifact_id,
+                "ci_unsigned_sha256": evidence.ci_unsigned_sha256,
                 "release_id": evidence.release_id,
                 "unsigned_archive_sha256": actual_sha,
                 "signed_archive_sha256": recovery_source["signed_archive_sha256"],
@@ -2737,7 +2745,8 @@ def _execute_release_staged(
                 "previous_build_number": installed_before.build_number,
                 "release_id": evidence.release_id,
                 "commit": evidence.commit,
-                "designkit_commit": evidence.designkit_commit,
+                "ci_artifact_id": evidence.ci_artifact_id,
+                "ci_unsigned_sha256": evidence.ci_unsigned_sha256,
                 "unsigned_archive_sha256": actual_sha,
                 "signed_archive_sha256": recovery_source["signed_archive_sha256"],
                 "signed_archive_path": recovery_source["signed_archive_path"],
@@ -2760,7 +2769,8 @@ def _execute_release_staged(
             "previous_build_number": installed_before.build_number,
             "release_id": evidence.release_id,
             "commit": evidence.commit,
-            "designkit_commit": evidence.designkit_commit,
+            "ci_artifact_id": evidence.ci_artifact_id,
+            "ci_unsigned_sha256": evidence.ci_unsigned_sha256,
             "unsigned_archive_sha256": actual_sha,
         })
 
@@ -2798,7 +2808,8 @@ def _execute_release_staged(
         "version": evidence.marketing_version,
         "build_number": evidence.build_number,
         "commit": evidence.commit,
-        "designkit_commit": evidence.designkit_commit,
+        "ci_artifact_id": evidence.ci_artifact_id,
+        "ci_unsigned_sha256": evidence.ci_unsigned_sha256,
         "release_id": evidence.release_id,
         "unsigned_archive_sha256": actual_sha,
         "signed_archive_sha256": signed_zip_sha256,
@@ -2830,7 +2841,8 @@ def _execute_release_staged(
         "version": evidence.marketing_version,
         "build_number": evidence.build_number,
         "commit": evidence.commit,
-        "designkit_commit": evidence.designkit_commit,
+        "ci_artifact_id": evidence.ci_artifact_id,
+        "ci_unsigned_sha256": evidence.ci_unsigned_sha256,
         "release_id": evidence.release_id,
         "unsigned_archive_sha256": actual_sha,
         "signed_archive_sha256": signed_zip_sha256,
@@ -2863,7 +2875,8 @@ def _execute_release_staged(
         "previous_build_number": installed_before.build_number,
         "release_id": evidence.release_id,
         "commit": evidence.commit,
-        "designkit_commit": evidence.designkit_commit,
+        "ci_artifact_id": evidence.ci_artifact_id,
+        "ci_unsigned_sha256": evidence.ci_unsigned_sha256,
         "unsigned_archive_sha256": actual_sha,
         "signed_archive_sha256": signed_zip_sha256,
         "signed_archive_path": str(retained_archive_path),
@@ -2896,6 +2909,8 @@ def _redact_state_record_for_status(record: Any) -> dict[str, Any] | None:
         "build_number",
         "commit",
         "designkit_commit",
+        "ci_artifact_id",
+        "ci_unsigned_sha256",
         "release_id",
         "unsigned_archive_sha256",
         "signed_archive_sha256",

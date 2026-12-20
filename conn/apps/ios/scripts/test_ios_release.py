@@ -38,7 +38,8 @@ CANARY_OTHER_UDID = "00008130-9999888877776666"
 
 COMMIT_A = "a" * 40
 COMMIT_B = "b" * 40
-DESIGNKIT_COMMIT = R.APPROVED_DESIGNKIT_COMMIT
+CI_UNSIGNED_SHA_A = "c" * 64
+CI_ARTIFACT_ID = 424242
 FIXED_NOW = datetime(2026, 12, 15, 22, 0, 0, tzinfo=timezone.utc)
 
 
@@ -283,13 +284,15 @@ def make_evidence(
             "scheme": R.ALLOWED_SCHEME,
             "configuration": R.ALLOWED_CONFIGURATION,
             "project_path": R.ALLOWED_PROJECT_PATH,
-            "designkit_commit": DESIGNKIT_COMMIT,
-            "build_host": "nick-vm-clone-01",
+            "ci_artifact_id": CI_ARTIFACT_ID,
+            "ci_unsigned_sha256": CI_UNSIGNED_SHA_A,
+            "build_host": "ci-run-987654321-attempt-1",
         },
         "checks": {
             "ci_verified": True,
             "ci_workflow": R.ALLOWED_CI_WORKFLOW,
             "ci_run_id": 987654321,
+            "ci_run_attempt": 1,
             "ci_head_sha": commit,
             "xcode_tests_passed": True,
             "required_checks_passed": True,
@@ -1206,16 +1209,20 @@ class TestIosPolarRelease(unittest.TestCase):
         _, res = R.execute_release(artifact_path=art_t, evidence_path=ev_t, expected_sha256=sha_t, ctx=h.runtime())
         self.assertEqual(res["error_code"], "digest_mismatch")
 
-        # Non-main ref, Debug config, wrong DesignKit pin, failed CI/tests, stale evidence
+        # Non-main ref, Debug config, invalid CI provenance, v1 evidence schema, failed CI/tests, stale evidence
         bad_cases = [
+            ({"schema": "conn-ios-unsigned-release-evidence/1"}, "evidence_invalid"),
             ({"source": {"ref": "refs/heads/feature"}}, "source_refused"),
             ({"source": {"repository": "someone/fork"}}, "source_refused"),
             ({"source": {"configuration": "Debug"}}, "source_refused"),
-            ({"source": {"designkit_commit": "d" * 40}}, "source_refused"),
+            ({"source": {"ci_artifact_id": 0}}, "source_refused"),
+            ({"source": {"ci_artifact_id": "424242"}}, "source_refused"),
+            ({"source": {"ci_unsigned_sha256": "not-a-sha"}}, "source_refused"),
             ({"source": {"build_host": "nick"}}, "source_refused"),
             ({"checks": {"ci_verified": False}}, "checks_refused"),
             ({"checks": {"xcode_tests_passed": False}}, "checks_refused"),
             ({"checks": {"ci_head_sha": COMMIT_B}}, "checks_refused"),
+            ({"checks": {"ci_run_attempt": 0}}, "checks_refused"),
             ({"created_at": (FIXED_NOW - timedelta(hours=97)).isoformat().replace("+00:00", "Z")}, "evidence_stale"),
         ]
         for overrides, expected_code in bad_cases:
@@ -1678,6 +1685,62 @@ class TestIosPolarRelease(unittest.TestCase):
         state = json.loads((h.state_dir / "state.json").read_text())
         self.assertIsNone(state["last_verified_install"])
         self.assertEqual(state["pending_install"]["build_number"], "145")
+
+    def test_loads_legacy_v1_state_with_designkit_commit_and_advances_to_v2(self) -> None:
+        """Legacy nick state.json entries carrying designkit_commit load cleanly for status and v2 release."""
+        h = self.make_harness()
+        h.state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(h.state_dir, 0o700)
+        legacy_record = {
+            "version": "0.1.0",
+            "build_number": "196",
+            "commit": COMMIT_A,
+            "designkit_commit": "74bd1a005da9718a6f100479e91149bcc96822c1",
+            "release_id": f"polar-{COMMIT_A}",
+            "unsigned_archive_sha256": "1" * 64,
+            "signed_archive_sha256": "2" * 64,
+            "signed_archive_path": str(h.state_dir / "archives" / "legacy.zip"),
+            "installed_at": (FIXED_NOW - timedelta(days=1)).isoformat(),
+        }
+        legacy_state = {
+            "schema": R.SCHEMA_STATE,
+            "last_good_signed": {**legacy_record, "signed_at": legacy_record["installed_at"]},
+            "last_verified_install": legacy_record,
+            "pending_install": None,
+            "operations": {
+                f"polar-{COMMIT_A}": {
+                    "status": "installed",
+                    "unsigned_archive_sha256": "1" * 64,
+                    "signed_archive_sha256": "2" * 64,
+                    "version": "0.1.0",
+                    "build_number": "196",
+                    "recorded_at": legacy_record["installed_at"],
+                }
+            },
+        }
+        state_path = h.state_dir / "state.json"
+        state_path.write_text(json.dumps(legacy_state, indent=2) + "\n", encoding="utf-8")
+        os.chmod(state_path, 0o600)
+        h.set_polar_app(version="0.1.0", build="196")
+
+        status_rc, status_res = R.execute_status(ctx=h.runtime())
+        self.assertEqual(status_rc, R.EXIT_OK, status_res)
+        self.assertEqual(status_res["polar_installed_build"], "196")
+        self.assertEqual(status_res["ledger_high_water_build"], "196")
+        self.assertEqual(
+            status_res["last_verified_install"]["designkit_commit"],
+            "74bd1a005da9718a6f100479e91149bcc96822c1",
+        )
+
+        # Now deliver build 197 using v2 CI-artifact evidence (no designkit_commit)
+        art, ev, sha = h.stage_release(version="0.1.0", build="197", commit=COMMIT_B)
+        rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(rc, R.EXIT_OK, res)
+        self.assertEqual(res["status"], "installed")
+        self.assertEqual(res["build_number"], "197")
+        self.assertEqual(res["ci_artifact_id"], CI_ARTIFACT_ID)
+        self.assertEqual(res["ci_unsigned_sha256"], CI_UNSIGNED_SHA_A)
+        self.assertNotIn("designkit_commit", res)
 
     def test_cli_exposes_no_developer_bypass_or_override_flags(self) -> None:
         parser = R.build_parser()

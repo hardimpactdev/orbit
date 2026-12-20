@@ -592,7 +592,7 @@ fn registered_origins_come_from_url_and_dev_url_never_from_a_preview_route() {
 #[test]
 fn webmcp_on_a_row_reaches_the_descriptor_through_the_shared_decoder() {
     let wire = json!({"schema":2,"items":[
-        {"id":"tasks-addon","driver":"orbit","url":"https://tasks.test","webmcp":true},
+        {"id":"orbit","driver":"orbit","url":"https://mission-control.test","webmcp":true},
         {"id":"plain","driver":"orbit","url":"https://plain.test"},
         {"id":"not-bool","driver":"orbit","url":"https://odd.test","webmcp":"yes"}
     ]});
@@ -604,7 +604,7 @@ fn webmcp_on_a_row_reaches_the_descriptor_through_the_shared_decoder() {
         .collect();
     assert_eq!(
         flags,
-        [("tasks-addon", true), ("plain", false), ("not-bool", false)]
+        [("orbit", true), ("plain", false), ("not-bool", false)]
     );
     // The camelCase wire shape carries it only when set.
     assert_eq!(panel_to_wire(&descriptors[0])["webmcp"], json!(true));
@@ -620,16 +620,16 @@ fn webmcp_on_a_row_reaches_the_descriptor_through_the_shared_decoder() {
 #[test]
 fn webmcp_survives_property_edits_of_its_row() {
     let wire = json!({"schema":2,"items":[
-        {"id":"tasks-addon","driver":"orbit","url":"https://tasks.test","webmcp":true}
+        {"id":"orbit","driver":"orbit","url":"https://mission-control.test","webmcp":true}
     ]});
     let mut section = parse_profile_panels(&wire).unwrap();
     for edit in [
-        ProfilePanelEdit::PreviewUrl(Some("https://feat.tasks.test".into())),
-        ProfilePanelEdit::Name(Some("Tasks".into())),
+        ProfilePanelEdit::PreviewUrl(Some("https://feat.mission-control.test".into())),
+        ProfilePanelEdit::Name(Some("Mission Control".into())),
         ProfilePanelEdit::Tools(vec![json!({"name":"open_task"})]),
         ProfilePanelEdit::PreviewUrl(None),
     ] {
-        section.edit("tasks-addon", &edit).unwrap();
+        section.edit("orbit", &edit).unwrap();
         let encoded = profile_panels_to_wire(&section).unwrap();
         let reparsed = ProfilePanelsSection::from_json(encoded.get()).unwrap();
         assert!(reparsed.orbit_descriptors()[0].webmcp, "{edit:?}");
@@ -642,7 +642,7 @@ async fn upserting_a_descriptor_writes_and_keeps_webmcp() {
     store.0.lock().unwrap().section = r#"{"schema":2,"items":[]}"#.into();
     let client = OrbitProfileClient::new(store.clone());
     let mut panel = decode_panel(
-        &json!({"id":"tasks-addon","name":"Tasks","url":"https://tasks.test","webmcp":true}),
+        &json!({"id":"orbit","name":"Mission Control","url":"https://mission-control.test","webmcp":true}),
     )
     .unwrap();
     let saved = client.upsert_profile_panel(7, panel.clone()).await.unwrap();

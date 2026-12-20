@@ -1712,14 +1712,14 @@ mod tests {
     #[test]
     fn a_static_panel_release_builds_dist_first_and_serves_it_statically() {
         let own = vec![json!({"name": "smoke"})];
-        let panel = "/srv/workspace/panels/tasks/dist";
-        let steps = release_before_steps(panel, "panels/tasks", own.clone());
+        let panel = "/srv/workspace/panels/pull-request/dist";
+        let steps = release_before_steps(panel, "panels/pull-request", own.clone());
         let names: Vec<_> = steps.iter().map(|s| s["name"].clone()).collect();
         assert_eq!(names, ["panel-install", "panel-build", "smoke"]);
         assert_eq!(steps[1]["command"], "bun run build");
         assert_eq!(
-            web_plan(panel, "/srv/workspace/panels/tasks"),
-            json!({"root": panel, "application": "/srv/workspace/panels/tasks", "serve": "static"})
+            web_plan(panel, "/srv/workspace/panels/pull-request"),
+            json!({"root": panel, "application": "/srv/workspace/panels/pull-request", "serve": "static"})
         );
 
         assert_eq!(

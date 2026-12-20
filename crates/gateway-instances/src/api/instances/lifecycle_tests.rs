@@ -2759,7 +2759,7 @@ async fn a_static_panel_transfer_imports_its_dist_root_served_statically(app: Ap
         .unwrap()
         .unwrap();
     let mut f = db::projects::ProjectFields::from(&p);
-    f.root = Some("panels/tasks/dist".into());
+    f.root = Some("panels/pull-request/dist".into());
     db::projects::update_project(p.id, &f, Utc::now())
         .await
         .unwrap();
@@ -2784,12 +2784,12 @@ async fn a_static_panel_transfer_imports_its_dist_root_served_statically(app: Ap
         .find(|r| r.order.starts_with(&op_id) && r.kind == action::INSTANCE_TRANSFER_IMPORT)
         .expect("the import")
         .params;
-    assert_eq!(import["application"], "/srv/workspace/panels/tasks");
+    assert_eq!(import["application"], "/srv/workspace/panels/pull-request");
     assert_eq!(
         import["web"],
         json!({
-            "root": "/srv/workspace/panels/tasks/dist",
-            "application": "/srv/workspace/panels/tasks",
+            "root": "/srv/workspace/panels/pull-request/dist",
+            "application": "/srv/workspace/panels/pull-request",
             "serve": "static",
         })
     );

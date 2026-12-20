@@ -53,8 +53,8 @@ pub(crate) enum PaletteAction {
     ToggleSidebar,
     ToggleRightPanel,
     OpenPanel(RightPanelTab),
-    /// Mission Control's native Fleet view. Browsing it never connects to or wakes an Instance.
-    OpenFleet,
+    /// The Mission Control add-on (`orbit`), which holds Orbit tasks.
+    OpenMissionControl,
     SelectProject(String),
     OpenSettings,
 }
@@ -122,10 +122,10 @@ pub(crate) const BUILTIN_ACTIONS: &[ActionEntry] = &[
         action: PaletteAction::OpenPanel(RightPanelTab::Browser),
     },
     ActionEntry {
-        title: "Open Fleet",
-        keywords: "fleet mission control nodes instances orbit hub",
+        title: "Open Mission Control",
+        keywords: "mission control tasks workloads fleet orbit hub",
         shortcut: None,
-        action: PaletteAction::OpenFleet,
+        action: PaletteAction::OpenMissionControl,
     },
     ActionEntry {
         title: "Open Settings",

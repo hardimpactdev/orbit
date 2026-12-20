@@ -263,7 +263,8 @@ pub(crate) fn resolve_session_state_path(
 }
 
 /// Tolerates unknown future tab names in `rightPanelTab` so older builds never discard the entire
-/// `session_state.json` file.
+/// `session_state.json` file. The retired Tasks surface (`"tasks"`, `"addon:tasks-addon"`) reads
+/// as no tab.
 fn deserialize_optional_right_panel_tab<'de, D>(
     deserializer: D,
 ) -> Result<Option<RightPanelTab>, D::Error>
@@ -271,7 +272,9 @@ where
     D: Deserializer<'de>,
 {
     let raw = Option::<String>::deserialize(deserializer)?;
-    Ok(raw.and_then(|value| RightPanelTab::from_serialized_str(&value)))
+    Ok(raw
+        .and_then(|value| RightPanelTab::from_serialized_str(&value))
+        .filter(|tab| tab.addon_id() != Some(conn_state::RETIRED_TASKS_ADDON_ID)))
 }
 
 /// Tolerates any value, of any shape, by dropping just that field. The value is first taken as
@@ -633,6 +636,23 @@ mod tests {
             loaded, original,
             "loaded session state must match saved state"
         );
+    }
+
+    #[test]
+    fn session_state_reads_the_retired_tasks_tab_as_no_tab() {
+        for retired in ["tasks", "addon:tasks-addon"] {
+            let json = SessionState {
+                right_panel_open: true,
+                right_panel_tab: Some(RightPanelTab::Files),
+                ..SessionState::default()
+            }
+            .to_json()
+            .expect("serialize state")
+            .replace("\"files\"", &format!("\"{retired}\""));
+            let loaded = SessionState::from_json(&json).expect("the file still loads");
+            assert_eq!(loaded.right_panel_tab, None, "retired `{retired}`");
+            assert!(loaded.right_panel_open);
+        }
     }
 
     #[test]

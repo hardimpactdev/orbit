@@ -1538,7 +1538,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version-file: conn/apps/gpui/panels/tasks/package.json
+          bun-version-file: conn/apps/gpui/panels/pull-request/package.json
 
       - name: Runner and version
         id: version
@@ -3001,7 +3001,7 @@ jobs:
             --deny-self-hosted-runners \
             --format json > "$RUNNER_TEMP/attestations/$zip_name.json"
           python3 -I - "$zip_name" <<'PY'
-          import hashlib, json, os, plistlib, stat, struct, sys, zipfile
+          import hashlib, json, os, plistlib, re, stat, struct, sys, zipfile
           from pathlib import Path
 
           zip_name = sys.argv[1]
@@ -3162,7 +3162,9 @@ jobs:
                   lower = key.lower()
                   if key != "OrbitAppCommit" and (
                       lower.startswith("orbit")
-                      or "cef" in lower
+                      or re.search(r"(?:^|[^a-z])cef(?:[^a-z]|$)", lower)
+                      or "Cef" in key
+                      or "CEF" in key
                       or "chromium" in lower
                       or "bootstrap" in lower
                   ):

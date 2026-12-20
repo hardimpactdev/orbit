@@ -588,6 +588,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 darwin_technician: ProductDiscovery::Candidate(tech_cand_1.clone()),
                 commander: ProductDiscovery::None,
                 orbit_app: ProductDiscovery::None,
+                commander_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -605,6 +606,9 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                         SigningProduct::DarwinTechnician => tech_zip_1.clone(),
                         SigningProduct::Commander => unreachable!("no Commander in this test"),
                         SigningProduct::OrbitApp => unreachable!("no OrbitApp in this test"),
+                        SigningProduct::CommanderIos => {
+                            unreachable!("no CommanderIos in this test")
+                        }
                     };
                     let dir = dir.to_path_buf();
                     async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -668,10 +672,10 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     SigningProduct::DarwinTechnician,
                     COMMIT_1
                 ),
-                (
+                Some((
                     orbit_gateway_core::release_storage::ArtifactKey::MacosTechnician,
                     format!("orbit-agent-{COMMIT_1}-darwin-arm64.zip"),
-                )
+                ))
             );
             assert_eq!(fs::metadata(&st_dir).unwrap().mode() & 0o7777, 0o700);
             assert_eq!(
@@ -736,6 +740,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 darwin_technician: ProductDiscovery::None,
                 commander: ProductDiscovery::None,
                 orbit_app: ProductDiscovery::None,
+                commander_ios: ProductDiscovery::None,
             };
             reconcile(
                 &gateway,
@@ -816,6 +821,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             darwin_technician: ProductDiscovery::Candidate(tech_cand_1.clone()),
             commander: ProductDiscovery::None,
             orbit_app: ProductDiscovery::None,
+            commander_ios: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -830,6 +836,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     SigningProduct::DarwinTechnician => tech_zip_1.clone(),
                     SigningProduct::Commander => unreachable!("no Commander in this test"),
                     SigningProduct::OrbitApp => unreachable!("no OrbitApp in this test"),
+                    SigningProduct::CommanderIos => unreachable!("no CommanderIos in this test"),
                 };
                 let dir = dir.to_path_buf();
                 async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -861,6 +868,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             darwin_technician: ProductDiscovery::None,
             commander: ProductDiscovery::None,
             orbit_app: ProductDiscovery::None,
+            commander_ios: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -976,6 +984,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(cand),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     let outcome = reconcile(
@@ -1035,6 +1044,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         darwin_technician: inspection.darwin_technician.clone(),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let outcome = reconcile(
         &gateway,
@@ -1365,6 +1375,7 @@ async fn automation_gating_blocks_when_disabled_paused_unadopted_or_during_self_
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let gateway_ref = gateway.clone();
     let db_path_ref = db_path.clone();
@@ -1729,6 +1740,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -1829,6 +1841,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -1903,6 +1916,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     reconcile_with_policy(
         &gateway,
@@ -2014,6 +2028,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2051,6 +2066,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2093,6 +2109,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let outcome_0 = reconcile_with_policy(
         &gateway,
@@ -2189,6 +2206,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -2429,6 +2447,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let post_outcome = reconcile_with_policy(
         &gateway,
@@ -2872,6 +2891,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 darwin_technician: ProductDiscovery::None,
                 commander: ProductDiscovery::Candidate(cmd_cand_1.clone()),
                 orbit_app: ProductDiscovery::None,
+                commander_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -2959,6 +2979,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 darwin_technician: ProductDiscovery::None,
                 commander: ProductDiscovery::Candidate(cmd_cand_rebuilt),
                 orbit_app: ProductDiscovery::None,
+                commander_ios: ProductDiscovery::None,
             };
             reconcile_products(
                 &gateway,
@@ -3013,6 +3034,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             darwin_technician: ProductDiscovery::None,
             commander: ProductDiscovery::Candidate(cmd_cand_1.clone()),
             orbit_app: ProductDiscovery::None,
+            commander_ios: ProductDiscovery::None,
         };
         reconcile_products(
             &gateway,
@@ -3056,6 +3078,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             darwin_technician: ProductDiscovery::None,
             commander: ProductDiscovery::Candidate(cmd_cand_changed),
             orbit_app: ProductDiscovery::None,
+            commander_ios: ProductDiscovery::None,
         };
         reconcile_products(
             &gateway,
@@ -3184,6 +3207,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             &cmd_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     // 1. No published Chromium record yet:
@@ -3205,7 +3229,9 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             let bytes = match cand.product {
                 SigningProduct::AgentStation => station_zip.clone(),
                 SigningProduct::DarwinTechnician => tech_zip.clone(),
-                SigningProduct::Commander | SigningProduct::OrbitApp => unreachable!(),
+                SigningProduct::Commander
+                | SigningProduct::OrbitApp
+                | SigningProduct::CommanderIos => unreachable!(),
             };
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -3278,6 +3304,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             darwin_technician: ProductDiscovery::None,
             commander: inspection.commander.clone(),
             orbit_app: ProductDiscovery::None,
+            commander_ios: ProductDiscovery::None,
         };
         let res = reconcile_products(
             &gateway,
@@ -3573,6 +3600,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
             &cmd_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     const ZERO_SCHEDULE: &[Duration] = &[Duration::from_secs(0)];
@@ -3787,6 +3815,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
             &gpui_new_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     let outcome = reconcile_products(
@@ -3844,6 +3873,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
             &proof_old_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let hub = hub_caller(&gateway).await.unwrap();
     let proof_old_key = idempotency_key(SigningProduct::Commander, PROOF_OLD);
@@ -4112,6 +4142,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::Candidate(cand_1.clone()),
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
@@ -4253,6 +4284,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::Candidate(cand_2.clone()),
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     // 2a. Loose permissions (0644) -> terminal OUTPUT_MISMATCH:
@@ -4582,6 +4614,7 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
             &cmd_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
     let out = reconcile_products(
         &gateway,
@@ -4668,6 +4701,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(tech_cand_1),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     // 1. Arbitrary legacy/unsigned commit on mini (not 13e0444d and no retained signed record) -> REFUSED.
@@ -4863,6 +4897,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(tech_cand_2),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     // 4. After migration, re-admitting old 13e0444d baseline is PERMANENTLY REFUSED!
@@ -5067,6 +5102,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(tech_cand_2),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     // 1. While tool.status is "updating" or "installing", signing MUST still be blocked.
@@ -5198,6 +5234,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(tech_cand_4),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
     };
 
     // 3. After migration, rolled-back 13e0444d baseline is PERMANENTLY BARRED even with intact confirmed_intent.

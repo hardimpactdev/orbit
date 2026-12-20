@@ -2248,12 +2248,6 @@ impl ConnApp {
         self.orbit.fleet = fleet;
     }
 
-    /// Test helper: the Orbit fleet the app holds now.
-    #[cfg(test)]
-    pub(crate) fn fleet_for_test(&self) -> &conn_desktop::orbit::OrbitFleet {
-        &self.orbit.fleet
-    }
-
     /// Test helper: the saved Orbit session IDs.
     #[cfg(test)]
     pub(crate) fn orbit_session_ids_for_test(&self) -> Vec<String> {
@@ -2539,7 +2533,6 @@ impl ConnApp {
     /// primary connection changed.
     pub(super) fn sync_linked_environments(&mut self, cx: &mut Context<'_, Self>) {
         self.linked.device_discovery_active = self.device_screen_discovery_active();
-        self.push_mission_control_fleet(cx);
         if self.apply_unlisted_environments() {
             cx.notify();
         }

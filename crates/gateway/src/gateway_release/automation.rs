@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -1019,6 +1020,11 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         let retry = |error: &github::GitHubError| {
             webhook_configured && *error == github::GitHubError::Unavailable
         };
+        let shared_signing_inspection: Arc<
+            tokio::sync::OnceCell<Option<github::release::SigningInspection>>,
+        > = Arc::new(tokio::sync::OnceCell::new());
+        let shared_for_signing = Arc::clone(&shared_signing_inspection);
+        let shared_for_polar = Arc::clone(&shared_signing_inspection);
         let result = tick_inner(
             &gateway,
             || {
@@ -1095,30 +1101,35 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 darwin_app_bundle_commit_eligible(&gateway, &release, &running_sha, retry).await
             },
             async |target_agent_sha, gate| {
-                let watermarks = macos_auto::settled_watermarks(&gateway)
-                    .await
-                    .unwrap_or_default();
-                let signing_inspection = match github::retry_webhook_read(
-                    || async {
-                        time::timeout(
-                            CHECK_TIMEOUT,
-                            release
-                                .source
-                                .inspect_signing_inputs_since(&gateway.github_api, &watermarks),
+                let signing_inspection = shared_for_signing
+                    .get_or_init(|| async {
+                        let watermarks = macos_auto::settled_watermarks(&gateway)
+                            .await
+                            .unwrap_or_default();
+                        match github::retry_webhook_read(
+                            || async {
+                                time::timeout(
+                                    CHECK_TIMEOUT,
+                                    release.source.inspect_signing_inputs_since(
+                                        &gateway.github_api,
+                                        &watermarks,
+                                    ),
+                                )
+                                .await
+                                .unwrap_or(Err(github::GitHubError::Unavailable))
+                            },
+                            retry,
                         )
                         .await
-                        .unwrap_or(Err(github::GitHubError::Unavailable))
-                    },
-                    retry,
-                )
-                .await
-                {
-                    Ok(inspection) => Some(inspection),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not check CI signing inputs on main");
-                        None
-                    }
-                };
+                        {
+                            Ok(inspection) => Some(inspection),
+                            Err(error) => {
+                                tracing::warn!(%error, "could not check CI signing inputs on main");
+                                None
+                            }
+                        }
+                    })
+                    .await;
 
                 let station_tech_outcome = if let Some(inspection) = signing_inspection.as_ref() {
                     match macos_auto::reconcile_products(
@@ -1311,31 +1322,44 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 ))
             },
             async |target_agent_sha, gate| {
-                let inspection = github::retry_webhook_read(
-                    || async {
-                        time::timeout(
-                            CHECK_TIMEOUT,
-                            release.source.inspect_polar_release(&gateway.github_api),
+                let signing_inspection = shared_for_polar
+                    .get_or_init(|| async {
+                        let watermarks = macos_auto::settled_watermarks(&gateway)
+                            .await
+                            .unwrap_or_default();
+                        match github::retry_webhook_read(
+                            || async {
+                                time::timeout(
+                                    CHECK_TIMEOUT,
+                                    release.source.inspect_signing_inputs_since(
+                                        &gateway.github_api,
+                                        &watermarks,
+                                    ),
+                                )
+                                .await
+                                .unwrap_or(Err(github::GitHubError::Unavailable))
+                            },
+                            retry,
                         )
                         .await
-                        .unwrap_or(Err(github::GitHubError::Unavailable))
-                    },
-                    retry,
-                )
-                .await;
-                let inspection = match inspection {
-                    Ok(inspection) => inspection,
-                    Err(error) => {
-                        tracing::warn!(%error, "could not check CI Polar authorization on main");
-                        return Ok(polar_auto::PolarReconcileOutcome::RetryAfter(
-                            Instant::now() + polar_auto::INSPECT_RETRY_BACKOFF,
-                        ));
-                    }
+                        {
+                            Ok(inspection) => Some(inspection),
+                            Err(error) => {
+                                tracing::warn!(%error, "could not check CI signing inputs on main");
+                                None
+                            }
+                        }
+                    })
+                    .await;
+                let Some(inspection) = signing_inspection.as_ref() else {
+                    return Ok(polar_auto::PolarReconcileOutcome::RetryAfter(
+                        Instant::now() + polar_auto::INSPECT_RETRY_BACKOFF,
+                    ));
                 };
                 polar_auto::reconcile(
                     &gateway,
                     target_agent_sha.as_deref(),
-                    &inspection,
+                    inspection,
                     false,
                     || async {
                         let current = release
