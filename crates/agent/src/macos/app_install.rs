@@ -79,6 +79,9 @@ const DEEP_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 const PGREP_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// LaunchAgent label for Factory Portal (socket-activated helper bundled inside `Conn Server.app`).
+const PORTAL_LAUNCHD_LABEL: &str = "com.nckrtl.conn-screen";
+
 /// Bounded handover wait `(max_checks, interval)` after `launchctl kickstart -k` (30s in prod).
 #[cfg(not(test))]
 const RESTART_POLL: (usize, Duration) = (120, Duration::from_millis(250));
@@ -2212,9 +2215,10 @@ fn parse_launchctl_print(text: &str) -> LaunchdJobStatus {
     status
 }
 
-/// Restarts any loaded, running Station LaunchAgent pointing into `live_app_path` via
-/// `launchctl kickstart -k` (which sends `SIGTERM` and spawns its replacement) and confirms the
-/// replacement PID's executable matches the new bundle's `(dev, ino)`.
+/// Restarts any loaded, running Station or Factory Portal LaunchAgent pointing into
+/// `live_app_path` via `launchctl kickstart -k` (which sends `SIGTERM` and spawns its replacement)
+/// and confirms the replacement runs the new binary (or, for socket-activated Factory Portal with
+/// no `KeepAlive`, that the old process has exited cleanly).
 fn restart_station_if_running(
     env: &InstallEnv,
     live_app_path: &Path,
@@ -2229,13 +2233,14 @@ fn restart_station_if_running(
         return Ok(false);
     };
 
-    let want_id = fs::metadata(live_app_path.join(order.app.main_executable_path()))
-        .ok()
-        .map(|m| (m.dev(), m.ino()));
     let (max_checks, poll_interval) = RESTART_POLL;
-    let mut restarted_any = false;
+    let mut restarted_station = false;
+    let jobs = orbit_agent::conn_guest::host::LAUNCHD_LABELS
+        .into_iter()
+        .map(|label| (label, true))
+        .chain(std::iter::once((PORTAL_LAUNCHD_LABEL, false)));
 
-    for label in orbit_agent::conn_guest::host::LAUNCHD_LABELS {
+    for (label, require_running) in jobs {
         check_not_fenced(controls)?;
         let target = format!("gui/{uid}/{label}");
         let Some(print_out) = verifier.launchctl_print(&target, controls)? else {
@@ -2245,13 +2250,14 @@ fn restart_station_if_running(
         let Some(old_pid) = job.pid.filter(|_| job.state.as_deref() == Some("running")) else {
             continue;
         };
-        if !job
+        let Some(program) = job
             .program
             .as_deref()
-            .is_some_and(|p| p.starts_with(live_app_path))
-        {
+            .filter(|p| p.starts_with(live_app_path))
+        else {
             continue;
-        }
+        };
+        let want_id = fs::metadata(program).ok().map(|m| (m.dev(), m.ino()));
 
         verifier.launchctl_kickstart(&target, controls)?;
 
@@ -2261,14 +2267,22 @@ fn restart_station_if_running(
             if let Some(after) = verifier
                 .launchctl_print(&target, controls)?
                 .map(|out| parse_launchctl_print(&out))
-                && after.state.as_deref() == Some("running")
-                && let Some(new_pid) = after.pid.filter(|p| *p != old_pid)
-                && let Some(exe) = verifier.process_executable_path(new_pid)
-                && fs::metadata(&exe).ok().map(|m| (m.dev(), m.ino())) == want_id
-                && want_id.is_some()
             {
-                confirmed = true;
-                break;
+                let running = after.state.as_deref() == Some("running");
+                let on_new_binary = running
+                    && after.pid.is_some_and(|p| p != old_pid)
+                    && after
+                        .pid
+                        .and_then(|p| verifier.process_executable_path(p))
+                        .and_then(|exe| fs::metadata(&exe).ok())
+                        .map(|m| (m.dev(), m.ino()))
+                        == want_id
+                    && want_id.is_some();
+                let stopped_cleanly = !require_running && !running && after.pid.is_none();
+                if on_new_binary || stopped_cleanly {
+                    confirmed = true;
+                    break;
+                }
             }
             if attempt + 1 < max_checks && !poll_interval.is_zero() {
                 std::thread::sleep(poll_interval);
@@ -2280,10 +2294,12 @@ fn restart_station_if_running(
                 format!("managed Station launchd job {target} did not come up on the new bundle"),
             ));
         }
-        restarted_any = true;
+        if require_running {
+            restarted_station = true;
+        }
     }
 
-    Ok(restarted_any)
+    Ok(restarted_station)
 }
 
 /// Moves a retired legacy bundle into a fresh rollback slot under its legacy directory name.
@@ -4077,6 +4093,31 @@ mod tests {
             .unwrap();
             zip.write_all(b"export const ok = true;\n").unwrap();
 
+            zip.add_directory("Conn Server.app/Contents/Helpers/", dir_opts)
+                .unwrap();
+            zip.add_directory(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/",
+                dir_opts,
+            )
+            .unwrap();
+            zip.add_directory(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/",
+                dir_opts,
+            )
+            .unwrap();
+            zip.add_directory(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/",
+                dir_opts,
+            )
+            .unwrap();
+            zip.start_file(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(format!("#!/bin/sh\necho portal-{commit}\n").as_bytes())
+                .unwrap();
+
             zip.finish().unwrap();
         }
         let bytes = cursor.into_inner();
@@ -4576,6 +4617,126 @@ mod tests {
         .await
         .expect_err("replacement still executing from rollback copy must fail handover");
         assert_eq!(stale_err.code(), error_code::SWAP_FAILED);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn station_restart_handles_bundled_factory_portal_launchd_job() {
+        let (fetcher, server, orders) = spawn_station_archives(&[
+            ("0.8.1", COMMIT_V1, "v1.zip"),
+            ("0.8.2", COMMIT_V2, "v2.zip"),
+            ("0.8.3", COMMIT_V3, "v3.zip"),
+        ])
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let uid = env.primary_user_uid().unwrap();
+        let live_app = env.system_applications_dir.join("Conn Server.app");
+        let portal_exec =
+            live_app.join("Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen");
+        let portal_target = format!("gui/{uid}/{PORTAL_LAUNCHD_LABEL}");
+        let verifier = Arc::new(FakeVerifier::new(live_app));
+
+        // 1. Running bundled Factory Portal is kickstarted and confirmed on its new binary.
+        verifier.set_launchd_job(
+            &portal_target,
+            FakeLaunchdJob {
+                print_before: fake_launchctl_print(
+                    &portal_target,
+                    "running",
+                    Some(5001),
+                    &portal_exec,
+                ),
+                print_after: Some(fake_launchctl_print(
+                    &portal_target,
+                    "running",
+                    Some(5002),
+                    &portal_exec,
+                )),
+                replacement_pid: Some((5002, portal_exec.clone())),
+            },
+        );
+        run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&orders[0]).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("portal restart onto new binary should succeed");
+        assert_eq!(
+            *verifier.kickstart_calls.lock().unwrap(),
+            vec![portal_target.clone()]
+        );
+
+        // 2. Socket-activated Portal stopping cleanly (no KeepAlive) also confirms handover.
+        verifier.kickstart_calls.lock().unwrap().clear();
+        verifier.set_launchd_job(
+            &portal_target,
+            FakeLaunchdJob {
+                print_before: fake_launchctl_print(
+                    &portal_target,
+                    "running",
+                    Some(5002),
+                    &portal_exec,
+                ),
+                print_after: Some(fake_launchctl_print(
+                    &portal_target,
+                    "not running",
+                    None,
+                    &portal_exec,
+                )),
+                replacement_pid: None,
+            },
+        );
+        run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&orders[1]).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("socket-activated portal stopping cleanly should succeed");
+        assert_eq!(
+            *verifier.kickstart_calls.lock().unwrap(),
+            vec![portal_target.clone()]
+        );
+
+        // 3. Portal stuck on old PID after kickstart fails with swap_failed without pruning rollback.
+        let rollback_root = env.rollback_app_root(ApprovedMacApp::Station);
+        assert_eq!(fs::read_dir(&rollback_root).unwrap().count(), 1);
+        verifier.set_launchd_job(
+            &portal_target,
+            FakeLaunchdJob {
+                print_before: fake_launchctl_print(
+                    &portal_target,
+                    "running",
+                    Some(5003),
+                    &portal_exec,
+                ),
+                print_after: Some(fake_launchctl_print(
+                    &portal_target,
+                    "running",
+                    Some(5003),
+                    &portal_exec,
+                )),
+                replacement_pid: None,
+            },
+        );
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &serde_json::to_value(&orders[2]).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("stuck portal process must fail handover");
+        assert_eq!(err.code(), error_code::SWAP_FAILED);
+        assert_eq!(fs::read_dir(&rollback_root).unwrap().count(), 2);
 
         server.abort();
     }
