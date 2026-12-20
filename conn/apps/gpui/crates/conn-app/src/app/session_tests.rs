@@ -1,5 +1,5 @@
 //! Headless GPUI tests for screen-state restore (`selected_thread_id`, right-panel open/tab,
-//! user-selection-before-sync protection, disk flush) and the subtle "Update ready" header pill.
+//! user-selection-before-sync protection, disk flush) and the sidebar update button.
 
 use std::path::PathBuf;
 
@@ -378,16 +378,16 @@ fn has_element_id(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) ->
 }
 
 #[gpui_kit::test]
-fn update_ready_pill_renders_in_header_only_when_update_is_available(cx: &mut TestAppContext) {
+fn update_button_renders_in_sidebar_only_when_update_is_available(cx: &mut TestAppContext) {
     let (window, app) = mount_with_session(cx, SessionState::default(), None);
 
-    // By default (no available update), the pill must not render.
+    // By default (no available update), the button must not render.
     assert!(
-        !has_element_id(cx, window, "header-update-ready"),
-        "header-update-ready pill must be absent when no update is available"
+        !has_element_id(cx, window, "sidebar-update-btn"),
+        "sidebar-update-btn must be absent when no update is available"
     );
 
-    // When an update is detected, the subtle pill renders in the header bar.
+    // When an update is detected, the download button renders next to Settings in the sidebar.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_available_update_for_test(
@@ -403,19 +403,23 @@ fn update_ready_pill_renders_in_header_only_when_update_is_available(cx: &mut Te
     });
 
     assert!(
-        has_element_id(cx, window, "header-update-ready"),
-        "header-update-ready pill must render once an update is available"
+        has_element_id(cx, window, "sidebar-update-btn"),
+        "sidebar-update-btn must render once an update is available"
+    );
+    assert!(
+        !has_element_id(cx, window, "header-update-ready"),
+        "the old thread-header update pill must be gone"
     );
 
-    // Clearing the update (e.g. rollback) removes the pill cleanly.
+    // Clearing the update (e.g. rollback) removes the button cleanly.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_available_update_for_test(None, cx);
         });
     });
     assert!(
-        !has_element_id(cx, window, "header-update-ready"),
-        "header-update-ready pill must disappear when available_update becomes None"
+        !has_element_id(cx, window, "sidebar-update-btn"),
+        "sidebar-update-btn must disappear when available_update becomes None"
     );
 }
 

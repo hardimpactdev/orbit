@@ -1,5 +1,5 @@
 //! Debounced screen-state persistence (`session_state.json`), periodic bundle update checks,
-//! and clean state-flushed restart when the user clicks the subtle "Update ready" header pill.
+//! and clean state-flushed restart when the user clicks the sidebar update button.
 //!
 //! Beside the layout, a session keeps the live view: reading positions (`history.rs`), the
 //! sidebar scroll, the composer selection and which surface has the keyboard. None of them is
@@ -501,7 +501,7 @@ impl ConnApp {
     }
 
     /// Flushes all local screen/draft/sidebar/panel state immediately, spawns a clean detached
-    /// relaunch of the updated `.app` bundle, and quits this process. The "Update ready" pill
+    /// relaunch of the updated `.app` bundle, and quits this process. The sidebar update button
     /// hands over invisibly instead ([`Self::click_update`]) where the window allows, and falls
     /// back to this.
     pub(crate) fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {

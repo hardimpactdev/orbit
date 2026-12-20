@@ -60,7 +60,7 @@ pub(super) struct HandoverSlot {
 }
 
 impl ConnApp {
-    /// The "Update ready" pill: hands over to the new version, after an agent request ends
+    /// The sidebar update button: hands over to the new version, after an agent request ends
     /// unless the user clicks again.
     pub(crate) fn click_update(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         match self.handover.state {

@@ -66,10 +66,6 @@ pub(crate) struct ChatHeaderProps<'a> {
     pub(crate) terminal_open: bool,
     /// The header title is being renamed inline with this input.
     pub(crate) header_rename: Option<&'a Entity<InputState>>,
-    /// Verified on-disk bundle update waiting for the user to restart.
-    pub(crate) available_update: Option<&'a crate::update_check::AvailableUpdate>,
-    /// Where a click on the update pill stands (waiting for an agent, updating, failed).
-    pub(crate) update_state: crate::app::HandoverUiState,
     pub(crate) tokens: &'a Tokens,
     pub(crate) geometry: &'a ShellGeometry,
 }
@@ -416,8 +412,6 @@ pub(crate) fn render_chat_header(
     // Right-side controls (`ThreadPanelHeaderControl` / `PanelLayoutControls`):
     // When the right panel is open, only the thread details/linked items button sits on
     // the chat header; when closed, the terminal and right-panel toggles join it.
-    // A subtle "Update ready" pill joins on the left of these controls only when an
-    // on-disk bundle swap has been verified.
     let details_active = props.details_open;
     let mut right_group = div()
         .flex()
@@ -425,15 +419,6 @@ pub(crate) fn render_chat_header(
         .items_center()
         .gap(px(4.0))
         .flex_shrink_0();
-
-    if let Some(update) = props.available_update {
-        right_group = right_group.child(header_update_ready_pill(
-            update,
-            props.update_state,
-            tokens,
-            cx,
-        ));
-    }
 
     right_group = right_group.child(
         header_ghost_toggle(
@@ -557,93 +542,4 @@ fn header_ghost_toggle(
     }
 
     btn
-}
-
-/// Renders the subtle "Update" capsule inside the `44px` chat header with fully rounded sides
-/// and semantic `info` tokens. A turning arc stands in for the label while the new version
-/// opens, so the pill is a plain 28px circle then.
-fn header_update_ready_pill(
-    update: &crate::update_check::AvailableUpdate,
-    state: crate::app::HandoverUiState,
-    tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
-) -> impl gpui_kit::IntoElement {
-    use crate::app::HandoverUiState;
-    // `(label, spinner, ax_label, tooltip)`: the spinner replaces the old static refresh icon,
-    // and while only the spinner shows the pill collapses to a 28x28 circle.
-    let (label, spinner, ax_label, tooltip) = match state {
-        HandoverUiState::Idle => (
-            Some("Update"),
-            false,
-            "Update ready, restart to apply",
-            update.tooltip_label(),
-        ),
-        HandoverUiState::WaitingForAgent => (
-            Some("Waiting…"),
-            true,
-            "Waiting for an agent before updating, click again to update now",
-            "Click again to update now".to_owned(),
-        ),
-        HandoverUiState::Preparing => (
-            None,
-            true,
-            "Updating",
-            "Opening the new version…".to_owned(),
-        ),
-        HandoverUiState::Failed => (
-            Some("Retry update"),
-            false,
-            "Update failed, click to retry",
-            "The new version did not start. Click to try again".to_owned(),
-        ),
-    };
-    let pill_bg = hsla_alpha(tokens.info, 0.12);
-    let pill_hover_bg = hsla_alpha(tokens.info, 0.18);
-    let pill_border = hsla_alpha(tokens.info, 0.24);
-    let pill_hover_border = hsla_alpha(tokens.info, 0.36);
-    let icon_color = hsla(tokens.info);
-    let text_color = hsla(tokens.foreground);
-
-    let spinner_only = spinner && label.is_none();
-
-    let mut pill = div()
-        .id("header-update-ready")
-        .test_support()
-        .a11y_button("header.update-ready", ax_label)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .h(px(HEADER_CONTROL_BTN_PX))
-        .mr(px(2.0))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(pill_bg)
-        .border_1()
-        .border_color(pill_border)
-        .text_size(px(12.0))
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .text_color(text_color)
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|app, _event, window, cx| {
-            app.click_update(window, cx);
-        }))
-        .conn_tooltip(tooltip, tokens);
-
-    pill = if spinner_only {
-        pill.w(px(HEADER_CONTROL_BTN_PX)).px(px(0.0))
-    } else {
-        pill.px(px(11.0))
-    };
-    if spinner {
-        pill = pill.child(crate::chat::spinner::TurningArc::new(13.0, icon_color));
-    }
-    if let Some(label) = label {
-        pill = pill.child(label);
-    }
-    pill
 }

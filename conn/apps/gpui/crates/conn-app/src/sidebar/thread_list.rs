@@ -77,6 +77,10 @@ pub(crate) const SIDEBAR_LAST_LINE_BOTTOM_INSET_PX: f32 =
 const SEARCH_RADIUS_PX: f32 = 6.0;
 /// `size-7` (`28px`) for `SidebarHeaderIconButton` and `SidebarTrigger`.
 const HEADER_ICON_BTN_PX: f32 = 28.0;
+/// `gap-1` (`4px`) between the download button and Settings at the right of the sidebar header.
+const HEADER_TRAILING_GAP_PX: f32 = 4.0;
+/// The turning arc that replaces the download glyph while the new version opens.
+const UPDATE_SPINNER_PX: f32 = 13.0;
 /// A button inside the top row's rounded group, sized like the browser's nav buttons.
 const HEADER_GROUP_BTN_PX: f32 = 24.0;
 /// Inner padding of the top row's rounded button group (`TOOLBAR_INNER_PADDING_PX`).
@@ -188,6 +192,14 @@ pub(crate) struct SearchMarks<'a> {
     pub(crate) failed: bool,
 }
 
+/// A verified on-disk bundle update for the sidebar header's download button, and where a
+/// click on it stands.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SidebarUpdate<'a> {
+    pub(crate) update: &'a crate::update_check::AvailableUpdate,
+    pub(crate) state: crate::app::HandoverUiState,
+}
+
 /// Renders the thread sidebar column (`layout.sidebar_width` wide).
 #[expect(
     clippy::too_many_arguments,
@@ -211,6 +223,7 @@ pub(crate) fn render_thread_sidebar(
     hover: &ThreadHoverView<'_>,
     tree: &mut SidebarTree,
     turning: &TurningSlots,
+    update: Option<SidebarUpdate<'_>>,
     tokens: &Tokens,
     geometry: &ShellGeometry,
     window: &mut Window,
@@ -231,6 +244,8 @@ pub(crate) fn render_thread_sidebar(
 
     // 44px transparent header above the inset thread card: Hide sidebar aligned left at `x = 90px`
     // right after traffic-light clearance, Settings aligned right with `10px` right padding.
+    // The solid download button sits `4px` left of Settings only while a verified update waits.
+    let update_btn = update.map(|update| render_update_button(update, tokens, cx));
     let sidebar_header = div()
         .flex()
         .flex_row()
@@ -271,24 +286,33 @@ pub(crate) fn render_thread_sidebar(
         )
         .child(
             div()
-                .id("sidebar-settings-btn")
-                .test_support()
-                .a11y_button("sidebar.settings", "Open settings")
-                .aria_keyshortcuts("Meta+,")
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .size(px(HEADER_ICON_BTN_PX))
-                .rounded(px(ROW_RADIUS_PX))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|app, _event, window, cx| {
-                    app.dismiss_thread_hover(cx);
-                    app.open_settings(window, cx);
-                }))
-                .conn_tooltip("Settings (⌘,)", tokens)
-                .child(icons::chrome(IconName::Settings, muted)),
+                .gap(px(HEADER_TRAILING_GAP_PX))
+                .flex_shrink_0()
+                .children(update_btn)
+                .child(
+                    div()
+                        .id("sidebar-settings-btn")
+                        .test_support()
+                        .a11y_button("sidebar.settings", "Open settings")
+                        .aria_keyshortcuts("Meta+,")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(HEADER_ICON_BTN_PX))
+                        .rounded(px(ROW_RADIUS_PX))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|app, _event, window, cx| {
+                            app.dismiss_thread_hover(cx);
+                            app.open_settings(window, cx);
+                        }))
+                        .conn_tooltip("Settings (⌘,)", tokens)
+                        .child(icons::chrome(IconName::Settings, muted)),
+                ),
         );
 
     // Top row, boxed like the browser toolbar: the search is its own rounded field and the
@@ -902,6 +926,72 @@ pub(crate) fn render_thread_sidebar(
         .flex_shrink_0()
         .child(sidebar_header)
         .child(card)
+}
+
+/// The solid `28px` download button left of Settings: blue while the update waits, the same
+/// circular turning arc in its place while the new version opens, and destructive red with the
+/// download glyph again when the new version did not start, so a click retries.
+fn render_update_button(
+    update: SidebarUpdate<'_>,
+    tokens: &Tokens,
+    cx: &mut Context<'_, ConnApp>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    use crate::app::HandoverUiState;
+    // `(fill, spinner, ax_label, tooltip)`.
+    let (fill, spinner, ax_label, tooltip) = match update.state {
+        HandoverUiState::Idle => (
+            tokens.info,
+            false,
+            "Update ready, restart to apply",
+            update.update.tooltip_label(),
+        ),
+        HandoverUiState::WaitingForAgent => (
+            tokens.info,
+            true,
+            "Waiting for an agent before updating, click again to update now",
+            "Click again to update now".to_owned(),
+        ),
+        HandoverUiState::Preparing => (
+            tokens.info,
+            true,
+            "Updating",
+            "Opening the new version…".to_owned(),
+        ),
+        HandoverUiState::Failed => (
+            tokens.destructive,
+            false,
+            "Update failed, click to retry",
+            "The new version did not start. Click to try again".to_owned(),
+        ),
+    };
+    let bg = hsla(fill);
+    let hover_bg = hsla_alpha(fill, 0.85);
+    let glyph = gpui_kit::white();
+    let content = if spinner {
+        crate::chat::spinner::TurningArc::new(UPDATE_SPINNER_PX, glyph).into_any_element()
+    } else {
+        icons::chrome(IconName::Download, glyph).into_any_element()
+    };
+
+    div()
+        .id("sidebar-update-btn")
+        .test_support()
+        .a11y_button("sidebar.update", ax_label)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(HEADER_ICON_BTN_PX))
+        .flex_shrink_0()
+        .rounded(px(ROW_RADIUS_PX))
+        .bg(bg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|app, _event, window, cx| {
+            app.click_update(window, cx);
+        }))
+        .conn_tooltip(tooltip, tokens)
+        .child(content)
 }
 
 fn sidebar_header_icon_btn(
