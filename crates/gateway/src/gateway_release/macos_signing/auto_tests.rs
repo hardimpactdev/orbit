@@ -602,7 +602,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             let outcome = reconcile(
                 &gateway,
                 &db_path,
-                Some(COMMIT_1),
+                Some(TRUSTED_BASELINE_SIGNER_COMMIT),
                 &inspection,
                 fast_timeouts(),
                 || async { Ok(true) },
@@ -718,7 +718,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             reconcile(
                 &gateway,
                 &db_path,
-                Some(COMMIT_1),
+                Some(TRUSTED_BASELINE_SIGNER_COMMIT),
                 &inspection,
                 fast_timeouts(),
                 || async { Ok(true) },
@@ -752,7 +752,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             reconcile(
                 &gateway,
                 &db_path,
-                Some(COMMIT_1),
+                Some(TRUSTED_BASELINE_SIGNER_COMMIT),
                 &rebuilt_inspection,
                 fast_timeouts(),
                 || async { Ok(true) },
@@ -1021,8 +1021,8 @@ async fn fleet_readiness_deferral_cases(app: Application) {
     );
 
     // 2. Mini comes online reporting live `version = "0.1.0"` and `runtime_version = None`:
-    //    - Darwin Technician MUST be deferred (`WaitForMiniPresence`), zero keys spent!
-    //    - Agent Station MUST STILL SUCCEED (existing Station behavior unchanged!).
+    //    - BOTH Darwin Technician and Agent Station MUST defer (`WaitForMiniPresence`), zero
+    //      downloads, zero keys spent!
     let mut beat = crate::presence::test_beat(SIGNING_HOST);
     beat.version = "0.1.0".into();
     beat.seal_key = agent.seal_key(SIGNING_HOST);
@@ -1060,27 +1060,33 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         &mixed_inspection,
         fast_timeouts(),
         || async { Ok(true) },
-        |cand, dir| {
-            assert_eq!(
-                cand.product,
-                SigningProduct::AgentStation,
-                "only Station should download while Technician is still 0.1.0/unversioned"
-            );
-            let bytes = station_zip.clone();
-            let dir = dir.to_path_buf();
-            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        |cand, _| {
+            let product = cand.product;
+            async move {
+                panic!(
+                    "{product:?} must not download while mini only reports version 0.1.0/unversioned"
+                )
+            }
         },
     )
     .await
     .unwrap();
     assert!(
         matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
-        "Technician still waits on mini presence change"
+        "Station and Technician must wait on mini presence change"
     );
     assert_eq!(
         mini_calls.load(Ordering::SeqCst),
-        1,
-        "Station signed cleanly"
+        0,
+        "neither Station nor Technician may dispatch while mini is unversioned"
+    );
+    let station_key = idempotency_key(SigningProduct::AgentStation, COMMIT_2);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &station_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "Agent Station key must NOT be spent when mini only reports version 0.1.0"
     );
     assert!(
         idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &key)
@@ -1102,7 +1108,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         &gateway,
         &db_path,
         Some(COMMIT_2),
-        &inspection,
+        &mixed_inspection,
         fast_timeouts(),
         || async { Ok(true) },
         |_, _| async { panic!("must not download while mini runs older Technician commit") },
@@ -1113,7 +1119,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
         "expected WaitForMiniPresence while mini runs old agent, got {outcome:?}"
     );
-    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
 
     // 4. While mini holds the `Node` lock for `tool.update` (just like `fleet::update_macos`):
     //    returns WaitForMiniNode and spends no key!
@@ -1133,7 +1139,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
     .await
     .unwrap();
     assert_eq!(outcome, ReconcileOutcome::WaitForMiniNode);
-    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
     drop(node_claim);
 
     // 5. Pin Tool to the approved initial baseline (`13e0444d`) with exact tarball & binary
@@ -1202,7 +1208,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
         "expected WaitForMiniPresence while mini is swapping, got {outcome:?}"
     );
-    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
 
     // 5b. Wrong running binary digest despite matching baseline commit -> refused!
     let mut beat = crate::presence::test_beat(SIGNING_HOST);
@@ -1229,7 +1235,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
         "expected WaitForMiniPresence while mini digest mismatches, got {outcome:?}"
     );
-    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
     assert!(
         idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &key)
             .await
@@ -1261,7 +1267,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
     .await
     .unwrap();
     assert_eq!(outcome, ReconcileOutcome::RecheckFleet);
-    assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
     assert!(
         idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &key)
             .await
@@ -1726,8 +1732,8 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         true,
         Some(COMMIT_1),
         Some(BINARY_DIGEST_1),
-        None,
-        None,
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
     )
     .await;
 
@@ -1760,7 +1766,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &inspection,
         fast_timeouts(),
         policy,
@@ -1780,7 +1786,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &inspection,
         fast_timeouts(),
         policy,
@@ -1805,7 +1811,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &inspection,
         fast_timeouts(),
         policy,
@@ -1853,7 +1859,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &changed_inspection,
         fast_timeouts(),
         policy,
@@ -1877,7 +1883,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &inspection,
         fast_timeouts(),
         policy,
@@ -1897,7 +1903,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
     reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &inspection,
         fast_timeouts(),
         policy,
@@ -1928,7 +1934,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
     reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &rebuilt_inspection,
         fast_timeouts(),
         policy,
@@ -2006,8 +2012,8 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         true,
         Some(COMMIT_2),
         Some(BINARY_DIGEST_2),
-        None,
-        None,
+        Some(COMMIT_2),
+        Some(BINARY_DIGEST_2),
     )
     .await;
 
@@ -2040,7 +2046,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_2),
         &insp_1,
         fast_timeouts(),
         policy,
@@ -2078,7 +2084,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_2),
         &insp_1_rerun,
         fast_timeouts(),
         policy,
@@ -2121,7 +2127,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
     let outcome_0 = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_2),
         &insp_2,
         fast_timeouts(),
         policy,
@@ -2140,7 +2146,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
     let outcome_1 = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_2),
         &insp_2,
         fast_timeouts(),
         policy,
@@ -2192,8 +2198,8 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         true,
         Some(COMMIT_1),
         Some(BINARY_DIGEST_1),
-        None,
-        None,
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
     )
     .await;
 
@@ -2230,7 +2236,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     let outcome = reconcile_with_policy(
         &gateway_no_store,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &inspection,
         fast_stage_timeout,
         policy,
@@ -2388,7 +2394,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     let recovered = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &inspection,
         fast_timeouts(),
         policy,
@@ -2459,7 +2465,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     let post_outcome = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &insp_2,
         fast_timeouts(),
         policy,
@@ -2489,7 +2495,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     let repeat_post = reconcile_with_policy(
         &gateway,
         &db_path,
-        None,
+        Some(COMMIT_1),
         &insp_2,
         fast_timeouts(),
         policy,
@@ -3223,7 +3229,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
     let outcome = reconcile(
         &gateway,
         &db_path,
-        Some(COMMIT_1),
+        Some(TRUSTED_BASELINE_SIGNER_COMMIT),
         &inspection,
         fast_timeouts(),
         || async { Ok(true) },
@@ -3618,8 +3624,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
     };
 
     // 1. Old mini (`version = "0.1.0"`, `runtime_version = None`):
-    //    - Station signs cleanly (`call_num == 0`).
-    //    - Commander defers (`WaitForMiniPresence`), zero Commander downloads, zero Commander keys spent!
+    //    - BOTH Station and Commander defer (`WaitForMiniPresence`), zero downloads, zero keys spent!
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
@@ -3628,15 +3633,9 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         fast_timeouts(),
         policy,
         || async { Ok(true) },
-        |cand, dir| {
-            assert_eq!(
-                cand.product,
-                SigningProduct::AgentStation,
-                "Commander must not download while mini runs old agent"
-            );
-            let bytes = station_zip.clone();
-            let dir = dir.to_path_buf();
-            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        |cand, _| {
+            let product = cand.product;
+            async move { panic!("{product:?} must not download while mini runs old agent") }
         },
     )
     .await
@@ -3645,9 +3644,17 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         matches!(outcome, ReconcileOutcome::WaitForMiniPresence(_)),
         "expected WaitForMiniPresence while mini runs old agent, got {outcome:?}"
     );
-    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
 
     let hub = hub_caller(&gateway).await.unwrap();
+    let station_key = idempotency_key(SigningProduct::AgentStation, COMMIT_2);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &station_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "Station primary key must NOT be spent while mini is unready"
+    );
     let cmd_key = idempotency_key(SigningProduct::Commander, COMMIT_2);
     assert!(
         idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &cmd_key)
@@ -3691,7 +3698,8 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
     beat.sha256 = Some(BINARY_DIGEST_2.into());
     gateway.presence.test_put(beat, Utc::now());
 
-    // 3. First Commander attempt hits `session_unavailable` -> RetryAfter!
+    // 3. Now mini descends from `COMMIT_2`: Station signs cleanly (`call_num == 0`) and first
+    //    Commander attempt hits `session_unavailable` (`call_num == 1`) -> RetryAfter!
     let outcome_1 = reconcile_with_policy(
         &gateway,
         &db_path,
@@ -3701,8 +3709,11 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         policy,
         || async { Ok(true) },
         |cand, dir| {
-            assert_eq!(cand.product, SigningProduct::Commander);
-            let bytes = cmd_outer.clone();
+            let bytes = match cand.product {
+                SigningProduct::AgentStation => station_zip.clone(),
+                SigningProduct::Commander => cmd_outer.clone(),
+                other => panic!("unexpected product download {other:?}"),
+            };
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
         },
@@ -5926,4 +5937,127 @@ fn verify_technician_unsigned_zip_enforces_orbit_agent_policy_and_rejects_tamper
             "{label}: expected ArchiveInvalid, got {err:?}"
         );
     }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn station_fleet_readiness_requires_technician_at_or_descending_from_target_agent_sha(
+    app: Application,
+) {
+    record_serving().await;
+    let (_dir, db_path) = private_test_db_dir();
+    let gateway = (*state(&app).await).clone();
+
+    let station_zip = make_station_outer_zip("0.9.5", COMMIT_3, 8901, 1, UNSIGNED_STATION_ZIP);
+    let station_cand = verified_candidate(
+        SigningProduct::AgentStation,
+        COMMIT_3,
+        8901,
+        1,
+        9891,
+        &station_zip,
+    );
+    let inspection = SigningInspection {
+        branch_head: COMMIT_3.into(),
+        main_commits: vec![
+            COMMIT_3.into(),
+            COMMIT_2.into(),
+            COMMIT_1.into(),
+            OLD_AGENT.into(),
+        ],
+        agent_station: ProductDiscovery::Candidate(station_cand.clone()),
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
+        orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
+    };
+
+    // 1. Mini behind `target_agent_sha` (`COMMIT_1` vs `COMMIT_2`) -> WaitForPresence.
+    register_mini(
+        &gateway,
+        true,
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+    )
+    .await;
+    let behind = check_signing_fleet_ready(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &inspection,
+        &station_cand,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            behind,
+            SigningFleetReadiness::WaitForPresence {
+                code: "macos_signing.signer_outdated",
+                ..
+            }
+        ),
+        "Station must wait while mini Technician is behind target_agent_sha, got {behind:?}"
+    );
+
+    let set_mini_technician = |sha: &str, digest: &str| {
+        let gateway = gateway.clone();
+        let sha = sha.to_owned();
+        let digest = digest.to_owned();
+        async move {
+            let now = Utc::now();
+            let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+                .await
+                .unwrap()
+                .unwrap();
+            let release = tools::Release {
+                url: format!(
+                    "https://gateway.orbit/api/v1/gateway/agent-assets/{sha}/download?platform=darwin-arm64"
+                ),
+                sha256: "b".repeat(64),
+                source: "orbit-agent".into(),
+                unit: None,
+                manifest: None,
+            };
+            tools::set_intent(tool.id, Some(&sha), None, Some(&release), "installed", now)
+                .await
+                .unwrap();
+            tools::set_installed(tool.id, Some(&sha), Some(&digest), now)
+                .await
+                .unwrap();
+            let mut beat = crate::presence::test_beat(SIGNING_HOST);
+            beat.version = "0.1.0".into();
+            beat.seal_key = "a".repeat(64);
+            beat.runtime_version = Some(sha);
+            beat.sha256 = Some(digest);
+            gateway.presence.test_put(beat, now);
+        }
+    };
+
+    // 2. Mini reaches `target_agent_sha` (`COMMIT_2`) -> Ready (even though Station is COMMIT_3).
+    set_mini_technician(COMMIT_2, BINARY_DIGEST_2).await;
+    let exact = check_signing_fleet_ready(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &inspection,
+        &station_cand,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exact, SigningFleetReadiness::Ready);
+
+    // 3. Mini descends from `target_agent_sha` on main (`COMMIT_3` descends from `COMMIT_2`) -> Ready.
+    set_mini_technician(COMMIT_3, BINARY_DIGEST_2).await;
+    let descendant = check_signing_fleet_ready(
+        &gateway,
+        &db_path,
+        Some(COMMIT_2),
+        &inspection,
+        &station_cand,
+    )
+    .await
+    .unwrap();
+    assert_eq!(descendant, SigningFleetReadiness::Ready);
 }
