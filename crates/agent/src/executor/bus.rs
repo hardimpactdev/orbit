@@ -133,7 +133,7 @@ enum Swap {
     /// Orders, background host changes or the flush outlasted the drain deadline, for the reason
     /// given; the installer did not launch and the agent stays closed until the caller recorded the
     /// refusal ([`refuse`]).
-    Undrained(String),
+    Undrained(Option<orbit_proto::BusyReason>, String),
 }
 
 /// How far [`Running::drain`] got by its deadline.
@@ -145,7 +145,7 @@ enum Drained {
     /// them off.
     Unsettled,
     /// The deadline passed first, for the reason given.
-    Late(String),
+    Late(Option<orbit_proto::BusyReason>, String),
 }
 
 impl Running {
@@ -288,7 +288,10 @@ impl Running {
             let state = self.0.state.lock().expect("running orders");
             let mut ids: Vec<&str> = state.running.keys().map(String::as_str).collect();
             ids.sort_unstable();
-            return Drained::Late(format!("orders still ran: {}", ids.join(", ")));
+            return Drained::Late(
+                Some(orbit_proto::BusyReason::ActiveOrders),
+                format!("orders still ran: {}", ids.join(", ")),
+            );
         }
         let background = self.until_idle(|state| {
             state.closed = true;
@@ -300,7 +303,7 @@ impl Running {
         } else if settle_by < deadline {
             Drained::Unsettled
         } else {
-            Drained::Late("background host changes still ran".into())
+            Drained::Late(None, "background host changes still ran".into())
         }
     }
 
@@ -608,7 +611,9 @@ async fn start_swap(
     .await;
     match swap {
         Swap::Busy => refuse_busy(&bus.running, generation, node, plan).await,
-        Swap::Undrained(reason) => refuse(&bus.running, generation, node, plan, None, reason).await,
+        Swap::Undrained(busy, reason) => {
+            refuse(&bus.running, generation, node, plan, busy, reason).await
+        }
         Swap::Started | Swap::NotStarted => {}
     }
 }
@@ -680,9 +685,9 @@ async fn swap_when_drained(
             ?settle,
             "background host changes did not end in time; the restart cuts them off"
         ),
-        Drained::Late(reason) => {
+        Drained::Late(busy, reason) => {
             tracing::warn!(?drain_limit, %reason, "the drain outlasted its deadline; refusing the agent swap");
-            return Swap::Undrained(format!("{reason} after {drain_limit:?}"));
+            return Swap::Undrained(busy, format!("{reason} after {drain_limit:?}"));
         }
     }
     if tokio::time::timeout_at(deadline, flush).await.is_err() {
@@ -690,7 +695,10 @@ async fn swap_when_drained(
             ?drain_limit,
             "the flush outlasted the drain deadline; refusing the agent swap"
         );
-        return Swap::Undrained(format!("the flush did not end within {drain_limit:?}"));
+        return Swap::Undrained(
+            None,
+            format!("the flush did not end within {drain_limit:?}"),
+        );
     }
     // Orders are fenced and the drain closed the agent, so no relay opens after this check.
     if !running.relays_idle() {
@@ -1502,13 +1510,19 @@ mod tests {
     }
 
     /// An undrained swap keeps orders out until its refusal is recorded: `tool.agent_update_busy`
-    /// with no `busy_reason` and a message naming `ran`, the plan removed. Then the agent takes
+    /// with the expected `busy_reason` and a message naming `ran`, the plan removed. Then the agent takes
     /// orders and background changes again.
-    async fn refused_undrained(running: &Running, generation: u64, swap: Swap, ran: &str) {
+    async fn refused_undrained(
+        running: &Running,
+        generation: u64,
+        swap: Swap,
+        expected: Option<orbit_proto::BusyReason>,
+        ran: &str,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let node = install_node(dir.path());
         let (plan, file) = prepared(&node);
-        let Swap::Undrained(reason) = swap else {
+        let Swap::Undrained(busy, reason) = swap else {
             panic!("expected an undrained refusal, got {swap:?}");
         };
         assert!(reason.starts_with(ran), "{reason}");
@@ -1521,7 +1535,7 @@ mod tests {
             generation,
             node.clone(),
             plan.clone(),
-            None,
+            busy,
             reason,
         )
         .await;
@@ -1533,7 +1547,7 @@ mod tests {
         assert_eq!(record.id, plan.id);
         assert_eq!(record.outcome, orbit_proto::InstallOutcome::RolledBack);
         assert_eq!(record.error_code.as_deref(), Some("tool.agent_update_busy"));
-        assert_eq!(record.busy_reason, None);
+        assert_eq!(record.busy_reason, expected);
         assert!(record.error.unwrap().contains(ran));
         drop(running.claim("op.ping.0").expect("orders are taken again"));
         assert!(
@@ -1542,32 +1556,32 @@ mod tests {
         );
     }
 
-    /// An order still running at the drain deadline (an Instance create's long `fleet` phase)
+    /// An order still running at the drain deadline
     /// refuses the swap without launching the installer or cutting the order off, and the agent
     /// takes new orders again at once.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_order_past_the_drain_deadline_refuses_the_swap_and_takes_orders_again() {
         let running = Running::default();
-        let create = running.claim("op.instance-create.0").unwrap();
+        let order = running.claim("op.instance.check.0").unwrap();
         let generation = running.try_begin_swap().unwrap();
-        let (swap, installs) =
-            swap_within(&running, generation, async {}, Duration::from_millis(50)).await;
+        let (swap, installs) = swap_within(&running, generation, async {}, SWAP_DRAIN_LIMIT).await;
         assert_eq!(installs, 0, "the installer launched over a running order");
         refused_undrained(
             &running,
             generation,
             swap,
-            "orders still ran: op.instance-create.0",
+            Some(orbit_proto::BusyReason::ActiveOrders),
+            "orders still ran: op.instance.check.0 after 30s",
         )
         .await;
         assert!(
             matches!(
-                running.claim("op.instance-create.0"),
+                running.claim("op.instance.check.0"),
                 Err(ClaimBusy::Running)
             ),
             "the long order was cut off"
         );
-        drop(create);
+        drop(order);
     }
 
     /// A flush that stalls past the drain deadline refuses the swap the same way.
@@ -1583,7 +1597,7 @@ mod tests {
         )
         .await;
         assert_eq!(installs, 0, "the installer launched before the flush");
-        refused_undrained(&running, generation, swap, "the flush did not end").await;
+        refused_undrained(&running, generation, swap, None, "the flush did not end").await;
     }
 
     /// An order that ends before the drain deadline lets the swap launch the installer.

@@ -2816,7 +2816,7 @@ async fn busy_replica_transfer_defers_the_rollout_instead_of_pausing(app: Applic
 #[laravel::test(app = testing)]
 async fn busy_swap_retries_back_off_then_exhaustion_pauses(app: Application) {
     let base = gateway_state(&app).await;
-    let busy = Swap::Busy(Some("replica_transfer"));
+    let busy = Swap::Busy(Some(ACTIVE_ORDERS));
     let scripts = script(&[("prod1", &[busy, busy, busy, busy])]);
     let gateway = scripted(&base, &scripts);
     fleet_of_three(&gateway).await;
@@ -3028,7 +3028,7 @@ async fn a_concurrent_hard_failure_pauses(app: Application) {
     assert!(failed_rollout.next_retry_at.is_none());
 }
 
-/// Refusals without the replica cause and genuine swap failures never consume the busy-swap
+/// Refusals without a retryable cause and genuine swap failures never consume the busy-swap
 /// budget: they defer twice (`60s` -> `5m`) and pause on the 3rd consecutive failure.
 #[laravel::test(app = testing)]
 async fn genuine_swap_failures_pause(app: Application) {
@@ -3212,7 +3212,10 @@ async fn a_superseding_release_or_changed_pin_invalidates_the_deferred_retry(app
 async fn a_node_already_on_the_target_is_satisfied_and_partial_success_holds(app: Application) {
     let base = gateway_state(&app).await;
     let busy = Swap::Busy(Some("replica_transfer"));
-    let scripts = script(&[("prod1", &[busy]), ("db", &[busy, Swap::Install])]);
+    let scripts = script(&[
+        ("prod1", &[busy]),
+        ("db", &[Swap::Busy(Some(ACTIVE_ORDERS)), Swap::Install]),
+    ]);
     let gateway = scripted(&base, &scripts);
     fleet_of_three(&gateway).await;
     defer_first(&gateway).await;
@@ -3229,7 +3232,7 @@ async fn a_node_already_on_the_target_is_satisfied_and_partial_success_holds(app
     assert_eq!(agent_swaps(&gateway, "prod1"), 1, "no second swap");
     let nodes = &failed.result.as_ref().unwrap()["nodes"];
     assert_ne!(nodes["prod1"]["status"], "failed", "{nodes}");
-    assert_eq!(nodes["db"]["busy_reason"], REPLICA_TRANSFER);
+    assert_eq!(nodes["db"]["busy_reason"], ACTIVE_ORDERS);
     let deferred = latest().await;
     assert_eq!(deferred.status, Status::Deferred);
     assert_eq!(
@@ -3316,6 +3319,11 @@ fn a_hold_without_causal_evidence_or_any_unknown_outcome_fails() {
             "hold naming a node outside the Operation",
             json!({"prod1": busy_node(),
                 "db": held(json!({"node": "other", "error_code": BUSY_SWAP, "busy_reason": REPLICA_TRANSFER}))}),
+        ),
+        (
+            "hold naming a different retryable cause",
+            json!({"prod1": busy_node(),
+                "db": held(json!({"node": "prod1", "error_code": BUSY_SWAP, "busy_reason": ACTIVE_ORDERS}))}),
         ),
         (
             "hold without the busy reason",

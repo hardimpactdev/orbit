@@ -58,8 +58,8 @@ const MACOS_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 /// fails transiently (defers safely with retry rather than falling into permanent `Idle`).
 const MIGRATION_CHECK_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// How long release automation waits after each fleet converge that failed only because a replica
-/// transfer kept an agent swap from starting, before the next one. Its length is the number of
+/// How long release automation waits after each fleet converge that failed only because a busy
+/// node refused an agent swap, before the next one. Its length is the number of
 /// retries each `(node, agent_sha)` gets.
 const BUSY_SWAP_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(30),
@@ -75,8 +75,12 @@ const TRANSIENT_FAILURE_RETRY_DELAYS: [Duration; 2] =
 /// The busy agent swap code ([`operations::tools::AGENT_UPDATE_BUSY`]).
 const BUSY_SWAP: &str = operations::tools::AGENT_UPDATE_BUSY;
 
-/// The only `busy_reason` release automation retries.
-const REPLICA_TRANSFER: &str = "replica_transfer";
+const REPLICA_TRANSFER: &str = orbit_proto::BusyReason::ReplicaTransfer.as_str();
+const ACTIVE_ORDERS: &str = orbit_proto::BusyReason::ActiveOrders.as_str();
+
+fn retryable_swap(code: &str, reason: Option<&str>) -> bool {
+    code == BUSY_SWAP && matches!(reason, Some(REPLICA_TRANSFER | ACTIVE_ORDERS))
+}
 
 /// A node that waited for a first agent change that failed in the same converge.
 const CONVERGE_HELD: &str = "node.converge_held";
@@ -276,7 +280,7 @@ struct AttemptNode {
 enum Status {
     Busy,
     Running,
-    /// Waits until `next_retry_at` to retry an agent swap a replica transfer kept from starting.
+    /// Waits until `next_retry_at` to retry a busy agent swap.
     Deferred,
     Succeeded,
     Failed,
@@ -338,15 +342,15 @@ impl Rollout {
     }
 }
 
-/// Whether `attempt` failed purely because of a busy replica-transfer swap (and any nodes held by it).
+/// Whether `attempt` failed purely because of a retryable busy swap (and any nodes held by it).
 fn is_busy_swap_attempt(attempt: &Attempt) -> bool {
     attempt.error_code == BUSY_SWAP
         && attempt
             .nodes
             .values()
-            .any(|node| node.busy_reason.as_deref() == Some(REPLICA_TRANSFER))
+            .any(|node| retryable_swap(&node.error_code, node.busy_reason.as_deref()))
         && attempt.nodes.values().all(|node| {
-            (node.error_code == BUSY_SWAP && node.busy_reason.as_deref() == Some(REPLICA_TRANSFER))
+            retryable_swap(&node.error_code, node.busy_reason.as_deref())
                 || (node.error_code == CONVERGE_HELD && node.held_by.is_some())
         })
 }
@@ -421,7 +425,7 @@ pub(super) async fn settle(fleet: &State) -> Result<Option<Work>> {
 }
 
 /// Records a failed fleet converge:
-/// - A busy replica transfer with per-node retries left defers the target (`30s` -> `60s` -> `120s`).
+/// - A retryable busy swap with per-node retries left defers the target (`30s` -> `60s` -> `120s`).
 /// - A failed fleet converge Operation (`Status::Failed`) retries up to 3 total consecutive attempts
 ///   on the same commit target with backoff (`60s` -> `5m`) before pausing `auto-release`.
 /// - A cancelled Operation or an exhausted retry budget pauses with the genuine failure code,
@@ -494,7 +498,7 @@ fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
 /// What a failed fleet converge allows.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
-    /// Every failed node is busy with a replica transfer or held by such a node of the same
+    /// Every failed node has a retryable busy swap or is held by such a node of the same
     /// Operation, and at least one is busy.
     Retry {
         busy: Vec<String>,
@@ -549,9 +553,7 @@ fn classify(operation: &Operation) -> Classified {
         let busy_reason = text(&outcome["busy_reason"]);
         let held_by = text(&outcome["held_by"]["node"]);
         match status {
-            Some("failed")
-                if error_code == BUSY_SWAP && busy_reason.as_deref() == Some(REPLICA_TRANSFER) =>
-            {
+            Some("failed") if retryable_swap(&error_code, busy_reason.as_deref()) => {
                 busy.push(name.to_owned());
             }
             Some("held") if error_code == CONVERGE_HELD => held.push((name, &outcome["held_by"])),
@@ -573,11 +575,11 @@ fn classify(operation: &Operation) -> Classified {
     }
     // A hold counts only when it names a busy node of this same Operation and that node's cause.
     let caused_by_busy = |held_by: &Value| {
-        held_by["node"]
-            .as_str()
-            .is_some_and(|node| busy.iter().any(|b| b == node))
-            && held_by["error_code"] == BUSY_SWAP
-            && held_by["busy_reason"] == REPLICA_TRANSFER
+        held_by["node"].as_str().is_some_and(|node| {
+            busy.iter().any(|b| b == node)
+                && held_by["error_code"] == BUSY_SWAP
+                && held_by["busy_reason"] == outcomes[node]["busy_reason"]
+        })
     };
     if !known || busy.is_empty() || !held.iter().all(|(_, by)| caused_by_busy(by)) {
         return fail(nodes, failure);

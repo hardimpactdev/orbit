@@ -29385,6 +29385,7 @@
                         ],
                         "enum": [
                           "replica_transfer",
+                          "active_orders",
                           "swap_pending",
                           null
                         ]
