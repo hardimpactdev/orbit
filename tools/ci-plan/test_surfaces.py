@@ -805,7 +805,6 @@ class SelectorTests(unittest.TestCase):
         (self.root / "crates/agent/Cargo.toml").write_text('[package]\nname = "orbit-agent"\n')
         (agent_dir / "polar_release.rs").write_text(
             'const R: &[u8] = include_bytes!("../../../../conn/apps/ios/scripts/ios_release.py");\n'
-            'const G: &[u8] = include_bytes!("../../../../conn/apps/ios/scripts/ios_guest_build.py");\n'
         )
         (agent_dir / "app_sign.rs").write_text(
             'const M: &[u8] = include_bytes!("../../../../conn/apps/gpui/scripts/mini_sign_chromium_runtime.py");\n'
@@ -813,7 +812,7 @@ class SelectorTests(unittest.TestCase):
         surfaces._ORBIT_INCLUDES.clear()
         self.addCleanup(surfaces._ORBIT_INCLUDES.clear)
 
-        for path in ("conn/apps/ios/scripts/ios_release.py", "conn/apps/ios/scripts/ios_guest_build.py"):
+        for path in ("conn/apps/ios/scripts/ios_release.py",):
             with self.subTest(path=path):
                 result = self.select(path)
                 self.assertEqual(result.orbit_paths, {path})

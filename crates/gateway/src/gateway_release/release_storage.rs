@@ -29,26 +29,29 @@ const AUDIT_COMMAND: &str = "gateway:release-storage:sync";
 const AUDIT_PATH: &str = "/api/v1/release-artifact-storage";
 
 /// Maps a [`SigningProduct`] + 40-hex commit SHA to its immutable S3 [`ArtifactKey`] and archive
-/// filename.
+/// filename, or `None` for products delivered directly without S3 publication (e.g. Polar iOS).
 #[must_use]
 pub(crate) fn product_artifact(
     product: SigningProduct,
     source_commit: &str,
-) -> (ArtifactKey, String) {
+) -> Option<(ArtifactKey, String)> {
     match product {
-        SigningProduct::Commander => (
+        SigningProduct::Commander => Some((
             ArtifactKey::MacosCommander,
             "conn-commander-macos-arm64.zip".to_owned(),
-        ),
-        SigningProduct::AgentStation => (
+        )),
+        SigningProduct::AgentStation => Some((
             ArtifactKey::MacosStation,
             "conn-station-macos-arm64.zip".to_owned(),
-        ),
-        SigningProduct::DarwinTechnician => (
+        )),
+        SigningProduct::DarwinTechnician => Some((
             ArtifactKey::MacosTechnician,
             format!("orbit-agent-{source_commit}-darwin-arm64.zip"),
-        ),
-        SigningProduct::OrbitApp => (ArtifactKey::MacosOrbit, "orbit-macos-arm64.zip".to_owned()),
+        )),
+        SigningProduct::OrbitApp => {
+            Some((ArtifactKey::MacosOrbit, "orbit-macos-arm64.zip".to_owned()))
+        }
+        SigningProduct::CommanderIos => None,
     }
 }
 

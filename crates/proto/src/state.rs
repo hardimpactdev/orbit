@@ -393,10 +393,12 @@ mod tests {
         let report = serde_json::to_value(state()).unwrap();
         let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
         assert!(known.supports(crate::DNS_CONVERGE_CAPABILITY));
+        assert!(known.supports(crate::POLAR_CI_ARTIFACT_CAPABILITY));
         let mut legacy = report;
         legacy.as_object_mut().unwrap().remove("capabilities");
         let known: KnownRoles = serde_json::from_value(legacy).unwrap();
         assert!(!known.supports(crate::DNS_CONVERGE_CAPABILITY));
+        assert!(!known.supports(crate::POLAR_CI_ARTIFACT_CAPABILITY));
         assert!(known.knows("dns"), "roles and capabilities are read apart");
     }
 

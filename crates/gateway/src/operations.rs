@@ -296,8 +296,7 @@ mod resume_tests {
             "source_commit": commit,
             "ci_run_id": 900,
             "ci_run_attempt": 1,
-            "checks_verdict_job_id": 2001,
-            "required_checks_job_id": 2002,
+            "ci_artifact_id": 4001,
             "idempotency_key": format!("auto:commander-ios-arm64:{commit}"),
             "target_agent_sha": null
         });

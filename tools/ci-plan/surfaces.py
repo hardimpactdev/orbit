@@ -518,8 +518,8 @@ def test_readers(root: Path) -> dict[str, set[str]]:
 
 def orbit_included_by(root: Path) -> dict[str, set[str]]:
     """Every path an Orbit Rust source under `crates/` includes via `include_str!`/`include_bytes!` ->
-    the including files. Lets `select()` pass embedded `conn/` inputs (such as `ios_release.py`,
-    `ios_guest_build.py`, and `mini_sign_chromium_runtime.py`) to `plan.py`."""
+    the including files. Lets `select()` pass embedded `conn/` inputs (such as `ios_release.py`
+    and `mini_sign_chromium_runtime.py`) to `plan.py`."""
     key = Path(root).resolve()
     cached = _ORBIT_INCLUDES.get(key)
     if cached is not None:
