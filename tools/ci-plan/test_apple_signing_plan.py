@@ -434,6 +434,32 @@ class SelectionTests(unittest.TestCase):
         for spec in asp.TARGETS.values():
             self.assertFalse(spec["verified_artifact_prefix"].startswith("release-"))
 
+    def test_commander_verify_step_accepts_legacy_and_nested_cef_host_layouts(self):
+        import yaml
+
+        wf = yaml.safe_load(
+            (ROOT / ".github/workflows/apple-signing-inputs.yml").read_text(encoding="utf-8")
+        )
+        steps = wf["jobs"]["verify-commander"]["steps"]
+        names = [step.get("name") for step in steps]
+        for step_name in asp.TARGETS[rs.COMMANDER_MACOS]["verify_steps"]:
+            self.assertIn(step_name, names)
+        script = next(
+            step["run"] for step in steps
+            if step.get("name") == "Verify Commander provenance and bundle"
+        )
+        # Both layouts are named, and the nested host carries its own bundle identifier.
+        self.assertIn('Contents/Helpers/Commander CEF Host.app/', script)
+        self.assertIn('"com.nckrtl.conn.cef-host"', script)
+        self.assertIn('expected_host_macos = {"conn-cef-host", "conn-cef-helper", "conn-cef-renderer"}', script)
+        self.assertIn('nested_macos = {"conn-app", "conn-browser-panel", "conn-database-helper"}', script)
+        self.assertIn("mixed Commander layout", script)
+        # Any _CodeSignature entry, in the outer or the nested bundle, is rejected.
+        self.assertIn('any("_CodeSignature" in name for name in names)', script)
+        # OrbitCef* stays validated on the outer Commander.app plist only.
+        self.assertNotIn("host_info.get(\"OrbitCef", script)
+        self.assertIn('info = plistlib.loads(zf.read(f"{app_root}Contents/Info.plist"))', script)
+
     def test_tracked_chromium_pin_file_schema_and_archive_rs_alignment(self):
         pin_path = ROOT / asp.CHROMIUM_PIN_PATH
         self.assertTrue(pin_path.is_file() and not pin_path.is_symlink())

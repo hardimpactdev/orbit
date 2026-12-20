@@ -1945,20 +1945,61 @@ jobs:
                   for name in names
                   if name.startswith(macos_prefix) and not name.endswith("/")
               }
-              expected_macos = {
+              # Exactly two layouts are accepted: the legacy flat-CEF layout (rollbacks and
+              # older branches) and the nested CEF host layout, where the CEF helpers live in
+              # the separately sealed Contents/Helpers/Commander CEF Host.app. Mixed layouts fail.
+              legacy_macos = {
                   "conn-app",
                   "conn-browser-panel",
                   "conn-cef-helper",
                   "conn-cef-renderer",
                   "conn-database-helper",
               }
-              if macos_entries != expected_macos:
-                  raise SystemExit(
-                      f"{zip_name}: expected exact Contents/MacOS entries {sorted(expected_macos)}, "
-                      f"got {sorted(macos_entries)}"
-                  )
-              cef_helper_bytes = zf.read(f"{macos_prefix}conn-cef-helper")
-              cef_renderer_bytes = zf.read(f"{macos_prefix}conn-cef-renderer")
+              nested_macos = {"conn-app", "conn-browser-panel", "conn-database-helper"}
+              host_root = f"{app_root}Contents/Helpers/Commander CEF Host.app/"
+              host_macos_prefix = f"{host_root}Contents/MacOS/"
+              host_plist_name = f"{host_root}Contents/Info.plist"
+              expected_host_macos = {"conn-cef-host", "conn-cef-helper", "conn-cef-renderer"}
+              has_host = any(name.startswith(host_root) or name == host_root.rstrip("/") for name in names)
+              if has_host:
+                  if macos_entries & {"conn-cef-helper", "conn-cef-renderer"}:
+                      raise SystemExit(
+                          f"{zip_name}: mixed Commander layout: flat CEF helpers in Contents/MacOS "
+                          f"alongside nested Commander CEF Host.app"
+                      )
+                  if macos_entries != nested_macos:
+                      raise SystemExit(
+                          f"{zip_name}: nested CEF host layout expects exact Contents/MacOS entries "
+                          f"{sorted(nested_macos)}, got {sorted(macos_entries)}"
+                      )
+                  if host_plist_name not in names:
+                      raise SystemExit(f"{zip_name}: missing {host_plist_name}")
+                  host_info = plistlib.loads(zf.read(host_plist_name))
+                  if host_info.get("CFBundleIdentifier") != "com.nckrtl.conn.cef-host":
+                      raise SystemExit(f"{zip_name}: Commander CEF Host.app CFBundleIdentifier mismatch")
+                  host_macos_entries = {
+                      name[len(host_macos_prefix):]
+                      for name in names
+                      if name.startswith(host_macos_prefix) and not name.endswith("/")
+                  }
+                  if host_macos_entries != expected_host_macos:
+                      raise SystemExit(
+                          f"{zip_name}: expected exact Commander CEF Host.app Contents/MacOS entries "
+                          f"{sorted(expected_host_macos)}, got {sorted(host_macos_entries)}"
+                      )
+                  if not zf.read(f"{host_macos_prefix}conn-cef-host"):
+                      raise SystemExit(f"{zip_name}: Commander CEF Host.app conn-cef-host must be non-empty")
+                  cef_prefix = host_macos_prefix
+              else:
+                  if macos_entries != legacy_macos:
+                      raise SystemExit(
+                          f"{zip_name}: expected exact Contents/MacOS entries {sorted(legacy_macos)} "
+                          f"(legacy) or {sorted(nested_macos)} plus nested Commander CEF Host.app, "
+                          f"got {sorted(macos_entries)}"
+                      )
+                  cef_prefix = macos_prefix
+              cef_helper_bytes = zf.read(f"{cef_prefix}conn-cef-helper")
+              cef_renderer_bytes = zf.read(f"{cef_prefix}conn-cef-renderer")
               if not cef_helper_bytes or cef_helper_bytes != cef_renderer_bytes:
                   raise SystemExit(
                       f"{zip_name}: conn-cef-helper and conn-cef-renderer must be non-empty and byte-identical pre-sign"
