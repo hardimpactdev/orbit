@@ -26,16 +26,6 @@ impl VmEntry {
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("stopped"))
     }
-
-    /// Whether `vmpal list --json` reported this VM as actively running or transitioning into/out of running.
-    pub(crate) fn is_running(&self) -> bool {
-        self.state.as_deref().is_some_and(|s| {
-            s.eq_ignore_ascii_case("running")
-                || s.eq_ignore_ascii_case("starting")
-                || s.eq_ignore_ascii_case("pausing")
-                || s.eq_ignore_ascii_case("resuming")
-        })
-    }
 }
 
 #[derive(Deserialize)]

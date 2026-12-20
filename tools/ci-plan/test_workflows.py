@@ -3978,8 +3978,11 @@ class WorkflowTests(unittest.TestCase):
                     "CFBundlePackageType": "APPL",
                     "CFBundleShortVersionString": version,
                     "CFBundleSupportedPlatforms": ["iPhoneSimulator"] if mutate == "sim_plist_platform" else ["iPhoneOS"],
+                    "UIDeviceFamily": [1, 2],
                     "OrbitAppCommit": "0" * 40 if mutate == "wrong_commit" else sha,
                 }
+                if mutate == "disallowed_cef_key":
+                    plist_obj["CefRuntimeVersion"] = "1.0"
                 macho = (
                     make_ios_macho(platform=7) if mutate == "sim_macho"
                     else make_ios_macho(platform=1) if mutate == "macos_macho"
@@ -4027,6 +4030,7 @@ class WorkflowTests(unittest.TestCase):
             "wrong_bundle_id",
             "sim_plist_platform",
             "wrong_commit",
+            "disallowed_cef_key",
             "sim_macho",
             "macos_macho",
             "fat_macho",

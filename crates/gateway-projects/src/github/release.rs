@@ -2,7 +2,6 @@ mod assets;
 pub mod baseline;
 pub mod chromium;
 pub mod manifest;
-pub mod polar;
 pub mod signing;
 
 pub use assets::{Binary, Download, Platform};
@@ -13,9 +12,10 @@ pub use chromium::{
     VerifiedChromiumRelease,
 };
 pub use signing::{
-    ArtifactDownloadError, DownloadedArtifactZip, ProductContract, ProductDiscovery,
-    SigningInspection, SigningProduct, SigningSettledWatermarks, SigningVerificationError,
-    SigningWatermark, VerifiedCiSigningInput,
+    ArtifactDownloadError, DownloadedArtifactZip, PolarRevalidation, ProductContract,
+    ProductDiscovery, SigningInspection, SigningProduct, SigningSettledWatermarks,
+    SigningVerificationError, SigningWatermark, VerifiedCiSigningInput,
+    evaluate_commander_ios_revalidation,
 };
 
 use std::collections::{HashMap, HashSet};

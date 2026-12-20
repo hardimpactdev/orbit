@@ -173,9 +173,13 @@ pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 /// outside `vpn.converge`.
 pub const DNS_CONVERGE_CAPABILITY: &str = "dns.converge";
 
+/// The agent accepts CI-built unsigned iOS artifacts over JetStream object storage in
+/// `macos.polar_release` (`phase = "prepare"`).
+pub use polar_release::POLAR_CI_ARTIFACT_CAPABILITY;
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
-pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY];
+pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY];
 
 pub const ROLES: &[&str] = &[
     "gateway",

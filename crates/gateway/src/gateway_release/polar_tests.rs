@@ -1,10 +1,12 @@
+use std::io::Write as _;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
+use data_encoding::HEXLOWER;
 use laravel::Application;
 use orbit_gateway_core::db::{self, Status, idempotency as idb, tools};
 use orbit_gateway_core::macos_signing::hub_caller;
@@ -12,16 +14,20 @@ use orbit_gateway_core::operations;
 use orbit_proto::action;
 use orbit_proto::macos_signing::Sha256Hex;
 use orbit_proto::polar_release::{
-    APPROVED_REPOSITORY, DeliveryStatus, POLAR_HOST, PolarOrder, PolarReceipt, error_code,
+    APPROVED_REPOSITORY, DeliveryStatus, POLAR_CI_ARTIFACT_CAPABILITY, POLAR_HOST, PolarOrder,
+    PolarReceipt, error_code,
 };
+use orbit_proto::state::KnownRoles;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::api::tests::{record_serving, state};
 use crate::bus::{Bus, fake::Agent};
 use crate::gateway_release::automation::{self, Change, change};
-use crate::github::release::polar::{
-    POLAR_WORKFLOW_PATH, PolarDiscovery, PolarInspection, PolarRevalidation, VerifiedPolarRelease,
+use crate::github::release::signing::{
+    ArtifactDownloadError, DownloadedArtifactZip, PolarRevalidation, ProductDiscovery,
+    SIGNING_WORKFLOW_PATH, SigningInspection, SigningProduct, VerifiedCiSigningInput,
 };
 
 const COMMIT_OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -45,26 +51,102 @@ fn fast_backoff() -> PolarBackoff {
     }
 }
 
-fn verified_candidate(commit: &str, run_id: u64, run_attempt: u32) -> VerifiedPolarRelease {
-    VerifiedPolarRelease {
-        repository: APPROVED_REPOSITORY.into(),
-        repository_id: 42,
-        source_commit: commit.into(),
-        workflow_path: POLAR_WORKFLOW_PATH.into(),
-        run_id,
-        run_number: run_id / 10,
-        run_attempt,
-        checks_verdict_job_id: 2001,
-        required_checks_job_id: 2002,
+fn sha256_of(bytes: &[u8]) -> Sha256Hex {
+    Sha256Hex::parse(&HEXLOWER.encode(&Sha256::digest(bytes))).expect("valid sha256")
+}
+
+fn make_inner_ios_zip() -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    writer
+        .start_file("Conn.app/Info.plist", opts)
+        .expect("start plist");
+    writer.write_all(b"<plist/>").expect("write plist");
+    writer.finish().expect("finish inner zip").into_inner()
+}
+
+fn make_outer_ios_zip(inner_name: &str, inner_bytes: &[u8]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+    writer.start_file(inner_name, opts).expect("start inner");
+    writer.write_all(inner_bytes).expect("write inner");
+    writer.finish().expect("finish outer zip").into_inner()
+}
+
+fn write_downloaded_outer_zip(outer_bytes: &[u8]) -> DownloadedArtifactZip {
+    let mut file = tempfile::NamedTempFile::new().expect("temp outer zip");
+    file.write_all(outer_bytes).expect("write outer zip");
+    file.flush().expect("flush outer zip");
+    DownloadedArtifactZip {
+        file,
+        bytes: outer_bytes.len() as u64,
+        sha256: sha256_of(outer_bytes),
     }
 }
 
-fn inspection_for(commits: &[&str], candidate: VerifiedPolarRelease) -> PolarInspection {
-    PolarInspection {
+fn default_outer_ios_zip() -> Vec<u8> {
+    make_outer_ios_zip("conn-0.1.0-ios-arm64-unsigned.zip", &make_inner_ios_zip())
+}
+
+fn verified_candidate(commit: &str, run_id: u64, run_attempt: u32) -> VerifiedCiSigningInput {
+    let outer = default_outer_ios_zip();
+    let now = Utc::now();
+    VerifiedCiSigningInput {
+        product: SigningProduct::CommanderIos,
+        repository: APPROVED_REPOSITORY.into(),
+        repository_id: 42,
+        source_commit: commit.into(),
+        workflow_path: SIGNING_WORKFLOW_PATH.into(),
+        run_id: run_id as i64,
+        run_number: (run_id / 10) as i64,
+        run_attempt,
+        producer_job_id: 1001,
+        producer_job_name: "Apple signing inputs / Build iOS unsigned (ios-arm64)".into(),
+        attest_job_id: 1002,
+        attest_job_name: "Apple signing inputs / Attest iOS unsigned provenance".into(),
+        verify_job_id: 1003,
+        verify_job_name: "Apple signing inputs / Verify iOS unsigned provenance".into(),
+        checks_verdict_job_id: 2001,
+        required_checks_job_id: 2002,
+        artifact_id: 4000 + run_id as i64,
+        artifact_name: format!("apple-signing-verified-commander-ios-arm64-{run_id}-{run_attempt}"),
+        artifact_size_bytes: outer.len() as u64,
+        artifact_digest_sha256: sha256_of(&outer),
+        artifact_created_at: now - TimeDelta::seconds(30),
+        artifact_updated_at: now - TimeDelta::seconds(29),
+    }
+}
+
+fn inspection_for(commits: &[&str], candidate: VerifiedCiSigningInput) -> SigningInspection {
+    SigningInspection {
         branch_head: commits[0].into(),
         main_commits: commits.iter().map(|s| (*s).to_owned()).collect(),
-        discovery: PolarDiscovery::Candidate(candidate),
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
+        orbit_app: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::Candidate(candidate),
     }
+}
+
+fn eligible_revalidation(
+    inspection: &SigningInspection,
+    candidate: &VerifiedCiSigningInput,
+) -> PolarRevalidation {
+    PolarRevalidation::Eligible {
+        inspection: Box::new(inspection.clone()),
+        candidate: Box::new(candidate.clone()),
+    }
+}
+
+fn set_nick_capabilities(gateway: &AppState, capabilities: Vec<String>) {
+    gateway.node_states.record_known_roles(
+        POLAR_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities,
+        },
+    );
 }
 
 async fn setup_nick(
@@ -121,6 +203,7 @@ async fn setup_nick(
         hb.seal_key = seal_key;
         hb.runtime_version = running_sha.map(str::to_owned);
         gateway.presence.test_put(hb, now);
+        set_nick_capabilities(gateway, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
     }
 }
 
@@ -222,6 +305,8 @@ async fn happy_path_prepare_and_deliver_binds_idempotency_and_replays_without_re
     .expect("store key");
 
     let insp = inspection.clone();
+    let cand = candidate.clone();
+    let outer = default_outer_ios_zip();
     let finished = operations::run_and_wait(&gateway, op.clone(), move |state| {
         run_polar_operation(
             state,
@@ -229,9 +314,14 @@ async fn happy_path_prepare_and_deliver_binds_idempotency_and_replays_without_re
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let insp = insp.clone();
-                async move { Ok(PolarRevalidation::Eligible(insp)) }
+                let cand = cand.clone();
+                async move { Ok(eligible_revalidation(&insp, &cand)) }
+            },
+            move |_| {
+                let outer = outer.clone();
+                async move { Ok(write_downloaded_outer_zip(&outer)) }
             },
         )
     })
@@ -364,6 +454,8 @@ async fn revalidation_before_deliver_aborts_superseded_commit_without_installing
 
     let reval_calls = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&reval_calls);
+    let cand_old = candidate_old.clone();
+    let outer = default_outer_ios_zip();
     let finished = operations::run_and_wait(&gateway, op.clone(), move |state| {
         run_polar_operation(
             state,
@@ -371,22 +463,27 @@ async fn revalidation_before_deliver_aborts_superseded_commit_without_installing
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let n = calls.fetch_add(1, Ordering::SeqCst);
                 let insp_old = insp_old.clone();
+                let cand_old = cand_old.clone();
                 let insp_new = insp_new.clone();
                 async move {
                     if n == 0 {
                         // Eligible before prepare.
-                        Ok(PolarRevalidation::Eligible(insp_old))
+                        Ok(eligible_revalidation(&insp_old, &cand_old))
                     } else {
                         // Newer verified Polar commit landed before deliver!
                         Ok(PolarRevalidation::Superseded {
                             newer_commit: COMMIT_NEW.into(),
-                            inspection: insp_new,
+                            inspection: Box::new(insp_new),
                         })
                     }
                 }
+            },
+            move |_| {
+                let outer = outer.clone();
+                async move { Ok(write_downloaded_outer_zip(&outer)) }
             },
         )
     })
@@ -485,6 +582,7 @@ async fn transient_errors_advance_fresh_steps_release_locks_and_catch_up_when_ni
         tokio::time::sleep(Duration::from_millis(25)).await;
         // Lock MUST be released while nick is offline.
         assert!(!gw_wake.locks.held(&polar_lock_key()));
+        set_nick_capabilities(&gw_wake, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
         let mut hb = orbit_gateway_core::presence::test_beat(POLAR_HOST);
         hb.seal_key = seal_key;
         hb.runtime_version = Some(AGENT_FRESH.into());
@@ -493,6 +591,8 @@ async fn transient_errors_advance_fresh_steps_release_locks_and_catch_up_when_ni
 
     let saw_transient_steps = Arc::new(AtomicBool::new(false));
     let saw_steps_flag = Arc::clone(&saw_transient_steps);
+    let cand = candidate.clone();
+    let outer = default_outer_ios_zip();
     let finished = operations::run_and_wait(&gateway, op, move |state| {
         run_polar_operation(
             state,
@@ -500,8 +600,9 @@ async fn transient_errors_advance_fresh_steps_release_locks_and_catch_up_when_ni
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let insp = inspection.clone();
+                let cand = cand.clone();
                 let saw_steps = Arc::clone(&saw_steps_flag);
                 async move {
                     if db::operation_step(op_id, "prepare-settled-transient-0")
@@ -515,8 +616,12 @@ async fn transient_errors_advance_fresh_steps_release_locks_and_catch_up_when_ni
                     {
                         saw_steps.store(true, Ordering::SeqCst);
                     }
-                    Ok(PolarRevalidation::Eligible(insp))
+                    Ok(eligible_revalidation(&insp, &cand))
                 }
+            },
+            move |_| {
+                let outer = outer.clone();
+                async move { Ok(write_downloaded_outer_zip(&outer)) }
             },
         )
     })
@@ -628,6 +733,7 @@ async fn restart_recovery_reuses_prepared_step_and_uncertain_replay_keeps_stable
     );
 
     let op_id = op.id;
+    let cand = candidate.clone();
     let finished = operations::run_and_wait(&gateway, op, move |state| {
         run_polar_operation(
             state,
@@ -635,10 +741,12 @@ async fn restart_recovery_reuses_prepared_step_and_uncertain_replay_keeps_stable
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let insp = inspection.clone();
-                async move { Ok(PolarRevalidation::Eligible(insp)) }
+                let cand = cand.clone();
+                async move { Ok(eligible_revalidation(&insp, &cand)) }
             },
+            |_| async { panic!("download must not run when prepared step already exists") },
         )
     })
     .await
@@ -708,6 +816,8 @@ async fn permanent_failure_never_retries_and_never_pauses_automation(app: Applic
 
     let op_id = op.id;
     let insp = inspection.clone();
+    let cand = candidate.clone();
+    let outer = default_outer_ios_zip();
     let finished = operations::run_and_wait(&gateway, op, move |state| {
         run_polar_operation(
             state,
@@ -715,9 +825,14 @@ async fn permanent_failure_never_retries_and_never_pauses_automation(app: Applic
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let insp = insp.clone();
-                async move { Ok(PolarRevalidation::Eligible(insp)) }
+                let cand = cand.clone();
+                async move { Ok(eligible_revalidation(&insp, &cand)) }
+            },
+            move |_| {
+                let outer = outer.clone();
+                async move { Ok(write_downloaded_outer_zip(&outer)) }
             },
         )
     })
@@ -814,6 +929,7 @@ async fn uncertain_timeout_replays_exact_same_stable_order_id_without_advancing_
     let agent_release = Arc::clone(&agent);
     let reval_count = Arc::new(AtomicUsize::new(0));
     let reval_counter = Arc::clone(&reval_count);
+    let cand = candidate.clone();
     let finished = operations::run_and_wait(&gateway, op, move |state| {
         run_polar_operation(
             state,
@@ -821,7 +937,7 @@ async fn uncertain_timeout_replays_exact_same_stable_order_id_without_advancing_
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let n = reval_counter.fetch_add(1, Ordering::SeqCst);
                 if n >= 1 {
                     // After the 1st uncertain timeout, release hold so the replay receives the
@@ -829,8 +945,10 @@ async fn uncertain_timeout_replays_exact_same_stable_order_id_without_advancing_
                     agent_release.hold(false);
                 }
                 let insp = inspection.clone();
-                async move { Ok(PolarRevalidation::Eligible(insp)) }
+                let cand = cand.clone();
+                async move { Ok(eligible_revalidation(&insp, &cand)) }
             },
+            |_| async { panic!("download must not run when prepared step already exists") },
         )
     })
     .await
@@ -905,6 +1023,8 @@ async fn malformed_receipt_with_app_launched_true_fails_permanently(app: Applica
     .expect("record");
 
     let op_id = op.id;
+    let cand = candidate.clone();
+    let outer = default_outer_ios_zip();
     let finished = operations::run_and_wait(&gateway, op, move |state| {
         run_polar_operation(
             state,
@@ -912,9 +1032,14 @@ async fn malformed_receipt_with_app_launched_true_fails_permanently(app: Applica
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let insp = inspection.clone();
-                async move { Ok(PolarRevalidation::Eligible(insp)) }
+                let cand = cand.clone();
+                async move { Ok(eligible_revalidation(&insp, &cand)) }
+            },
+            move |_| {
+                let outer = outer.clone();
+                async move { Ok(write_downloaded_outer_zip(&outer)) }
             },
         )
     })
@@ -1018,6 +1143,8 @@ async fn active_phase_blocks_nick_fleet_overlap_allows_unrelated_work_and_releas
     let saw_released_between_attempts = Arc::new(AtomicBool::new(false));
     let saw_released = Arc::clone(&saw_released_between_attempts);
 
+    let cand = candidate.clone();
+    let outer = default_outer_ios_zip();
     let finished = operations::run_and_wait(&gateway, op, move |state| {
         run_polar_operation(
             state,
@@ -1025,7 +1152,7 @@ async fn active_phase_blocks_nick_fleet_overlap_allows_unrelated_work_and_releas
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let n = rc.fetch_add(1, Ordering::SeqCst);
                 if n >= 1 {
                     // Between retry attempts and between prepare -> deliver, BOTH locks must be
@@ -1037,7 +1164,12 @@ async fn active_phase_blocks_nick_fleet_overlap_allows_unrelated_work_and_releas
                     saw_released.store(true, Ordering::SeqCst);
                 }
                 let insp = inspection.clone();
-                async move { Ok(PolarRevalidation::Eligible(insp)) }
+                let cand = cand.clone();
+                async move { Ok(eligible_revalidation(&insp, &cand)) }
+            },
+            move |_| {
+                let outer = outer.clone();
+                async move { Ok(write_downloaded_outer_zip(&outer)) }
             },
         )
     })
@@ -1101,6 +1233,8 @@ async fn agent_interrupted_prepare_advances_to_next_settled_step_and_succeeds(ap
     .expect("record");
 
     let op_id = op.id;
+    let cand = candidate.clone();
+    let outer = default_outer_ios_zip();
     let finished = operations::run_and_wait(&gateway, op, move |state| {
         run_polar_operation(
             state,
@@ -1108,9 +1242,14 @@ async fn agent_interrupted_prepare_advances_to_next_settled_step_and_succeeds(ap
             input,
             fast_backoff(),
             || async { Ok(true) },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let insp = inspection.clone();
-                async move { Ok(PolarRevalidation::Eligible(insp)) }
+                let cand = cand.clone();
+                async move { Ok(eligible_revalidation(&insp, &cand)) }
+            },
+            move |_| {
+                let outer = outer.clone();
+                async move { Ok(write_downloaded_outer_zip(&outer)) }
             },
         )
     })
@@ -1263,6 +1402,7 @@ async fn agent_interrupted_deliver_recovers_via_worker_ledger_and_refuses_ambigu
         .expect("put prepared");
 
         let op_id = op.id;
+        let cand = candidate.clone();
         let finished = operations::run_and_wait(&gateway, op, move |state| {
             run_polar_operation(
                 state,
@@ -1270,10 +1410,12 @@ async fn agent_interrupted_deliver_recovers_via_worker_ledger_and_refuses_ambigu
                 input,
                 fast_backoff(),
                 || async { Ok(true) },
-                move |_, _, _| {
+                move |_, _, _, _| {
                     let insp = inspection.clone();
-                    async move { Ok(PolarRevalidation::Eligible(insp)) }
+                    let cand = cand.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
                 },
+                |_| async { panic!("download must not run when prepared step already exists") },
             )
         })
         .await
@@ -1853,6 +1995,7 @@ async fn rebind_nick_agent(gateway: &AppState, agent: &Agent, running_sha: Optio
     hb.seal_key = seal_key;
     hb.runtime_version = running_sha.map(str::to_owned);
     gateway.presence.test_put(hb, Utc::now());
+    set_nick_capabilities(gateway, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1926,6 +2069,8 @@ async fn polar_wake_during_unavailable_backoff_does_not_dispatch_early(app: Appl
         };
 
         let gw = gateway.clone();
+        let cand = candidate.clone();
+        let outer = default_outer_ios_zip();
         let handle = laravel::task::spawn(async move {
             operations::run_and_wait(&gw, op, move |state| async move {
                 run_polar_operation_with_wake(
@@ -1935,12 +2080,17 @@ async fn polar_wake_during_unavailable_backoff_does_not_dispatch_early(app: Appl
                     backoff,
                     &wake_job,
                     || async { Ok(true) },
-                    move |_, _, _| {
+                    move |_, _, _, _| {
                         if prep_for_reval.load(Ordering::SeqCst) >= 1 {
                             reval_notify.notify_one();
                         }
                         let insp = inspection.clone();
-                        async move { Ok(PolarRevalidation::Eligible(insp)) }
+                        let cand = cand.clone();
+                        async move { Ok(eligible_revalidation(&insp, &cand)) }
+                    },
+                    move |_| {
+                        let outer = outer.clone();
+                        async move { Ok(write_downloaded_outer_zip(&outer)) }
                     },
                 )
                 .await
@@ -2037,6 +2187,8 @@ async fn polar_wake_during_unavailable_backoff_does_not_dispatch_early(app: Appl
         };
 
         let gw = gateway.clone();
+        let cand = candidate.clone();
+        let outer = default_outer_ios_zip();
         let handle = laravel::task::spawn(async move {
             operations::run_and_wait(&gw, op, move |state| async move {
                 run_polar_operation_with_wake(
@@ -2046,9 +2198,14 @@ async fn polar_wake_during_unavailable_backoff_does_not_dispatch_early(app: Appl
                     backoff,
                     &wake_job,
                     || async { Ok(true) },
-                    move |_, _, _| {
+                    move |_, _, _, _| {
                         let insp = inspection.clone();
-                        async move { Ok(PolarRevalidation::Eligible(insp)) }
+                        let cand = cand.clone();
+                        async move { Ok(eligible_revalidation(&insp, &cand)) }
+                    },
+                    move |_| {
+                        let outer = outer.clone();
+                        async move { Ok(write_downloaded_outer_zip(&outer)) }
                     },
                 )
                 .await
@@ -2142,6 +2299,8 @@ async fn supersession_and_cancellation_still_exit_promptly_during_backoff(app: A
         let prep_for_reval = Arc::clone(&prep_calls);
 
         let gw = gateway.clone();
+        let cand_old = candidate_old.clone();
+        let outer = default_outer_ios_zip();
         let handle = laravel::task::spawn(async move {
             operations::run_and_wait(&gw, op, move |state| async move {
                 run_polar_operation_with_wake(
@@ -2151,23 +2310,28 @@ async fn supersession_and_cancellation_still_exit_promptly_during_backoff(app: A
                     backoff,
                     &wake_job,
                     || async { Ok(true) },
-                    move |_, _, _| {
+                    move |_, _, _, _| {
                         let is_superseded = superseded_flag.load(Ordering::SeqCst);
                         if prep_for_reval.load(Ordering::SeqCst) >= 1 && !is_superseded {
                             reval_notify.notify_one();
                         }
                         let insp_old = insp_old.clone();
+                        let cand_old = cand_old.clone();
                         let insp_new = insp_new.clone();
                         async move {
                             if is_superseded {
                                 Ok(PolarRevalidation::Superseded {
                                     newer_commit: COMMIT_NEW.into(),
-                                    inspection: insp_new,
+                                    inspection: Box::new(insp_new),
                                 })
                             } else {
-                                Ok(PolarRevalidation::Eligible(insp_old))
+                                Ok(eligible_revalidation(&insp_old, &cand_old))
                             }
                         }
+                    },
+                    move |_| {
+                        let outer = outer.clone();
+                        async move { Ok(write_downloaded_outer_zip(&outer)) }
                     },
                 )
                 .await
@@ -2238,6 +2402,8 @@ async fn supersession_and_cancellation_still_exit_promptly_during_backoff(app: A
         let prep_for_reval = Arc::clone(&prep_calls);
 
         let gw = gateway.clone();
+        let cand = candidate.clone();
+        let outer = default_outer_ios_zip();
         let handle = laravel::task::spawn(async move {
             operations::run_and_wait(&gw, op, move |state| async move {
                 run_polar_operation_with_wake(
@@ -2247,12 +2413,17 @@ async fn supersession_and_cancellation_still_exit_promptly_during_backoff(app: A
                     backoff,
                     &wake_job,
                     || async { Ok(true) },
-                    move |_, _, _| {
+                    move |_, _, _, _| {
                         if prep_for_reval.load(Ordering::SeqCst) >= 1 {
                             reval_notify.notify_one();
                         }
                         let insp = inspection.clone();
-                        async move { Ok(PolarRevalidation::Eligible(insp)) }
+                        let cand = cand.clone();
+                        async move { Ok(eligible_revalidation(&insp, &cand)) }
+                    },
+                    move |_| {
+                        let outer = outer.clone();
+                        async move { Ok(write_downloaded_outer_zip(&outer)) }
                     },
                 )
                 .await
@@ -2278,5 +2449,392 @@ async fn supersession_and_cancellation_still_exit_promptly_during_backoff(app: A
             elapsed < Duration::from_secs(10),
             "cancellation must exit promptly during backoff; elapsed={elapsed:?}"
         );
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn missing_ci_artifact_capability_blocks_dispatch_until_nick_advertises_it(app: Application) {
+    record_serving().await;
+    let agent = Agent::new(|_, _| panic!("must not dispatch when capability is absent"));
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    set_nick_capabilities(&gateway, Vec::new());
+    let readiness = check_polar_host_ready(&gateway, Some(AGENT_FRESH))
+        .await
+        .expect("readiness");
+    match readiness {
+        PolarHostReadiness::AgentOutdated(msg) => {
+            assert!(
+                msg.contains(POLAR_CI_ARTIFACT_CAPABILITY),
+                "expected capability name in readiness message, got {msg:?}"
+            );
+        }
+        other => panic!("expected AgentOutdated when capability missing, got {other:?}"),
+    }
+
+    set_nick_capabilities(&gateway, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
+    let ready = check_polar_host_ready(&gateway, Some(AGENT_FRESH))
+        .await
+        .expect("readiness");
+    assert_eq!(ready, PolarHostReadiness::Ready);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn prepare_stages_extracted_ios_zip_in_nick_bucket_and_cleans_up_on_success_and_failure(
+    app: Application,
+) {
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    let inner_bytes = make_inner_ios_zip();
+    let inner_sha = sha256_of(&inner_bytes);
+    let outer_bytes = make_outer_ios_zip("conn-0.1.0-ios-arm64-unsigned.zip", &inner_bytes);
+
+    // 1. Success path: object is present in <prefix>-in-nick during prepare and deleted afterward.
+    {
+        let base_gateway = (*state(&app).await).clone();
+        let in_bucket = orbit_proto::object::in_bucket(&base_gateway.subject_prefix, POLAR_HOST);
+        let expected_inner = inner_bytes.clone();
+        let expected_sha = inner_sha.clone();
+        let saw_staged = Arc::new(AtomicBool::new(false));
+        let saw_staged_clone = Arc::clone(&saw_staged);
+        let agent_slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::default();
+        let agent_slot_cb = Arc::clone(&agent_slot);
+
+        let agent = Agent::new(move |_kind, params| {
+            let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+            match &order {
+                PolarOrder::Prepare {
+                    ci_artifact_id,
+                    input,
+                    ..
+                } => {
+                    assert_eq!(*ci_artifact_id, 4950);
+                    assert_eq!(input.sha256, expected_sha);
+                    assert_eq!(input.bytes, expected_inner.len() as u64);
+                    let guard = agent_slot_cb.lock().expect("lock");
+                    let a = guard.as_ref().expect("agent stored");
+                    let staged = a
+                        .get_object(&in_bucket, input.object.as_str())
+                        .expect("staged inner zip must exist in nick in-bucket during prepare");
+                    assert_eq!(staged, expected_inner);
+                    saw_staged_clone.store(true, Ordering::SeqCst);
+                    Ok(ok_prepare_receipt(&order, "170"))
+                }
+                PolarOrder::Deliver { .. } => {
+                    Ok(ok_deliver_receipt(&order, "170", DeliveryStatus::Installed))
+                }
+            }
+        });
+        *agent_slot.lock().expect("lock") = Some(Arc::clone(&agent));
+
+        let mut gateway = base_gateway;
+        gateway.bus = Arc::new(
+            Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+        );
+        setup_nick(
+            &gateway,
+            &agent,
+            true,
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+        )
+        .await;
+
+        let candidate = verified_candidate(COMMIT_NEW, 950, 1);
+        let inspection = inspection_for(&[COMMIT_NEW], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+
+        let op_id = op.id;
+        let outer = outer_bytes.clone();
+        let finished = operations::run_and_wait(&gateway, op, move |state| {
+            run_polar_operation(
+                state,
+                op_id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_, _, _, _| {
+                    let insp = inspection.clone();
+                    let cand = candidate.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
+                },
+                move |_| {
+                    let outer = outer.clone();
+                    async move { Ok(write_downloaded_outer_zip(&outer)) }
+                },
+            )
+        })
+        .await
+        .expect("join");
+
+        assert_eq!(finished.status, Status::Succeeded, "{finished:?}");
+        assert!(saw_staged.load(Ordering::SeqCst));
+        assert_eq!(
+            agent.stored_object_count(),
+            0,
+            "staged object must be deleted from nick in-bucket after prepare succeeds"
+        );
+    }
+
+    // 2. Failure path: object is still deleted from <prefix>-in-nick when prepare fails.
+    {
+        let agent = Agent::new(move |_kind, params| {
+            let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+            match &order {
+                PolarOrder::Prepare { .. } => Err(JobError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "simulated prepare failure",
+                )),
+                PolarOrder::Deliver { .. } => panic!("deliver must not run"),
+            }
+        });
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        rebind_nick_agent(&gateway, &agent, Some(AGENT_FRESH)).await;
+
+        let candidate = verified_candidate(COMMIT_OLD, 951, 1);
+        let inspection = inspection_for(&[COMMIT_OLD], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+
+        let op_id = op.id;
+        let outer = outer_bytes.clone();
+        let finished = operations::run_and_wait(&gateway, op, move |state| {
+            run_polar_operation(
+                state,
+                op_id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_, _, _, _| {
+                    let insp = inspection.clone();
+                    let cand = candidate.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
+                },
+                move |_| {
+                    let outer = outer.clone();
+                    async move { Ok(write_downloaded_outer_zip(&outer)) }
+                },
+            )
+        })
+        .await
+        .expect("join");
+
+        assert_eq!(finished.status, Status::Failed);
+        assert_eq!(
+            finished.error_code.as_deref(),
+            Some(error_code::POLICY_VIOLATION)
+        );
+        assert_eq!(
+            agent.stored_object_count(),
+            0,
+            "staged object must be deleted from nick in-bucket even when prepare fails"
+        );
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn artifact_download_integrity_and_bad_outer_zip_fail_closed_while_unavailable_retries(
+    app: Application,
+) {
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    // 1. ArtifactDownloadError::Integrity fails closed with zero orders dispatched.
+    {
+        let agent = Agent::new(|_, _| panic!("must not dispatch on download integrity failure"));
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        setup_nick(
+            &gateway,
+            &agent,
+            true,
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+        )
+        .await;
+
+        let candidate = verified_candidate(COMMIT_OLD, 960, 1);
+        let inspection = inspection_for(&[COMMIT_OLD], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+
+        let op_id = op.id;
+        let finished = operations::run_and_wait(&gateway, op, move |state| {
+            run_polar_operation(
+                state,
+                op_id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_, _, _, _| {
+                    let insp = inspection.clone();
+                    let cand = candidate.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
+                },
+                |_| async {
+                    Err(ArtifactDownloadError::Integrity {
+                        code: "signing.artifact_digest_mismatch",
+                        message: "outer ZIP sha256 mismatch".into(),
+                    })
+                },
+            )
+        })
+        .await
+        .expect("join");
+
+        assert_eq!(finished.status, Status::Failed);
+        assert_eq!(
+            finished.error_code.as_deref(),
+            Some(error_code::EVIDENCE_INVALID)
+        );
+        assert!(agent.wire_orders().is_empty());
+    }
+
+    // 2. Outer ZIP with unexpected inner filename fails closed with zero orders dispatched.
+    {
+        let agent = Agent::new(|_, _| panic!("must not dispatch on invalid outer ZIP"));
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        rebind_nick_agent(&gateway, &agent, Some(AGENT_FRESH)).await;
+
+        let candidate = verified_candidate(COMMIT_OLD, 961, 1);
+        let inspection = inspection_for(&[COMMIT_OLD], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+
+        let bad_outer = make_outer_ios_zip("wrong-name.zip", &make_inner_ios_zip());
+        let op_id = op.id;
+        let finished = operations::run_and_wait(&gateway, op, move |state| {
+            run_polar_operation(
+                state,
+                op_id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_, _, _, _| {
+                    let insp = inspection.clone();
+                    let cand = candidate.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
+                },
+                move |_| {
+                    let bad_outer = bad_outer.clone();
+                    async move { Ok(write_downloaded_outer_zip(&bad_outer)) }
+                },
+            )
+        })
+        .await
+        .expect("join");
+
+        assert_eq!(finished.status, Status::Failed);
+        assert_eq!(
+            finished.error_code.as_deref(),
+            Some(error_code::EVIDENCE_INVALID)
+        );
+        assert!(agent.wire_orders().is_empty());
+    }
+
+    // 3. ArtifactDownloadError::Unavailable retries after backoff and completes delivery.
+    {
+        let agent = Agent::new(move |_kind, params| {
+            let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+            match &order {
+                PolarOrder::Prepare { .. } => Ok(ok_prepare_receipt(&order, "171")),
+                PolarOrder::Deliver { .. } => {
+                    Ok(ok_deliver_receipt(&order, "171", DeliveryStatus::Installed))
+                }
+            }
+        });
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        rebind_nick_agent(&gateway, &agent, Some(AGENT_FRESH)).await;
+
+        let candidate = verified_candidate(COMMIT_NEW, 962, 1);
+        let inspection = inspection_for(&[COMMIT_NEW], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+
+        let dl_calls = Arc::new(AtomicUsize::new(0));
+        let dl_calls_cb = Arc::clone(&dl_calls);
+        let valid_outer = default_outer_ios_zip();
+        let op_id = op.id;
+        let finished = operations::run_and_wait(&gateway, op, move |state| {
+            run_polar_operation(
+                state,
+                op_id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_, _, _, _| {
+                    let insp = inspection.clone();
+                    let cand = candidate.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
+                },
+                move |_| {
+                    let n = dl_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    let valid_outer = valid_outer.clone();
+                    async move {
+                        if n == 0 {
+                            Err(ArtifactDownloadError::Unavailable(
+                                "GitHub Actions artifact redirect 503".into(),
+                            ))
+                        } else {
+                            Ok(write_downloaded_outer_zip(&valid_outer))
+                        }
+                    }
+                },
+            )
+        })
+        .await
+        .expect("join");
+
+        assert_eq!(finished.status, Status::Succeeded, "{finished:?}");
+        assert_eq!(dl_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(agent.wire_orders().len(), 2);
+        assert_eq!(agent.stored_object_count(), 0);
     }
 }
