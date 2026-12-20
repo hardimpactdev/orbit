@@ -161,7 +161,7 @@ ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LIN
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
-    ("conn-ios-checks.yml", "apple"): ORBIT_NICK_RUNS_ON,
+    ("conn-ios-checks.yml", "apple"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-orbit"): ORBIT_NICK_RUNS_ON,
@@ -1030,7 +1030,7 @@ class WorkflowTests(unittest.TestCase):
         job_specs = (
             ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
-            ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
+            ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-orbit", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
