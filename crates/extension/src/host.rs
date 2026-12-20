@@ -220,6 +220,10 @@ pub struct InstanceFacts {
     pub power: String,
     /// Whether a lifecycle Operation (a sleep, a wake, a deploy) holds it now, so its power may be about to change.
     pub busy: bool,
+    /// The commit its checkout started from, once the node reported it.
+    pub starting_commit: Option<String>,
+    /// The `VMPal` template a macOS VM Instance was cloned from, if it runs in one.
+    pub vm_template: Option<String>,
 }
 
 /// The Conn conversation and run that accepted an Orbit agent prompt.

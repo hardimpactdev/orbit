@@ -18,7 +18,8 @@
 //! queue of a requested start selects `todo` tasks only, so a Gateway restart leaves the pending start to the brief
 //! review and credential binding that move the task to `todo`. Its readiness is recomputed from the stored brief like any other
 //! backlog task's, so an incomplete draft is accepted and shows why it is not ready. Recording `base_ref` and
-//! `base_commit` stores provenance only: the task instance's checkout is pinned elsewhere.
+//! `base_commit` pins no checkout: the task's copy starts from its Project's default seed, and the start rechecks the
+//! commit it actually started from against them before the first turn ([`crate::lifecycle`]).
 //!
 //! Without any of these fields, `task:create` behaves as it always has.
 
@@ -440,6 +441,32 @@ pub(crate) async fn start(task: i64) -> Result<bool, Refusal> {
     // The automatic brief review takes the requested start on from here once this commits.
     crate::brief_review::auto::trigger_after_commit(task).await?;
     Ok(true)
+}
+
+/// The base a draft's brief was previewed against, as the start's base recheck reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PreviewedBase {
+    pub repo: Option<String>,
+    pub base_ref: Option<String>,
+    pub base_commit: Option<String>,
+}
+
+/// The previewed base of task `task`'s draft, or `None` for a task saved without provenance.
+pub(crate) async fn previewed_base(task: i64) -> Result<Option<PreviewedBase>, Refusal> {
+    let Some(row) =
+        sql("SELECT repo, base_ref, base_commit FROM task_provenance WHERE task_id = ?1")?
+            .bind(task)
+            .select_one()
+            .await
+            .map_err(store::Error::from)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PreviewedBase {
+        repo: row.try_get(0).map_err(store::Error::from)?,
+        base_ref: row.try_get(1).map_err(store::Error::from)?,
+        base_commit: row.try_get(2).map_err(store::Error::from)?,
+    }))
 }
 
 /// Whether a view shows the private source link: only to a caller with Gateway access.

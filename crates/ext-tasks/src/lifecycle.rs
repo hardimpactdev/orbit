@@ -1190,7 +1190,20 @@ async fn provision(
         })
         .await?;
         admitted.signal();
-        return ready(host, id, instance, &start, policy, &required, attempt).await;
+        return ready(
+            host,
+            id,
+            ActiveCopy {
+                instance,
+                runner: runner.as_ref(),
+            },
+            &start,
+            policy,
+            &required,
+            attempt,
+            owner,
+        )
+        .await;
     }
     let name = binding.name;
     // A macOS runner holds one of its host's VM slots from here until its VM is gone, or waits in the host's queue.
@@ -1339,28 +1352,254 @@ async fn provision(
         }
         return Err(failed(finished));
     }
-    ready(host, id, instance, &start, policy, &required, attempt).await
+    ready(
+        host,
+        id,
+        ActiveCopy {
+            instance,
+            runner: runner.as_ref(),
+        },
+        &start,
+        policy,
+        &required,
+        attempt,
+        owner,
+    )
+    .await
 }
 
-/// Applies the start's policy to the task's ready copy and binds it ([`bind`]), while `attempt` still owns the start.
+/// A task's active, unbound copy and the macOS runner its start asked for, if any.
+#[derive(Debug, Clone, Copy)]
+struct ActiveCopy<'a> {
+    instance: i64,
+    runner: Option<&'a runner::Runner>,
+}
+
+/// Rechecks the base of the task's active copy ([`recheck`]), applies the start's policy to it and binds it ([`bind`]),
+/// while `attempt` still owns the start. A fresh clone, a recovered Linux copy and a replayed clone all end here.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the copy, its start policy and the owning attempt are each needed to bind it"
+)]
 async fn ready(
     host: &Arc<dyn Host>,
     id: i64,
-    instance: i64,
+    copy: ActiveCopy<'_>,
     start: &Start,
     policy: Option<TaskPolicy>,
     required: &[String],
     attempt: store::Attempt,
+    owner: &mut Owner,
 ) -> HostResult<Provisioned> {
     let policy = match policy {
         Some(policy) => policy,
         None => start.policy(required)?,
     };
+    let base = recheck(host, id, copy, &attempt, owner).await?;
     still_owns(id, &attempt).await?;
-    policy.apply(&**host, instance).await?;
-    bind(id, instance, &start.origin_text(), &attempt).await?;
+    policy.apply(&**host, copy.instance).await?;
+    bind_base(id, copy.instance, &start.origin_text(), &attempt, &base).await?;
     crate::relay::changed(&**host).await;
-    Ok(Provisioned::Instance(instance, attempt))
+    Ok(Provisioned::Instance(copy.instance, attempt))
+}
+
+/// A task's copy that cannot run the task's first turn: a Linux copy of a previewed draft whose starting commit is
+/// unknown, or a macOS VM on another node or template than the task's runner. The start removes the copy, gives its
+/// reservation and any VM slot back, and flags the task.
+pub(crate) const BASE_INCOMPATIBLE: &str = "tasks.base_incompatible";
+
+/// What the task's copy actually started from, recorded when it is bound, and the note the first turn carries when it
+/// is not the base its draft was previewed against.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ActualBase {
+    pub commit: Option<String>,
+    pub vm_template: Option<String>,
+    pub note: Option<String>,
+}
+
+/// A full 40-character commit SHA, lower-cased.
+fn full_commit(text: &str) -> Option<String> {
+    (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| text.to_ascii_lowercase())
+}
+
+/// The base recheck's decision for copy `copy` of a task with macOS runner `runner`, if any, whose draft was
+/// previewed against `previewed`, in a Project whose default branch is `default_branch`. `recorded` is the commit an
+/// earlier attempt already recorded for this reservation.
+///
+/// - A macOS VM must run on the runner's node from the runner's template, whatever the draft says.
+/// - A Linux copy of a draft with a previewed commit must report the commit it started from.
+/// - A copy that started elsewhere than the previewed base still runs: its first turn says so. `base_ref` is compared
+///   with the Project's default branch, which the copy's seed follows, never with the copy's own task branch.
+/// - A task without provenance records what its copy reported, and is never refused for a missing commit.
+fn assess(
+    runner: Option<&runner::Runner>,
+    previewed: Option<&crate::brief::draft::PreviewedBase>,
+    default_branch: Option<&str>,
+    copy: &orbit_extension::InstanceFacts,
+    recorded: Option<&str>,
+) -> Result<ActualBase, Refusal> {
+    let vm_template = match runner {
+        Some(runner) => {
+            if copy.node != runner.node
+                || copy.vm_template.as_deref() != Some(runner.vm_template.as_str())
+            {
+                return Err(Refusal::conflict(
+                    BASE_INCOMPATIBLE,
+                    format!(
+                        "The task's VM runs template {} on node {}, not the task runner's template {} on node {}; the start removed it and ran no turn.",
+                        copy.vm_template.as_deref().unwrap_or("(unknown)"),
+                        copy.node,
+                        runner.vm_template,
+                        runner.node,
+                    ),
+                ));
+            }
+            Some(runner.vm_template.clone())
+        }
+        None => None,
+    };
+    let commit = copy
+        .starting_commit
+        .as_deref()
+        .and_then(full_commit)
+        .or_else(|| recorded.and_then(full_commit));
+    let previewed_commit = previewed.and_then(|base| base.base_commit.as_deref());
+    if runner.is_none()
+        && let Some(previewed_commit) = previewed_commit
+        && commit.is_none()
+    {
+        return Err(Refusal::conflict(
+            BASE_INCOMPATIBLE,
+            format!(
+                "The task's draft was previewed against commit {previewed_commit}, but its copy reported no starting commit to recheck it against; the start removed the copy and ran no turn."
+            ),
+        ));
+    }
+    let note = match (previewed, commit.as_deref()) {
+        (Some(previewed), Some(actual)) => drift_note(previewed, default_branch, actual),
+        _ => None,
+    };
+    Ok(ActualBase {
+        commit,
+        vm_template,
+        note,
+    })
+}
+
+/// The first turn's note when the copy started from another ref or commit than the draft was previewed against.
+fn drift_note(
+    previewed: &crate::brief::draft::PreviewedBase,
+    default_branch: Option<&str>,
+    actual: &str,
+) -> Option<String> {
+    let previewed_commit = previewed.base_commit.as_deref()?;
+    let previewed_ref = previewed.base_ref.as_deref().unwrap_or("(no ref)");
+    let ref_moved =
+        default_branch.is_some_and(|branch| Some(branch) != previewed.base_ref.as_deref());
+    if !ref_moved && previewed_commit.eq_ignore_ascii_case(actual) {
+        return None;
+    }
+    let actual_ref = default_branch.unwrap_or("the Project's default branch");
+    Some(format!(
+        "Base drift: this brief was previewed against {previewed_ref} at {previewed_commit}, but the task checkout started from {actual_ref} at {actual}. Check that the brief still applies to the code you find before you change it."
+    ))
+}
+
+/// Rechecks the task's active, unbound copy before its first turn ([`assess`]), from the draft's saved provenance, the
+/// Project's default branch and the copy's own facts. A copy that cannot run the turn is removed, its reservation and
+/// any VM slot are given back and the task is flagged ([`refuse_base`]): the attempt then no longer owns a reservation.
+async fn recheck(
+    host: &Arc<dyn Host>,
+    id: i64,
+    copy: ActiveCopy<'_>,
+    attempt: &store::Attempt,
+    owner: &mut Owner,
+) -> HostResult<ActualBase> {
+    let facts = host.instance(copy.instance).await?.ok_or_else(|| {
+        Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task's copy is gone before its first turn.",
+        )
+    })?;
+    let previewed = crate::brief::draft::previewed_base(id).await?;
+    let default_branch = match &previewed {
+        Some(base) if base.base_ref.is_some() => host
+            .project_by_id(facts.project_id)
+            .await?
+            .and_then(|project| project.default_branch),
+        _ => None,
+    };
+    let (recorded, _) = store::actual_base(id).await?;
+    match assess(
+        copy.runner,
+        previewed.as_ref(),
+        default_branch.as_deref(),
+        &facts,
+        recorded.as_deref(),
+    ) {
+        Ok(base) => Ok(base),
+        Err(refusal) => {
+            if refuse_base(host, id, &facts, copy.runner, attempt, &refusal).await? {
+                *owner = Owner::Released;
+            }
+            Err(refusal)
+        }
+    }
+}
+
+/// Flags the task with the base recheck's `refusal`, removes its copy, and gives its reservation, with any VM slot it
+/// holds, back, so nothing leaks: the host's queue, or the Linux queue, may use the slot at once. Only `attempt`, while
+/// it still owns the start, does any of it. A copy core could not remove keeps the reservation, so a later start finds
+/// it again and a cancel removes it. Answers whether the reservation was given back.
+async fn refuse_base(
+    host: &Arc<dyn Host>,
+    id: i64,
+    copy: &orbit_extension::InstanceFacts,
+    runner: Option<&runner::Runner>,
+    attempt: &store::Attempt,
+    refusal: &Refusal,
+) -> HostResult<bool> {
+    fenced(id, attempt, async {
+        if store::flag(
+            id,
+            AttentionReason::StartFailed,
+            Some(&refusal.message),
+            Utc::now(),
+        )
+        .await?
+        {
+            tasks::publish(tasks::UPDATED, id).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    let removed = match host.instance_destroy(copy.id).await {
+        Ok(Some(operation)) => wait(&**host, operation).await,
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = removed {
+        tracing::warn!(
+            task = id,
+            instance = copy.id,
+            code = error.code,
+            "Could not remove a task copy the base recheck refused"
+        );
+        return Ok(false);
+    }
+    fenced(id, attempt, async {
+        if store::release_reservation(id).await? {
+            tasks::publish(tasks::UPDATED, id).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    match runner {
+        Some(runner) => queue::wake(host, &runner.node).await,
+        None => queue::wake_linux(host).await,
+    }
+    Ok(true)
 }
 
 /// A reserved copy that is not the restricted copy this task's start makes under the name: another Project's kind, an
@@ -1475,13 +1714,26 @@ pub(crate) async fn bind(
     applied: &str,
     attempt: &store::Attempt,
 ) -> HostResult<()> {
+    bind_base(id, instance, applied, attempt, &ActualBase::default()).await
+}
+
+/// [`bind`], recording in the same fenced transaction what the copy actually started from, and putting the base
+/// recheck's drift note, if any, into the first turn ([`recheck`]).
+pub(crate) async fn bind_base(
+    id: i64,
+    instance: i64,
+    applied: &str,
+    attempt: &store::Attempt,
+    base: &ActualBase,
+) -> HostResult<()> {
     fenced(id, attempt, async {
         check_start(&tasks::find(id).await?, None).await?;
         store::provisioned(id, instance, Utc::now()).await?;
         store::set_applied_policy(id, Some(applied)).await?;
+        store::record_actual_base(id, base.commit.as_deref(), base.vm_template.as_deref()).await?;
         clear_start_failed(id).await?;
         crate::retries::done(id, crate::retries::RetryKind::Start).await?;
-        workflow::queue_first_turn(id).await?;
+        workflow::queue_first_turn(id, base.note.as_deref()).await?;
         workflow::changed(id).await
     })
     .await
@@ -1993,6 +2245,9 @@ fn receipt_files() -> Vec<AgentHomeFile> {
     })
     .collect()
 }
+
+#[cfg(test)]
+mod base_recheck;
 
 #[cfg(test)]
 mod tests {

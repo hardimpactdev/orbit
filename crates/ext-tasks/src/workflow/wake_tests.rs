@@ -28,14 +28,14 @@ use uuid::Uuid;
 use super::*;
 use crate::{lifecycle, model::SubtaskStatus};
 
-pub(super) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
-pub(super) const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
-pub(super) const NAME: &str = "task-1-copy";
-pub(super) const INSTANCE: i64 = 41;
+pub(crate) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(crate) const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
+pub(crate) const NAME: &str = "task-1-copy";
+pub(crate) const INSTANCE: i64 = 41;
 /// GitHub's ID for the task's repository.
 const REPOSITORY_ID: i64 = 1_486_801_149;
 
-pub(super) type InstanceOverride = Box<dyn Fn(&mut InstanceFacts) + Send + Sync>;
+pub(crate) type InstanceOverride = Box<dyn Fn(&mut InstanceFacts) + Send + Sync>;
 pub(super) type HistoryAnswer = Arc<
     dyn Fn(&orbit_proto::rpc::TaskHistory) -> HostResult<orbit_proto::rpc::TaskHistoryReply>
         + Send
@@ -122,7 +122,7 @@ pub(crate) struct Fake {
     turn_status_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) turn_status_reads: std::sync::atomic::AtomicUsize,
     pub(super) node_offline: Mutex<bool>,
-    pub(super) instance_override: Mutex<Option<InstanceOverride>>,
+    pub(crate) instance_override: Mutex<Option<InstanceOverride>>,
     pub(super) check_calls: Mutex<Vec<CheckCall>>,
     pub(super) check_results: Mutex<std::collections::VecDeque<HostResult<Checked>>>,
     pub(super) check_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -244,7 +244,7 @@ impl Fake {
     }
 
     /// The steps in the order they were called.
-    pub(super) fn calls(&self) -> Vec<&'static str> {
+    pub(crate) fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
     }
 
@@ -347,7 +347,7 @@ impl Fake {
         self.find(id)
     }
 
-    pub(super) fn host(self: &Arc<Self>) -> Arc<dyn Host> {
+    pub(crate) fn host(self: &Arc<Self>) -> Arc<dyn Host> {
         let fake: Arc<Self> = Arc::clone(self);
         fake
     }
@@ -591,6 +591,8 @@ impl Host for Fake {
             status: "active".into(),
             power,
             busy,
+            starting_commit: None,
+            vm_template: None,
         };
         if let Some(adjust) = self.instance_override.lock().unwrap().as_ref() {
             adjust(&mut facts);
