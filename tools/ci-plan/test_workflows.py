@@ -3723,7 +3723,7 @@ class WorkflowTests(unittest.TestCase):
         sample_cef_bytes = 142345678
         sample_cef_url = f"https://github.com/hardimpactdev/orbit/releases/download/{sample_cef_tag}/conn-cef-macos-arm64.zip"
 
-        def run_commander(mutate=None, *, pin_status="pinned"):
+        def run_commander(mutate=None, *, pin_status="pinned", layout="legacy"):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 work = tmp_path / "work"
@@ -3771,13 +3771,48 @@ class WorkflowTests(unittest.TestCase):
                     zf.writestr(f"{app}/Contents/Info.plist", plist_bytes)
                     zf.writestr(f"{app}/Contents/MacOS/conn-app", b"app")
                     zf.writestr(f"{app}/Contents/MacOS/conn-browser-panel", b"browser")
-                    if mutate != "missing_cef_helper":
-                        zf.writestr(f"{app}/Contents/MacOS/conn-cef-helper", b"cef-bin")
-                    if mutate != "missing_cef_renderer":
-                        zf.writestr(
-                            f"{app}/Contents/MacOS/conn-cef-renderer",
-                            b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
-                        )
+                    # Flat CEF helpers belong to the legacy layout; the mixed fixture adds them
+                    # next to a nested Commander CEF Host.app.
+                    if layout == "legacy" or mutate == "nested_mixed_flat_cef":
+                        if mutate != "missing_cef_helper":
+                            zf.writestr(f"{app}/Contents/MacOS/conn-cef-helper", b"cef-bin")
+                        if mutate != "missing_cef_renderer":
+                            zf.writestr(
+                                f"{app}/Contents/MacOS/conn-cef-renderer",
+                                b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
+                            )
+                    if layout == "nested":
+                        host = f"{app}/Contents/Helpers/Commander CEF Host.app"
+                        if mutate != "nested_missing_host_plist":
+                            host_id = (
+                                "com.nckrtl.conn" if mutate == "nested_wrong_bundle_id"
+                                else "com.nckrtl.conn.cef-host"
+                            )
+                            zf.writestr(
+                                f"{host}/Contents/Info.plist",
+                                plistlib.dumps({"CFBundleIdentifier": host_id}),
+                            )
+                        if mutate != "nested_missing_cef_host":
+                            zf.writestr(
+                                f"{host}/Contents/MacOS/conn-cef-host",
+                                b"" if mutate == "nested_empty_cef_host" else b"cef-host",
+                            )
+                        if mutate != "nested_missing_cef_helper":
+                            zf.writestr(
+                                f"{host}/Contents/MacOS/conn-cef-helper",
+                                b"" if mutate == "nested_empty_cef_helpers" else b"cef-bin",
+                            )
+                        if mutate != "nested_missing_cef_renderer":
+                            nested_renderer = b"cef-bin"
+                            if mutate == "nested_mismatched_cef_bytes":
+                                nested_renderer = b"cef-different"
+                            elif mutate == "nested_empty_cef_helpers":
+                                nested_renderer = b""
+                            zf.writestr(f"{host}/Contents/MacOS/conn-cef-renderer", nested_renderer)
+                        if mutate == "nested_extra_host_bin":
+                            zf.writestr(f"{host}/Contents/MacOS/rogue", b"rogue")
+                        if mutate == "nested_codesig":
+                            zf.writestr(f"{host}/Contents/_CodeSignature/CodeResources", b"sig")
                     if mutate != "missing_helper":
                         zf.writestr(f"{app}/Contents/MacOS/conn-database-helper", b"db")
                     if mutate == "extra_macos_bin":
@@ -3847,6 +3882,37 @@ class WorkflowTests(unittest.TestCase):
         ):
             with self.subTest(commander_negative=bad):
                 proc, _ = run_commander(bad, pin_status=status)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # Nested CEF host layout: Contents/Helpers/Commander CEF Host.app holds the CEF
+        # executables, while OrbitCef* stays on the outer Commander.app Info.plist.
+        for status in ("pinned", "unpinned-bootstrap"):
+            with self.subTest(commander_nested_positive=status):
+                proc, out = run_commander(pin_status=status, layout="nested")
+                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                self.assertIn(f"cef_pin_status={status}", out)
+        for bad, status in (
+            ("nested_mixed_flat_cef", "pinned"),
+            ("nested_wrong_bundle_id", "pinned"),
+            ("nested_missing_host_plist", "pinned"),
+            ("nested_missing_cef_host", "pinned"),
+            ("nested_empty_cef_host", "pinned"),
+            ("nested_missing_cef_helper", "pinned"),
+            ("nested_missing_cef_renderer", "pinned"),
+            ("nested_mismatched_cef_bytes", "pinned"),
+            ("nested_empty_cef_helpers", "pinned"),
+            ("nested_extra_host_bin", "pinned"),
+            ("nested_codesig", "pinned"),
+            ("nested_codesig", "unpinned-bootstrap"),
+            ("codesig", "pinned"),
+            ("missing_helper", "pinned"),
+            ("extra_macos_bin", "pinned"),
+            ("pinned_missing_cef_keys", "pinned"),
+            ("pinned_wrong_cef_sha", "pinned"),
+            ("unpinned_stray_cef_key", "unpinned-bootstrap"),
+        ):
+            with self.subTest(commander_nested_negative=bad, status=status):
+                proc, _ = run_commander(bad, pin_status=status, layout="nested")
                 self.assertNotEqual(proc.returncode, 0, bad)
 
         # ---- 3b. Commander pinned Chromium GitHub release metadata lookup (two-stage bootstrap) ----
