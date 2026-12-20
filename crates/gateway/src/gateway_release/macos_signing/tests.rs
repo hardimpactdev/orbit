@@ -267,7 +267,10 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
     assert_eq!(spec.target.policy().bundle_id(), "com.nckrtl.conn-server");
     assert_eq!(spec.target.policy().team_id, "9SVJ4SYB9B");
     assert_eq!(spec.target.policy().signing_node, "mini");
-    assert!(spec.target.policy().helpers.is_empty());
+    assert_eq!(
+        spec.target.policy().helpers,
+        &[orbit_proto::macos_signing::ApprovedHelper::FactoryPortal]
+    );
     assert_eq!(spec.repository, "hardimpactdev/orbit");
     assert_eq!(spec.version, "0.7.7");
     assert_eq!(

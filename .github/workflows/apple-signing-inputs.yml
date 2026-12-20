@@ -392,7 +392,7 @@ jobs:
         run: |
           set -euo pipefail
           eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
-          tools/macos-app.sh --from "dist/$n_macosFolder" --out dist/app --commit "$GITHUB_SHA" --unsigned
+          tools/macos-app.sh --from "dist/$n_macosFolder" --out dist/app --commit "$GITHUB_SHA" --unsigned --with-screen
 
       - name: Smoke the app
         env:

@@ -338,7 +338,7 @@ const AGENT_STATION_POLICY: ApprovedPolicy = ApprovedPolicy {
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
     bundle: ApprovedBundle::Station,
-    helpers: &[],
+    helpers: &[ApprovedHelper::FactoryPortal],
 };
 
 const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
@@ -594,7 +594,8 @@ impl ApprovedPolicy {
                 ApprovedHelper::ConnCefRenderer => &[ALLOW_JIT_ENTITLEMENT],
                 ApprovedHelper::ConnBrowserPanel
                 | ApprovedHelper::ConnDatabaseHelper
-                | ApprovedHelper::ConnCefHelper => &[],
+                | ApprovedHelper::ConnCefHelper
+                | ApprovedHelper::FactoryPortal => &[],
             };
             if helper.allowed_entitlements() != expected_entitlements {
                 return Err(format!(
@@ -4643,7 +4644,7 @@ fn validate_operation_input(
     operation: &Operation,
     input_sha256: &str,
     input_bytes: u64,
-) -> Result<(ObjectKey, String), SignError> {
+) -> Result<(ObjectKey, String, Option<Vec<ApprovedHelper>>), SignError> {
     let bad = |msg: String| SignError::TransferFailed {
         code: error_code::BAD_RECEIPT,
         message: msg,
@@ -4725,14 +4726,23 @@ fn validate_operation_input(
         ));
     }
 
-    match artifact {
+    let stored_helpers = match artifact {
         ApprovedArtifact::App(release) => {
             let policy = release.policy();
             let expected_bundle = serde_json::to_value(policy.bundle).ok();
-            let expected_helpers = serde_json::to_value(policy.helpers).ok();
+            let stored_helpers: Vec<ApprovedHelper> = inp
+                .get("helpers")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .ok_or_else(|| {
+                    bad("stored Operation input helpers field is missing or invalid".into())
+                })?;
+            // Pre-Factory-Portal Station runs were signed with `helpers: []`; keep them
+            // re-verifiable so promoted releases and rollbacks remain deliverable.
+            let helpers_ok = stored_helpers == policy.helpers
+                || (release.target() == ReleaseTarget::AgentStation && stored_helpers.is_empty());
             if inp.get("bundle") != expected_bundle.as_ref()
                 || inp.get("bundle_id").and_then(Value::as_str) != Some(policy.bundle_id())
-                || inp.get("helpers") != expected_helpers.as_ref()
+                || !helpers_ok
                 || inp.get("release_version").and_then(Value::as_str)
                     != Some(release.release_version())
             {
@@ -4746,6 +4756,7 @@ fn validate_operation_input(
                 "stored Operation input",
             )
             .map_err(bad)?;
+            Some(stored_helpers)
         }
         ApprovedArtifact::Binary(release) => {
             let policy = release.policy();
@@ -4758,6 +4769,7 @@ fn validate_operation_input(
                     "stored Operation input binary metadata does not match request".into(),
                 ));
             }
+            None
         }
         ApprovedArtifact::Chromium(release) => {
             let policy = release.policy();
@@ -4775,15 +4787,20 @@ fn validate_operation_input(
                     "stored Operation input chromium metadata does not match request".into(),
                 ));
             }
+            None
         }
-    }
+    };
 
     let output_object = inp
         .get("output_object")
         .and_then(Value::as_str)
         .and_then(ObjectKey::parse)
         .ok_or_else(|| bad("stored Operation input missing valid output_object".into()))?;
-    Ok((output_object, stored_source_commit.to_owned()))
+    Ok((
+        output_object,
+        stored_source_commit.to_owned(),
+        stored_helpers,
+    ))
 }
 
 fn validate_retained_operation_and_result(
@@ -4799,7 +4816,7 @@ fn validate_retained_operation_and_result(
         message: msg,
     };
 
-    let (expected_output_object, stored_source_commit) =
+    let (expected_output_object, stored_source_commit, stored_helpers) =
         validate_operation_input(artifact, operation, input_sha256, input_bytes)?;
 
     let Some(res) = operation.result.as_ref().and_then(Value::as_object) else {
@@ -4911,6 +4928,7 @@ fn validate_retained_operation_and_result(
         artifact,
         &expected_output_object,
         expected_out_bucket,
+        stored_helpers.as_deref(),
         raw_receipt,
     )
     .map_err(|err| bad(err.message().to_owned()))?;
@@ -5194,6 +5212,7 @@ fn validate_receipt(
         artifact,
         order_output_object(order),
         expected_out_bucket,
+        None,
         raw,
     )
 }
@@ -5202,6 +5221,7 @@ fn validate_receipt_fields(
     artifact: &ApprovedArtifact,
     expected_output_object: &ObjectKey,
     expected_out_bucket: &str,
+    stored_helpers: Option<&[ApprovedHelper]>,
     raw: &Value,
 ) -> Result<SignReceipt, JobError> {
     let bad = |msg: String| JobError::coded(error_code::BAD_RECEIPT, msg);
@@ -5248,7 +5268,7 @@ fn validate_receipt_fields(
 
             let synthetic_order = AppSignOrder {
                 bundle: policy.bundle,
-                helpers: policy.helpers.to_vec(),
+                helpers: stored_helpers.unwrap_or(policy.helpers).to_vec(),
                 expected_bundle_id: policy.bundle_id().to_owned(),
                 release_version: release.release_version().to_owned(),
                 source_commit: release.source_commit().to_owned(),

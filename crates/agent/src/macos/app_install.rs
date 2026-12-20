@@ -1182,10 +1182,40 @@ fn verify_bundle_against_order(
     // 5. Bundled helper signature verification.
     for helper in order.app.expected_helpers() {
         check_not_fenced(controls)?;
-        let helper_path = app_path.join(helper.relative_path());
-        verify_regular_executable(&helper_path, helper.relative_path())?;
-        verifier.codesign_verify(&helper_path, false, controls)?;
-        let helper_details = verifier.codesign_details(&helper_path, controls)?;
+        if let Some(nested_rel) = helper.nested_bundle_path() {
+            let nested_dir = app_path.join(nested_rel);
+            match fs::symlink_metadata(&nested_dir) {
+                // Older Station releases and rollbacks pre-date bundled Factory Portal; skip
+                // helper checks when the nested bundle is absent (outer --deep still seals all).
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    return Err(ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        format!("failed to inspect nested helper bundle {nested_rel}"),
+                    ));
+                }
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!("nested helper bundle {nested_rel} must be a real directory"),
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        let helper_exec = app_path.join(helper.relative_path());
+        verify_regular_executable(&helper_exec, helper.relative_path())?;
+        let sign_target = app_path.join(
+            helper
+                .nested_bundle_path()
+                .unwrap_or_else(|| helper.relative_path()),
+        );
+        verifier.codesign_verify(
+            &sign_target,
+            helper.nested_bundle_path().is_some(),
+            controls,
+        )?;
+        let helper_details = verifier.codesign_details(&sign_target, controls)?;
         verify_signature_details(&helper_details, helper.identifier())
             .map_err(remap_verify_error)?;
     }
@@ -1197,13 +1227,19 @@ fn verify_macos_dir_entries(app_path: &Path, app: ApprovedMacApp) -> Result<(), 
     let macos_dir = app_path.join("Contents").join("MacOS");
     let mut expected: BTreeSet<&str> = BTreeSet::new();
     expected.insert(app.executable_name());
-    for helper_path in app.expected_helper_paths() {
-        let helper_name = helper_path.strip_prefix("Contents/MacOS/").ok_or_else(|| {
-            ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "approved helper path is outside Contents/MacOS",
-            )
-        })?;
+    for helper in app.expected_helpers() {
+        if helper.nested_bundle_path().is_some() {
+            continue;
+        }
+        let helper_name = helper
+            .relative_path()
+            .strip_prefix("Contents/MacOS/")
+            .ok_or_else(|| {
+                ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "approved helper path is outside Contents/MacOS",
+                )
+            })?;
         expected.insert(helper_name);
     }
 
@@ -2923,6 +2959,7 @@ mod tests {
                 }
                 "conn-cef-helper" => ApprovedHelper::ConnCefHelper.identifier().to_owned(),
                 "conn-cef-renderer" => ApprovedHelper::ConnCefRenderer.identifier().to_owned(),
+                "Factory Portal.app" => ApprovedHelper::FactoryPortal.identifier().to_owned(),
                 "Conn Server.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned())
                 }
@@ -4039,6 +4076,26 @@ mod tests {
         icon_bytes: Option<&[u8]>,
         extra_macos_binary: Option<&str>,
     ) -> (Vec<u8>, String) {
+        build_station_zip_with_portal(
+            bundle_id,
+            version,
+            commit,
+            icon_plist,
+            icon_bytes,
+            extra_macos_binary,
+            true,
+        )
+    }
+
+    fn build_station_zip_with_portal(
+        bundle_id: &str,
+        version: &str,
+        commit: &str,
+        icon_plist: Option<&str>,
+        icon_bytes: Option<&[u8]>,
+        extra_macos_binary: Option<&str>,
+        include_portal: bool,
+    ) -> (Vec<u8>, String) {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut cursor);
@@ -4093,30 +4150,60 @@ mod tests {
             .unwrap();
             zip.write_all(b"export const ok = true;\n").unwrap();
 
-            zip.add_directory("Conn Server.app/Contents/Helpers/", dir_opts)
+            if include_portal {
+                zip.add_directory("Conn Server.app/Contents/Helpers/", dir_opts)
+                    .unwrap();
+                zip.add_directory(
+                    "Conn Server.app/Contents/Helpers/Factory Portal.app/",
+                    dir_opts,
+                )
                 .unwrap();
-            zip.add_directory(
-                "Conn Server.app/Contents/Helpers/Factory Portal.app/",
-                dir_opts,
-            )
-            .unwrap();
-            zip.add_directory(
-                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/",
-                dir_opts,
-            )
-            .unwrap();
-            zip.add_directory(
-                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/",
-                dir_opts,
-            )
-            .unwrap();
-            zip.start_file(
-                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
-                exec_opts,
-            )
-            .unwrap();
-            zip.write_all(format!("#!/bin/sh\necho portal-{commit}\n").as_bytes())
+                zip.add_directory(
+                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/",
+                    dir_opts,
+                )
                 .unwrap();
+                zip.add_directory(
+                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/",
+                    dir_opts,
+                )
+                .unwrap();
+                zip.add_directory(
+                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/",
+                    dir_opts,
+                )
+                .unwrap();
+                zip.start_file(
+                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Info.plist",
+                    file_opts,
+                )
+                .unwrap();
+                zip.write_all(
+                    format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn-screen</string>
+  <key>CFBundleExecutable</key><string>ConnScreen</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+</dict></plist>"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                zip.start_file(
+                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                    exec_opts,
+                )
+                .unwrap();
+                zip.write_all(format!("#!/bin/sh\necho portal-{commit}\n").as_bytes())
+                    .unwrap();
+                zip.start_file(
+                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/com.nckrtl.conn-screen.plist",
+                    file_opts,
+                )
+                .unwrap();
+                zip.write_all(b"<plist><dict/></plist>\n").unwrap();
+            }
 
             zip.finish().unwrap();
         }
@@ -4205,13 +4292,15 @@ mod tests {
 
     #[tokio::test]
     async fn station_valid_bundle_installs_short_circuits_and_upgrades_with_rollback() {
-        let (v1_zip, v1_sha) = build_station_zip(
+        // v1 represents an older Station release without Factory Portal; v2 includes it.
+        let (v1_zip, v1_sha) = build_station_zip_with_portal(
             "com.nckrtl.conn-server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
             Some(b"icns-station-v1"),
             None,
+            false,
         );
         let (v2_zip, v2_sha) = build_station_zip(
             "com.nckrtl.conn-server",
@@ -4370,6 +4459,11 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         let live_exec = fs::read_to_string(live_app.join("Contents/MacOS/conn-server")).unwrap();
         assert!(live_exec.contains(COMMIT_V2));
+        assert!(
+            live_app
+                .join("Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen")
+                .is_file()
+        );
 
         let rollback_root = env.rollback_app_root(ApprovedMacApp::Station);
         let rollback_slots: Vec<PathBuf> = fs::read_dir(&rollback_root)
