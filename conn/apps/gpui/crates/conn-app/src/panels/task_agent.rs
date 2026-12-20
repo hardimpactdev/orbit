@@ -28,6 +28,9 @@ const BAR_HEIGHT_PX: f32 = 44.0;
 /// keyed on `(task_id, thread_id)`, so a reply for a closed or replaced request changes nothing.
 #[derive(Clone)]
 pub(crate) struct TaskAgentPresentation {
+    /// The thread whose panel opened the agent. Only that thread's page is covered: another
+    /// thread's tab for the same add-on never shows it.
+    pub(crate) owner: Option<conn_state::PanelOwner>,
     /// The add-on whose page opened the agent and which the agent covers.
     pub(crate) addon_id: String,
     /// The task the page opened the agent from, when it named one.
@@ -55,6 +58,11 @@ pub(crate) enum TaskAgentPresentationPhase {
 }
 
 impl TaskAgentPresentation {
+    /// Whether the agent covers `owner`'s page of add-on `addon_id`.
+    pub(crate) fn covers(&self, owner: Option<&conn_state::PanelOwner>, addon_id: &str) -> bool {
+        self.addon_id == addon_id && self.owner.as_ref() == owner
+    }
+
     /// Whether this is the request `(task_id, thread_id)` names.
     pub(crate) fn is_request(&self, task_id: Option<i64>, thread_id: &str) -> bool {
         self.task_id == task_id && self.thread_id == thread_id
@@ -94,6 +102,7 @@ impl std::fmt::Debug for TaskAgentPresentation {
             TaskAgentPresentationPhase::Refused(message) => format!("Refused({message:?})"),
         };
         f.debug_struct("TaskAgentPresentation")
+            .field("owner", &self.owner)
             .field("addon_id", &self.addon_id)
             .field("task_id", &self.task_id)
             .field("thread_id", &self.thread_id)

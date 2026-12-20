@@ -192,10 +192,26 @@ pub(crate) fn mission_control_addon(addons: &[addons::PanelAddon]) -> Option<&ad
     offered_addon(addons, addons::MISSION_CONTROL_ADDON_ID)
 }
 
+/// Whether `tool`'s input schema lets string property `property` take `value`: an `enum` there
+/// must list it, and a schema that closes its properties (`additionalProperties: false`) must
+/// declare it. A schema that says nothing about the property accepts it.
+fn tool_accepts(tool: &addons::PanelAddonTool, property: &str, value: &str) -> bool {
+    let schema = &tool.input_schema;
+    match schema.get("properties").and_then(|p| p.get(property)) {
+        Some(declared) => declared
+            .get("enum")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|allowed| allowed.iter().any(|v| v.as_str() == Some(value))),
+        None => schema.get("additionalProperties") != Some(&serde_json::Value::Bool(false)),
+    }
+}
+
 /// The WebMCP call that shows Orbit task `task_id` in Mission Control, chosen from the tools its
-/// page reports: `orbit_inspect` with `kind: "task"`, else a Tasks-style `open_task`, else
-/// `orbit_navigate` to its Tasks tab. A page that has not reported its tools yet gets
-/// `orbit_inspect`; a page with none of them gets nothing.
+/// page offers, each only when its input schema admits the call: `orbit_inspect` with
+/// `kind: "task"`, else a Tasks-style `open_task`, else `orbit_navigate` to its `tasks` tab.
+/// An older Mission Control whose `orbit_inspect` kinds or `orbit_navigate` tabs do not list
+/// tasks gets none of those calls. `None` (the page has not said what it offers) gets
+/// `orbit_inspect`.
 #[must_use]
 pub(crate) fn mission_control_task_call(
     tools: Option<&[addons::PanelAddonTool]>,
@@ -208,7 +224,7 @@ pub(crate) fn mission_control_task_call(
         ));
     };
     let find = |name: &str| tools.iter().find(|tool| tool.name == name);
-    if let Some(tool) = find("orbit_inspect") {
+    if let Some(tool) = find("orbit_inspect").filter(|tool| tool_accepts(tool, "kind", "task")) {
         let takes_task_id = tool.input_schema.pointer("/properties/taskId").is_some();
         let args = if takes_task_id {
             serde_json::json!({ "kind": "task", "taskId": task_id })
@@ -220,7 +236,9 @@ pub(crate) fn mission_control_task_call(
     if find("open_task").is_some() {
         return Some(("open_task", serde_json::json!({ "taskId": task_id })));
     }
-    find("orbit_navigate").map(|_| ("orbit_navigate", serde_json::json!({ "tab": "tasks" })))
+    find("orbit_navigate")
+        .filter(|tool| tool_accepts(tool, "tab", "tasks"))
+        .map(|_| ("orbit_navigate", serde_json::json!({ "tab": "tasks" })))
 }
 
 /// What the right panel asks of the shell.
@@ -316,6 +334,115 @@ fn toolbar_source_location(
 fn emit_open_source(file: &str, line: Option<usize>, cx: &mut Context<'_, RightPanel>) {
     if let Some(location) = toolbar_source_location(file, line) {
         cx.emit(RightPanelEvent::OpenSource(location));
+    }
+}
+
+#[cfg(test)]
+mod mission_control_task_call_tests {
+    use super::addons::PanelAddonTool;
+    use super::mission_control_task_call;
+    use serde_json::{Value, json};
+
+    /// The `orbit` panel's tools as an older Mission Control registers them: `orbit_inspect`
+    /// kinds and `orbit_navigate` tabs without tasks.
+    fn older_orbit_tools() -> Vec<PanelAddonTool> {
+        let manifest: Value = serde_json::from_str(include_str!(
+            "../../../conn-panel-browser/src/fixtures/orbit/conn-panel.json"
+        ))
+        .expect("orbit fixture manifest");
+        serde_json::from_value(manifest["tools"].clone()).expect("orbit fixture tools")
+    }
+
+    /// The same tools once Mission Control holds tasks: `task` among the kinds and `tasks` among
+    /// the tabs.
+    fn updated_orbit_tools() -> Vec<PanelAddonTool> {
+        let mut tools = older_orbit_tools();
+        for tool in &mut tools {
+            let (property, value) = match tool.name.as_str() {
+                "orbit_inspect" => ("kind", "task"),
+                "orbit_navigate" => ("tab", "tasks"),
+                _ => continue,
+            };
+            tool.input_schema["properties"][property]["enum"]
+                .as_array_mut()
+                .expect("an enum")
+                .push(json!(value));
+        }
+        tools
+    }
+
+    fn tool(name: &str, schema: Value) -> PanelAddonTool {
+        PanelAddonTool {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema: schema,
+            annotations: None,
+        }
+    }
+
+    #[test]
+    fn the_older_orbit_fixture_gets_no_task_call_it_would_refuse() {
+        let tools = older_orbit_tools();
+        let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert!(names.contains(&"orbit_inspect") && names.contains(&"orbit_navigate"));
+        // Neither lists tasks, and there is no `open_task`: no call at all.
+        assert_eq!(mission_control_task_call(Some(&tools), 42), None);
+
+        // A Tasks-style `open_task` next to them is the fallback, not the refused tools.
+        let mut with_open_task = tools;
+        with_open_task.push(tool("open_task", json!({"type": "object"})));
+        assert_eq!(
+            mission_control_task_call(Some(&with_open_task), 42),
+            Some(("open_task", json!({"taskId": 42})))
+        );
+    }
+
+    #[test]
+    fn the_updated_orbit_schema_gets_orbit_inspect_then_orbit_navigate() {
+        let tools = updated_orbit_tools();
+        assert_eq!(
+            mission_control_task_call(Some(&tools), 42),
+            Some(("orbit_inspect", json!({"kind": "task", "id": 42})))
+        );
+        // Without `orbit_inspect`, the Tasks tab.
+        let navigate_only: Vec<_> = tools
+            .into_iter()
+            .filter(|tool| tool.name != "orbit_inspect")
+            .collect();
+        assert_eq!(
+            mission_control_task_call(Some(&navigate_only), 42),
+            Some(("orbit_navigate", json!({"tab": "tasks"})))
+        );
+    }
+
+    #[test]
+    fn schemas_without_a_restriction_accept_the_call() {
+        // No enum on `kind`: accepted, with `taskId` when the schema names it.
+        let open = [tool(
+            "orbit_inspect",
+            json!({"type": "object", "properties": {"kind": {"type": "string"}, "taskId": {"type": "integer"}}}),
+        )];
+        assert_eq!(
+            mission_control_task_call(Some(&open), 7),
+            Some(("orbit_inspect", json!({"kind": "task", "taskId": 7})))
+        );
+        // A schema that does not mention `tab` and leaves properties open accepts it.
+        let bare = [tool("orbit_navigate", json!({"type": "object"}))];
+        assert_eq!(
+            mission_control_task_call(Some(&bare), 7),
+            Some(("orbit_navigate", json!({"tab": "tasks"})))
+        );
+        // One that closes its properties without `tab` does not.
+        let closed = [tool(
+            "orbit_navigate",
+            json!({"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": false}),
+        )];
+        assert_eq!(mission_control_task_call(Some(&closed), 7), None);
+        // A page that has not said what it offers gets `orbit_inspect`.
+        assert_eq!(
+            mission_control_task_call(None, 7),
+            Some(("orbit_inspect", json!({"kind": "task", "id": 7})))
+        );
     }
 }
 
@@ -3344,7 +3471,9 @@ impl RightPanel {
     /// selects its tab; a page not mounted yet gets the task when it mounts.
     pub fn open_task(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         self.selected_task_id = Some(task_id);
-        if self.task_agent.take().is_some() {
+        // The shown thread's task agent gives way to the task; another thread's stays with it.
+        if self.page_covered_by_task_agent(addons::MISSION_CONTROL_ADDON_ID) {
+            self.task_agent = None;
             cx.emit(RightPanelEvent::CloseTaskAgent);
         }
         if let Some(host) = self
@@ -3353,7 +3482,7 @@ impl RightPanel {
             .cloned()
         {
             self.pending_open_task_id = None;
-            show_task_in_mission_control(&host, task_id, cx);
+            show_task_in_mission_control(&host, task_id, self.mission_control_tools(), cx);
         } else {
             self.pending_open_task_id = Some(task_id);
         }
@@ -3361,11 +3490,21 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Whether the inline task agent covers add-on `id`'s page, which stays mounted underneath.
+    /// The WebMCP tools Mission Control's registration lists.
+    fn mission_control_tools(&self) -> Vec<addons::PanelAddonTool> {
+        self.addons
+            .iter()
+            .find(|addon| addon.manifest.id == addons::MISSION_CONTROL_ADDON_ID)
+            .map(|addon| addon.manifest.tools.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the inline task agent covers the shown thread's page of add-on `id`, which stays
+    /// mounted underneath. An agent another thread opened covers nothing here.
     fn page_covered_by_task_agent(&self, id: &str) -> bool {
         self.task_agent
             .as_ref()
-            .is_some_and(|agent| agent.addon_id == id)
+            .is_some_and(|agent| agent.covers(self.owner.as_ref(), id))
     }
 
     #[cfg(test)]
@@ -4322,6 +4461,7 @@ impl RightPanel {
                     _ => addons::MISSION_CONTROL_ADDON_ID.to_owned(),
                 };
                 self.task_agent = Some(TaskAgentPresentation {
+                    owner: self.owner.clone(),
                     addon_id,
                     task_id: *task_id,
                     thread_id: thread_id.clone(),
@@ -4395,7 +4535,7 @@ impl RightPanel {
         if let Some(agent) = self
             .task_agent
             .as_ref()
-            .filter(|agent| agent.addon_id == id)
+            .filter(|agent| agent.covers(self.owner.as_ref(), id))
         {
             let board = cx.entity();
             let task = cx.entity();
@@ -4418,7 +4558,7 @@ impl RightPanel {
                 if id == addons::MISSION_CONTROL_ADDON_ID
                     && let Some(task_id) = self.pending_open_task_id.take()
                 {
-                    show_task_in_mission_control(&host, task_id, cx);
+                    show_task_in_mission_control(&host, task_id, self.mission_control_tools(), cx);
                 }
                 host.into_any_element()
             }
@@ -4517,17 +4657,23 @@ impl RightPanel {
 }
 
 /// Opens `url` in the default browser.
-/// Shows Orbit task `task_id` in Mission Control's page once the page reports its WebMCP tools
-/// ([`mission_control_task_call`]). A page that offers none of them is left as it is.
+/// Shows Orbit task `task_id` in Mission Control's page ([`mission_control_task_call`]), from the
+/// WebMCP tools the page reports, or the tools its registration lists (`registered`) when the
+/// page reports none in time. A page that offers none of the calls is left as it is.
 fn show_task_in_mission_control(
     host: &Entity<web_panel::WebPanelHost>,
     task_id: i64,
+    registered: Vec<addons::PanelAddonTool>,
     cx: &mut App,
 ) {
     host.update(cx, |panel, cx| {
         let tools = panel.wait_for_tools(web_panel::TOOL_CALL_TIMEOUT, cx);
         cx.spawn(async move |page, cx| {
-            let tools = tools.await.ok().flatten();
+            let tools = tools
+                .await
+                .ok()
+                .flatten()
+                .or_else(|| (!registered.is_empty()).then_some(registered));
             let Some((tool, args)) = mission_control_task_call(tools.as_deref(), task_id) else {
                 log::info!("Mission Control offers no tool to open task #{task_id}");
                 return;

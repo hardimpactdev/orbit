@@ -64,7 +64,7 @@ Alongside native GPUI panels, Commander on Mac supports two kinds of web-panel a
 
 ### Mission Control holds Orbit tasks
 
-Mission Control is the profile's `orbit` panel. Its Workloads → Tasks section holds the Tasks board, task pages and insights, so Commander has no built-in Tasks or Fleet tab. `K` and the command palette's **Open Mission Control** open it. A chat task card, a task link in the thread details card and an agent's `panel_open` for the retired `tasks-addon` open Mission Control and ask its page to show the task, through the first of its WebMCP tools `orbit_inspect` (`kind: "task"`), `open_task` or `orbit_navigate` (`tab: "tasks"`). Without the panel in the profile, the place says Mission Control is not installed. A saved `tasks` or `addon:tasks-addon` tab is dropped when a layout loads.
+Mission Control is the profile's `orbit` panel. Its Workloads → Tasks section holds the Tasks board, task pages and insights, so Commander has no built-in Tasks or Fleet tab. `K` and the command palette's **Open Mission Control** open it. A chat task card, a task link in the thread details card and an agent's `panel_open` for the retired `tasks-addon` open Mission Control and ask its page to show the task, through the first of its WebMCP tools `orbit_inspect` (`kind: "task"`), `open_task` or `orbit_navigate` (`tab: "tasks"`) whose input schema admits that call. Without the panel in the profile, the place says Mission Control is not installed. A saved `tasks` or `addon:tasks-addon` tab is dropped when a layout loads; if it was the shown tab, the surviving tab before it is shown instead.
 
 ### A registration serves a reserved panel
 

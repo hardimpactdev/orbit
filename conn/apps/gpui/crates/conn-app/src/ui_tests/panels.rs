@@ -4752,6 +4752,59 @@ fn mission_control_task_agent_tasks_crumb_returns_to_the_board(cx: &mut TestAppC
     assert!(!super::labelled(cx, window, "Agent breadcrumbs"));
 }
 
+/// A task agent belongs to the thread whose Mission Control opened it: another thread's Mission
+/// Control tab shows its own page, never that conversation, and the agent is back over its own
+/// thread's page on the way back.
+#[gpui_kit::test]
+fn mission_control_task_agent_stays_with_the_thread_that_opened_it(cx: &mut TestAppContext) {
+    let (window, app, right_panel, close_events, _sub) = mount_mission_control_work(cx);
+    open_work_task_agent(cx, window, &right_panel);
+    assert!(super::labelled(cx, window, "Agent breadcrumbs"));
+    let id = crate::panels::addons::MISSION_CONTROL_ADDON_ID;
+    let show = |cx: &mut TestAppContext, thread: &str| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.select_thread(thread, cx);
+                app.select_right_panel_tab(conn_state::RightPanelTab::Addon(id.to_owned()), cx);
+            });
+        });
+        super::render_twice(cx, window);
+    };
+
+    show(cx, "thread-other");
+    assert!(
+        !super::labelled(cx, window, "Agent breadcrumbs"),
+        "thread-other's Mission Control never shows thread-selected's agent"
+    );
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        let host = panel
+            .addon_host_for_test(id)
+            .expect("thread-other's own Mission Control page");
+        assert!(host.read(cx).is_visible(cx), "its own page is on screen");
+        assert!(
+            panel.task_agent_presentation().is_some(),
+            "the agent stays with thread-selected"
+        );
+    });
+    assert_eq!(close_events.get(), 0, "switching threads closes nothing");
+
+    show(cx, "thread-selected");
+    assert!(
+        super::labelled(cx, window, "Agent breadcrumbs"),
+        "the agent is back over its own thread's page"
+    );
+    cx.read(|cx| {
+        let host = right_panel
+            .read(cx)
+            .addon_host_for_test(id)
+            .expect("thread-selected's Mission Control page");
+        assert!(!host.read(cx).is_visible(cx), "covered by the agent");
+    });
+    cx.run_until_parked();
+    cx.read(|cx| assert!(app.read(cx).task_agent_for_test().is_some()));
+}
+
 /// The `#id` crumb closes the agent and returns to the task's detail page, still selected.
 #[gpui_kit::test]
 fn mission_control_task_agent_task_crumb_returns_to_the_task(cx: &mut TestAppContext) {
