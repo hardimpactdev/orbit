@@ -255,19 +255,19 @@ pub enum OrbitInstanceAvailability {
     Sleeping,
     /// Not active on the Hub (provisioning, failed, archived, …).
     Unavailable,
-    /// Active, but the Hub lists no Conn Station (`conn` environment) for it.
+    /// Active, but the Hub lists no Factory (`conn` environment) for it.
     NoStation,
 }
 
 impl OrbitInstanceAvailability {
-    /// Short human label (`awake`, `sleeping`, `unavailable`, `no Station`).
+    /// Short human label (`awake`, `sleeping`, `unavailable`, `no Factory`).
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Awake => "awake",
             Self::Sleeping => "sleeping",
             Self::Unavailable => "unavailable",
-            Self::NoStation => "no Station",
+            Self::NoStation => "no Factory",
         }
     }
 }

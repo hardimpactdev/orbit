@@ -93,7 +93,7 @@ A packaged Bun panel's Vite dev server (the Tasks panel is the reference) runs i
 A panel's bridge has one switch, **`api.send`** (decision 2026-12-16). A registration that declares it, packaged or not, gets the whole bridge at the address it is mounted at:
 
 - **Requests from the Mac:** `POST /api/send` relays any HTTP request through Commander on Mac.
-- **Conn data:** `POST /conn/rpc` runs the allowed Conn calls through the owning thread's Agent Station connection (primary or linked environment), and `POST /conn/pull-requests/diff` returns a pull request diff page. Server tokens never enter the page.
+- **Conn data:** `POST /conn/rpc` runs the allowed Conn calls through the owning thread's Factory connection (primary or linked environment), and `POST /conn/pull-requests/diff` returns a pull request diff page. Server tokens never enter the page.
 - **Events:** `GET /conn/events` streams every feed: linked pull request refreshes, pull request refreshes, shell updates and Orbit Tasks status and invalidations.
 - **Host actions:** `POST /conn/host-action` opens pull requests, the inbox, issues, external links and tabs, sends prompts and opens or closes task agents. There is no second, per-domain grant.
 - **MCP:** `POST /mcp` lists, configures, connects and calls MCP servers in the owner's MCP scope, including starting a local MCP program, without a confirmation prompt. Agents' `mcp_connect` and `mcp_call` go to the panel registered as `mcp-addon` when it holds the bridge, whether that is the packaged MCP Client or a registration.

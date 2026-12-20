@@ -71,7 +71,7 @@ pub(crate) struct FleetNodeRow {
     pub(crate) name: String,
     /// The registry's `online` flag; `None` for a Node known only by its Instances.
     pub(crate) online: Option<bool>,
-    /// Whether the Node runs a host Conn Station the Hub lists.
+    /// Whether the Node runs a host Factory the Hub lists.
     pub(crate) station: bool,
 }
 
@@ -91,7 +91,7 @@ pub(crate) struct MissionControlFleet {
 }
 
 impl MissionControlFleet {
-    /// Groups the Hub inventory by Node: registry Nodes, Conn Station Nodes and Nodes named only
+    /// Groups the Hub inventory by Node: registry Nodes, Factory Nodes and Nodes named only
     /// by an Instance, alphabetically, then records without a Node.
     #[must_use]
     pub(crate) fn from_fleet(fleet: &OrbitFleet) -> Self {
@@ -361,7 +361,7 @@ pub(super) fn render_fleet(
                     None => {}
                 }
                 if node.station {
-                    detail.push("Conn Station");
+                    detail.push("Factory");
                 }
                 (
                     node.name.clone(),
@@ -511,7 +511,7 @@ fn render_instance_detail(tokens: &Tokens, record: &OrbitFleetInstance) -> AnyEl
         ("Status", record.status.clone()),
         ("Power", power.to_owned()),
         (
-            "Station",
+            "Factory",
             record
                 .environment_id
                 .clone()
