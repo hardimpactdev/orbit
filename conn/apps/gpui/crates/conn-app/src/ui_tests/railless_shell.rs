@@ -134,7 +134,7 @@ fn railless_header_locks_sidebar_toggle_at_90px_and_places_settings_across_layou
     cx.run_until_parked();
     render_twice(cx, window);
 
-    // 4. Minimum sidebar width (`180px`) leaves Hide sidebar + Settings cleanly separated.
+    // 4. Minimum sidebar width (`208px`) leaves Hide sidebar + Settings cleanly separated.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.toggle_right_panel_maximized(cx);
@@ -147,11 +147,56 @@ fn railless_header_locks_sidebar_toggle_at_90px_and_places_settings_across_layou
         cx.read(|cx| app.read(cx).layout().sidebar_width),
         conn_state::SIDEBAR_MIN_WIDTH
     );
-    assert_eq!(conn_state::SIDEBAR_MIN_WIDTH, 180.0);
+    assert_eq!(conn_state::SIDEBAR_MIN_WIDTH, 208.0);
     let min_hide = bounds_of(cx, window, "sidebar-collapse-btn");
     let min_settings = bounds_of(cx, window, "sidebar-settings-btn");
     assert!(
         min_settings.left() - min_hide.right() >= gpui_kit::px(20.0),
-        "180px minimum sidebar must keep clear separation between Hide sidebar and Settings"
+        "minimum sidebar must keep clear separation between Hide sidebar and Settings"
+    );
+
+    // 5. With an update waiting, the minimum width still fits Hide sidebar, the update button and
+    // Settings at their full `28px`, in order, with the update button `4px` left of Settings.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_available_update_for_test(
+                Some(crate::update_check::AvailableUpdate {
+                    install_path: std::path::PathBuf::from("/Applications/Commander.app"),
+                    new_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                    new_short_version: Some("0.2.1".to_owned()),
+                    new_bundle_version: Some("43".to_owned()),
+                }),
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    let hide = bounds_of(cx, window, "sidebar-collapse-btn");
+    let update = bounds_of(cx, window, "sidebar-update-btn");
+    let settings = bounds_of(cx, window, "sidebar-settings-btn");
+    let near = |a: Pixels, b: f32| (f32::from(a) - b).abs() <= 0.5;
+    for (name, b) in [
+        ("Hide sidebar", hide),
+        ("update", update),
+        ("Settings", settings),
+    ] {
+        assert!(
+            near(b.size.width, 28.0) && near(b.size.height, 28.0),
+            "{name} keeps its full 28px hit target at the minimum sidebar width (got {:?})",
+            b.size
+        );
+    }
+    assert!(
+        near(hide.left(), 90.0),
+        "Hide sidebar stays locked at x = 90px (got {})",
+        f32::from(hide.left())
+    );
+    assert!(
+        update.left() - hide.right() >= gpui_kit::px(20.0),
+        "the update button stays clear of Hide sidebar: {hide:?} / {update:?}"
+    );
+    assert!(
+        near(settings.left() - update.right(), 4.0),
+        "the update button sits 4px left of Settings: {update:?} / {settings:?}"
     );
 }

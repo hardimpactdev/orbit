@@ -10,11 +10,11 @@
 //!
 //! An update is only reported when BOTH the launch-time commit and the on-disk commit are valid
 //! 40-character lowercase hex Git SHAs and differ — so local `cargo run` and unsigned/dev bundles
-//! without a release commit never show a false "Update ready" pill.
+//! without a release commit never show a false update button.
 //!
 //! Rename transition: Commander used to ship as `Conn GPUI.app`. A process launched from the legacy
 //! `/Applications/Conn GPUI.app` follows Orbit's one-time upgrade to the sibling
-//! `/Applications/Commander.app` (same `CFBundleIdentifier`) so the "Update ready" pill relaunches
+//! `/Applications/Commander.app` (same `CFBundleIdentifier`) so the sidebar update button relaunches
 //! the renamed bundle. A later cleanup slice drops this fallback.
 
 use std::path::{Path, PathBuf};
@@ -81,7 +81,7 @@ impl AvailableUpdate {
         self.new_commit.get(..7).unwrap_or(&self.new_commit)
     }
 
-    /// Tooltip string for the subtle header pill.
+    /// Tooltip string for the sidebar update button.
     #[must_use]
     pub(crate) fn tooltip_label(&self) -> String {
         match self

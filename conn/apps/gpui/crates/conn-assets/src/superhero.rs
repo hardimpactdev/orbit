@@ -159,6 +159,7 @@ mod tests {
             "git-pull-request",
             "file-diff",
             "database",
+            "download",
             "chevron-down",
             "x",
             "webhook",

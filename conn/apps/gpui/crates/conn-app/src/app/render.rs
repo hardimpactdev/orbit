@@ -142,8 +142,6 @@ impl ConnApp {
                 terminal_open: self.terminal_drawer_open,
                 header_rename: (self.rename_in_header && self.renaming_thread_id.is_some())
                     .then_some(&self.rename_input),
-                available_update: self.available_update.as_ref(),
-                update_state: self.handover.state,
                 tokens: &self.tokens,
                 geometry: &self.geometry,
             },
@@ -691,6 +689,12 @@ impl ConnApp {
                 },
                 &mut self.sidebar_tree,
                 &turning,
+                self.available_update.as_ref().map(|update| {
+                    crate::sidebar::thread_list::SidebarUpdate {
+                        update,
+                        state: self.handover.state,
+                    }
+                }),
                 &self.tokens,
                 &self.geometry,
                 window,
