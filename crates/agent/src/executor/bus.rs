@@ -57,6 +57,8 @@ const _: () = assert!(SWAP_RESTART_WAIT.as_secs() >= agent_install::swap::COMMAN
 /// idle sleep) to end. A stuck one cannot hold the update back forever; the restart cuts it off and
 /// the next run of its loop redoes it.
 const BACKGROUND_SETTLE: Duration = Duration::from_secs(120);
+/// Give short orders time to finish without fencing new orders for the full drain during a check.
+const ORDER_DRAIN_LIMIT: Duration = Duration::from_secs(3);
 /// How long a prepared swap waits, in all, for the orders in flight, background host changes and
 /// the flush before it gives up and reopens the agent to orders. Well below the Gateway's 120s
 /// swap wait, so the Gateway reads the refusal instead of an unconfirmed swap, and below the 90s
@@ -275,8 +277,8 @@ impl Running {
         }
     }
 
-    /// Stops new orders and waits until the running ones ended, then stops new background changes
-    /// and waits up to `settle` until the running ones ended, all by `deadline`. The agent's own
+    /// Gives running orders up to [`ORDER_DRAIN_LIMIT`] to finish, then stops new background
+    /// changes and waits up to `settle` for them to end, all by `deadline`. The agent's own
     /// restart waits here, so it cuts off no order. New orders stay refused until
     /// [`Running::resume_swap`] or [`Running::resume`].
     async fn drain(&self, settle: Duration, deadline: tokio::time::Instant) -> Drained {
@@ -284,7 +286,8 @@ impl Running {
             state.draining = true;
             state.running.is_empty()
         });
-        if tokio::time::timeout_at(deadline, orders).await.is_err() {
+        let orders_by = deadline.min(tokio::time::Instant::now() + ORDER_DRAIN_LIMIT);
+        if tokio::time::timeout_at(orders_by, orders).await.is_err() {
             let state = self.0.state.lock().expect("running orders");
             let mut ids: Vec<&str> = state.running.keys().map(String::as_str).collect();
             ids.sort_unstable();
@@ -649,7 +652,7 @@ async fn refuse(
 }
 
 /// Refuses at once, without draining, when a replica relay already lives ([`Swap::Busy`]).
-/// Otherwise waits until the orders in flight ended and background changes settled (at most
+/// Otherwise gives orders up to [`ORDER_DRAIN_LIMIT`] to end and waits for background changes (at most
 /// `settle`), flushes, then runs `start` on a blocking thread unless a replica relay an Offer
 /// opened meanwhile still lives ([`Swap::Busy`]). The drain and the flush share one deadline,
 /// `drain_limit` from now: whatever still runs then refuses the swap ([`Swap::Undrained`]) and
@@ -678,7 +681,8 @@ async fn swap_when_drained(
     // The swap restarts this agent: the orders in flight end first, and no new one starts. Each of
     // them journals its answer before it leaves `running`, so a receipt the restart loses is
     // answered from the journal.
-    let deadline = tokio::time::Instant::now() + drain_limit;
+    let started = tokio::time::Instant::now();
+    let deadline = started + drain_limit;
     match running.drain(settle, deadline).await {
         Drained::Settled => {}
         Drained::Unsettled => tracing::warn!(
@@ -686,8 +690,9 @@ async fn swap_when_drained(
             "background host changes did not end in time; the restart cuts them off"
         ),
         Drained::Late(busy, reason) => {
-            tracing::warn!(?drain_limit, %reason, "the drain outlasted its deadline; refusing the agent swap");
-            return Swap::Undrained(busy, format!("{reason} after {drain_limit:?}"));
+            let elapsed = started.elapsed();
+            tracing::warn!(?elapsed, %reason, "the drain outlasted its deadline; refusing the agent swap");
+            return Swap::Undrained(busy, format!("{reason} after {elapsed:?}"));
         }
     }
     if tokio::time::timeout_at(deadline, flush).await.is_err() {
@@ -1556,13 +1561,12 @@ mod tests {
         );
     }
 
-    /// An order still running at the drain deadline
-    /// refuses the swap without launching the installer or cutting the order off, and the agent
-    /// takes new orders again at once.
+    /// A long check keeps running while the agent refuses the swap and reopens admission.
     #[tokio::test(start_paused = true)]
-    async fn an_order_past_the_drain_deadline_refuses_the_swap_and_takes_orders_again() {
+    async fn a_running_check_blocks_new_orders_only_for_the_short_swap_grace_period() {
         let running = Running::default();
         let order = running.claim("op.instance.check.0").unwrap();
+        let started = tokio::time::Instant::now();
         let generation = running.try_begin_swap().unwrap();
         let (swap, installs) = swap_within(&running, generation, async {}, SWAP_DRAIN_LIMIT).await;
         assert_eq!(installs, 0, "the installer launched over a running order");
@@ -1571,9 +1575,10 @@ mod tests {
             generation,
             swap,
             Some(orbit_proto::BusyReason::ActiveOrders),
-            "orders still ran: op.instance.check.0 after 30s",
+            "orders still ran: op.instance.check.0 after 3s",
         )
         .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
         assert!(
             matches!(
                 running.claim("op.instance.check.0"),
@@ -1601,13 +1606,13 @@ mod tests {
     }
 
     /// An order that ends before the drain deadline lets the swap launch the installer.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_order_that_ends_before_the_drain_deadline_lets_the_swap_start() {
         let running = Running::default();
         let order = running.claim("op.instance-create.0").unwrap();
         let generation = running.try_begin_swap().unwrap();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
             drop(order);
         });
         let (swap, installs) =

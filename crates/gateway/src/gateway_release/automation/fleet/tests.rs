@@ -2811,18 +2811,50 @@ async fn busy_replica_transfer_defers_the_rollout_instead_of_pausing(app: Applic
     assert_eq!(converges().await, 2);
 }
 
-/// Each busy refusal waits 30, 60 and 120 s after its failure; the fourth pauses with the
-/// original busy code and every attempt.
+/// A normal check can finish after ten minutes and still leave a full transfer budget.
 #[laravel::test(app = testing)]
-async fn busy_swap_retries_back_off_then_exhaustion_pauses(app: Application) {
+async fn a_ten_minute_check_does_not_pause_or_spend_transfer_retries(app: Application) {
+    let base = gateway_state(&app).await;
+    let mut steps = vec![Swap::Busy(Some(ACTIVE_ORDERS)); 10];
+    steps.extend([Swap::Busy(Some(REPLICA_TRANSFER)); 3]);
+    let gateway = scripted(&base, &script(&[("prod1", &steps)]));
+    fleet_of_three(&gateway).await;
+
+    for delay in [60; 10].into_iter().chain([30, 60, 120]) {
+        let failed = run_fleet(
+            &gateway,
+            agent_tick(&gateway, AGENT).await,
+            db::Status::Failed,
+        )
+        .await;
+        assert!(!paused().await);
+        assert_eq!(
+            latest().await.next_retry_at,
+            Some(failed.finished_at.unwrap() + TimeDelta::seconds(delay))
+        );
+        make_due().await;
+    }
+    run_fleet(
+        &gateway,
+        agent_tick(&gateway, AGENT).await,
+        db::Status::Succeeded,
+    )
+    .await;
+    assert!(!paused().await);
+    assert!(latest().await.retries.is_empty());
+}
+
+/// A stuck order gets twenty one-minute retries, then pauses with the original busy code.
+#[laravel::test(app = testing)]
+async fn active_orders_exhaustion_pauses_and_resume_keeps_the_budget(app: Application) {
     let base = gateway_state(&app).await;
     let busy = Swap::Busy(Some(ACTIVE_ORDERS));
-    let scripts = script(&[("prod1", &[busy, busy, busy, busy])]);
+    let scripts = script(&[("prod1", &[busy; 21])]);
     let gateway = scripted(&base, &scripts);
     fleet_of_three(&gateway).await;
 
     let mut work = agent_tick(&gateway, AGENT).await;
-    for (used, delay) in [(1, 30), (2, 60), (3, 120)] {
+    for used in 1..=20 {
         let failed = run_fleet(&gateway, work, db::Status::Failed).await;
         assert!(!paused().await);
         let deferred = latest().await;
@@ -2830,7 +2862,7 @@ async fn busy_swap_retries_back_off_then_exhaustion_pauses(app: Application) {
         assert_eq!(deferred.retries["prod1"], used);
         assert_eq!(
             deferred.next_retry_at,
-            Some(failed.finished_at.unwrap() + TimeDelta::seconds(delay))
+            Some(failed.finished_at.unwrap() + TimeDelta::seconds(60))
         );
         make_due().await;
         work = agent_tick(&gateway, AGENT).await;
@@ -2843,11 +2875,11 @@ async fn busy_swap_retries_back_off_then_exhaustion_pauses(app: Application) {
     let exhausted = latest().await;
     assert_eq!(exhausted.status, Status::Failed);
     assert_eq!(exhausted.error_code.as_deref(), Some(BUSY_SWAP));
-    assert_eq!(exhausted.attempts.len(), 4);
-    assert_eq!(exhausted.retries["prod1"], 3);
+    assert_eq!(exhausted.attempts.len(), 21);
+    assert_eq!(exhausted.retries["prod1"], 20);
     assert!(exhausted.next_retry_at.is_none());
     assert_eq!(fleet.fleet.last_rolled_out_agent_sha, None);
-    assert_eq!(agent_swaps(&gateway, "prod1"), 4);
+    assert_eq!(agent_swaps(&gateway, "prod1"), 21);
 
     // Resume rechecks without a new budget: the next busy refusal pauses at once.
     scripts
@@ -2862,7 +2894,7 @@ async fn busy_swap_retries_back_off_then_exhaustion_pauses(app: Application) {
     )
     .await;
     assert!(paused().await);
-    assert_eq!(latest().await.attempts.len(), 5);
+    assert_eq!(latest().await.attempts.len(), 22);
 }
 
 /// The retry lives in the stored rollout: a Gateway that starts again waits for the stored due
@@ -3241,7 +3273,7 @@ async fn a_node_already_on_the_target_is_satisfied_and_partial_success_holds(app
     );
     assert_eq!(
         deferred.next_retry_at,
-        Some(failed.finished_at.unwrap() + TimeDelta::seconds(30))
+        Some(failed.finished_at.unwrap() + TimeDelta::seconds(60))
     );
     assert_eq!(deferred.pending(), ["db"]);
 
@@ -3396,30 +3428,42 @@ fn retry_times_hold_at_their_boundaries() {
     assert_eq!(until_due(due, due), None);
     assert_eq!(until_due(due, due + TimeDelta::seconds(1)), None);
 
-    let mut retries = BTreeMap::new();
-    let prod1 = ["prod1".to_owned()];
-    for (used, delay) in [(1, 30), (2, 60), (3, 120)] {
+    let mut rollout = Rollout::new(GATEWAY, Some(AGENT), vec!["prod1".into(), "db".into()]);
+    let mut transfer = operation(db::Status::Failed, json!({"prod1": busy_node()}));
+    transfer.finished_at = Some(failed);
+    for delay in [30, 60] {
+        settle_failure(&mut rollout, &transfer);
         assert_eq!(
-            schedule(&mut retries, &prod1, failed),
+            rollout.next_retry_at,
             Some(failed + TimeDelta::seconds(delay))
         );
-        assert_eq!(retries["prod1"], used);
     }
-    assert_eq!(schedule(&mut retries, &prod1, failed), None);
-    assert_eq!(retries["prod1"], 3, "exhaustion takes no retry");
 
-    let mut retries = BTreeMap::from([("prod1".to_owned(), 2)]);
-    let both = ["prod1".to_owned(), "db".to_owned()];
+    let mut both = operation(
+        db::Status::Failed,
+        json!({
+            "prod1": busy_node(),
+            "db": {"status": "failed", "error_code": BUSY_SWAP, "busy_reason": ACTIVE_ORDERS},
+        }),
+    );
+    both.finished_at = Some(failed);
+    settle_failure(&mut rollout, &both);
     assert_eq!(
-        schedule(&mut retries, &both, failed),
+        rollout.next_retry_at,
         Some(failed + TimeDelta::seconds(120))
     );
     assert_eq!(
-        retries,
+        rollout.retries,
         BTreeMap::from([("db".into(), 1), ("prod1".into(), 3)])
     );
-    assert_eq!(schedule(&mut retries, &both, failed), None);
-    assert_eq!(retries["db"], 1, "a used-up node blocks every retry");
+    settle_failure(&mut rollout, &both);
+    assert_eq!(rollout.status, Status::Failed);
+    assert!(rollout.next_retry_at.is_none());
+    assert_eq!(rollout.retries["prod1"], 3, "exhaustion takes no retry");
+    assert_eq!(
+        rollout.retries["db"], 1,
+        "a used-up node blocks every retry"
+    );
 }
 
 /// A held dependent never retries without the busy canary it waits for: a canary that left the

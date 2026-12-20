@@ -58,14 +58,15 @@ const MACOS_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 /// fails transiently (defers safely with retry rather than falling into permanent `Idle`).
 const MIGRATION_CHECK_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// How long release automation waits after each fleet converge that failed only because a busy
-/// node refused an agent swap, before the next one. Its length is the number of
-/// retries each `(node, agent_sha)` gets.
-const BUSY_SWAP_RETRY_DELAYS: [Duration; 3] = [
+/// Backoff for a live development replica transfer on a node.
+const REPLICA_TRANSFER_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(30),
     Duration::from_secs(60),
     Duration::from_secs(120),
 ];
+
+/// Allow twice a typical ten-minute `tasks.check` before pausing for a stuck order.
+const ACTIVE_ORDER_RETRY_DELAYS: [Duration; 20] = [Duration::from_secs(60); 20];
 
 /// Backoff delays before retrying a failed fleet rollout on the same commit target.
 /// Two retries follow the first failed attempt (3 total consecutive attempts before pausing).
@@ -79,7 +80,15 @@ const REPLICA_TRANSFER: &str = orbit_proto::BusyReason::ReplicaTransfer.as_str()
 const ACTIVE_ORDERS: &str = orbit_proto::BusyReason::ActiveOrders.as_str();
 
 fn retryable_swap(code: &str, reason: Option<&str>) -> bool {
-    code == BUSY_SWAP && matches!(reason, Some(REPLICA_TRANSFER | ACTIVE_ORDERS))
+    code == BUSY_SWAP && reason.and_then(swap_retry_delays).is_some()
+}
+
+fn swap_retry_delays(reason: &str) -> Option<&'static [Duration]> {
+    match reason {
+        REPLICA_TRANSFER => Some(&REPLICA_TRANSFER_RETRY_DELAYS),
+        ACTIVE_ORDERS => Some(&ACTIVE_ORDER_RETRY_DELAYS),
+        _ => None,
+    }
 }
 
 /// A node that waited for a first agent change that failed in the same converge.
@@ -250,7 +259,7 @@ struct Rollout {
     /// Each fleet converge of a busy-swap sequence for this target, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attempts: Vec<Attempt>,
-    /// Busy-swap retries used per node for this target, out of [`BUSY_SWAP_RETRY_DELAYS`].
+    /// Total busy-swap retries per node for this target. The attempts record each cause.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retries: BTreeMap<String, usize>,
     /// When a [`Status::Deferred`] attempt retries.
@@ -425,7 +434,7 @@ pub(super) async fn settle(fleet: &State) -> Result<Option<Work>> {
 }
 
 /// Records a failed fleet converge:
-/// - A retryable busy swap with per-node retries left defers the target (`30s` -> `60s` -> `120s`).
+/// - A retryable busy swap defers the target while each busy node has retries left for its cause.
 /// - A failed fleet converge Operation (`Status::Failed`) retries up to 3 total consecutive attempts
 ///   on the same commit target with backoff (`60s` -> `5m`) before pausing `auto-release`.
 /// - A cancelled Operation or an exhausted retry budget pauses with the genuine failure code,
@@ -464,7 +473,7 @@ fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
     }
     rollout.next_retry_at = None;
     match busy {
-        Some(busy) => match schedule(&mut rollout.retries, busy, finished) {
+        Some(busy) => match schedule(rollout, busy) {
             Some(at) => {
                 rollout.fail(Status::Deferred, BUSY_SWAP, message);
                 rollout.next_retry_at = Some(at);
@@ -591,22 +600,43 @@ fn classify(operation: &Operation) -> Classified {
     }
 }
 
-/// Takes each busy node's next retry and answers when the retry runs: `finished` plus the longest
-/// of their delays. `None`, with no retry taken, when any busy node used them all.
-fn schedule(
-    retries: &mut BTreeMap<String, usize>,
-    busy: &[String],
-    finished: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+/// Recover each cause's budget from the stored attempts, keeping the public per-node totals.
+/// A refused batch spends no retries, even if an operator later resumes the same target.
+fn schedule(rollout: &mut Rollout, busy: &[String]) -> Option<DateTime<Utc>> {
+    let (current, previous) = rollout.attempts.split_last()?;
+    let mut used = BTreeMap::new();
+    for attempt in previous
+        .iter()
+        .filter(|attempt| is_busy_swap_attempt(attempt))
+    {
+        let _ = take_retry(&mut used, attempt);
+    }
+    let wait = take_retry(&mut used, current)?;
+    for node in busy {
+        *rollout.retries.entry(node.clone()).or_default() += 1;
+    }
+    Some(current.finished_at + TimeDelta::from_std(wait).ok()?)
+}
+
+/// Take all busy nodes' next retries together and wait for the longest delay, or take none.
+fn take_retry<'a>(
+    used: &mut BTreeMap<(&'a str, &'a str), usize>,
+    attempt: &'a Attempt,
+) -> Option<Duration> {
+    let busy = attempt
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.error_code == BUSY_SWAP)
+        .filter_map(|(name, node)| Some((name.as_str(), node.busy_reason.as_deref()?)));
     let mut wait = Duration::ZERO;
-    for node in busy {
-        let used = retries.get(node).copied().unwrap_or(0);
-        wait = wait.max(*BUSY_SWAP_RETRY_DELAYS.get(used)?);
+    for (name, reason) in busy.clone() {
+        let count = used.get(&(name, reason)).copied().unwrap_or(0);
+        wait = wait.max(*swap_retry_delays(reason)?.get(count)?);
     }
-    for node in busy {
-        *retries.entry(node.clone()).or_default() += 1;
+    for key in busy {
+        *used.entry(key).or_default() += 1;
     }
-    Some(finished + TimeDelta::from_std(wait).ok()?)
+    Some(wait)
 }
 
 /// How long until `due`, or `None` once it has come.
