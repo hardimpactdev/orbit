@@ -524,3 +524,152 @@ cases:
           query: "SELECT seq FROM annotation_changes WHERE owner_thread_id = 'thread-cursor-sibling'"
           expect: [{path: count, equals: 1}]
       - unchanged: {since: act, what: [operations]}
+
+  - id: archived-task-refuses-intake-claim-and-reassignment
+    batch: no-grant
+    covers: [archived, purge, refused, reassign, claim]
+    timeout: 900
+    summary: >-
+      Once task:archive ends a parent task, the annotation bound to its subtask keeps its comment and number with its
+      raw capture context emptied, and every write that names the archived task or subtask answers 409
+      annotations.task_archived: a new intake bound to either, a claim, a reassignment out of the subtask and a
+      reassignment of an unbound annotation into it. The unbound annotation keeps its capture context and stays where
+      it was.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+          save: {data.conn.environment_id: env_id}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {external_domains: [proof-annotation-archive.example.com]}
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof archived annotation task}
+    act:
+      - api:
+          method: POST
+          path: tasks
+          body: {parent_id: "${task.id}", title: Proof archived annotation subtask, brief: Bind a pin.}
+          save: {data.id: subtask_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-archive
+            task_id: "${subtask_id}"
+            capture: {environment_id: "${env_id}", capture_id: cap-archive-bound, comment: Bound, details: {selector: "#pay"}}
+            target: {surface: chrome, origin: "https://proof-annotation-archive.example.com"}
+          save: {data.id: bound_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-archive
+            capture: {environment_id: "${env_id}", capture_id: cap-archive-free, comment: Free}
+            target: {surface: chrome, origin: "https://proof-annotation-archive.example.com"}
+          save: {data.id: free_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/cancel"
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: tasks.cancel}
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/archive"
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-archive
+            task_id: "${task.id}"
+            capture: {environment_id: "${env_id}", capture_id: cap-archive-late-parent, comment: Late}
+            target: {surface: chrome, origin: "https://proof-annotation-archive.example.com"}
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-archive
+            task_id: "${subtask_id}"
+            capture: {environment_id: "${env_id}", capture_id: cap-archive-late-subtask, comment: Late}
+            target: {surface: chrome, origin: "https://proof-annotation-archive.example.com"}
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: POST
+          path: "annotations/${bound_id}/claim"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-archive}
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: POST
+          path: "annotations/${bound_id}/reassign"
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-archive
+            expected_revision: 2
+            to: {environment_id: "${env_id}", thread_id: thread-archive-next}
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: POST
+          path: "annotations/${free_id}/reassign"
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-archive
+            expected_revision: 1
+            to: {environment_id: "${env_id}", thread_id: thread-archive-next}
+            task_id: "${subtask_id}"
+          expect: {status: 409, code: annotations.task_archived, request: none}
+    expect:
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-archive}
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 2}
+              - {path: data.0.id, equals: "${bound_id}"}
+              - {path: data.0.comment, equals: Bound}
+              - {path: data.0.number, equals: 1}
+              - {path: data.0.status, equals: todo}
+              - {path: data.0.capture, lacks_keys: [origin, app_bundle_id, panel_id]}
+              - {path: data.0.capture.details, equals: {}}
+              - {path: data.1.id, equals: "${free_id}"}
+              - {path: data.1.capture.origin, equals: "https://proof-annotation-archive.example.com"}
+              - {path: data.1.binding.task_id, is_null: true}
+      - sqlite_facts:
+          query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id IN (${task.id}, ${subtask_id})"
+          expect:
+            - {path: count, equals: 2}

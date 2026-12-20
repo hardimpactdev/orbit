@@ -22,6 +22,7 @@ sequenceDiagram
   %%> - a strictly typed body or query; an unknown field or a raw `target_project_id` is refused, and no refusal repeats what was sent (`422 validation.failed`)
   %%> - each named environment (the owner's, a capture's other environment, a reassignment's new one) is registered by an Instance or a host Node, else `404 not_found` whoever asks
   %%> - the caller is each environment's serving node or holds a direct grant to it, else `403 node_access.required`; Gateway authority alone does not reach it
+  %%> - a write never names an archived Task (`task:archive` records the parent and every subtask in `archived_annotation_tasks`, without asking the Tasks extension): an intake whose `task_id` is one, a claim, release or completion of an annotation bound to one, and a reassignment into or out of one answer `409 annotations.task_archived`
   alt POST: accept a capture
     G->>D: Resolve the target again<br/>resolve-target rules · Project and Instance access
     %%> What it does:
@@ -72,7 +73,9 @@ sequenceDiagram
     G->>D: Claim in one statement<br/>owner · todo → in_progress · revision + 1
     %%> Requirements:
     %%> - the owner thread holds the annotation (another thread's is `404 not_found`, as a missing one) and the caller reaches its Project (`403 node_access.required`)
-    alt claimed, or the holder retries
+    alt its task or subtask is archived
+      G--xC: 409 annotations.task_archived
+    else claimed, or the holder retries
       G-->>C: 200 OK<br/>status in_progress · claim.thread_id
     else another thread holds the claim
       G--xC: 409 annotation.claimed<br/>holder not named
@@ -85,7 +88,9 @@ sequenceDiagram
     %%> - access to both environments, the old owner holds it (`404 not_found` otherwise) and the caller reaches its Project
     %%> What it does:
     %%> - keeps the capture source, creator, Project, Instance and number; `in_progress` goes back to `todo` and the claim ends
-    alt at expected_revision
+    alt bound to an archived task or subtask, or task_id names one
+      G--xC: 409 annotations.task_archived<br/>moves neither out nor in
+    else at expected_revision
       G-->>C: 200 OK<br/>the annotation as its new owner sees it
     else changed since
       G--xC: 409 annotation.revision_conflict<br/>details.current_revision

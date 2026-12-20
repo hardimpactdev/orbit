@@ -24,6 +24,10 @@ sequenceDiagram
   G->>D: Read the annotation for its owner thread<br/>annotations · annotation_tombstones
   alt the owner thread removed it
     G--xC: 409 annotation.removed<br/>takes and serves no screenshot
+  else its task or subtask is archived
+    G--xC: 409 annotations.task_archived<br/>takes and serves no screenshot
+    %%> Errors:
+    %%> - `task:archive` deleted the screenshot's row and unlinked its file after the commit; not even the same bytes are taken again
   else no such annotation, or another thread's
     G--xC: 404 not_found<br/>the same answer for both
   else the caller no longer reaches its Project
@@ -47,7 +51,10 @@ sequenceDiagram
       G->>D: Check access, owner and removal again, then publish in one transaction<br/>annotation_assets
       %%> What it does:
       %%> - the environment and Project access, the owner thread and the tombstone are read again in the transaction that publishes, so an annotation moved or removed while the bytes streamed is refused and leaves no file
-      alt the annotation holds the same SHA-256
+      %%> - the task archive is read again there too, before the replay below: an annotation whose task or subtask was archived while the bytes streamed is `409 annotations.task_archived` and leaves no file
+      alt the task was archived meanwhile
+        G--xC: 409 annotations.task_archived<br/>the temp file is removed
+      else the annotation holds the same SHA-256
         G-->>C: 200 OK replay<br/>the stored screenshot · meta.replayed
         %%> What it does:
         %%> - the retry's bytes are discarded; nothing is stored twice and no `Idempotency-Key` is needed (a valid one is accepted and not stored)

@@ -380,6 +380,220 @@ async fn only_the_owner_with_access_reaches_a_live_annotations_screenshot(app: A
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A JSON request from `mac`, as its status and body.
+async fn post(app: &Application, uri: &str, body: Value) -> (StatusCode, Value) {
+    let res = app
+        .request(Method::POST, uri)
+        .with_ip(MAC)
+        .json(&body)
+        .await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+/// The annotation `id` as `thread` of `env-inst` lists it.
+async fn listed(app: &Application, thread: &str, id: &Value) -> Value {
+    let (status, page) = super::annotations_tests::list(
+        app,
+        MAC,
+        &format!("environment_id=env-inst&thread_id={thread}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == *id)
+        .cloned()
+        .unwrap_or_else(|| panic!("annotation {id} is not listed: {page}"))
+}
+
+async fn count(statement: &'static str) -> i64 {
+    db::sql(statement).unwrap().scalar().await.unwrap().unwrap()
+}
+
+/// `task:archive` of task 70 purges the screenshots and raw capture context of the pins bound to it and to its
+/// subtask 71, after the commit, and keeps each pin's identity, comment, status and binding; another task's pin and an
+/// unbound pin keep theirs. From then on a late upload (even of the same bytes), a download, an intake, a claim and a
+/// reassignment into or out of the archived task or subtask answer `409 annotations.task_archived`. A repeat archive
+/// changes nothing, and a removed pin takes its screenshot file with it.
+#[laravel::test(app = crate::app::testing)]
+async fn a_task_archive_purges_its_and_its_subtasks_annotation_screenshots_and_refuses_late_writes(
+    app: Application,
+) {
+    fleet().await;
+    let s = crate::api::tests::state(&app).await;
+    for slug in ["ai-router", "tasks"] {
+        let (status, body) = crate::api::tests::call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/extensions/{slug}/enable"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let shop = project_id("shop").await;
+    let now = db::ts(chrono::Utc::now());
+    db::sql(
+        "INSERT INTO tasks (id, project_id, parent_id, position, title, brief, status, created_at, updated_at, ended_at)
+         VALUES (70, ?1, NULL, NULL, 't', 'b', 'cancelled', ?2, ?2, ?2),
+                (71, ?1, 70, 1, 's', 'b', 'done', ?2, ?2, NULL),
+                (80, ?1, NULL, NULL, 'o', 'b', 'running', ?2, ?2, NULL)",
+    )
+    .unwrap()
+    .bind(shop)
+    .bind(&now)
+    .statement()
+    .await
+    .unwrap();
+    let root = store_root(&app).await;
+    let bound = |capture_id: &str, task: Option<i64>| {
+        let mut body = capture("t1", capture_id, "Look", "shop.example.com");
+        if let Some(task) = task {
+            body["task_id"] = json!(task);
+        }
+        body
+    };
+    let mut pins = Vec::new();
+    for (capture_id, task) in [
+        ("cap-parent", Some(70)),
+        ("cap-subtask", Some(71)),
+        ("cap-other", Some(80)),
+        ("cap-free", None),
+    ] {
+        let (status, created) = create(&app, None, bound(capture_id, task)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["data"]["id"].clone();
+        let answer = upload(&app, &id, "t1", "image/png", fixtures::png(4, 4)).await;
+        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.json);
+        pins.push((id, created["data"].clone()));
+    }
+    let [
+        (parent, parent_before),
+        (subtask, subtask_before),
+        (other, _),
+        (free, _),
+    ] = <[_; 4]>::try_from(pins).unwrap();
+    assert_eq!(
+        subtask_before["capture"]["origin"],
+        "https://shop.example.com"
+    );
+    assert_eq!(files(&root).len(), 4);
+
+    let archive = "/api/v1/tasks/70/archive";
+    let (status, body) = crate::api::tests::call(&s, Method::POST, archive, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let archived_at = body["data"]["archived_at"].clone();
+    assert!(archived_at.is_string(), "{body}");
+    // The files went right after the commit: nothing is left queued.
+    assert_eq!(files(&root).len(), 2);
+    assert_eq!(assets().await, 2);
+    assert_eq!(
+        count("SELECT count(*) FROM annotation_purge_files").await,
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM archived_annotation_tasks WHERE task_id IN (70, 71)").await,
+        2
+    );
+
+    for (id, before) in [(&parent, &parent_before), (&subtask, &subtask_before)] {
+        let after = listed(&app, "t1", id).await;
+        // The scrubbed `{}` payload renders cleanly: empty details and no context field.
+        assert_eq!(
+            after["capture"],
+            json!({
+                "environment_id": "env-inst",
+                "capture_id": before["capture"]["capture_id"],
+                "surface": before["capture"]["surface"],
+                "details": {},
+            })
+        );
+        assert_eq!(after["screenshot"], Value::Null);
+        for kept in [
+            "id",
+            "number",
+            "status",
+            "comment",
+            "summary",
+            "binding",
+            "owner",
+            "created_by",
+        ] {
+            assert_eq!(after[kept], before[kept], "{kept}");
+        }
+    }
+    for id in [&other, &free] {
+        let after = listed(&app, "t1", id).await;
+        assert_eq!(after["capture"]["origin"], "https://shop.example.com");
+        assert!(after["screenshot"].is_object(), "{after}");
+    }
+
+    let archived = |status: StatusCode, body: &Value| {
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("annotations.task_archived")),
+            "{body}"
+        );
+    };
+    // A late upload, even of the bytes it had, is refused before the replay, and stores nothing.
+    for id in [&parent, &subtask] {
+        let late = upload(&app, id, "t1", "image/png", fixtures::png(4, 4)).await;
+        archived(late.status, &late.json);
+        let read = download(&app, MAC, id, "t1").await;
+        archived(read.status, &read.json);
+    }
+    assert_eq!((files(&root).len(), assets().await), (2, 2));
+    // A late intake that names the archived task or subtask.
+    for task in [70, 71] {
+        let (status, body) =
+            create(&app, None, bound(&format!("cap-late-{task}"), Some(task))).await;
+        archived(status, &body);
+    }
+    let owner = json!({"environment_id": "env-inst", "thread_id": "t1"});
+    let (status, body) = post(
+        &app,
+        &format!("/api/v1/annotations/{subtask}/claim"),
+        owner.clone(),
+    )
+    .await;
+    archived(status, &body);
+    let reassign = async |id: &Value, task: i64| {
+        let revision = listed(&app, "t1", id).await["revision"].clone();
+        let mut body = owner.clone();
+        body["expected_revision"] = revision;
+        body["to"] = json!({"environment_id": "env-inst", "thread_id": "t2"});
+        body["task_id"] = json!(task);
+        post(&app, &format!("/api/v1/annotations/{id}/reassign"), body).await
+    };
+    // Into the archived subtask, and out of it.
+    let (status, body) = reassign(&other, 71).await;
+    archived(status, &body);
+    let (status, body) = reassign(&subtask, 80).await;
+    archived(status, &body);
+    assert_eq!(listed(&app, "t1", &other).await["binding"]["task_id"], 80);
+
+    // A repeat archive changes nothing.
+    let (status, again) = crate::api::tests::call(&s, Method::POST, archive, None).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["data"]["archived_at"], archived_at);
+    assert_eq!((files(&root).len(), assets().await), (2, 2));
+
+    // A removed pin takes its screenshot file with it.
+    let (status, _) = remove(&app, &free, "t1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((files(&root).len(), assets().await), (1, 1));
+    assert_eq!(
+        count("SELECT count(*) FROM annotation_purge_files").await,
+        0
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn a_screenshot_whose_file_is_gone_is_unavailable_and_keeps_its_metadata(app: Application) {
     fleet().await;

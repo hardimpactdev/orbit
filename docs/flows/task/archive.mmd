@@ -11,7 +11,7 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools · Hub
   participant S as Station<br/>redacted conversation exports
   participant G as Gateway<br/>tasks extension
-  participant D as Database<br/>task records · temporary history
+  participant D as Database<br/>task records · temporary history · annotations
   C->>G: task:archive<br/>POST /api/v1/tasks/{task}/archive
   %%> Request:
   %%> - `POST /api/v1/tasks/{task}/archive` with no body
@@ -29,22 +29,28 @@ sequenceDiagram
     %%> Result:
     %%> - repeating `task:archive` returns the original result: `archived_at` keeps its first value, nothing is deleted again and no event is sent
   else admitted
-    G->>D: Archive and purge in one transaction<br/>archived_at · delete all history content
+    G->>D: Archive and purge in one transaction<br/>archived_at · delete all history content · purge annotations
     %%> What it does:
     %%> - records `archived_at` on the task
     %%> - deletes the message content and tool activity of every recorded conversation of the task: every agent, every subtask, every attempt including correction and conflict rounds, and every child thread captured under them
     %%> - keeps the task record, each agent's and conversation's metadata, numeric usage and costs, line diffs, delivery and review receipts, findings, Gateway checks, the pull request and the retained revision
+    %%> - has the Gateway purge every annotation bound to the task or one of its subtasks: records each ID in `archived_annotation_tasks`, empties each raw capture payload to `{}` (no `origin`, `app_bundle_id`, `panel_id` or `details`), deletes each `annotation_assets` row and queues its file in `annotation_purge_files`; the number, status, comment, summary, owner, binding and request receipts stay
+    %%> - no file is unlinked inside the transaction, which can still roll back
     %%> - the deletion is permanent and cannot be undone
     alt the transaction fails
       D--xG: Rolled back
       G--xC: Error reply<br/>500
       %%> Errors:
-      %%> - nothing changes: the task is not archived and its history stays whole; repeat `task:archive` to retry
+      %%> - nothing changes: the task is not archived, its history and annotations stay whole and no file is queued; repeat `task:archive` to retry
     else committed
       D-->>G: Archived
       G-)C: task.updated live event<br/>task ID only · no conversation text
       %%> What it does:
       %%> - one event, sent only after the commit
+      G->>D: Unlink the queued screenshot files<br/>annotation_purge_files
+      %%> What it does:
+      %%> - each file is unlinked after the commit and its outbox row deleted; a file already gone counts as unlinked
+      %%> - a file that cannot be unlinked stays queued and is only logged: the archive still answers `200`, and the next unlink and Gateway startup retry it
       G-->>C: 200 OK<br/>the archived task · archived_at
     end
   end
@@ -55,4 +61,11 @@ sequenceDiagram
     %%> - the database itself refuses the write once the task is archived, inside the write's own transaction, so an export racing the archive either lands first and is deleted with the rest, or is refused
     D--xG: Refused
     G--xS: Refused<br/>the task is archived
+  end
+  opt an annotation write names the archived task or a subtask
+    C->>G: Intake, claim, reassign or upload a screenshot<br/>/api/v1/annotations
+    G->>D: Check archived_annotation_tasks<br/>the annotation's task and any new one
+    %%> What it does:
+    %%> - an intake bound to the task or a subtask, a claim, a release or a completion of an annotation bound to one, a reassignment into or out of one, and a screenshot upload (before the same-bytes replay) or download are refused
+    G--xC: 409 annotations.task_archived
   end

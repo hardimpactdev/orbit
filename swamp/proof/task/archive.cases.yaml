@@ -10,7 +10,18 @@
 # archive back (`task_archive_rolls_back_when_the_purge_fails`), an export racing the archive lands first and is purged
 # or is refused (`task_archive_races_a_late_export`, `task_history_storage_refuses_exports_once_archived`). The Gateway
 # test `task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_once` in
-# crates/gateway/src/api/tasks_extension_tests.rs proves exactly one committed `task.updated` and the busy refusal.
+# crates/gateway/src/api/tasks_extension_tests.rs proves exactly one committed `task.updated`, the busy refusal, and that
+# the Gateway records the task and every subtask as archived for its annotations with nothing left in the purge outbox.
+#
+# The archive also has the Gateway purge every annotation bound to the task or a subtask in the same transaction: the
+# raw capture payload becomes `{}`, the screenshot row goes and its file is unlinked after the commit (a failed unlink
+# stays queued for the next drain and Gateway startup), and later annotation writes naming the task answer
+# `409 annotations.task_archived`. The fleet proof of that is in swamp/proof/annotations/screenshot.cases.yaml
+# (`task-archive-purges-a-subtask-pins-screenshot-and-refuses-late-uploads`) and
+# swamp/proof/annotations/annotation.cases.yaml (`archived-task-refuses-intake-claim-and-reassignment`), which need an
+# Instance environment and a node grant. The ext-tasks tests `task_archive_rolls_back_when_the_annotation_purge_fails`
+# and `task_archive_drains_the_annotation_purge_after_the_commit` prove the purge joins the archive's transaction and
+# the drain runs only after the commit, log-only on failure.
 command: task:archive
 chart: task/archive
 target: gateway
@@ -30,6 +41,8 @@ cases:
       - "POST /api/v1/tasks/{task}/archive archives a cancelled task with 200, the task as task:show returns it, and archived_at set"
       - "repeating task:archive over HTTP and MCP returns the same archived_at and starts no Operation"
       - "an archived task stays readable with task:show, task:list and task:agent:list"
+      - "task:archive records the task and its subtask in archived_annotation_tasks"
+      - "a refused task:archive records no task in archived_annotation_tasks"
     summary: Archive a cancelled task, repeat it over HTTP and MCP, and refuse a backlog task and a subtask.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
@@ -71,6 +84,10 @@ cases:
                 json:
                   - {path: data.status, equals: backlog}
                   - {path: data.archived_at, is_null: true}
+          - sqlite_facts:
+              query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id IN (${task.id}, ${subtask_id})"
+              expect:
+                - {path: count, equals: 0}
       - act:
           - api:
               method: POST
@@ -147,3 +164,7 @@ cases:
                 request: none
                 json:
                   - {path: data, type: array}
+          - sqlite_facts:
+              query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id IN (${task.id}, ${subtask_id})"
+              expect:
+                - {path: count, equals: 2}
