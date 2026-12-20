@@ -397,10 +397,15 @@ class SelectionTests(unittest.TestCase):
             asp.verified_artifact_name(rs.ORBIT_MACOS, 12345, 2),
             "apple-signing-verified-orbit-darwin-arm64-12345-2",
         )
+        self.assertEqual(
+            asp.verified_artifact_name(rs.COMMANDER_IOS, 12345, 2),
+            "apple-signing-verified-commander-ios-arm64-12345-2",
+        )
         self.assertTrue(asp.TARGETS[rs.STATION_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.TECHNICIAN_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.COMMANDER_MACOS]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.ORBIT_MACOS]["signing_enabled"])
+        self.assertTrue(asp.TARGETS[rs.COMMANDER_IOS]["signing_enabled"])
         self.assertEqual(
             asp.COMMANDER_AUTHORIZE_STEP_NAME,
             "Authorize pinned Commander signing input",
@@ -418,8 +423,6 @@ class SelectionTests(unittest.TestCase):
             asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
         )
         self.assertEqual(asp.POLAR_OUTPUT_KEY, "apple_deliver_polar")
-        self.assertEqual(asp.POLAR_AUTHORIZE_JOB_NAME, "Required checks")
-        self.assertEqual(asp.POLAR_AUTHORIZE_STEP_NAME, "Authorize verified Polar build")
         self.assertEqual(asp.CHROMIUM_OUTPUT_KEY, "apple_deliver_chromium")
         self.assertEqual(asp.CHROMIUM_AUTHORIZE_JOB_NAME, "Required checks")
         self.assertEqual(asp.CHROMIUM_AUTHORIZE_STEP_NAME, "Authorize pinned Chromium runtime")

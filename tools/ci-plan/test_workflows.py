@@ -165,6 +165,7 @@ REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-orbit"): ORBIT_NICK_RUNS_ON,
+    ("apple-signing-inputs.yml", "build-ios"): ORBIT_STUDIO_RUNS_ON,
     ("ci.yml", "rust"): _self_hosted_linux_runs_on(
         "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust == 'orbit-linux'"
     ),
@@ -751,6 +752,7 @@ class WorkflowTests(unittest.TestCase):
                 ("apple-signing-inputs.yml", "build-station"),
                 ("apple-signing-inputs.yml", "build-commander"),
                 ("apple-signing-inputs.yml", "build-orbit"),
+                ("apple-signing-inputs.yml", "build-ios"),
                 ("conn-server-release.yml", "macos"),
                 ("conn-server-release.yml", "verify-signed"),
             },
@@ -775,6 +777,10 @@ class WorkflowTests(unittest.TestCase):
             ("apple-signing-inputs.yml", "verify-technician"),
             ("apple-signing-inputs.yml", "attest-commander"),
             ("apple-signing-inputs.yml", "verify-commander"),
+            ("apple-signing-inputs.yml", "attest-orbit"),
+            ("apple-signing-inputs.yml", "verify-orbit"),
+            ("apple-signing-inputs.yml", "attest-ios"),
+            ("apple-signing-inputs.yml", "verify-ios"),
             ("conn-server-release.yml", "gate"),
             ("conn-server-release.yml", "linux"),
             ("conn-server-release.yml", "attest"),
@@ -1028,6 +1034,7 @@ class WorkflowTests(unittest.TestCase):
             ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-orbit", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
+            ("apple-signing-inputs.yml", "build-ios", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("ci.yml", "rust", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust": "orbit-linux"}),
             ("ci.yml", "rust-clippy", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust_clippy": "orbit-linux"}),
             ("ci.yml", "nats", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_nats": "orbit-linux"}),
@@ -1890,7 +1897,6 @@ class WorkflowTests(unittest.TestCase):
                     bool(eval_github_expression(cond, {
                         "runner.environment": runner_env,
                         "inputs.cold": False,
-                        "inputs.rust_changed": True,
                         "github.event_name": "push",
                         "github.ref": "refs/heads/main",
                         "steps.cargo-cache.outputs.cache-hit": "false",
@@ -1901,7 +1907,6 @@ class WorkflowTests(unittest.TestCase):
                 bool(eval_github_expression(cond, {
                     "runner.environment": "github-hosted",
                     "inputs.cold": False,
-                    "inputs.rust_changed": True,
                     "github.event_name": "push",
                     "github.ref": "refs/heads/main",
                     "steps.cargo-cache.outputs.cache-hit": "false",
@@ -1911,34 +1916,15 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(
                 bool(eval_github_expression(cond, {
                     "runner.environment": "github-hosted",
-                    "inputs.cold": False,
-                    "inputs.rust_changed": False,
-                    "github.event_name": "push",
-                    "github.ref": "refs/heads/main",
-                    "steps.cargo-cache.outputs.cache-hit": "false",
-                })),
-                ("ios", step_name, "swift-only"),
-            )
-            self.assertFalse(
-                bool(eval_github_expression(cond, {
-                    "runner.environment": "github-hosted",
                     "inputs.cold": True,
-                    "inputs.rust_changed": True,
                     "github.event_name": "push",
                     "github.ref": "refs/heads/main",
                     "steps.cargo-cache.outputs.cache-hit": "false",
                 })),
                 ("ios", step_name, "cold"),
             )
-        # Swift-only iOS PRs skip the Rust XCFramework build step on apple.
-        self.assertFalse(bool(eval_github_expression(
-            ios_steps["Build conn-ffi for iOS and package ConnCore.xcframework"]["if"],
-            {"inputs.rust_changed": False},
-        )))
-        self.assertTrue(bool(eval_github_expression(
-            ios_steps["Build conn-ffi for iOS and package ConnCore.xcframework"]["if"],
-            {"inputs.rust_changed": True},
-        )))
+        # apple always builds ConnCore.xcframework so full xcodebuild build and ConnTests can link.
+        self.assertNotIn("if", ios_steps["Build conn-ffi for iOS and package ConnCore.xcframework"])
 
         # GPUI CEF path uses runner.temp on hosted and private Mini VM dir on self-hosted.
         for step_name in (
@@ -1979,8 +1965,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("xcodebuild -version", ios_steps["The iOS SDK covers the deployment target"]["run"])
         self.assertIn("xcrun --sdk iphonesimulator --show-sdk-version", ios_steps["The iOS SDK covers the deployment target"]["run"])
         self.assertEqual(ios_steps["Build conn-ffi for iOS and package ConnCore.xcframework"]["run"], "scripts/build-core.sh")
-        self.assertIn("xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6",
-                      ios_steps["Typecheck the bindings and the DesignKit-free app files"]["run"])
+        self.assertIn("xcodebuild", ios_steps["Build Conn app unsigned (generic iOS)"]["run"])
+        self.assertIn("CODE_SIGNING_ALLOWED=NO", ios_steps["Build Conn app unsigned (generic iOS)"]["run"])
+        self.assertIn("bootstatus", ios_steps["Create and boot disposable iOS simulator"]["run"])
+        self.assertIn("-only-testing:ConnTests", ios_steps["Run ConnTests on headless iOS simulator"]["run"])
+        self.assertEqual(
+            ios_steps["Shut down and delete disposable iOS simulator"]["if"],
+            "always() && env.SIMULATOR_UDID != ''",
+        )
 
         # Offline validation of macOS 27 + SDK 27 check for GPUI and iOS.
         with tempfile.TemporaryDirectory() as tmp:
@@ -2336,6 +2328,7 @@ class WorkflowTests(unittest.TestCase):
             ("conn-ios-checks.yml", "apple"),
             ("apple-signing-inputs.yml", "build-station"),
             ("apple-signing-inputs.yml", "build-commander"),
+            ("apple-signing-inputs.yml", "build-ios"),
             ("conn-server-release.yml", "macos"),
         )
         for wf_name, job_name in cargo_jobs:
@@ -2612,7 +2605,7 @@ class WorkflowTests(unittest.TestCase):
                             self.assertRegex(key, r"-(macos|ios)27-")
                             self.assertTrue(key.startswith(prefix), (key, prefix))
         self.assertEqual(apple, ["apple-signing-inputs.yml build-station", "apple-signing-inputs.yml build-commander",
-                                 "apple-signing-inputs.yml build-orbit",
+                                 "apple-signing-inputs.yml build-orbit", "apple-signing-inputs.yml build-ios",
                                  "ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed",
@@ -2661,6 +2654,7 @@ class WorkflowTests(unittest.TestCase):
             ("apple-signing-inputs.yml", "build-station"),
             ("apple-signing-inputs.yml", "build-commander"),
             ("apple-signing-inputs.yml", "build-orbit"),
+            ("apple-signing-inputs.yml", "build-ios"),
             ("conn-server-release.yml", "macos"),
             ("conn-server-release.yml", "verify-signed"),
         ):
@@ -2703,20 +2697,23 @@ class WorkflowTests(unittest.TestCase):
                 with self.subTest(job=job_name):
                     self.assertEqual(job["with"]["cold"], "${{ needs.plan.outputs.clean == 'true' }}")
 
-    def test_conn_ios_reports_its_limit_and_reads_no_design_kit(self):
+    def test_conn_ios_builds_and_tests_without_design_kit(self):
         workflow = load("conn-ios-checks.yml")
         text = (WORKFLOWS / "conn-ios-checks.yml").read_text()
         self.assertEqual(set(workflow["jobs"]), {"bindings", "apple", "checks"})
         self.assertEqual(set(workflow["jobs"]["checks"]["needs"]), {"bindings", "apple"})
         self.assertIn("GITHUB_STEP_SUMMARY", text)
-        self.assertIn("Not proved here", text)
+        self.assertNotIn("Not proved here", text)
         self.assertIn("ios-bindings.sh --check", text)
-        self.assertIn("designkit_free.py", text)
-        # Nothing fetches or names a DesignKit checkout; only check_project.py does the path arithmetic.
+        self.assertNotIn("designkit_free.py", text)
+        self.assertIn("xcodebuild", text)
+        self.assertIn("-only-testing:ConnTests", text)
+        self.assertIn("bootstatus", text)
+        # Nothing references design-kit anywhere in workflow steps.
         for job in workflow["jobs"].values():
             for step in job.get("steps", []):
-                self.assertNotIn("design-kit", str(step.get("with", "")))
-                self.assertNotIn("design-kit", step.get("run", "").replace("check_project.py", ""))
+                self.assertNotIn("design-kit", str(step.get("with", "")).lower())
+                self.assertNotIn("design-kit", step.get("run", "").lower())
         self.assertEqual(text.count("actions/checkout@"), 2)
 
     def test_conn_workflows_read_conn_paths(self):
@@ -2916,11 +2913,16 @@ class WorkflowTests(unittest.TestCase):
                 "attest-technician", "verify-technician",
                 "build-commander", "attest-commander", "verify-commander",
                 "build-orbit", "attest-orbit", "verify-orbit",
+                "build-ios", "attest-ios", "verify-ios",
             },
         )
         for job_name, job in jobs.items():
             if job_name.startswith("build-"):
-                expected_runs_on = ORBIT_STUDIO_RUNS_ON if job_name == "build-commander" else ORBIT_NICK_RUNS_ON
+                expected_runs_on = (
+                    ORBIT_STUDIO_RUNS_ON
+                    if job_name in {"build-commander", "build-ios"}
+                    else ORBIT_NICK_RUNS_ON
+                )
                 self.assertEqual(job["runs-on"], expected_runs_on, job_name)
                 self.assertEqual(job["permissions"], {"contents": "read"}, job_name)
             elif job_name.startswith("attest-"):
@@ -2949,6 +2951,7 @@ class WorkflowTests(unittest.TestCase):
             (rs.TECHNICIAN_DARWIN, (None, "attest-technician", "verify-technician")),
             (rs.COMMANDER_MACOS, ("build-commander", "attest-commander", "verify-commander")),
             (rs.ORBIT_MACOS, ("build-orbit", "attest-orbit", "verify-orbit")),
+            (rs.COMMANDER_IOS, ("build-ios", "attest-ios", "verify-ios")),
         ):
             spec = asp.TARGETS[target]
             if build_key:
@@ -2975,6 +2978,7 @@ class WorkflowTests(unittest.TestCase):
                 "station" if "station" in job_name else
                 "technician" if "technician" in job_name else
                 "orbit" if "orbit" in job_name else
+                "ios" if job_name.endswith("-ios") else
                 "commander"
             )
             good = {
@@ -2999,12 +3003,10 @@ class WorkflowTests(unittest.TestCase):
         release_lib = (ROOT / "conn/apps/server/tools/release/release-lib.mjs").read_text()
         self.assertIn("export const PUBLISH_APPROVED = false;", release_lib)
 
-    def test_polar_authorization_marker_in_required_checks(self):
-        """Polar (commander-ios-arm64) gets only a conditional positive marker step in Required
-        checks after Verify every stage, gated on green checks + canonical main push +
-        apple_deliver_polar == 'true', with no new iOS workflow and no iOS signing on CI."""
-        import apple_signing_plan as asp
-
+    def test_polar_wires_through_apple_signing_inputs_without_legacy_marker(self):
+        """Polar (commander-ios-arm64) now routes through apple-signing-inputs.yml (`ios` input)
+        and removes the obsolete `Authorize verified Polar build` marker step from Required checks
+        so pre-PR2 Gateways gracefully see PolarDiscovery::None instead of launching a doomed VM."""
         # Plan output and non-main fallback emit apple_deliver_polar.
         self.assertEqual(
             self.jobs["plan"]["outputs"]["apple_deliver_polar"],
@@ -3013,66 +3015,26 @@ class WorkflowTests(unittest.TestCase):
         plan_step = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "apple_signing_plan")
         self.assertIn("apple_deliver_polar=false", plan_step["run"])
 
-        # Positive marker step in Required checks strictly after Verify every stage.
+        # Obsolete Required checks Polar marker step is removed; verify step forwards ios_attempt.
         required = self.jobs["required"]
-        self.assertEqual(required["name"], asp.POLAR_AUTHORIZE_JOB_NAME)
         step_names = [s.get("name") for s in required["steps"]]
-        self.assertIn("Verify every stage", step_names)
-        self.assertIn(asp.POLAR_AUTHORIZE_STEP_NAME, step_names)
-        self.assertGreater(
-            step_names.index(asp.POLAR_AUTHORIZE_STEP_NAME),
-            step_names.index("Verify every stage"),
+        self.assertNotIn("Authorize verified Polar build", step_names)
+        verify_env = next(s for s in required["steps"] if s.get("name") == "Verify every stage")["env"]
+        self.assertEqual(
+            verify_env["APPLE_SIGNING_IOS_ATTEMPT"],
+            "${{ needs.apple-signing-inputs.outputs.ios_attempt }}",
         )
-        marker = next(s for s in required["steps"] if s.get("name") == asp.POLAR_AUTHORIZE_STEP_NAME)
-        cond = marker["if"]
-        self.assertIn("success()", cond)
-        self.assertNotIn("always()", cond)
-        # No signing, upload, or network action in the marker step.
-        self.assertNotIn("uses", marker)
-        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
-            self.assertNotIn(forbidden, marker["run"])
 
-        # Evaluate marker `if:` expression (including explicit success() state for Verify every stage).
-        def eval_marker(ctx, prior_steps_ok=True):
-            expr = cond.replace("success()", "('1' == '1')" if prior_steps_ok else "('1' == '0')")
-            return bool(eval_github_expression(expr, ctx))
-
-        good = {
-            "github.event_name": "push",
-            "github.ref": "refs/heads/main",
-            "github.repository": "hardimpactdev/orbit",
-            "github.run_attempt": "2",
-            "needs.plan.result": "success",
-            "needs.verdict.result": "success",
-            "needs.plan.outputs.run_attempt": "2",
-            "needs.verdict.outputs.run_attempt": "2",
-            "needs.plan.outputs.apple_deliver_polar": "true",
-        }
-        self.assertTrue(eval_marker(good, prior_steps_ok=True))
-        for label, prior_ok, override in (
-            ("Verify every stage failed", False, {}),
-            ("partial rerun plan from attempt 1", True, {"needs.plan.outputs.run_attempt": "1"}),
-            ("partial rerun verdict from attempt 1", True, {"needs.verdict.outputs.run_attempt": "1"}),
-            ("apple_deliver_polar false", True, {"needs.plan.outputs.apple_deliver_polar": "false"}),
-            ("apple_deliver_polar empty", True, {"needs.plan.outputs.apple_deliver_polar": ""}),
-            ("plan failed", True, {"needs.plan.result": "failure"}),
-            ("verdict failed", True, {"needs.verdict.result": "failure"}),
-            ("PR", True, {"github.event_name": "pull_request"}),
-            ("merge_group", True, {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
-            ("workflow_dispatch", True, {"github.event_name": "workflow_dispatch"}),
-            ("feature branch", True, {"github.ref": "refs/heads/feature"}),
-            ("tag push", True, {"github.ref": "refs/tags/conn-server-v0.7.7"}),
-            ("fork repo", True, {"github.repository": "fork/orbit"}),
-        ):
-            with self.subTest(label):
-                self.assertFalse(eval_marker(good | override, prior_steps_ok=prior_ok), label)
-
-        # No new iOS workflow added and apple_deliver_polar does not trigger apple-signing-inputs.
+        # No new iOS workflow added; apple_deliver_polar triggers apple-signing-inputs with ios input.
         self.assertEqual(
             sorted(p.name for p in WORKFLOWS.glob("*ios*.yml")),
             ["conn-ios-checks.yml"],
         )
-        self.assertNotIn("apple_deliver_polar", self.jobs["apple-signing-inputs"]["if"])
+        self.assertIn("needs.plan.outputs.apple_deliver_polar == 'true'", self.jobs["apple-signing-inputs"]["if"])
+        self.assertEqual(
+            self.jobs["apple-signing-inputs"]["with"]["ios"],
+            "${{ needs.plan.outputs.apple_deliver_polar == 'true' }}",
+        )
 
     def test_chromium_runtime_authorization_marker_in_required_checks(self):
         """Pinned Chromium runtime gets only a conditional positive marker step named
@@ -3308,8 +3270,8 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             set(wf["on"]["workflow_call"]["outputs"]),
-            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt",
-             *(f"{target}_{key}" for target in ("station", "technician", "commander", "orbit")
+            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt", "ios_attempt",
+             *(f"{target}_{key}" for target in ("station", "technician", "commander", "orbit", "ios")
                for key in ("sha256", "artifact_id")), "commander_cef_pin_status"},
         )
 
@@ -3346,6 +3308,7 @@ class WorkflowTests(unittest.TestCase):
             "attest-technician", "verify-technician",
             "attest-commander", "verify-commander",
             "attest-orbit", "verify-orbit",
+            "attest-ios", "verify-ios",
         ):
             steps = wf["jobs"][job_key]["steps"]
             self.assertEqual(steps[0]["name"], "Require same run attempt", job_key)
@@ -3981,6 +3944,102 @@ class WorkflowTests(unittest.TestCase):
                 proc, _ = run_cef_lookup(status, body, exit_code=rc)
                 self.assertNotEqual(proc.returncode, 0, label)
 
+        # ---- 3c. iOS verify ----
+        ios_verify = next(
+            s["run"] for s in wf["jobs"]["verify-ios"]["steps"]
+            if s.get("name") == "Verify iOS provenance and bundle"
+        )
+
+        def make_ios_macho(*, platform=2, magic=0xFEEDFACF, cputype=0x0100000C, filetype=2):
+            import struct
+            lc = struct.pack("<IIIIII", 0x32, 24, platform, 0x001B0000, 0x001B0000, 0)
+            hdr = struct.pack("<IIIIIIII", magic, cputype, 0, filetype, 1, len(lc), 0, 0)
+            return hdr + lc
+
+        def run_ios(mutate=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "work"
+                verified = work / "verified"
+                verified.mkdir(parents=True)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                write_gh_stub(bin_dir, fixtures)
+
+                version = "0.1.0"
+                zip_name = f"conn-{version}-ios-arm64-unsigned.zip"
+                plist_obj = {
+                    "CFBundleIdentifier": "com.example.wrong" if mutate == "wrong_bundle_id" else "com.nckrtl.conn.ios",
+                    "CFBundleExecutable": "Conn",
+                    "CFBundlePackageType": "APPL",
+                    "CFBundleShortVersionString": version,
+                    "CFBundleSupportedPlatforms": ["iPhoneSimulator"] if mutate == "sim_plist_platform" else ["iPhoneOS"],
+                    "OrbitAppCommit": "0" * 40 if mutate == "wrong_commit" else sha,
+                }
+                macho = (
+                    make_ios_macho(platform=7) if mutate == "sim_macho"
+                    else make_ios_macho(platform=1) if mutate == "macos_macho"
+                    else make_ios_macho(magic=0xCAFEBABE) if mutate == "fat_macho"
+                    else make_ios_macho()
+                )
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("Conn.app/Info.plist", plistlib.dumps(plist_obj))
+                    zf.writestr("Conn.app/Conn", macho)
+                    zf.writestr("Conn.app/PkgInfo", b"APPL????")
+                    if mutate == "codesig":
+                        zf.writestr("Conn.app/_CodeSignature/CodeResources", b"sig")
+                    if mutate == "mobileprovision":
+                        zf.writestr("Conn.app/embedded.mobileprovision", b"prov")
+                    if mutate == "nested_framework":
+                        zf.writestr("Conn.app/Frameworks/Bad.framework/Bad", b"bad")
+                    if mutate == "nested_appex":
+                        zf.writestr("Conn.app/PlugIns/Ext.appex/Info.plist", b"bad")
+                    if mutate == "stray_macho":
+                        zf.writestr("Conn.app/helper", make_ios_macho())
+                zip_bytes = buf.getvalue()
+                (verified / zip_name).write_bytes(zip_bytes)
+                zip_sha = sha256_bytes(zip_bytes)
+                (fixtures / f"att-{zip_name}.json").write_text(json.dumps(make_attestation(zip_name, zip_sha)))
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "VERSION": version,
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", ios_verify], cwd=work, env=env, capture_output=True, text=True)
+                return proc, gh_out.read_text()
+
+        proc, out = run_ios()
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("zip_name=conn-0.1.0-ios-arm64-unsigned.zip", out)
+        for bad in (
+            "wrong_bundle_id",
+            "sim_plist_platform",
+            "wrong_commit",
+            "sim_macho",
+            "macos_macho",
+            "fat_macho",
+            "codesig",
+            "mobileprovision",
+            "nested_framework",
+            "nested_appex",
+            "stray_macho",
+        ):
+            with self.subTest(ios_negative=bad):
+                proc, _ = run_ios(bad)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
         # ---- 4. Artifact confirmation step (Station, Technician, Commander):
         #      normalizes bare hex vs sha256: prefix, retries ONLY transient read-after-upload
         #      metadata 404 / list-visibility lag with short bounded backoff, never re-uploads,
@@ -3998,16 +4057,21 @@ class WorkflowTests(unittest.TestCase):
             s["run"] for s in wf["jobs"]["verify-orbit"]["steps"]
             if s.get("name") == "Confirm verified Orbit artifact record"
         )
+        ios_confirm = next(
+            s["run"] for s in wf["jobs"]["verify-ios"]["steps"]
+            if s.get("name") == "Confirm verified iOS artifact record"
+        )
 
         # Confirm uses a single YAML scalar run anchor (&confirm_verified_artifact) on Station
-        # aliased by Technician, Commander, and Orbit (never << merge keys), keeping all 4 step runs identical.
+        # aliased by Technician, Commander, Orbit, and iOS (never << merge keys), keeping all 5 step runs identical.
         raw_wf = (WORKFLOWS / "apple-signing-inputs.yml").read_text(encoding="utf-8")
         self.assertEqual(raw_wf.count("run: &confirm_verified_artifact |"), 1)
-        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 3)
+        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 4)
         self.assertNotRegex(raw_wf, r"(?m)^\s*<<\s*:")
         self.assertEqual(station_confirm, tech_confirm)
         self.assertEqual(station_confirm, cmd_confirm)
         self.assertEqual(station_confirm, orbit_confirm)
+        self.assertEqual(station_confirm, ios_confirm)
 
         confirm_targets = {
             "station": (
@@ -4051,6 +4115,16 @@ class WorkflowTests(unittest.TestCase):
                 "### Verified Orbit Signing Input",
                 {
                     "ZIP_NAME": "orbit-0.1.0-macos-arm64-unsigned.zip",
+                    "ZIP_SHA256": "c" * 64,
+                    "ZIP_BYTES": "1234",
+                },
+            ),
+            "ios": (
+                ios_confirm,
+                "commander-ios-arm64",
+                "### Verified iOS Signing Input",
+                {
+                    "ZIP_NAME": "conn-0.1.0-ios-arm64-unsigned.zip",
                     "ZIP_SHA256": "c" * 64,
                     "ZIP_BYTES": "1234",
                 },
@@ -5025,11 +5099,12 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
                      if step.get("name") == "Require one run attempt for every producer")["run"]
         good = {"GITHUB_RUN_ATTEMPT": "2", "PLAN_ATTEMPT": "2", "BINARIES_RESULT": "success",
                 "BINARIES_ATTEMPT": "2", "DARWIN_RESULT": "skipped", "DARWIN_ATTEMPT": "",
-                "STATION_ATTEMPT": "2", "TECHNICIAN_ATTEMPT": "", "COMMANDER_ATTEMPT": "", "ORBIT_ATTEMPT": ""}
+                "STATION_ATTEMPT": "2", "TECHNICIAN_ATTEMPT": "", "COMMANDER_ATTEMPT": "",
+                "ORBIT_ATTEMPT": "", "IOS_ATTEMPT": ""}
         status, _, _, log = run_step(guard, good)
         self.assertEqual(status, 0, log)
         for key, value in (("PLAN_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "1"), ("STATION_ATTEMPT", "1"),
-                           ("BINARIES_ATTEMPT", "")):
+                           ("IOS_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "")):
             with self.subTest(key=key, value=value):
                 status, _, summary, _ = run_step(guard, good | {key: value})
                 self.assertEqual(status, 1)
@@ -5079,14 +5154,17 @@ class CandidateProducerWorkflowTests(unittest.TestCase):
     def test_signing_inputs_record_an_unpinned_commander_as_pending(self):
         script = self.steps["Record the verified Apple signing inputs"]["run"]
         base = {"GITHUB_RUN_ATTEMPT": "1", "STATION_SHA256": "a" * 64, "STATION_ARTIFACT_ID": "5",
-                "STATION_ATTEMPT": "1", "COMMANDER_SELECTED": "true", "COMMANDER_ATTEMPT": "1",
+                "STATION_ATTEMPT": "1", "IOS_SHA256": "b" * 64, "IOS_ARTIFACT_ID": "6", "IOS_ATTEMPT": "1",
+                "COMMANDER_SELECTED": "true", "COMMANDER_ATTEMPT": "1",
                 "COMMANDER_CEF_PIN_STATUS": "unpinned-bootstrap"}
         cases = (
             (base, {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"},
+                    "commander-ios-arm64": {"sha256": "b" * 64, "artifact_id": "6", "run_attempt": "1"},
                     "commander-darwin-arm64": {"deferred": "unpinned-cef-bootstrap"}}),
             (base | {"COMMANDER_CEF_PIN_STATUS": "pinned"},
-             {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"}}),
-            (base | {"COMMANDER_ATTEMPT": "", "STATION_ARTIFACT_ID": ""}, {}),
+             {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"},
+              "commander-ios-arm64": {"sha256": "b" * 64, "artifact_id": "6", "run_attempt": "1"}}),
+            (base | {"COMMANDER_ATTEMPT": "", "STATION_ARTIFACT_ID": "", "IOS_ARTIFACT_ID": ""}, {}),
         )
         for env, expected in cases:
             with self.subTest(env=env), tempfile.TemporaryDirectory() as folder:

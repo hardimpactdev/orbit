@@ -1,4 +1,3 @@
-import DesignKit
 import SwiftUI
 
 /// "Worked for" / "Working for": a one-line label in a paragraph's place. Message lines carry the

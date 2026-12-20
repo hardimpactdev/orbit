@@ -1,4 +1,3 @@
-import DesignKit
 import SwiftUI
 
 /// Lab `CurrentSettingsSheet` presented as an iPhone pageSheet.

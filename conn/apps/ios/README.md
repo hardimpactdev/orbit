@@ -13,26 +13,23 @@ Run these commands from `conn/` in a [disposable Apple build guest](../../AGENTS
 
 `Conn.xcodeproj` is generated from `apps/ios/project.yml` with XcodeGen
 (`xcodegen generate --spec apps/ios/project.yml` from `conn/`);
-commit both. The project also needs the private `DesignKit` package at
-`../../../../design-kit/DesignKit` relative to `apps/ios`: a `design-kit` checkout beside the
-monorepo checkout, never inside it. `scripts/check_project.py` checks that path without opening it.
+commit both. The app is self-contained (`Conn/DesignTokens.swift` inlines the minimal design tokens
+and MIT-licensed Heroicons used by the app) and has no external `DesignKit` package dependency.
+`scripts/check_project.py` verifies the project references and ensures no `DesignKit` reference
+is reintroduced.
 
-### What CI proves, and what it does not
+### What CI proves
 
 The root `CI` workflow runs `Conn iOS` (`.github/workflows/conn-ios-checks.yml`) for every change
 under `conn/apps/ios/`, to the shared core that `conn-ffi` builds from, and to the CI definitions:
 
-- on Linux, `scripts/ios-bindings.sh --check` regenerates the UniFFI bindings from `conn-ffi` into a
-  temporary folder and fails when `ConnCore/Generated/` differs;
-- on a GitHub-hosted macOS runner, without secrets: the project file references
-  (`scripts/check_project.py`), a Swift parse of every app and test file, the Foundation-only
-  thread link parser (`scripts/thread_link_check`), `scripts/build-core.sh`
-  (the iOS device and simulator `conn-ffi` builds and `ConnCore.xcframework`), and an iOS SDK
-  typecheck of the generated bindings with the files `scripts/designkit_free.py` selects.
-
-DesignKit is private and never reaches pull request CI, so CI does not build the full app, link
-it, or run `ConnTests` and `ConnUITests`. Before an iPhone release, build and test the `Conn`
-scheme on the maintainer's Mac with DesignKit checked out, and keep that result with the release.
+- on Linux: `scripts/check_project.py`, iOS script tests, and `scripts/ios-bindings.sh --check`
+  (regenerates the UniFFI bindings from `conn-ffi` into a temporary folder and fails on any diff);
+- on macOS (GitHub-hosted `xcode-27` or opted-in `orbit-nick`, without secrets): Swift 6 parse of
+  every app and test file, the Foundation-only thread link parser (`scripts/thread_link_check`),
+  `scripts/build-core.sh` (`ConnCore.xcframework`), a full unsigned iOS device build of the `Conn`
+  scheme (`CODE_SIGNING_ALLOWED=NO`), and `xcodebuild test` (`ConnTests`) on a disposable headless
+  iOS simulator.
 
 ### Workspace
 

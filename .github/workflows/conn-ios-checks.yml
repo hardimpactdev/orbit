@@ -1,18 +1,15 @@
 name: Conn iOS checks
 
-# What pull request CI can prove about the iPhone app (conn/apps/ios) without its private
-# DesignKit package, without secrets, signing or the signing Mac:
+# What pull request CI proves about the iPhone app (conn/apps/ios), without secrets or signing:
 #
-# - bindings (Linux): the project's file references, and the UniFFI Swift bindings regenerated
-#   from conn-ffi and compared with ConnCore/Generated (unformatted, so no swift-format differs);
+# - bindings (Linux): the project's file references (self-contained, no DesignKit), the iOS script
+#   tests, and the UniFFI Swift bindings regenerated from conn-ffi and compared with
+#   ConnCore/Generated (unformatted, so no swift-format differs);
 # - apple (GitHub-hosted `xcode-27`, or dedicated `orbit-nick` runners when `ORBIT_NICK_CI_ENABLED`
-#   is `'true'` on hardimpactdev/orbit for trusted runs): every
-#   Swift file parses, conn-ffi builds for the iOS device and simulator into ConnCore.xcframework,
-#   and the generated bindings typecheck against the iOS SDK together with every app file that does
-#   not need DesignKit (scripts/designkit_free.py).
-#
-# It never builds, links or tests the whole app: that needs DesignKit, which only the
-# maintainer's Mac has. The job summary says so on every run.
+#   is `'true'` on hardimpactdev/orbit for trusted runs): every Swift file parses in Swift 6 mode,
+#   conn-ffi builds for iOS device and simulator into ConnCore.xcframework, the full Conn scheme
+#   builds unsigned for generic/platform=iOS (`CODE_SIGNING_ALLOWED=NO`), and ConnTests runs on a
+#   disposable headless iOS simulator.
 #
 # ci.yml calls this workflow when its plan (tools/ci-plan) selects conn-ios.
 
@@ -210,11 +207,8 @@ jobs:
       - name: iOS script tests
         run: python3 -I -m unittest discover -s apps/ios/scripts -p 'test_*.py'
 
-      - name: Project references (DesignKit beside the checkout, never fetched)
+      - name: Project references (self-contained, no DesignKit)
         run: python3 -I apps/ios/scripts/check_project.py
-
-      - name: Swift files that compile without DesignKit
-        run: python3 -I apps/ios/scripts/designkit_free.py --explain
 
       - name: Rust cache
         if: ${{ !inputs.cold && runner.environment == 'github-hosted' && (github.event_name == 'workflow_dispatch' || inputs.rust_changed) }}
@@ -244,7 +238,7 @@ jobs:
     # same-repo PRs from `orbit-nckrtl[bot]` (user ID 331678173, type Bot) including reruns
     # by owner `nckrtl`, human pushes to main, or verified `github-merge-queue[bot]`
     # (user ID 118344674, type Bot) pushes to main (including reruns by owner `nckrtl`); hosted xcode-27 otherwise (unsigned, no
-    # keychain, no secrets, no DesignKit).
+    # keychain, no secrets).
     runs-on: >-
       ${{
       vars.ORBIT_NICK_CI_ENABLED == 'true'
@@ -558,7 +552,7 @@ jobs:
           "$out/thread-link-check"
 
       - name: Reuse warm self-hosted check target
-        if: ${{ !inputs.cold && runner.environment == 'self-hosted' && (github.event_name == 'workflow_dispatch' || inputs.rust_changed) }}
+        if: ${{ !inputs.cold && runner.environment == 'self-hosted' }}
         working-directory: .
         run: |
           set -euo pipefail
@@ -578,7 +572,7 @@ jobs:
           echo "CARGO_TARGET_DIR=$cache_root" >> "$GITHUB_ENV"
 
       - name: Restore Cargo
-        if: ${{ !inputs.cold && runner.environment == 'github-hosted' && (github.event_name == 'workflow_dispatch' || inputs.rust_changed) }}
+        if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -592,24 +586,141 @@ jobs:
           restore-keys: conn-ios-core-ios27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
 
       - name: Build conn-ffi for iOS and package ConnCore.xcframework
-        if: github.event_name == 'workflow_dispatch' || inputs.rust_changed
         run: scripts/build-core.sh
 
-      - name: Typecheck the bindings and the DesignKit-free app files
+      - name: Build Conn app unsigned (generic iOS)
         run: |
           set -euo pipefail
-          files=()
-          while IFS= read -r file; do files+=("$file"); done < <(python3 -I scripts/designkit_free.py --explain)
-          test "${#files[@]}" -gt 0
-          printf 'typechecking %s\n' ConnCore/Generated/conn_ffi.swift "${files[@]}"
-          xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 -module-name Conn \
-            -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-            -target "arm64-apple-ios$DEPLOYMENT_TARGET-simulator" \
-            -Xcc -fmodule-map-file=ConnCore/Generated/conn_ffiFFI.modulemap -I ConnCore/Generated \
-            ConnCore/Generated/conn_ffi.swift "${files[@]}"
+          derived="${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}/ios-device-derived"
+          xcodebuild \
+            -project Conn.xcodeproj \
+            -scheme Conn \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            CODE_SIGNING_ENTITLEMENTS='' \
+            PROVISIONING_PROFILE_SPECIFIER='' \
+            build
+
+      - name: Create and boot disposable iOS simulator
+        run: |
+          set -euo pipefail
+          read -r device_type runtime_id < <(python3 -I - "$DEPLOYMENT_TARGET" <<'PY'
+          import json, re, subprocess, sys
+
+          def parse_ver(raw):
+              parts = [int(p) for p in str(raw).split(".") if p.isdigit()]
+              while len(parts) < 3:
+                  parts.append(0)
+              return tuple(parts)
+
+          min_ver = parse_ver(sys.argv[1])
+          canonical_re = re.compile(r"^com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+(?:-\d+)+$")
+
+          def pick():
+              rts = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "-j"])).get("runtimes", [])
+              dts = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"])).get("devicetypes", [])
+              iphones = {}
+              for item in dts:
+                  if not isinstance(item, dict):
+                      continue
+                  ident = item.get("identifier", "")
+                  name = str(item.get("name", ""))
+                  family = item.get("productFamily", "")
+                  if not isinstance(ident, str) or not ident or ("iPhone" not in ident and family != "iPhone"):
+                      continue
+                  prio = 2 if "Pro" in name and "Max" not in name else 1
+                  iphones[ident] = (prio, ident)
+              if not iphones:
+                  return None, rts
+              ranked = []
+              for item in rts:
+                  if not isinstance(item, dict) or item.get("isAvailable") is not True:
+                      continue
+                  ident = item.get("identifier", "")
+                  platform = item.get("platform", "")
+                  ver = str(item.get("version", ""))
+                  if not isinstance(ident, str) or ("iOS" not in ident and platform != "iOS"):
+                      continue
+                  vt = parse_ver(ver)
+                  if vt < min_ver:
+                      continue
+                  supported = item.get("supportedDeviceTypes")
+                  if isinstance(supported, list) and supported:
+                      compat = [iphones[d["identifier"]] for d in supported if isinstance(d, dict) and d.get("identifier") in iphones]
+                  else:
+                      compat = list(iphones.values())
+                  if not compat:
+                      continue
+                  ranked.append((vt, bool(canonical_re.match(ident)), len(compat), ident, compat))
+              if not ranked:
+                  return None, rts
+              ranked.sort(key=lambda e: (e[0], e[1], e[2], e[3]), reverse=True)
+              _, _, _, chosen_rt, compat = ranked[0]
+              compat.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+              return (compat[0][1], chosen_rt), rts
+
+          res, rts = pick()
+          if res is None:
+              rescan = subprocess.run(["xcrun", "simctl", "runtime", "rescan"], check=False, capture_output=True, text=True)
+              if rescan.returncode != 0:
+                  print(
+                      f"::warning::xcrun simctl runtime rescan exited {rescan.returncode}; re-checking runtimes anyway",
+                      file=sys.stderr,
+                  )
+              res, rts = pick()
+          if res is None:
+              summary = [
+                  {
+                      "identifier": r.get("identifier"),
+                      "version": r.get("version"),
+                      "isAvailable": r.get("isAvailable"),
+                      "availabilityError": r.get("availabilityError"),
+                  }
+                  for r in rts if isinstance(r, dict)
+              ]
+              print(f"simctl runtimes: {json.dumps(summary)}", file=sys.stderr)
+              raise SystemExit(f"No available iOS simulator runtime >= {sys.argv[1]} with compatible iPhone device type")
+          print(res[0], res[1])
+          PY
+          )
+          udid="$(xcrun simctl create "conn-ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$$" "$device_type" "$runtime_id")"
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+          echo "Created disposable simulator $udid ($device_type / $runtime_id)"
+          xcrun simctl boot "$udid" || true
+          python3 -I - "$udid" <<'PY'
+          import subprocess, sys
+          subprocess.run(["xcrun", "simctl", "bootstatus", sys.argv[1], "-b"], check=True, timeout=180)
+          PY
+
+      - name: Run ConnTests on headless iOS simulator
+        run: |
+          set -euo pipefail
+          derived="${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}/ios-sim-derived"
+          xcodebuild \
+            -project Conn.xcodeproj \
+            -scheme Conn \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -derivedDataPath "$derived" \
+            -only-testing:ConnTests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            test
+
+      - name: Shut down and delete disposable iOS simulator
+        if: always() && env.SIMULATOR_UDID != ''
+        run: |
+          set -euo pipefail
+          xcrun simctl shutdown "$SIMULATOR_UDID" 2>/dev/null || true
+          xcrun simctl delete "$SIMULATOR_UDID" 2>/dev/null || true
 
       - name: Save Cargo on main
-        if: runner.environment == 'github-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && (github.event_name == 'workflow_dispatch' || inputs.rust_changed) && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -656,7 +767,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Report what this run proves, and what it does not
+      - name: Report Conn iOS check results
         env:
           BINDINGS: ${{ needs.bindings.result }}
           APPLE: ${{ needs.apple.result }}
@@ -666,13 +777,8 @@ jobs:
 
           | Check | Result |
           | --- | --- |
-          | Linux: project references, regenerated UniFFI bindings equal ConnCore/Generated | $BINDINGS |
-          | macOS (hosted xcode-27 or opted-in orbit-nick): Swift parse, thread link parser, conn-ffi iOS builds and ConnCore.xcframework, iOS SDK typecheck of the bindings and the DesignKit-free app files | $APPLE |
-
-          **Not proved here.** DesignKit is private and never reaches pull request CI, so this run
-          does not build, link or sign the Conn app, typecheck the files that import DesignKit, or
-          run ConnTests and ConnUITests. Before an iPhone release, build and test the Conn scheme
-          on the maintainer's Mac with DesignKit checked out, and keep that result with the release.
+          | Linux: self-contained project references, iOS script tests, regenerated UniFFI bindings equal ConnCore/Generated | $BINDINGS |
+          | macOS (hosted xcode-27 or opted-in orbit-nick): Swift 6 parse, thread link parser, conn-ffi iOS builds and ConnCore.xcframework, unsigned Release Conn.app build (generic/platform=iOS), ConnTests on disposable headless iOS simulator | $APPLE |
           EOF
           test "$BINDINGS" = success
           test "$APPLE" = success

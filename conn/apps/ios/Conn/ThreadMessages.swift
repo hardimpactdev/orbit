@@ -1,4 +1,3 @@
-import DesignKit
 import SwiftUI
 
 struct AgentSummary: View {

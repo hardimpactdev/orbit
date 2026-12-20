@@ -1,4 +1,3 @@
-import DesignKit
 import SwiftUI
 
 /// A queued message open in the composer (desktop `EditingQueuedRun`): the draft it replaced comes

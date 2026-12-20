@@ -15,9 +15,6 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     # ConnCore.xcframework ships arm64 slices only (device + Apple silicon simulator).
     EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
-packages:
-  DesignKit:
-    path: ../../../../design-kit/DesignKit
 targets:
   Conn:
     type: application
@@ -26,7 +23,6 @@ targets:
       - path: Conn
       - path: ConnCore/Generated/conn_ffi.swift
     dependencies:
-      - package: DesignKit
       - framework: build/ConnCore.xcframework
         embed: false
       - sdk: Security.framework
