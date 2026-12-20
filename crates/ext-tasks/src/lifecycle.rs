@@ -1534,8 +1534,6 @@ pub(crate) async fn close(
         End::Complete if merged => check::cancel(&**worker, id).await?,
         End::Complete => publish::release(worker, id).await?,
     }
-    // The end is decided: the Project's reservation goes now, before any slow teardown, and only if this task owns it.
-    crate::reservation::release(id).await?;
     let binding = store::task_instance(id).await?;
     // A task ending while it holds a slot frees it once its VM is gone; one that only queued holds none.
     let slot_host = binding
@@ -1556,6 +1554,9 @@ pub(crate) async fn close(
             if check == teardown::Check::Work {
                 teardown::guard(&**worker, &task, &binding, instance, end).await?;
             }
+            // Nothing can hold the end any more: the Project's reservation goes now, before the slow removal of the
+            // Instance, and only if this task owns it. Without an Instance, `store::end` below gives it back.
+            crate::reservation::release(id).await?;
             let removed = remove(&**worker, &task, instance, end).await;
             if let Err(error) = removed {
                 if matches!(end, End::Complete) && merged {

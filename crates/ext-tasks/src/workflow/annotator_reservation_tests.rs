@@ -165,3 +165,35 @@ async fn annotator_reservation_a_late_merge_of_an_earlier_task_keeps_its_success
     assert!(tasks::find(group.id).await.unwrap().merged_at.is_some());
     assert_eq!(owner(group.project_id).await, Some(successor));
 }
+
+#[laravel::test(app = app)]
+async fn annotator_reservation_an_end_held_for_unsaved_work_keeps_the_reservation(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    reserve(&group).await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+        "dirty",
+        &[checkout_row(
+            orbit_proto::INSTANCE_WORKSPACE,
+            &["src/lib.rs"],
+            0,
+            0,
+        )],
+    )));
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        crate::teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, crate::teardown::HELD);
+    // The end never happened: the task is still open, so it still owns the Project.
+    assert!(tasks::find(group.id).await.unwrap().ended_at.is_none());
+    assert_eq!(destroys(&fake), 0);
+    assert_eq!(owner(group.project_id).await, Some(group.id));
+}

@@ -9,8 +9,9 @@
 //!   another batch finds the owner and is routed to it, creating nothing. When two acceptances race, the database lets
 //!   one row in and the other's whole transaction, task included, rolls back.
 //! - [`release`] gives the row back at the task's durable terminal transition: when the merge of its pull request is
-//!   recorded ([`crate::merged`]), when `task:cancel` or `task:complete` passes its checks ([`crate::lifecycle::close`]),
-//!   and when the task's end is stored. It never waits for the task Instance to be removed. Every release names the
+//!   recorded ([`crate::merged`]), when `task:cancel` or `task:complete` can no longer be held (its unsaved-work check
+//!   passed, before the Instance is removed, [`crate::lifecycle::close`]), and when the task's end is stored. It never
+//!   waits for the task Instance to be removed. Every release names the
 //!   owning task, so a delayed cleanup of an earlier task never clears the row of the task that followed it.
 
 use chrono::Utc;
