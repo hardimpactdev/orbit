@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
 import json
 import posixpath
@@ -17,6 +18,8 @@ import tomllib
 import publishing
 import surfaces
 
+# The isolated fleet launcher checks this declaration in the trusted planner.
+RELEASES_ONLY_FLAG = "--releases-only"
 TARGET = "x86_64-unknown-linux-gnu"
 PROOF = "orbit-slice6-proof"
 # The Linux binaries ci.yml's release-binaries builds. orbit-dns, the hub's standalone private DNS server, reads no
@@ -175,11 +178,6 @@ class Workspace:
             for pk in data["workspace_members"]
         }
         self.paths = dict(self.members.values())
-        self.doctests = {
-            name for pk, (name, folder) in self.members.items()
-            if any(target["doctest"] for target in packages[pk].get("targets", []))
-            and has_rust_doctests(root, folder)
-        }
         self.normal = defaultdict(set)
         self.dev = defaultdict(set)
         self.dependencies = defaultdict(set)
@@ -195,6 +193,14 @@ class Workspace:
                     kind["kind"] == "dev" for kind in dep["dep_kinds"]
                 ):
                     self.dev[self.members[dep["pkg"]][0]].add(self.members[pk][0])
+
+    @cached_property
+    def doctests(self):
+        return {
+            name for pk, (name, folder) in self.members.items()
+            if any(target["doctest"] for target in self.packages[pk].get("targets", []))
+            and has_rust_doctests(self.root, folder)
+        }
 
     def release_inputs(self, name):
         pk = next(pk for pk, (member, _) in self.members.items() if member == name)
@@ -376,7 +382,7 @@ class Plan:
         }
 
 
-def plan(current, base, changed, full=False):
+def plan(current, base, changed, full=False, *, releases_only=False):
     """Orbit's root workspace. `full` runs every Orbit check without forcing a release."""
     sources, release, nightly = current.includes(changed)
     # The updater's own sources: its check only, never orbit-core-yaml's dependents or releases.
@@ -393,17 +399,8 @@ def plan(current, base, changed, full=False):
         # test includes (above); the checker scripts and the contracts workspace not at all.
         sources.add("orbit-gateway")
         release.add("orbit-gateway")
-    all_tests = bool(changed & (CONFIG | TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}))
-    all_tests |= full or any(
-        p.startswith("tools/ci-plan/") and not PurePosixPath(p).name.startswith("test_")
-        for p in changed
-    )
-    if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
-        sources.add(AGENT)
     if changed & DARWIN_AGENT_PACKAGING:
         release.add(AGENT)
-    if all_tests:
-        sources.update(current.paths)
     if changed & CONFIG:
         release.update(current.paths)
 
@@ -435,6 +432,20 @@ def plan(current, base, changed, full=False):
             ):
                 release.add(name)
 
+    release = closure(release, current.normal)
+    binaries = [p for p in BINARIES if p in release]
+    if releases_only:
+        return binaries
+
+    all_tests = bool(changed & (CONFIG | TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}))
+    all_tests |= full or any(
+        p.startswith("tools/ci-plan/") and not PurePosixPath(p).name.startswith("test_")
+        for p in changed
+    )
+    if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
+        sources.add(AGENT)
+    if all_tests:
+        sources.update(current.paths)
     affected = closure(sources, current.normal)
     tests = affected | {dependent for p in affected for dependent in current.dev[p]}
     proof = any(path.startswith("dev/fanout/") for path in changed)
@@ -442,7 +453,6 @@ def plan(current, base, changed, full=False):
         tests.add(PROOF)
     else:
         tests.discard(PROOF)
-    release = closure(release, current.normal)
     # The TypeScript bridge contract reaches neither the Gateway nor Swamp: its own check runs it.
     swamp = all_tests or "docs/openapi.json" in changed or any(
         p.startswith("swamp/") or (p.startswith("contracts/") and not p.startswith(surfaces.TYPESCRIPT))
@@ -452,15 +462,15 @@ def plan(current, base, changed, full=False):
     docs = any(p.startswith(("docs/", "tools/sequence-diagram/"))
                or surfaces.conn_renderer_input(p) for p in changed)
     return Plan(sorted(tests), sorted(tests & current.doctests),
-                [p for p in BINARIES if p in release],
+                binaries,
                 full or docs or ".github/workflows/ci.yml" in changed,
                 proof, swamp, nightly or CORE_YAML in tests)
 
 
-def with_base(root, base, changed, full=False):
+def with_base(root, base, changed, full=False, *, releases_only=False):
     current = metadata(root)
     if not any(path == "Cargo.lock" or path.endswith("Cargo.toml") for path in changed):
-        return plan(current, None, changed, full)
+        return plan(current, None, changed, full, releases_only=releases_only)
     with tempfile.TemporaryDirectory() as folder:
         # Keep the checkout and its index intact while resolving the old lockfile.
         with tempfile.TemporaryFile() as archive:
@@ -468,7 +478,8 @@ def with_base(root, base, changed, full=False):
             archive.seek(0)
             with tarfile.open(fileobj=archive) as tar:
                 tar.extractall(folder, filter="data")
-        return plan(current, metadata(Path(folder).resolve()), changed, full)
+        return plan(current, metadata(Path(folder).resolve()), changed, full,
+                    releases_only=releases_only)
 
 
 def changed_paths(root, base):
@@ -523,14 +534,57 @@ def plan_paths(root, changed, base=None):
     return orbit, selection
 
 
+def release_paths(root, paths):
+    """Project surfaces.select onto orbit_paths without loading Conn test graphs."""
+    paths = paths - {""}
+    large = len(paths) > surfaces.LARGE_DIFF
+    if not large:
+        paths = {p for p in paths if not (
+            p.startswith(surfaces.TRUSTED_TEST_PREFIXES) and p.endswith(".py")
+            and p not in surfaces.SCOPED_WORKFLOWS
+        )}
+    return {p for p in paths if not surfaces.under(p, "conn")
+            or p in surfaces.orbit_included_by(root)
+            or (not large and surfaces.conn_renderer_input(p))}
+
+
+def releases_only(root, paths, base=None):
+    changed = release_paths(root, paths)
+    # No Orbit paths means no includes, manifest comparisons or release seeds.
+    # Even prose outside Conn can be embedded by a member, so keep it in plan().
+    if not changed:
+        return []
+    if base is None:
+        return plan(metadata(root), None, changed, releases_only=True)
+    return with_base(root, base, changed, releases_only=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base", nargs="?",
                         help="commit to diff against HEAD, or 'all' for a push without a base")
+    parser.add_argument("--base", dest="base_option", help="same as the positional base")
+    parser.add_argument(RELEASES_ONLY_FLAG, action="store_true", help="print only the releases output")
     parser.add_argument("--paths", nargs="+", help="plan these paths instead of a diff (local use)")
     parser.add_argument("--explain", action="store_true", help="also print why to stderr")
     args = parser.parse_args()
+    if args.base_option is not None:
+        if args.base is not None:
+            parser.error("give the base only once")
+        args.base = args.base_option
     root = Path(run("git", "rev-parse", "--show-toplevel").decode().strip()).resolve()
+    if args.releases_only:
+        publishing.enabled("builds-main")  # Validate the same trusted switch as outputs().
+        if args.paths:
+            releases = releases_only(root, set(args.paths))
+        elif args.base == "all":
+            releases = list(BINARIES)
+        elif args.base:
+            releases = releases_only(root, changed_paths(root, args.base), args.base)
+        else:
+            parser.error("give a base commit, 'all', or --paths")
+        print("releases=" + json.dumps(releases, separators=(",", ":")))
+        return
     if args.paths:
         orbit, selection = plan_paths(root, set(args.paths))
     elif args.base == "all":

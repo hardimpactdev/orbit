@@ -1,6 +1,13 @@
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import plan as planner
+from test_surfaces import documents
 
 import surfaces
 from plan import (
@@ -58,6 +65,62 @@ class PlannerTests(unittest.TestCase):
         )
         return Workspace(root, {"packages": packages, "workspace_members": list(NAMES),
                                 "resolve": {"nodes": nodes}})
+
+    def test_release_only_cli_matches_full_output(self):
+        root = self.workspace.root
+        (root / "crates/agent/lib.rs").write_text('const SCRIPT: &str = include_str!("../../conn/script.py");')
+        base = self.make_workspace(self.root / "base", 'build = "old.rs"\n')
+
+        def archive(command, *, cwd, stdout, check):
+            self.assertEqual(command, ["git", "archive", "base"])
+            with tarfile.open(fileobj=stdout, mode="w") as tar:
+                tar.add(base.root, arcname=".")
+
+        def invoke(args):
+            output = io.StringIO()
+            with patch("sys.argv", ["plan.py", *args]), redirect_stdout(output):
+                planner.main()
+            return output.getvalue().splitlines()
+
+        cases = [
+            set(), {"docs/guide.mdx"}, {"conn/docs/index.mdx"}, {"tools/ci-plan/test_plan.py"},
+            {"crates/gateway/src/main.rs"}, {"crates/agent/src/main.rs"}, {"crates/macros/lib.rs"},
+            {"conn/script.py"}, {"asset.bin"}, {"docs/openapi.json"}, {"conn/docs/flow.js"},
+            {"Cargo.toml"}, {"Cargo.lock"}, {"crates/agent/Cargo.toml"},
+            {"deleted/Cargo.toml", "crates/agent/Cargo.toml"}, {".cargo/config.toml"},
+            {"scripts/package-orbit-agent-app.sh"}, {"tools/ci-plan/publishing.json"},
+            {"crates/agent/tests/foo.rs"}, {"crates/fixture/src/lib.rs"},
+        ]
+        with patch.object(planner, "run", return_value=str(root).encode()), \
+                patch.object(planner, "metadata", side_effect=lambda path: self.workspace if path == root else base), \
+                patch.object(surfaces, "load_all_metadata", return_value=documents(root)), \
+                patch("subprocess.run", side_effect=archive):
+            for paths in cases + [None]:
+                args = ["all"] if paths is None else ["--base", "base"]
+                with self.subTest(paths=paths), patch.object(planner, "changed_paths", return_value=paths):
+                    expected, = [line for line in invoke(args) if line.startswith("releases=")]
+                    with patch.object(surfaces, "select", side_effect=AssertionError), \
+                            patch.object(planner, "rust_shards", side_effect=AssertionError):
+                        self.assertEqual(invoke(["--releases-only", *args]), [expected])
+            self.assertEqual(invoke(["--releases-only", "--paths", "conn/script.py"]),
+                             ['releases=["orbit-agent"]'])
+
+    def test_release_paths_follow_the_selector_even_at_the_large_diff_boundary(self):
+        paths = {"conn/docs/flow.js", "tools/ci-plan/test_plan.py", "docs/index.mdx"}
+        for limit in (len(paths), len(paths) - 1):
+            with patch.object(surfaces, "LARGE_DIFF", limit):
+                self.assertEqual(planner.release_paths(self.workspace.root, paths),
+                                 surfaces.select(paths, self.workspace.root).orbit_paths)
+
+    def test_release_only_skips_metadata_for_empty_orbit_diff_and_never_scans_doctests(self):
+        with patch.object(planner, "metadata", return_value=self.workspace) as metadata, \
+                patch.object(planner, "has_rust_doctests", side_effect=AssertionError):
+            for paths in (set(), {"conn/docs/index.mdx"}, {"tools/ci-plan/test_plan.py"}):
+                self.assertEqual(planner.releases_only(self.workspace.root, paths, "base"), [])
+            metadata.assert_not_called()
+            self.assertEqual(planner.releases_only(self.workspace.root, {"crates/shared/lib.rs"}),
+                             ["orbit-gateway", "orbit-agent"])
+            metadata.assert_called_once_with(self.workspace.root)
 
     def test_the_core_yaml_nightly_updater_selects_only_its_check(self):
         """The updater's sources and the files they include select its feature-enabled clippy and tests

@@ -18,7 +18,12 @@ HERE = Path(__file__).resolve().parent
 RUNTIME = HERE.parents[1] / "crates/agent/src/executor/instance/fleet/runtime.rs"
 # The launcher the agent runs (planner_command), with its folder as argv[1].
 LAUNCH = ('import runpy, sys; p = sys.argv[1]; sys.path.insert(0, p); '
-          'sys.argv = [p + "/plan.py"] + sys.argv[2:]; runpy.run_path(sys.argv[0], run_name="__main__")')
+          'sys.argv = [p + "/plan.py"] + sys.argv[2:]; '
+          'import json, pathlib; flag = "--releases-only"; '
+          'declaration = ("RELEASES_ONLY_FLAG = " + json.dumps(flag)).encode(); '
+          'supported = declaration in pathlib.Path(sys.argv[0]).read_bytes().splitlines(); '
+          'sys.argv += [flag] if supported else []; '
+          'runpy.run_path(sys.argv[0], run_name="__main__")')
 
 
 def listed_modules():
@@ -73,6 +78,7 @@ class PlannerReuseTests(unittest.TestCase):
                              env={"PYTHONPATH": str(HERE), "PATH": "/usr/bin:/bin"})
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("usage:", run.stdout)
+        self.assertIn("--releases-only", run.stdout)
         check = subprocess.run([sys.executable, "-I", "-B", "-c",
                                 "import sys; sys.path.insert(0, sys.argv[1]); import publishing; "
                                 "print(publishing.load(publishing.FILE)['builds-main'])", str(self.scratch)],
