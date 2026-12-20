@@ -176,7 +176,10 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(station.bundle_id(), "com.nckrtl.conn-server");
     assert_eq!(station.executable_name(), "conn-server");
     assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
-    assert_eq!(station.helpers, &[ApprovedHelper::FactoryPortal]);
+    assert_eq!(
+        station.helper_layouts,
+        &[&[ApprovedHelper::FactoryPortal][..]]
+    );
     assert!(station.is_release_signing_enabled());
     assert!(!station.requires_signed_cef_runtime());
     assert!(ReleaseTarget::AgentStation.is_release_signing_enabled());
@@ -204,21 +207,61 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert!(commander.requires_signed_cef_runtime());
     assert!(ReleaseTarget::Commander.is_release_signing_enabled());
     assert_eq!(
-        commander.helpers,
+        commander.helper_layouts,
         &[
-            ApprovedHelper::ConnBrowserPanel,
-            ApprovedHelper::ConnDatabaseHelper,
-            ApprovedHelper::ConnCefHelper,
-            ApprovedHelper::ConnCefRenderer,
+            &[
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+            ][..],
+            &[
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ][..],
         ]
     );
     assert_eq!(
         commander.identical_presign_helper_pairs(),
-        &[(
-            ApprovedHelper::ConnCefHelper,
-            ApprovedHelper::ConnCefRenderer
-        )]
+        &[
+            (
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer
+            ),
+            (
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer
+            ),
+        ]
     );
+    // The nested CEF host is hardened-runtime only: never allow-jit.
+    assert!(
+        ApprovedHelper::ConnCefHost
+            .allowed_entitlements()
+            .is_empty()
+    );
+    assert_eq!(
+        ApprovedHelper::ConnCefHost.identifier(),
+        "com.nckrtl.conn.cef-host"
+    );
+    assert!(
+        ApprovedHelper::ConnCefHostHelper
+            .allowed_entitlements()
+            .is_empty()
+    );
+    assert_eq!(
+        ApprovedHelper::ConnCefHostRenderer.allowed_entitlements(),
+        &[ALLOW_JIT_ENTITLEMENT]
+    );
+    // A policy whose layouts drift from the closed contract is refused.
+    let drifted = ApprovedPolicy {
+        helper_layouts: &[COMMANDER_NESTED_CEF_HOST_HELPERS],
+        ..*commander
+    };
+    assert!(drifted.verify_requirements().is_err());
     assert_eq!(
         commander.cef_distribution_plist_keys(),
         Some(COMMANDER_CEF_PLIST_KEYS)
@@ -239,7 +282,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(orbit.bundle_id(), "dev.hardimpact.orbit");
     assert_eq!(orbit.executable_name(), "OrbitApp");
     assert_eq!(orbit.source_commit_plist_key(), "OrbitAppCommit");
-    assert!(orbit.helpers.is_empty());
+    assert_eq!(orbit.helper_layouts, &[&[][..]]);
     assert!(orbit.allowed_entitlements().is_empty());
     assert!(orbit.is_release_signing_enabled());
     assert!(!orbit.requires_signed_cef_runtime());
@@ -3341,12 +3384,21 @@ fn other_signed_cef_binding() -> SignedCefRuntimeBinding {
 }
 
 fn approved_commander(bytes: &[u8], cef: SignedCefRuntimeBinding) -> ApprovedRelease {
+    approved_commander_with_layout(bytes, cef, COMMANDER_FLAT_CEF_HELPERS)
+}
+
+fn approved_commander_with_layout(
+    bytes: &[u8],
+    cef: SignedCefRuntimeBinding,
+    helpers: &[ApprovedHelper],
+) -> ApprovedRelease {
     ApprovedRelease::new_commander(
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
         sha256_hex(bytes),
         cef,
+        helpers,
     )
     .expect("valid approved Commander release")
 }
@@ -3408,6 +3460,7 @@ fn commander_approval_requires_valid_signed_cef_binding_and_preserves_existing_f
             SAMPLE_COMMIT,
             sha256_hex(UNSIGNED_ZIP),
             bad,
+            COMMANDER_FLAT_CEF_HELPERS,
         )
         .unwrap_err();
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
@@ -3453,6 +3506,77 @@ fn commander_approval_requires_valid_signed_cef_binding_and_preserves_existing_f
         station_fp, expected_legacy_fp,
         "Station fingerprint must remain bit-for-bit compatible with prior operations"
     );
+}
+
+#[test]
+fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_input() {
+    let cef = sample_signed_cef_binding();
+    let input = InputArchive {
+        object: ObjectKey::parse("in-object").expect("key"),
+        sha256: sha256_hex(UNSIGNED_ZIP),
+        bytes: UNSIGNED_ZIP.len() as u64,
+    };
+    let output = ObjectKey::parse("out-object").expect("key");
+    for layout in [
+        COMMANDER_FLAT_CEF_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_HELPERS,
+    ] {
+        let release = approved_commander_with_layout(UNSIGNED_ZIP, cef.clone(), layout);
+        assert_eq!(release.helpers(), layout);
+        let artifact = ApprovedArtifact::App(release);
+        let order = build_sign_order(&artifact, input.clone(), output.clone());
+        let SignOrder::App(app_order) = &order else {
+            panic!("Commander builds an app order");
+        };
+        assert_eq!(app_order.helpers, layout);
+        validate_sign_order(&artifact, &order).expect("order matches approved release");
+        let op_input = build_operation_input(
+            &artifact,
+            &input.object,
+            &input.sha256,
+            input.bytes,
+            &output,
+            RetentionMode::Ephemeral,
+        );
+        assert_eq!(op_input["helpers"], json!(layout));
+    }
+
+    // Mixed, incomplete, extra, or duplicate helper sets are refused fail-closed.
+    for bad in [
+        vec![],
+        [COMMANDER_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
+        [
+            COMMANDER_FLAT_CEF_HELPERS,
+            &[
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ],
+        ]
+        .concat(),
+        COMMANDER_NESTED_CEF_HOST_HELPERS[..4].to_vec(),
+        [
+            COMMANDER_NESTED_CEF_HOST_HELPERS,
+            &[ApprovedHelper::FactoryPortal],
+        ]
+        .concat(),
+        [
+            COMMANDER_NESTED_CEF_HOST_HELPERS,
+            &[ApprovedHelper::ConnCefHost],
+        ]
+        .concat(),
+    ] {
+        let err = ApprovedRelease::new_commander(
+            APPROVED_REPOSITORY,
+            "0.7.8",
+            SAMPLE_COMMIT,
+            sha256_hex(UNSIGNED_ZIP),
+            cef.clone(),
+            &bad,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{bad:?}");
+    }
 }
 
 #[laravel::test(app = crate::testing::testing)]

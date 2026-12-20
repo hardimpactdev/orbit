@@ -2524,6 +2524,19 @@ struct CommanderBundleOpts {
     cf_bundle_name_override: Option<&'static str>,
     /// Replaces the `CFBundleDisplayName` value (default `Commander`).
     cf_bundle_display_name_override: Option<&'static str>,
+    /// Ships the CEF helpers inside the nested `Contents/Helpers/Commander CEF Host.app` with
+    /// `conn-cef-host` instead of flat under `Contents/MacOS/`.
+    nested_cef_host: bool,
+    /// With `nested_cef_host`, also keeps the flat CEF helpers (a mixed layout).
+    mixed_flat_cef_helpers: bool,
+    /// With `nested_cef_host`, omits `conn-cef-host` from the nested bundle.
+    omit_cef_host_executable: bool,
+    /// With `nested_cef_host`, adds an unexpected executable inside the nested bundle.
+    extra_cef_host_binary: bool,
+    /// With `nested_cef_host`, replaces the nested `CFBundleIdentifier`.
+    cef_host_identifier_override: Option<&'static str>,
+    /// Adds an unexpected nested `.app` under `Contents/Helpers/`.
+    extra_helpers_bundle: bool,
 }
 
 fn make_commander_inner_zip(
@@ -2587,6 +2600,12 @@ fn make_commander_inner_zip(
         helper_bin.clone()
     };
 
+    let host = format!("{app}/Contents/Helpers/Commander CEF Host.app");
+    let cef_dir = if opts.nested_cef_host {
+        format!("{host}/Contents/MacOS")
+    } else {
+        format!("{app}/Contents/MacOS")
+    };
     let mut entries: Vec<(String, Vec<u8>, Option<u32>)> = vec![
         (
             format!("{app}/Contents/Info.plist"),
@@ -2609,16 +2628,70 @@ fn make_commander_inner_zip(
             Some(0o100_755),
         ),
         (
-            format!("{app}/Contents/MacOS/conn-cef-helper"),
-            helper_bin,
+            format!("{cef_dir}/conn-cef-helper"),
+            helper_bin.clone(),
             Some(0o100_755),
         ),
         (
-            format!("{app}/Contents/MacOS/conn-cef-renderer"),
+            format!("{cef_dir}/conn-cef-renderer"),
             renderer_bin,
             Some(0o100_755),
         ),
     ];
+    if opts.nested_cef_host {
+        let host_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>{}</string>
+    <key>CFBundleExecutable</key>
+    <string>conn-cef-host</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+</dict>
+</plist>
+"#,
+            opts.cef_host_identifier_override
+                .unwrap_or("com.nckrtl.conn.cef-host")
+        );
+        entries.push((
+            format!("{host}/Contents/Info.plist"),
+            host_plist.into_bytes(),
+            Some(0o100_644),
+        ));
+        if !opts.omit_cef_host_executable {
+            entries.push((
+                format!("{host}/Contents/MacOS/conn-cef-host"),
+                b"\xcf\xfa\xed\xfe-cef-host-macho".to_vec(),
+                Some(0o100_755),
+            ));
+        }
+        if opts.extra_cef_host_binary {
+            entries.push((
+                format!("{host}/Contents/MacOS/conn-cef-gpu"),
+                b"\xcf\xfa\xed\xfe-unexpected".to_vec(),
+                Some(0o100_755),
+            ));
+        }
+        if opts.mixed_flat_cef_helpers {
+            for name in ["conn-cef-helper", "conn-cef-renderer"] {
+                entries.push((
+                    format!("{app}/Contents/MacOS/{name}"),
+                    helper_bin.clone(),
+                    Some(0o100_755),
+                ));
+            }
+        }
+    }
+    if opts.extra_helpers_bundle {
+        entries.push((
+            format!("{app}/Contents/Helpers/Other.app/Contents/MacOS/other"),
+            b"\xcf\xfa\xed\xfe-unexpected".to_vec(),
+            Some(0o100_755),
+        ));
+    }
     if !opts.omit_icon_file {
         let icon_bytes = if opts.empty_icon_file {
             Vec::new()
@@ -3142,6 +3215,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             COMMIT_1,
             sha256_hex(&inner_zip_1),
             diff_cef,
+            orbit_proto::macos_signing::COMMANDER_FLAT_CEF_HELPERS,
         )
         .unwrap();
         let diff_bound = BoundSigningInput {
@@ -3388,6 +3462,39 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
         extract_and_bind_artifact_zip(&valid_cand, valid_file.file.path(), Some(&expected_cef))
             .expect("valid pinned Commander must bind cleanly");
     assert_eq!(bound.artifact.signed_cef_runtime(), Some(&expected_cef));
+    let ApprovedArtifact::App(legacy_release) = &bound.artifact else {
+        panic!("Commander binds an app release");
+    };
+    assert_eq!(legacy_release.helpers(), COMMANDER_FLAT_CEF_HELPERS);
+
+    // 1b. The nested `Commander CEF Host.app` layout binds with its exact helper layout.
+    let nested_inner = make_commander_inner_zip(
+        "0.9.0",
+        COMMIT_1,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts {
+            nested_cef_host: true,
+            ..Default::default()
+        },
+    );
+    let nested_outer = make_commander_outer_zip("0.9.0", &nested_inner);
+    let nested_cand = verified_candidate(
+        SigningProduct::Commander,
+        COMMIT_1,
+        8203,
+        1,
+        9823,
+        &nested_outer,
+    );
+    let nested_file = write_downloaded_zip(dir.path(), &nested_outer);
+    let nested_bound =
+        extract_and_bind_artifact_zip(&nested_cand, nested_file.file.path(), Some(&expected_cef))
+            .expect("valid nested CEF host Commander must bind cleanly");
+    let ApprovedArtifact::App(nested_release) = &nested_bound.artifact else {
+        panic!("Commander binds an app release");
+    };
+    assert_eq!(nested_release.helpers(), COMMANDER_NESTED_CEF_HOST_HELPERS);
+    assert_eq!(nested_release.signed_cef_runtime(), Some(&expected_cef));
 
     // 2. Calling without `expected_cef` (`None`) fails closed.
     assert!(matches!(
@@ -3464,6 +3571,96 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
                 Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
                 CommanderBundleOpts {
                     extra_macos_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "mixed flat CEF helpers and nested Commander CEF Host.app",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    mixed_flat_cef_helpers: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host missing conn-cef-host",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    omit_cef_host_executable: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host with an unexpected executable",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    extra_cef_host_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host with non-identical conn-cef-helper and conn-cef-renderer",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    different_cef_renderer: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host with wrong CFBundleIdentifier",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    cef_host_identifier_override: Some("com.nckrtl.conn"),
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host with an extra flat binary under Contents/MacOS/",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    extra_macos_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "unexpected nested app under Contents/Helpers/",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    extra_helpers_bundle: true,
                     ..Default::default()
                 },
             ),

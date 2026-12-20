@@ -207,27 +207,49 @@ impl ApprovedMacApp {
         self.bundle().source_commit_plist_key()
     }
 
-    /// Exact nested helpers expected inside this bundle.
+    /// Exact nested helper layouts approved inside this bundle (see
+    /// [`ApprovedBundle::helper_layouts`]).
     #[must_use]
-    pub const fn expected_helpers(self) -> &'static [ApprovedHelper] {
-        self.bundle().required_helpers()
+    pub const fn helper_layouts(self) -> &'static [&'static [ApprovedHelper]] {
+        self.bundle().helper_layouts()
     }
 
-    /// Exact bundle-relative paths of all expected nested helper executables.
+    /// Selects the helper layout an extracted or installed bundle must satisfy exactly.
+    ///
+    /// `nested_bundle_exists` reports whether a bundle-relative nested `.app` directory is
+    /// present. A layout that ships a nested helper bundle is selected when that bundle exists;
+    /// otherwise the layout without nested bundles applies. Apps with a single layout always use
+    /// it. The caller then verifies the selected layout exactly, so a mixed bundle (flat CEF helpers
+    /// plus the nested CEF host) fails as unexpected `Contents/MacOS` entries.
     #[must_use]
-    pub const fn expected_helper_paths(self) -> &'static [&'static str] {
-        const COMMANDER_HELPER_PATHS: &[&str] = &[
-            ApprovedHelper::ConnBrowserPanel.relative_path(),
-            ApprovedHelper::ConnDatabaseHelper.relative_path(),
-            ApprovedHelper::ConnCefHelper.relative_path(),
-            ApprovedHelper::ConnCefRenderer.relative_path(),
-        ];
-        const STATION_HELPER_PATHS: &[&str] = &[ApprovedHelper::FactoryPortal.relative_path()];
-        match self {
-            Self::Commander => COMMANDER_HELPER_PATHS,
-            Self::Station => STATION_HELPER_PATHS,
-            Self::Orbit => &[],
+    pub fn select_helper_layout(
+        self,
+        nested_bundle_exists: impl Fn(&str) -> bool,
+    ) -> &'static [ApprovedHelper] {
+        let layouts = self.helper_layouts();
+        if let [only] = layouts {
+            return only;
         }
+        let nested_bundles = |layout: &[ApprovedHelper]| -> Vec<&'static str> {
+            layout
+                .iter()
+                .filter_map(|helper| helper.nested_bundle_path())
+                .collect()
+        };
+        layouts
+            .iter()
+            .copied()
+            .find(|layout| {
+                let nested = nested_bundles(layout);
+                !nested.is_empty() && nested.iter().any(|path| nested_bundle_exists(path))
+            })
+            .or_else(|| {
+                layouts
+                    .iter()
+                    .copied()
+                    .find(|layout| nested_bundles(layout).is_empty())
+            })
+            .unwrap_or(layouts[0])
     }
 
     /// Whether `expected_cef_runtime` may be supplied on an [`AppInstallOrder`] for this app.
@@ -1005,8 +1027,19 @@ mod tests {
         assert!(app.matches_icon_plist_value("Conn.icns"));
         assert!(!app.matches_icon_plist_value("AppIcon"));
         assert_eq!(app.source_commit_plist_key(), "OrbitSourceCommit");
-        assert_eq!(app.expected_helpers().len(), 4);
-        assert_eq!(app.expected_helper_paths().len(), 4);
+        assert_eq!(app.helper_layouts().len(), 2);
+        assert_eq!(
+            app.select_helper_layout(|_| false),
+            crate::macos_signing::COMMANDER_FLAT_CEF_HELPERS
+        );
+        assert_eq!(
+            app.select_helper_layout(|path| path == "Contents/Helpers/Commander CEF Host.app"),
+            crate::macos_signing::COMMANDER_NESTED_CEF_HOST_HELPERS
+        );
+        assert_eq!(
+            app.select_helper_layout(|path| path == "Contents/Helpers/Factory Portal.app"),
+            crate::macos_signing::COMMANDER_FLAT_CEF_HELPERS
+        );
         assert!(app.allows_cef_runtime());
         assert!(!app.allows_restart_if_running());
     }
@@ -1029,10 +1062,13 @@ mod tests {
         assert!(app.matches_icon_plist_value("AppIcon.icns"));
         assert!(!app.matches_icon_plist_value("Conn"));
         assert_eq!(app.source_commit_plist_key(), "ConnServerCommit");
-        assert_eq!(app.expected_helpers(), &[ApprovedHelper::FactoryPortal]);
         assert_eq!(
-            app.expected_helper_paths(),
-            &["Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen"]
+            app.helper_layouts(),
+            &[&[ApprovedHelper::FactoryPortal][..]]
+        );
+        assert_eq!(
+            app.select_helper_layout(|_| false),
+            &[ApprovedHelper::FactoryPortal]
         );
         assert!(!app.allows_cef_runtime());
         assert!(app.allows_restart_if_running());
@@ -1055,8 +1091,7 @@ mod tests {
         assert!(app.matches_icon_plist_value("Orbit.icns"));
         assert!(!app.matches_icon_plist_value("AppIcon"));
         assert_eq!(app.source_commit_plist_key(), "OrbitAppCommit");
-        assert!(app.expected_helpers().is_empty());
-        assert!(app.expected_helper_paths().is_empty());
+        assert!(app.select_helper_layout(|_| true).is_empty());
         assert!(!app.allows_cef_runtime());
         assert!(!app.allows_restart_if_running());
 

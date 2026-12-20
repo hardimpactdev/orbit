@@ -475,11 +475,35 @@ impl SignedCefRuntimeBinding {
 /// See [`ApprovedBundle::transition_legacy_bundle_names`].
 pub const LEGACY_CONN_GPUI_BUNDLE_NAME: &str = "Conn GPUI.app";
 
+/// Bundle-relative path of Commander's sealed nested CEF host bundle.
+pub const COMMANDER_CEF_HOST_BUNDLE_PATH: &str = "Contents/Helpers/Commander CEF Host.app";
+
+/// Legacy (rollback-compatible) Commander helper layout: four flat helpers under
+/// `Contents/MacOS/`, no nested CEF host bundle.
+pub const COMMANDER_FLAT_CEF_HELPERS: &[ApprovedHelper] = &[
+    ApprovedHelper::ConnBrowserPanel,
+    ApprovedHelper::ConnDatabaseHelper,
+    ApprovedHelper::ConnCefHelper,
+    ApprovedHelper::ConnCefRenderer,
+];
+
+/// Nested CEF host Commander helper layout: `conn-browser-panel` and `conn-database-helper` under
+/// `Contents/MacOS/`, and the sealed [`COMMANDER_CEF_HOST_BUNDLE_PATH`] holding `conn-cef-host`,
+/// `conn-cef-helper`, and `conn-cef-renderer`. Listed in inside-out signing order.
+pub const COMMANDER_NESTED_CEF_HOST_HELPERS: &[ApprovedHelper] = &[
+    ApprovedHelper::ConnBrowserPanel,
+    ApprovedHelper::ConnDatabaseHelper,
+    ApprovedHelper::ConnCefHostHelper,
+    ApprovedHelper::ConnCefHostRenderer,
+    ApprovedHelper::ConnCefHost,
+];
+
 /// Closed set of approved macOS `.app` bundles in the `macos.app_sign` schema.
 ///
 /// [`Self::Station`], [`Self::ConnGpui`], and [`Self::OrbitAgent`] are operable `.app` release
-/// signing targets. [`Self::ConnGpui`] requires its exact four flat helpers under
-/// `Contents/MacOS/` and a Hub-verified [`SignedCefRuntimeBinding`]. Standalone Chromium (CEF)
+/// signing targets. [`Self::ConnGpui`] requires exactly one of its helper layouts
+/// ([`COMMANDER_FLAT_CEF_HELPERS`] or [`COMMANDER_NESTED_CEF_HOST_HELPERS`]) and a Hub-verified
+/// [`SignedCefRuntimeBinding`]. Standalone Chromium (CEF)
 /// runtime signing is gated separately via [`ApprovedChromium`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -514,6 +538,18 @@ pub enum ApprovedHelper {
     /// Standalone `conn-web` CEF renderer helper (`Contents/MacOS/conn-cef-renderer`, identical
     /// pre-sign bytes to [`Self::ConnCefHelper`], ONLY `com.apple.security.cs.allow-jit=true`).
     ConnCefRenderer,
+    /// CEF non-renderer helper inside the nested CEF host bundle
+    /// (`Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper`, identical
+    /// pre-sign bytes to [`Self::ConnCefHostRenderer`], 0 entitlements).
+    ConnCefHostHelper,
+    /// CEF renderer helper inside the nested CEF host bundle
+    /// (`Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-renderer`, identical
+    /// pre-sign bytes to [`Self::ConnCefHostHelper`], ONLY `com.apple.security.cs.allow-jit=true`).
+    ConnCefHostRenderer,
+    /// Sealed nested Commander CEF host bundle (`Contents/Helpers/Commander CEF Host.app`,
+    /// main executable `conn-cef-host`, `com.nckrtl.conn.cef-host`, hardened runtime, 0
+    /// entitlements). Signed after [`Self::ConnCefHostHelper`] and [`Self::ConnCefHostRenderer`].
+    ConnCefHost,
     /// Factory Portal screen helper nested `.app` bundle
     /// (`Contents/Helpers/Factory Portal.app`, `com.nckrtl.conn-screen`, 0 entitlements).
     FactoryPortal,
@@ -528,6 +564,15 @@ impl ApprovedHelper {
             Self::ConnDatabaseHelper => "Contents/MacOS/conn-database-helper",
             Self::ConnCefHelper => "Contents/MacOS/conn-cef-helper",
             Self::ConnCefRenderer => "Contents/MacOS/conn-cef-renderer",
+            Self::ConnCefHostHelper => {
+                "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper"
+            }
+            Self::ConnCefHostRenderer => {
+                "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-renderer"
+            }
+            Self::ConnCefHost => {
+                "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host"
+            }
             Self::FactoryPortal => "Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
         }
     }
@@ -540,9 +585,38 @@ impl ApprovedHelper {
             Self::ConnBrowserPanel
             | Self::ConnDatabaseHelper
             | Self::ConnCefHelper
-            | Self::ConnCefRenderer => None,
+            | Self::ConnCefRenderer
+            | Self::ConnCefHostHelper
+            | Self::ConnCefHostRenderer => None,
+            Self::ConnCefHost => Some(COMMANDER_CEF_HOST_BUNDLE_PATH),
             Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app"),
         }
+    }
+
+    /// Bundle-relative path of the nested `.app` directory that contains this flat helper
+    /// executable, or `None` when the helper lives directly in the outer `Contents/MacOS/` or is
+    /// itself a nested bundle.
+    #[must_use]
+    pub const fn containing_bundle_path(self) -> Option<&'static str> {
+        match self {
+            Self::ConnCefHostHelper | Self::ConnCefHostRenderer => {
+                Some(COMMANDER_CEF_HOST_BUNDLE_PATH)
+            }
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::ConnCefRenderer
+            | Self::ConnCefHost
+            | Self::FactoryPortal => None,
+        }
+    }
+
+    /// Whether this nested helper bundle is a launchd-managed helper app whose
+    /// `Contents/Info.plist` pins the release version and which ships its launchd plist at
+    /// `Contents/Resources/<identifier>.plist`.
+    #[must_use]
+    pub const fn is_launchd_helper_bundle(self) -> bool {
+        matches!(self, Self::FactoryPortal)
     }
 
     /// Exact code-signing identifier embedded when signing this helper.
@@ -551,24 +625,28 @@ impl ApprovedHelper {
         match self {
             Self::ConnBrowserPanel => "com.nckrtl.conn.browser-panel",
             Self::ConnDatabaseHelper => "com.nckrtl.conn.database-helper",
-            Self::ConnCefHelper => "com.nckrtl.conn.cef-helper",
-            Self::ConnCefRenderer => "com.nckrtl.conn.cef-renderer",
+            Self::ConnCefHelper | Self::ConnCefHostHelper => "com.nckrtl.conn.cef-helper",
+            Self::ConnCefRenderer | Self::ConnCefHostRenderer => "com.nckrtl.conn.cef-renderer",
+            Self::ConnCefHost => "com.nckrtl.conn.cef-host",
             Self::FactoryPortal => "com.nckrtl.conn-screen",
         }
     }
 
     /// Exact hardened-runtime entitlement keys permitted for this helper.
     ///
-    /// Only [`Self::ConnCefRenderer`] receives [`ALLOW_JIT_ENTITLEMENT`]; every other helper gets
-    /// zero entitlements, and macOS Library Validation stays enabled everywhere.
+    /// Only the CEF renderers ([`Self::ConnCefRenderer`], [`Self::ConnCefHostRenderer`]) receive
+    /// [`ALLOW_JIT_ENTITLEMENT`]; every other helper, including [`Self::ConnCefHost`], gets zero
+    /// entitlements, and macOS Library Validation stays enabled everywhere.
     #[must_use]
     pub const fn allowed_entitlements(self) -> &'static [&'static str] {
         match self {
             Self::ConnBrowserPanel
             | Self::ConnDatabaseHelper
             | Self::ConnCefHelper
+            | Self::ConnCefHostHelper
+            | Self::ConnCefHost
             | Self::FactoryPortal => &[],
-            Self::ConnCefRenderer => &[ALLOW_JIT_ENTITLEMENT],
+            Self::ConnCefRenderer | Self::ConnCefHostRenderer => &[ALLOW_JIT_ENTITLEMENT],
         }
     }
 
@@ -686,7 +764,7 @@ impl ApprovedBundle {
         }
     }
 
-    /// Exact nested helpers permitted and required inside this bundle.
+    /// Every nested helper that may appear in some approved layout of this bundle.
     #[must_use]
     pub const fn permitted_helpers(self) -> &'static [ApprovedHelper] {
         match self {
@@ -697,29 +775,92 @@ impl ApprovedBundle {
                 ApprovedHelper::ConnDatabaseHelper,
                 ApprovedHelper::ConnCefHelper,
                 ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
             ],
         }
     }
 
-    /// Exact nested helper set required on every signing order for this bundle.
+    /// Exact nested helper layouts approved for this bundle. A signing order, receipt, or installed
+    /// bundle carries exactly one of these sets; mixing helpers from two layouts is refused.
     #[must_use]
-    pub const fn required_helpers(self) -> &'static [ApprovedHelper] {
-        self.permitted_helpers()
+    pub const fn helper_layouts(self) -> &'static [&'static [ApprovedHelper]] {
+        match self {
+            Self::Station => &[&[ApprovedHelper::FactoryPortal]],
+            Self::OrbitAgent | Self::Orbit => &[&[]],
+            Self::ConnGpui => &[
+                COMMANDER_FLAT_CEF_HELPERS,
+                COMMANDER_NESTED_CEF_HOST_HELPERS,
+            ],
+        }
+    }
+
+    /// Returns the approved layout whose exact helper set equals `helpers` (order-insensitive).
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `helpers` lists a duplicate or unpermitted helper, or does not
+    /// equal exactly one approved layout (including mixed layouts).
+    pub fn helper_layout(
+        self,
+        helpers: &[ApprovedHelper],
+    ) -> Result<&'static [ApprovedHelper], String> {
+        let permitted = self.permitted_helpers();
+        let mut seen = BTreeSet::new();
+        for &helper in helpers {
+            if !permitted.contains(&helper) {
+                return Err(format!(
+                    "helper {helper:?} is not permitted for bundle {self:?}"
+                ));
+            }
+            if !seen.insert(helper) {
+                return Err(format!("duplicate helper {helper:?} for bundle {self:?}"));
+            }
+        }
+        self.helper_layouts()
+            .iter()
+            .copied()
+            .find(|layout| {
+                layout.len() == seen.len() && layout.iter().all(|helper| seen.contains(helper))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "helpers {seen:?} do not match exactly one approved helper layout for bundle {self:?}"
+                )
+            })
     }
 
     /// Pairs of flat helper executables that must have identical pre-sign bytes (sourced from a
-    /// single standalone `conn-web` binary before per-helper signing).
+    /// single standalone `conn-web` binary before per-helper signing), across all layouts. Use
+    /// [`Self::identical_presign_helper_pairs_in`] for the pairs of one layout.
     #[must_use]
     pub const fn identical_presign_helper_pairs(
         self,
     ) -> &'static [(ApprovedHelper, ApprovedHelper)] {
         match self {
             Self::Station | Self::OrbitAgent | Self::Orbit => &[],
-            Self::ConnGpui => &[(
-                ApprovedHelper::ConnCefHelper,
-                ApprovedHelper::ConnCefRenderer,
-            )],
+            Self::ConnGpui => &[
+                (
+                    ApprovedHelper::ConnCefHelper,
+                    ApprovedHelper::ConnCefRenderer,
+                ),
+                (
+                    ApprovedHelper::ConnCefHostHelper,
+                    ApprovedHelper::ConnCefHostRenderer,
+                ),
+            ],
         }
+    }
+
+    /// Identical pre-sign helper pairs whose both members are in `helpers` (one layout).
+    pub fn identical_presign_helper_pairs_in<'a>(
+        self,
+        helpers: &'a [ApprovedHelper],
+    ) -> impl Iterator<Item = (ApprovedHelper, ApprovedHelper)> + 'a {
+        self.identical_presign_helper_pairs()
+            .iter()
+            .copied()
+            .filter(|(first, second)| helpers.contains(first) && helpers.contains(second))
     }
 
     /// Exact hardened-runtime entitlements permitted on the outer `.app` bundle (always zero;
@@ -1114,27 +1255,7 @@ impl AppSignOrder {
                 self.input.bytes
             ));
         }
-        let permitted = self.bundle.permitted_helpers();
-        let mut seen = BTreeSet::new();
-        for &helper in &self.helpers {
-            if !permitted.contains(&helper) {
-                return Err(format!(
-                    "helper {helper:?} is not permitted for bundle {:?}",
-                    self.bundle
-                ));
-            }
-            if !seen.insert(helper) {
-                return Err(format!("duplicate helper {helper:?} in order"));
-            }
-        }
-        let required: BTreeSet<ApprovedHelper> =
-            self.bundle.required_helpers().iter().copied().collect();
-        if seen != required {
-            return Err(format!(
-                "helpers {seen:?} must match exact required helper set {required:?} for bundle {:?}",
-                self.bundle
-            ));
-        }
+        self.bundle.helper_layout(&self.helpers)?;
         match (
             self.bundle.requires_signed_cef_runtime(),
             &self.signed_cef_runtime,
@@ -1229,6 +1350,9 @@ impl AppSignReceipt {
                 return Err(format!("receipt lists duplicate signed helper {helper:?}"));
             }
         }
+        // Exact layout membership is enforced on dispatch by [`AppSignOrder::validate`]; receipts
+        // also re-verify retained legacy runs (Station `helpers: []`), so only require
+        // permitted, unique helpers equal to the order's set here.
         let permitted: BTreeSet<ApprovedHelper> =
             order.bundle.permitted_helpers().iter().copied().collect();
         let mut want_helpers = BTreeSet::new();
@@ -2028,24 +2152,103 @@ mod tests {
                 .is_none()
         );
 
-        // Planned Commander packaging inventory: exact 4 flat helpers, only ConnCefRenderer gets
-        // allow-jit, zero entitlements everywhere else, library validation never disabled.
+        // Commander packaging inventory: exactly the legacy 4 flat helpers or the nested CEF host
+        // layout; only the CEF renderers get allow-jit, zero entitlements everywhere else,
+        // library validation never disabled.
         assert_eq!(
-            ApprovedBundle::ConnGpui.required_helpers(),
+            ApprovedBundle::ConnGpui.helper_layouts(),
             &[
-                ApprovedHelper::ConnBrowserPanel,
-                ApprovedHelper::ConnDatabaseHelper,
-                ApprovedHelper::ConnCefHelper,
-                ApprovedHelper::ConnCefRenderer,
+                &[
+                    ApprovedHelper::ConnBrowserPanel,
+                    ApprovedHelper::ConnDatabaseHelper,
+                    ApprovedHelper::ConnCefHelper,
+                    ApprovedHelper::ConnCefRenderer,
+                ][..],
+                &[
+                    ApprovedHelper::ConnBrowserPanel,
+                    ApprovedHelper::ConnDatabaseHelper,
+                    ApprovedHelper::ConnCefHostHelper,
+                    ApprovedHelper::ConnCefHostRenderer,
+                    ApprovedHelper::ConnCefHost,
+                ][..],
             ]
         );
         assert_eq!(
-            ApprovedBundle::ConnGpui.identical_presign_helper_pairs(),
-            &[(
+            ApprovedBundle::ConnGpui
+                .identical_presign_helper_pairs_in(COMMANDER_FLAT_CEF_HELPERS)
+                .collect::<Vec<_>>(),
+            vec![(
                 ApprovedHelper::ConnCefHelper,
                 ApprovedHelper::ConnCefRenderer,
             )]
         );
+        assert_eq!(
+            ApprovedBundle::ConnGpui
+                .identical_presign_helper_pairs_in(COMMANDER_NESTED_CEF_HOST_HELPERS)
+                .collect::<Vec<_>>(),
+            vec![(
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+            )]
+        );
+        // Inside-out signing order follows the enum order: nested CEF helpers before the host
+        // bundle that seals them.
+        let mut sorted = COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec();
+        sorted.sort();
+        assert_eq!(sorted, COMMANDER_NESTED_CEF_HOST_HELPERS);
+        assert_eq!(
+            ApprovedHelper::ConnCefHost.nested_bundle_path(),
+            Some("Contents/Helpers/Commander CEF Host.app")
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefHost.relative_path(),
+            "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host"
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefHost.identifier(),
+            "com.nckrtl.conn.cef-host"
+        );
+        assert!(
+            ApprovedHelper::ConnCefHost
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert!(!ApprovedHelper::ConnCefHost.is_launchd_helper_bundle());
+        assert_eq!(
+            ApprovedHelper::ConnCefHostHelper.relative_path(),
+            "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper"
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefHostHelper.identifier(),
+            "com.nckrtl.conn.cef-helper"
+        );
+        assert!(
+            ApprovedHelper::ConnCefHostHelper
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefHostRenderer.relative_path(),
+            "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-renderer"
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefHostRenderer.identifier(),
+            "com.nckrtl.conn.cef-renderer"
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefHostRenderer.allowed_entitlements(),
+            &[ALLOW_JIT_ENTITLEMENT]
+        );
+        for helper in [
+            ApprovedHelper::ConnCefHostHelper,
+            ApprovedHelper::ConnCefHostRenderer,
+        ] {
+            assert_eq!(helper.nested_bundle_path(), None);
+            assert_eq!(
+                helper.containing_bundle_path(),
+                Some(COMMANDER_CEF_HOST_BUNDLE_PATH)
+            );
+        }
         assert_eq!(
             ApprovedHelper::ConnCefHelper.relative_path(),
             "Contents/MacOS/conn-cef-helper"
@@ -2117,6 +2320,33 @@ mod tests {
         let conn = commander_order();
         conn.validate()
             .expect("conn_gpui order valid with exact 4 helpers and signed CEF binding");
+        let nested = AppSignOrder {
+            helpers: COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+            ..commander_order()
+        };
+        nested
+            .validate()
+            .expect("conn_gpui order valid with nested CEF host layout");
+        let nested_wire = serde_json::to_value(&nested).expect("serialize nested order");
+        assert_eq!(
+            nested_wire["helpers"],
+            json!([
+                "conn_browser_panel",
+                "conn_database_helper",
+                "conn_cef_host_helper",
+                "conn_cef_host_renderer",
+                "conn_cef_host"
+            ])
+        );
+        let nested_back: AppSignOrder =
+            serde_json::from_value(nested_wire).expect("deserialize nested order");
+        assert_eq!(nested_back, nested);
+        // Layout order in the order payload does not matter.
+        let mut reversed = nested.clone();
+        reversed.helpers.reverse();
+        reversed
+            .validate()
+            .expect("helper order is not significant");
         let conn_wire = serde_json::to_value(&conn).expect("serialize commander");
         let cef_keys: BTreeSet<&str> = conn_wire["signed_cef_runtime"]
             .as_object()
@@ -2227,8 +2457,51 @@ mod tests {
         bad_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel];
         assert!(bad_helper.validate().is_err());
 
-        // Commander MUST carry the exact 4-helper set; missing any helper is rejected.
+        // Commander MUST carry exactly one approved layout; missing, extra, or mixed helpers are
+        // rejected.
         for incomplete in [
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHost,
+            ],
+            // Mixed: flat CEF helpers plus the nested host.
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnCefHost,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::FactoryPortal,
+            ],
             vec![],
             vec![
                 ApprovedHelper::ConnBrowserPanel,
@@ -2245,10 +2518,8 @@ mod tests {
             ],
         ] {
             let order = AppSignOrder {
-                bundle: ApprovedBundle::ConnGpui,
                 helpers: incomplete.clone(),
-                expected_bundle_id: "com.nckrtl.conn".into(),
-                ..station_order()
+                ..commander_order()
             };
             assert!(
                 order.validate().is_err(),
@@ -2423,6 +2694,34 @@ mod tests {
         let cmd_back: AppSignReceipt =
             serde_json::from_value(cmd_wire).expect("deserialize commander receipt");
         assert_eq!(cmd_back, cmd_receipt);
+
+        // Nested CEF host receipts validate only against a nested order, never across layouts.
+        let nested_order = AppSignOrder {
+            helpers: COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+            ..cmd_order.clone()
+        };
+        let nested_receipt = AppSignReceipt {
+            signed_helpers: COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+            ..cmd_receipt.clone()
+        };
+        nested_receipt
+            .validate_against(&nested_order, "orbit-out-mini")
+            .expect("nested CEF host receipt validates");
+        assert!(
+            nested_receipt
+                .validate_against(&cmd_order, "orbit-out-mini")
+                .is_err()
+        );
+        assert!(
+            cmd_receipt
+                .validate_against(&nested_order, "orbit-out-mini")
+                .is_err()
+        );
+        let mixed_order = AppSignOrder {
+            helpers: [COMMANDER_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
+            ..cmd_order.clone()
+        };
+        assert!(mixed_order.validate().is_err());
 
         let mut missing_cmd_cef = cmd_receipt.clone();
         missing_cmd_cef.signed_cef_runtime = None;
@@ -2919,7 +3218,7 @@ mod tests {
         assert!(!bundle.matches_icon_plist_value(""));
         assert_eq!(bundle.source_commit_plist_key(), "OrbitAgentCommit");
         assert!(bundle.permitted_helpers().is_empty());
-        assert!(bundle.required_helpers().is_empty());
+        assert_eq!(bundle.helper_layouts(), &[&[][..]]);
         assert!(bundle.identical_presign_helper_pairs().is_empty());
         assert!(bundle.allowed_entitlements().is_empty());
         assert!(bundle.cef_distribution_plist_keys().is_none());
