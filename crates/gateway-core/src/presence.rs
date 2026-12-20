@@ -1219,18 +1219,22 @@ async fn task_node(node: &str) -> Option<TaskNode> {
     }
 }
 
-/// Failure-retry backoff when advisory subscribe or CONNZ seeding fails (1, 2, 5, 10, 30 s, then
-/// 30 s until seeding succeeds). Never runs once seeding succeeds.
-const SEED_RETRY_BACKOFF: &[Duration] = &[
+/// Short backoff for retrying presence/state seeding on transient failure (0.5, 1, 2, 4, 8 s).
+const RETRY_BACKOFF: &[Duration] = &[
+    Duration::from_millis(500),
     Duration::from_secs(1),
     Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-    Duration::from_secs(30),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
 ];
 
-fn retry_delay(backoff: &[Duration], attempt: usize) -> Duration {
-    backoff[attempt.min(backoff.len() - 1)]
+/// Maximum time [`start`] spends retrying the initial advisory subscribe + CONNZ seed before
+/// failing startup (kept inside the release swap's 30 s health deadline so a misordered rollout
+/// fails `/health` and rolls back instead of booting with every node offline).
+const STARTUP_SEED_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn retry_delay(attempt: usize) -> Duration {
+    RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)]
 }
 
 /// Waits for `delay` before the next seed retry, waking early if Hub's NATS connection reconnects.
@@ -1257,43 +1261,59 @@ async fn wait_retry(delay: Duration, nats_connection: &mut watch::Receiver<(u64,
 /// presence from CONNZ and node states from KV before answering, then follows both until the
 /// Gateway stops.
 ///
-/// If advisory subscribe or CONNZ seeding fails at startup (for example while the live broker still
-/// runs an older authorization before the `nats` node converges), logs a warning, returns `Ok(())`
-/// so Hub boots and serves `/health`, and retries seeding in the background with bounded backoff
-/// (`1, 2, 5, 10, 30 s`, then every `30 s`) until it succeeds. Re-subscribes and re-seeds on every
-/// Hub NATS reconnect or stream interruption.
+/// Retries the initial subscribe + CONNZ seed with short backoff (`0.5, 1, 2, 4, 8 s`) for up to
+/// [`STARTUP_SEED_TIMEOUT`]; if seeding still fails, returns the error so the Gateway fails
+/// `/health` and the release rolls back. After startup succeeds, re-subscribes and re-seeds on
+/// every Hub NATS reconnect or stream interruption using the same short backoff.
 pub async fn start(state: &AppState) -> anyhow::Result<()> {
-    start_with_options(state, DISCONNECT_GRACE, SEED_RETRY_BACKOFF).await
+    start_with_grace(state, DISCONNECT_GRACE).await
 }
 
-async fn start_with_options(
-    state: &AppState,
-    grace: Duration,
-    retry_backoff: &'static [Duration],
-) -> anyhow::Result<()> {
+async fn start_with_grace(state: &AppState, grace: Duration) -> anyhow::Result<()> {
     let node_states = bucket(&state.nats, &state.subject_prefix).await?;
     let mut nats_connection = state.nats_connection.subscribe();
-    // Mark the current connection state seen before seeding so a reconnect during or after seed
-    // triggers a fresh CONNZ snapshot.
-    let _ = nats_connection.borrow_and_update();
     let mut follower = Follower {
         state: state.clone(),
         node_states,
         grace,
     };
-    let initial = match follower.seed(false).await {
-        Ok(seeded) => Some(seeded),
-        Err(err) => {
-            tracing::warn!(
-                %err,
-                "presence advisory/CONNZ seed failed at startup; continuing boot and retrying in background"
-            );
-            None
+    let initial = {
+        let deadline = tokio::time::Instant::now() + STARTUP_SEED_TIMEOUT;
+        let mut attempt = 0usize;
+        loop {
+            // Mark the current connection state seen before seeding so a reconnect during or after
+            // seed triggers a fresh CONNZ snapshot.
+            let _ = nats_connection.borrow_and_update();
+            let seeded = match tokio::time::timeout_at(deadline, follower.seed(false)).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "presence advisory/CONNZ seed timed out after {}s",
+                    STARTUP_SEED_TIMEOUT.as_secs()
+                )),
+            };
+            match seeded {
+                Ok(seeded) => break seeded,
+                Err(err) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let delay = retry_delay(attempt);
+                    if delay >= remaining {
+                        return Err(err);
+                    }
+                    attempt = attempt.saturating_add(1);
+                    tracing::warn!(
+                        %err,
+                        retry_secs = delay.as_secs_f64(),
+                        "presence advisory/CONNZ seed failed at startup; retrying"
+                    );
+                    if !wait_retry(delay, &mut nats_connection).await {
+                        return Err(err);
+                    }
+                }
+            }
         }
     };
     laravel::task::spawn(async move {
-        let mut from = initial;
-        let mut initial_retry = from.is_none();
+        let mut from = Some(initial);
         loop {
             if let Some((advisories, state_seq)) = from.take()
                 && let Err(err) = follower
@@ -1304,19 +1324,11 @@ async fn start_with_options(
             }
             let mut attempt = 0usize;
             from = Some(loop {
-                if initial_retry {
-                    initial_retry = false;
-                    let delay = retry_delay(retry_backoff, attempt);
-                    attempt = attempt.saturating_add(1);
-                    if !wait_retry(delay, &mut nats_connection).await {
-                        return;
-                    }
-                }
                 let _ = nats_connection.borrow_and_update();
                 match follower.seed(true).await {
                     Ok(seeded) => break seeded,
                     Err(err) => {
-                        let delay = retry_delay(retry_backoff, attempt);
+                        let delay = retry_delay(attempt);
                         attempt = attempt.saturating_add(1);
                         tracing::warn!(
                             %err,
@@ -1385,11 +1397,12 @@ mod tests {
     }
 
     #[test]
-    fn seed_retry_backoff_is_bounded() {
-        let got: Vec<u64> = (0..8)
-            .map(|attempt| retry_delay(SEED_RETRY_BACKOFF, attempt).as_secs())
+    fn retry_backoff_is_short_and_bounded() {
+        let got: Vec<u128> = (0..7)
+            .map(|attempt| retry_delay(attempt).as_millis())
             .collect();
-        assert_eq!(got, vec![1, 2, 5, 10, 30, 30, 30, 30]);
+        assert_eq!(got, vec![500, 1000, 2000, 4000, 8000, 8000, 8000]);
+        assert!(STARTUP_SEED_TIMEOUT <= Duration::from_secs(20));
     }
 
     #[test]
@@ -2137,9 +2150,7 @@ mod tests {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
             let live = Live::start(&[("a", &a), ("b", &b)]).await;
             let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
-            start_with_options(&s, Duration::from_secs(2), SEED_RETRY_BACKOFF)
-                .await
-                .unwrap();
+            start_with_grace(&s, Duration::from_secs(2)).await.unwrap();
             node_updates(&s).await;
 
             // A secondary connection for `a` never brings `a` online.
@@ -2203,7 +2214,7 @@ mod tests {
             let mut again = s.clone();
             again.presence = Presence::default();
             again.node_states = crate::converge::NodeStates::default();
-            start_with_options(&again, Duration::from_secs(2), SEED_RETRY_BACKOFF)
+            start_with_grace(&again, Duration::from_secs(2))
                 .await
                 .unwrap();
             assert!(again.presence.is_online("b"));
@@ -2214,23 +2225,9 @@ mod tests {
             );
         }
 
-        /// Starting Hub against a broker still running the pre-PR authorization (without
-        /// `$SYS.REQ.ACCOUNT.ORBIT.CONNZ` or `$SYS.ACCOUNT.ORBIT.*` exports) succeeds so Hub can
-        /// serve `/health` and converge the broker; once the broker config is rewritten and reloaded
-        /// via SIGHUP, the background retry seeds CONNZ and subsequent main agent connects mark
-        /// nodes online.
-        #[laravel::test(app = crate::testing::testing)]
-        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_hub_starts_on_pre_pr_broker_and_recovers_after_sighup_reload(
-            app: Application,
-        ) {
-            const FAST_BACKOFF: &[Duration] =
-                &[Duration::from_millis(100), Duration::from_millis(200)];
-
-            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let keys = crate::nats_auth::tests::keys();
+        fn pre_pr_authorization(keys: &crate::nats_auth::Keys) -> String {
             let auth = keys.authorization();
-            let pre_pr_auth = format!(
+            format!(
                 "system_account: SYS\n\
                  accounts {{\n\
                    SYS {{ exports: [\n\
@@ -2246,25 +2243,64 @@ mod tests {
                  }}\n\
                  authorization {{ auth_callout {{ issuer: {}, account: ORBIT, auth_users: [ {} ] }} }}\n",
                 auth.gateway, auth.issuer, auth.gateway
-            );
+            )
+        }
+
+        /// Starting Hub against a broker still running the pre-PR authorization (without
+        /// `$SYS.REQ.ACCOUNT.ORBIT.CONNZ` or `$SYS.ACCOUNT.ORBIT.*` exports) retries briefly and
+        /// returns an error within ~20 s so `/health` fails and the release rolls back to the
+        /// previous Hub instead of booting with every node offline.
+        #[laravel::test(app = crate::testing::testing)]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_hub_start_fails_within_budget_on_pre_pr_broker(app: Application) {
+            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+            let keys = crate::nats_auth::tests::keys();
+            let pre_pr_auth = pre_pr_authorization(&keys);
             let live = Live::start_with_authorization(&[("a", &a), ("b", &b)], &pre_pr_auth).await;
             let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
 
-            // Connect `b` before Hub starts so CONNZ seeding after SIGHUP picks it up.
             let _main_b = connect_main(&live, "b", &b).await;
 
-            // Hub boots cleanly even though CONNZ has no responders on the pre-PR broker.
-            start_with_options(&s, Duration::from_secs(2), FAST_BACKOFF)
+            let started = std::time::Instant::now();
+            let err = start(&s)
                 .await
-                .expect("presence::start must succeed on a pre-PR broker");
-            assert!(!s.presence.is_online("b"));
+                .expect_err("presence::start must fail when CONNZ never responds");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_secs(14) && elapsed <= Duration::from_secs(21),
+                "expected bounded startup retry within ~20 s, took {elapsed:?} ({err:#})"
+            );
+            assert!(
+                err.to_string().contains("no responders"),
+                "expected CONNZ no responders error, got: {err:#}"
+            );
+        }
+
+        /// When `$SYS.REQ.ACCOUNT.ORBIT.CONNZ` becomes available after a short delay during
+        /// startup (e.g. a concurrent broker reload), `presence::start` retries, returns `Ok(())`,
+        /// seeds already-connected nodes from CONNZ, and receives subsequent connect advisories.
+        #[laravel::test(app = crate::testing::testing)]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_hub_start_retries_and_seeds_when_connz_recovers(app: Application) {
+            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+            let keys = crate::nats_auth::tests::keys();
+            let pre_pr_auth = pre_pr_authorization(&keys);
+            let live = Live::start_with_authorization(&[("a", &a), ("b", &b)], &pre_pr_auth).await;
+            let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
+
+            // Connect `b` before Hub starts so CONNZ seeding after the reload picks it up.
+            let _main_b = connect_main(&live, "b", &b).await;
+
+            let (start_result, ()) = tokio::join!(start(&s), async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                live.reload_authorization(&keys.server_config());
+            });
+            start_result.expect("presence::start succeeds once CONNZ responds");
+            assert!(
+                s.presence.is_online("b"),
+                "expected CONNZ seed to mark already-connected b online before start returned"
+            );
             assert!(!s.presence.is_online("a"));
-
-            // Rewrite nats.conf to the new authorization and send SIGHUP.
-            live.reload_authorization(&keys.server_config());
-
-            // The background retry succeeds on CONNZ seeding and marks already-connected `b` online.
-            until(&s.presence, Duration::from_secs(5), |p| p.is_online("b")).await;
 
             // A subsequent main agent connect for `a` arrives via CONNECT advisory and marks `a` online.
             let _main_a = connect_main(&live, "a", &a).await;
