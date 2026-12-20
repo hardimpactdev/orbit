@@ -31,9 +31,12 @@
 //!
 //! The fleet tooling's paths are fixed and the agent picks the arguments; nothing a Project or a request names runs.
 //! They are the canonical fan-out tooling's (`dev/fanout`, installed by its `tooling_push`): a source pair made by older
-//! tooling (`orbit-runtime-refresh`) fails the phase for the missing tool. The host-side steps of that tooling's runtime
-//! refresh (`gateway_db_ready`, `nats_auth_ensure`) are not repeated here: the source pair is kept refreshed by it, and
-//! a runtime that would need them fails the Gateway status check instead of being taken into a seed.
+//! tooling (`orbit-runtime-refresh`) fails the phase for the missing tool. Before every publish, the agent pushes its
+//! bundled `orbit-runtime-refresh` into the container so existing fleets run the current script, which re-renders and
+//! validates the inner broker's `/etc/nats/nats-auth.conf` with the new `orbit-gateway nats-config` and restarts
+//! `nats-server` when it changes before restarting `orbit-gateway`. Only the one-time host-side bootstrap steps
+//! (`gateway_db_ready`, initial `nats_auth_ensure` seed and include setup) stay outside the phase; a fleet that lacks
+//! them fails the Gateway status check instead of being taken into a seed.
 //! The inner Gateway is a separate fleet the outer agent has no NATS link to, so its health is read over its API with
 //! a bounded wait.
 
@@ -120,6 +123,8 @@ pub trait Inside {
     fn outer(&mut self, secs: u64, argv: &[&str]) -> Result<String, String>;
     /// Copies the agent's local file `local` to `path` in the Instance container (root, `0600`).
     fn push(&mut self, local: &Path, path: &str) -> Result<(), String>;
+    /// Installs `content` atomically at `path` in the Instance container (root, `0755`).
+    fn push_tool(&mut self, path: &str, content: &[u8]) -> Result<(), String>;
     /// Waits before reading the inner fleet again.
     fn pause(&mut self, wait: Duration);
     /// The clock the phase's budget is read on.
@@ -300,6 +305,23 @@ impl Inside for Session<'_> {
                 length,
                 std::io::BufReader::new(file),
                 Instant::now() + Duration::from_secs(300),
+            )
+            .map_err(incus::incus_error)
+    }
+
+    fn push_tool(&mut self, path: &str, content: &[u8]) -> Result<(), String> {
+        let target = orbit_incus::FilePath::new(self.project, self.name, path)
+            .map_err(incus::incus_error)?;
+        orbit_incus::Local::default()
+            .publish_file(
+                target,
+                orbit_incus::FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                },
+                content,
+                Instant::now() + Duration::from_secs(60),
             )
             .map_err(incus::incus_error)
     }
@@ -1248,6 +1270,8 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         built: Vec<String>,
         installed: Vec<String>,
         pushed: Vec<String>,
+        pushed_tools: Vec<(String, Vec<u8>)>,
+        push_tool_error: Option<String>,
         ran: Vec<String>,
         pauses: u32,
         stopped: Vec<String>,
@@ -1621,6 +1645,15 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             Ok(())
         }
 
+        fn push_tool(&mut self, path: &str, content: &[u8]) -> Result<(), String> {
+            self.ran.push(format!("push_tool {path}"));
+            self.pushed_tools.push((path.to_owned(), content.to_vec()));
+            if let Some(err) = &self.push_tool_error {
+                return Err(err.clone());
+            }
+            Ok(())
+        }
+
         fn pause(&mut self, wait: Duration) {
             self.pauses += 1;
             self.clock += wait;
@@ -1907,8 +1940,13 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             json!({"from": "build", "commit": C2})
         );
         assert!(at(&sh, "su - agent -c cd /srv/workspace && nice") < at(&sh, RUNTIME_REFRESH));
-        // The publish is pending until the proof; the record then names what the Gateway's guest runs.
+        // The publish is pending until the proof; tooling is pushed before the refresh runs; the record then names
+        // what the Gateway's guest runs.
         assert!(at(&sh, &format!("sh -c {PERSIST} sh {PENDING}")) < at(&sh, RUNTIME_REFRESH));
+        assert!(at(&sh, &format!("push_tool {RUNTIME_REFRESH}")) < at(&sh, RUNTIME_REFRESH));
+        assert_eq!(sh.pushed_tools.len(), 1);
+        assert_eq!(sh.pushed_tools[0].0, RUNTIME_REFRESH);
+        assert_eq!(sh.pushed_tools[0].1, runtime::RUNTIME_REFRESH_SCRIPT);
         // Every stale node switches in one step, before the join, which then finds every agent in place.
         assert!(at(&sh, RUNTIME_REFRESH) < at(&sh, "sh -c set -eu\nA=/opt/orbit-agent"));
         assert!(
@@ -2901,5 +2939,35 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         );
         assert!(node_problem(&node(true, "active", "healthy")).is_none());
         assert_eq!(version_commit("built=x\ncommit=abc\n"), Some("abc"));
+    }
+
+    #[test]
+    fn tooling_push_runs_before_runtime_refresh_on_repair_and_blocks_refresh_on_failure() {
+        // Repair path: an interrupted publish still pushes the current orbit-runtime-refresh before running it.
+        let mut sh = stale();
+        sh.refresh_breaks = 1;
+        let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert_eq!(sh.pushed_tools.len(), 1);
+        assert!(at(&sh, &format!("push_tool {RUNTIME_REFRESH}")) < at(&sh, RUNTIME_REFRESH));
+
+        sh.ran.clear();
+        sh.pushed_tools.clear();
+        converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        assert!(at(&sh, &format!("push_tool {RUNTIME_REFRESH}")) < at(&sh, RUNTIME_REFRESH));
+        assert_eq!(sh.pushed_tools.len(), 1);
+        assert_eq!(sh.pushed_tools[0].0, RUNTIME_REFRESH);
+        assert_eq!(sh.pushed_tools[0].1, runtime::RUNTIME_REFRESH_SCRIPT);
+
+        // A failed tooling push fails the phase before invoking orbit-runtime-refresh.
+        let mut failed = stale();
+        failed.push_tool_error = Some("incus publish failed".into());
+        let err = converge(&mut failed, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert!(err.message().contains("incus publish failed"), "{err}");
+        assert!(
+            !failed.ran.iter().any(|r| r == RUNTIME_REFRESH),
+            "orbit-runtime-refresh must not run when tooling push fails"
+        );
     }
 }

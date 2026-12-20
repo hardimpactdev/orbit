@@ -42,6 +42,12 @@ use super::{Budget, Inside, RUNTIME_REFRESH, tool, unhealthy};
 /// The workspace the fleet's runtime is built from, and where `orbit-runtime-refresh` reads the binaries.
 const WORKSPACE: &str = "/srv/workspace";
 const RELEASE: &str = "/srv/workspace/target/release";
+/// The canonical `dev/fanout/orbit-runtime-refresh` script, installed into the container before every publish so
+/// existing fleets run the current refresh logic (including inner NATS broker config rendering).
+pub(super) const RUNTIME_REFRESH_SCRIPT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../dev/fanout/orbit-runtime-refresh"
+));
 /// How deep the commit's first-parent chain is searched for a published pair.
 const DEPTH: u32 = 200;
 
@@ -473,7 +479,7 @@ pub(super) fn ensure(
     publish(sh, budget, pending_path, pending, notes)
 }
 
-/// Records `pending`, then hands `target/release` to `orbit-runtime-refresh`.
+/// Records `pending`, updates `orbit-runtime-refresh` in the container, then hands `target/release` to it.
 fn publish(
     sh: &mut impl Inside,
     budget: &Budget,
@@ -484,6 +490,8 @@ fn publish(
     tool(sh, RUNTIME_REFRESH, "runtime")?;
     let text = serde_json::to_string(&pending).map_err(|e| unhealthy("runtime", e))?;
     sh.outer(30, &["sh", "-c", super::PERSIST, "sh", pending_path, &text])
+        .map_err(|e| unhealthy("runtime", e))?;
+    sh.push_tool(RUNTIME_REFRESH, RUNTIME_REFRESH_SCRIPT)
         .map_err(|e| unhealthy("runtime", e))?;
     let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
     sh.outer(secs, &[RUNTIME_REFRESH])
@@ -809,6 +817,7 @@ mod tests {
     #[derive(Default)]
     struct Container {
         pushed: Vec<String>,
+        pushed_tools: Vec<String>,
         installed: Vec<String>,
         builds: Vec<String>,
         /// The first-parent chain `git rev-list` lists; just [`COMMIT`] when empty.
@@ -833,6 +842,11 @@ mod tests {
 
         fn push(&mut self, _: &std::path::Path, path: &str) -> Result<(), String> {
             self.pushed.push(path.into());
+            Ok(())
+        }
+
+        fn push_tool(&mut self, path: &str, _: &[u8]) -> Result<(), String> {
+            self.pushed_tools.push(path.into());
             Ok(())
         }
 
@@ -899,6 +913,7 @@ mod tests {
                     .map(|&b| staged("/stage", b, COMMIT))
                     .collect::<Vec<_>>()
             );
+            assert_eq!(sh.pushed_tools, [RUNTIME_REFRESH]);
             assert_eq!(
                 sh.installed,
                 successful
