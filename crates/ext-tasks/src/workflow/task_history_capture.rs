@@ -619,3 +619,57 @@ async fn task_history_capture_stops_at_the_page_limit(_app: Application) {
     assert_eq!(reason.as_deref(), Some(capture::PAGE_LIMIT));
     assert_eq!(messages.as_array().unwrap().len(), capture::MAX_PAGES);
 }
+
+/// `task:complete` confirmed live on GitHub (its merged webhook never arrived) captures every conversation before the
+/// destroy, as an end after the webhook does, and leaves the archive boundary alone: completion never archives.
+#[laravel::test(app = app)]
+async fn task_history_capture_runs_before_a_live_confirmed_completion_and_never_archives(
+    _app: Application,
+) {
+    let (group, fake) = waiting("awake").await;
+    answer(&fake, |call| {
+        Ok(page(&call.thread_id, vec![item("m1", "Done")]))
+    });
+    let queue: Arc<MergeQueue> = laravel::container::resolve::<MergeQueue>()
+        .await
+        .unwrap()
+        .into();
+    *queue.state.lock().unwrap() = Some(Ok(orbit_extension::task_merge::PullRequestState::Merged(
+        orbit_extension::task_merge::MergedPullRequest {
+            base_branch: "main".into(),
+            head: Some(commit(HEAD)),
+            merged_at: Utc::now(),
+            merge_commit_sha: None,
+        },
+    )));
+    lifecycle::end(
+        fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::EndInput::default(),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<Uuid> = fake
+        .operations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|run| run.facts.id)
+        .collect();
+    for id in ids {
+        fake.settle(id).await;
+    }
+
+    let calls = fake.calls();
+    let last_read = calls.iter().rposition(|c| *c == "task_history").unwrap();
+    let destroyed = calls.iter().position(|c| *c == "instance_destroy").unwrap();
+    assert!(last_read < destroyed, "{calls:?}");
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+    assert_eq!(stored(FIRST_ID).await.unwrap().0, "complete");
+    assert_eq!(stored(REVIEW_ID).await.unwrap().0, "complete");
+    let row = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&row).unwrap(), TaskStatus::Completed);
+    assert!(row.merged_at.is_some());
+    assert!(row.archived_at.is_none());
+}

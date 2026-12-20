@@ -34,6 +34,32 @@ pub struct LivePullRequest {
     pub queued: bool,
 }
 
+/// GitHub's live answer to whether a task pull request merged. A closed pull request is never taken for a merged one:
+/// only GitHub's own `merged` answer is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PullRequestState {
+    /// Open and not merged.
+    Open,
+    /// Closed without a merge.
+    ClosedUnmerged,
+    /// Merged.
+    Merged(MergedPullRequest),
+}
+
+/// The facts of a merged pull request that GitHub reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedPullRequest {
+    /// The branch it merged into.
+    pub base_branch: String,
+    /// Its head when it merged, when GitHub names a full commit.
+    pub head: Option<Commit>,
+    /// When GitHub merged it.
+    pub merged_at: DateTime<Utc>,
+    /// The commit GitHub's merge created on the base branch, when it reports one.
+    pub merge_commit_sha: Option<String>,
+}
+
 /// What a signed GitHub event did to a task's conflict round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -314,6 +340,23 @@ pub trait TaskMergeQueue: Send + Sync + 'static {
         project: i64,
         number: u64,
     ) -> BoxFuture<'_, HostResult<LivePullRequest>>;
+
+    /// Reads whether a task pull request is open, closed unmerged or merged, with or without `auto_merge`. Refuses a
+    /// pull request outside the Project's repository or not opened by the Orbit GitHub App. A reader that cannot ask
+    /// GitHub refuses with `503`, so a caller that needs a confirmed merge fails closed.
+    fn pull_state(
+        &self,
+        _project: i64,
+        _number: u64,
+    ) -> BoxFuture<'_, HostResult<PullRequestState>> {
+        Box::pin(async {
+            Err(crate::Refusal::new(
+                503,
+                "github.unavailable",
+                "GitHub could not be read. Nothing changed.",
+            ))
+        })
+    }
 
     /// Takes a pull request out of GitHub's merge queue, if it is queued.
     fn withdraw(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<()>>;

@@ -36,6 +36,7 @@ pub(crate) const INSTANCE: i64 = 41;
 const REPOSITORY_ID: i64 = 1_486_801_149;
 
 pub(crate) type InstanceOverride = Box<dyn Fn(&mut InstanceFacts) + Send + Sync>;
+type BeforeDestroy = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 pub(super) type HistoryAnswer = Arc<
     dyn Fn(&orbit_proto::rpc::TaskHistory) -> HostResult<orbit_proto::rpc::TaskHistoryReply>
         + Send
@@ -102,6 +103,8 @@ pub(crate) struct Fake {
     publish_refusal: Mutex<Option<Refusal>>,
     /// How core refuses the next Instance destroys, while set.
     destroy_refusal: Mutex<Option<Refusal>>,
+    /// Runs once before the next Instance destroy, while set: something that lands while a teardown runs.
+    before_destroy: Mutex<Option<BeforeDestroy>>,
     /// How core refuses the next restricted clones, while set; otherwise the Project has no default Instance.
     pub(super) clone_refusal: Mutex<Option<Refusal>>,
     /// The restricted clones core was asked for.
@@ -918,6 +921,10 @@ impl Host for Fake {
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         Box::pin(async move {
             self.called("instance_destroy");
+            let before = self.before_destroy.lock().unwrap().take();
+            if let Some(before) = before {
+                before().await;
+            }
             if let Some(refusal) = self.destroy_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
@@ -1343,6 +1350,10 @@ struct MergeQueue {
     reads: Mutex<usize>,
     /// Each task the queue was told was published, in order.
     published: Mutex<Vec<i64>>,
+    /// GitHub's answer to `pull_state`; unset, GitHub cannot be read.
+    state: Mutex<Option<HostResult<orbit_extension::task_merge::PullRequestState>>>,
+    /// How many times `pull_state` read the pull request.
+    state_reads: Mutex<usize>,
 }
 
 impl TaskMergeQueue for MergeQueue {
@@ -1372,6 +1383,23 @@ impl TaskMergeQueue for MergeQueue {
             answer
                 .or_else(|| self.live.lock().unwrap().clone())
                 .ok_or_else(|| Refusal::new(503, "github.unavailable", "No live pull request."))
+        })
+    }
+
+    fn pull_state(
+        &self,
+        _project: i64,
+        _number: u64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::PullRequestState>> {
+        Box::pin(async move {
+            *self.state_reads.lock().unwrap() += 1;
+            self.state.lock().unwrap().clone().unwrap_or_else(|| {
+                Err(Refusal::new(
+                    503,
+                    "tasks.pr_merge.github",
+                    "GitHub is down.",
+                ))
+            })
         })
     }
 
@@ -3982,6 +4010,9 @@ mod conflict_tests;
 
 #[path = "retry_tests.rs"]
 mod retry_tests;
+
+#[path = "complete_tests.rs"]
+mod complete_tests;
 
 #[path = "check_interruption_tests.rs"]
 mod check_interruption_tests;

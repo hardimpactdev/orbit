@@ -449,9 +449,9 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
         for (index, group) in groups.iter().enumerate() {
             let id = group["id"].as_i64().unwrap();
             let action = if index == 0 {
-                // Set up the task state just before its normal completion endpoint.
-                db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1")
-                    .unwrap().bind(id).statement().await.unwrap();
+                // Set up the task state just before its normal completion endpoint: waiting, with its merge recorded.
+                db::sql("UPDATE tasks SET status = 'waiting_for_review', merged_at = ?2 WHERE id = ?1")
+                    .unwrap().bind(id).bind(db::ts(chrono::Utc::now())).statement().await.unwrap();
                 "complete"
             } else {
                 "cancel"

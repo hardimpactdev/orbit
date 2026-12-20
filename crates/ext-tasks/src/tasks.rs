@@ -337,7 +337,14 @@ async fn hub_state(
     {
         hub.available_actions.push(TaskAction::Start);
     }
-    if End::Complete.check(task).is_ok() {
+    // Offered with merge evidence, or with a publication whose merge `task:complete` can confirm on GitHub. The read
+    // never asks GitHub itself.
+    if End::Complete.check(task).is_ok()
+        && (task.merged_at.is_some()
+            || crate::publish::pull_request(task.id)
+                .await
+                .is_ok_and(|pull| pull.is_some()))
+    {
         hub.available_actions.push(TaskAction::Complete);
     }
     if End::Cancel.check(task).is_ok() {

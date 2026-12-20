@@ -538,16 +538,30 @@ async fn task_teardown_safety_unsaved_or_unknown_work_keeps_the_task_instance(_a
             "could not be read, so it is unknown",
         ),
     ];
-    for end in [lifecycle::End::Cancel, lifecycle::End::Complete] {
-        for (reply, needle) in replies.clone() {
-            *fake.work_reply.lock().unwrap() = Some(reply);
-            let refused = lifecycle::close(&fake.host(), group.id, end, teardown::Check::Work)
-                .await
-                .unwrap_err();
-            assert_eq!(refused.code, teardown::HELD, "{needle}");
-            assert!(refused.message.contains(needle), "{}", refused.message);
-            held(&fake, group.id, needle).await;
-        }
+    // The merge is the task's result: a cancel is refused before any read.
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "tasks.not_cancellable");
+    assert_eq!(calls_of(&fake, "task_work"), 0);
+    for (reply, needle) in replies.clone() {
+        *fake.work_reply.lock().unwrap() = Some(reply);
+        let refused = lifecycle::close(
+            &fake.host(),
+            group.id,
+            lifecycle::End::Complete,
+            teardown::Check::Work,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, teardown::HELD, "{needle}");
+        assert!(refused.message.contains(needle), "{}", refused.message);
+        held(&fake, group.id, needle).await;
     }
     // An awake task instance is read, never woken.
     assert_eq!(calls_of(&fake, "instance_wake"), 0);
@@ -557,13 +571,13 @@ async fn task_teardown_safety_unsaved_or_unknown_work_keeps_the_task_instance(_a
     lifecycle::close(
         &fake.host(),
         group.id,
-        lifecycle::End::Cancel,
+        lifecycle::End::Complete,
         teardown::Check::Work,
     )
     .await
     .unwrap();
     assert_eq!(calls_of(&fake, "instance_destroy"), 1);
-    ended(group.id, TaskStatus::Cancelled).await;
+    ended(group.id, TaskStatus::Completed).await;
 }
 
 #[laravel::test(app = app)]
@@ -649,7 +663,7 @@ async fn task_teardown_safety_an_empty_body_end_runs_the_check_as_before(_app: A
     .unwrap();
     woken(&fake).await;
     let (_, kind, input) = fake.operation_inputs().pop().unwrap();
-    assert_eq!(kind, lifecycle::CLOSE);
+    assert_eq!(kind, lifecycle::CANCEL);
     assert_eq!(input, json!({"task_id": group.id}));
     held(&fake, group.id, "1 unpushed commit(s)").await;
 }
@@ -684,7 +698,7 @@ async fn task_teardown_safety_force_removes_unsaved_work_with_a_recorded_warning
     .unwrap();
     woken(&fake).await;
     let (id, kind, input) = fake.operation_inputs().pop().unwrap();
-    assert_eq!(kind, lifecycle::CLOSE);
+    assert_eq!(kind, lifecycle::CANCEL);
     assert_eq!(input, json!({"task_id": group.id, "force": true}));
     let output = fake.outputs.lock().unwrap().get(&id).cloned().unwrap();
     assert_eq!(output["force"], true);

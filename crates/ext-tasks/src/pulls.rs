@@ -10,7 +10,10 @@ use std::sync::{Arc, OnceLock};
 use futures::future::BoxFuture;
 use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
-    task_merge::{LivePullRequest, MergeEvent, TaskMergePolicy, TaskMergeQueue, TaskReviews},
+    task_merge::{
+        LivePullRequest, MergeEvent, MergedPullRequest, PullRequestState, TaskMergePolicy,
+        TaskMergeQueue, TaskReviews,
+    },
 };
 use orbit_proto::instance_check::Commit;
 
@@ -116,7 +119,8 @@ impl TaskMergeQueue for PullRequestReactions {
                 .branch_head(&pull.base.name)
                 .await
                 .map_err(github_error)?;
-            let open = pull.state == "open" && !pull.merged;
+            // Only `Open` counts: a closed pull request is neither open nor taken for merged here.
+            let open = state(&pull)? == PullRequestState::Open;
             let queued = open && queued(&repository, &pull, &head).await?;
             Ok(LivePullRequest {
                 number: pull.number,
@@ -130,6 +134,14 @@ impl TaskMergeQueue for PullRequestReactions {
                 mergeable: pull.mergeable,
                 queued,
             })
+        })
+    }
+
+    fn pull_state(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<PullRequestState>> {
+        Box::pin(async move {
+            let (host, _) = services().await?;
+            let repository = connected_repository(&*host, project).await?;
+            state(&repository.pull(number).await?)
         })
     }
 
@@ -168,6 +180,27 @@ impl TaskMergeQueue for PullRequestReactions {
             .await
         })
     }
+}
+
+/// Whether GitHub shows `pull` open, closed unmerged or merged. Only GitHub's own `merged` answer is a merge; a closed
+/// pull request without it is closed unmerged. A merged answer without its time is no answer.
+pub(crate) fn state(pull: &PullRequest) -> HostResult<PullRequestState> {
+    if pull.merged {
+        let merged_at = pull
+            .merged_at
+            .ok_or_else(|| github_error(Error::Response))?;
+        return Ok(PullRequestState::Merged(MergedPullRequest {
+            base_branch: pull.base.name.clone(),
+            head: Commit::parse(&pull.head.sha),
+            merged_at,
+            merge_commit_sha: pull.merge_commit_sha.clone(),
+        }));
+    }
+    Ok(if pull.state == "open" {
+        PullRequestState::Open
+    } else {
+        PullRequestState::ClosedUnmerged
+    })
 }
 
 async fn services() -> HostResult<(Arc<dyn Host>, Arc<dyn TaskReviews>)> {
@@ -592,6 +625,41 @@ fn service_error(_: laravel::Error) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_pull_request_is_merged_only_on_githubs_own_merged_answer() {
+        let pull = |state: &str, merged: bool, merged_at: Option<&str>| -> PullRequest {
+            serde_json::from_value(serde_json::json!({
+                "number": 7, "node_id": "PR_7",
+                "user": {"id": 18, "login": "orbit-acme[bot]", "type": "Bot"},
+                "head": {"ref": "task", "sha": "0123456789abcdef0123456789abcdef01234567", "repo": null},
+                "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234568", "repo": null},
+                "state": state, "draft": false, "merged": merged, "merged_at": merged_at,
+                "merge_commit_sha": "fedcba9876543210fedcba9876543210fedcba98",
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            state(&pull("open", false, None)).unwrap(),
+            PullRequestState::Open
+        );
+        assert_eq!(
+            state(&pull("closed", false, None)).unwrap(),
+            PullRequestState::ClosedUnmerged
+        );
+        let PullRequestState::Merged(merged) =
+            state(&pull("closed", true, Some("2026-12-20T10:00:00Z"))).unwrap()
+        else {
+            panic!("a merged pull request");
+        };
+        assert_eq!(merged.base_branch, "main");
+        assert_eq!(
+            merged.merge_commit_sha.as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba98")
+        );
+        // A merged answer without its time is no answer: never assumed.
+        assert!(state(&pull("closed", true, None)).is_err());
+    }
 
     #[test]
     fn green_ci_requires_a_success_and_refuses_failed_or_unfinished_signals() {

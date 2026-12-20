@@ -234,7 +234,7 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("POST", "/api/v1/tasks/{}/turns", "tasks.turn"),
     endpoint("POST", "/api/v1/tasks/{}/finish", "tasks.finish"),
     endpoint("POST", "/api/v1/tasks/{}/cancel", "tasks.cancel"),
-    endpoint("POST", "/api/v1/tasks/{}/complete", "tasks.cancel"),
+    endpoint("POST", "/api/v1/tasks/{}/complete", "tasks.complete"),
     endpoint(
         "POST",
         "/api/v1/tasks/{}/request-changes",

@@ -601,3 +601,137 @@ async fn a_refused_merge_queue_token_is_minted_again_once_and_the_named_failure_
     })
     .await;
 }
+
+async fn complete(s: &TestState, task: i64, body: Option<Value>) -> (StatusCode, Value) {
+    call(
+        s,
+        Method::POST,
+        &format!("/api/v1/tasks/{task}/complete"),
+        body,
+    )
+    .await
+}
+
+async fn merge_evidence(task: i64) -> (Option<String>, Option<String>, Option<String>, String) {
+    let row =
+        db::sql("SELECT merged_at, merge_commit_sha, archived_at, status FROM tasks WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+    (
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+        row.try_get(3).unwrap(),
+    )
+}
+
+/// `task:complete` with no merged webhook (`task/complete`): an open or closed-unmerged pull request is refused with
+/// `tasks.not_merged`, `force` included, and GitHub that cannot be read refuses with `503`; nothing starts. Once GitHub
+/// shows the pull request merged, `task:complete` records the merge and its commit before the teardown and ends the task
+/// as `tasks.complete`, never archived; a repeat needs no GitHub. A late merged delivery, delivered twice, ends nothing
+/// again.
+#[tokio::test]
+async fn task_complete_confirms_a_dropped_merge_webhook_live_and_refuses_an_unmerged_pull_request()
+{
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), merge_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        let node = s.bus.agent().unwrap();
+        db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
+            .await
+            .unwrap();
+        let (task, instance) = task(project, BRANCH, BUILD_NODE).await;
+        assert!(crate::presence::test_seen(BUILD_NODE, "0.1.0", Utc::now()).await.unwrap());
+        publication(task, 61, HEAD).await;
+        github.lock().unwrap().pulls.insert(61, pull_json(61, BRANCH));
+
+        // Open, then closed without a merge: never taken for merged, forced or not.
+        for closed in [false, true] {
+            if closed {
+                close(&github, 61, false);
+            }
+            for body in [None, Some(json!({"force": true}))] {
+                let (status, body) = complete(&s, task, body).await;
+                assert_eq!(
+                    (status, code(&body)),
+                    (StatusCode::CONFLICT, "tasks.not_merged"),
+                    "{body}"
+                );
+            }
+        }
+        // GitHub cannot be read: fail closed.
+        github.lock().unwrap().pull_fails = true;
+        let (status, body) = complete(&s, task, Some(json!({"force": true}))).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::SERVICE_UNAVAILABLE, "github.unavailable"),
+            "{body}"
+        );
+        github.lock().unwrap().pull_fails = false;
+        assert!(operations("tasks.complete").await.is_empty());
+        assert_eq!(merge_evidence(task).await.0, None);
+        assert!(instances::get(instance).await.unwrap().is_some());
+
+        // Merged into `main`; its webhook was dropped.
+        let merge_commit = "1234567890abcdef1234567890abcdef12345678";
+        {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["merged"] = json!(true);
+            pull["merged_at"] = json!(Utc::now());
+            pull["merge_commit_sha"] = json!(merge_commit);
+        }
+        let (status, body) = complete(&s, task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["kind"], "tasks.complete", "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        let done = settled(&app, id, task).await;
+        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        let (merged_at, recorded_commit, archived_at, status) = merge_evidence(task).await;
+        assert!(merged_at.is_some());
+        assert_eq!(recorded_commit.as_deref(), Some(merge_commit));
+        assert_eq!(archived_at, None, "completion never archives");
+        assert_eq!(status, "completed");
+        assert!(instances::get(instance).await.unwrap().is_none());
+
+        // Repeated with `force` while GitHub is down: the recorded merge admits it, and it keeps the evidence.
+        github.lock().unwrap().pull_fails = true;
+        let (status, body) = complete(&s, task, Some(json!({"force": true}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["kind"], "tasks.complete", "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        let done = settled(&app, id, task).await;
+        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        let (merged_again, recorded_commit, archived_at, _) = merge_evidence(task).await;
+        assert_eq!(merged_again, merged_at);
+        assert_eq!(recorded_commit.as_deref(), Some(merge_commit));
+        assert_eq!(archived_at, None);
+
+        // The merged delivery arrives late, twice: the ended task is left alone.
+        let payload = json!({
+            "action": "closed", "repository": {"full_name": "acme/probe-project"},
+            "pull_request": {"number": 61, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE},
+                             "merged": true, "merged_at": Utc::now(), "merge_commit_sha": merge_commit}
+        });
+        for _ in 0..2 {
+            deliver_signed(&s, "pull_request", &payload).await;
+        }
+        crate::extensions::settle_background().await;
+        assert_eq!(operations("tasks.complete").await.len(), 2);
+        assert_eq!(merge_evidence(task).await.0, merged_at);
+    })
+    .await;
+}

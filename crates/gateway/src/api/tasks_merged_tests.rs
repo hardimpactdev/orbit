@@ -6,7 +6,8 @@
 //! - a parked task instance is woken once, only to read its unsaved work, then destroyed; unsaved work keeps the
 //!   Instance and flags `unsaved_work` until `task:complete` with `force: true`; a park or a wake in flight holds the end
 //!   off, and the end runs once the hold is over;
-//! - a teardown that fails flags `cleanup_failed`, and `task:complete` retries only the cleanup;
+//! - a teardown that fails flags `cleanup_failed`, `task:cancel` is refused, and `task:complete` retries only the
+//!   cleanup, keeping `merged_at`;
 //! - Gateway start ends a task whose merge was recorded and whose end never ran;
 //! - a pull request merged into another branch than the default records nothing, with or without Factory, also across a
 //!   Gateway start;
@@ -485,7 +486,7 @@ async fn a_merge_keeps_a_task_instance_with_unsaved_work() {
         // An empty body runs the same check: still held.
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        let done = lifecycle_done(&app, &body["data"], "tasks.complete").await;
         assert_eq!(
             done.status,
             orbit_extension::OperationStatus::Failed,
@@ -517,7 +518,7 @@ async fn a_merge_keeps_a_task_instance_with_unsaved_work() {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let id = body["data"]["id"].as_str().unwrap().to_owned();
-        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        let done = lifecycle_done(&app, &body["data"], "tasks.complete").await;
         assert_eq!(
             done.status,
             orbit_extension::OperationStatus::Succeeded,
@@ -618,24 +619,37 @@ async fn a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it
         merged(&s, MERGED).await;
         let shown = attention(&s, task, "cleanup_failed").await;
         assert_eq!(shown["status"], "waiting_for_review", "{shown}");
+        // The merge is the task's result: only `task:complete` ends it now, also forced.
         assert_eq!(
             shown["hub"]["available_actions"],
-            json!(["complete", "cancel"]),
+            json!(["complete"]),
             "{shown}"
         );
-        assert!(merged_at(task).await.is_some());
+        let recorded = merged_at(task).await;
+        assert!(recorded.is_some());
         assert_eq!(operations("tasks.complete").await, [db::Status::Failed]);
+        for body in [None, Some(json!({"force": true}))] {
+            let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/cancel"), body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "tasks.not_cancellable", "{body}");
+        }
+        assert!(operations("tasks.cancel").await.is_empty());
 
         destroy_fails.store(false, Ordering::SeqCst);
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        let done = lifecycle_done(&app, &body["data"], "tasks.complete").await;
         assert_eq!(
             done.status,
             orbit_extension::OperationStatus::Succeeded,
             "{done:?}"
         );
         completed(&s, task).await;
+        assert_eq!(
+            merged_at(task).await,
+            recorded,
+            "the retry keeps the recorded merge"
+        );
         assert!(operations("tasks.sync").await.is_empty());
     })
     .await;
@@ -658,7 +672,7 @@ async fn task_complete_on_a_merged_task_never_publishes(app: Application) {
 
     let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+    let done = lifecycle_done(&app, &body["data"], "tasks.complete").await;
     assert_eq!(
         done.status,
         orbit_extension::OperationStatus::Succeeded,
@@ -747,7 +761,7 @@ async fn a_merge_while_the_task_runs_is_held_for_the_operator(app: Application) 
 
     let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+    let done = lifecycle_done(&app, &body["data"], "tasks.complete").await;
     assert_eq!(
         done.status,
         orbit_extension::OperationStatus::Succeeded,
