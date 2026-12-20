@@ -6017,7 +6017,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
 /// A Linux start whose copy core created before a restart cut it off, while a promotion meanwhile made a default with
 /// another `root` the Project's default, on live NATS: after the restart the resumed start finds its restricted copy
 /// under the reserved name, binds it once from its recorded placement and succeeded create, and starts one implementer
-/// without a second create order or `start_failed`.
+/// without a second create order, a second clone call or `start_failed`.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn interrupted_start_replays_after_default_promotion() {
@@ -6155,6 +6155,8 @@ async fn interrupted_start_replays_after_default_promotion() {
                 .count()
         };
         assert_eq!(creates(copy), 1);
+        let clones = || crate::extension_host::clone_calls::of(&name);
+        assert_eq!(clones(), 1, "the cut-off start's own clone");
 
         let (status, body) = promote_instance(&s, staged).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -6210,6 +6212,11 @@ async fn interrupted_start_replays_after_default_promotion() {
             .unwrap();
         assert_eq!(bound, Some(1), "bound once");
         assert_eq!(creates(copy), 1, "no second create order");
+        assert_eq!(
+            clones(),
+            1,
+            "the resumed start found its active copy by name and asked core for no second clone"
+        );
         let turns = agent
             .runs()
             .iter()

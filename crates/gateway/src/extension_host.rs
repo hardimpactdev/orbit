@@ -20,6 +20,36 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
+/// How often an extension asked core for a restricted clone under each name, for a test that proves a start clones
+/// no copy twice. Keyed by the clone's unique reserved name, so tests running at once never share a count.
+#[cfg(test)]
+pub(crate) mod clone_calls {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+
+    static CALLS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+
+    pub(super) fn count(name: &str) {
+        *CALLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(name.to_owned())
+            .or_default() += 1;
+    }
+
+    /// The restricted clones asked for under `name` so far.
+    pub(crate) fn of(name: &str) -> usize {
+        CALLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
 pub struct GatewayResources {
     state: Arc<AppState>,
 }
@@ -381,6 +411,8 @@ impl Resources for GatewayResources {
     ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
         Box::pin(async move {
             outside_transaction()?;
+            #[cfg(test)]
+            clone_calls::count(&clone.name);
             let (id, operation) = api::instances::clone_restricted(&self.state, clone).await?;
             Ok((id, operation_facts(operation)))
         })

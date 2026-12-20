@@ -801,7 +801,7 @@ fn matches(task: &Row, binding: &TaskInstance, id: i64, facts: &InstanceFacts) -
 }
 
 /// Whether Instance `facts` is the restricted copy reserved for `task` under `binding`'s name, whatever its ID.
-fn copy_of(task: &Row, binding: &TaskInstance, facts: &InstanceFacts) -> bool {
+pub(crate) fn copy_of(task: &Row, binding: &TaskInstance, facts: &InstanceFacts) -> bool {
     facts.project_id == task.project_id
         && binding.host.as_ref().is_none_or(|node| node == &facts.node)
         && facts.name == binding.name

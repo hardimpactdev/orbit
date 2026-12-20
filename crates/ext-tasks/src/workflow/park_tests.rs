@@ -325,7 +325,7 @@ async fn a_wake_with_nothing_left_to_do_parks_again(_app: Application) {
     .await
     .unwrap();
     let fake = fake("asleep").await;
-    start(&fake.host(), group.id, None).await.unwrap();
+    start_claimed(&fake.host(), group.id, None).await.unwrap();
     woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "instance_sleep_frozen"]);
@@ -769,7 +769,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agents(group.id, None).await.unwrap()[0].id;
     let delivery: Delivery = serde_json::from_value(json!({
         "candidate_commit": HEAD,
@@ -810,7 +810,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.power(), "asleep");
 
     // `task:start` wakes the parked `check_failed` task and re-runs the pending check.
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(fake.power(), "awake");
     assert!(fake.calls().contains(&"instance_wake"));
@@ -822,7 +822,7 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     edit(group.id, |workflow| {
         let Step::Agent(active) = &mut workflow.step else {
             panic!("expected active agent");
@@ -847,7 +847,7 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.power(), "asleep");
 
     // `task:start` wakes the parked instance and retries the failed turn.
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
@@ -946,7 +946,7 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let mut workflow = queue(
         &group,
         &group,
@@ -974,7 +974,7 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
     assert_eq!(fake.power(), "asleep");
 
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
@@ -1006,7 +1006,7 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -1175,7 +1175,7 @@ async fn a_blocked_review_parks_and_task_start_with_evidence_reviews_the_same_co
     );
     assert_eq!(fake.power(), "asleep");
 
-    start(
+    start_claimed(
         &host,
         group.id,
         Some("swamp proof-verify task/start passed on Beast."),
@@ -1218,7 +1218,7 @@ async fn an_awake_publish_failed_retry_parks_either_way_and_tells_the_merge_queu
 
     *fake.publish_refusal.lock().unwrap() =
         Some(Refusal::conflict("github.refused", "GitHub refused again."));
-    let refused = start(&host, group.id, None).await.unwrap_err();
+    let refused = start_claimed(&host, group.id, None).await.unwrap_err();
     assert_eq!(refused.code, "github.refused", "{refused:?}");
     parked(&fake).await;
     assert_eq!(fake.calls()[..3], PUBLICATION);
@@ -1234,7 +1234,7 @@ async fn an_awake_publish_failed_retry_parks_either_way_and_tells_the_merge_queu
 
     *fake.publish_refusal.lock().unwrap() = None;
     *fake.power.lock().unwrap() = "awake";
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     parked(&fake).await;
     assert!(!fake.calls().contains(&"instance_wake"));
     assert!(
@@ -1258,7 +1258,7 @@ async fn an_asleep_publish_failed_retry_that_fails_again_still_parks(_app: Appli
 
     *fake.publish_refusal.lock().unwrap() =
         Some(Refusal::conflict("github.refused", "GitHub refused again."));
-    let refused = start(&host, group.id, None).await.unwrap_err();
+    let refused = start_claimed(&host, group.id, None).await.unwrap_err();
     assert_eq!(refused.code, "tasks.instance_waking", "{refused:?}");
     woken(&fake).await;
     parked(&fake).await;
