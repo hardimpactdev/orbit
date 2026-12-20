@@ -26,8 +26,7 @@ under `conn/apps/ios/`, to the shared core that `conn-ffi` builds from, and to t
   temporary folder and fails when `ConnCore/Generated/` differs;
 - on a GitHub-hosted macOS runner, without secrets: the project file references
   (`scripts/check_project.py`), a Swift parse of every app and test file, the Foundation-only
-  thread link parser, Project icon style and icon editor state (`scripts/test_project_identity.py`,
-  `scripts/test_project_icon_editor.py`), `scripts/build-core.sh`
+  thread link parser (`scripts/thread_link_check`), `scripts/build-core.sh`
   (the iOS device and simulator `conn-ffi` builds and `ConnCore.xcframework`), and an iOS SDK
   typecheck of the generated bindings with the files `scripts/designkit_free.py` selects.
 
@@ -35,121 +34,33 @@ DesignKit is private and never reaches pull request CI, so CI does not build the
 it, or run `ConnTests` and `ConnUITests`. Before an iPhone release, build and test the `Conn`
 scheme on the maintainer's Mac with DesignKit checked out, and keep that result with the release.
 
-### Hub Project identity
+### Workspace
 
-Thread rows, thread links and the project picker draw a Project's name and icon from
-`conn-ffi`. `CoreStore` gives each scope's `ConnSession` a Project identity cache directory and
-calls `refreshProjectIdentity` at each new live connection and on foreground. A live
-`GET /conn/me` confirms the Hub and account, that scope's cached identity shows until a live
-`project-sync` read replaces it, and sign-out, an account or server switch, a replaced Hub and a
-401/403 withdraw it. `FfiThreadSummary.orbitProjectLabel` and `orbitProjectIcon` carry the result.
-`ProjectIdentity.swift` draws all three faces (Lucide, emoji, monogram). Monogram text and colors
-always come from Rust (`orbitProjectIconFace`), never from Swift. `ProjectIconStyle.swift` holds
-the palette and the Lucide-to-symbol map that mirrors Desktop's `project_lucide_concept`.
+The app is the Conn iPhone app as of 17 December 2026 (`4ef2eef13`), kept as a stable app while
+its successor is redesigned. The workspace's bottom toolbar holds Settings, a segmented switcher
+(Threads, Tasks, Pull requests and Search) and New chat (`WorkspaceRootView.swift`). Tasks is the
+native board and task record (`TasksTab.swift`, `OrbitCore.phoneTasks` and `taskDetail`), and Pull
+requests the native list and record (`PullRequestsTabView.swift`). There is no push registration
+and no manual pairing: the app connects only through Orbit.
 
-A Hub-covered Inbox row's context menu offers Edit Project Icon (`ProjectIconEditorSheet.swift`):
-a Lucide symbol and color, an emoji or one or two letters and a color, with a live preview drawn
-by the same shared face rules, or Use Default Icon to clear it. It is offered only for a Project
-whose `icon_revision` a live `project-sync` read confirmed (`ConnSession.editableProjectIcons`),
-never for a cached-only or Station-only filing. `CoreStore.writeProjectIcon` writes through
-`ConnSession.writeProjectIcon` with that revision, then waits for `refreshProjectIdentity`, so
-every `ProjectFaviconView` shows the Hub's answer; nothing is stored locally. A
-`project.icon_revision_conflict` is never resent: the editor shows the Hub's latest icon and
-revision and waits for the user to save again. Sign-out and an account or server switch close the
-editor and drop any answer still in flight. The editor's state (`ProjectIconEditor.swift`) needs
-only Foundation, so CI builds and runs it; `ConnTests/ProjectIconEditorTests.swift` runs on the
-maintainer's Mac.
+### Links
 
-### Panels
+`orbit://thread/<environment>/<thread>`, the older `conn://thread/...` and `t3-thread://v2/...`
+open a thread (`ThreadLink.swift`). A bare link opens as an ordinary thread link. A task agent's
+link (`?taskId=…`) asks Hub first (`OrbitCore.resolveAgentLink`): `Live` opens the conversation on
+the environment Hub confirmed, `History` opens the task's record in the Tasks tab with a notice,
+`Revoked` shows the refusal, and a transport error offers Try again (`AgentLinkNotice.swift`).
 
-The Panels tab lists the bound profile's enabled Orbit panels that opt in to `mobile` with a
-numeric source Project (`conn-ffi` `mobile_panels`). A panel that needs a Project is listed only
-when the tab's Project context is its source Project. `PanelWebView.swift` loads the
-registered HTTPS route directly over WireGuard; iOS bundles no panel files and runs no local
-server. The app's ATS allows arbitrary loads, so `PanelNavigationPolicy` refuses every non-HTTPS
-URL, a top-level navigation or redirect off the registered origin, popups and downloads. Server
-trust always gets WebKit's default evaluation, so the Fleet Root CA must be installed and fully
-trusted on the iPhone.
+### Reconnecting a saved session
 
-Pages call `window.webkit.messageHandlers.connPanel.postMessage({method, url, headers, body})`
-(`PanelBridge.swift`, a `WKScriptMessageHandlerWithReply`). Each message must come from the main
-frame, at the registered origin, from the document that committed at the registered route. Rust
-(`OrbitCore.panelBridgeSend`) then binds it again to the registration, the bound profile and the
-committed origin under the shared `2P-2` guard. Navigation, a registration or profile change,
-dismissal and teardown revoke the grant, and replies that arrive later are dropped. Nothing is
-injected into the page.
-
-A hosted pull request panel may hand its code to the native review with
-`postMessage({action: "openPullRequestCode", repository, number, baseSha, headSha, ...})`, the same
-action and payload as Desktop: a positive `number`, full 40/64-character lowercase `baseSha` and
-`headSha`, optional `environmentId`, `host`, `expectedAccountId`, `path`, `oldPath`, `line`, `side`
-and `scrollTop`, and no other key (`PullRequestCodeHandoff.swift`). It passes the same frame,
-origin, committed-document and grant-generation checks, never reaches Rust's fetch relay, and the
-page gets only `{opened: true}`. The native code is pushed above the panel, which keeps its
-document and scroll position, so Back returns to it. It opens only on an environment the app is
-already connected to and shows exactly the panel's comparison. `host` and `expectedAccountId`
-(the `PullRequestRef` source-control account id) go into every Station read and the review write,
-and Station refuses a different signed-in account.
-
-Line comments are drafts (`PullRequestReviewDrafts.swift`), keyed by account, environment,
-repository, pull request, base and head, placed only through the shared Rust coordinates and kept
-across refreshes, failed submissions and relaunches. The review sheet sends the verdict, summary,
-comments and both commits in one Station call. A moved base or head blocks it and leaves the
-drafts where they were; they go only on a confirmed submission or an explicit discard.
-
-The Tasks tab hosts the registered `tasks-addon` panel in place (`PanelHostView`, `embedded`),
-with the same eligibility, HTTPS route, bridge and refresh as the Panels tab, which no longer lists
-it. The navigation bar's button reloads it. A missing, disabled, non-HTTPS, out-of-context or unbound
-registration shows why the tab cannot open it, and pulling down reads the profile again. The
-panel's authorized `openTaskAgent` pushes the agent's native thread above the tab, so Back
-returns to the board. iOS draws no native task board and reads no task list.
-
-Every task agent link resolves Hub-first before anything connects: a Tasks panel `openTaskAgent`,
-an `orbit://`, `conn://` or `t3-thread://` link opened from outside or from a message, with its
-`taskId`, `agentId` and `attemptId` query when it names a task. `CoreStore.open` asks
-`OrbitCore.resolveAgentLink` (passive Hub reads only) before it sets a pending link, registers a
-linked store or connects. `Live` opens the conversation on the environment Hub confirmed.
-`History` opens the hosted Tasks panel, which reads the kept history, and names its state
-(available, incomplete, unavailable or archived). `Revoked` clears the pending link and shows
-the refusal. A transport error offers Try again. A bare link without a task is `NotTaskAgent` and
-opens as an ordinary thread link; iOS never looks a task up from an environment. A newer link, a
-sign-out or an account switch drops an answer still on its way. The session opens only the
-dispositions that may connect (`ConnSession.followAgentLink`, `connectAgentLink`), and a link
-never wakes an Instance: one Orbit lists asleep fails with a message. While the Tasks or Panels
-tab is on screen, `OrbitRealtimeFollower` (`SharedRows.swift`) follows Orbit's realtime notices
-and reads the panels again on a profile change. The workspace's tab bar holds Threads, Tasks,
-Panels and Search; the hosted `pull-request-addon` panel is the pull request inbox, and a thread's
-linked pull request still opens the native record (`PullRequestRecordView.swift`).
-
-`ConnTests/PanelBridgeTests` serves panels over real TLS from a test-only Fleet Root CA
-(`ConnTests/Fixtures`). The `Conn` scheme's test pre-action
-(`scripts/install-panel-test-root-ca.sh`) installs it in the destination simulator with
-`xcrun simctl keychain <udid> add-root-cert`. Without it the tests fail; they never skip. The
-leaf certificate is valid for 820 days. Regenerate the fixtures with
-`apps/ios/scripts/make-panel-test-certs.sh`.
-
-### Brief proposal Save draft and Save and start
-
-The brief proposal sheet (`BriefProposalSheet.swift`) offers Save draft and Save and start on
-the live open thread only. `CoreStore.submitBrief` calls `OrbitCore.saveTaskDraft` or
-`saveAndStartTask` with a draft built from the fields the Rust editor accepted
-(`BriefProposalEditor.submissionFields`, `nil` while any field error stands): the Project, title,
-Rust's rendered brief, Backlog status, repository, paired base ref and commit, excluded changes,
-one stable `submissionId` and always `sourceLink: nil`. The submission state
-(`BriefSubmission.swift`) lives in memory on `CoreStore`, keyed by identity epoch, environment,
-thread and proposal. It survives closing and reopening the sheet but not a relaunch, and
-sign-out or an account or server switch drops it with any answer still in flight.
-
-A request in flight disables both actions. No answer (`Unreachable`) keeps the exact snapshot and
-locks the fields until Retry resends it with the same `submissionId`. Discard and start over is
-the only way to mint a new one, after a warning that the first request may have saved a task. A
-confirmed save locks the fields and shows `#<id>`, Hub's todo readiness and Start requested. A
-saved draft may still Save and start with the same snapshot, so Hub replays onto the same task. A
-`SubmissionConflict` names its task and is never resent. Validation, repository mismatch,
-forbidden and rejected answers leave the fields open. Open Tasks opens the hosted Tasks panel
-after it rechecks that the sheet's session and thread are still current. The decisions need only
-Foundation, so `scripts/test_brief_submission.py` builds and runs them with stand-ins for the
-UniFFI types and holds those stand-ins to the generated bindings.
+A saved Orbit session reconnects with the held session the Hub confirms. When the Hub can't
+confirm for a reason that may pass (the Gateway is unreachable, a TLS failure, a hold that ran out
+of time, a `5xx` or an answer Conn can't use), the saved bearer reconnects over WireGuard if its
+server still answers as that environment (`conn-orbit` `HubFailure`, `conn-ffi`
+`OrbitCore::connect_environment_or_saved`). A Hub that refuses (not an Orbit Node, no access, an
+unknown environment) is never bypassed. A launch that still can't reconnect shows the real cause
+(the TLS error, the HTTP status, a hold or a refusal) in the saved-workspace alert, not only
+"Check that https://gateway.orbit is available".
 
 ### Thread inventory fixture
 

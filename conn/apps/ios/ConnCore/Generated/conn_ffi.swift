@@ -4212,8 +4212,10 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
     /**
      * The app's launch path (`docs/scope.md` §5.4): selects the primary `agent`-role Node and
-     * connects once the Hub confirms its held session. `saved` only breaks a tie between granted
-     * Nodes; its bearer never opens a connection, also when the Gateway can't be read.
+     * connects once the Hub confirms its held session. `saved` breaks a tie between granted
+     * Nodes. When the Hub cannot confirm for a reason that may pass (unreachable, TLS, a hold
+     * that ran out of time, a server error), `saved` reconnects on its own bearer if its server
+     * still answers as that Node; a Hub that refuses or grants no Node opens nothing.
      */
     func connectPrimaryAgent(saved: FfiOrbitSession?, listener: CoreListener) async  -> FfiOrbitConnectOutcome
     
@@ -4483,6 +4485,27 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func syncProjects() async throws  -> FfiOrbitProjectSync
     
     /**
+     * Reads full detail for one Orbit Task (`GET /api/v1/conn/tasks/{task_id}`), including
+     * subtasks, linked agent conversations, usage metrics, and pull request metadata.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func taskDetail(taskId: Int64) async throws  -> FfiTaskDetail
+    
+    /**
+     * Reads the Orbit Tasks board (lanes + task summaries + KPI insights strip), mirroring
+     * `conn_orbit::board` and `conn_orbit::insights`.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] if reading the task list fails. If reading `/task-insights`
+     * fails independently (e.g. an older Gateway), `insights` degrades gracefully to `None`.
+     */
+    func tasksBoard(query: FfiTasksBoardQuery) async throws  -> FfiTasksBoard
+    
+    /**
      * Wakes a stopped Orbit Instance (`POST /api/v1/instances/{instance_id}/wake`).
      *
      * # Errors
@@ -4511,6 +4534,16 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * [`FfiOrbitProjectIconWriteOutcome::Conflict`], never an error.
      */
     func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIconRevision: Int64?) async throws  -> FfiOrbitProjectIconWriteOutcome
+    
+    /**
+     * Every task this device may read, plus each running task's timer (`useOrbitTaskList`).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] when the list cannot be read. A running task whose detail
+     * cannot be read only loses its timer.
+     */
+    func phoneTasks() async throws  -> FfiPhoneTasks
     
     /**
      * Save and start: the same single `POST /api/v1/tasks` with `start: true`, so the Hub saves
@@ -4750,8 +4783,10 @@ open func connectEnvironment(serverId: String, cachedBearer: String?, listener: 
     
     /**
      * The app's launch path (`docs/scope.md` §5.4): selects the primary `agent`-role Node and
-     * connects once the Hub confirms its held session. `saved` only breaks a tie between granted
-     * Nodes; its bearer never opens a connection, also when the Gateway can't be read.
+     * connects once the Hub confirms its held session. `saved` breaks a tie between granted
+     * Nodes. When the Hub cannot confirm for a reason that may pass (unreachable, TLS, a hold
+     * that ran out of time, a server error), `saved` reconnects on its own bearer if its server
+     * still answers as that Node; a Hub that refuses or grants no Node opens nothing.
      */
 open func connectPrimaryAgent(saved: FfiOrbitSession?, listener: CoreListener)async  -> FfiOrbitConnectOutcome  {
     return
@@ -5378,6 +5413,55 @@ open func syncProjects()async throws  -> FfiOrbitProjectSync  {
 }
     
     /**
+     * Reads full detail for one Orbit Task (`GET /api/v1/conn/tasks/{task_id}`), including
+     * subtasks, linked agent conversations, usage metrics, and pull request metadata.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func taskDetail(taskId: Int64)async throws  -> FfiTaskDetail  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_task_detail(
+                        self.uniffiCloneHandle(),FfiConverterInt64.lower(taskId)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiTaskDetail_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Reads the Orbit Tasks board (lanes + task summaries + KPI insights strip), mirroring
+     * `conn_orbit::board` and `conn_orbit::insights`.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] if reading the task list fails. If reading `/task-insights`
+     * fails independently (e.g. an older Gateway), `insights` degrades gracefully to `None`.
+     */
+open func tasksBoard(query: FfiTasksBoardQuery)async throws  -> FfiTasksBoard  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_tasks_board(
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiTasksBoardQuery_lower(query)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiTasksBoard_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
      * Wakes a stopped Orbit Instance (`POST /api/v1/instances/{instance_id}/wake`).
      *
      * # Errors
@@ -5431,6 +5515,30 @@ open func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIco
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiOrbitProjectIconWriteOutcome_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Every task this device may read, plus each running task's timer (`useOrbitTaskList`).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] when the list cannot be read. A running task whose detail
+     * cannot be read only loses its timer.
+     */
+open func phoneTasks()async throws  -> FfiPhoneTasks  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_phone_tasks(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiPhoneTasks_lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -8322,6 +8430,121 @@ public func FfiConverterTypeFfiConnToolLabel_lower(_ value: FfiConnToolLabel) ->
 }
 
 
+/**
+ * Canonical reference to a Conn conversation linked to an Orbit Task agent.
+ */
+public struct FfiConversationRef: Equatable, Hashable {
+    public var environmentId: String
+    public var threadId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(environmentId: String, threadId: String) {
+        self.environmentId = environmentId
+        self.threadId = threadId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiConversationRef: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiConversationRef: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiConversationRef {
+        return
+            try FfiConversationRef(
+                environmentId: FfiConverterString.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiConversationRef, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.environmentId, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConversationRef_lift(_ buf: RustBuffer) throws -> FfiConversationRef {
+    return try FfiConverterTypeFfiConversationRef.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConversationRef_lower(_ value: FfiConversationRef) -> RustBuffer {
+    return FfiConverterTypeFfiConversationRef.lower(value)
+}
+
+
+public struct FfiDeliverable: Equatable, Hashable {
+    public var id: String
+    public var kind: String
+    public var description: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, kind: String, description: String) {
+        self.id = id
+        self.kind = kind
+        self.description = description
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiDeliverable: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDeliverable: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDeliverable {
+        return
+            try FfiDeliverable(
+                id: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterString.read(from: &buf), 
+                description: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDeliverable, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterString.write(value.description, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDeliverable_lift(_ buf: RustBuffer) throws -> FfiDeliverable {
+    return try FfiConverterTypeFfiDeliverable.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDeliverable_lower(_ value: FfiDeliverable) -> RustBuffer {
+    return FfiConverterTypeFfiDeliverable.lower(value)
+}
+
+
 public struct FfiEncodedImage: Equatable, Hashable {
     public var jpeg: Data?
     public var png: Data?
@@ -8578,6 +8801,154 @@ public func FfiConverterTypeFfiImageInfo_lift(_ buf: RustBuffer) throws -> FfiIm
 #endif
 public func FfiConverterTypeFfiImageInfo_lower(_ value: FfiImageInfo) -> RustBuffer {
     return FfiConverterTypeFfiImageInfo.lower(value)
+}
+
+
+/**
+ * One KPI insight card in [`FfiTaskInsightsStrip`].
+ */
+public struct FfiInsightCard: Equatable, Hashable {
+    public var id: FfiInsightId
+    public var label: String
+    public var value: Double?
+    public var formattedValue: String?
+    public var change: Double?
+    public var changeText: String?
+    public var changeTone: FfiChangeTone
+    /**
+     * `Some(true)` = down arrow, `Some(false)` = up arrow, `None` = no arrow.
+     */
+    public var trendDown: Bool?
+    public var sparkline: [FfiInsightTrendPoint]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: FfiInsightId, label: String, value: Double?, formattedValue: String?, change: Double?, changeText: String?, changeTone: FfiChangeTone, 
+        /**
+         * `Some(true)` = down arrow, `Some(false)` = up arrow, `None` = no arrow.
+         */trendDown: Bool?, sparkline: [FfiInsightTrendPoint]) {
+        self.id = id
+        self.label = label
+        self.value = value
+        self.formattedValue = formattedValue
+        self.change = change
+        self.changeText = changeText
+        self.changeTone = changeTone
+        self.trendDown = trendDown
+        self.sparkline = sparkline
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiInsightCard: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiInsightCard: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiInsightCard {
+        return
+            try FfiInsightCard(
+                id: FfiConverterTypeFfiInsightId.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                value: FfiConverterOptionDouble.read(from: &buf), 
+                formattedValue: FfiConverterOptionString.read(from: &buf), 
+                change: FfiConverterOptionDouble.read(from: &buf), 
+                changeText: FfiConverterOptionString.read(from: &buf), 
+                changeTone: FfiConverterTypeFfiChangeTone.read(from: &buf), 
+                trendDown: FfiConverterOptionBool.read(from: &buf), 
+                sparkline: FfiConverterSequenceTypeFfiInsightTrendPoint.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiInsightCard, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiInsightId.write(value.id, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterOptionDouble.write(value.value, into: &buf)
+        FfiConverterOptionString.write(value.formattedValue, into: &buf)
+        FfiConverterOptionDouble.write(value.change, into: &buf)
+        FfiConverterOptionString.write(value.changeText, into: &buf)
+        FfiConverterTypeFfiChangeTone.write(value.changeTone, into: &buf)
+        FfiConverterOptionBool.write(value.trendDown, into: &buf)
+        FfiConverterSequenceTypeFfiInsightTrendPoint.write(value.sparkline, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInsightCard_lift(_ buf: RustBuffer) throws -> FfiInsightCard {
+    return try FfiConverterTypeFfiInsightCard.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInsightCard_lower(_ value: FfiInsightCard) -> RustBuffer {
+    return FfiConverterTypeFfiInsightCard.lower(value)
+}
+
+
+/**
+ * One sparkline point on an [`FfiInsightCard`].
+ */
+public struct FfiInsightTrendPoint: Equatable, Hashable {
+    public var date: String
+    public var value: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(date: String, value: Double) {
+        self.date = date
+        self.value = value
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiInsightTrendPoint: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiInsightTrendPoint: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiInsightTrendPoint {
+        return
+            try FfiInsightTrendPoint(
+                date: FfiConverterString.read(from: &buf), 
+                value: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiInsightTrendPoint, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.date, into: &buf)
+        FfiConverterDouble.write(value.value, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInsightTrendPoint_lift(_ buf: RustBuffer) throws -> FfiInsightTrendPoint {
+    return try FfiConverterTypeFfiInsightTrendPoint.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInsightTrendPoint_lower(_ value: FfiInsightTrendPoint) -> RustBuffer {
+    return FfiConverterTypeFfiInsightTrendPoint.lower(value)
 }
 
 
@@ -12257,7 +12628,129 @@ public func FfiConverterTypeFfiPendingQuestion_lower(_ value: FfiPendingQuestion
 
 
 /**
- * One task receipt row (`TaskRow`).
+ * A title and a line that explain why the tasks cannot be read (`tasksErrorText`).
+ */
+public struct FfiPhoneNotice: Equatable, Hashable {
+    public var title: String
+    public var detail: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(title: String, detail: String) {
+        self.title = title
+        self.detail = detail
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPhoneNotice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPhoneNotice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPhoneNotice {
+        return
+            try FfiPhoneNotice(
+                title: FfiConverterString.read(from: &buf), 
+                detail: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPhoneNotice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.detail, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneNotice_lift(_ buf: RustBuffer) throws -> FfiPhoneNotice {
+    return try FfiConverterTypeFfiPhoneNotice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneNotice_lower(_ value: FfiPhoneNotice) -> RustBuffer {
+    return FfiConverterTypeFfiPhoneNotice.lower(value)
+}
+
+
+/**
+ * One lane in the lane menu, with how many tasks in it match the search.
+ */
+public struct FfiPhoneTaskLane: Equatable, Hashable {
+    public var id: FfiTaskLane
+    public var label: String
+    public var count: UInt32
+    public var selected: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: FfiTaskLane, label: String, count: UInt32, selected: Bool) {
+        self.id = id
+        self.label = label
+        self.count = count
+        self.selected = selected
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPhoneTaskLane: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPhoneTaskLane: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPhoneTaskLane {
+        return
+            try FfiPhoneTaskLane(
+                id: FfiConverterTypeFfiTaskLane.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                count: FfiConverterUInt32.read(from: &buf), 
+                selected: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPhoneTaskLane, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiTaskLane.write(value.id, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterUInt32.write(value.count, into: &buf)
+        FfiConverterBool.write(value.selected, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneTaskLane_lift(_ buf: RustBuffer) throws -> FfiPhoneTaskLane {
+    return try FfiConverterTypeFfiPhoneTaskLane.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneTaskLane_lower(_ value: FfiPhoneTaskLane) -> RustBuffer {
+    return FfiConverterTypeFfiPhoneTaskLane.lower(value)
+}
+
+
+/**
+ * One row of the Tasks tab (`TaskRow`).
  */
 public struct FfiPhoneTaskRow: Equatable, Hashable {
     public var id: Int64
@@ -12392,6 +12885,166 @@ public func FfiConverterTypeFfiPhoneTaskRow_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiPhoneTaskRow_lower(_ value: FfiPhoneTaskRow) -> RustBuffer {
     return FfiConverterTypeFfiPhoneTaskRow.lower(value)
+}
+
+
+/**
+ * Every task this device may read, as [`OrbitCore::phone_tasks`] read it.
+ */
+public struct FfiPhoneTasks: Equatable, Hashable {
+    /**
+     * Every task, in Orbit's order.
+     */
+    public var tasks: [FfiTaskSummary]
+    /**
+     * How long each running task has worked. The list carries no metrics, so this comes from
+     * each running task's detail; a task whose detail did not answer has no entry.
+     */
+    public var runningDurationsMs: [Int64: Double]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Every task, in Orbit's order.
+         */tasks: [FfiTaskSummary], 
+        /**
+         * How long each running task has worked. The list carries no metrics, so this comes from
+         * each running task's detail; a task whose detail did not answer has no entry.
+         */runningDurationsMs: [Int64: Double]) {
+        self.tasks = tasks
+        self.runningDurationsMs = runningDurationsMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPhoneTasks: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPhoneTasks: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPhoneTasks {
+        return
+            try FfiPhoneTasks(
+                tasks: FfiConverterSequenceTypeFfiTaskSummary.read(from: &buf), 
+                runningDurationsMs: FfiConverterDictionaryInt64Double.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPhoneTasks, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiTaskSummary.write(value.tasks, into: &buf)
+        FfiConverterDictionaryInt64Double.write(value.runningDurationsMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneTasks_lift(_ buf: RustBuffer) throws -> FfiPhoneTasks {
+    return try FfiConverterTypeFfiPhoneTasks.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneTasks_lower(_ value: FfiPhoneTasks) -> RustBuffer {
+    return FfiConverterTypeFfiPhoneTasks.lower(value)
+}
+
+
+/**
+ * What the Tasks tab shows for one lane and search.
+ */
+public struct FfiPhoneTasksView: Equatable, Hashable {
+    /**
+     * The lane menu, in phone order.
+     */
+    public var lanes: [FfiPhoneTaskLane]
+    /**
+     * The rows of the selected lane that match the search.
+     */
+    public var rows: [FfiPhoneTaskRow]
+    /**
+     * The line under the title: `In progress · 3`.
+     */
+    public var subtitle: String
+    /**
+     * What the list says when the lane has no rows; `None` when it has some.
+     */
+    public var emptyText: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The lane menu, in phone order.
+         */lanes: [FfiPhoneTaskLane], 
+        /**
+         * The rows of the selected lane that match the search.
+         */rows: [FfiPhoneTaskRow], 
+        /**
+         * The line under the title: `In progress · 3`.
+         */subtitle: String, 
+        /**
+         * What the list says when the lane has no rows; `None` when it has some.
+         */emptyText: String?) {
+        self.lanes = lanes
+        self.rows = rows
+        self.subtitle = subtitle
+        self.emptyText = emptyText
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPhoneTasksView: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPhoneTasksView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPhoneTasksView {
+        return
+            try FfiPhoneTasksView(
+                lanes: FfiConverterSequenceTypeFfiPhoneTaskLane.read(from: &buf), 
+                rows: FfiConverterSequenceTypeFfiPhoneTaskRow.read(from: &buf), 
+                subtitle: FfiConverterString.read(from: &buf), 
+                emptyText: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPhoneTasksView, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiPhoneTaskLane.write(value.lanes, into: &buf)
+        FfiConverterSequenceTypeFfiPhoneTaskRow.write(value.rows, into: &buf)
+        FfiConverterString.write(value.subtitle, into: &buf)
+        FfiConverterOptionString.write(value.emptyText, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneTasksView_lift(_ buf: RustBuffer) throws -> FfiPhoneTasksView {
+    return try FfiConverterTypeFfiPhoneTasksView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneTasksView_lower(_ value: FfiPhoneTasksView) -> RustBuffer {
+    return FfiConverterTypeFfiPhoneTasksView.lower(value)
 }
 
 
@@ -14168,6 +14821,107 @@ public func FfiConverterTypeFfiStartedOrbitThread_lower(_ value: FfiStartedOrbit
 }
 
 
+/**
+ * One subtask on [`FfiTaskDetail`].
+ */
+public struct FfiSubtask: Equatable, Hashable {
+    public var id: Int64
+    public var position: Int64
+    public var title: String
+    public var brief: String
+    public var deliverables: [FfiDeliverable]
+    public var status: FfiSubtaskStatus
+    public var statusText: String
+    public var tone: FfiStatusTone
+    public var attention: FfiTaskAttention?
+    public var currentImplementerAgentId: Int64?
+    public var metrics: FfiTaskMetrics
+    public var usageText: String?
+    public var linkedThread: FfiConversationRef?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: Int64, position: Int64, title: String, brief: String, deliverables: [FfiDeliverable], status: FfiSubtaskStatus, statusText: String, tone: FfiStatusTone, attention: FfiTaskAttention?, currentImplementerAgentId: Int64?, metrics: FfiTaskMetrics, usageText: String?, linkedThread: FfiConversationRef?) {
+        self.id = id
+        self.position = position
+        self.title = title
+        self.brief = brief
+        self.deliverables = deliverables
+        self.status = status
+        self.statusText = statusText
+        self.tone = tone
+        self.attention = attention
+        self.currentImplementerAgentId = currentImplementerAgentId
+        self.metrics = metrics
+        self.usageText = usageText
+        self.linkedThread = linkedThread
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSubtask: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSubtask: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSubtask {
+        return
+            try FfiSubtask(
+                id: FfiConverterInt64.read(from: &buf), 
+                position: FfiConverterInt64.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                brief: FfiConverterString.read(from: &buf), 
+                deliverables: FfiConverterSequenceTypeFfiDeliverable.read(from: &buf), 
+                status: FfiConverterTypeFfiSubtaskStatus.read(from: &buf), 
+                statusText: FfiConverterString.read(from: &buf), 
+                tone: FfiConverterTypeFfiStatusTone.read(from: &buf), 
+                attention: FfiConverterOptionTypeFfiTaskAttention.read(from: &buf), 
+                currentImplementerAgentId: FfiConverterOptionInt64.read(from: &buf), 
+                metrics: FfiConverterTypeFfiTaskMetrics.read(from: &buf), 
+                usageText: FfiConverterOptionString.read(from: &buf), 
+                linkedThread: FfiConverterOptionTypeFfiConversationRef.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSubtask, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.id, into: &buf)
+        FfiConverterInt64.write(value.position, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.brief, into: &buf)
+        FfiConverterSequenceTypeFfiDeliverable.write(value.deliverables, into: &buf)
+        FfiConverterTypeFfiSubtaskStatus.write(value.status, into: &buf)
+        FfiConverterString.write(value.statusText, into: &buf)
+        FfiConverterTypeFfiStatusTone.write(value.tone, into: &buf)
+        FfiConverterOptionTypeFfiTaskAttention.write(value.attention, into: &buf)
+        FfiConverterOptionInt64.write(value.currentImplementerAgentId, into: &buf)
+        FfiConverterTypeFfiTaskMetrics.write(value.metrics, into: &buf)
+        FfiConverterOptionString.write(value.usageText, into: &buf)
+        FfiConverterOptionTypeFfiConversationRef.write(value.linkedThread, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSubtask_lift(_ buf: RustBuffer) throws -> FfiSubtask {
+    return try FfiConverterTypeFfiSubtask.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSubtask_lower(_ value: FfiSubtask) -> RustBuffer {
+    return FfiConverterTypeFfiSubtask.lower(value)
+}
+
+
 public struct FfiSubtaskCounts: Equatable, Hashable {
     public var total: Int64
     public var todo: Int64
@@ -14238,6 +14992,123 @@ public func FfiConverterTypeFfiSubtaskCounts_lower(_ value: FfiSubtaskCounts) ->
 }
 
 
+/**
+ * One implementer or reviewer agent row on [`FfiTaskDetail`].
+ */
+public struct FfiTaskAgent: Equatable, Hashable {
+    public var id: Int64
+    public var role: FfiAgentRole
+    public var label: String
+    public var subtaskIds: [Int64]
+    public var current: Bool
+    public var attempt: Int64
+    public var provider: String?
+    public var driverKind: String?
+    public var model: String?
+    public var effort: String?
+    public var state: FfiAgentState?
+    public var stateText: String
+    public var stateTone: FfiStatusTone
+    public var needsInput: Bool
+    public var createdAt: String
+    public var observedAt: String?
+    public var conversation: FfiConversationRef?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: Int64, role: FfiAgentRole, label: String, subtaskIds: [Int64], current: Bool, attempt: Int64, provider: String?, driverKind: String?, model: String?, effort: String?, state: FfiAgentState?, stateText: String, stateTone: FfiStatusTone, needsInput: Bool, createdAt: String, observedAt: String?, conversation: FfiConversationRef?) {
+        self.id = id
+        self.role = role
+        self.label = label
+        self.subtaskIds = subtaskIds
+        self.current = current
+        self.attempt = attempt
+        self.provider = provider
+        self.driverKind = driverKind
+        self.model = model
+        self.effort = effort
+        self.state = state
+        self.stateText = stateText
+        self.stateTone = stateTone
+        self.needsInput = needsInput
+        self.createdAt = createdAt
+        self.observedAt = observedAt
+        self.conversation = conversation
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskAgent: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskAgent: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskAgent {
+        return
+            try FfiTaskAgent(
+                id: FfiConverterInt64.read(from: &buf), 
+                role: FfiConverterTypeFfiAgentRole.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                subtaskIds: FfiConverterSequenceInt64.read(from: &buf), 
+                current: FfiConverterBool.read(from: &buf), 
+                attempt: FfiConverterInt64.read(from: &buf), 
+                provider: FfiConverterOptionString.read(from: &buf), 
+                driverKind: FfiConverterOptionString.read(from: &buf), 
+                model: FfiConverterOptionString.read(from: &buf), 
+                effort: FfiConverterOptionString.read(from: &buf), 
+                state: FfiConverterOptionTypeFfiAgentState.read(from: &buf), 
+                stateText: FfiConverterString.read(from: &buf), 
+                stateTone: FfiConverterTypeFfiStatusTone.read(from: &buf), 
+                needsInput: FfiConverterBool.read(from: &buf), 
+                createdAt: FfiConverterString.read(from: &buf), 
+                observedAt: FfiConverterOptionString.read(from: &buf), 
+                conversation: FfiConverterOptionTypeFfiConversationRef.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskAgent, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.id, into: &buf)
+        FfiConverterTypeFfiAgentRole.write(value.role, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterSequenceInt64.write(value.subtaskIds, into: &buf)
+        FfiConverterBool.write(value.current, into: &buf)
+        FfiConverterInt64.write(value.attempt, into: &buf)
+        FfiConverterOptionString.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.driverKind, into: &buf)
+        FfiConverterOptionString.write(value.model, into: &buf)
+        FfiConverterOptionString.write(value.effort, into: &buf)
+        FfiConverterOptionTypeFfiAgentState.write(value.state, into: &buf)
+        FfiConverterString.write(value.stateText, into: &buf)
+        FfiConverterTypeFfiStatusTone.write(value.stateTone, into: &buf)
+        FfiConverterBool.write(value.needsInput, into: &buf)
+        FfiConverterString.write(value.createdAt, into: &buf)
+        FfiConverterOptionString.write(value.observedAt, into: &buf)
+        FfiConverterOptionTypeFfiConversationRef.write(value.conversation, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskAgent_lift(_ buf: RustBuffer) throws -> FfiTaskAgent {
+    return try FfiConverterTypeFfiTaskAgent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskAgent_lower(_ value: FfiTaskAgent) -> RustBuffer {
+    return FfiConverterTypeFfiTaskAgent.lower(value)
+}
+
+
 public struct FfiTaskAttention: Equatable, Hashable {
     public var kind: FfiAttentionKind
     public var question: String?
@@ -14301,6 +15172,152 @@ public func FfiConverterTypeFfiTaskAttention_lift(_ buf: RustBuffer) throws -> F
 #endif
 public func FfiConverterTypeFfiTaskAttention_lower(_ value: FfiTaskAttention) -> RustBuffer {
     return FfiConverterTypeFfiTaskAttention.lower(value)
+}
+
+
+/**
+ * One lane on [`FfiTasksBoard`].
+ */
+public struct FfiTaskBoardLane: Equatable, Hashable {
+    public var id: FfiTaskLane
+    public var label: String
+    public var total: UInt32
+    public var tasks: [FfiTaskSummary]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: FfiTaskLane, label: String, total: UInt32, tasks: [FfiTaskSummary]) {
+        self.id = id
+        self.label = label
+        self.total = total
+        self.tasks = tasks
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskBoardLane: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskBoardLane: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskBoardLane {
+        return
+            try FfiTaskBoardLane(
+                id: FfiConverterTypeFfiTaskLane.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                total: FfiConverterUInt32.read(from: &buf), 
+                tasks: FfiConverterSequenceTypeFfiTaskSummary.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskBoardLane, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiTaskLane.write(value.id, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterUInt32.write(value.total, into: &buf)
+        FfiConverterSequenceTypeFfiTaskSummary.write(value.tasks, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskBoardLane_lift(_ buf: RustBuffer) throws -> FfiTaskBoardLane {
+    return try FfiConverterTypeFfiTaskBoardLane.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskBoardLane_lower(_ value: FfiTaskBoardLane) -> RustBuffer {
+    return FfiConverterTypeFfiTaskBoardLane.lower(value)
+}
+
+
+/**
+ * Full Orbit Task detail (`GET /api/v1/conn/tasks/{id}`).
+ */
+public struct FfiTaskDetail: Equatable, Hashable {
+    public var summary: FfiTaskSummary
+    public var brief: String
+    public var implementerMode: FfiImplementerMode
+    public var metrics: FfiTaskMetrics
+    public var usageText: String
+    public var usageDescription: String
+    public var subtasks: [FfiSubtask]
+    public var agents: [FfiTaskAgent]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(summary: FfiTaskSummary, brief: String, implementerMode: FfiImplementerMode, metrics: FfiTaskMetrics, usageText: String, usageDescription: String, subtasks: [FfiSubtask], agents: [FfiTaskAgent]) {
+        self.summary = summary
+        self.brief = brief
+        self.implementerMode = implementerMode
+        self.metrics = metrics
+        self.usageText = usageText
+        self.usageDescription = usageDescription
+        self.subtasks = subtasks
+        self.agents = agents
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskDetail: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskDetail: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskDetail {
+        return
+            try FfiTaskDetail(
+                summary: FfiConverterTypeFfiTaskSummary.read(from: &buf), 
+                brief: FfiConverterString.read(from: &buf), 
+                implementerMode: FfiConverterTypeFfiImplementerMode.read(from: &buf), 
+                metrics: FfiConverterTypeFfiTaskMetrics.read(from: &buf), 
+                usageText: FfiConverterString.read(from: &buf), 
+                usageDescription: FfiConverterString.read(from: &buf), 
+                subtasks: FfiConverterSequenceTypeFfiSubtask.read(from: &buf), 
+                agents: FfiConverterSequenceTypeFfiTaskAgent.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskDetail, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiTaskSummary.write(value.summary, into: &buf)
+        FfiConverterString.write(value.brief, into: &buf)
+        FfiConverterTypeFfiImplementerMode.write(value.implementerMode, into: &buf)
+        FfiConverterTypeFfiTaskMetrics.write(value.metrics, into: &buf)
+        FfiConverterString.write(value.usageText, into: &buf)
+        FfiConverterString.write(value.usageDescription, into: &buf)
+        FfiConverterSequenceTypeFfiSubtask.write(value.subtasks, into: &buf)
+        FfiConverterSequenceTypeFfiTaskAgent.write(value.agents, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskDetail_lift(_ buf: RustBuffer) throws -> FfiTaskDetail {
+    return try FfiConverterTypeFfiTaskDetail.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskDetail_lower(_ value: FfiTaskDetail) -> RustBuffer {
+    return FfiConverterTypeFfiTaskDetail.lower(value)
 }
 
 
@@ -14463,6 +15480,125 @@ public func FfiConverterTypeFfiTaskDraftSubmission_lift(_ buf: RustBuffer) throw
 #endif
 public func FfiConverterTypeFfiTaskDraftSubmission_lower(_ value: FfiTaskDraftSubmission) -> RustBuffer {
     return FfiConverterTypeFfiTaskDraftSubmission.lower(value)
+}
+
+
+/**
+ * KPI strip rendered above the Tasks board.
+ */
+public struct FfiTaskInsightsStrip: Equatable, Hashable {
+    public var period: FfiInsightsPeriod
+    public var cards: [FfiInsightCard]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(period: FfiInsightsPeriod, cards: [FfiInsightCard]) {
+        self.period = period
+        self.cards = cards
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskInsightsStrip: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskInsightsStrip: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskInsightsStrip {
+        return
+            try FfiTaskInsightsStrip(
+                period: FfiConverterTypeFfiInsightsPeriod.read(from: &buf), 
+                cards: FfiConverterSequenceTypeFfiInsightCard.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskInsightsStrip, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiInsightsPeriod.write(value.period, into: &buf)
+        FfiConverterSequenceTypeFfiInsightCard.write(value.cards, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskInsightsStrip_lift(_ buf: RustBuffer) throws -> FfiTaskInsightsStrip {
+    return try FfiConverterTypeFfiTaskInsightsStrip.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskInsightsStrip_lower(_ value: FfiTaskInsightsStrip) -> RustBuffer {
+    return FfiConverterTypeFfiTaskInsightsStrip.lower(value)
+}
+
+
+public struct FfiTaskMetrics: Equatable, Hashable {
+    public var durationMs: Double?
+    public var tokens: Double?
+    public var linesAdded: Double?
+    public var linesDeleted: Double?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(durationMs: Double?, tokens: Double?, linesAdded: Double?, linesDeleted: Double?) {
+        self.durationMs = durationMs
+        self.tokens = tokens
+        self.linesAdded = linesAdded
+        self.linesDeleted = linesDeleted
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskMetrics: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskMetrics: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskMetrics {
+        return
+            try FfiTaskMetrics(
+                durationMs: FfiConverterOptionDouble.read(from: &buf), 
+                tokens: FfiConverterOptionDouble.read(from: &buf), 
+                linesAdded: FfiConverterOptionDouble.read(from: &buf), 
+                linesDeleted: FfiConverterOptionDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskMetrics, into buf: inout [UInt8]) {
+        FfiConverterOptionDouble.write(value.durationMs, into: &buf)
+        FfiConverterOptionDouble.write(value.tokens, into: &buf)
+        FfiConverterOptionDouble.write(value.linesAdded, into: &buf)
+        FfiConverterOptionDouble.write(value.linesDeleted, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskMetrics_lift(_ buf: RustBuffer) throws -> FfiTaskMetrics {
+    return try FfiConverterTypeFfiTaskMetrics.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskMetrics_lower(_ value: FfiTaskMetrics) -> RustBuffer {
+    return FfiConverterTypeFfiTaskMetrics.lower(value)
 }
 
 
@@ -15046,6 +16182,140 @@ public func FfiConverterTypeFfiTaskWorkspace_lift(_ buf: RustBuffer) throws -> F
 #endif
 public func FfiConverterTypeFfiTaskWorkspace_lower(_ value: FfiTaskWorkspace) -> RustBuffer {
     return FfiConverterTypeFfiTaskWorkspace.lower(value)
+}
+
+
+/**
+ * Full Tasks board snapshot: lanes with filtered task cards plus the KPI insights strip.
+ */
+public struct FfiTasksBoard: Equatable, Hashable {
+    public var lanes: [FfiTaskBoardLane]
+    public var skipped: UInt32
+    public var hasMore: Bool
+    public var insights: FfiTaskInsightsStrip?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(lanes: [FfiTaskBoardLane], skipped: UInt32, hasMore: Bool, insights: FfiTaskInsightsStrip?) {
+        self.lanes = lanes
+        self.skipped = skipped
+        self.hasMore = hasMore
+        self.insights = insights
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTasksBoard: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTasksBoard: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTasksBoard {
+        return
+            try FfiTasksBoard(
+                lanes: FfiConverterSequenceTypeFfiTaskBoardLane.read(from: &buf), 
+                skipped: FfiConverterUInt32.read(from: &buf), 
+                hasMore: FfiConverterBool.read(from: &buf), 
+                insights: FfiConverterOptionTypeFfiTaskInsightsStrip.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTasksBoard, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiTaskBoardLane.write(value.lanes, into: &buf)
+        FfiConverterUInt32.write(value.skipped, into: &buf)
+        FfiConverterBool.write(value.hasMore, into: &buf)
+        FfiConverterOptionTypeFfiTaskInsightsStrip.write(value.insights, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTasksBoard_lift(_ buf: RustBuffer) throws -> FfiTasksBoard {
+    return try FfiConverterTypeFfiTasksBoard.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTasksBoard_lower(_ value: FfiTasksBoard) -> RustBuffer {
+    return FfiConverterTypeFfiTasksBoard.lower(value)
+}
+
+
+/**
+ * Query options for [`OrbitCore::tasks_board`].
+ */
+public struct FfiTasksBoardQuery: Equatable, Hashable {
+    public var projectId: Int64?
+    public var searchQuery: String?
+    public var hiddenLanes: [FfiTaskLane]
+    public var insightsPeriod: FfiInsightsPeriod?
+    public var limit: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(projectId: Int64?, searchQuery: String?, hiddenLanes: [FfiTaskLane], insightsPeriod: FfiInsightsPeriod?, limit: UInt32?) {
+        self.projectId = projectId
+        self.searchQuery = searchQuery
+        self.hiddenLanes = hiddenLanes
+        self.insightsPeriod = insightsPeriod
+        self.limit = limit
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTasksBoardQuery: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTasksBoardQuery: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTasksBoardQuery {
+        return
+            try FfiTasksBoardQuery(
+                projectId: FfiConverterOptionInt64.read(from: &buf), 
+                searchQuery: FfiConverterOptionString.read(from: &buf), 
+                hiddenLanes: FfiConverterSequenceTypeFfiTaskLane.read(from: &buf), 
+                insightsPeriod: FfiConverterOptionTypeFfiInsightsPeriod.read(from: &buf), 
+                limit: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTasksBoardQuery, into buf: inout [UInt8]) {
+        FfiConverterOptionInt64.write(value.projectId, into: &buf)
+        FfiConverterOptionString.write(value.searchQuery, into: &buf)
+        FfiConverterSequenceTypeFfiTaskLane.write(value.hiddenLanes, into: &buf)
+        FfiConverterOptionTypeFfiInsightsPeriod.write(value.insightsPeriod, into: &buf)
+        FfiConverterOptionUInt32.write(value.limit, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTasksBoardQuery_lift(_ buf: RustBuffer) throws -> FfiTasksBoardQuery {
+    return try FfiConverterTypeFfiTasksBoardQuery.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTasksBoardQuery_lower(_ value: FfiTasksBoardQuery) -> RustBuffer {
+    return FfiConverterTypeFfiTasksBoardQuery.lower(value)
 }
 
 
@@ -17813,6 +19083,180 @@ public func FfiConverterTypeFfiAgentLinkRoute_lower(_ value: FfiAgentLinkRoute) 
 
 
 
+
+public enum FfiAgentRole: Equatable, Hashable {
+    
+    case implementer
+    case reviewer
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentRole: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentRole: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentRole
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentRole {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .implementer
+        
+        case 2: return .reviewer
+        
+        case 3: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentRole, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .implementer:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .reviewer:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentRole_lift(_ buf: RustBuffer) throws -> FfiAgentRole {
+    return try FfiConverterTypeFfiAgentRole.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentRole_lower(_ value: FfiAgentRole) -> RustBuffer {
+    return FfiConverterTypeFfiAgentRole.lower(value)
+}
+
+
+
+
+public enum FfiAgentState: Equatable, Hashable {
+    
+    case idle
+    case working
+    case askingForInput
+    case awaitingApproval
+    case done
+    case failed
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .idle
+        
+        case 2: return .working
+        
+        case 3: return .askingForInput
+        
+        case 4: return .awaitingApproval
+        
+        case 5: return .done
+        
+        case 6: return .failed
+        
+        case 7: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .idle:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .working:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .askingForInput:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .awaitingApproval:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .done:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(7))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentState_lift(_ buf: RustBuffer) throws -> FfiAgentState {
+    return try FfiConverterTypeFfiAgentState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentState_lower(_ value: FfiAgentState) -> RustBuffer {
+    return FfiConverterTypeFfiAgentState.lower(value)
+}
+
+
+
 /**
  * Light or dark theme appearance (mirrors [`conn_theme::Appearance`]).
  */
@@ -18384,6 +19828,79 @@ public func FfiConverterTypeFfiButtonTone_lift(_ buf: RustBuffer) throws -> FfiB
 #endif
 public func FfiConverterTypeFfiButtonTone_lower(_ value: FfiButtonTone) -> RustBuffer {
     return FfiConverterTypeFfiButtonTone.lower(value)
+}
+
+
+
+
+public enum FfiChangeTone: Equatable, Hashable {
+    
+    case good
+    case bad
+    case neutral
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiChangeTone: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiChangeTone: FfiConverterRustBuffer {
+    typealias SwiftType = FfiChangeTone
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiChangeTone {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .good
+        
+        case 2: return .bad
+        
+        case 3: return .neutral
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiChangeTone, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .good:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .bad:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .neutral:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiChangeTone_lift(_ buf: RustBuffer) throws -> FfiChangeTone {
+    return try FfiConverterTypeFfiChangeTone.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiChangeTone_lower(_ value: FfiChangeTone) -> RustBuffer {
+    return FfiConverterTypeFfiChangeTone.lower(value)
 }
 
 
@@ -18994,6 +20511,260 @@ public func FfiConverterTypeFfiFeedDetail_lift(_ buf: RustBuffer) throws -> FfiF
 #endif
 public func FfiConverterTypeFfiFeedDetail_lower(_ value: FfiFeedDetail) -> RustBuffer {
     return FfiConverterTypeFfiFeedDetail.lower(value)
+}
+
+
+
+
+public enum FfiImplementerMode: Equatable, Hashable {
+    
+    case perSubtask
+    case shared
+    case task
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiImplementerMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiImplementerMode: FfiConverterRustBuffer {
+    typealias SwiftType = FfiImplementerMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiImplementerMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .perSubtask
+        
+        case 2: return .shared
+        
+        case 3: return .task
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiImplementerMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .perSubtask:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .shared:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .task:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiImplementerMode_lift(_ buf: RustBuffer) throws -> FfiImplementerMode {
+    return try FfiConverterTypeFfiImplementerMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiImplementerMode_lower(_ value: FfiImplementerMode) -> RustBuffer {
+    return FfiConverterTypeFfiImplementerMode.lower(value)
+}
+
+
+
+
+public enum FfiInsightId: Equatable, Hashable {
+    
+    case completed
+    case spent
+    case tokens
+    case wasted
+    case delivery
+    case firstPass
+    case mergeWait
+    case reviewRounds
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiInsightId: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiInsightId: FfiConverterRustBuffer {
+    typealias SwiftType = FfiInsightId
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiInsightId {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .completed
+        
+        case 2: return .spent
+        
+        case 3: return .tokens
+        
+        case 4: return .wasted
+        
+        case 5: return .delivery
+        
+        case 6: return .firstPass
+        
+        case 7: return .mergeWait
+        
+        case 8: return .reviewRounds
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiInsightId, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .completed:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .spent:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .tokens:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .wasted:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .delivery:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .firstPass:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .mergeWait:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .reviewRounds:
+            writeInt(&buf, Int32(8))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInsightId_lift(_ buf: RustBuffer) throws -> FfiInsightId {
+    return try FfiConverterTypeFfiInsightId.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInsightId_lower(_ value: FfiInsightId) -> RustBuffer {
+    return FfiConverterTypeFfiInsightId.lower(value)
+}
+
+
+
+
+public enum FfiInsightsPeriod: Equatable, Hashable {
+    
+    case day
+    case week
+    case month
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiInsightsPeriod: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiInsightsPeriod: FfiConverterRustBuffer {
+    typealias SwiftType = FfiInsightsPeriod
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiInsightsPeriod {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .day
+        
+        case 2: return .week
+        
+        case 3: return .month
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiInsightsPeriod, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .day:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .week:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .month:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInsightsPeriod_lift(_ buf: RustBuffer) throws -> FfiInsightsPeriod {
+    return try FfiConverterTypeFfiInsightsPeriod.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInsightsPeriod_lower(_ value: FfiInsightsPeriod) -> RustBuffer {
+    return FfiConverterTypeFfiInsightsPeriod.lower(value)
 }
 
 
@@ -19701,7 +21472,7 @@ public enum FfiOrbitConnectFailure: Equatable, Hashable {
      */
     case notANode
     /**
-     * The Gateway did not answer.
+     * The Gateway did not answer: no route, a refused connection or a timeout.
      */
     case gatewayUnreachable
     /**
@@ -19712,6 +21483,27 @@ public enum FfiOrbitConnectFailure: Equatable, Hashable {
      * The Gateway would not mint a pairing for the agent Node.
      */
     case pairingRefused
+    /**
+     * The TLS handshake with the Gateway failed, or its certificate is not trusted.
+     */
+    case gatewayCertificate
+    /**
+     * The Hub is still holding or preparing the session (a hold that ran out of time, a pending
+     * or unavailable session).
+     */
+    case sessionHeld
+    /**
+     * The Gateway answered with a server error, or an answer Conn can't use.
+     */
+    case gatewayError
+    /**
+     * The Hub denied this device access to the server (`401`/`403`).
+     */
+    case accessDenied
+    /**
+     * The Hub doesn't know the environment (`404`).
+     */
+    case environmentNotFound
 
 
 
@@ -19741,6 +21533,16 @@ public struct FfiConverterTypeFfiOrbitConnectFailure: FfiConverterRustBuffer {
         
         case 4: return .pairingRefused
         
+        case 5: return .gatewayCertificate
+        
+        case 6: return .sessionHeld
+        
+        case 7: return .gatewayError
+        
+        case 8: return .accessDenied
+        
+        case 9: return .environmentNotFound
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -19763,6 +21565,26 @@ public struct FfiConverterTypeFfiOrbitConnectFailure: FfiConverterRustBuffer {
         
         case .pairingRefused:
             writeInt(&buf, Int32(4))
+        
+        
+        case .gatewayCertificate:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .sessionHeld:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .gatewayError:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .accessDenied:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .environmentNotFound:
+            writeInt(&buf, Int32(9))
         
         }
     }
@@ -22567,6 +24389,201 @@ public func FfiConverterTypeFfiSessionTarget_lower(_ value: FfiSessionTarget) ->
 
 
 
+
+public enum FfiStatusTone: Equatable, Hashable {
+    
+    case success
+    case info
+    case warning
+    case destructive
+    case muted
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiStatusTone: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiStatusTone: FfiConverterRustBuffer {
+    typealias SwiftType = FfiStatusTone
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiStatusTone {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .success
+        
+        case 2: return .info
+        
+        case 3: return .warning
+        
+        case 4: return .destructive
+        
+        case 5: return .muted
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiStatusTone, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .success:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .info:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .warning:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .destructive:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .muted:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStatusTone_lift(_ buf: RustBuffer) throws -> FfiStatusTone {
+    return try FfiConverterTypeFfiStatusTone.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStatusTone_lower(_ value: FfiStatusTone) -> RustBuffer {
+    return FfiConverterTypeFfiStatusTone.lower(value)
+}
+
+
+
+
+public enum FfiSubtaskStatus: Equatable, Hashable {
+    
+    case todo
+    case reserved
+    case running
+    case reviewing
+    case completed
+    case failed
+    case cancelled
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiSubtaskStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSubtaskStatus: FfiConverterRustBuffer {
+    typealias SwiftType = FfiSubtaskStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSubtaskStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .todo
+        
+        case 2: return .reserved
+        
+        case 3: return .running
+        
+        case 4: return .reviewing
+        
+        case 5: return .completed
+        
+        case 6: return .failed
+        
+        case 7: return .cancelled
+        
+        case 8: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiSubtaskStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .todo:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .reserved:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .running:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .reviewing:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .completed:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .cancelled:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(8))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSubtaskStatus_lift(_ buf: RustBuffer) throws -> FfiSubtaskStatus {
+    return try FfiConverterTypeFfiSubtaskStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSubtaskStatus_lower(_ value: FfiSubtaskStatus) -> RustBuffer {
+    return FfiConverterTypeFfiSubtaskStatus.lower(value)
+}
+
+
+
 /**
  * Recognised lifecycle transitions offered by Hub on a task read.
  */
@@ -24495,6 +26512,30 @@ fileprivate struct FfiConverterOptionFloat: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionDouble: FfiConverterRustBuffer {
+    typealias SwiftType = Double?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterDouble.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterDouble.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
     typealias SwiftType = Bool?
 
@@ -24703,6 +26744,30 @@ fileprivate struct FfiConverterOptionTypeFfiConnToolLabel: FfiConverterRustBuffe
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiConnToolLabel.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiConversationRef: FfiConverterRustBuffer {
+    typealias SwiftType = FfiConversationRef?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiConversationRef.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiConversationRef.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -25191,6 +27256,30 @@ fileprivate struct FfiConverterOptionTypeFfiTaskAttention: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiTaskInsightsStrip: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskInsightsStrip?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiTaskInsightsStrip.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiTaskInsightsStrip.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiTaskPullRequest: FfiConverterRustBuffer {
     typealias SwiftType = FfiTaskPullRequest?
 
@@ -25455,6 +27544,30 @@ fileprivate struct FfiConverterOptionTypeFfiAgentLinkRole: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiAgentState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAgentState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAgentState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiAppearance: FfiConverterRustBuffer {
     typealias SwiftType = FfiAppearance?
 
@@ -25471,6 +27584,30 @@ fileprivate struct FfiConverterOptionTypeFfiAppearance: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiAppearance.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiInsightsPeriod: FfiConverterRustBuffer {
+    typealias SwiftType = FfiInsightsPeriod?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiInsightsPeriod.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiInsightsPeriod.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -26140,6 +28277,31 @@ fileprivate struct FfiConverterSequenceTypeFfiComposerFile: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiDeliverable: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiDeliverable]
+
+    public static func write(_ value: [FfiDeliverable], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiDeliverable.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiDeliverable] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiDeliverable]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiDeliverable.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiFilePatch: FfiConverterRustBuffer {
     typealias SwiftType = [FfiFilePatch]
 
@@ -26157,6 +28319,56 @@ fileprivate struct FfiConverterSequenceTypeFfiFilePatch: FfiConverterRustBuffer 
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiFilePatch.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiInsightCard: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiInsightCard]
+
+    public static func write(_ value: [FfiInsightCard], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiInsightCard.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiInsightCard] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiInsightCard]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiInsightCard.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiInsightTrendPoint: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiInsightTrendPoint]
+
+    public static func write(_ value: [FfiInsightTrendPoint], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiInsightTrendPoint.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiInsightTrendPoint] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiInsightTrendPoint]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiInsightTrendPoint.read(from: &buf))
         }
         return seq
     }
@@ -26690,6 +28902,56 @@ fileprivate struct FfiConverterSequenceTypeFfiPendingApproval: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiPhoneTaskLane: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiPhoneTaskLane]
+
+    public static func write(_ value: [FfiPhoneTaskLane], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiPhoneTaskLane.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiPhoneTaskLane] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiPhoneTaskLane]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiPhoneTaskLane.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiPhoneTaskRow: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiPhoneTaskRow]
+
+    public static func write(_ value: [FfiPhoneTaskRow], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiPhoneTaskRow.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiPhoneTaskRow] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiPhoneTaskRow]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiPhoneTaskRow.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiProject: FfiConverterRustBuffer {
     typealias SwiftType = [FfiProject]
 
@@ -26890,6 +29152,81 @@ fileprivate struct FfiConverterSequenceTypeFfiSetupStage: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiSubtask: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiSubtask]
+
+    public static func write(_ value: [FfiSubtask], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiSubtask.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiSubtask] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiSubtask]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiSubtask.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiTaskAgent: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiTaskAgent]
+
+    public static func write(_ value: [FfiTaskAgent], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiTaskAgent.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiTaskAgent] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiTaskAgent]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiTaskAgent.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiTaskBoardLane: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiTaskBoardLane]
+
+    public static func write(_ value: [FfiTaskBoardLane], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiTaskBoardLane.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiTaskBoardLane] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiTaskBoardLane]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiTaskBoardLane.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiTaskReadinessIssue: FfiConverterRustBuffer {
     typealias SwiftType = [FfiTaskReadinessIssue]
 
@@ -26907,6 +29244,31 @@ fileprivate struct FfiConverterSequenceTypeFfiTaskReadinessIssue: FfiConverterRu
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiTaskReadinessIssue.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiTaskSummary: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiTaskSummary]
+
+    public static func write(_ value: [FfiTaskSummary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiTaskSummary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiTaskSummary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiTaskSummary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiTaskSummary.read(from: &buf))
         }
         return seq
     }
@@ -27265,6 +29627,31 @@ fileprivate struct FfiConverterSequenceTypeFfiTaskAction: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiTaskLane: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiTaskLane]
+
+    public static func write(_ value: [FfiTaskLane], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiTaskLane.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiTaskLane] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiTaskLane]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiTaskLane.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiTimelineEntry: FfiConverterRustBuffer {
     typealias SwiftType = [FfiTimelineEntry]
 
@@ -27309,6 +29696,32 @@ fileprivate struct FfiConverterSequenceSequenceTypeFfiCodeSpan: FfiConverterRust
             seq.append(try FfiConverterSequenceTypeFfiCodeSpan.read(from: &buf))
         }
         return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryInt64Double: FfiConverterRustBuffer {
+    public static func write(_ value: [Int64: Double], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterInt64.write(key, into: &buf)
+            FfiConverterDouble.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Int64: Double] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [Int64: Double]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterInt64.read(from: &buf)
+            let value = try FfiConverterDouble.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
     }
 }
 
@@ -27626,6 +30039,40 @@ public func orbitWorkspaceMatchesProject(workspace: FfiOrbitWorkspace, projectId
 })
 }
 /**
+ * Why the tasks cannot be read, in mobile's words.
+ */
+public func phoneTasksErrorText(reason: FfiOrbitErrorReason) -> FfiPhoneNotice  {
+    return try!  FfiConverterTypeFfiPhoneNotice_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_phone_tasks_error_text(
+        FfiConverterTypeFfiOrbitErrorReason_lower(reason),uniffiCallStatus
+    )
+})
+}
+/**
+ * The Tasks tab for `lane` and `query` at `now_ms` (Unix milliseconds, for the row times).
+ */
+public func phoneTasksView(list: FfiPhoneTasks, lane: FfiTaskLane, query: String, nowMs: Int64) -> FfiPhoneTasksView  {
+    return try!  FfiConverterTypeFfiPhoneTasksView_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_phone_tasks_view(
+        FfiConverterTypeFfiPhoneTasks_lower(list),
+        FfiConverterTypeFfiTaskLane_lower(lane),
+        FfiConverterString.lower(query),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
+public func taskReceiptRow(task: FfiTaskSummary, nowMs: Int64) -> FfiPhoneTaskRow  {
+    return try!  FfiConverterTypeFfiPhoneTaskRow_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_task_receipt_row(
+        FfiConverterTypeFfiTaskSummary_lower(task),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
+/**
  * What a Project's icon slot shows: its own `icon`, else the monogram of its name (or slug when
  * the name is blank) in that label's color (wrapping [`conn_orbit::project_icon_face`]).
  */
@@ -27748,18 +30195,6 @@ public func mapReviewCoordinates(patch: FfiReviewPatch, request: FfiReviewCoordi
 })
 }
 /**
- * The receipt row for a task a thread created, at `now_ms` (Unix milliseconds, for the time).
- */
-public func taskReceiptRow(task: FfiTaskSummary, nowMs: Int64) -> FfiPhoneTaskRow  {
-    return try!  FfiConverterTypeFfiPhoneTaskRow_lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_conn_ffi_fn_func_task_receipt_row(
-        FfiConverterTypeFfiTaskSummary_lower(task),
-        FfiConverterInt64.lower(nowMs),uniffiCallStatus
-    )
-})
-}
-/**
  * Returns every built-in Conn theme in the desktop client's canonical order.
  */
 public func builtinThemes() -> [FfiThemeSummary]  {
@@ -27854,6 +30289,15 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_func_orbit_workspace_matches_project() != 23526) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_func_phone_tasks_error_text() != 37812) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_phone_tasks_view() != 51441) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_task_receipt_row() != 39657) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_func_orbit_project_icon_face() != 37897) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -27879,9 +30323,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_map_review_coordinates() != 9930) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_conn_ffi_checksum_func_task_receipt_row() != 11403) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_builtin_themes() != 50022) {
@@ -28118,7 +30559,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_connect_environment() != 48036) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_connect_primary_agent() != 53413) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_connect_primary_agent() != 58768) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_fleet() != 40105) {
@@ -28199,10 +30640,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_sync_projects() != 5549) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_task_detail() != 49359) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_tasks_board() != 33711) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_wake_instance() != 2957) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon() != 21687) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks() != 38646) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_save_and_start_task() != 34757) {

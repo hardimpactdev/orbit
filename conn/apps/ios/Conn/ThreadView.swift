@@ -11,13 +11,11 @@ struct ThreadView: View {
     let initialSettled: Bool
     let onOpenThread: (String, String?) -> Void
     /// Opens a thread link from a message (`orbit://`, `conn://` or `t3-thread://`), with the
-    /// task agent's identity it names. The workspace resolves it Hub-first.
+    /// task agent's identity it names; the workspace asks Hub first for a task agent's link.
     let onOpenLink: (ThreadLink) -> Void
     let onTemplate: (String) -> Void
-    /// Opens a pull request's native record (`PullRequestRecord`).
+    /// Opens a pull request's record, as the Pull requests tab does.
     let onOpenPullRequest: (FfiThreadPullRequest) -> Void
-    /// Opens the hosted Tasks panel for a task a brief proposal saved; `nil` shows only its `#id`.
-    let onOpenTasks: (() -> Void)?
     @State private var setup: FfiWorktreeSetup?
 
     @Environment(\.connTheme) private var theme
@@ -51,19 +49,6 @@ struct ThreadView: View {
     /// The chip's provider and the sheet; `model_picker` in conn-ffi builds both.
     @State private var modelPicker: FfiModelPicker?
     @State private var showingModelPicker = false
-    /// The brief proposal preview that is open. Its edits live only in the sheet.
-    @State private var briefPreview: BriefPreviewRequest?
-
-    /// Who may edit a proposal preview here: only the live open thread at its tail.
-    private var briefAccess: BriefProposalAccess {
-        BriefProposalAccess(connected: store.status == .connected, readingHistory: readingHistory,
-                            openThread: store.openThread?.threadId == threadId)
-    }
-
-    /// A change of thread, server identity, account, connection or access closes the preview and drops its edits.
-    private var briefSessionKey: String {
-        "\(threadId)|\(store.identityEpoch)|\(store.environmentId ?? "")|\(briefAccess)"
-    }
 
     init(
         store: CoreStore,
@@ -75,8 +60,7 @@ struct ThreadView: View {
         onOpenThread: @escaping (String, String?) -> Void,
         onOpenLink: @escaping (ThreadLink) -> Void,
         onTemplate: @escaping (String) -> Void,
-        onOpenPullRequest: @escaping (FfiThreadPullRequest) -> Void,
-        onOpenTasks: (() -> Void)? = nil
+        onOpenPullRequest: @escaping (FfiThreadPullRequest) -> Void
     ) {
         self.store = store
         self.threadId = threadId
@@ -88,7 +72,6 @@ struct ThreadView: View {
         self.onOpenLink = onOpenLink
         self.onTemplate = onTemplate
         self.onOpenPullRequest = onOpenPullRequest
-        self.onOpenTasks = onOpenTasks
         self._settled = State(initialValue: initialSettled)
         // Start at the screen size, so the first frame of a push already lays the title out
         // between the buttons instead of full width (the geometry arrives a frame later).
@@ -102,33 +85,15 @@ struct ThreadView: View {
         return store.coveredThread?.threadId == threadId ? store.coveredThread : nil
     }
 
-    private var offered: (approvals: [FfiPendingApproval], question: FfiPendingQuestion?) {
-        Self.offeredRequests(open: store.openThread?.threadId == threadId ? store.openThread : nil,
-                             shown: snapshot, interactive: !readingHistory && store.status == .connected)
+    private var pendingApprovals: [FfiPendingApproval] {
+        !readingHistory && store.status == .connected ? snapshot?.pendingApprovals ?? [] : []
     }
-    private var pendingApprovals: [FfiPendingApproval] { offered.approvals }
-    private var pendingQuestion: FfiPendingQuestion? { offered.question }
-
-    /// The approvals and the question the composer offers: only while `interactive` (live, at
-    /// the tail), a question only from the open thread's own snapshot (a retained, covered feed
-    /// is for display) and only without an approval, and never a card the core lists as stale
-    /// (`openState.staleRequestEntryIds`: a cached or recovering timeline the shell does not
-    /// confirm). A stale card's draft stays; it comes back once the core confirms it.
-    static func offeredRequests(open: FfiThreadSnapshot?, shown: FfiThreadSnapshot?,
-                                interactive: Bool) -> (approvals: [FfiPendingApproval], question: FfiPendingQuestion?) {
-        TaskAgentChat.offer(
-            interactive: interactive, shownApprovals: shown?.pendingApprovals,
-            isStaleApproval: { approval in shown?.openState.staleRequestEntryIds.contains(approval.entryId) ?? true },
-            openQuestion: open?.pendingQuestion,
-            isStaleQuestion: { question in open?.openState.staleRequestEntryIds.contains(question.entryId) ?? true }
-        )
-    }
-
-    /// The open thread's goal and activity as the core decided them.
-    private var openState: OpenThreadPresentation? {
-        guard let snapshot else { return nil }
-        let presentation = OpenThreadPresentation(snapshot.openState)
-        return presentation.isVisible ? presentation : nil
+    private var pendingQuestion: FfiPendingQuestion? {
+        // A retained feed is for display while returning to its thread.
+        guard !readingHistory, store.status == .connected,
+              let current = store.openThread, current.threadId == threadId,
+              current.pendingApprovals.isEmpty else { return nil }
+        return current.pendingQuestion
     }
 
 
@@ -334,43 +299,12 @@ struct ThreadView: View {
         .task(id: "\(threadId)|\(store.providersRevision)|\(snapshot?.modelLabel ?? "")") {
             modelPicker = await store.modelPicker(threadId: threadId)
         }
-        .sheet(item: $briefPreview) { request in
-            briefSheet(request)
-        }
-        .onChange(of: briefSessionKey) { _, _ in briefPreview = nil }
         .sheet(isPresented: $showingModelPicker) {
             ModelPickerSheet(store: store, threadId: threadId)
                 .presentationDetents([.large])
         }
         .onDisappear {
-            briefPreview = nil
             store.closeThread(threadId)
-        }
-    }
-
-    /// The preview sheet for `request`, built from the validated proposal the snapshot holds now.
-    @ViewBuilder private func briefSheet(_ request: BriefPreviewRequest) -> some View {
-        if let snapshot, let proposal = BriefProposalFeed.proposal(snapshot.feedDetails[request.proposalId]) {
-            let access = briefAccess
-            BriefProposalSheet(
-                store: store,
-                threadId: threadId,
-                proposalId: request.proposalId,
-                proposal: proposal,
-                base: BriefProposalFeed.baseCheck(for: request.proposalId, orderedEntryIds: snapshot.entries.map(\.entryId),
-                                                  details: snapshot.feedDetails),
-                access: access,
-                onClose: { briefPreview = nil },
-                onOpenTasks: onOpenTasks
-            )
-            // A changed proposal or access starts a fresh editor: no edit carries over.
-            .id(feedSignature(proposal, access))
-        } else {
-            NavigationStack {
-                Text("This proposal is no longer in the thread.")
-                    .foregroundStyle(.secondary)
-                    .toolbar { Button("Close") { briefPreview = nil } }
-            }
         }
     }
 
@@ -380,9 +314,9 @@ struct ThreadView: View {
     private var feedRows: [FeedRow] {
         let _ = BodyCount.tick("ThreadView.feed")
         var rows: [FeedRow] = []
-        let linkProject: @MainActor (String) -> ProjectIdentity? = { [store] in store.linkProject(threadId: $0) }
+        let linkProject: @MainActor (String) -> String? = { [store] in store.linkProjectTitle(threadId: $0) }
         // Thread links in messages (`orbit://thread/…`, `t3-thread://v2/…`, `conn://thread/…`)
-        // open in the app, Hub-first with any task they name; other links go to the system.
+        // open in the app; other links go to the system.
         let openURL = OpenURLAction { [onOpenLink] url in
             guard let link = ThreadLink(url: url) else { return .systemAction }
             onOpenLink(link)
@@ -450,9 +384,6 @@ struct ThreadView: View {
                 Self.isUserMessage(pair.0) && Self.isUserMessage(pair.1) ? pair.1.id : nil
             })
             let interactive = !readingHistory && store.status == .connected
-            let hasProposals = snapshot.feedDetails.values.contains { BriefProposalFeed.proposal($0) != nil }
-            let orderedIds = hasProposals ? snapshot.entries.map(\.entryId) : []
-            let openBrief: (String) -> Void = { briefPreview = BriefPreviewRequest(proposalId: $0) }
             var lastItem: String?
             for item in items {
                 let extra = afterFold.contains(item.id) && logRows.contains(item.id) ? -ThreadFeed.spacing
@@ -484,9 +415,7 @@ struct ThreadView: View {
                             rowItemIds.append(baseId)
                         }
                     }
-                    let briefBase: BriefProposalBaseCheck = BriefProposalFeed.proposal(detail) == nil ? .unverified
-                        : BriefProposalFeed.baseCheck(for: entry.entryId, orderedEntryIds: orderedIds, details: snapshot.feedDetails)
-                    add(item.id, itemIds: rowItemIds, extra: extra, key: feedSignature(entry, detail, interactive, shellStamp, briefBase)) {
+                    add(item.id, itemIds: rowItemIds, extra: extra, key: feedSignature(entry, detail, interactive, shellStamp)) {
                         [store, threadId, onOpenThread, onTemplate] in
                         TimelineEntryRow(
                             threadId: threadId,
@@ -495,9 +424,7 @@ struct ThreadView: View {
                             detail: detail,
                             interactive: interactive,
                             onOpenThread: onOpenThread,
-                            onTemplate: onTemplate,
-                            briefBase: briefBase,
-                            onOpenBriefProposal: openBrief
+                            onTemplate: onTemplate
                         )
                         .equatable()
                     }
@@ -544,7 +471,6 @@ struct ThreadView: View {
             Int(viewSize.height.rounded()),
             modelPicker?.selectedDriver,
             modelPicker?.selectedLabel ?? snapshot?.modelLabel,
-            openState,
             theme.themeId
         )
     }
@@ -554,16 +480,6 @@ struct ThreadView: View {
     }
 
     private var composerArea: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let openState, !readingHistory {
-                OpenThreadStripView(presentation: openState)
-                    .padding(.horizontal, 12)
-            }
-            threadComposer
-        }
-    }
-
-    private var threadComposer: some View {
         ThreadComposerArea(
             store: store,
             threadId: threadId,

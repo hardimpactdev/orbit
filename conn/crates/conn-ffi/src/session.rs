@@ -14,7 +14,7 @@ use crate::OfflineReader;
 use crate::agent_links::FfiAgentLinkDisposition;
 use crate::core::{ConnCore, CoreListener};
 use crate::orbit::{
-    FfiOrbitConnectFailure, FfiOrbitConnectOutcome, FfiOrbitSession, OrbitCore,
+    FfiOrbitConnectFailure, FfiOrbitConnectOutcome, FfiOrbitSession, OrbitCore, SavedBearer,
     orbit_connect_failure,
 };
 use crate::project_sync::FfiProjectIdentityStatus;
@@ -1245,10 +1245,10 @@ impl ConnSession {
                         ..
                     } => self.attach_core(id, core, server_url, Some(server_id)),
                     FfiOrbitConnectOutcome::Failed {
-                        reason: FfiOrbitConnectFailure::GatewayUnreachable,
+                        reason,
                         message,
                         detail,
-                    } => {
+                    } if reason.is_transient() => {
                         self.step(|m| m.start_failed_transient(id, message, detail));
                     }
                     FfiOrbitConnectOutcome::Failed {
@@ -1263,12 +1263,25 @@ impl ConnSession {
                 if from_link {
                     self.run_link(id, environment_id).await;
                 } else {
-                    // A saved Orbit session reconnects only with the held session the Hub
-                    // confirms now; its saved bearer never opens a connection, also when the Hub
-                    // no longer lists the environment.
+                    // A saved Orbit session reconnects with the held session the Hub confirms
+                    // now. When the Hub can't confirm for a reason that may pass (unreachable,
+                    // TLS, a hold that ran out of time, a server error), its saved bearer
+                    // reconnects over WireGuard if its server still answers as this
+                    // environment. A Hub that refuses, or no longer knows it, opens nothing.
+                    let saved = saved
+                        .filter(|s| s.orbit_server_id.as_ref() == Some(&environment_id))
+                        .map(|s| SavedBearer {
+                            server_url: s.server_url,
+                            bearer: s.bearer,
+                        });
                     let result = self
                         .orbit
-                        .connect_environment_for(environment_id.clone(), instance_id, listener)
+                        .connect_environment_or_saved(
+                            environment_id.clone(),
+                            instance_id,
+                            saved,
+                            listener,
+                        )
                         .await;
                     match result {
                         Ok(core) => {
@@ -1276,12 +1289,13 @@ impl ConnSession {
                             self.attach_core(id, core, url, Some(environment_id));
                         }
                         Err(err) => {
-                            let message = err.to_string();
+                            let transient = err.is_transient();
+                            let (message, detail) = err.describe();
                             self.step(|m| {
-                                if is_transient(&err) {
-                                    m.start_failed_transient(id, message, None)
+                                if transient {
+                                    m.start_failed_transient(id, message, detail)
                                 } else {
-                                    m.start_failed(id, message, None)
+                                    m.start_failed(id, message, detail)
                                 }
                             });
                         }
@@ -3915,6 +3929,169 @@ mod tests {
             "the saved bearer never reached B"
         );
         assert!(session.core().is_none(), "no connection was opened");
+    }
+
+    /// A Gateway whose held-session read for every environment ends with `answer`.
+    fn gateway_holding(
+        answer: impl Fn() -> Result<GatewayResponse, conn_orbit::GatewayError> + Send + Sync + 'static,
+    ) -> Arc<MockGateway> {
+        MockGateway::new(move |req| match req.path.as_str() {
+            path if path.starts_with("/environments/") => answer(),
+            "/nodes" | "/instances" | "/projects" => Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":[]}).to_string(),
+            }),
+            other => panic!("unexpected route: {other}"),
+        })
+    }
+
+    #[test]
+    fn a_restored_environment_reconnects_on_its_saved_bearer_when_the_hub_cannot_confirm() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        let (url, server) = rt.block_on(spawn_mock_conn_server(
+            "env-b",
+            "saved-bearer",
+            "unused",
+            "unused",
+            "/srv/workspace",
+        ));
+        let cases: Vec<(&str, Arc<MockGateway>)> = vec![
+            (
+                "Gateway unreachable",
+                gateway_holding(|| {
+                    Err(conn_orbit::GatewayError::Network(
+                        "connection refused".to_owned(),
+                    ))
+                }),
+            ),
+            (
+                "TLS failure",
+                gateway_holding(|| {
+                    Err(conn_orbit::GatewayError::Network(
+                        "invalid peer certificate: UnknownIssuer".to_owned(),
+                    ))
+                }),
+            ),
+            (
+                "server error",
+                gateway_holding(|| crate::orbit::tests::gateway_error(502, "conn.session_failed")),
+            ),
+        ];
+        for (name, gateway) in cases {
+            let recorder = Arc::new(Recorder::default());
+            let cache = tempfile::tempdir().expect("cache dir");
+            let session = ConnSession::with_orbit(
+                OrbitCore::with_transport(gateway).expect("orbit"),
+                Some(cache.path().join("thread-cache")),
+                recorder.clone(),
+            );
+            let mut saved = saved(&url, Some("env-b"), Some("env-b"));
+            saved.bearer = "saved-bearer".to_owned();
+            session.restore(Some(saved));
+            assert!(
+                recorder.wait_for(|s| s.environment_id.as_deref() == Some("env-b")
+                    && matches!(
+                        s.phase,
+                        FfiSessionPhase::Live {
+                            status: FfiConnectionStatus::Connected
+                        }
+                    )),
+                "{name}: the saved session reconnects over WireGuard"
+            );
+            assert!(
+                recorder
+                    .states
+                    .lock()
+                    .expect("states")
+                    .iter()
+                    .all(|s| !s.shows_offline),
+                "{name}: the workspace never showed offline"
+            );
+            if let Some(core) = session.core() {
+                core.disconnect();
+            }
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn a_hub_that_refuses_is_not_bypassed_by_a_saved_bearer() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        let (url, saw_bearer) = rt.block_on(server_named("env-b"));
+        for (code, status, expected) in [
+            ("node_access.required", 403, "denied"),
+            ("peer.identity_unknown", 403, "isn't an Orbit Node"),
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let cache = tempfile::tempdir().expect("cache dir");
+            let session = ConnSession::with_orbit(
+                OrbitCore::with_transport(gateway_holding(move || {
+                    crate::orbit::tests::gateway_error(status, code)
+                }))
+                .expect("orbit"),
+                Some(cache.path().join("thread-cache")),
+                recorder.clone(),
+            );
+            session.restore(Some(saved(&url, Some("env-b"), Some("env-b"))));
+            assert!(
+                recorder.wait_for(|s| matches!(
+                    &s.phase,
+                    FfiSessionPhase::Failed { message, .. } if message.contains(expected)
+                )),
+                "{code}: the restore fails and says why"
+            );
+            assert!(session.core().is_none(), "{code}: no connection was opened");
+        }
+        assert!(
+            !saw_bearer.load(std::sync::atomic::Ordering::SeqCst),
+            "the saved bearer never reached B"
+        );
+    }
+
+    #[test]
+    fn a_hub_failure_says_what_failed_rather_than_unreachable() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        // A saved server that no longer answers as this environment is not used either.
+        let (url, saw_bearer) = rt.block_on(server_named("env-other"));
+        let recorder = Arc::new(Recorder::default());
+        let cache = tempfile::tempdir().expect("cache dir");
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(gateway_holding(|| {
+                Err(conn_orbit::GatewayError::Network(
+                    "invalid peer certificate: UnknownIssuer".to_owned(),
+                ))
+            }))
+            .expect("orbit"),
+            Some(cache.path().join("thread-cache")),
+            recorder.clone(),
+        );
+        session.restore(Some(saved(&url, Some("env-b"), Some("env-b"))));
+        assert!(
+            recorder.wait_for(|s| matches!(
+                &s.phase,
+                FfiSessionPhase::Failed { message, detail: Some(detail), .. }
+                    if message.contains("certificate") && detail.contains("UnknownIssuer")
+            )),
+            "the failure names the TLS trouble and keeps its detail: {:?}",
+            session.state().phase
+        );
+        assert!(
+            !saw_bearer.load(std::sync::atomic::Ordering::SeqCst),
+            "a server answering as another environment never saw the bearer"
+        );
+        assert!(session.core().is_none());
     }
 
     #[test]

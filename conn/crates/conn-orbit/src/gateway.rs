@@ -392,8 +392,24 @@ fn network_error(error: reqwest::Error) -> GatewayError {
     if error.is_timeout() {
         GatewayError::Timeout
     } else {
-        GatewayError::Network(error.to_string())
+        GatewayError::Network(error_chain(&error))
     }
+}
+
+/// An error with its causes, so a TLS or connection failure says what failed rather than only
+/// "error sending request".
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+    message
 }
 
 fn parse_gateway_base_url(raw: &str) -> Result<Url, GatewayError> {
@@ -832,6 +848,42 @@ pub fn is_allowed_conn_query(request: &GatewayRequest) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1
+                .as_deref()
+                .map(|layer| layer as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn a_network_error_keeps_its_tls_cause() {
+        let error = Layer(
+            "error sending request for url (https://gateway.orbit/api/v1/conn/me)",
+            Some(Box::new(Layer(
+                "client error (Connect)",
+                Some(Box::new(Layer(
+                    "invalid peer certificate: UnknownIssuer",
+                    None,
+                ))),
+            ))),
+        );
+        assert_eq!(
+            error_chain(&error),
+            "error sending request for url (https://gateway.orbit/api/v1/conn/me): client error \
+             (Connect): invalid peer certificate: UnknownIssuer"
+        );
+    }
 
     #[test]
     fn permits_only_the_omega_methods_and_namespaces() {

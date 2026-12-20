@@ -33,6 +33,7 @@ pub mod fleet;
 pub mod format;
 pub mod gateway;
 pub mod held_session;
+pub mod hub_failure;
 pub mod hub_identity;
 pub mod insights;
 pub mod linked;
@@ -69,6 +70,7 @@ pub use gateway::{
     OrbitGateway,
 };
 pub use held_session::{HeldSessionError, HeldSessionRequest};
+pub use hub_failure::HubFailure;
 pub use monogram::{
     FALLBACK_MONOGRAM, PROJECT_COLOR_ORDER, ProjectIconFace, project_icon_face,
     project_identity_color, project_label, project_monogram,

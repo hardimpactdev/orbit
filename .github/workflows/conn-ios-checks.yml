@@ -557,15 +557,6 @@ jobs:
           xcrun swiftc -swift-version 6 Conn/ThreadLink.swift scripts/thread_link_check/main.swift -o "$out/thread-link-check"
           "$out/thread-link-check"
 
-      # Conn/ProjectIconStyle.swift needs only Foundation too. The Linux script tests skip its
-      # Swift half; here test_project_identity.py builds it with a small driver for this Mac and
-      # checks the Project label order, the 18-color palette, the scratch titles and that every
-      # Lucide icon Desktop draws (conn-ui project_lucide_concept) has an iPhone symbol.
-      # test_project_icon_editor.py builds Conn/ProjectIconEditor.swift the same way and runs the
-      # Hub icon editor's draft, conflict and stale-answer cases.
-      - name: Project icon style
-        run: python3 -I -m unittest discover -s scripts -p 'test_project_*.py' -v
-
       - name: Reuse warm self-hosted check target
         if: ${{ !inputs.cold && runner.environment == 'self-hosted' && (github.event_name == 'workflow_dispatch' || inputs.rust_changed) }}
         working-directory: .
@@ -676,7 +667,7 @@ jobs:
           | Check | Result |
           | --- | --- |
           | Linux: project references, regenerated UniFFI bindings equal ConnCore/Generated | $BINDINGS |
-          | macOS (hosted xcode-27 or opted-in orbit-nick): Swift parse, thread link parser, Project icon style, conn-ffi iOS builds and ConnCore.xcframework, iOS SDK typecheck of the bindings and the DesignKit-free app files | $APPLE |
+          | macOS (hosted xcode-27 or opted-in orbit-nick): Swift parse, thread link parser, conn-ffi iOS builds and ConnCore.xcframework, iOS SDK typecheck of the bindings and the DesignKit-free app files | $APPLE |
 
           **Not proved here.** DesignKit is private and never reaches pull request CI, so this run
           does not build, link or sign the Conn app, typecheck the files that import DesignKit, or

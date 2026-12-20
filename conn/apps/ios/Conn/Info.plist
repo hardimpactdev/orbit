@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Commander</string>
+	<string>Conn</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -40,11 +40,11 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Commander connects to your Agent Station on the local network.</string>
+	<string>Conn connects to your Factory on the local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Commander records your voice to dictate messages.</string>
+	<string>Conn records your voice to dictate messages.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Commander uses speech recognition on this device to turn your dictation into text.</string>
+	<string>Conn uses speech recognition on this device to turn your dictation into text.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

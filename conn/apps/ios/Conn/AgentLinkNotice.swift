@@ -12,7 +12,7 @@ extension ThreadLink {
 /// conversation. None of these connected, woke or contacted a Station.
 struct AgentLinkNotice: Equatable, Identifiable, Sendable {
     enum Kind: Equatable, Sendable {
-        /// Hub kept only history: the hosted Tasks panel reads it.
+        /// Hub kept only history: the task's record opens in the Tasks tab.
         case history(FfiAgentLinkHistoryState)
         /// Hub refused this device. What the link showed is cleared.
         case revoked
@@ -28,12 +28,13 @@ struct AgentLinkNotice: Equatable, Identifiable, Sendable {
     let message: String
     /// The link Try again resolves (`retryable`), and whether it was pushed.
     let retry: PendingThreadLink?
-    /// The link was opened above a screen (a thread or the Tasks panel): history opens above it
-    /// too, so Back returns there.
+    /// The link was opened above a screen (a thread): history opens above it too, so Back
+    /// returns there.
     let push: Bool
+    /// The task whose record a history notice opens.
+    var taskId: Int64? = nil
 
-    /// The notice for history Hub kept. Hub's metadata only: the hosted Tasks panel reads the
-    /// transcript itself.
+    /// The notice for history Hub kept. Hub's metadata only: the task's record shows the rest.
     static func history(_ history: FfiAgentLinkHistory, id: UInt64, push: Bool) -> AgentLinkNotice {
         let task = history.taskId
         let why = switch history.reason {
@@ -56,7 +57,7 @@ struct AgentLinkNotice: Equatable, Identifiable, Sendable {
         case .archived: "Task #\(task)’s history was archived."
         }
         return AgentLinkNotice(id: id, kind: .history(history.state), title: "Agent history",
-                               message: why + " " + kept, retry: nil, push: push)
+                               message: why + " " + kept, retry: nil, push: push, taskId: task)
     }
 
     /// The refusal for a link Hub revoked: Hub's own words when it sent any.

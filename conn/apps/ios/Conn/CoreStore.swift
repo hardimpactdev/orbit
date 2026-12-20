@@ -44,12 +44,11 @@ final class CoreStore {
     private(set) var state: FfiSessionState?
     private(set) var shell: FfiShellSnapshot?
     private(set) var linkDirectoryVersion: Int = 0
-    @ObservationIgnored private var linkIdentities: [String: ProjectIdentity] = [:]
+    @ObservationIgnored private var linkTitles: [String: String] = [:]
 
-    /// The Project a thread link to `threadId` shows: the Hub's identity where it covers the
-    /// thread, else Station's filing or project.
-    func linkProject(threadId: String) -> ProjectIdentity? {
-        linkIdentities[threadId]
+    /// A thread's project title as the thread list shows it, or nil when this store doesn't list it.
+    func linkProjectTitle(threadId: String) -> String? {
+        linkTitles[threadId]
     }
 
     private func setShell(_ snapshot: FfiShellSnapshot?) {
@@ -60,20 +59,21 @@ final class CoreStore {
 
     private func updateLinkDirectory(from snapshot: FfiShellSnapshot?) {
         guard let snapshot else {
-            if !linkIdentities.isEmpty {
-                linkIdentities.removeAll(keepingCapacity: true)
+            if !linkTitles.isEmpty {
+                linkTitles.removeAll(keepingCapacity: true)
                 linkDirectoryVersion &+= 1
             }
             return
         }
-        let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
-        var next: [String: ProjectIdentity] = Dictionary(minimumCapacity: snapshot.threads.count)
+        let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0.title) })
+        var next: [String: String] = Dictionary(minimumCapacity: snapshot.threads.count)
         for thread in snapshot.threads {
-            let identity = ProjectIdentity.thread(thread, project: projects[thread.projectId])
-            if identity.label != nil { next[thread.id] = identity }
+            if let title = thread.orbitProjectSlug ?? projects[thread.projectId] {
+                next[thread.id] = title
+            }
         }
-        if next != linkIdentities {
-            linkIdentities = next
+        if next != linkTitles {
+            linkTitles = next
             linkDirectoryVersion &+= 1
         }
     }
@@ -129,21 +129,22 @@ final class CoreStore {
     @ObservationIgnored let uploads = ComposerUploads()
     private var readerConnection: UInt64?
     var lastError: String?
-    /// A thread to show, set once a link's Hub-first resolution allows it; the workspace consumes
-    /// it.
+    /// A thread to show, set once a link may open (`open(_:push:)`); the workspace consumes it.
     var pendingLink: ThreadLink? { pendingThreadLink?.link }
     private(set) var pendingThreadLink: PendingThreadLink?
     /// A task agent's link that opened no conversation (history, a refusal or an error).
     private(set) var agentLinkNotice: AgentLinkNotice?
-    /// The link Hub is being asked about. A newer link, a sign-out or an account or primary
-    /// environment change supersedes it.
+    /// The task agent's link Hub is being asked about. A newer link, a sign-out or an account or
+    /// primary environment change supersedes it.
     private(set) var resolvingLink: ThreadLink?
-    /// Asks Hub where a link stands (`OrbitCore.resolveAgentLink`). Tests replace it.
-    @ObservationIgnored var resolveAgentLink: (@MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition)?
     @ObservationIgnored private var linkResolution: Task<Void, Never>?
     /// Bumped by every link and by anything that supersedes one; a resolution applies only under
     /// the generation it started with.
     @ObservationIgnored private var linkGeneration: UInt64 = 0
+    /// The Hub client that resolves task agents' links, made on first use.
+    @ObservationIgnored private var linkOrbit: OrbitCore?
+    /// Asks Hub where a task agent's link stands (`OrbitCore.resolveAgentLink`). Tests replace it.
+    @ObservationIgnored var resolveAgentLink: (@MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition)?
     /// Bumped whenever the server's provider list changes; model pickers re-read on it.
     private(set) var providersRevision = 0
     @ObservationIgnored private var drafts: [ComposerDraftKey: ComposerDraft] = [:]
@@ -170,89 +171,7 @@ final class CoreStore {
     }
 
     @ObservationIgnored private var session: ConnSession?
-    @ObservationIgnored private var projectIdentityTask: Task<Void, Never>?
-    @ObservationIgnored private var projectIdentityAgain = false
-    /// The live connection the Hub Project identity was last refreshed for.
-    @ObservationIgnored private var projectIdentityConnection: UInt64?
-    @ObservationIgnored private var hubOrbit: OrbitCore?
     private var core: ConnCore? { session?.core() }
-    /// The account whose held session this store's Hub confirmed (`nil` until it confirms one).
-    /// It keys local review drafts only; it is never given to a panel.
-    var reviewAccount: String? { session?.confirmedAccount() }
-
-    private func orbitCore() throws -> OrbitCore {
-        if let hubOrbit { return hubOrbit }
-        let created = try OrbitCore(gatewayUrl: nil)
-        hubOrbit = created
-        return created
-    }
-
-    func hubResolveProjectSlug(repository: String, number: Int, host: String?) async throws -> String {
-        struct LookupEntry: Decodable { let projectSlug: String?; let projectId: String }
-        struct LookupEnvelope: Decodable { let entry: LookupEntry }
-        let orbit = try orbitCore()
-        let raw = try await orbit.lookupPullRequestJson(
-            repository: repository,
-            number: Int64(number),
-            host: host
-        )
-        let lookup = try JSONDecoder().decode(LookupEnvelope.self, from: Data(raw.utf8))
-        return lookup.entry.projectSlug ?? lookup.entry.projectId
-    }
-
-    func hubShowPullRequestView<T: Decodable>(
-        project: String?,
-        repository: String,
-        host: String?,
-        number: Int,
-        view: String,
-        cursor: String? = nil,
-        as: T.Type
-    ) async throws -> T {
-        let orbit = try orbitCore()
-        let resolvedProject: String
-        if let project, !project.isEmpty {
-            resolvedProject = project
-        } else {
-            resolvedProject = try await hubResolveProjectSlug(repository: repository, number: number, host: host)
-        }
-        let raw = try await orbit.showPullRequestViewJson(
-            project: resolvedProject,
-            number: Int64(number),
-            view: view,
-            commit: nil,
-            cursor: cursor,
-            oldPath: nil,
-            newPath: nil,
-            changeType: nil
-        )
-        return try JSONDecoder().decode(DataEnvelope<T>.self, from: Data(raw.utf8)).data
-    }
-
-    func hubPostPullRequestWrite(
-        project: String?,
-        repository: String,
-        host: String?,
-        number: Int,
-        endpoint: String,
-        payload: [String: Any]
-    ) async throws {
-        let orbit = try orbitCore()
-        let resolvedProject: String
-        if let project, !project.isEmpty {
-            resolvedProject = project
-        } else {
-            resolvedProject = try await hubResolveProjectSlug(repository: repository, number: number, host: host)
-        }
-        let data = try JSONSerialization.data(withJSONObject: payload)
-        let json = String(decoding: data, as: UTF8.self)
-        _ = try await orbit.postPullRequestWriteJson(
-            project: resolvedProject,
-            number: Int64(number),
-            endpoint: endpoint,
-            payloadJson: json
-        )
-    }
 
     func pullRequest<T: Decodable>(_ operation: FfiPullRequestOperation, input: [String: Any], as: T.Type) async throws -> T {
         guard let core else { throw URLError(.notConnectedToInternet) }
@@ -284,6 +203,25 @@ final class CoreStore {
     private var choseOffline = false
     var showsSavedConnectionAlert: Bool {
         scope.isEmpty && coldLaunchSession != nil && !choseOffline && !hasConnected && showsOffline && showsWorkspace
+    }
+
+    /// Why the saved session could not reconnect, in the session's own words: the Hub's TLS
+    /// error, its HTTP status, a hold or a refusal, not only "unreachable".
+    var savedConnectionFailure: String {
+        let fallback = "Check that https://gateway.orbit is available, then try again."
+        var reported: [String?] = []
+        switch state?.phase {
+        case let .failed(message, detail, _)?: reported = [message, detail]
+        case let .idle(message)?: reported = [message]
+        case let .live(.failed(message))?: reported = [message]
+        default: break
+        }
+        let parts = reported
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let first = parts.first else { return fallback }
+        let rest = parts.dropFirst().filter { $0 != first }
+        return ([first] + rest).joined(separator: "\n\n")
     }
 
     func useSavedWorkspaceOffline() { choseOffline = true }
@@ -431,7 +369,6 @@ final class CoreStore {
             clearLinkedSessions()
             KeychainStore.clearSession(scope: scope)
             try? FileManager.default.removeItem(at: Self.cacheDirectory(scope))
-            try? FileManager.default.removeItem(at: Self.projectCacheDirectory(scope))
         }
         var gatewayURL: String?
         #if DEBUG && targetEnvironment(simulator)
@@ -445,7 +382,6 @@ final class CoreStore {
                 cacheDirectory: Self.cacheDirectory(scope).path,
                 listener: SessionBridge(store: self, scope: scope)
             )
-            try session?.setProjectCacheDirectory(directory: Self.projectCacheDirectory(scope).path)
         } catch {
             lastError = error.localizedDescription
         }
@@ -545,7 +481,6 @@ final class CoreStore {
                 demand.formUnion(envs)
             }
         }
-        // Only a link Hub already resolved counts; one still being resolved connects nothing.
         if let linkEnv = pendingLink?.environmentId {
             demand.insert(linkEnv)
         }
@@ -678,214 +613,6 @@ final class CoreStore {
     private static func cacheDirectory(_ scope: String) -> URL {
         URL.applicationSupportDirectory.appending(path: scope.isEmpty ? "thread-cache" : "thread-cache-" + scope)
     }
-
-    /// The confirmed Hub Project identity cache (conn-ffi `CachedProjectSync`) of one scope.
-    private static func projectCacheDirectory(_ scope: String) -> URL {
-        URL.applicationSupportDirectory.appending(path: scope.isEmpty ? "project-identity" : "project-identity-" + scope)
-    }
-
-    // MARK: - Hub Project identity
-
-    /// Projects the Hub's Project names and icons into this store's thread list through the
-    /// shared cache lifecycle (conn-ffi `ConnSession.refreshProjectIdentity`): a live
-    /// `GET /conn/me` confirms the Hub and account, that scope's cached identity shows until a
-    /// live `project-sync` read replaces it, and a 401/403 withdraws it. Runs at each new live
-    /// connection and on foreground, one read at a time; a request during a read runs once more
-    /// after it. Rust drops answers that a sign-out or an account or Hub switch superseded.
-    private func refreshProjectIdentity() {
-        guard let session else { return }
-        guard projectIdentityTask == nil else {
-            projectIdentityAgain = true
-            return
-        }
-        projectIdentityTask = Task { [weak self] in
-            do {
-                _ = try await session.refreshProjectIdentity()
-            } catch {
-                Self.sessionLog.info("project identity: \(error.localizedDescription, privacy: .public)")
-            }
-            guard let self else { return }
-            projectIdentityTask = nil
-            if projectIdentityAgain {
-                projectIdentityAgain = false
-                if status == .connected { refreshProjectIdentity() }
-            }
-        }
-    }
-
-    // MARK: - Hub Project icon edits
-
-    /// Moves on at each sign-out and account or server switch, so an icon editor opened before
-    /// closes and its write's answer is dropped (`ProjectIconEditorModel`).
-    private(set) var projectIconScope: UInt64 = 0
-    @ObservationIgnored private var iconWriteScope = ProjectIconWriteScope()
-
-    private func endProjectIconEdits() {
-        iconWriteScope.invalidate()
-        projectIconScope = iconWriteScope.epoch
-    }
-
-    /// The Hub Project `slug` as an icon edit names it: its icon and the `icon_revision` the
-    /// session's live `project-sync` read confirmed. `nil` for a Station-only filing, while only
-    /// the cache is shown, or with no confirmed account: the edit action is then not offered,
-    /// never sent with a guessed revision.
-    func editableProjectIcon(slug: String) -> ProjectIconTarget? {
-        guard !slug.isEmpty, let session else { return nil }
-        _ = shell // a new projection reaches the shell: read again then
-        return session.editableProjectIcons().first { $0.slug == slug }.map(ProjectIconTarget.init)
-    }
-
-    /// Reads the Hub's Project identity now and returns once the read (and any queued after it)
-    /// finished.
-    private func refreshProjectIdentityAndWait() async {
-        refreshProjectIdentity()
-        while let task = projectIdentityTask { await task.value }
-    }
-
-    /// Hands a confirmed failure's text to the editor.
-    private static func iconWriteMessage(_ error: Error) -> String {
-        if case let FfiError.Orbit(_, reason) = error, reason == .unreachable {
-            return "Orbit can't be reached. Try again when you're back online."
-        }
-        return connectionMessage(error)
-    }
-
-    /// Sets or clears (`icon` `nil`, an explicit `null`) Project `slug`'s Hub icon through the
-    /// session's confirmed Hub and account (conn-ffi `ConnSession.writeProjectIcon`),
-    /// compare-and-set on `expectedRevision`. Every answer is followed by a read of the Hub's
-    /// Project identity, so each `ProjectFaviconView` shows what the Hub holds; nothing is applied
-    /// locally. A conflict is returned, never resent. An answer that lands after a sign-out or an
-    /// account or server switch is `.superseded`.
-    func writeProjectIcon(slug: String, icon: ProjectIconChoice?, expectedRevision: Int64) async -> ProjectIconSaveResult {
-        let scope = iconWriteScope.epoch
-        guard let session else { return .superseded }
-        let result: ProjectIconSaveResult
-        do {
-            switch try await session.writeProjectIcon(slug: slug, icon: icon?.ffi, expectedIconRevision: expectedRevision) {
-            case let .written(icon, revision):
-                result = .written(icon.map(ProjectIconChoice.init), revision: revision)
-            case let .conflict(currentRevision):
-                result = .conflict(currentRevision: currentRevision)
-            case .superseded:
-                result = .superseded
-            }
-        } catch {
-            result = .failed(Self.iconWriteMessage(error))
-        }
-        guard scope == iconWriteScope.epoch, result != .superseded else { return .superseded }
-        await refreshProjectIdentityAndWait()
-        guard scope == iconWriteScope.epoch else { return .superseded }
-        return result
-    }
-
-    // MARK: - Brief proposal submissions (Save draft, Save and start)
-
-    /// Each proposal's Save draft / Save and start state, in memory only, keyed by identity epoch,
-    /// environment, thread and proposal. It outlives the preview sheet, so closing and reopening it
-    /// keeps the `submissionId` and any locked snapshot; sign-out and an account or server switch
-    /// drop it all, and a relaunch never brings it back.
-    private(set) var briefSubmissions: [BriefSubmissionKey: BriefSubmission] = [:]
-    /// Bumped with every drop; an answer applies only under the generation its request began in.
-    @ObservationIgnored private var briefSubmissionGeneration: UInt64 = 0
-    /// Sends a draft to Hub (`OrbitCore.saveTaskDraft` / `saveAndStartTask`). Tests replace it.
-    @ObservationIgnored var sendTaskDraft: (@MainActor (BriefSubmitAction, FfiTaskDraftSubmission) async throws -> FfiTaskSummary)?
-
-    /// The submission key for a proposal shown in `threadId` on this store's environment, or `nil`
-    /// before the environment is known.
-    func briefSubmissionKey(threadId: String, proposalId: String) -> BriefSubmissionKey? {
-        guard let environmentId else { return nil }
-        return BriefSubmissionKey(identityEpoch: identityEpoch, environmentId: environmentId, threadId: threadId,
-                                  proposalId: proposalId)
-    }
-
-    /// The proposal's submission. One never sent reads as a fresh one; its `submissionId` is
-    /// minted and kept with its first request.
-    func briefSubmission(_ key: BriefSubmissionKey) -> BriefSubmission {
-        briefSubmissions[key] ?? BriefSubmission()
-    }
-
-    /// Save draft or Save and start from the editor's accepted fields (`nil` while it holds errors).
-    /// Refused while a request is out, after no answer (Retry instead) and once a start is recorded.
-    func submitBrief(_ action: BriefSubmitAction, key: BriefSubmissionKey, fields: BriefSubmissionFields?, editable: Bool) {
-        guard key.identityEpoch == identityEpoch else { return }
-        var submission = briefSubmission(key)
-        guard let request = submission.submit(action, fields: fields, editable: editable) else { return }
-        briefSubmissions[key] = submission
-        send(request, key: key)
-    }
-
-    /// Retry after no answer: the exact snapshot with the same `submissionId`.
-    func retryBrief(key: BriefSubmissionKey, editable: Bool) {
-        guard key.identityEpoch == identityEpoch, var submission = briefSubmissions[key],
-              let request = submission.retry(editable: editable) else { return }
-        briefSubmissions[key] = submission
-        send(request, key: key)
-    }
-
-    /// "Discard and start over": forgets the unconfirmed request and mints a fresh `submissionId`.
-    func discardBrief(key: BriefSubmissionKey) {
-        guard var submission = briefSubmissions[key], submission.canDiscard else { return }
-        submission.discard()
-        briefSubmissions[key] = submission
-    }
-
-    private func send(_ request: BriefSubmissionRequest, key: BriefSubmissionKey) {
-        let generation = briefSubmissionGeneration
-        let epoch = identityEpoch
-        let transport: @MainActor (BriefSubmitAction, FfiTaskDraftSubmission) async throws -> FfiTaskSummary
-        if let sendTaskDraft {
-            transport = sendTaskDraft
-        } else {
-            do {
-                let orbit = try orbitCore()
-                transport = { action, draft in
-                    switch action {
-                    case .saveDraft: try await orbit.saveTaskDraft(draft: draft)
-                    case .saveAndStart: try await orbit.saveAndStartTask(draft: draft)
-                    }
-                }
-            } catch {
-                // Nothing was sent: a definite refusal, never an ambiguous one.
-                completeBrief(request, key: key, .failure(.Rejected(status: 0, code: nil, message: connectionMessage(error))))
-                return
-            }
-        }
-        Task { [weak self] in
-            let result: Result<FfiTaskSummary, FfiTaskSubmitError>
-            do {
-                result = .success(try await transport(request.action, request.draft))
-            } catch let error as FfiTaskSubmitError {
-                result = .failure(error)
-            } catch {
-                // An answer Conn could not read: the draft may be saved.
-                result = .failure(.Unreachable(message: String(describing: error)))
-            }
-            // Another account, server or sign-out since: the answer is not this session's.
-            guard let self, generation == self.briefSubmissionGeneration, epoch == self.identityEpoch else { return }
-            self.completeBrief(request, key: key, result)
-        }
-    }
-
-    private func completeBrief(_ request: BriefSubmissionRequest, key: BriefSubmissionKey,
-                               _ result: Result<FfiTaskSummary, FfiTaskSubmitError>) {
-        guard var submission = briefSubmissions[key] else { return }
-        submission.complete(request.token, result)
-        briefSubmissions[key] = submission
-    }
-
-    /// Drops every submission and any answer still in flight.
-    private func endBriefSubmissions() {
-        briefSubmissionGeneration &+= 1
-        briefSubmissions.removeAll()
-    }
-
-    /// Where a preview sheet stands now, for its navigation recheck.
-    func briefSourceContext(threadId: String) -> BriefSourceContext {
-        BriefSourceContext(identityEpoch: identityEpoch, environmentId: environmentId, threadId: threadId,
-                           threadOpen: openThread?.threadId == threadId)
-    }
-
-    // MARK: - Session
 
     func connectThroughOrbit() {
         lastError = nil
@@ -1393,7 +1120,6 @@ final class CoreStore {
             KeychainStore.clearSession(scope: id)
             try? FileManager.default.removeItem(at: Self.cacheDirectory(id))
         }
-        try? FileManager.default.removeItem(at: Self.projectCacheDirectory(id))
         linkedOrder.removeAll { $0 == id }
         UserDefaults.standard.set(linkedOrder, forKey: "linkedSessions")
         publications.invalidate()
@@ -1407,7 +1133,6 @@ final class CoreStore {
                 KeychainStore.clearSession(scope: id)
                 try? FileManager.default.removeItem(at: Self.cacheDirectory(id))
             }
-            try? FileManager.default.removeItem(at: Self.projectCacheDirectory(id))
         }
         linked.removeAll()
         linkedOrder.removeAll()
@@ -1429,21 +1154,14 @@ final class CoreStore {
             UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
             clearLinkedSessions()
         }
-        // Signing out withdraws the Hub Project identity shown and stops the cache until a Hub
-        // answer confirms an account again.
         session?.signOut()
-        projectIdentityConnection = nil
-        endProjectIconEdits()
-        endBriefSubmissions()
         lastError = nil
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
         perfMark(stage: "swift.scene_\(phase)")
         switch phase {
-        case .active:
-            session?.foreground()
-            if status == .connected { refreshProjectIdentity() }
+        case .active: session?.foreground()
         case .background:
             if let openThreadId { persist(position, for: openThreadId) }
             session?.background()
@@ -1454,32 +1172,36 @@ final class CoreStore {
 
     // MARK: - Thread links (orbit://thread/<environment>/<thread>)
 
-    /// Opens a thread from a link, a message or a Tasks panel handoff. Hub answers first
-    /// (`OrbitCore.resolveAgentLink`, passive reads only): nothing is pending, no linked store is
-    /// registered and no environment connects or wakes until it does. A newer link, a sign-out or
-    /// an account or primary environment change drops the answer.
+    /// Opens a thread from a link, a message or a subagent receipt.
+    ///
+    /// A bare link (no task) opens as an ordinary thread link, as it always has. A task agent's
+    /// link asks Hub first (`OrbitCore.resolveAgentLink`, passive reads only): nothing is pending
+    /// and nothing connects until it answers.
     ///
     /// - `Live`: the conversation opens on the environment Hub confirmed.
-    /// - `NotTaskAgent` (a bare link without a task): an ordinary thread link, as before.
-    /// - `History`: the workspace opens the hosted Tasks panel, which reads the kept history.
+    /// - `History`: the task's record opens in the Tasks tab, with a notice saying why.
     /// - `Revoked`: what the link showed is cleared and the refusal shown.
-    /// - An error: shown; a transport error offers Try again, never a cached or woken fallback.
+    /// - An error: shown; a transport error offers Try again.
     func open(_ link: ThreadLink, push: Bool = false) {
         let pending = PendingThreadLink(link: link, push: push)
         let generation = supersedeLinks()
-        let epoch = identityEpoch
+        guard link.taskId != nil else {
+            follow(pending, disposition: .notTaskAgent)
+            return
+        }
         let resolve: @MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition
         if let resolveAgentLink {
             resolve = resolveAgentLink
         } else {
             do {
-                let orbit = try orbitCore()
+                let orbit = try linkOrbitCore()
                 resolve = { try await orbit.resolveAgentLink(target: $0) }
             } catch {
                 agentLinkNotice = .error(FfiAgentLinkError.Transport(message: ""), link: pending, id: generation)
                 return
             }
         }
+        let epoch = identityEpoch
         resolvingLink = link
         let target = link.target
         linkResolution = Task { [weak self] in
@@ -1503,6 +1225,13 @@ final class CoreStore {
         if agentLinkNotice?.id == notice.id { agentLinkNotice = nil }
     }
 
+    private func linkOrbitCore() throws -> OrbitCore {
+        if let linkOrbit { return linkOrbit }
+        let created = try OrbitCore(gatewayUrl: nil)
+        linkOrbit = created
+        return created
+    }
+
     /// Drops any link still being resolved, its pending thread and its notice, and returns the
     /// next generation.
     @discardableResult
@@ -1519,32 +1248,21 @@ final class CoreStore {
     private func apply(_ result: Result<FfiAgentLinkDisposition, Error>, to pending: PendingThreadLink, generation: UInt64) {
         switch result {
         case let .success(disposition):
-            // `TaskAgentChat.route` decides; only an opened thread may connect its environment.
-            switch (TaskAgentChat.route(Self.answer(disposition), for: pending), disposition) {
-            case let (.open(opened), _):
-                follow(opened, disposition: disposition)
-            case let (.history(push), .history(history)):
-                agentLinkNotice = .history(history, id: generation, push: push)
-            case let (.refuse, .revoked(revocation)):
+            switch disposition {
+            case let .live(live):
+                let link = ThreadLink(environmentId: live.environmentId, threadId: live.threadId, taskId: live.taskId,
+                                      agentId: live.agentId, attemptId: pending.link.attemptId)
+                follow(PendingThreadLink(link: link, push: pending.push), disposition: disposition)
+            case .notTaskAgent:
+                follow(pending, disposition: disposition)
+            case let .history(history):
+                agentLinkNotice = .history(history, id: generation, push: pending.push)
+            case let .revoked(revocation):
                 pendingThreadLink = nil
                 agentLinkNotice = .revoked(revocation, id: generation)
-            case (.history, _), (.refuse, _):
-                // `route` maps history and revocation only from those answers.
-                pendingThreadLink = nil
             }
         case let .failure(error):
             agentLinkNotice = .error(error, link: pending, id: generation)
-        }
-    }
-
-    /// Hub's answer as `TaskAgentChat` reads it.
-    static func answer(_ disposition: FfiAgentLinkDisposition) -> TaskAgentChat.Answer {
-        switch disposition {
-        case let .live(live):
-            .live(environmentId: live.environmentId, threadId: live.threadId, taskId: live.taskId, agentId: live.agentId)
-        case .notTaskAgent: .notTaskAgent
-        case .history: .history
-        case .revoked: .revoked
         }
     }
 
@@ -1661,12 +1379,6 @@ final class CoreStore {
         let savedIdentity = coldLaunchSession?.environmentId ?? coldLaunchSession?.orbitServerId
         let differentPrimary = savedIdentity != nil && newState.environmentId != nil && newState.environmentId != savedIdentity
         if newState.identityEpoch != state?.identityEpoch ?? 0 || differentPrimary {
-            // Another account or server: what the old one's Hub showed goes before its threads
-            // draw. The next refresh confirms the new scope and shows only its cache.
-            session?.resetProjectIdentity()
-            projectIdentityConnection = nil
-            endProjectIconEdits()
-            endBriefSubmissions()
             // A link the old account or server was resolving, or showed, is not this one's.
             supersedeLinks()
             imageThumbnails.clear()
@@ -1695,13 +1407,7 @@ final class CoreStore {
                 discoveredPrimary = nil
             }
         case let .live(status):
-            if status == .connected {
-                lastError = nil
-                if projectIdentityConnection != newState.connectionId {
-                    projectIdentityConnection = newState.connectionId
-                    refreshProjectIdentity()
-                }
-            }
+            if status == .connected { lastError = nil }
         default:
             break
         }
@@ -1735,13 +1441,6 @@ final class CoreStore {
 
     fileprivate func handleThread(_ snapshot: FfiThreadSnapshot, connectionId: UInt64) {
         guard session?.state().connectionId == connectionId else { return }
-        acceptThread(snapshot, connectionId: connectionId)
-    }
-
-    /// A thread snapshot from the live connection `connectionId` (the caller checked it): it
-    /// replaces the open one only for the open thread and when its history fits. The open-thread
-    /// state it carries (goal, activity, request, unread) is drawn as the core supplied it.
-    func acceptThread(_ snapshot: FfiThreadSnapshot, connectionId: UInt64) {
         // An equal snapshot would still re-run every view that reads the thread.
         if openThreadId == snapshot.threadId, openThread == nil { perfMark(stage: "swift.first_open_snapshot") }
         guard openThreadId == snapshot.threadId, acceptHistory(snapshot, connectionId: connectionId) else { return }
@@ -1782,9 +1481,6 @@ final class CoreStore {
         providersRevision &+= 1
     }
 }
-
-/// A Gateway reply's `data` payload. Swift does not allow a type nested in a generic function.
-private struct DataEnvelope<Payload: Decodable>: Decodable { let data: Payload }
 
 /// Stores what Rust hands over in this store's Keychain scope, and hops session events to the
 /// main actor.
@@ -1847,7 +1543,3 @@ private func connectionMessage(_ error: Error) -> String {
     case .Closed: return "Connection closed."
     }
 }
-
-// MARK: - ProjectIconWriting
-
-extension CoreStore: ProjectIconWriting {}
