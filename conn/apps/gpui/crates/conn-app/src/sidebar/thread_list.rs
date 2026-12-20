@@ -937,7 +937,7 @@ fn render_update_button(
     update: SidebarUpdate<'_>,
     tokens: &Tokens,
     cx: &mut Context<'_, ConnApp>,
-) -> impl gpui_kit::IntoElement {
+) -> gpui_kit::AnyElement {
     use crate::app::HandoverUiState;
     // `(fill, spinner, ax_label, tooltip)`.
     let (fill, spinner, ax_label, tooltip) = match update.state {
@@ -994,6 +994,7 @@ fn render_update_button(
         }))
         .conn_tooltip(tooltip, tokens)
         .child(content)
+        .into_any_element()
 }
 
 fn sidebar_header_icon_btn(
