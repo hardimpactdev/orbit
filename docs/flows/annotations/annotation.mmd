@@ -8,11 +8,14 @@ sequenceDiagram
   participant C as HTTP<br/>calling node
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>annotations · tombstones · requests
-  C->>G: Accept, list, claim, reassign or remove<br/>/api/v1/annotations[/{annotation}[/claim · /reassign]]
+  C->>G: Accept, list, claim, complete, release, edit, reassign or remove<br/>/api/v1/annotations[/{annotation}[/claim · /complete · /release · /reassign]]
   %%> Requests:
   %%> - `POST /annotations` (`annotation:create`): one capture for an owner thread, with `target` (the `resolve-target` lookup) and an optional `Idempotency-Key`
   %%> - `GET /annotations?environment_id&thread_id` (`annotation:list`): the owner thread's annotations, optionally by `project_id` and `status`, and with `cursor` only what changed since an earlier read
   %%> - `POST /annotations/{annotation}/claim` (`annotation:claim`): claim a `todo` annotation for `claimant_thread_id`
+  %%> - `POST /annotations/{annotation}/complete` (`annotation:complete`): finish the claim, with an optional `summary` and `claimant_thread_id`
+  %%> - `POST /annotations/{annotation}/release` (`annotation:release`): give the claim back to `todo`, with an optional `summary`, or `question: true` with the question as `summary`
+  %%> - `PATCH /annotations/{annotation}` (`annotation:update`): replace the `comment` at `expected_revision`
   %%> - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): move it to the thread `to` names at `expected_revision`
   %%> - `DELETE /annotations/{annotation}?environment_id&thread_id` (`annotation:delete`): remove it and keep its tombstone
   %%> - HTTP only; the owner is `(environment_id, thread_id)`, because a thread id is unique only within its environment
@@ -22,7 +25,7 @@ sequenceDiagram
   %%> - a strictly typed body or query; an unknown field or a raw `target_project_id` is refused, and no refusal repeats what was sent (`422 validation.failed`)
   %%> - each named environment (the owner's, a capture's other environment, a reassignment's new one) is registered by an Instance or a host Node, else `404 not_found` whoever asks
   %%> - the caller is each environment's serving node or holds a direct grant to it, else `403 node_access.required`; Gateway authority alone does not reach it
-  %%> - a write never names an archived Task (`task:archive` records the parent and every subtask in `archived_annotation_tasks`, without asking the Tasks extension): an intake whose `task_id` is one, a claim, release or completion of an annotation bound to one, and a reassignment into or out of one answer `409 annotations.task_archived`
+  %%> - a write never names an archived Task (`task:archive` records the parent and every subtask in `archived_annotation_tasks`, without asking the Tasks extension): an intake whose `task_id` is one, a claim, release, completion or comment edit of an annotation bound to one, and a reassignment into or out of one answer `409 annotations.task_archived`
   alt POST: accept a capture
     G->>D: Resolve the target again<br/>resolve-target rules · Project and Instance access
     %%> What it does:
@@ -57,7 +60,7 @@ sequenceDiagram
     alt a cursor the Hub can resume
       G->>D: Read the thread's changes after the cursor<br/>annotation_changes · annotations
       %%> What it does:
-      %%> - every intake, claim, release, completion, screenshot and removal logs its owner; a reassignment logs the old owner and the new one; deleting a Project or Instance logs each annotation's owner; each change takes the next sequence in its own transaction
+      %%> - every intake, claim, release, completion, comment edit, screenshot and removal logs its owner; a reassignment logs the old owner and the new one; deleting a Project or Instance logs each annotation's owner; each change takes the next sequence in its own transaction
       %%> - a change in a Project the caller does not reach is skipped, never named; one that left a Project the thread no longer holds and the caller no longer reaches cannot be named either, so the whole list is answered instead
       G-->>C: 200 OK · meta.mode changes<br/>changed rows as they are now · meta.removed IDs
       %%> Returns:
@@ -82,6 +85,40 @@ sequenceDiagram
     else not todo
       G--xC: 409 annotation.not_claimable<br/>details.status
     end
+  else POST complete or release
+    G->>D: Finish or give back the claim in one statement<br/>owner · in_progress → done or todo · revision + 1
+    %%> Requirements:
+    %%> - the owner thread holds the annotation (another thread's is `404 not_found`, as a missing one) and the caller reaches its Project (`403 node_access.required`)
+    %%> - `claimant_thread_id`, when sent, must hold the claim; left out, the owner ends whichever claim the annotation holds, as a Station client frees a stuck claim
+    %%> - a release with `question: true` needs a non-blank `summary`, the question (`422 validation.failed`)
+    %%> What it does:
+    %%> - complete: `done`, the claim ends, `completed_at` is set and `question` clears; a non-blank `summary`, trimmed, replaces the summary, else it is kept
+    %%> - release: `todo`, the claim ends; a non-blank `summary`, trimmed, replaces the summary, else it is kept; `question` is set as sent, and the next claim clears a question and its summary
+    alt its task or subtask is archived
+      G--xC: 409 annotations.task_archived
+    else changed, or already done (complete) or todo (release)
+      G-->>C: 200 OK<br/>the annotation as it is now · a replay changes nothing
+    else another thread holds the claim
+      G--xC: 409 annotation.claimed<br/>holder not named
+    else todo (complete) or done (release)
+      G--xC: 409 annotation.not_claimed<br/>details.status
+    end
+  else PATCH: edit the comment
+    G->>D: Replace the comment at the expected revision in one statement<br/>owner · trimmed comment · revision + 1
+    %%> Requirements:
+    %%> - `comment` is a string that is not blank once trimmed, at most 10000 bytes (`422 validation.failed`)
+    %%> - the owner thread holds the annotation (`404 not_found` otherwise) and the caller reaches its Project
+    %%> What it does:
+    %%> - keeps the capture, status, claim, number and summary
+    alt its task or subtask is archived
+      G--xC: 409 annotations.task_archived
+    else at expected_revision and not done
+      G-->>C: 200 OK<br/>the annotation with its new comment
+    else done
+      G--xC: 409 annotation.done<br/>details.current_revision · details.annotation
+    else changed since
+      G--xC: 409 annotation.revision_conflict<br/>details.current_revision · details.annotation
+    end
   else POST reassign
     G->>D: Move at the expected revision in one statement<br/>owner · binding · claim ends
     %%> Requirements:
@@ -105,11 +142,11 @@ sequenceDiagram
   opt the change committed
     G-)C: annotation.invalidated after commit<br/>fleet realtime · no payload
     %%> What it does:
-    %%> - every committed intake, claim, release, completion, screenshot, reassignment, removal, and Project or Instance deletion that takes annotations queues one opaque `annotation.invalidated` on `orbit.events.annotation.invalidated`; a reassignment sends one for both owners, and a refused, replayed or rolled-back change sends none
+    %%> - every committed intake, claim, release, completion, comment edit, screenshot, reassignment, removal, and Project or Instance deletion that takes annotations queues one opaque `annotation.invalidated` on `orbit.events.annotation.invalidated`; a reassignment sends one for both owners, and a refused, replayed or rolled-back change sends none
     %%> - `data` is `{}` and `id` is `annotations`: no Project, comment, capture or thread ID; clients re-read `GET /annotations` with their own `cursor`
     %%> - the event's JetStream sequence is only the realtime replay position (`POST /realtime/auth` `replay.after`), never the annotation `cursor`
   end
   %%> Never reveals:
-  %%> - another thread's annotation, through a list count, a claim error, a replay or a reassignment conflict
+  %%> - another thread's annotation, through a list count, a claim, completion, release or edit error, a replay or a reassignment conflict
   %%> Activity:
   %%> - Activity records the command with the method and the literal path; never the body, comment or capture

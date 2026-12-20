@@ -1,0 +1,40 @@
+---
+title: "annotation:complete"
+sidebarTitle: "annotation:complete"
+openapi: "/openapi.json POST /api/v1/annotations/{annotation}/complete"
+description: "Complete a claimed Hub annotation with an optional summary."
+---
+
+Finishes the owner thread's `in_progress` annotation in one statement. It becomes `done`, its claim ends and its revision grows.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/annotations/12/complete" \
+  -H 'Content-Type: application/json' \
+  -d '{"environment_id":"env-acme-dev","thread_id":"thread-1","claimant_thread_id":"thread-7","summary":"Moved the pay button."}'
+```
+
+## Behavior
+
+- **Summary**: A non-blank `summary` is trimmed and replaces the annotation's summary. Blank or left out, the annotation keeps its own. `question` clears.
+- **Claimant**: When `claimant_thread_id` is sent, only that thread's claim is finished; another holder answers `409 annotation.claimed` without being named. Left out, the owner thread finishes whichever claim the annotation holds.
+- **Retries**: A `done` annotation answers unchanged, whoever asks and whatever `summary` is sent.
+- **Not claimed**: A `todo` annotation answers `409 annotation.not_claimed` with `details.status`.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
+- **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist.
+- **Project access**: The caller must reach the annotation's Project, or the answer is `403 node_access.required`.
+- **Archived tasks**: An annotation bound to an archived task or subtask takes no further changes: `409 annotations.task_archived`.
+- **Change feed**: A committed change advances the annotation change cursor, so a `GET /api/v1/annotations` with `cursor` answers the row, and queues one opaque `annotation.invalidated`. A replay or a refusal does neither.
+- **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the summary.
+
+This operation is HTTP only. No MCP tool offers it.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, no node access at all, no direct access edge to the owner environment's serving node, or no access to the annotation's Project. |
+| `404` | `not_found` | No Instance or host Node registers the environment, or the owner thread holds no such annotation. Another thread's annotation answers the same. |
+| `422` | `validation.failed` | The body is malformed, or an unknown field was sent. The error names the field with a fixed rule and never repeats what was sent. |
+| `409` | `annotations.task_archived` | The annotation is bound to an archived task or subtask. |
+| `409` | `annotation.claimed` | Another thread holds the claim. |
+| `409` | `annotation.not_claimed` | The annotation is `todo`. `details.status` is its status. |

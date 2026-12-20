@@ -5252,6 +5252,122 @@
             "$ref": "#/components/responses/ValidationFailed"
           }
         }
+      },
+      "patch": {
+        "operationId": "annotation-update",
+        "summary": "Edit an annotation's comment",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Replaces the owner thread's annotation comment with `comment`, trimmed, only while the annotation is still at `expected_revision` and not `done`. Its capture, status, claim, number and summary are kept, and its revision grows. A committed edit advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "name": "annotation",
+            "in": "path",
+            "required": true,
+            "description": "The annotation's ID. An ID another thread owns answers exactly as one that does not exist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 12
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "environment_id",
+                  "thread_id",
+                  "expected_revision",
+                  "comment"
+                ],
+                "properties": {
+                  "environment_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node."
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed."
+                  },
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The revision the caller last read."
+                  },
+                  "comment": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 10000,
+                    "description": "The new comment. Trimmed; it must not be blank and is at most 10000 bytes once trimmed."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The annotation with its new comment and revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Annotation"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): the environment is unknown, or the owner thread holds no such annotation. Another thread's annotation answers the same.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: the annotation changed since `expected_revision` (`annotation.revision_conflict`), or it is `done` and keeps its comment (`annotation.done`); both carry `details.current_revision` and `details.annotation`, the annotation as the owner sees it now. Or its task or subtask is archived (`annotations.task_archived`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
       }
     },
     "/api/v1/annotations/{annotation}/claim": {
@@ -5351,6 +5467,252 @@
           },
           "409": {
             "description": "Conflict: another thread holds the claim (`annotation.claimed`; the holder is not named), the annotation is not `todo` (`annotation.not_claimable`, with `details.status`), or its task or subtask is archived (`annotations.task_archived`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/annotations/{annotation}/complete": {
+      "post": {
+        "operationId": "annotation-complete",
+        "summary": "Complete a claimed annotation",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Finishes the owner thread's `in_progress` annotation in one statement: it becomes `done`, its claim ends, `completed_at` is set, `question` clears and its revision grows. A non-blank `summary`, trimmed, replaces the summary; otherwise the annotation keeps its own. A `done` annotation answers unchanged, whoever asks and whatever `summary` is sent, so a retry is safe. A committed completion advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "name": "annotation",
+            "in": "path",
+            "required": true,
+            "description": "The annotation's ID. An ID another thread owns answers exactly as one that does not exist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 12
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "environment_id",
+                  "thread_id"
+                ],
+                "properties": {
+                  "environment_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node."
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed."
+                  },
+                  "claimant_thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The thread that holds the claim. When sent, another holder answers `409 annotation.claimed`. Left out, the owner thread ends whichever claim the annotation holds, as a Station client frees a stuck claim."
+                  },
+                  "summary": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 10000,
+                    "description": "What was done, trimmed. Blank or left out keeps the summary the annotation had."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The completed annotation, or the `done` annotation unchanged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Annotation"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): the environment is unknown, or the owner thread holds no such annotation. Another thread's annotation answers the same.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: another thread holds the claim (`annotation.claimed`; the holder is not named), the annotation is `todo` (`annotation.not_claimed`, with `details.status`), or its task or subtask is archived (`annotations.task_archived`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/annotations/{annotation}/release": {
+      "post": {
+        "operationId": "annotation-release",
+        "summary": "Release a claimed annotation back to todo",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Gives the owner thread's `in_progress` annotation back in one statement: it becomes `todo`, its claim ends and its revision grows. A non-blank `summary`, trimmed, replaces the summary; otherwise the annotation keeps its own. `question: true` marks the summary as a question to answer before the work goes on, and needs a non-blank `summary` (the question); the next claim clears the question and its summary. A `todo` annotation answers unchanged; a `done` one is a conflict. A committed release advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "name": "annotation",
+            "in": "path",
+            "required": true,
+            "description": "The annotation's ID. An ID another thread owns answers exactly as one that does not exist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 12
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "environment_id",
+                  "thread_id"
+                ],
+                "properties": {
+                  "environment_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node."
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed."
+                  },
+                  "claimant_thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The thread that holds the claim. When sent, another holder answers `409 annotation.claimed`. Left out, the owner thread ends whichever claim the annotation holds, as a Station client frees a stuck claim."
+                  },
+                  "summary": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 10000,
+                    "description": "A note on where the work stands, or the question when `question` is true. Trimmed; blank or left out keeps the summary the annotation had."
+                  },
+                  "question": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "default": false,
+                    "description": "Whether `summary` is a question for the user. Needs a non-blank `summary`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The released annotation, or the `todo` annotation unchanged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Annotation"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): the environment is unknown, or the owner thread holds no such annotation. Another thread's annotation answers the same.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: another thread holds the claim (`annotation.claimed`; the holder is not named), the annotation is `done` (`annotation.not_claimed`, with `details.status`), or its task or subtask is archived (`annotations.task_archived`).",
             "content": {
               "application/json": {
                 "schema": {
