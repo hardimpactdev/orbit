@@ -638,7 +638,20 @@ async fn check(task: i64) {
     );
     tasks::transaction(async {
         let workflow = checking(task, candidate.handoff_id, &candidate.commit).await?;
-        checked_delivery(task, workflow, candidate.commit).await
+        let check = task_checks::Observation::live(
+            candidate.handoff_id,
+            &candidate.commit,
+            task_checks::Run {
+                kind: task_checks::Kind::Command,
+                refusal: None,
+            },
+            &Ok(Checked {
+                exit_code: 0,
+                output: "ok".into(),
+                report: None,
+            }),
+        );
+        checked_delivery(task, workflow, candidate.commit, &check).await
     })
     .await
     .unwrap();
