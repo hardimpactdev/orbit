@@ -712,10 +712,7 @@ pub async fn run(
             }
         };
         match orbit_proto::kv::put(&js, subject.clone(), payload).await {
-            Ok(()) => {
-                sender.sent(&state, read_at, connected_generation);
-                facts.write_health(state.observed_at);
-            }
+            Ok(()) => sender.sent(&state, read_at, connected_generation),
             Err(err) => tracing::warn!(%err, "state put failed"),
         }
     }

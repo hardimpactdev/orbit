@@ -575,7 +575,7 @@ pub(crate) async fn check_chromium_mini_ready(
             message: format!("signing node {SIGNING_HOST} has no recorded seal key yet"),
         });
     }
-    let Some(hb) = gateway.presence.online_agent(SIGNING_HOST) else {
+    let Some(hb) = gateway.presence.online_heartbeat(SIGNING_HOST) else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "node.offline",
             message: format!("signing node {SIGNING_HOST} is offline or has no fresh heartbeat"),
