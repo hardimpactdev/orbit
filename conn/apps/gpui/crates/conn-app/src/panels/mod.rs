@@ -636,7 +636,12 @@ pub struct RightPanel {
     /// reads and feeds the history under them.
     history_project: Option<String>,
     history_hostname: Option<String>,
-    annotations: Option<(Vec<AnnotationRecord>, conn_state::ClaimerTitles, bool)>,
+    annotations: Option<(
+        Vec<AnnotationRecord>,
+        conn_state::ClaimerTitles,
+        bool,
+        conn_annotations::MoveTargets,
+    )>,
     #[cfg(feature = "panel-api")]
     requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     /// Discovered web-panel add-ons (`~/.conn/panels/*/conn-panel.json`).
@@ -1106,8 +1111,8 @@ impl RightPanel {
                 p.set_environment(environment, cx);
             }
             p.set_history_context(history.0, history.1, cx);
-            if let Some((records, claimers, ready)) = annotations {
-                p.sync_annotations(records, claimers, ready, cx);
+            if let Some((records, claimers, ready, moves)) = annotations {
+                p.sync_annotations(records, claimers, ready, moves, cx);
             }
             p.set_annotator_environment(self.browser_owner_environment(), cx);
             p.set_context(owner_key.clone(), thread_id, project_id, workspace_root, cx);
@@ -1276,8 +1281,8 @@ impl RightPanel {
             }
             // Before the pending address: opening it records the visit under the project.
             b.set_history_context(history.0, history.1, cx);
-            if let Some((records, claimers, ready)) = annotations {
-                b.sync_annotations(records, claimers, ready, cx);
+            if let Some((records, claimers, ready, moves)) = annotations {
+                b.sync_annotations(records, claimers, ready, moves, cx);
             }
             match pending {
                 Some((_, url, Navigation::User)) => b.navigate(url, cx),
@@ -2604,8 +2609,8 @@ impl RightPanel {
             }
             p.set_screen_candidates(screen_candidates, cx);
             p.set_thread(root, thread, cx);
-            if let Some((records, claimers, ready)) = annotations {
-                p.sync_annotations(records, claimers, ready, cx);
+            if let Some((records, claimers, ready, moves)) = annotations {
+                p.sync_annotations(records, claimers, ready, moves, cx);
             }
             p.set_visible(visible, cx);
         });
@@ -2862,7 +2867,7 @@ impl RightPanel {
     pub(crate) fn annotations_for_test(&self) -> Vec<conn_state::AnnotationRecord> {
         self.annotations
             .as_ref()
-            .map(|(records, _, _)| records.clone())
+            .map(|(records, _, _, _)| records.clone())
             .unwrap_or_default()
     }
 
@@ -2871,7 +2876,7 @@ impl RightPanel {
     pub(crate) fn annotation_claimers_for_test(&self) -> conn_state::ClaimerTitles {
         self.annotations
             .as_ref()
-            .map(|(_, claimers, _)| claimers.clone())
+            .map(|(_, claimers, _, _)| claimers.clone())
             .unwrap_or_default()
     }
 
@@ -2882,16 +2887,28 @@ impl RightPanel {
         annotations: Vec<conn_state::AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
         project_ready: bool,
+        moves: conn_annotations::MoveTargets,
         cx: &mut Context<'_, Self>,
     ) {
-        self.annotations = Some((annotations.clone(), claimers.clone(), project_ready));
+        self.annotations = Some((
+            annotations.clone(),
+            claimers.clone(),
+            project_ready,
+            moves.clone(),
+        ));
         self.refresh_shown_browser(cx);
         self.files.update(cx, |files, cx| {
-            files.sync_annotations(annotations.clone(), claimers.clone(), project_ready, cx);
+            files.sync_annotations(
+                annotations.clone(),
+                claimers.clone(),
+                project_ready,
+                moves.clone(),
+                cx,
+            );
         });
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| {
-                p.sync_annotations(annotations, claimers, project_ready, cx);
+                p.sync_annotations(annotations, claimers, project_ready, moves, cx);
             });
         }
     }
@@ -3150,8 +3167,8 @@ impl RightPanel {
             if let Some(panel) = &self.declarative_browser {
                 let annotations = self.annotations.clone();
                 panel.update(cx, |p, cx| {
-                    if let Some((records, claimers, ready)) = annotations {
-                        p.sync_annotations(records, claimers, ready, cx);
+                    if let Some((records, claimers, ready, moves)) = annotations {
+                        p.sync_annotations(records, claimers, ready, moves, cx);
                     } else {
                         p.refresh_active_surface_context(cx);
                     }
@@ -3172,8 +3189,8 @@ impl RightPanel {
             );
             p.set_project(project, cx);
             p.set_workspace_root(root, cx);
-            if let Some((annotations, claimers, ready)) = annotations {
-                p.sync_annotations(annotations, claimers, ready, cx);
+            if let Some((annotations, claimers, ready, moves)) = annotations {
+                p.sync_annotations(annotations, claimers, ready, moves, cx);
             }
         });
     }

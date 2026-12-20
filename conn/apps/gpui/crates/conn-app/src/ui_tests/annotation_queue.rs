@@ -1950,3 +1950,584 @@ fn annotation_queue_a_panel_without_a_thread_opens_no_task_preview(cx: &mut Test
     assert!(outcome.is_err_and(|error| error.contains("no thread")));
     assert!(hub.reads().is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Move to… (`annotation:reassign`).
+// ---------------------------------------------------------------------------------------------
+
+/// The Orbit Project every managed environment in these tests serves.
+const ORBIT_PROJECT: i64 = 78;
+/// The id the primary server reports for itself (its Orbit target id differs).
+const PRIMARY_SERVER_ID: &str = "station-main";
+/// The kitchen sink project's folder: the folder the primary server serves.
+const PRIMARY_ROOT: &str = "/tmp/conn-gpui-parity";
+
+/// A server config naming its own id, the Orbit Project its Instance serves and its folder.
+fn orbit_config(
+    environment_id: &str,
+    orbit_project: Option<i64>,
+    cwd: &str,
+) -> std::sync::Arc<conn_state::providers::ServerConfigState> {
+    let mut snapshot: Value = serde_json::from_str(include_str!(
+        "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
+    ))
+    .expect("the server config fixture is JSON");
+    snapshot["config"]["environment"]["environmentId"] = json!(environment_id);
+    snapshot["config"]["cwd"] = json!(cwd);
+    if let Some(project) = orbit_project {
+        snapshot["config"]["environment"]["orbitInstance"] =
+            json!({ "projectId": project, "instanceId": 500 });
+    }
+    let event: conn_contract::ServerConfigStreamEvent =
+        conn_contract::from_json(snapshot).expect("the server config fixture decodes");
+    let mut state = conn_state::providers::ServerConfigState::new();
+    state.apply(event);
+    std::sync::Arc::new(state)
+}
+
+/// A linked environment's shell: one project at `root`, and `threads` (id, title) in it.
+fn linked_project_shell(root: &str, threads: &[(&str, &str)]) -> conn_state::ShellState {
+    let project: conn_state::ProjectShell = conn_contract::from_json(json!({
+        "id": PROJECT, "title": "Parity elsewhere", "workspaceRoot": root,
+        "defaultModelSelection": null, "scripts": [],
+        "createdAt": "2026-11-20T09:00:00.000Z", "updatedAt": "2026-11-22T15:00:00.000Z"
+    }))
+    .expect("project decodes");
+    let threads = threads
+        .iter()
+        .map(|(id, title)| mini_thread(id, title))
+        .collect();
+    let mut shell = conn_state::ShellState::from_parts(vec![project], threads, Vec::new(), Some(9));
+    shell.synchronized = true;
+    shell
+}
+
+/// One `annotation:reassign` the fake Gateway saw: its path and body.
+type SeenMove = (String, Value);
+
+/// The Orbit Gateway Move to… talks to in these tests: it records each request and answers
+/// with `answer`.
+struct FakeHub {
+    answer: std::sync::Mutex<Result<(u16, Value), conn_desktop::orbit::GatewayError>>,
+    seen: std::sync::Mutex<Vec<SeenMove>>,
+}
+
+impl FakeHub {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            answer: std::sync::Mutex::new(Ok((200, json!({})))),
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn answer(&self, answer: Result<(u16, Value), conn_desktop::orbit::GatewayError>) {
+        *self.answer.lock().expect("answer lock") = answer;
+    }
+
+    fn seen(&self) -> Vec<SeenMove> {
+        self.seen.lock().expect("seen lock").clone()
+    }
+}
+
+impl conn_desktop::orbit::GatewayTransport for FakeHub {
+    fn send(
+        &self,
+        request: conn_desktop::orbit::GatewayRequest,
+    ) -> conn_desktop::orbit::gateway::BoxFuture<
+        '_,
+        Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>,
+    > {
+        assert!(request.root, "annotation:reassign goes below /api/v1");
+        let body = request
+            .body
+            .as_deref()
+            .and_then(|body| serde_json::from_str(body).ok())
+            .unwrap_or(Value::Null);
+        self.seen
+            .lock()
+            .expect("seen lock")
+            .push((request.path, body.clone()));
+        let answer = self.answer.lock().expect("answer lock").clone();
+        let response = answer.map(|(status, mut reply)| {
+            if status == 200 {
+                reply = json!({ "data": {
+                    "id": 42, "revision": 4,
+                    "owner": body.get("to").cloned().unwrap_or(Value::Null)
+                }});
+            }
+            conn_desktop::orbit::GatewayResponse {
+                status,
+                body: reply.to_string(),
+            }
+        });
+        Box::pin(async move { response })
+    }
+}
+
+/// A Hub-backed pin of `thread`: a decimal id and revision 3.
+fn hub_pin(id: &str, thread: &str) -> AnnotationRecord {
+    AnnotationRecord {
+        revision: JsNumber(3.0),
+        ..thread_pin(id, thread)
+    }
+}
+
+/// The primary server (`station-main`) serves Orbit Project 78 at the kitchen sink's folder,
+/// with `thread-selected` open in a Browser tab. Linked environments:
+///
+/// - `mini` (`desc-mini`) serves Project 78 too: `thread-mini` and `thread-mini-worker`;
+/// - `elsewhere` (`desc-elsewhere`) serves another Orbit Project;
+/// - `local` (`desc-local`) serves Project 78 from another folder, so this project there is not
+///   managed and keeps its pins in SQLite;
+/// - `asleep` has a shell but no server config yet, so its own id is not known.
+fn mount_managed(
+    cx: &mut TestAppContext,
+    managed: bool,
+) -> (
+    Mounted,
+    std::sync::mpsc::Receiver<Seen>,
+    std::sync::Arc<FakeHub>,
+    conn_state::BrowserTabId,
+) {
+    let (mounted, seen) = mount_with_server(
+        cx,
+        DispatchReply::Accept,
+        CreateMode::Accept(Duration::ZERO),
+    );
+    let hub = FakeHub::new();
+    mounted.app.update(cx, |app, cx| {
+        app.set_annotation_reassign_client_for_test(
+            conn_desktop::orbit::OrbitAnnotationsClient::new(hub.clone()),
+        );
+        let primary_project = managed.then_some(ORBIT_PROJECT);
+        app.set_server_config_for_test(
+            orbit_config(PRIMARY_SERVER_ID, primary_project, PRIMARY_ROOT),
+            cx,
+        );
+        for (environment, server_id, project, root, threads) in [
+            (
+                "mini",
+                Some("desc-mini"),
+                ORBIT_PROJECT,
+                "/srv/mini/parity",
+                &[
+                    ("thread-mini", "Mini thread"),
+                    ("thread-mini-worker", "Mini worker"),
+                ][..],
+            ),
+            (
+                "elsewhere",
+                Some("desc-elsewhere"),
+                99,
+                "/srv/elsewhere/parity",
+                &[("thread-elsewhere", "Elsewhere thread")][..],
+            ),
+            (
+                "local",
+                Some("desc-local"),
+                ORBIT_PROJECT,
+                "/srv/local/parity",
+                &[("thread-local", "Local thread")][..],
+            ),
+            (
+                "asleep",
+                None,
+                ORBIT_PROJECT,
+                "/srv/asleep/parity",
+                &[("thread-asleep", "Asleep thread")][..],
+            ),
+        ] {
+            app.add_linked_shell_for_test(
+                environment,
+                environment,
+                linked_project_shell(root, threads),
+                cx,
+            );
+            if let Some(server_id) = server_id {
+                // `local` serves another folder than its project's.
+                let cwd = if environment == "local" {
+                    "/srv/local/other"
+                } else {
+                    root
+                };
+                app.set_linked_config_for_test(
+                    environment,
+                    orbit_config(server_id, Some(project), cwd),
+                );
+            }
+        }
+    });
+    let (tab, _) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
+    let mut log = Vec::new();
+    wait_for(cx, &seen, &mut log, |e| {
+        *e == Seen::Subscribe(PROJECT.to_owned())
+    });
+    (mounted, seen, hub, tab)
+}
+
+fn show_pins(cx: &mut TestAppContext, mounted: &Mounted, records: Vec<AnnotationRecord>) {
+    mounted.app.update(cx, |app, cx| {
+        app.set_annotations_for_test(PROJECT, records, cx);
+    });
+    render_frames(cx, mounted.window);
+}
+
+fn finds(cx: &mut TestAppContext, mounted: &Mounted, id: String) -> bool {
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(gpui_kit::SharedString::from(id)).is_some()
+    })
+    .expect("mounted window")
+}
+
+/// The accessible labels of the open Move to… list's entries.
+fn move_entries(cx: &mut TestAppContext, mounted: &Mounted) -> Vec<String> {
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.render_frame(cx);
+        let mut labels: Vec<String> = window
+            .elements()
+            .iter()
+            .filter_map(|element| {
+                let label = element.label()?.to_string();
+                (label.starts_with("Move annotation #") && label.contains(" on ")).then_some(label)
+            })
+            .collect();
+        labels.sort();
+        labels.dedup();
+        labels
+    })
+    .expect("mounted window")
+}
+
+/// Pumps until `done` holds, the Gateway call running on the shared runtime.
+fn pump_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if done(cx) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// Move to… lists only the live threads of environments that serve the same Orbit Project from
+/// the pin's project folder and report their own id: never the open thread, another Orbit
+/// Project, an unmanaged project, or an environment whose id is not known.
+#[gpui_kit::test]
+fn annotation_queue_move_to_lists_only_threads_of_the_same_orbit_project(cx: &mut TestAppContext) {
+    let (mounted, _seen, hub, _) = mount_managed(cx, true);
+    show_pins(cx, &mounted, vec![hub_pin("42", THREAD)]);
+    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+    assert!(finds(cx, &mounted, "ann-move-42".to_owned()));
+    assert!(!finds(cx, &mounted, "ann-move-list-42".to_owned()));
+    click_id(cx, &mounted, "ann-move-42".to_owned());
+    assert!(finds(cx, &mounted, "ann-move-list-42".to_owned()));
+
+    for thread in ["thread-pinned", "thread-mini", "thread-mini-worker"] {
+        assert!(
+            finds(cx, &mounted, format!("ann-move-to-42-{thread}")),
+            "{thread} is a destination"
+        );
+    }
+    for thread in [THREAD, "thread-elsewhere", "thread-local", "thread-asleep"] {
+        assert!(
+            !finds(cx, &mounted, format!("ann-move-to-42-{thread}")),
+            "{thread} is not a destination"
+        );
+    }
+    let entries = move_entries(cx, &mounted);
+    assert!(
+        entries
+            .iter()
+            .any(|label| label == "Move annotation #1 to Mini worker on mini"),
+        "{entries:?}"
+    );
+    for label in &entries {
+        for environment in ["elsewhere", "local", "asleep"] {
+            assert!(!label.ends_with(&format!(" on {environment}")), "{label}");
+        }
+    }
+    assert!(hub.seen().is_empty(), "opening the list sends nothing");
+
+    // The button closes the list again.
+    click_id(cx, &mounted, "ann-move-42".to_owned());
+    assert!(!finds(cx, &mounted, "ann-move-list-42".to_owned()));
+}
+
+/// Picking a destination sends `annotation:reassign` with the server-reported ids of both
+/// environments and the pin's revision; on success the pin leaves this thread's list at once.
+#[gpui_kit::test]
+fn annotation_queue_move_to_reassigns_and_drops_the_pin_here(cx: &mut TestAppContext) {
+    let (mounted, _seen, hub, _) = mount_managed(cx, true);
+    show_pins(
+        cx,
+        &mounted,
+        vec![hub_pin("42", THREAD), hub_pin("43", THREAD)],
+    );
+    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+    click_id(cx, &mounted, "ann-move-42".to_owned());
+    click_id(cx, &mounted, "ann-move-to-42-thread-mini".to_owned());
+
+    assert!(pump_until(cx, |cx| panel_annotations(cx, &mounted) == ["43"]));
+    assert_eq!(
+        hub.seen(),
+        [(
+            "/annotations/42/reassign".to_owned(),
+            json!({
+                "environment_id": PRIMARY_SERVER_ID,
+                "thread_id": THREAD,
+                "expected_revision": 3,
+                "to": { "environment_id": "desc-mini", "thread_id": "thread-mini" }
+            })
+        )]
+    );
+    assert_eq!(mounted.error(cx), None);
+    assert!(!finds(cx, &mounted, "ann-move-list-42".to_owned()));
+}
+
+/// The action the popover emits carries the destination's server-reported id and the pin's
+/// integral revision; a destination on the same environment names the same server id.
+#[gpui_kit::test]
+fn annotation_queue_move_to_a_sibling_names_the_same_server_id(cx: &mut TestAppContext) {
+    let (mounted, _seen, hub, tab) = mount_managed(cx, true);
+    show_pins(cx, &mounted, vec![hub_pin("42", THREAD)]);
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::Reassign {
+                id: "42".to_owned(),
+                expected_revision: 3,
+                to_environment_id: PRIMARY_SERVER_ID.to_owned(),
+                to_thread_id: OTHER_THREAD.to_owned(),
+            },
+            cx,
+        );
+    });
+    assert!(pump_until(cx, |cx| panel_annotations(cx, &mounted).is_empty()));
+    let seen = hub.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].1["to"],
+        json!({ "environment_id": PRIMARY_SERVER_ID, "thread_id": OTHER_THREAD })
+    );
+}
+
+/// Every refusal, and no answer at all, keeps the pin as it was and says why in the chat.
+#[gpui_kit::test]
+fn annotation_queue_a_failed_move_keeps_the_pin_and_shows_why(cx: &mut TestAppContext) {
+    let (mounted, _seen, hub, _) = mount_managed(cx, true);
+    let error = |code: &str, details: Value| json!({ "error": { "code": code, "message": format!("Hub refused: {code}"), "details": details } });
+    for (answer, expected) in [
+        (
+            Ok((
+                422,
+                error(
+                    "validation.failed",
+                    json!({ "to.thread_id": ["must be 1 to 256 characters"] }),
+                ),
+            )),
+            "to.thread_id: must be 1 to 256 characters",
+        ),
+        (
+            Ok((404, error("not_found", json!({})))),
+            "Orbit does not have it for this thread",
+        ),
+        (
+            Ok((
+                409,
+                error(
+                    "annotation.revision_conflict",
+                    json!({ "current_revision": 5 }),
+                ),
+            )),
+            "it changed since it was shown",
+        ),
+        (
+            Ok((409, error("annotations.task_archived", json!({})))),
+            "its task was archived",
+        ),
+        (
+            Ok((403, error("node_access.required", json!({})))),
+            "no access to that environment",
+        ),
+        (
+            Err(conn_desktop::orbit::GatewayError::Timeout),
+            "Orbit did not answer",
+        ),
+    ] {
+        hub.answer(answer);
+        mounted.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+        show_pins(cx, &mounted, vec![hub_pin("42", THREAD)]);
+        click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+        if !finds(cx, &mounted, "ann-move-list-42".to_owned()) {
+            click_id(cx, &mounted, "ann-move-42".to_owned());
+        }
+        click_id(cx, &mounted, "ann-move-to-42-thread-mini".to_owned());
+        assert!(
+            pump_until(cx, |cx| mounted.error(cx).is_some()),
+            "an error for {expected}"
+        );
+        let shown = mounted.error(cx).unwrap_or_default();
+        assert!(
+            shown.starts_with("Could not move the annotation: ") && shown.contains(expected),
+            "{shown}"
+        );
+        assert_eq!(panel_annotations(cx, &mounted), ["42"], "the pin stays");
+        // Close the popover for the next round.
+        click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+    }
+    assert_eq!(hub.seen().len(), 6);
+}
+
+/// A pin of a project whose annotations stay on its Conn Server never offers Move to…, even with
+/// a decimal id and a revision of at least 1, and a Move to… action for it sends nothing.
+#[gpui_kit::test]
+fn annotation_queue_an_unmanaged_pin_offers_no_move(cx: &mut TestAppContext) {
+    let (mounted, _seen, hub, tab) = mount_managed(cx, false);
+    show_pins(cx, &mounted, vec![hub_pin("42", THREAD)]);
+    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+    assert!(finds(cx, &mounted, "ann-row-42".to_owned()));
+    assert!(!finds(cx, &mounted, "ann-move-42".to_owned()));
+
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::Reassign {
+                id: "42".to_owned(),
+                expected_revision: 3,
+                to_environment_id: "desc-mini".to_owned(),
+                to_thread_id: "thread-mini".to_owned(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let error = mounted.error(cx).unwrap_or_default();
+    assert!(
+        error.contains("only an Orbit-managed project's pins can move"),
+        "{error}"
+    );
+    assert_eq!(panel_annotations(cx, &mounted), ["42"]);
+    assert!(hub.seen().is_empty());
+}
+
+/// On a managed thread, a pin whose id is not a Hub id or whose revision is not an integral
+/// number above zero offers no Move to…; a destination that is not one of the offered threads
+/// is refused before anything is sent.
+#[gpui_kit::test]
+fn annotation_queue_only_hub_pins_move_and_only_to_offered_threads(cx: &mut TestAppContext) {
+    let (mounted, _seen, hub, tab) = mount_managed(cx, true);
+    let fractional = AnnotationRecord {
+        revision: JsNumber(2.5),
+        ..hub_pin("44", THREAD)
+    };
+    let unrevised = AnnotationRecord {
+        revision: JsNumber(0.0),
+        ..hub_pin("45", THREAD)
+    };
+    show_pins(
+        cx,
+        &mounted,
+        vec![
+            hub_pin("browser-ann-1", THREAD),
+            fractional,
+            unrevised,
+            hub_pin("46", THREAD),
+        ],
+    );
+    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+    for id in ["browser-ann-1", "44", "45"] {
+        assert!(finds(cx, &mounted, format!("ann-row-{id}")), "{id}");
+        assert!(!finds(cx, &mounted, format!("ann-move-{id}")), "{id}");
+    }
+    assert!(finds(cx, &mounted, "ann-move-46".to_owned()));
+
+    for (to_environment, to_thread) in [
+        ("desc-elsewhere", "thread-elsewhere"),
+        ("desc-local", "thread-local"),
+        ("mini", "thread-mini"),
+        (PRIMARY_SERVER_ID, THREAD),
+    ] {
+        mounted.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+        mounted.app.update(cx, |app, cx| {
+            app.annotation_action_for_test(
+                Some(tab),
+                AnnotationAction::Reassign {
+                    id: "46".to_owned(),
+                    expected_revision: 3,
+                    to_environment_id: to_environment.to_owned(),
+                    to_thread_id: to_thread.to_owned(),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let error = mounted.error(cx).unwrap_or_default();
+        assert!(
+            error.contains("not another thread of this Orbit project"),
+            "{to_environment}/{to_thread}: {error}"
+        );
+    }
+    // A stale revision is refused here too.
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::Reassign {
+                id: "46".to_owned(),
+                expected_revision: 2,
+                to_environment_id: "desc-mini".to_owned(),
+                to_thread_id: "thread-mini".to_owned(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        mounted
+            .error(cx)
+            .is_some_and(|error| error.contains("it changed since it was shown"))
+    );
+    assert!(hub.seen().is_empty());
+    assert_eq!(panel_annotations(cx, &mounted).len(), 4);
+}
+
+/// A new-thread draft's pins offer no Move to…: the draft has no thread Orbit could name.
+#[gpui_kit::test]
+fn annotation_queue_a_draft_pin_offers_no_move(cx: &mut TestAppContext) {
+    let (mounted, _seen, hub, _) = mount_managed(cx, true);
+    let tab = open_draft_browser(cx, &mounted);
+    let draft = mounted
+        .app
+        .read_with(cx, |app, _| app.open_draft_id_for_test())
+        .expect("a draft is open");
+    let pin = AnnotationRecord {
+        revision: JsNumber(3.0),
+        ..draft_pin("42", &draft)
+    };
+    show_pins(cx, &mounted, vec![pin]);
+    assert_eq!(panel_annotations(cx, &mounted), ["42"]);
+    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+    assert!(finds(cx, &mounted, "ann-row-42".to_owned()));
+    assert!(!finds(cx, &mounted, "ann-move-42".to_owned()));
+
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::Reassign {
+                id: "42".to_owned(),
+                expected_revision: 3,
+                to_environment_id: "desc-mini".to_owned(),
+                to_thread_id: "thread-mini".to_owned(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        mounted
+            .error(cx)
+            .is_some_and(|error| error.contains("send this thread's first message"))
+    );
+    assert!(hub.seen().is_empty());
+}

@@ -596,6 +596,22 @@ impl ConnApp {
             .and_then(|config| config.environment_id())
     }
 
+    /// The server config a linked environment reported, once loaded.
+    pub(super) fn linked_server_config(
+        &self,
+        environment_id: &str,
+    ) -> Option<&conn_state::providers::ServerConfigState> {
+        self.linked.configs.get(environment_id).map(AsRef::as_ref)
+    }
+
+    /// The name a linked environment shows under, else its Orbit target id.
+    pub(super) fn linked_environment_label(&self, environment_id: &str) -> String {
+        self.linked
+            .origins()
+            .label(environment_id)
+            .map_or_else(|| environment_id.to_owned(), str::to_owned)
+    }
+
     /// The linked environment whose server reported `id` as its own, in its live or saved shell.
     pub(super) fn saved_environment_by_server_id(&self, id: &str) -> Option<String> {
         self.linked

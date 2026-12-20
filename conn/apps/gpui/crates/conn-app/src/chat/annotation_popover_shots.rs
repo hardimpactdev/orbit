@@ -96,6 +96,7 @@ fn render_annotation_popover_claim_screenshots() {
                         "Pinned active thread".to_owned(),
                     )]),
                     true,
+                    Default::default(),
                     cx,
                 );
             });
