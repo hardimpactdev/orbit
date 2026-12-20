@@ -1097,7 +1097,7 @@ async fn provision(
         Owner::Claimed(attempt) => Some(attempt.clone()),
         Owner::Unclaimed | Owner::Released => None,
     };
-    let (project, binding, target, attempt) = tasks::transaction(async {
+    let (task, binding, target, attempt) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id)).await?;
@@ -1140,9 +1140,10 @@ async fn provision(
         if requested && binding.instance_id.is_none() {
             store::request_start(id, Utc::now()).await?;
         }
-        Ok((task.project_id, binding, target, attempt))
+        Ok((task, binding, target, attempt))
     })
     .await?;
+    let project = task.project_id;
     *owner = Owner::Claimed(attempt.clone());
     let runner = target.runner().cloned();
     // A start without a policy keeps the one its waiting start stored.
@@ -1178,6 +1179,19 @@ async fn provision(
             "The provisioned task Instance is no longer active.",
         ));
     }
+    // A copy an interrupted or superseded attempt already made under the reserved name is recovered, not cloned again.
+    let reserved = probe(&**host, &task, &binding, &target).await?;
+    if let Reserved::Active(instance) = reserved {
+        fenced(id, &attempt, async {
+            if store::clear_wait(id).await? {
+                tasks::publish(tasks::UPDATED, id).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        admitted.signal();
+        return ready(host, id, instance, &start, policy, &required, attempt).await;
+    }
     let name = binding.name;
     // A macOS runner holds one of its host's VM slots from here until its VM is gone, or waits in the host's queue.
     if let Some(runner) = &runner
@@ -1194,7 +1208,7 @@ async fn provision(
         && trigger != Trigger::LinuxDrain
         && store::has_other_linux_queued_starts(id).await?
         // A copy a cut-off start already made holds its slot: the clone below replays it instead of queueing.
-        && !holds_slot(&**host, project, &name).await?
+        && !matches!(reserved, Reserved::Existing { holds_slot: true })
     {
         let stored = start.stored_text();
         let message = binding
@@ -1325,15 +1339,126 @@ async fn provision(
         }
         return Err(failed(finished));
     }
+    ready(host, id, instance, &start, policy, &required, attempt).await
+}
+
+/// Applies the start's policy to the task's ready copy and binds it ([`bind`]), while `attempt` still owns the start.
+async fn ready(
+    host: &Arc<dyn Host>,
+    id: i64,
+    instance: i64,
+    start: &Start,
+    policy: Option<TaskPolicy>,
+    required: &[String],
+    attempt: store::Attempt,
+) -> HostResult<Provisioned> {
     let policy = match policy {
         Some(policy) => policy,
-        None => start.policy(&required)?,
+        None => start.policy(required)?,
     };
     still_owns(id, &attempt).await?;
     policy.apply(&**host, instance).await?;
     bind(id, instance, &start.origin_text(), &attempt).await?;
     crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(instance, attempt))
+}
+
+/// A reserved copy that is not the restricted copy this task's start makes under the name: another Project's kind, an
+/// unrestricted or production Instance, another node, branch, preview or platform. The start keeps its reservation and
+/// clones nothing; an operator resolves it.
+pub(crate) const RESERVED_MISMATCH: &str = "tasks.reserved_instance_mismatch";
+
+/// A reserved copy being destroyed, or in a state the start cannot read: the start clones nothing now and a resumed
+/// start retries later, once the name is free or the copy settled.
+pub(crate) const RESERVED_UNAVAILABLE: &str = "tasks.reserved_instance_unavailable";
+
+/// What a start found under its unbound reserved name before admitting a fresh copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reserved {
+    /// No Instance has the name: the start admits and clones a new copy.
+    Absent,
+    /// The authenticated, matching active Linux copy an interrupted attempt made: the start binds it with no clone.
+    Active(i64),
+    /// A matching copy whose create is running or failed, or a macOS VM: the clone replays its existing `instance.create`
+    /// or redoes it in place, so core's runner and template identity checks run. `holds_slot` while it runs awake.
+    Existing { holds_slot: bool },
+}
+
+/// Probes the unbound reserved name with the identity checks a task instance read uses ([`wake::copy_of`]). A failed
+/// lookup fails the attempt: it never counts as proof that no copy exists. Only a Linux copy is recovered without core's
+/// clone: its node must be a Linux node and its branch and preview domain the ones its clone asked for. A macOS VM's
+/// template is checked only by core, so its copy goes through the clone's replay.
+async fn probe(
+    host: &dyn Host,
+    task: &Row,
+    binding: &store::TaskInstance,
+    target: &Target,
+) -> HostResult<Reserved> {
+    let Some(copy) = host.instance_named(task.project_id, &binding.name).await? else {
+        return Ok(Reserved::Absent);
+    };
+    let runner = target.runner();
+    if !wake::copy_of(task, binding, &copy) || runner.is_some_and(|runner| runner.node != copy.node)
+    {
+        return Err(reserved_mismatch(&binding.name));
+    }
+    let awake = copy.power == "awake";
+    match copy.status.as_str() {
+        "active" if runner.is_none() => {
+            if linux_copy(host, binding, target, &copy).await? {
+                Ok(Reserved::Active(copy.id))
+            } else {
+                Err(reserved_mismatch(&binding.name))
+            }
+        }
+        "active" | "creating" => Ok(Reserved::Existing { holds_slot: awake }),
+        "failed" => Ok(Reserved::Existing { holds_slot: false }),
+        "destroying" => Err(Refusal::new(
+            503,
+            RESERVED_UNAVAILABLE,
+            format!(
+                "The task's reserved Instance [{}] is being removed; the start clones nothing until it is gone.",
+                binding.name
+            ),
+        )),
+        _ => Err(Refusal::new(
+            503,
+            RESERVED_UNAVAILABLE,
+            format!(
+                "The task's reserved Instance [{}] is {}; the start clones nothing until it settles.",
+                binding.name, copy.status
+            ),
+        )),
+    }
+}
+
+/// Whether active copy `copy` is the restricted Linux copy a clone for `target` made under `binding`'s name: on a Linux
+/// node, on its own branch, with the private preview domain the clone asked for, if any. A failed node lookup fails.
+async fn linux_copy(
+    host: &dyn Host,
+    binding: &store::TaskInstance,
+    target: &Target,
+    copy: &orbit_extension::InstanceFacts,
+) -> HostResult<bool> {
+    let domain = target
+        .interactive_web()
+        .then(|| format!("{}.{}", binding.name, host.domain_suffix()));
+    if copy.branch.as_deref() != Some(binding.name.as_str()) || copy.domain != domain {
+        return Ok(false);
+    }
+    Ok(host
+        .node(&copy.node)
+        .await?
+        .is_some_and(|node| node.platform == "linux"))
+}
+
+fn reserved_mismatch(name: &str) -> Refusal {
+    Refusal::conflict(
+        RESERVED_MISMATCH,
+        format!(
+            "Instance [{name}] is not the restricted copy this task's start makes under its reserved name; the start clones nothing."
+        ),
+    )
 }
 
 /// Binds the ready copy to the task and saves the implementer's first turn, pending, in one transaction: a restart
@@ -1397,17 +1522,6 @@ pub(crate) async fn flag_stranded(host: &dyn Host) -> HostResult<()> {
         }
     }
     Ok(())
-}
-
-/// Whether the task's restricted copy exists, awake and `creating` or `active`, so it holds a Linux task slot.
-async fn holds_slot(host: &dyn Host, project: i64, name: &str) -> HostResult<bool> {
-    let Some(id) = host.restricted_instance(project, name).await? else {
-        return Ok(false);
-    };
-    Ok(host
-        .instance(id)
-        .await?
-        .is_some_and(|i| matches!(i.status.as_str(), "creating" | "active") && i.power == "awake"))
 }
 
 /// The private preview of an interactive Linux task's copy: only once the copy is active and its own private Route

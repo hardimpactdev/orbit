@@ -326,10 +326,30 @@ async fn tasks_a_host_at_its_own_vm_limit_requeues_at_the_original_place(app: Ap
     assert_eq!(creates(&s).len(), 1);
     assert_eq!(set_cap(&s, json!(2)).await.0, StatusCode::OK);
     created(&s, 3).await;
-    // Operations 2 and 3 are the raise's drain: the limited start (ended, requeued) and the later one.
+    // Operations 2 and 3 are the raise's drain: the limited start (ended, requeued) and the later one. The drain gives
+    // out slots oldest first, and both starts then run at once, so their create orders may go out in either order.
     provision_ended(&app, 2).await;
-    assert_eq!(creates(&s)[1].params["vm_template"]["name"], "mac-limit");
-    assert_eq!(Some(ordered(&s, 2)), reserved(&later["id"]).await);
+    let drained: Vec<_> = creates(&s)[1..]
+        .iter()
+        .map(|create| {
+            (
+                create.params["instance_name"].as_str().unwrap().to_owned(),
+                create.params["vm_template"]["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    for (task, expected) in [(&limited, "mac-limit"), (&later, "mac-base")] {
+        let name = reserved(&task["id"]).await.unwrap();
+        let sent: Vec<_> = drained
+            .iter()
+            .filter(|(sent, _)| *sent == name)
+            .map(|(_, template)| template.as_str())
+            .collect();
+        assert_eq!(sent, [expected], "{name}");
+    }
     assert_eq!(place(limited.clone()).await, original);
     queued_at(&s, &limited, 1).await;
     assert_eq!(slots().await, 1);
