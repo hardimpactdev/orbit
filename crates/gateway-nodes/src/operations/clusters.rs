@@ -96,6 +96,9 @@ struct Plan {
     cluster: Cluster,
     nodes: BTreeMap<String, Node>,
     routes: Vec<(String, String)>,
+    /// Earlier LAN addresses of members whose LAN change the Cluster has not converged on yet, by member. The Router
+    /// keeps admitting them until that member's refresh succeeds.
+    obsolete: BTreeMap<String, Vec<String>>,
 }
 
 impl Plan {
@@ -115,10 +118,16 @@ impl Plan {
             nodes.insert(name.clone(), node);
         }
         let routes = clusters::private_routes(id).await.map_err(db_error)?;
+        let obsolete = clusters::obsolete_lan_sources(id)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .collect();
         Ok(Self {
             cluster,
             nodes,
             routes,
+            obsolete,
         })
     }
 
@@ -177,13 +186,60 @@ impl Plan {
     fn router_config(&self, router: &Node) -> Result<(Config, Vec<Probe>), JobError> {
         let (proxies, probes) = self.router_sites(router)?;
         let config = Config {
-            router_sources: std::iter::once(WireGuardNetwork::configured().cidr())
-                .chain(self.nodes.values().filter_map(|n| n.lan_ip.clone()))
-                .collect(),
+            router_sources: self.router_sources(WireGuardNetwork::configured().cidr()),
             proxies,
             ..Config::default()
         };
         Ok((config, probes))
+    }
+
+    /// The clients the Router admits: the WireGuard network, the members' LAN addresses, and the obsolete LAN
+    /// addresses of members whose refresh has not finished.
+    fn router_sources(&self, wireguard: String) -> Vec<String> {
+        let mut sources: Vec<String> = std::iter::once(wireguard)
+            .chain(self.nodes.values().filter_map(|n| n.lan_ip.clone()))
+            .collect();
+        for ip in self.obsolete.values().flatten() {
+            if !sources.contains(ip) {
+                sources.push(ip.clone());
+            }
+        }
+        sources
+    }
+
+    /// The Router's upstream for a member's sites: its LAN address, else its WireGuard address, on its own HTTPS port.
+    fn upstream(&self, owner: &str) -> Result<String, JobError> {
+        let member = self.node(owner)?;
+        let host = member
+            .lan_ip
+            .as_deref()
+            .or(member.wireguard_ip.as_deref())
+            .ok_or_else(|| {
+                JobError::coded(
+                    "route.target_invalid",
+                    format_args!("Node {owner} needs a LAN or WireGuard address."),
+                )
+            })?;
+        // A member keeps its own HTTPS port, including a `caddy_https_port` override.
+        Ok(format!("{host}:{}", port(member)))
+    }
+
+    /// The Router's TLS probes of `owner`'s sites at its current upstream.
+    fn upstream_probes(&self, router: &Node, owner: &str) -> Result<Vec<Probe>, JobError> {
+        if owner == router.name || !self.routes_on(owner) {
+            return Ok(Vec::new());
+        }
+        let upstream = self.upstream(owner)?;
+        let allowed_sources = sources([router])
+            .into_iter()
+            .filter_map(|ip| ip.parse().ok())
+            .collect::<Vec<_>>();
+        Ok(self
+            .routes
+            .iter()
+            .filter(|(_, node)| node == owner)
+            .map(|(domain, _)| probe(domain, &upstream, &allowed_sources))
+            .collect())
     }
 
     /// The Router's proxies to member upstreams and the TLS probes that must pass before clients depend on it.
@@ -197,19 +253,7 @@ impl Plan {
             .collect::<Vec<_>>();
         for (domain, owner) in &self.routes {
             if owner != &router.name {
-                let member = self.node(owner)?;
-                let host = member
-                    .lan_ip
-                    .as_deref()
-                    .or(member.wireguard_ip.as_deref())
-                    .ok_or_else(|| {
-                        JobError::coded(
-                            "route.target_invalid",
-                            format_args!("Node {owner} needs a LAN or WireGuard address."),
-                        )
-                    })?;
-                // A member keeps its own HTTPS port, including a `caddy_https_port` override.
-                let upstream = format!("{host}:{}", port(member));
+                let upstream = self.upstream(owner)?;
                 proxies.push(Proxy {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
@@ -424,6 +468,70 @@ pub async fn refresh_routes(
             vpn::cluster_dns_switch(state, &plan.dns(router)?).await?;
         }
         Ok(())
+    })
+    .await
+}
+
+/// Converges an active Router Cluster on a member's committed LAN address while the Cluster stays active. The
+/// caller holds the Cluster through [`RouteChanges`] and the member's record lists the change
+/// ([`clusters::record_lan_refresh`]).
+///
+/// The Router takes the new upstream and admits the new address as a source, still admitting every obsolete one, and
+/// must reach the member's sites there over TLS. Then the Cluster's private DNS answer is stored and published when
+/// the member joined or left its LAN members. Only then does the Router drop the member's obsolete addresses and the
+/// refresh end. The other members' sites keep their upstreams throughout. A failure leaves the change listed, so the
+/// same `node:update` retries it.
+pub async fn refresh_member_lan(state: &AppState, id: i64, member: &str) -> JobResult {
+    cancel::settling(async {
+        let pending = clusters::lan_refresh(member).await.map_err(db_error)?;
+        let mut plan = Plan::load(id).await?;
+        let router_name = plan
+            .cluster
+            .active_router()
+            .ok_or_else(|| {
+                JobError::coded(
+                    "cluster.router_change_required",
+                    "The Cluster has no active Router.",
+                )
+            })?
+            .to_owned();
+        if router_name == member {
+            return Err(JobError::coded(
+                "cluster.router_change_required",
+                "The active Router's address changes only through a Router change.",
+            ));
+        }
+        let router = plan.node(&router_name)?.clone();
+        let (staged, _) = plan.router_config(&router)?;
+        configure(state, id, &router_name, Some(staged)).await?;
+        let probes = plan.upstream_probes(&router, member)?;
+        probe_router(state, &router_name, &probes).await?;
+        let answer = plan.uses_dns().then(|| plan.dns(&router)).transpose()?;
+        let dns = match answer {
+            Some(answer)
+                if pending.as_ref().is_some_and(|p| p.dns_pending)
+                    || previous_answer(id).await?.as_ref() != Some(&answer) =>
+            {
+                vpn::cluster_dns_switch(state, &answer).await?
+            }
+            _ => Value::Null,
+        };
+        // The obsolete sources go last, after the Router and DNS converged on the new address.
+        let removed = plan.obsolete.remove(member).unwrap_or_default();
+        if !removed.is_empty() {
+            let (config, _) = plan.router_config(&router)?;
+            configure(state, id, &router_name, Some(config)).await?;
+        }
+        clusters::finish_lan_refresh(member)
+            .await
+            .map_err(db_error)?;
+        Ok(json!({
+            "cluster_id": id,
+            "router": router_name,
+            "probed": probes.len(),
+            "dns": dns,
+            "removed_sources": removed,
+        }))
     })
     .await
 }
@@ -1505,6 +1613,7 @@ mod tests {
                 .iter()
                 .map(|(domain, owner)| ((*domain).into(), (*owner).into()))
                 .collect(),
+            obsolete: BTreeMap::new(),
         }
     }
 
@@ -1577,6 +1686,63 @@ mod tests {
         );
         assert!(probes[1].allowed_sources.is_empty());
         assert_eq!(proxies[0].upstream, "10.44.0.12:8445");
+    }
+
+    #[test]
+    fn a_member_lan_change_stages_beside_its_obsolete_sources_and_probes_only_its_upstream() {
+        let router = node("router", Some("10.44.0.10"), Some("192.168.6.10"), None);
+        let mut p = plan(
+            vec![
+                router.clone(),
+                node("studio", Some("10.44.0.11"), Some("192.168.6.50"), None),
+                node(
+                    "other",
+                    Some("10.44.0.12"),
+                    Some("192.168.6.12"),
+                    Some(8443),
+                ),
+            ],
+            &[("studio.test", "studio"), ("other.test", "other")],
+        );
+        p.obsolete
+            .insert("studio".into(), vec!["192.168.1.129".into()]);
+        let wireguard = || "10.44.0.0/24".to_owned();
+        assert_eq!(
+            p.router_sources(wireguard()),
+            [
+                "10.44.0.0/24",
+                "192.168.6.12",
+                "192.168.6.10",
+                "192.168.6.50",
+                "192.168.1.129"
+            ]
+        );
+        let (proxies, _) = p.router_sites(&router).unwrap();
+        let upstreams: Vec<_> = proxies
+            .iter()
+            .map(|proxy| (proxy.domain.as_str(), proxy.upstream.as_str()))
+            .collect();
+        assert_eq!(
+            upstreams,
+            [
+                ("studio.test", "192.168.6.50:443"),
+                ("other.test", "192.168.6.12:8443")
+            ]
+        );
+        let probes = p.upstream_probes(&router, "studio").unwrap();
+        assert_eq!(addresses(&probes, "studio.test"), ["192.168.6.50:443"]);
+        assert_eq!(probes.len(), 1);
+        assert!(p.upstream_probes(&router, "router").unwrap().is_empty());
+        // The obsolete address goes once the member's refresh converged.
+        p.obsolete.remove("studio");
+        assert!(
+            !p.router_sources(wireguard())
+                .contains(&"192.168.1.129".into())
+        );
+        // A cleared owner falls back to its WireGuard address.
+        p.nodes.get_mut("studio").unwrap().lan_ip = None;
+        let probes = p.upstream_probes(&router, "studio").unwrap();
+        assert_eq!(addresses(&probes, "studio.test"), ["10.44.0.11:443"]);
     }
 
     #[test]
