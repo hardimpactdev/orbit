@@ -54,6 +54,8 @@ const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// The stream size Fit asks for, in pixels: a 1440×900 pt display at 2×.
 pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
+/// Target frame rate Commander requests from the screen helper.
+pub(super) const TARGET_FPS: u32 = 60;
 /// The display widths Dynamic asks for, in points (the helper clamps to the same range).
 pub(super) const DYNAMIC_WIDTH: std::ops::RangeInclusive<u32> = 480..=1920;
 /// The display heights Dynamic asks for, in points.
@@ -117,7 +119,7 @@ pub(super) fn configure_message(
         return Some(ScreenClientMessage::Configure {
             max_width: Some(FIT_RETINA_SIZE.0),
             max_height: Some(FIT_RETINA_SIZE.1),
-            fps: None,
+            fps: Some(TARGET_FPS),
             mode: None,
             logical_width: None,
             logical_height: None,
@@ -129,7 +131,7 @@ pub(super) fn configure_message(
             Some(ScreenClientMessage::Configure {
                 max_width: Some(width * 2),
                 max_height: Some(height * 2),
-                fps: None,
+                fps: Some(TARGET_FPS),
                 mode: Some(ScreenDisplayMode::Dynamic),
                 logical_width: Some(width),
                 logical_height: Some(height),
@@ -138,7 +140,7 @@ pub(super) fn configure_message(
         VmDisplayMode::Fit => Some(ScreenClientMessage::Configure {
             max_width: Some(FIT_RETINA_SIZE.0),
             max_height: Some(FIT_RETINA_SIZE.1),
-            fps: None,
+            fps: Some(TARGET_FPS),
             mode: Some(ScreenDisplayMode::Fixed),
             logical_width: None,
             logical_height: None,
@@ -1213,12 +1215,12 @@ mod tests {
             Some(ScreenClientMessage::Configure {
                 max_width: Some(2560),
                 max_height: Some(1520),
-                fps: None,
+                fps: Some(60),
                 mode: Some(ScreenDisplayMode::Dynamic),
                 logical_width: Some(1280),
                 logical_height: Some(760),
             }),
-            "Dynamic asks for the viewport at 2x"
+            "Dynamic asks for the viewport at 2x and 60 fps"
         );
         assert_eq!(
             configure_message(VmDisplayMode::Dynamic, None, true),
@@ -1231,17 +1233,18 @@ mod tests {
                 Some(ScreenClientMessage::Configure {
                     max_width: Some(2880),
                     max_height: Some(1800),
+                    fps: Some(60),
                     mode: Some(ScreenDisplayMode::Fixed),
                     logical_width: None,
                     ..
                 })
             ),
-            "Fit asks for the fixed display at 2x"
+            "Fit asks for the fixed display at 2x and 60 fps"
         );
         let encoding_only = Some(ScreenClientMessage::Configure {
             max_width: Some(2880),
             max_height: Some(1800),
-            fps: None,
+            fps: Some(60),
             mode: None,
             logical_width: None,
             logical_height: None,

@@ -279,6 +279,10 @@ pub enum ScreenServerMessage {
         /// [`ScreenDisplayMode::Fixed`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<ScreenDisplayMode>,
+        /// Whether this epoch's encoder uses hardware acceleration, read back from VideoToolbox.
+        /// Absent from helpers that predate it or when no encoder is running.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hardware_encoder: Option<bool>,
     },
     /// The Mac's clipboard text, in answer to `get_clipboard`.
     Clipboard {
@@ -529,6 +533,7 @@ mod tests {
                 encoded_height: 900,
                 scale: 2.0,
                 mode: None,
+                hardware_encoder: None,
             },
             ScreenServerMessage::Config {
                 epoch: 3,
@@ -539,6 +544,7 @@ mod tests {
                 encoded_height: 2200,
                 scale: 2.0,
                 mode: Some(ScreenDisplayMode::Dynamic),
+                hardware_encoder: Some(true),
             },
             ScreenServerMessage::Clipboard { text: "c".into() },
             ScreenServerMessage::ClipboardAck,
@@ -602,8 +608,15 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(old_config, ScreenServerMessage::Config { mode: None, .. }),
-            "a v1 config has no mode: {old_config:?}"
+            matches!(
+                old_config,
+                ScreenServerMessage::Config {
+                    mode: None,
+                    hardware_encoder: None,
+                    ..
+                }
+            ),
+            "a v1 config has no mode or hardware_encoder: {old_config:?}"
         );
         assert_eq!(
             ScreenDisplayMode::default(),

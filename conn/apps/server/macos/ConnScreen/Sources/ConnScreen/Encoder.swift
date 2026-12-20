@@ -10,16 +10,26 @@ struct EncodedFrame {
     let isKeyFrame: Bool
     /// The stream's format, which holds the SPS and PPS.
     let format: CMFormatDescription?
+    /// Wall-clock time from `VTCompressionSessionEncodeFrame` until the output callback ran.
+    let encodeNanos: UInt64
 }
 
 /// The C callback VideoToolbox calls with each encoded frame. `refcon` is the encoder.
-private let encoderOutputCallback: VTCompressionOutputCallback = { refcon, _, status, flags, sampleBuffer in
+private let encoderOutputCallback: VTCompressionOutputCallback = { refcon, sourceFrameRefcon, status, flags, sampleBuffer in
     guard let refcon else { return }
+    let finished = DispatchTime.now().uptimeNanoseconds
+    let encodeNanos: UInt64
+    if let sourceFrameRefcon {
+        let started = UInt64(UInt(bitPattern: sourceFrameRefcon))
+        encodeNanos = finished >= started ? finished &- started : 0
+    } else {
+        encodeNanos = 0
+    }
     let encoder = Unmanaged<H264Encoder>.fromOpaque(refcon).takeUnretainedValue()
-    encoder.deliver(status: status, flags: flags, sampleBuffer: sampleBuffer)
+    encoder.deliver(status: status, flags: flags, sampleBuffer: sampleBuffer, encodeNanos: encodeNanos)
 }
 
-/// A real-time H.264 VTCompressionSession for one stream size.
+/// An H.264 VTCompressionSession for one stream size.
 ///
 /// `output` runs on a VideoToolbox thread. Call `invalidate()` before dropping the encoder:
 /// the session holds a reference to it until then.
@@ -30,9 +40,13 @@ final class H264Encoder: @unchecked Sendable {
         case failed(OSStatus)
     }
 
+    /// Target average bit rate for screen content (20 Mbit/s); text and UI typically emit 7–11 Mbit/s.
+    static let targetBitRate = 20_000_000
+
     let width: Int
     let height: Int
     let fps: Int
+    private(set) var usingHardwareAcceleration = false
     private let output: (Output) -> Void
     private var session: VTCompressionSession?
     private var retainedSelf: Unmanaged<H264Encoder>?
@@ -42,12 +56,6 @@ final class H264Encoder: @unchecked Sendable {
         self.height = height
         self.fps = fps
         self.output = output
-    }
-
-    /// A bit rate for screen content: about 0.1 bits per pixel per frame, 1 to 24 Mbit/s.
-    static func averageBitRate(width: Int, height: Int, fps: Int) -> Int {
-        let bits = Double(width) * Double(height) * Double(fps) * 0.1
-        return Int(min(max(bits, 1_000_000), 24_000_000))
     }
 
     /// Creates and prepares the session.
@@ -76,12 +84,14 @@ final class H264Encoder: @unchecked Sendable {
         session = created
         retainedSelf = refcon
 
-        let bitRate = Self.averageBitRate(width: width, height: height, fps: fps)
-        set(created, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+        set(created, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse)
         set(created, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         set(created, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
-        set(created, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 60))
-        set(created, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitRate))
+        // `0` lets Apple's AVE H.264 encoder pick its default GOP (~30 frames). Use `Int32.max`
+        // with no duration cap so keyframes occur only on stream start, reconfigure, and recovery.
+        set(created, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max))
+        set(created, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 0))
+        set(created, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: Self.targetBitRate))
         set(created, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         // The stream's colour, as capture produces it: BT.601 coefficients over sRGB (BT.709)
         // primaries and transfer. Full range follows the `420f` input.
@@ -93,6 +103,21 @@ final class H264Encoder: @unchecked Sendable {
             invalidate()
             return prepared
         }
+        var hwRaw: Unmanaged<AnyObject>?
+        let hwStatus = withUnsafeMutablePointer(to: &hwRaw) { ptr in
+            VTSessionCopyProperty(
+                created,
+                key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                allocator: kCFAllocatorDefault,
+                valueOut: UnsafeMutableRawPointer(ptr)
+            )
+        }
+        if hwStatus == noErr, let flag = hwRaw?.takeRetainedValue() as? Bool {
+            usingHardwareAcceleration = flag
+        } else {
+            usingHardwareAcceleration = false
+            connLog("could not read UsingHardwareAcceleratedVideoEncoder (OSStatus \(hwStatus))")
+        }
         return noErr
     }
 
@@ -102,13 +127,15 @@ final class H264Encoder: @unchecked Sendable {
         let properties: CFDictionary? = forceKeyFrame
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
             : nil
+        let started = DispatchTime.now().uptimeNanoseconds
+        let frameRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: started | 1))
         return VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
             frameProperties: properties,
-            sourceFrameRefcon: nil,
+            sourceFrameRefcon: frameRefcon,
             infoFlagsOut: nil
         )
     }
@@ -124,7 +151,12 @@ final class H264Encoder: @unchecked Sendable {
         retainedSelf = nil
     }
 
-    fileprivate func deliver(status: OSStatus, flags: VTEncodeInfoFlags, sampleBuffer: CMSampleBuffer?) {
+    fileprivate func deliver(
+        status: OSStatus,
+        flags: VTEncodeInfoFlags,
+        sampleBuffer: CMSampleBuffer?,
+        encodeNanos: UInt64
+    ) {
         guard status == noErr else {
             output(.failed(status))
             return
@@ -162,7 +194,8 @@ final class H264Encoder: @unchecked Sendable {
         output(.frame(EncodedFrame(
             frame: frame,
             isKeyFrame: isKeyFrame,
-            format: CMSampleBufferGetFormatDescription(sampleBuffer)
+            format: CMSampleBufferGetFormatDescription(sampleBuffer),
+            encodeNanos: encodeNanos
         )))
     }
 

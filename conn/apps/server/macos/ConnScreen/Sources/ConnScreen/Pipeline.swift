@@ -12,6 +12,114 @@ protocol VideoSink: AnyObject {
     func pipelineDisplayWillChange()
 }
 
+/// Keeps at most one frame in flight in the encoder. While a frame is in flight,
+/// only the newest captured frame is kept pending and any older pending frame is dropped.
+struct FrameGuard<Frame> {
+    private(set) var inFlight = false
+    private var pending: Frame?
+
+    var hasPending: Bool { pending != nil }
+
+    enum Action {
+        case encodeNow(Frame)
+        case queued(droppedPrevious: Bool)
+    }
+
+    mutating func submit(_ frame: Frame) -> Action {
+        if !inFlight {
+            inFlight = true
+            return .encodeNow(frame)
+        }
+        let dropped = pending != nil
+        pending = frame
+        return .queued(droppedPrevious: dropped)
+    }
+
+    /// Encodes `frame` immediately when idle, or queues it if nothing is pending yet.
+    mutating func enqueueIfIdle(_ frame: Frame) -> Frame? {
+        if !inFlight {
+            inFlight = true
+            return frame
+        }
+        if pending == nil {
+            pending = frame
+        }
+        return nil
+    }
+
+    /// Finishes the in-flight frame and returns the pending frame to encode next, if any.
+    mutating func finish() -> Frame? {
+        if let next = pending {
+            pending = nil
+            inFlight = true
+            return next
+        }
+        inFlight = false
+        return nil
+    }
+
+    mutating func cancelInFlight() {
+        inFlight = false
+    }
+
+    mutating func reset() {
+        inFlight = false
+        pending = nil
+    }
+}
+
+/// Per-second stream metrics logged to stderr (`factory-portal.log`).
+struct StreamMetrics {
+    private(set) var framesOut = 0
+    private(set) var encodeMs: [Double] = []
+    private(set) var guardDropped = 0
+    private(set) var keyframesSent = 0
+    private(set) var outputBytes = 0
+    private var windowStartNanos: UInt64
+
+    init(startNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        self.windowStartNanos = startNanos
+    }
+
+    mutating func recordFrame(payloadBytes: Int, encodeNanos: UInt64, isKeyFrame: Bool) {
+        framesOut += 1
+        encodeMs.append(Double(encodeNanos) / 1_000_000.0)
+        if isKeyFrame { keyframesSent += 1 }
+        outputBytes += payloadBytes
+    }
+
+    mutating func recordGuardDrop() {
+        guardDropped += 1
+    }
+
+    mutating func flushSummary(nowNanos: UInt64, hardwareEncoder: Bool) -> String {
+        let elapsedSeconds = max(Double(nowNanos &- windowStartNanos) / 1_000_000_000.0, 1e-6)
+        let fps = Double(framesOut) / elapsedSeconds
+        let mbps = Double(outputBytes) * 8.0 / (elapsedSeconds * 1_000_000.0)
+        let sorted = encodeMs.sorted()
+        let p50 = Self.percentile(sorted, 0.50)
+        let p95 = Self.percentile(sorted, 0.95)
+        let line = String(
+            format: "stats: fps=%.1f encode_p50_ms=%.1f encode_p95_ms=%.1f dropped=%d keyframes=%d mbps=%.2f hw=%@",
+            fps, p50, p95, guardDropped, keyframesSent, mbps, hardwareEncoder ? "true" : "false"
+        )
+        framesOut = 0
+        encodeMs.removeAll(keepingCapacity: true)
+        guardDropped = 0
+        keyframesSent = 0
+        outputBytes = 0
+        windowStartNanos = nowNanos
+        return line
+    }
+
+    static func percentile(_ sorted: [Double], _ q: Double) -> Double {
+        guard !sorted.isEmpty else { return 0.0 }
+        let rank = Int(ceil(Double(sorted.count) * q)) - 1
+        let index = min(sorted.count - 1, max(0, rank))
+        return sorted[index]
+    }
+}
+
 /// Captures a display and encodes it, for one session.
 ///
 /// Everything runs on `queue`, which is also the SCStream's sample queue. Each configuration
@@ -74,6 +182,9 @@ final class VideoPipeline: @unchecked Sendable {
     private var captureUpdating = false
     /// The newest complete frame, re-encoded on a keyframe request when the screen is idle.
     private var latest: CVPixelBuffer?
+    private var frameGuard = FrameGuard<CVPixelBuffer>()
+    private var metrics = StreamMetrics()
+    private var statsTimer: DispatchSourceTimer?
     private var lastPTS = CMTime.invalid
     private var forceKeyFrame = false
     private var awaitingKeyFrame = true
@@ -93,6 +204,9 @@ final class VideoPipeline: @unchecked Sendable {
         guard !active else { return }
         active = true
         self.captureAllowed = captureAllowed
+        if captureAllowed {
+            startStatsTimer()
+        }
         VirtualDisplayController.shared.whenIdle { [weak self] in
             guard let self else { return }
             self.queue.async {
@@ -137,7 +251,9 @@ final class VideoPipeline: @unchecked Sendable {
         }
         lastForcedKeyFrame = now
         forceKeyFrame = true
-        if let latest { encode(latest) }
+        if let latest, let frame = frameGuard.enqueueIfIdle(latest) {
+            encodeNow(frame)
+        }
     }
 
     /// Stops capture, drops the encoder and releases the virtual display, so an idle helper
@@ -146,7 +262,9 @@ final class VideoPipeline: @unchecked Sendable {
         guard active else { return }
         active = false
         restartGeneration += 1
+        stopStatsTimer()
         stopCapture()
+        frameGuard.reset()
         encoder?.invalidate()
         encoder = nil
         latest = nil
@@ -179,6 +297,7 @@ final class VideoPipeline: @unchecked Sendable {
         // The old display's pixels must never be re-encoded under the new display's epoch,
         // even when both have the same encoded size.
         latest = nil
+        frameGuard.reset()
         // Input aimed at the old layout must not land on the new one: release what is held
         // and refuse more until the new `config` is out.
         acceptsInput = false
@@ -258,7 +377,8 @@ final class VideoPipeline: @unchecked Sendable {
             encodedWidth: UInt32(clamping: encodedWidth),
             encodedHeight: UInt32(clamping: encodedHeight),
             scale: display.scale,
-            mode: displayApplied.mode
+            mode: displayApplied.mode,
+            hardwareEncoder: encoder?.usingHardwareAcceleration
         )
     }
 
@@ -280,6 +400,7 @@ final class VideoPipeline: @unchecked Sendable {
         epoch += 1
         let epochNow = epoch
 
+        frameGuard.reset()
         encoder?.invalidate()
         encoder = nil
         var encoderFailed = false
@@ -302,13 +423,16 @@ final class VideoPipeline: @unchecked Sendable {
         forceKeyFrame = true
         awaitingKeyFrame = true
         if let config = currentConfig {
+            let hw = config.hardwareEncoder.map { " hw=\($0)" } ?? ""
             connLog("epoch \(epochNow): \(displayApplied.mode.rawValue) display \(display.id) "
-                + "\(display.logicalWidth)x\(display.logicalHeight) pt, encoded \(encodedWidth)x\(encodedHeight) at \(request.fps) fps")
+                + "\(display.logicalWidth)x\(display.logicalHeight) pt, encoded \(encodedWidth)x\(encodedHeight) at \(request.fps) fps\(hw)")
             sink?.pipelineSend(.config(config))
             // Input for this epoch maps to this display; during a change it waits for the next.
             acceptsInput = !displayBusy
         }
-        if let latest { encode(latest) }
+        if let latest, let frame = frameGuard.enqueueIfIdle(latest) {
+            encodeNow(frame)
+        }
         if encoderFailed { releaseVirtualDisplayAfterFailure() }
     }
 
@@ -446,15 +570,25 @@ final class VideoPipeline: @unchecked Sendable {
             return
         }
         latest = pixelBuffer
-        encode(pixelBuffer)
+        switch frameGuard.submit(pixelBuffer) {
+        case let .encodeNow(frame):
+            encodeNow(frame)
+        case let .queued(droppedPrevious):
+            if droppedPrevious {
+                metrics.recordGuardDrop()
+            }
+        }
     }
 
     // MARK: Encoding
 
     /// Encodes a frame, as an IDR when one is due. Timestamps come from the host clock and
     /// always increase, so a re-encoded frame gets a fresh one.
-    private func encode(_ pixelBuffer: CVPixelBuffer) {
-        guard let encoder else { return }
+    private func encodeNow(_ pixelBuffer: CVPixelBuffer) {
+        guard let encoder else {
+            frameGuard.cancelInFlight()
+            return
+        }
         var pts = CMClockGetTime(CMClockGetHostTimeClock())
         if lastPTS.isValid && CMTimeCompare(pts, lastPTS) <= 0 {
             pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 1000))
@@ -465,12 +599,18 @@ final class VideoPipeline: @unchecked Sendable {
         if status == noErr {
             if force { forceKeyFrame = false }
         } else {
+            frameGuard.cancelInFlight()
             noteEncodeFailure(status)
         }
     }
 
     private func encoded(_ output: H264Encoder.Output, epoch frameEpoch: UInt64) {
         guard active, frameEpoch == epoch else { return }
+        defer {
+            if active, frameEpoch == epoch, !displayBusy, let next = frameGuard.finish() {
+                encodeNow(next)
+            }
+        }
         switch output {
         case let .failed(status):
             noteEncodeFailure(status)
@@ -478,6 +618,7 @@ final class VideoPipeline: @unchecked Sendable {
         case .dropped:
             if awaitingKeyFrame { forceKeyFrame = true }
         case let .frame(frame):
+            let payloadBytes = max(0, frame.frame.count - ScreenProtocol.lengthPrefixBytes - 1)
             if frame.isKeyFrame {
                 guard let format = frame.format, let record = AvcConfig.record(from: format) else {
                     noteEncodeFailure(nil)
@@ -490,6 +631,7 @@ final class VideoPipeline: @unchecked Sendable {
                 sink?.pipelineSend(.avcConfig, frame: avcFrame)
                 awaitingKeyFrame = false
                 encodeFailures = 0
+                metrics.recordFrame(payloadBytes: payloadBytes, encodeNanos: frame.encodeNanos, isKeyFrame: true)
                 sink?.pipelineSend(.keyFrame, frame: frame.frame)
             } else {
                 guard !awaitingKeyFrame else {
@@ -497,9 +639,29 @@ final class VideoPipeline: @unchecked Sendable {
                     return
                 }
                 encodeFailures = 0
+                metrics.recordFrame(payloadBytes: payloadBytes, encodeNanos: frame.encodeNanos, isKeyFrame: false)
                 sink?.pipelineSend(.deltaFrame, frame: frame.frame)
             }
         }
+    }
+
+    private func startStatsTimer() {
+        stopStatsTimer()
+        metrics = StreamMetrics()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.active, let encoder = self.encoder else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            connLog(self.metrics.flushSummary(nowNanos: now, hardwareEncoder: encoder.usingHardwareAcceleration))
+        }
+        timer.resume()
+        statsTimer = timer
+    }
+
+    private func stopStatsTimer() {
+        statsTimer?.cancel()
+        statsTimer = nil
     }
 
     /// Logs and reports the first few failures in a row, not every frame's. Failures that go
