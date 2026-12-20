@@ -5,6 +5,7 @@ pub(crate) mod agent_assets;
 pub(crate) mod app_delivery;
 pub(crate) mod automation;
 pub(crate) mod backup;
+mod broker_config;
 mod install;
 pub(crate) mod macos_signing;
 pub(crate) mod polar;
@@ -240,6 +241,7 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         target: rec.sha.clone(),
         snapshot,
         restore_from: rec.restore_from.clone(),
+        rollback: rec.trigger == records::Trigger::Rollback,
         database: settings.database.canonicalize()?,
         health_url: settings.health_url.clone(),
     };
