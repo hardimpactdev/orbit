@@ -1,0 +1,470 @@
+//! `blocked_by`: its validation, the change of only `blocked_by` in `todo`, the blocked wait with no Instance, slot or
+//! queue place, the release after a blocker's end, and the starting commit check.
+
+use std::sync::{Arc, atomic::Ordering};
+
+use chrono::Utc;
+use laravel::Application;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::workflow::wake_tests::{BASE, Fake, HEAD, app, fake};
+
+const READY: &str = "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes.";
+
+fn command() -> Value {
+    json!([{"id": "tests", "type": "command", "description": "Tests pass.", "command": "cargo test"}])
+}
+
+async fn project(id: i64) {
+    sql("INSERT OR IGNORE INTO projects (id, name, slug, code, source_access) VALUES (?1, 'p', ?2, ?2, 'github_app')")
+        .unwrap()
+        .bind(id)
+        .bind(format!("P{id}"))
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// A ready, approved `backlog` task of Project `project`.
+async fn backlog(project_id: i64) -> i64 {
+    project(project_id).await;
+    let created = tasks::create(
+        None,
+        &json!({"project_id": project_id, "title": "Work", "brief": READY, "deliverables": command()}),
+    )
+    .await
+    .unwrap();
+    let id = created["id"].as_i64().unwrap();
+    crate::brief_review::approve_for_test(id).await;
+    id
+}
+
+/// A `todo` task of Project 1 that waits for `blockers`, moved to `todo` as `task:update` moves it.
+async fn todo(blockers: &[i64]) -> i64 {
+    let id = backlog(1).await;
+    tasks::update(id, &json!({"blocked_by": blockers, "status": "todo"}))
+        .await
+        .unwrap();
+    id
+}
+
+async fn end(id: i64, status: TaskStatus) {
+    tasks::transaction(async { Ok(store::end(id, status, Utc::now()).await?) })
+        .await
+        .unwrap();
+}
+
+async fn merge_commit(id: i64, sha: &str) {
+    sql("UPDATE tasks SET merge_commit_sha = ?2, merged_at = ?3 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .bind(sha)
+        .bind(store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// Waits for every start spawned so far and every `tasks.provision` Operation they began.
+async fn settled(fake: &Arc<Fake>) {
+    crate::lifecycle::starts_settled().await;
+    for (id, _, _) in fake.operation_inputs() {
+        fake.settle(id).await;
+    }
+    crate::lifecycle::starts_settled().await;
+}
+
+fn host(fake: &Arc<Fake>) -> Arc<dyn Host> {
+    fake.host()
+}
+
+fn code(refusal: &Refusal) -> &str {
+    refusal.code
+}
+
+fn fields(refusal: &Refusal) -> Vec<String> {
+    refusal.details.as_ref().unwrap()["fields"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect()
+}
+
+#[laravel::test(app = app)]
+async fn blocked_by_refuses_self_subtasks_unknown_duplicates_and_cycles(_app: Application) {
+    let a = backlog(1).await;
+    let b = backlog(2).await;
+    let c = backlog(1).await;
+    let parent = tasks::create(
+        None,
+        &json!({"project_id": 1, "title": "Split", "brief": READY}),
+    )
+    .await
+    .unwrap()["id"]
+        .clone();
+    let subtask = tasks::create(
+        None,
+        &json!({"parent_id": parent, "title": "Part", "brief": "**Slice:** x"}),
+    )
+    .await
+    .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    for (body, field) in [
+        (json!({"blocked_by": [a]}), "blocked_by.0"),
+        (json!({"blocked_by": [b, subtask]}), "blocked_by.1"),
+        (json!({"blocked_by": [999_999]}), "blocked_by.0"),
+        (json!({"blocked_by": [b, b]}), "blocked_by.1"),
+        (json!({"blocked_by": [0]}), "blocked_by.0"),
+        (json!({"blocked_by": "x"}), "blocked_by"),
+    ] {
+        let refused = tasks::update(a, &body).await.unwrap_err();
+        assert_eq!(code(&refused), "validation_failed", "{body}");
+        assert_eq!(fields(&refused), [field], "{body}");
+    }
+    // A subtask waits for nothing itself.
+    let refused = tasks::update(subtask, &json!({"blocked_by": [b]}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "validation_failed");
+    // A task of another Project is a valid blocker; direct and indirect cycles are refused.
+    tasks::update(a, &json!({"blocked_by": [b]})).await.unwrap();
+    let refused = tasks::update(b, &json!({"blocked_by": [a]}))
+        .await
+        .unwrap_err();
+    assert_eq!(fields(&refused), ["blocked_by.0"]);
+    tasks::update(c, &json!({"blocked_by": [a]})).await.unwrap();
+    let refused = tasks::update(b, &json!({"blocked_by": [c]}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "validation_failed");
+    // A create checks the same rules, and the shown list carries each blocker's status.
+    let refused = tasks::create(
+        None,
+        &json!({"project_id": 1, "title": "W", "brief": READY, "blocked_by": [subtask]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(fields(&refused), ["blocked_by.0"]);
+    let created = tasks::create(
+        None,
+        &json!({"project_id": 1, "title": "W", "brief": READY, "blocked_by": [b, a]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        created["blocked_by"],
+        json!([
+            {"id": b, "project_id": 2, "status": "backlog"},
+            {"id": a, "project_id": 1, "status": "backlog"},
+        ])
+    );
+    // An empty list clears it.
+    let cleared = tasks::update(a, &json!({"blocked_by": []})).await.unwrap();
+    assert_eq!(cleared["blocked_by"], json!([]));
+}
+
+#[laravel::test(app = app)]
+async fn a_blocked_todo_task_waits_with_no_instance_slot_or_queue_place(_app: Application) {
+    let fake = fake("awake").await;
+    let blocker = backlog(2).await;
+    let id = todo(&[blocker]).await;
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0);
+    let binding = store::task_instance(id).await.unwrap().unwrap();
+    assert!(binding.requested);
+    assert_eq!(binding.instance_id, None);
+    assert_eq!(binding.host, None);
+    assert!(!binding.slot_held);
+    assert_eq!(binding.waiting.unwrap().code, BLOCKED);
+    assert_eq!(store::position(id).await.unwrap(), None);
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(shown["status"], "todo");
+    assert_eq!(shown["instance_id"], Value::Null);
+    assert_eq!(shown["start_waiting"]["code"], BLOCKED);
+    assert_eq!(shown["start_waiting"]["blocker_ids"], json!([blocker]));
+    assert_eq!(shown["start_waiting"]["position"], Value::Null);
+    assert_eq!(shown["needs_attention"], false);
+    // No start selection takes it.
+    assert!(!store::requested_starts(None).await.unwrap().contains(&id));
+    assert!(!store::unqueued_todo().await.unwrap().contains(&id));
+    assert!(!store::linux_queued_starts().await.unwrap().contains(&id));
+    // A Gateway start and a copy-admission signal start nothing.
+    recover(&host(&fake)).await.unwrap();
+    crate::lifecycle::queue_unqueued(&*host(&fake))
+        .await
+        .unwrap();
+    crate::lifecycle::resume_waiting(&host(&fake), None, crate::lifecycle::Claim::Wait)
+        .await
+        .unwrap();
+    // A manual start waits too, and records no failure.
+    crate::lifecycle::resume_task(host(&fake), id, crate::lifecycle::Claim::Wait).await;
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0);
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(shown["start_waiting"]["code"], BLOCKED);
+    assert_eq!(shown["needs_attention"], false);
+}
+
+#[laravel::test(app = app)]
+async fn only_blocked_by_changes_on_a_waiting_todo_task_and_the_brief_stays(_app: Application) {
+    let fake = fake("awake").await;
+    let first = backlog(2).await;
+    let second = backlog(2).await;
+    let id = todo(&[first]).await;
+    settled(&fake).await;
+    let version = crate::brief_review::state(id).await.unwrap();
+    // Every other change stays refused while the start is reserved.
+    for body in [
+        json!({"title": "New"}),
+        json!({"blocked_by": [second], "deliverables": command()}),
+        json!({"status": "backlog"}),
+    ] {
+        let refused = tasks::update(id, &body).await.unwrap_err();
+        assert_eq!(code(&refused), "tasks.provisioning", "{body}");
+    }
+    let shown = tasks::update(id, &json!({"blocked_by": [second, first]}))
+        .await
+        .unwrap();
+    assert_eq!(shown["blocked_by"][0]["id"], second);
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0);
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(
+        shown["start_waiting"]["blocker_ids"],
+        json!([second, first])
+    );
+    assert_eq!(
+        crate::brief_review::state(id).await.unwrap(),
+        version,
+        "the brief and its review do not change"
+    );
+    // A running task's blockers are fixed.
+    let running = backlog(1).await;
+    sql("UPDATE tasks SET status = 'running' WHERE id = ?1")
+        .unwrap()
+        .bind(running)
+        .statement()
+        .await
+        .unwrap();
+    let refused = tasks::update(running, &json!({"blocked_by": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "tasks.blocked_by_locked");
+    // Clearing the list releases the start at once, through the normal start path, once.
+    tasks::update(id, &json!({"blocked_by": []})).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn a_completed_blocker_releases_its_dependants_once_in_ready_order(_app: Application) {
+    let fake = fake("awake").await;
+    let blocker = backlog(2).await;
+    let other = backlog(2).await;
+    let first = todo(&[blocker]).await;
+    let second = todo(&[blocker, other]).await;
+    settled(&fake).await;
+    // A recorded merge alone releases nothing; only the end does.
+    merge_commit(blocker, HEAD).await;
+    recover(&host(&fake)).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0);
+    end(blocker, TaskStatus::Completed).await;
+    released(&host(&fake), blocker).await;
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1, "only the released task starts");
+    // The default clone refusal ended the one start; the other task still waits for its second blocker.
+    assert_eq!(
+        tasks::show(second).await.unwrap()["start_waiting"]["blocker_ids"],
+        json!([other])
+    );
+    // A duplicate end changes nothing.
+    released(&host(&fake), blocker).await;
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    assert_ne!(
+        store::task_instance(first)
+            .await
+            .unwrap()
+            .and_then(|b| b.waiting)
+            .map(|w| w.code),
+        Some(BLOCKED.to_owned())
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_cancelled_or_gone_blocker_flags_the_waiting_task_and_never_releases_it(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let cancelled = backlog(2).await;
+    let id = todo(&[cancelled]).await;
+    end(cancelled, TaskStatus::Cancelled).await;
+    released(&host(&fake), cancelled).await;
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0);
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(shown["attention"]["reason"], "blocker_ended");
+    assert_eq!(shown["start_waiting"]["code"], BLOCKED);
+    assert_eq!(shown["blocked_by"][0]["status"], "cancelled");
+    // A blocker already cancelled when it is added flags at once.
+    let late = todo(&[cancelled]).await;
+    assert_eq!(
+        tasks::show(late).await.unwrap()["attention"]["reason"],
+        "blocker_ended"
+    );
+    // A blocker gone with its Project keeps its ID and is unresolved.
+    settled(&fake).await;
+    let before = fake.clone_calls();
+    sql("DELETE FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(cancelled)
+        .statement()
+        .await
+        .unwrap();
+    reevaluate(&host(&fake), id, Then::Resume).await.unwrap();
+    settled(&fake).await;
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(
+        shown["blocked_by"],
+        json!([{"id": cancelled, "project_id": null, "status": null}])
+    );
+    assert_eq!(shown["attention"]["reason"], "blocker_ended");
+    assert_eq!(fake.clone_calls(), before);
+    // Removing the blocker clears the flag and starts the task once.
+    tasks::update(id, &json!({"blocked_by": []})).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), before + 1);
+    assert_ne!(
+        tasks::show(id).await.unwrap()["attention"]["reason"],
+        "blocker_ended"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn the_starting_commit_must_hold_each_same_project_blocker_merge(_app: Application) {
+    let fake = fake("awake").await;
+    fake.clone_succeeds.store(true, Ordering::SeqCst);
+    *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        facts.starting_commit = Some(BASE.into());
+    }));
+    let same = backlog(1).await;
+    let elsewhere = backlog(2).await;
+    let id = todo(&[same, elsewhere]).await;
+    // The other Project's blocker is checked for its completion only.
+    merge_commit(same, HEAD).await;
+    end(same, TaskStatus::Completed).await;
+    end(elsewhere, TaskStatus::Completed).await;
+    fake.ancestry
+        .lock()
+        .unwrap()
+        .insert((HEAD.to_owned(), BASE.to_owned()), false);
+    released(&host(&fake), elsewhere).await;
+    settled(&fake).await;
+    // The copy started from BASE, before the blocker merged at HEAD: it goes and the start waits.
+    assert_eq!(fake.clone_calls(), 1);
+    assert!(fake.calls().contains(&"instance_destroy"));
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(shown["status"], "todo");
+    assert_eq!(shown["instance_id"], Value::Null);
+    assert_eq!(shown["start_waiting"]["code"], BASE_BEHIND);
+    assert_eq!(shown["needs_attention"], false);
+    assert!(
+        store::requested_starts(Some(1))
+            .await
+            .unwrap()
+            .contains(&id)
+    );
+    // A newer seed that holds the merge: the next copy-admission signal clones once more and passes the check. Here the
+    // copy then fails at the model guard (no NATS), after the blocker check let it through.
+    *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        facts.starting_commit = Some(HEAD.into());
+    }));
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    crate::lifecycle::resume_waiting(&host(&fake), Some(1), crate::lifecycle::Claim::Wait)
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 2);
+    assert_eq!(
+        fake.ancestry_reads.load(Ordering::SeqCst),
+        reads,
+        "the starting commit is the merge itself"
+    );
+    let shown = tasks::show(id).await.unwrap();
+    assert_ne!(shown["start_waiting"]["code"], BASE_BEHIND, "{shown}");
+    assert_eq!(shown["attention"]["reason"], "start_failed", "{shown}");
+    assert!(
+        shown["attention"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("NATS"),
+        "{shown}"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_same_project_blocker_without_merge_evidence_flags_and_clones_nothing(_app: Application) {
+    let fake = fake("awake").await;
+    let blocker = backlog(1).await;
+    let id = todo(&[blocker]).await;
+    end(blocker, TaskStatus::Completed).await;
+    released(&host(&fake), blocker).await;
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0);
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(shown["attention"]["reason"], "start_failed");
+    assert!(
+        shown["attention"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("merge commit"),
+        "{shown}"
+    );
+    // An unknown ancestry on a copy also runs no turn.
+    let fake = fake;
+    fake.clone_succeeds.store(true, Ordering::SeqCst);
+    *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        facts.starting_commit = Some(BASE.into());
+    }));
+    let merged = backlog(1).await;
+    let unknown = todo(&[merged]).await;
+    merge_commit(merged, HEAD).await;
+    end(merged, TaskStatus::Completed).await;
+    released(&host(&fake), merged).await;
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    let shown = tasks::show(unknown).await.unwrap();
+    assert_eq!(shown["attention"]["reason"], "start_failed");
+    assert_eq!(shown["instance_id"], Value::Null);
+    assert_eq!(shown["status"], "todo");
+}
+
+#[laravel::test(app = app)]
+async fn a_gateway_start_releases_a_task_whose_blocker_completed_while_it_was_down(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let blocker = backlog(2).await;
+    let id = todo(&[blocker]).await;
+    settled(&fake).await;
+    // The blocker ended while no release ran.
+    end(blocker, TaskStatus::Completed).await;
+    recover(&host(&fake)).await.unwrap();
+    crate::lifecycle::resume_waiting(&host(&fake), None, crate::lifecycle::Claim::Try)
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    // A second Gateway start does not start it again: the failed start waits for its operator.
+    recover(&host(&fake)).await.unwrap();
+    crate::lifecycle::resume_waiting(&host(&fake), None, crate::lifecycle::Claim::Try)
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    let _ = id;
+}

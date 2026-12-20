@@ -56,6 +56,7 @@ mod correction;
 #[path = "../database/migrations/2026_12_20_990000_nullable_task_correction_approval.rs"]
 mod correction_approval_migration;
 mod deliverable;
+mod dependencies;
 mod evidence;
 mod feedback;
 mod groups;
@@ -238,6 +239,9 @@ impl Extension for Tasks {
                 });
                 // A requested Backlog start a restart cut off is reviewed, or promoted when already approved.
                 brief_review::auto::recover().await?;
+                // A blocker that ended while no Gateway listened, or whose release a restart cut off, releases or
+                // flags the tasks that wait for it now; a blocked task holds its start.
+                dependencies::recover(&host).await?;
                 // A task that entered `todo` just before a restart, before its start was queued, queues now.
                 lifecycle::queue_unqueued(&*host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
@@ -488,6 +492,8 @@ impl Extension for Tasks {
                     "The Project still has tasks that have not ended. Cancel or complete them first.",
                 ));
             }
+            // A task of another Project that waits for one of these finds its blocker gone once the deletion commits.
+            dependencies::project_deleting(project).await?;
             // The Project foreign keys cascade the deletion of task history and settings.
             for task in store::project_task_ids(project).await? {
                 tasks::publish(tasks::DELETED, task).await?;
