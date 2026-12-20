@@ -38,6 +38,17 @@ pub fn set_connected(state: &watch::Sender<(u64, bool)>, connected: bool) {
     });
 }
 
+/// Waits until `state` advances to a connected transition (`(_, true)`). Never returns once the sender is dropped.
+pub async fn wait_for_connect(state: &mut watch::Receiver<(u64, bool)>) {
+    while state.changed().await.is_ok() {
+        let (_, connected) = *state.borrow();
+        if connected {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 const RETRY: Duration = Duration::from_secs(2);
 const SEEN_EVENTS: usize = 4096;
 /// Ended runs remembered per thread, at most.
@@ -2146,6 +2157,30 @@ mod tests {
         assert_eq!(*seen.borrow(), (1, true));
         set_connected(&state, false);
         assert_eq!(*seen.borrow(), (2, false));
+    }
+
+    #[tokio::test]
+    async fn wait_for_connect_wakes_only_on_connected_transitions() {
+        let (tx, mut rx) = watch::channel((0_u64, false));
+        set_connected(&tx, true);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_connect(&mut rx))
+            .await
+            .expect("initial connect wakes");
+        assert_eq!(*rx.borrow(), (1, true));
+
+        set_connected(&tx, false);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), wait_for_connect(&mut rx))
+                .await
+                .is_err(),
+            "disconnect alone does not wake"
+        );
+
+        set_connected(&tx, true);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_connect(&mut rx))
+            .await
+            .expect("reconnect wakes");
+        assert_eq!(*rx.borrow(), (3, true));
     }
 
     #[test]
