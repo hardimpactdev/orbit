@@ -221,6 +221,17 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             print!("{}", cli::help_text());
             Ok(std::process::ExitCode::SUCCESS)
         }
+        cli::LinuxAction::FirewallRender(args) => {
+            use std::io::Write as _;
+            let output = executor::firewall::render_command(args.mode, args.json)
+                .map_err(anyhow::Error::msg)?;
+            if let Err(err) = std::io::stdout().write_all(output.as_bytes())
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err.into());
+            }
+            Ok(std::process::ExitCode::SUCCESS)
+        }
         cli::LinuxAction::Egress(mode) => {
             executor::processes::egress::run(mode)?;
             Ok(std::process::ExitCode::SUCCESS)

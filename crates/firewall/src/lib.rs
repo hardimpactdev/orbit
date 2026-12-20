@@ -11,6 +11,7 @@
 //! - [`ufw_shim`]: the single isolated coexistence shim for shared hosts where an external active `ufw` owns host
 //!   policy.
 
+pub mod format;
 #[cfg(target_os = "linux")]
 pub mod kernel;
 pub mod netread;

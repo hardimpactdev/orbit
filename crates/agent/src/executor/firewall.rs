@@ -11,7 +11,8 @@
 //! - On shared hosts where an external active `ufw` owns host policy (such as Beast), the table runs in coexistence
 //!   mode (`policy accept`) so only explicit operator rules drop.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::num::NonZeroU16;
@@ -19,10 +20,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use orbit_firewall::kernel::NodeNetfilter;
+use orbit_firewall::nft::Ruleset;
 use orbit_firewall::policy::{
     HostPolicy, LanDatabase, LanPeerPort, PolicyMode, Protocol, ServicePort,
 };
-use orbit_firewall::rules::{self, Verdict};
+use orbit_firewall::rules::{self, FirewallRule, Verdict};
 use orbit_firewall::store::{Firewall, Netfilter, RULES_FILE};
 use orbit_proto::firewall::{
     FirewallState, IdentityInput, Mutation, Report, RuleInput, TransportPorts,
@@ -63,31 +65,74 @@ pub fn parse_sshd_ports(config: &str) -> Vec<u16> {
     ports
 }
 
-/// Reads SSH ports from `etc_ssh/sshd_config` and `etc_ssh/sshd_config.d/*.conf`, always including port 22.
-fn ssh_ports_from_disk(etc_ssh: &Path) -> Vec<u16> {
-    let mut ports = BTreeSet::from([22u16]);
-    if let Ok(raw) = std::env::var("ORBIT_SSH_PORT")
-        && let Ok(port) = raw.parse::<u16>()
+/// Reads SSH ports and their sources from `etc_ssh/sshd_config`, `etc_ssh/sshd_config.d/*.conf`,
+/// and an optional `ORBIT_SSH_PORT` value, always including port 22.
+fn ssh_ports_with_sources(
+    etc_ssh: &Path,
+    ssh_port_env: Option<(u16, &str)>,
+    strict: bool,
+) -> Result<BTreeMap<u16, Vec<String>>, String> {
+    let mut ports: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+    let mut record = |port: u16, source: String| {
+        let entry = ports.entry(port).or_default();
+        if !entry.contains(&source) {
+            entry.push(source);
+        }
+    };
+    record(22, "default".into());
+    if let Some((port, source)) = ssh_port_env
         && port > 0
     {
-        ports.insert(port);
+        record(port, source.to_owned());
     }
-    if let Ok(text) = fs::read_to_string(etc_ssh.join("sshd_config")) {
-        ports.extend(parse_sshd_ports(&text));
-    }
-    if let Ok(entries) = fs::read_dir(etc_ssh.join("sshd_config.d")) {
-        let mut paths: Vec<_> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("conf"))
-            .collect();
-        paths.sort();
-        for path in paths {
-            if let Ok(text) = fs::read_to_string(path) {
-                ports.extend(parse_sshd_ports(&text));
-            }
+    let read_file = |path: &Path| -> Result<Option<String>, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) if strict => Err(format!("cannot read {}: {err}", path.display())),
+            Err(_) => Ok(None),
+        }
+    };
+    let main_cfg = etc_ssh.join("sshd_config");
+    if let Some(text) = read_file(&main_cfg)? {
+        let src = main_cfg.display().to_string();
+        for port in parse_sshd_ports(&text) {
+            record(port, src.clone());
         }
     }
-    ports.into_iter().collect()
+    let drop_in = etc_ssh.join("sshd_config.d");
+    match fs::read_dir(&drop_in) {
+        Ok(entries) => {
+            let mut paths: Vec<_> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("conf"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Some(text) = read_file(&path)? {
+                    let src = path.display().to_string();
+                    for port in parse_sshd_ports(&text) {
+                        record(port, src.clone());
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if strict => return Err(format!("cannot read {}: {err}", drop_in.display())),
+        Err(_) => {}
+    }
+    Ok(ports)
+}
+
+/// Reads SSH ports from `etc_ssh/sshd_config` and `etc_ssh/sshd_config.d/*.conf`, always including port 22.
+fn ssh_ports_from_disk(etc_ssh: &Path, ssh_port_env: Option<u16>) -> Vec<u16> {
+    ssh_ports_with_sources(
+        etc_ssh,
+        ssh_port_env.map(|port| (port, "ORBIT_SSH_PORT")),
+        false,
+    )
+    .map(|ports| ports.into_keys().collect())
+    .unwrap_or_else(|_| vec![22])
 }
 
 /// Computes the node's [`HostPolicy`] from its effective role settings, installed role marks, and persisted mode.
@@ -254,6 +299,8 @@ struct HostFirewall<'a, N> {
     roles: &'a roles::Settings,
     netfilter: N,
     wg_config: PathBuf,
+    etc_ssh: PathBuf,
+    ssh_port_env: Option<u16>,
     process_ports_ready: fn(&roles::Settings) -> bool,
 }
 
@@ -268,11 +315,180 @@ impl<'a> HostFirewall<'a, NodeNetfilter> {
             },
             wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
                 .config(),
+            etc_ssh: PathBuf::from("/etc/ssh"),
+            ssh_port_env: std::env::var("ORBIT_SSH_PORT")
+                .ok()
+                .and_then(|raw| raw.parse::<u16>().ok())
+                .filter(|&p| p > 0),
         }
     }
 }
 
-impl<N: Netfilter + Copy> HostFirewall<'_, N> {
+/// Marker type for read-only firewall planning; never implements [`Netfilter`].
+#[derive(Clone, Copy)]
+struct NoNetfilter;
+
+/// Provenance for inputs loaded before rendering the firewall table.
+#[derive(Debug, Clone, Default)]
+struct RenderSources {
+    firewall_ports_source: Option<String>,
+    nats_url_source: String,
+    wireguard_interface_source: String,
+    ssh_port_env_source: Option<String>,
+    http_port_source: String,
+    https_port_source: String,
+    mailpit_smtp_port_source: String,
+}
+
+/// One port input and where its value came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PortInput {
+    pub port: u16,
+    pub protocol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub sources: Vec<String>,
+}
+
+/// Summary of every input used to build the rendered firewall table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RenderInputs {
+    pub roles_dir: String,
+    pub roles: Vec<String>,
+    pub wireguard_interface: Option<String>,
+    pub wireguard_interface_source: String,
+    pub incus_bridge: Option<String>,
+    pub ssh_ports: Vec<PortInput>,
+    pub wireguard_ports: Vec<PortInput>,
+    pub role_ports: Vec<PortInput>,
+    pub bridge_input_ports: Vec<PortInput>,
+    pub lan_dns: Vec<String>,
+    pub lan_databases: Vec<String>,
+    pub lan_peers: Vec<String>,
+    pub confined_process_ports: bool,
+    pub operator_rules_count: usize,
+    pub operator_rules_path: String,
+    pub operator_rules_file_present: bool,
+}
+
+/// Read-only preview of the exact `inet` nftables table Technician would apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RenderReport {
+    pub table: String,
+    pub mode: PolicyMode,
+    pub mode_reason: String,
+    pub inputs: RenderInputs,
+    pub policy: HostPolicy,
+    pub operator_rules: Vec<FirewallRule>,
+    pub table_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nft: Option<String>,
+}
+
+impl RenderReport {
+    /// Formats the human-readable header and `nft`-style table preview.
+    pub(crate) fn format_text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "# table: inet {}", self.table);
+        let _ = writeln!(out, "# mode: {} ({})", self.mode.as_str(), self.mode_reason);
+        let roles = if self.inputs.roles.is_empty() {
+            "(none)".to_owned()
+        } else {
+            self.inputs.roles.join(", ")
+        };
+        let _ = writeln!(out, "# roles: {roles} ({})", self.inputs.roles_dir);
+        let wg_if = self
+            .inputs
+            .wireguard_interface
+            .as_deref()
+            .unwrap_or("(none)");
+        let bridge = self.inputs.incus_bridge.as_deref().unwrap_or("(none)");
+        let _ = writeln!(
+            out,
+            "# interfaces: wireguard={wg_if} ({}), incus_bridge={bridge}",
+            self.inputs.wireguard_interface_source
+        );
+        let _ = writeln!(out, "# ports:");
+        let fmt_ports = |items: &[PortInput]| -> String {
+            if items.is_empty() {
+                return "(none)".to_owned();
+            }
+            items
+                .iter()
+                .map(|p| {
+                    let src = p.sources.join(", ");
+                    match &p.label {
+                        Some(label) => format!("{}/{} [{label}] ({src})", p.port, p.protocol),
+                        None => format!("{}/{} ({src})", p.port, p.protocol),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(out, "#   ssh: {}", fmt_ports(&self.inputs.ssh_ports));
+        let _ = writeln!(
+            out,
+            "#   wireguard: {}",
+            fmt_ports(&self.inputs.wireguard_ports)
+        );
+        let _ = writeln!(out, "#   role: {}", fmt_ports(&self.inputs.role_ports));
+        let _ = writeln!(
+            out,
+            "#   bridge: {}",
+            fmt_ports(&self.inputs.bridge_input_ports)
+        );
+        if !self.inputs.lan_dns.is_empty() {
+            let _ = writeln!(out, "# lan_dns: {}", self.inputs.lan_dns.join(", "));
+        }
+        if !self.inputs.lan_databases.is_empty() {
+            let _ = writeln!(
+                out,
+                "# lan_databases: {}",
+                self.inputs.lan_databases.join(", ")
+            );
+        }
+        if !self.inputs.lan_peers.is_empty() {
+            let _ = writeln!(out, "# lan_peers: {}", self.inputs.lan_peers.join(", "));
+        }
+        if self.inputs.confined_process_ports {
+            let _ = writeln!(out, "# confined_process_ports: enabled");
+        }
+        let rules_source = if self.inputs.operator_rules_file_present {
+            self.inputs.operator_rules_path.clone()
+        } else {
+            format!("{} absent", self.inputs.operator_rules_path)
+        };
+        let _ = writeln!(
+            out,
+            "# operator_rules: {} ({rules_source})",
+            self.inputs.operator_rules_count
+        );
+        if self.mode == PolicyMode::Coexist {
+            let _ = writeln!(
+                out,
+                "# note: coexist mode leaves host floor and role ports to the external firewall"
+            );
+        }
+        out.push('\n');
+        match &self.nft {
+            Some(nft) => {
+                out.push_str(nft);
+                out.push('\n');
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "# No table would be installed (coexist mode with 0 operator rules)."
+                );
+            }
+        }
+        out
+    }
+}
+
+impl<N: Copy> HostFirewall<'_, N> {
     fn config_path(&self) -> PathBuf {
         Path::new(&self.roles.state).join("firewall.json")
     }
@@ -286,27 +502,6 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(format!("firewall.store_failed: {}: {err}", path.display())),
         }
-    }
-
-    fn save(&self, config: Configuration) -> Result<(), String> {
-        fs::create_dir_all(&self.roles.state)
-            .map_err(|err| format!("firewall.store_failed: create {}: {err}", self.roles.state))?;
-        let path = self.config_path();
-        let data = serde_json::to_vec(&config).expect("firewall configuration serializes");
-        orbit_host::file_publish(
-            &path,
-            &data,
-            orbit_host::FileMode {
-                owner: None,
-                mode: 0o600,
-            },
-        )
-        .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))
-    }
-
-    fn configured(&self) -> Result<Configuration, String> {
-        self.load()?
-            .ok_or_else(|| "firewall.store_failed: firewall was not restored".into())
     }
 
     fn initial_transport_ports(&self) -> Result<Option<TransportPorts>, String> {
@@ -342,7 +537,7 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         Path::new(&self.roles.state).join("firewall-lan-databases.json")
     }
 
-    fn lan_databases(&self) -> Result<std::collections::BTreeMap<String, LanDatabase>, String> {
+    fn lan_databases(&self) -> Result<BTreeMap<String, LanDatabase>, String> {
         match fs::read(self.lan_databases_path()) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
@@ -354,7 +549,7 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         Path::new(&self.roles.state).join("lan_peers.json")
     }
 
-    fn lan_peers(&self) -> Result<std::collections::BTreeMap<String, LanPeerPort>, String> {
+    fn lan_peers(&self) -> Result<BTreeMap<String, LanPeerPort>, String> {
         match fs::read(self.lan_peers_path()) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
@@ -367,7 +562,7 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         let mut policy = host_policy_for(
             self.roles,
             mode,
-            ssh_ports_from_disk(Path::new("/etc/ssh")),
+            ssh_ports_from_disk(&self.etc_ssh, self.ssh_port_env),
             ports,
         );
         if mode == PolicyMode::Enforce {
@@ -398,6 +593,302 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         }
     }
 
+    /// Builds the exact table `apply` would install without modifying the kernel, files, or services.
+    fn render(
+        &self,
+        mode_override: Option<PolicyMode>,
+        probe: impl FnOnce() -> io::Result<PolicyMode>,
+        sources: &RenderSources,
+    ) -> Result<(RenderReport, Option<Ruleset>), String> {
+        let current = self.load()?;
+        let (mode, mode_reason) = match (mode_override, current) {
+            (Some(mode), persisted) => {
+                let mut reason = format!("override via --mode {}", mode.as_str());
+                if let Some(cfg) = persisted {
+                    let _ = write!(reason, "; persisted: {}", cfg.mode.as_str());
+                }
+                (mode, reason)
+            }
+            (None, Some(cfg)) => {
+                let mut reason = format!("persisted in {}", self.config_path().display());
+                if let Ok(probed) = probe() {
+                    if probed == cfg.mode {
+                        let _ = write!(
+                            reason,
+                            "; ufw probe: {}",
+                            if probed == PolicyMode::Coexist {
+                                "active"
+                            } else {
+                                "inactive"
+                            }
+                        );
+                    } else {
+                        let _ = write!(
+                            reason,
+                            "; ufw probe detects {} (reconcile would switch)",
+                            probed.as_str()
+                        );
+                    }
+                }
+                (cfg.mode, reason)
+            }
+            (None, None) => match probe() {
+                Ok(PolicyMode::Coexist) => (
+                    PolicyMode::Coexist,
+                    "probed (external ufw is active)".into(),
+                ),
+                Ok(PolicyMode::Enforce) => (
+                    PolicyMode::Enforce,
+                    "probed (no active external ufw)".into(),
+                ),
+                Ok(other) => (other, format!("probed ({})", other.as_str())),
+                Err(err) => {
+                    return Err(format!(
+                        "cannot determine firewall mode: {err} (run as root or pass --mode enforce|coexist)"
+                    ));
+                }
+            },
+        };
+
+        let (transport_ports, transport_source) =
+            if let Some(ports) = current.and_then(|c| c.transport_ports) {
+                (Some(ports), self.config_path().display().to_string())
+            } else if let Some(ports) = self.roles.firewall_ports {
+                (
+                    Some(ports),
+                    sources
+                        .firewall_ports_source
+                        .clone()
+                        .unwrap_or_else(|| "ORBIT_FIREWALL_PORTS".into()),
+                )
+            } else if let Some(ports) = self.initial_transport_ports()? {
+                (
+                    Some(ports),
+                    self.rules_dir().join(RULES_FILE).display().to_string(),
+                )
+            } else {
+                (
+                    None,
+                    if sources.nats_url_source.is_empty() {
+                        "bootstrap (default)".into()
+                    } else {
+                        format!("bootstrap ({})", sources.nats_url_source)
+                    },
+                )
+            };
+
+        // Validate every optional input strictly before building through the shared `firewall()` path.
+        let ssh_sources = ssh_ports_with_sources(
+            &self.etc_ssh,
+            self.ssh_port_env.map(|p| {
+                (
+                    p,
+                    sources
+                        .ssh_port_env_source
+                        .as_deref()
+                        .unwrap_or("ORBIT_SSH_PORT"),
+                )
+            }),
+            true,
+        )?;
+        let wg_local_port = if mode == PolicyMode::Enforce {
+            self.lan_databases()
+                .map_err(|e| format!("{}: {e}", self.lan_databases_path().display()))?;
+            self.lan_peers()
+                .map_err(|e| format!("{}: {e}", self.lan_peers_path().display()))?;
+            wireguard_listen_port(&self.wg_config)
+                .map_err(|e| format!("{}: {e}", self.wg_config.display()))?
+        } else {
+            None
+        };
+
+        let roles_dir = self.roles.role_marks();
+        if let Err(err) = fs::read_dir(&roles_dir)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(format!("cannot read {roles_dir}: {err}"));
+        }
+
+        // Exact same builder path as `apply()` -> `Firewall::sync()`.
+        let fw = self.firewall(mode, transport_ports);
+        let (ruleset, operator_rules) = fw.plan().map_err(|e| e.to_string())?;
+
+        let effective = self.roles.effective();
+        let installed_roles = role::installed_roles(&roles_dir);
+        let effective_ports = transport_ports
+            .unwrap_or_else(|| TransportPorts::bootstrap(self.roles.agent_nats_port));
+        let ssh_ports: Vec<PortInput> = ssh_sources
+            .into_iter()
+            .map(|(port, srcs)| PortInput {
+                port,
+                protocol: "tcp".into(),
+                label: None,
+                sources: srcs,
+            })
+            .collect();
+
+        let mut wg_port_map: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+        if let Some(p) = effective_ports.wireguard {
+            wg_port_map
+                .entry(p.get())
+                .or_default()
+                .push(transport_source.clone());
+        }
+        if let Some(p) = wg_local_port {
+            let src = self.wg_config.display().to_string();
+            let entry = wg_port_map.entry(p.get()).or_default();
+            if !entry.contains(&src) {
+                entry.push(src);
+            }
+        }
+        let wireguard_ports: Vec<PortInput> = wg_port_map
+            .into_iter()
+            .map(|(port, srcs)| PortInput {
+                port,
+                protocol: "udp".into(),
+                label: None,
+                sources: srcs,
+            })
+            .collect();
+
+        let mut seen_role_ports: BTreeSet<(Protocol, u16)> = BTreeSet::new();
+        let role_ports: Vec<PortInput> = fw
+            .policy
+            .role_ports
+            .iter()
+            .filter(|svc| seen_role_ports.insert((svc.protocol, svc.port)))
+            .map(|svc| {
+                let source = match svc.label.as_str() {
+                    "http" => sources.http_port_source.clone(),
+                    "https" | "https-quic" => sources.https_port_source.clone(),
+                    _ => transport_source.clone(),
+                };
+                PortInput {
+                    port: svc.port,
+                    protocol: match svc.protocol {
+                        Protocol::Tcp => "tcp".into(),
+                        Protocol::Udp => "udp".into(),
+                        _ => "unknown".into(),
+                    },
+                    label: Some(svc.label.clone()),
+                    sources: vec![source],
+                }
+            })
+            .collect();
+
+        let bridge_input_ports: Vec<PortInput> = fw
+            .policy
+            .bridge_input_ports
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|port| {
+                let (label, source) = if port == roles::egress::PORT {
+                    ("egress-proxy", "default".to_owned())
+                } else if port == effective.mailpit_smtp_port {
+                    ("mailpit", sources.mailpit_smtp_port_source.clone())
+                } else if port == roles::access::INSTANCE_REVERB_PORT {
+                    ("instance-reverb", "default".to_owned())
+                } else if port == orbit_ai_forwarder::PORT {
+                    ("ai-forwarder", "model-forwarding".to_owned())
+                } else {
+                    ("bridge", "default".to_owned())
+                };
+                PortInput {
+                    port,
+                    protocol: "tcp".into(),
+                    label: Some(label.into()),
+                    sources: vec![source],
+                }
+            })
+            .collect();
+
+        let rules_path = self.rules_dir().join(RULES_FILE);
+        let inputs = RenderInputs {
+            roles_dir,
+            roles: installed_roles,
+            wireguard_interface: fw.policy.wireguard_interface.clone().or_else(|| {
+                let wg = effective.wireguard_interface();
+                orbit_firewall::policy::valid_interface(wg).then(|| wg.to_owned())
+            }),
+            wireguard_interface_source: if sources.wireguard_interface_source.is_empty() {
+                "default from prefix".into()
+            } else {
+                sources.wireguard_interface_source.clone()
+            },
+            incus_bridge: fw
+                .policy
+                .incus_bridge
+                .clone()
+                .or_else(|| Some(roles::instances::bridge(&effective))),
+            ssh_ports,
+            wireguard_ports,
+            role_ports,
+            bridge_input_ports,
+            lan_dns: fw
+                .policy
+                .lan_dns
+                .iter()
+                .map(|ip| format!("{ip}:53/udp,tcp"))
+                .collect(),
+            lan_databases: fw
+                .policy
+                .lan_databases
+                .iter()
+                .map(|db| format!("{}:{}/tcp", db.address, db.port))
+                .collect(),
+            lan_peers: fw
+                .policy
+                .lan_peers
+                .iter()
+                .map(|peer| format!("{} -> {}/tcp", peer.source, peer.port))
+                .collect(),
+            confined_process_ports: fw.policy.confined_process_ports,
+            operator_rules_count: operator_rules.len(),
+            operator_rules_path: rules_path.display().to_string(),
+            operator_rules_file_present: rules_path.is_file(),
+        };
+
+        let table_comment = ruleset.as_ref().map(|r| r.comment.clone());
+        let nft = ruleset.as_ref().map(orbit_firewall::format::ruleset);
+        let report = RenderReport {
+            table: fw.table,
+            mode,
+            mode_reason,
+            inputs,
+            policy: fw.policy,
+            operator_rules,
+            table_present: ruleset.is_some(),
+            table_comment,
+            nft,
+        };
+        Ok((report, ruleset))
+    }
+}
+
+impl<N: Netfilter + Copy> HostFirewall<'_, N> {
+    fn save(&self, config: Configuration) -> Result<(), String> {
+        fs::create_dir_all(&self.roles.state)
+            .map_err(|err| format!("firewall.store_failed: create {}: {err}", self.roles.state))?;
+        let path = self.config_path();
+        let data = serde_json::to_vec(&config).expect("firewall configuration serializes");
+        orbit_host::file_publish(
+            &path,
+            &data,
+            orbit_host::FileMode {
+                owner: None,
+                mode: 0o600,
+            },
+        )
+        .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))
+    }
+
+    fn configured(&self) -> Result<Configuration, String> {
+        self.load()?
+            .ok_or_else(|| "firewall.store_failed: firewall was not restored".into())
+    }
+
     #[cfg(test)]
     fn restore(&self, probe: impl FnOnce() -> io::Result<PolicyMode>) -> Result<bool, String> {
         self.restore_with(probe, || Ok(false))
@@ -419,6 +910,8 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             roles: self.roles,
             netfilter: self.netfilter,
             wg_config: self.wg_config.clone(),
+            etc_ssh: self.etc_ssh.clone(),
+            ssh_port_env: self.ssh_port_env,
             process_ports_ready: |_| false,
         };
         let changed = base.apply(current, mode, None)?;
@@ -814,6 +1307,235 @@ pub(crate) fn observe(roles: &roles::Settings) -> Option<FirewallState> {
     }
 }
 
+struct RenderEnv {
+    roles: roles::Settings,
+    ssh_port_env: Option<u16>,
+    sources: RenderSources,
+}
+
+fn load_render_env(
+    etc_root: &Path,
+    state_root: &Path,
+    process_env: impl Fn(&str) -> Option<String>,
+) -> Result<RenderEnv, String> {
+    use orbit_proto::role_settings::{
+        DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
+        DEFAULT_MAILPIT_UI_PORT, DEFAULT_VARNISH_ADMIN_PORT, DEFAULT_VARNISH_MEMORY_MB,
+        DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT, default_varnish_ignore_cookies,
+    };
+
+    let prefix = process_env("ORBIT_NAME_PREFIX")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| orbit_proto::DEFAULT_NAME_PREFIX.to_owned());
+    if !orbit_proto::is_name_prefix(&prefix) {
+        return Err(
+            "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
+                .into(),
+        );
+    }
+
+    let agent_env_path = etc_root.join(&prefix).join("agent.env");
+    let (file_env, has_agent_env) = match fs::read_to_string(&agent_env_path) {
+        Ok(text) => (role::parse_env_file(&text), true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (BTreeMap::new(), false),
+        Err(err) => {
+            return Err(format!("cannot read {}: {err}", agent_env_path.display()));
+        }
+    };
+
+    let env_display = agent_env_path.display().to_string();
+    let get = |key: &str| -> Option<(String, String)> {
+        if let Some(val) = process_env(key) {
+            return Some((val, key.to_owned()));
+        }
+        file_env
+            .get(key)
+            .map(|val| (val.clone(), format!("{env_display} ({key})")))
+    };
+
+    let state_dir = state_root.join(&prefix).join("agent");
+    if !has_agent_env
+        && !state_dir.is_dir()
+        && process_env("ORBIT_FIREWALL_PORTS").is_none()
+        && process_env("ORBIT_NATS_URL").is_none()
+    {
+        return Err(format!(
+            "no Orbit agent configuration found: neither {} nor {} exists",
+            agent_env_path.display(),
+            state_dir.display()
+        ));
+    }
+
+    let (nats_url, nats_url_source) = match get("ORBIT_NATS_URL") {
+        Some((val, src)) => (val, src),
+        None => ("nats://127.0.0.1:4222".to_owned(), "default".to_owned()),
+    };
+    let agent_nats_port = crate::nats_port(&nats_url)
+        .ok_or_else(|| "ORBIT_NATS_URL must name a valid NATS server address".to_owned())?;
+
+    let (firewall_ports, firewall_ports_source) = match get("ORBIT_FIREWALL_PORTS") {
+        Some((raw, src)) => {
+            let parsed: TransportPorts = serde_json::from_str(&raw).map_err(|err| {
+                format!(
+                    "ORBIT_FIREWALL_PORTS ({src}) must contain valid transport ports JSON: {err}"
+                )
+            })?;
+            (Some(parsed), Some(src))
+        }
+        None => (None, None),
+    };
+
+    let (wireguard_interface, wireguard_interface_source) =
+        match get("ORBIT_WIREGUARD_INTERFACE").filter(|(v, _)| !v.is_empty()) {
+            Some((iface, src)) => {
+                if !orbit_firewall::policy::valid_interface(&iface) {
+                    return Err(
+                    "ORBIT_WIREGUARD_INTERFACE must be a valid Linux interface name (1-15 chars)"
+                        .into(),
+                );
+                }
+                (Some(iface), src)
+            }
+            None => (None, "default from prefix".to_owned()),
+        };
+
+    let (ssh_port_env, ssh_port_env_source) =
+        match get("ORBIT_SSH_PORT").filter(|(v, _)| !v.is_empty()) {
+            Some((raw, src)) => {
+                let port = raw.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| {
+                    format!("ORBIT_SSH_PORT ({src}) must be a port number (1-65535)")
+                })?;
+                (Some(port), Some(src))
+            }
+            None => (None, None),
+        };
+
+    let base_settings = roles::Settings {
+        firewall_ports,
+        agent_nats_port,
+        http_port: DEFAULT_CADDY_HTTP_PORT,
+        https_port: DEFAULT_CADDY_HTTPS_PORT,
+        websocket_port: 8790,
+        postgres_port: 5432,
+        mailpit_smtp_port: DEFAULT_MAILPIT_SMTP_PORT,
+        mailpit_ui_port: DEFAULT_MAILPIT_UI_PORT,
+        varnish_port: DEFAULT_VARNISH_PORT,
+        varnish_admin_port: DEFAULT_VARNISH_ADMIN_PORT,
+        varnish_origin_port: DEFAULT_VARNISH_ORIGIN_PORT,
+        varnish_memory_mb: DEFAULT_VARNISH_MEMORY_MB,
+        varnish_ignore_cookies: default_varnish_ignore_cookies(),
+        state: state_dir.to_string_lossy().into_owned(),
+        instance_proxy: None,
+        instance_project: None,
+        instance_pool: None,
+        zfs_parent_dataset: None,
+        zfs_arc_max: None,
+        release_pool_size: None,
+        role_settings: None,
+        runtimes: None,
+        station: None,
+        station_url: roles::EphemeralUrl::none(),
+        broker: None,
+        pki: None,
+        agent: roles::AgentBinary {
+            path: String::new(),
+        },
+        wireguard_interface,
+        prefix,
+    };
+
+    let rs_path = PathBuf::from(base_settings.role_settings_path());
+    let (roles, http_port_source, https_port_source, mailpit_smtp_port_source) =
+        match fs::read(&rs_path) {
+            Ok(bytes) => {
+                let rs: orbit_proto::RoleSettings = serde_json::from_slice(&bytes)
+                    .map_err(|err| format!("invalid {}: {err}", rs_path.display()))?;
+                rs.validate()
+                    .map_err(|err| format!("invalid {}: {err}", rs_path.display()))?;
+                let src = rs_path.display().to_string();
+                let pick = |opt: Option<u16>| {
+                    if opt.is_some() {
+                        src.clone()
+                    } else {
+                        "default".to_owned()
+                    }
+                };
+                (
+                    base_settings.with_role_settings(&rs),
+                    pick(rs.caddy_http_port),
+                    pick(rs.caddy_https_port),
+                    pick(rs.mailpit_smtp_port),
+                )
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let rs = role::role_settings_from_env(|key| get(key).map(|(v, _)| v))?;
+                let pick = |opt: Option<u16>, key: &str| {
+                    if opt.is_some() {
+                        get(key).map_or_else(|| key.to_owned(), |(_, src)| src)
+                    } else {
+                        "default".to_owned()
+                    }
+                };
+                (
+                    base_settings.with_role_settings(&rs),
+                    pick(rs.caddy_http_port, "ORBIT_HTTP_PORT"),
+                    pick(rs.caddy_https_port, "ORBIT_HTTPS_PORT"),
+                    pick(rs.mailpit_smtp_port, "ORBIT_MAILPIT_SMTP_PORT"),
+                )
+            }
+            Err(err) => {
+                return Err(format!("cannot read {}: {err}", rs_path.display()));
+            }
+        };
+
+    Ok(RenderEnv {
+        roles,
+        ssh_port_env,
+        sources: RenderSources {
+            firewall_ports_source,
+            nats_url_source,
+            wireguard_interface_source,
+            ssh_port_env_source,
+            http_port_source,
+            https_port_source,
+            mailpit_smtp_port_source,
+        },
+    })
+}
+
+/// Runs `orbit-agent firewall render [--mode <enforce|coexist>] [--json]` read-only on this host.
+pub(crate) fn render_command(
+    mode_override: Option<PolicyMode>,
+    json: bool,
+) -> Result<String, String> {
+    let env = load_render_env(Path::new("/etc"), Path::new("/var/lib"), |k| {
+        std::env::var(k).ok()
+    })?;
+    let host = HostFirewall {
+        roles: &env.roles,
+        netfilter: NoNetfilter,
+        wg_config: orbit_agent_vpn::Host::system(
+            env.roles.wireguard_interface(),
+            &env.roles.prefix,
+        )
+        .config(),
+        etc_ssh: PathBuf::from("/etc/ssh"),
+        ssh_port_env: env.ssh_port_env,
+        process_ports_ready: |roles| super::processes::egress::descriptor(roles).is_file(),
+    };
+    let (report, _) = host.render(mode_override, probe_mode, &env.sources)?;
+    if json {
+        serde_json::to_string_pretty(&report)
+            .map(|mut s| {
+                s.push('\n');
+                s
+            })
+            .map_err(|err| format!("failed to encode JSON: {err}"))
+    } else {
+        Ok(report.format_text())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
@@ -829,6 +1551,8 @@ pub(crate) mod tests {
         table: RefCell<Option<Ruleset>>,
         fail_replace: Cell<bool>,
         wg_config: Option<PathBuf>,
+        etc_ssh: Option<PathBuf>,
+        ssh_port_env: Option<u16>,
     }
 
     impl Netfilter for &TestKernel {
@@ -877,6 +1601,11 @@ pub(crate) mod tests {
                     .wg_config
                     .clone()
                     .unwrap_or_else(|| Path::new(&roles.state).join("wireguard.conf")),
+                etc_ssh: self
+                    .etc_ssh
+                    .clone()
+                    .unwrap_or_else(|| Path::new(&roles.state).join("etc_ssh")),
+                ssh_port_env: self.ssh_port_env,
             }
         }
 
@@ -1602,5 +2331,270 @@ Port invalid
             let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
             assert_eq!(policy.lan_dns, Vec::<std::net::Ipv4Addr>::new(), "{held:?}");
         }
+    }
+
+    #[derive(Clone, Copy)]
+    struct PanicNetfilter;
+
+    impl Netfilter for PanicNetfilter {
+        fn replace(&self, _: &Ruleset) -> Result<(), Failure> {
+            panic!("render must never call netfilter.replace");
+        }
+        fn remove(&self, _: &str) -> Result<(), Failure> {
+            panic!("render must never call netfilter.remove");
+        }
+        fn read(&self, _: &str) -> Result<Live, Failure> {
+            panic!("render must never call netfilter.read");
+        }
+    }
+
+    fn dir_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    files.insert(path, bytes);
+                }
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn render_matches_apply_ruleset_and_performs_no_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings(&dir);
+        s.firewall_ports = Some(test_ports());
+        fs::create_dir_all(s.role_marks()).unwrap();
+        for r in ["gateway", "ingress", "dns"] {
+            fs::write(Path::new(&s.role_marks()).join(r), "installed").unwrap();
+        }
+        fs::write(
+            s.role_settings_path(),
+            r#"{"caddy_http_port":8080,"caddy_https_port":8443}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("vpn")).unwrap();
+        fs::write(
+            dir.path().join("vpn/dns.json"),
+            r#"{"listen":"10.6.0.1","lan":"192.168.6.10","zone":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("firewall-lan-databases.json"),
+            r#"{"pg":{"address":"10.20.30.40","port":5432}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("lan_peers.json"),
+            r#"{"incus-peer:worker-1":{"source":"192.168.6.11","port":8444}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("firewall")).unwrap();
+        fs::write(
+            dir.path().join("firewall/rules.json"),
+            r#"{"rules":[
+                {"id":2,"action":"allow","port":"8000:8100","protocol":"tcp","source":"203.0.113.0/24"},
+                {"id":1,"action":"deny","port":"5432","protocol":"tcp","source":"any"}
+            ]}"#,
+        )
+        .unwrap();
+        let etc_ssh = dir.path().join("etc_ssh");
+        fs::create_dir_all(etc_ssh.join("sshd_config.d")).unwrap();
+        fs::write(etc_ssh.join("sshd_config"), "Port 2222\n").unwrap();
+        fs::write(etc_ssh.join("sshd_config.d/99-extra.conf"), "Port 2200\n").unwrap();
+        let wg_config = dir.path().join("wireguard.conf");
+        fs::write(&wg_config, "[Interface]\nListenPort = 51822\n").unwrap();
+
+        let before = dir_snapshot(dir.path());
+        let sources = RenderSources {
+            firewall_ports_source: Some("ORBIT_FIREWALL_PORTS".into()),
+            nats_url_source: "default".into(),
+            wireguard_interface_source: "default from prefix".into(),
+            ssh_port_env_source: Some("ORBIT_SSH_PORT".into()),
+            http_port_source: s.role_settings_path(),
+            https_port_source: s.role_settings_path(),
+            mailpit_smtp_port_source: "default".into(),
+        };
+        let ro_host = HostFirewall {
+            roles: &s,
+            netfilter: PanicNetfilter,
+            wg_config: wg_config.clone(),
+            etc_ssh: etc_ssh.clone(),
+            ssh_port_env: Some(2223),
+            process_ports_ready: |_| false,
+        };
+        let (report, rendered) = ro_host
+            .render(None, || Ok(PolicyMode::Enforce), &sources)
+            .unwrap();
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            before,
+            "render must not create, modify, or delete any file"
+        );
+
+        let rendered_ruleset = rendered.expect("enforce mode always produces a table");
+        let text = report.format_text();
+        assert!(text.contains("# table: inet orbit_firewall"));
+        assert!(text.contains("# mode: enforce (probed (no active external ufw))"));
+        assert!(text.contains("# roles: dns, gateway, ingress"));
+        assert!(text.contains("22/tcp (default)"));
+        assert!(text.contains("2200/tcp ("));
+        assert!(text.contains("2222/tcp ("));
+        assert!(text.contains("2223/tcp (ORBIT_SSH_PORT)"));
+        assert!(text.contains("51821/udp (ORBIT_FIREWALL_PORTS)"));
+        assert!(text.contains("51822/udp ("));
+        assert!(text.contains("8080/tcp [http]"));
+        assert!(text.contains("4252/tcp [nats] (ORBIT_FIREWALL_PORTS)"));
+        assert!(text.contains("# operator_rules: 2 ("));
+        assert!(text.contains("table inet orbit_firewall {"));
+        assert!(text.contains(&format!("comment \"{}\"", rendered_ruleset.comment)));
+
+        // Apply on the exact same inputs through TestKernel and assert structural equality.
+        let kernel = TestKernel {
+            wg_config: Some(wg_config),
+            etc_ssh: Some(etc_ssh),
+            ssh_port_env: Some(2223),
+            ..TestKernel::default()
+        };
+        kernel.restore(&s, || Ok(PolicyMode::Enforce)).unwrap();
+        assert_eq!(rendered_ruleset, kernel.ruleset());
+    }
+
+    #[test]
+    fn render_mode_override_produces_enforce_table_on_ufw_active_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings(&dir);
+        s.firewall_ports = Some(test_ports());
+        fs::create_dir_all(s.role_marks()).unwrap();
+        fs::write(Path::new(&s.role_marks()).join("gateway"), "installed").unwrap();
+
+        let ufw_active = || Ok(PolicyMode::Coexist);
+        let ro_host = HostFirewall {
+            roles: &s,
+            netfilter: PanicNetfilter,
+            wg_config: dir.path().join("wireguard.conf"),
+            etc_ssh: dir.path().join("etc_ssh"),
+            ssh_port_env: None,
+            process_ports_ready: |_| false,
+        };
+        let sources = RenderSources::default();
+
+        // Without --mode on a ufw-active fixture: coexist mode, no table with 0 operator rules.
+        let (coexist_report, coexist_ruleset) = ro_host.render(None, ufw_active, &sources).unwrap();
+        assert_eq!(coexist_report.mode, PolicyMode::Coexist);
+        assert!(coexist_ruleset.is_none());
+        assert!(
+            coexist_report
+                .format_text()
+                .contains("external ufw is active")
+        );
+        assert!(
+            coexist_report
+                .format_text()
+                .contains("No table would be installed")
+        );
+
+        // With --mode enforce on the same ufw-active fixture: exact enforce table.
+        let (enforce_report, enforce_ruleset) = ro_host
+            .render(Some(PolicyMode::Enforce), ufw_active, &sources)
+            .unwrap();
+        assert_eq!(enforce_report.mode, PolicyMode::Enforce);
+        let enforce_ruleset = enforce_ruleset.expect("enforce mode builds a table");
+        assert_default_drop(&enforce_ruleset, true);
+        assert!(
+            enforce_report
+                .format_text()
+                .contains("override via --mode enforce")
+        );
+
+        let kernel = TestKernel::default();
+        kernel.restore(&s, || Ok(PolicyMode::Enforce)).unwrap();
+        assert_eq!(enforce_ruleset, kernel.ruleset());
+
+        // Even when firewall.json already persists coexist, --mode enforce previews enforce without writing.
+        fs::write(
+            dir.path().join("firewall.json"),
+            r#"{"mode":"coexist","transport_ports":null}"#,
+        )
+        .unwrap();
+        let before = dir_snapshot(dir.path());
+        let (override_report, override_ruleset) = ro_host
+            .render(Some(PolicyMode::Enforce), ufw_active, &sources)
+            .unwrap();
+        assert_eq!(override_report.mode, PolicyMode::Enforce);
+        assert!(override_report.mode_reason.contains("persisted: coexist"));
+        assert_eq!(override_ruleset.unwrap(), kernel.ruleset());
+        assert_eq!(dir_snapshot(dir.path()), before);
+    }
+
+    #[test]
+    fn load_render_env_handles_env_only_state_only_and_rejects_missing_or_invalid_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let etc = root.path().join("etc");
+        let state = root.path().join("var/lib");
+        let no_env = |_: &str| None;
+
+        // Missing both agent.env and state dir fails clearly.
+        let err = load_render_env(&etc, &state, no_env)
+            .err()
+            .expect("missing config must error");
+        assert!(err.contains("no Orbit agent configuration found"), "{err}");
+
+        // Works with only agent.env present (no NATS credentials, no ORBIT_NODE, no state dir).
+        fs::create_dir_all(etc.join("orbit")).unwrap();
+        fs::write(
+            etc.join("orbit/agent.env"),
+            "ORBIT_FIREWALL_PORTS='{\"nats\":4222,\"agent_nats\":4222,\"realtime\":8443,\"wireguard\":51820}'\n\
+             ORBIT_NATS_URL=nats://10.0.0.1:4222\n\
+             ORBIT_SSH_PORT=2222\n\
+             ORBIT_HTTP_PORT=8080\n",
+        )
+        .unwrap();
+        let loaded = load_render_env(&etc, &state, no_env).unwrap();
+        assert_eq!(loaded.ssh_port_env, Some(2222));
+        assert_eq!(loaded.roles.http_port, 8080);
+        assert_eq!(loaded.roles.firewall_ports.unwrap().nats.get(), 4222);
+        assert!(
+            !state.join("orbit/agent/role-settings.json").exists(),
+            "loading env for render must never write role-settings.json"
+        );
+
+        // Invalid ORBIT_FIREWALL_PORTS fails clearly.
+        let err = load_render_env(&etc, &state, |k| {
+            (k == "ORBIT_FIREWALL_PORTS").then(|| "{bad".into())
+        })
+        .err()
+        .expect("invalid JSON must error");
+        assert!(err.contains("ORBIT_FIREWALL_PORTS"), "{err}");
+
+        // Invalid ORBIT_SSH_PORT fails clearly.
+        let err = load_render_env(&etc, &state, |k| {
+            (k == "ORBIT_SSH_PORT").then(|| "notaport".into())
+        })
+        .err()
+        .expect("invalid ssh port must error");
+        assert!(err.contains("ORBIT_SSH_PORT"), "{err}");
+
+        // Failing ufw probe without firewall.json and without --mode fails clearly.
+        let ro_host = HostFirewall {
+            roles: &loaded.roles,
+            netfilter: PanicNetfilter,
+            wg_config: root.path().join("wg.conf"),
+            etc_ssh: root.path().join("etc_ssh"),
+            ssh_port_env: loaded.ssh_port_env,
+            process_ports_ready: |_| false,
+        };
+        let err = ro_host
+            .render(None, failing_probe, &loaded.sources)
+            .unwrap_err();
+        assert!(err.contains("cannot determine firewall mode"), "{err}");
     }
 }

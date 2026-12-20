@@ -102,6 +102,8 @@ On a dedicated Orbit node (where no external active `ufw` owns host policy), bot
 
 Each change replaces the whole table in one kernel transaction, so the node never holds half a change. Before reporting success, the agent verifies the table comment, base chain hooks, priorities and policies, and the ordered rule expressions and verdicts in each chain. Packet and byte counts can change without triggering a reload. It stores operator rules in `/var/lib/orbit/agent/firewall/rules.json` (root only) and restores the table at startup before connecting to NATS, because the kernel forgets its tables at reboot. Role additions, removals, and node converges re-sync the table automatically when roles or settings change.
 
+Run `orbit-agent firewall render` on a node to preview the exact `inet orbit_firewall` table the agent would apply without modifying the kernel, files, or services and without needing NATS or a running agent service. The output prints a header listing the selected mode, why it was chosen, the role marks, interfaces, port sources, and operator rule count, followed by the nftables table (or pass `--json` for structured output). Pass `--mode enforce` or `--mode coexist` to override the external `ufw` probe and preview the default-drop table before disabling `ufw` on a host.
+
 | Action | Params | Result |
 | --- | --- | --- |
 | `firewall.allow`, `firewall.deny` | `id`, `port`, `protocol`, `source` | `table`, `changed` (false when the table already held the rule), `rules` |

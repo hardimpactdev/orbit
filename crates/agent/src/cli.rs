@@ -14,12 +14,20 @@ pub(crate) fn version_text() -> String {
 
 /// Formatted `--help` / `-h` output for stdout.
 pub(crate) fn help_text() -> String {
+    #[cfg(target_os = "linux")]
+    let commands = "\n\
+         Commands:\n\
+           firewall render [--mode <enforce|coexist>] [--json]\n\
+                            Print the planned nftables table without applying it\n";
+    #[cfg(not(target_os = "linux"))]
+    let commands = "";
     format!(
         "orbit-agent {}\n\
          Orbit node agent daemon.\n\
          \n\
          Usage:\n\
            orbit-agent [OPTIONS]\n\
+         {commands}\
          \n\
          Options:\n\
            -V, --version    Print version and exit\n\
@@ -70,11 +78,20 @@ fn unexpected_arg(arg: &OsString) -> String {
     format!("unexpected argument: {}", arg.to_string_lossy())
 }
 
+/// Arguments for `orbit-agent firewall render`.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FirewallRenderArgs {
+    pub mode: Option<orbit_proto::firewall::PolicyMode>,
+    pub json: bool,
+}
+
 /// Parsed command-line action on Linux.
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LinuxAction {
     Common(CommonAction),
+    FirewallRender(FirewallRenderArgs),
     Egress(&'static str),
     PkgCachePrepare,
     WireguardBootstrap(Vec<OsString>),
@@ -97,6 +114,7 @@ pub(crate) fn parse_linux(args: &[OsString]) -> Result<LinuxAction, String> {
     let mode = rest[0].to_str().ok_or_else(|| unexpected_arg(&rest[0]))?;
     let tail = &rest[1..];
     match mode {
+        "firewall" => parse_firewall(tail),
         crate::executor::processes::egress::HOOK => Ok(LinuxAction::Egress(
             crate::executor::processes::egress::HOOK,
         )),
@@ -137,6 +155,66 @@ pub(crate) fn parse_linux(args: &[OsString]) -> Result<LinuxAction, String> {
             )),
         },
         _ => Err(unexpected_arg(&rest[0])),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_firewall(tail: &[OsString]) -> Result<LinuxAction, String> {
+    const USAGE: &str = "usage: orbit-agent firewall render [--mode <enforce|coexist>] [--json]";
+    let Some(sub) = tail.first() else {
+        return Err(USAGE.into());
+    };
+    let sub_str = sub.to_str().ok_or_else(|| unexpected_arg(sub))?;
+    if matches!(sub_str, "--help" | "-h") && tail.len() == 1 {
+        return Ok(LinuxAction::Common(CommonAction::Help));
+    }
+    if sub_str != "render" {
+        return Err(format!("unknown firewall subcommand: {sub_str}\n{USAGE}"));
+    }
+    let mut mode = None;
+    let mut json = false;
+    let mut i = 1;
+    while i < tail.len() {
+        let arg = tail[i].to_str().ok_or_else(|| unexpected_arg(&tail[i]))?;
+        if matches!(arg, "--help" | "-h") {
+            return Ok(LinuxAction::Common(CommonAction::Help));
+        } else if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix("--mode=") {
+            if mode.is_some() {
+                return Err("--mode specified more than once".into());
+            }
+            mode = Some(parse_policy_mode(value)?);
+            i += 1;
+        } else if arg == "--mode" {
+            if mode.is_some() {
+                return Err("--mode specified more than once".into());
+            }
+            let Some(next) = tail.get(i + 1) else {
+                return Err("missing value for --mode (expected enforce or coexist)".into());
+            };
+            let value = next.to_str().ok_or_else(|| unexpected_arg(next))?;
+            mode = Some(parse_policy_mode(value)?);
+            i += 2;
+        } else {
+            return Err(unexpected_arg(&tail[i]));
+        }
+    }
+    Ok(LinuxAction::FirewallRender(FirewallRenderArgs {
+        mode,
+        json,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_policy_mode(value: &str) -> Result<orbit_proto::firewall::PolicyMode, String> {
+    match value {
+        "enforce" => Ok(orbit_proto::firewall::PolicyMode::Enforce),
+        "coexist" => Ok(orbit_proto::firewall::PolicyMode::Coexist),
+        other => Err(format!(
+            "invalid --mode value '{other}' (expected enforce or coexist)"
+        )),
     }
 }
 
@@ -381,6 +459,43 @@ mod tests {
                 "/var/lib/orbit/agent/remove.json"
             )))
         );
+        assert_eq!(
+            parse_linux(&argv(&["orbit-agent", "firewall", "render"])),
+            Ok(LinuxAction::FirewallRender(FirewallRenderArgs {
+                mode: None,
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                "firewall",
+                "render",
+                "--mode",
+                "enforce"
+            ])),
+            Ok(LinuxAction::FirewallRender(FirewallRenderArgs {
+                mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse_linux(&argv(&[
+                "orbit-agent",
+                "firewall",
+                "render",
+                "--mode=coexist",
+                "--json"
+            ])),
+            Ok(LinuxAction::FirewallRender(FirewallRenderArgs {
+                mode: Some(orbit_proto::firewall::PolicyMode::Coexist),
+                json: true,
+            }))
+        );
+        assert_eq!(
+            parse_linux(&argv(&["orbit-agent", "firewall", "render", "--help"])),
+            Ok(LinuxAction::Common(CommonAction::Help))
+        );
 
         for bad in [
             argv(&["orbit-agent", "--unknown"]),
@@ -390,6 +505,21 @@ mod tests {
             argv(&["orbit-agent", "ai-forwarder", "extra"]),
             argv(&["orbit-agent", orbit_agent_tools::agent_install::SWAP_ARG]),
             argv(&["orbit-agent", crate::executor::node_remove::FINISH_ARG]),
+            argv(&["orbit-agent", "firewall"]),
+            argv(&["orbit-agent", "firewall", "apply"]),
+            argv(&["orbit-agent", "firewall", "render", "--mode"]),
+            argv(&["orbit-agent", "firewall", "render", "--mode", "strict"]),
+            argv(&["orbit-agent", "firewall", "render", "--mode=invalid"]),
+            argv(&[
+                "orbit-agent",
+                "firewall",
+                "render",
+                "--mode",
+                "enforce",
+                "--mode",
+                "coexist",
+            ]),
+            argv(&["orbit-agent", "firewall", "render", "--bogus"]),
         ] {
             assert!(
                 parse_linux(&bad).is_err(),
