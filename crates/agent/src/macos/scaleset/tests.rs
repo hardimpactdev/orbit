@@ -439,6 +439,8 @@ struct TestTempDir {
 
 impl TestTempDir {
     fn new() -> Self {
+        // The host lock and job folders refuse group-writable paths, as under launchd's `022` umask.
+        crate::standard_test_umask();
         let tmp = TempDir::new().expect("create tempdir");
         let root = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
         Self { root, _tmp: tmp }

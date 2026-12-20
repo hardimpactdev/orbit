@@ -1348,6 +1348,8 @@ fn prune_with(
 #[cfg(test)]
 pub(super) fn stub_runs() -> std::sync::MutexGuard<'static, ()> {
     static STUBS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // The tests check the modes the steps leave, which follow the umask.
+    crate::standard_test_umask();
     // A test that panicked while holding the lock leaves nothing for the next one to repair.
     STUBS
         .lock()
