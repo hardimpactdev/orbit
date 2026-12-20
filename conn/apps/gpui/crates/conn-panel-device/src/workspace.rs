@@ -941,6 +941,25 @@ fn render_controls_rail(
                     });
                 })
             },
+            on_toggle_move: {
+                let entity = entity.clone();
+                Rc::new(move |moving, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.annotations.moving = moving;
+                        cx.notify();
+                    });
+                })
+            },
+            on_reassign: {
+                let entity = entity.clone();
+                Rc::new(move |action, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.annotations.moving = None;
+                        cx.emit(action);
+                        cx.notify();
+                    });
+                })
+            },
             on_set_confirming_remove: {
                 let entity = entity.clone();
                 Rc::new(move |confirming, _, cx| {

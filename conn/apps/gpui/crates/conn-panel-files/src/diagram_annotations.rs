@@ -6,8 +6,8 @@
 
 use super::*;
 use conn_annotations::{
-    AnnotationAction, CreateReply, PendingPinDraft, PinComposerCallbacks, QueuePopoverAnchor,
-    QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_pin_composer,
+    AnnotationAction, CreateReply, MoveTargets, PendingPinDraft, PinComposerCallbacks,
+    QueuePopoverAnchor, QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_pin_composer,
     render_queue_popover, toggle_annotation_dictation,
 };
 use conn_state::{AnnotationPinPoint, AnnotationRecord, DetectedDomElement};
@@ -49,10 +49,12 @@ impl FilesPanel {
         annotations: Vec<AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
         project_ready: bool,
+        moves: MoveTargets,
         cx: &mut Context<'_, Self>,
     ) {
         let was_annotating = self.annotations.annotating;
-        self.annotations.sync(annotations, claimers, project_ready);
+        self.annotations
+            .sync(annotations, claimers, project_ready, moves);
         if was_annotating && !self.annotations.annotating {
             self.diagram_pin.anchor = None;
             self.run_diagram_script(&mermaid::annotating_script(false), cx);
@@ -390,6 +392,25 @@ impl FilesPanel {
                 Rc::new(move |id, change, _, cx| {
                     entity.update(cx, |_this, cx| {
                         cx.emit(AnnotationAction::ChangeClaim { id, change });
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_move: {
+                let entity = entity.clone();
+                Rc::new(move |moving, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.annotations.moving = moving;
+                        cx.notify();
+                    });
+                })
+            },
+            on_reassign: {
+                let entity = entity.clone();
+                Rc::new(move |action, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.annotations.moving = None;
+                        cx.emit(action);
                         cx.notify();
                     });
                 })

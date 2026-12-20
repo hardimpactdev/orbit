@@ -92,7 +92,7 @@ fn mount_browser(
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |p, cx| {
-            p.set_annotations(records, claimers(), project_ready, cx);
+            p.set_annotations(records, claimers(), project_ready, Default::default(), cx);
         });
     });
     render_frames(cx, window);

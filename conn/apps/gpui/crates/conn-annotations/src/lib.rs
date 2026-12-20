@@ -54,6 +54,76 @@ pub enum AnnotationAction {
     /// Claim annotation `id` for the thread that owns the panel, or release or complete it
     /// (`annotations.claim`, `.release`, `.complete`).
     ChangeClaim { id: String, change: ClaimChange },
+    /// Move Hub-backed annotation `id` to another thread of the same Orbit Project
+    /// (`annotation:reassign`), fenced on the revision the panel shows. `to_environment_id` is
+    /// the id the destination's own Conn Server reports, never an Orbit target id.
+    Reassign {
+        id: String,
+        expected_revision: i64,
+        to_environment_id: String,
+        to_thread_id: String,
+    },
+}
+
+/// A live thread a pin can move to: on an environment whose Orbit Instance serves the same Orbit
+/// Project as the pin's, named by the id that environment's own server reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveDestination {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub title: String,
+    /// The environment's name, shown after the title.
+    pub environment_label: String,
+}
+
+/// Whether the open thread's pins can move to another thread, and where.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MoveTargets {
+    /// No Move to… at all: a draft, a project whose annotations stay on its Conn Server, or an
+    /// environment whose own id or Orbit Project is not known.
+    #[default]
+    Unavailable,
+    /// The pins live in the Orbit Hub; these are the other threads of the same Orbit Project.
+    Available(Vec<MoveDestination>),
+}
+
+/// The largest integer a JSON number holds exactly.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// Whether `id` is a Hub annotation id: a plain positive decimal number, as Station shows Hub ids.
+/// Only a secondary check: a local Station can number its own annotations too.
+#[must_use]
+pub fn is_hub_annotation_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes[0] != b'0'
+        && bytes.iter().all(u8::is_ascii_digit)
+        && id.parse::<i64>().is_ok()
+}
+
+/// `record.revision` as the `expected_revision` Hub takes: an integral number above zero that a
+/// JSON number holds exactly. `None` otherwise (`NaN`, a fraction, zero or below).
+#[must_use]
+pub fn reassign_revision(record: &AnnotationRecord) -> Option<i64> {
+    expected_revision(record.revision.0)
+}
+
+/// A JSON `revision` as an `expected_revision`: integral, at least 1 and exact in a JSON number.
+#[must_use]
+pub fn expected_revision(revision: f64) -> Option<i64> {
+    (revision.is_finite()
+        && revision.fract() == 0.0
+        && (1.0..=MAX_SAFE_INTEGER).contains(&revision))
+    .then_some(revision as i64)
+}
+
+/// The `expected_revision` a Move to… of `record` sends, when the record can move at all: a Hub
+/// id and a valid revision. Whether its thread's project is Hub-backed is [`MoveTargets`].
+#[must_use]
+pub fn movable_revision(record: &AnnotationRecord) -> Option<i64> {
+    is_hub_annotation_id(&record.id)
+        .then(|| reassign_revision(record))
+        .flatten()
 }
 
 /// Tells the panel that made a pin how `annotations.create` went: the saved record, or the
@@ -166,6 +236,10 @@ pub struct AnnotationUiState {
     pub saving: bool,
     /// Why the server did not save the pending pin. The pin and its comment stay.
     pub save_error: Option<String>,
+    /// Where the open thread's pins can move (Move to…).
+    pub moves: MoveTargets,
+    /// The annotation whose Move to… list is open.
+    pub moving: Option<String>,
     next_seq: u64,
     _input_sub: Subscription,
 }
@@ -217,6 +291,8 @@ impl AnnotationUiState {
             dictation_error: None,
             saving: false,
             save_error: None,
+            moves: MoveTargets::Unavailable,
+            moving: None,
             next_seq: 1,
             _input_sub: input_sub,
         }
@@ -227,10 +303,19 @@ impl AnnotationUiState {
         annotations: Vec<AnnotationRecord>,
         claimers: ClaimerTitles,
         project_ready: bool,
+        moves: MoveTargets,
     ) {
         self.annotations = annotations;
         self.claimers = claimers;
         self.project_ready = project_ready;
+        self.moves = moves;
+        // A Move to… list closes once its pin left, or the thread's pins can no longer move.
+        if let Some(moving) = &self.moving
+            && (!matches!(self.moves, MoveTargets::Available(_))
+                || !self.annotations.iter().any(|record| &record.id == moving))
+        {
+            self.moving = None;
+        }
         if !project_ready {
             self.annotating = false;
             self.pending_pin = None;
@@ -512,6 +597,10 @@ pub struct QueuePopoverCallbacks {
     pub on_remove_ids: Rc<dyn Fn(Vec<String>, &mut Window, &mut gpui_kit::App)>,
     /// Claim, Release or Complete on one annotation's row.
     pub on_change_claim: Rc<dyn Fn(String, ClaimChange, &mut Window, &mut gpui_kit::App)>,
+    /// Opens (`Some(id)`) or closes (`None`) one annotation's Move to… list.
+    pub on_toggle_move: Rc<dyn Fn(Option<String>, &mut Window, &mut gpui_kit::App)>,
+    /// A destination picked in a Move to… list: an [`AnnotationAction::Reassign`].
+    pub on_reassign: Rc<dyn Fn(AnnotationAction, &mut Window, &mut gpui_kit::App)>,
     pub on_set_confirming_remove: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)>,
     pub on_close: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
 }
@@ -712,6 +801,142 @@ fn claim_button(
             .child(label)
             .into_any_element(),
     }
+}
+
+/// The Move to… control on a movable annotation's row. Without a destination it stays, dimmed,
+/// and its tooltip says why.
+fn move_button(
+    id: &str,
+    number: i64,
+    enabled: bool,
+    open: bool,
+    tokens: &Tokens,
+    callbacks: &QueuePopoverCallbacks,
+) -> AnyElement {
+    let hover_bg = to_hsla(tokens.shell_highlight);
+    let color = to_hsla(tokens.muted_foreground);
+    let tooltip = if enabled {
+        "Move to another thread of this Orbit project"
+    } else {
+        "No other thread of this Orbit project to move it to"
+    };
+    let on_toggle = callbacks.on_toggle_move.clone();
+    let id_owned = id.to_owned();
+    div()
+        .id(SharedString::from(format!("ann-move-{id}")))
+        .test_support()
+        .a11y_button(
+            SharedString::from(format!("annotations.item.{number}.move")),
+            format!("Move annotation #{number} to…"),
+        )
+        .flex_shrink_0()
+        .size(px(20.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .conn_fast_tooltip(tooltip, tokens)
+        .when(open, |el| el.bg(hover_bg))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle((!open).then(|| id_owned.clone()), window, cx);
+                })
+        })
+        .when(!enabled, |el| el.opacity(0.4))
+        .child(superhero_icon("superhero/arrow-right.svg", 12.0, color))
+        .into_any_element()
+}
+
+/// The open Move to… list under an annotation's row: one entry per destination thread.
+fn move_list(
+    id: &str,
+    number: i64,
+    revision: i64,
+    destinations: &[MoveDestination],
+    tokens: &Tokens,
+    callbacks: &QueuePopoverCallbacks,
+) -> AnyElement {
+    let fg = to_hsla(tokens.popover_foreground);
+    let muted = to_hsla(tokens.muted_foreground);
+    let hover_bg = to_hsla(tokens.shell_highlight);
+    let mut list = v_flex()
+        .id(SharedString::from(format!("ann-move-list-{id}")))
+        .test_support()
+        .a11y_group(
+            SharedString::from(format!("annotations.item.{number}.move-list")),
+            format!("Move annotation #{number} to"),
+        )
+        .ml(px(POPOVER_ROW_PAD_X_PX + NUMBER_BADGE_PX + 8.0))
+        .mb(px(4.0))
+        .gap(px(1.0))
+        .child(
+            div()
+                .px(px(8.0))
+                .py(px(2.0))
+                .text_size(px(SM_TEXT_PX))
+                .line_height(px(SM_LINE_HEIGHT_PX))
+                .text_color(muted)
+                .child("Move to…"),
+        );
+    for (index, destination) in destinations.iter().enumerate() {
+        let on_reassign = callbacks.on_reassign.clone();
+        let action = AnnotationAction::Reassign {
+            id: id.to_owned(),
+            expected_revision: revision,
+            to_environment_id: destination.environment_id.clone(),
+            to_thread_id: destination.thread_id.clone(),
+        };
+        list = list.child(
+            h_flex()
+                .id(SharedString::from(format!(
+                    "ann-move-to-{id}-{}",
+                    destination.thread_id
+                )))
+                .test_support()
+                .a11y_button(
+                    SharedString::from(format!("annotations.item.{number}.move.{index}")),
+                    format!(
+                        "Move annotation #{number} to {} on {}",
+                        destination.title, destination.environment_label
+                    ),
+                )
+                .items_center()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_reassign(action.clone(), window, cx);
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(UI_TEXT_PX))
+                        .line_height(px(18.0))
+                        .text_color(fg)
+                        .child(destination.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(120.0))
+                        .truncate()
+                        .text_size(px(SM_TEXT_PX))
+                        .line_height(px(SM_LINE_HEIGHT_PX))
+                        .text_color(muted)
+                        .child(destination.environment_label.clone()),
+                ),
+        );
+    }
+    list.into_any_element()
 }
 
 /// Renders the Conn-styled floating Annotation Queue popover (`AnnotationQueuePopover.tsx`),
@@ -1064,6 +1289,34 @@ pub fn render_queue_popover(
                     .child(superhero_icon("superhero/close.svg", 11.0, muted))
             });
 
+            let move_button = match (&state.moves, movable_revision(record)) {
+                (MoveTargets::Available(destinations), Some(_)) => Some(move_button(
+                    &record.id,
+                    number,
+                    !destinations.is_empty(),
+                    state.moving.as_deref() == Some(record.id.as_str()),
+                    tokens,
+                    &callbacks,
+                )),
+                _ => None,
+            };
+            let move_list = match (&state.moves, movable_revision(record)) {
+                (MoveTargets::Available(destinations), Some(revision))
+                    if state.moving.as_deref() == Some(record.id.as_str())
+                        && !destinations.is_empty() =>
+                {
+                    Some(move_list(
+                        &record.id,
+                        number,
+                        revision,
+                        destinations,
+                        tokens,
+                        &callbacks,
+                    ))
+                }
+                _ => None,
+            };
+
             let changes = claim_changes(record);
             let claim_controls = (!changes.is_empty()).then(|| {
                 h_flex().flex_shrink_0().gap(px(2.0)).children(
@@ -1135,9 +1388,10 @@ pub fn render_queue_popover(
                         }),
                 )
                 .children(claim_controls)
+                .children(move_button)
                 .children(remove);
 
-            list = list.child(row);
+            list = list.child(row).children(move_list);
         }
         card = card.child(list);
     }
@@ -1686,7 +1940,40 @@ pub fn render_pin_composer(
 
 #[cfg(test)]
 mod tests {
-    use super::pin_label;
+    use super::{expected_revision, is_hub_annotation_id, pin_label};
+
+    #[test]
+    fn only_a_plain_decimal_id_names_a_hub_annotation() {
+        for id in ["1", "42", "9223372036854775807"] {
+            assert!(is_hub_annotation_id(id), "{id}");
+        }
+        for id in [
+            "",
+            "0",
+            "042",
+            "-1",
+            "+1",
+            "1.0",
+            "4 2",
+            "browser-ann-1",
+            "9223372036854775808",
+        ] {
+            assert!(!is_hub_annotation_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn only_an_integral_positive_revision_is_sent() {
+        assert_eq!(expected_revision(1.0), Some(1));
+        assert_eq!(expected_revision(7.0), Some(7));
+        assert_eq!(
+            expected_revision(9_007_199_254_740_991.0),
+            Some(9_007_199_254_740_991)
+        );
+        for revision in [0.0, -0.0, -1.0, 1.5, 0.999, f64::NAN, f64::INFINITY, 1e300] {
+            assert_eq!(expected_revision(revision), None, "{revision}");
+        }
+    }
 
     #[test]
     fn a_pin_label_names_the_thread_working_on_it() {
