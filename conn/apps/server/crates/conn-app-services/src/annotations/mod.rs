@@ -21,7 +21,10 @@ use conn_app_db::{AppHandle, models::Annotation};
 
 use crate::{clock::Clock, events::AnnotationChanged};
 
+mod managed;
 mod record;
+
+pub use managed::{ManagedAnnotations, ManagedScope, ProjectRoots};
 
 /// The most annotations one project keeps.
 pub const MAX_PER_PROJECT: usize = 1_000;
@@ -163,28 +166,76 @@ pub trait ProjectLookup: Send + Sync + std::fmt::Debug {
 /// through a folder that passes its disk check ([`conn_engine::directory::bound_folder`]).
 /// A project only unbound threads name, a bound thread whose folder is gone, moved or
 /// replaced, and an archived or deleted thread's binding all leave it unknown.
+///
+/// As [`ProjectRoots`], it also knows the folder this server serves (`--cwd`, the Orbit
+/// checkout): with no project row, a project whose folder-derived id
+/// ([`conn_engine::SqliteEngine::project_id_for`]) is that folder's works there.
 #[derive(Clone)]
-pub struct EngineProjects(pub Arc<dyn conn_engine::Engine>);
+pub struct EngineProjects {
+    engine: Arc<dyn conn_engine::Engine>,
+    served_folder: Option<PathBuf>,
+}
 
 impl std::fmt::Debug for EngineProjects {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("EngineProjects")
+        f.debug_struct("EngineProjects")
+            .field("served_folder", &self.served_folder)
+            .finish_non_exhaustive()
     }
+}
+
+impl EngineProjects {
+    pub fn new(engine: Arc<dyn conn_engine::Engine>) -> Self {
+        Self {
+            engine,
+            served_folder: None,
+        }
+    }
+
+    /// The same lookup, knowing that this server serves `folder`.
+    #[must_use]
+    pub fn serving(mut self, folder: PathBuf) -> Self {
+        self.served_folder = Some(folder);
+        self
+    }
+
+    async fn shell(&self) -> Result<Value, String> {
+        self.engine.shell_snapshot().await.map_err(|e| match e {
+            conn_engine::EngineError::Internal(message) => message,
+            conn_engine::EngineError::Rejected(_) => "The shell snapshot was refused.".into(),
+        })
+    }
+
+    /// Whether `project_id` is the folder-derived id of the served folder, as written or
+    /// with its links resolved.
+    async fn is_served_project(&self, project_id: &str) -> Option<PathBuf> {
+        let served = self.served_folder.as_ref()?;
+        let named = |folder: &Path| {
+            folder.to_str().is_some_and(|folder| {
+                conn_engine::SqliteEngine::project_id_for(folder) == project_id
+            })
+        };
+        if named(served) {
+            return Some(served.clone());
+        }
+        let canonical = tokio::fs::canonicalize(served).await.ok()?;
+        named(&canonical).then(|| served.clone())
+    }
+}
+
+/// The project row `project_id` names, if it is not deleted.
+fn project_row<'a>(shell: &'a Value, project_id: &str) -> Option<&'a Value> {
+    shell["projects"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"] == project_id && p["deletedAt"].is_null())
 }
 
 impl ProjectLookup for EngineProjects {
     fn exists(&self, project_id: String) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(async move {
-            let shell = self.0.shell_snapshot().await.map_err(|e| match e {
-                conn_engine::EngineError::Internal(message) => message,
-                conn_engine::EngineError::Rejected(_) => "The shell snapshot was refused.".into(),
-            })?;
-            let has_row = shell["projects"].as_array().is_some_and(|projects| {
-                projects
-                    .iter()
-                    .any(|p| p["id"] == project_id.as_str() && p["deletedAt"].is_null())
-            });
-            if has_row {
+            let shell = self.shell().await?;
+            if project_row(&shell, &project_id).is_some() {
                 return Ok(true);
             }
             Ok(verified_binding(&shell, &project_id).await)
@@ -192,8 +243,33 @@ impl ProjectLookup for EngineProjects {
     }
 }
 
+impl ProjectRoots for EngineProjects {
+    /// The project row's folder; with no row (7D-8c), the served folder when `project_id` is
+    /// its folder-derived id, else the verified folder of a live thread bound to it.
+    fn root(&self, project_id: String) -> BoxFuture<'_, Result<Option<PathBuf>, String>> {
+        Box::pin(async move {
+            let shell = self.shell().await?;
+            if let Some(row) = project_row(&shell, &project_id) {
+                return Ok(row["workspaceRoot"].as_str().map(PathBuf::from));
+            }
+            if let Some(served) = self.is_served_project(&project_id).await {
+                return Ok(Some(served));
+            }
+            Ok(verified_bound_folder(&shell, &project_id)
+                .await
+                .map(PathBuf::from))
+        })
+    }
+}
+
 /// Whether a live thread of `project_id` is bound to a folder that passes its disk check.
 async fn verified_binding(shell: &Value, project_id: &str) -> bool {
+    verified_bound_folder(shell, project_id).await.is_some()
+}
+
+/// The folder of the first live thread of `project_id` bound to a folder that passes its disk
+/// check.
+async fn verified_bound_folder(shell: &Value, project_id: &str) -> Option<String> {
     let bound = shell["threads"]
         .as_array()
         .into_iter()
@@ -205,14 +281,11 @@ async fn verified_binding(shell: &Value, project_id: &str) -> bool {
                 && conn_engine::directory::is_bound(t)
         });
     for thread in bound {
-        if matches!(
-            conn_engine::directory::bound_folder(thread).await,
-            Ok(Some(_))
-        ) {
-            return true;
+        if let Ok(Some(folder)) = conn_engine::directory::bound_folder(thread).await {
+            return Some(folder);
         }
     }
-    false
+    None
 }
 
 /// A decoded `data:image/...;base64,` screenshot.
@@ -926,6 +999,8 @@ struct Inner {
     swept_dirs: StdMutex<HashSet<PathBuf>>,
     /// Broadcast channel for live annotation change notifications.
     changes: broadcast::Sender<AnnotationChanged>,
+    /// The store that owns managed projects' annotations (the Orbit Hub), set once at start.
+    managed: std::sync::OnceLock<Arc<dyn ManagedAnnotations>>,
     /// Test-only: simulate an error occurring right after `create` commits in SQLite.
     #[cfg(test)]
     fail_after_create_commit: std::sync::atomic::AtomicBool,
@@ -957,6 +1032,7 @@ impl Annotations {
                 imported: StdMutex::new(HashSet::new()),
                 swept_dirs: StdMutex::new(HashSet::new()),
                 changes,
+                managed: std::sync::OnceLock::new(),
                 #[cfg(test)]
                 fail_after_create_commit: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
@@ -1141,6 +1217,11 @@ impl Annotations {
         if comment.is_empty() {
             return Err(AnnotationError::invalid("An annotation needs a comment."));
         }
+        if let Some((hub, scope)) = self.managed(project_id).await? {
+            let annotation = hub.update(scope, id, comment, viewer.clone()).await?;
+            self.notify_managed(project_id, Some(&annotation));
+            return Ok(annotation);
+        }
         self.require_project(project_id).await?;
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
@@ -1219,6 +1300,59 @@ impl Annotations {
     /// Subscribe to raw [`AnnotationChanged`] events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<AnnotationChanged> {
         self.inner.changes.subscribe()
+    }
+
+    /// Hands managed projects' annotations to `hook` (the Orbit Hub). Set once, at start;
+    /// a second hook is refused.
+    pub fn manage_with(&self, hook: Arc<dyn ManagedAnnotations>) -> Result<(), String> {
+        self.inner
+            .managed
+            .set(hook)
+            .map_err(|_| "The annotations already have a managing store.".to_owned())
+    }
+
+    /// The hook and scope when `project_id` is managed. An error fails the call: it never
+    /// falls back to the local table.
+    async fn managed(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<(Arc<dyn ManagedAnnotations>, ManagedScope)>, AnnotationError> {
+        let Some(hook) = self.inner.managed.get() else {
+            return Ok(None);
+        };
+        Ok(hook
+            .scope(project_id.to_owned())
+            .await?
+            .map(|scope| (hook.clone(), scope)))
+    }
+
+    /// Announces a change the managing store confirmed.
+    fn notify_managed(&self, project_id: &str, annotation: Option<&Value>) {
+        let revision = annotation.and_then(|a| a["revision"].as_i64()).unwrap_or(0);
+        self.notify(project_id, revision);
+    }
+
+    /// The local pre-send draft captures of a managed project: owned by a draft, not yet by a
+    /// thread. They stay in SQLite until the draft's thread replays them (8D-1a Pt2c-ii).
+    async fn pending_drafts(&self, project_id: &str) -> Result<Vec<Value>, AnnotationError> {
+        let project = project_id.to_owned();
+        let rows = self
+            .inner
+            .app
+            .scope(async || {
+                Annotation::query()
+                    .filter(Annotation::project_id.eq(project))
+                    .order_by(Annotation::number.asc())
+                    .get()
+                    .await
+            })
+            .await
+            .map_err(|_| AnnotationError::store("Could not read the annotations."))?;
+        Ok(rows
+            .iter()
+            .filter(|row| row.source_draft_id.is_some() && row.source_thread_id.is_none())
+            .map(row_to_json)
+            .collect())
     }
 
     fn directory(&self, project_id: &str) -> Result<(String, PathBuf), AnnotationError> {
@@ -1801,6 +1935,13 @@ impl Annotations {
         project_id: &str,
         viewer: &AnnotationViewer,
     ) -> Result<Value, AnnotationError> {
+        if let Some((hub, scope)) = self.managed(project_id).await? {
+            let mut annotations = hub.list(scope, viewer.clone()).await?;
+            if *viewer == AnnotationViewer::User {
+                annotations.extend(self.pending_drafts(project_id).await?);
+            }
+            return Ok(json!({ "annotations": annotations }));
+        }
         self.require_project(project_id).await?;
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
@@ -1834,8 +1975,10 @@ impl Annotations {
         &self,
         project_id: &str,
     ) -> Result<mpsc::Receiver<Result<Value, AnnotationError>>, AnnotationError> {
-        self.require_project(project_id).await?;
-        let _ = self.directory(project_id)?;
+        if self.managed(project_id).await?.is_none() {
+            self.require_project(project_id).await?;
+            let _ = self.directory(project_id)?;
+        }
         let mut events = self.inner.changes.subscribe();
         let first = self.list(project_id).await?;
         let (tx, rx) = mpsc::channel(1);
@@ -1887,14 +2030,33 @@ impl Annotations {
         owner: AnnotationOwner,
     ) -> Result<Value, AnnotationError> {
         owner.validate()?;
+        if capture.comment.trim().is_empty() {
+            return Err(AnnotationError::invalid("An annotation needs a comment."));
+        }
+        require_id(&capture.id)?;
+        // A managed project's thread-owned capture goes to the managing store. A pre-send
+        // draft capture stays local until its thread replays it (8D-1a Pt2c-ii); a capture
+        // without an owner thread or draft has no owner the Hub could take.
+        if let Some((hub, scope)) = self.managed(project_id).await? {
+            match (&owner.thread_id, &owner.draft_id) {
+                (Some(thread_id), _) => {
+                    let annotation = hub.create(scope, capture, thread_id.clone()).await?;
+                    self.notify_managed(project_id, Some(&annotation));
+                    return Ok(annotation);
+                }
+                (None, Some(_)) => {}
+                (None, None) => {
+                    return Err(AnnotationError::invalid(
+                        "This project's annotations live in Orbit: a capture needs its thread (sourceThreadId) or draft (sourceDraftId).",
+                    ));
+                }
+            }
+        }
         let AnnotationOwner {
             thread_id: source_thread_id,
             draft_id: source_draft_id,
         } = owner;
         let comment = capture.comment.trim().to_owned();
-        if comment.is_empty() {
-            return Err(AnnotationError::invalid("An annotation needs a comment."));
-        }
         let mut capture = capture;
         let image = match capture.screenshot.take() {
             None => None,
@@ -2255,6 +2417,13 @@ impl Annotations {
         ids: Option<Vec<String>>,
         scope: Option<AnnotationRemoveInputScope>,
     ) -> Result<Vec<String>, AnnotationError> {
+        if let Some((hub, managed)) = self.managed(project_id).await? {
+            let removed = hub.remove(managed, ids, scope).await?;
+            if !removed.is_empty() {
+                self.notify_managed(project_id, None);
+            }
+            return Ok(removed);
+        }
         self.require_project(project_id).await?;
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
@@ -2424,6 +2593,13 @@ impl Annotations {
     ) -> Result<Option<Value>, AnnotationError> {
         if let Some(id) = &id {
             require_id(id)?;
+        }
+        if let Some((hub, scope)) = self.managed(project_id).await? {
+            let claimed = hub.claim(scope, id, caller).await?;
+            if let Some(annotation) = &claimed {
+                self.notify_managed(project_id, Some(annotation));
+            }
+            return Ok(claimed);
         }
         self.require_project(project_id).await?;
         let (dir_name, dir) = self.directory(project_id)?;
@@ -2637,6 +2813,13 @@ impl Annotations {
         viewer: &AnnotationViewer,
     ) -> Result<Value, AnnotationError> {
         require_id(&id)?;
+        if let Some((hub, scope)) = self.managed(project_id).await? {
+            let annotation = hub
+                .complete(scope, id, summary, check, viewer.clone())
+                .await?;
+            self.notify_managed(project_id, Some(&annotation));
+            return Ok(annotation);
+        }
         self.require_project(project_id).await?;
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
@@ -2799,6 +2982,13 @@ impl Annotations {
                 "A question needs the question as summary.",
             ));
         }
+        if let Some((hub, scope)) = self.managed(project_id).await? {
+            let annotation = hub
+                .release(scope, id, text_summary, question, check, viewer.clone())
+                .await?;
+            self.notify_managed(project_id, Some(&annotation));
+            return Ok(annotation);
+        }
         self.require_project(project_id).await?;
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
@@ -2919,6 +3109,10 @@ impl Annotations {
         id: String,
     ) -> Result<Option<PathBuf>, AnnotationError> {
         require_id(&id)?;
+        // The Hub keeps a managed annotation's screenshot; no local file stands for it.
+        if self.managed(project_id).await?.is_some() {
+            return Ok(None);
+        }
         self.require_project(project_id).await?;
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);

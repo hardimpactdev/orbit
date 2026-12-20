@@ -153,6 +153,27 @@ request is shown over it. Shell rows carry every open request's ID, kind and tim
 Conn-only `openRequests` field; `pendingRuntimeRequest` and its order are unchanged. Proven by
 the stream tests in `routes/open_requests.rs`; Technician and Hub recovery is not proven here.
 
+**Orbit-managed annotations live in the Hub (2026-12-20, 8D-1a Pt2c-i):** a project is managed
+when `/etc/orbit/instance` names the Instance's Orbit Project (`orbitInstance.projectId`) and
+the project's folder is the folder this server serves, both with links resolved. The folder
+comes from `EngineProjects::root` (`ProjectRoots`): the project row, else for a rowless
+checkout (7D-8c) the served folder's folder-derived id, else a live thread's verified bound
+folder. A managed project's list, create (thread-owned), update, claim, complete, release and
+remove go only to the Hub's annotation routes (`orbit_link::HubAnnotationClient`, no proxy, by
+WireGuard identity), owned by this server's environment id and the call's thread. Hub ids show
+as decimal strings; any other id is not found. Hub `404` is `AnnotationNotFoundError`, `409`
+a conflict, not-holder, removed or invalid error; any other failure is an
+`AnnotationStoreError`. A failed Hub call or an unmappable target never falls back to SQLite.
+The intake (`hub_annotations::hub_intake`, shared with Pt2c-ii) sends `capture_id` and
+`Idempotency-Key` `sha256("{project_id}:{annotation_id}")` and a target from the panel id, else
+the app bundle id, else the capture's (or the Instance's) `https://` host. A confirmed Hub
+change fires the local notify. Every other project stays on SQLite with no Hub call. Not here:
+pre-send draft captures stay in SQLite (the Hub replay on `launchThread` is Pt2c-ii), older
+SQLite rows of a newly managed project are not moved, screenshots are not sent to the Hub, and
+Hub `annotation.invalidated` is not followed. Proven offline by `hub_annotations_tests.rs` (a
+real instance file, `Environment` and engine with no project rows, a fake Hub) and the
+`orbit_link` client tests; not proven against a live Hub.
+
 **Annotations have an owner thread or draft (2026-12-19, 8D-1a part 1):** `annotations.create`
 records `sourceThreadId` (a live thread of the project) or `sourceDraftId` (a pre-send draft)
 on a new annotation; a new capture of the same id keeps the first owner (migration
