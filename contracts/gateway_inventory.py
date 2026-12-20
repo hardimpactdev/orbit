@@ -515,7 +515,12 @@ def join_callers(root: Path, inventory: dict, module, problems: list[str], open_
         entry["callers"] = []
     inventory["unserved_calls"] = []
     try:
-        calls = module.validate(root, inventory)
+        combined = getattr(module, "validate_with_non_calls", None)
+        if callable(combined):
+            calls, other = combined(root, inventory)
+        else:
+            calls = module.validate(root, inventory)
+            other = None
     except Exception as error:  # noqa: BLE001 - a crash in the joined module is an unreadable input
         raise InputError(f"{CALLERS} validate failed: {type(error).__name__}: {error}") from error
     if not isinstance(calls, list):
@@ -542,7 +547,12 @@ def join_callers(root: Path, inventory: dict, module, problems: list[str], open_
             target["callers"].append(record)
             if call["id"] not in current and not past[call["id"]]["gap"]:
                 problems.append(f"caller {where}: calls unsupported {call['id']}, which operations.txt does not mark GAP")
-    inventory["classified_non_calls"] = non_calls(root, inventory, module)
+    if other is None:
+        other = non_calls(root, inventory, module)
+    inventory["classified_non_calls"] = None if other is None else [
+        {k: o.get(k) for k in ("client", "source", "kind", "status", "scope", "note", "retirement")}
+        for o in other if not o.get("problems")
+    ]
     bridges = [c["source"] for c in inventory["classified_non_calls"] or [] if c["status"] == PANEL_BRIDGE]
     inventory["panel_bridge"] = bridges
     for entry in current.values():
@@ -560,8 +570,7 @@ def non_calls(root: Path, inventory: dict, module) -> list[dict] | None:
         _, other, _ = full(root, inventory)
     except Exception as error:  # noqa: BLE001 - a crash in the joined module is an unreadable input
         raise InputError(f"{CALLERS} inventory failed: {type(error).__name__}: {error}") from error
-    return [{k: o.get(k) for k in ("client", "source", "kind", "status", "scope", "note", "retirement")}
-            for o in other if not o.get("problems")]
+    return other
 
 
 def operation_use(entry: dict, open_admission: dict, bridge: bool) -> dict:

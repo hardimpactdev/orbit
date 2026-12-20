@@ -351,6 +351,7 @@ def scan_text(text: str, rel: str, extractors: list[dict], methods: list[dict] |
     """Every Gateway call this file's code makes or allows, as scanner sites."""
     lines = code_lines(text, rel, test_file)
     names = enclosing(lines)
+    extractors = [e for e in extractors if re.fullmatch(e["file"], rel)]
     methods = methods or []
     sites: list[dict] = []
 
@@ -387,8 +388,6 @@ def scan_text(text: str, rel: str, extractors: list[dict], methods: list[dict] |
         for call in CONTRACT_REQUEST.finditer(code):
             add(index, "contract-request", "*", f"contract:{call.group(1) or call.group(2)}")
         for extractor in extractors:
-            if not re.fullmatch(extractor["file"], rel):
-                continue
             for call in re.finditer(extractor["pattern"], code):
                 add(index, "relative", *relative(extractor, call, code, lines, index, rel))
     if rel.endswith("conn-orbit/src/gateway.rs"):
@@ -610,7 +609,8 @@ def lookup(document: dict, method: str, path: str) -> tuple[dict | None, dict | 
     `instance-show`. Parameter names never matter."""
     want = shape(path)
     served = next((op for op in document["operations"]
-                   if op["method"] == method and op.get("path_shape", shape(op["path"])) == want), None)
+                   if op["method"] == method
+                   and (op["path_shape"] if "path_shape" in op else shape(op["path"])) == want), None)
     old = next((h for h in document["historical"]
                 if h["method"] == method and shape(h["path"]) == want), None)
     return served, old
@@ -1151,6 +1151,12 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
 def validate(root: Path, document: dict) -> list[dict]:
     """The join `gateway_inventory.py` calls: one record per call, then one record (id None) per
     problem that belongs to no call, such as an undocumented call site."""
+    records, _ = validate_with_non_calls(root, document)
+    return records
+
+
+def validate_with_non_calls(root: Path, document: dict) -> tuple[list[dict], list[dict]]:
+    """Return validation records and classified non-calls from the same scan."""
     calls, other, loose = inventory(root, document)
     records = list(calls)
     for record in other:
@@ -1162,7 +1168,7 @@ def validate(root: Path, document: dict) -> list[dict]:
         records.append({"id": None, "method": None, "path": None, "client": None,
                         "consumer": None, "source": source, "status": None,
                         "problems": [problem]})
-    return records
+    return records, other
 
 
 def non_caller(root: Path, check: dict) -> dict:

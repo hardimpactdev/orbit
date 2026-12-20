@@ -28,9 +28,12 @@ callers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(callers)
 # 3L removed conn-orbit's test-only panels helper; the stale-exception test plants test_callers'
 # copy of it with its row, baseline entry, Commander decision and non-call classification.
-fixture_spec = importlib.util.spec_from_file_location("test_callers_fixture", HERE / "test_callers.py")
-fixture = importlib.util.module_from_spec(fixture_spec)
-fixture_spec.loader.exec_module(fixture)
+if __package__:
+    from . import test_callers as fixture
+else:  # Running this file directly under python3 -I.
+    fixture_spec = importlib.util.spec_from_file_location("test_callers_fixture", HERE / "test_callers.py")
+    fixture = importlib.util.module_from_spec(fixture_spec)
+    fixture_spec.loader.exec_module(fixture)
 
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
 PANELS = "conn/crates/conn-orbit/src/panels.rs"
@@ -52,8 +55,7 @@ class Production(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.doc = callers.document_from(ROOT)
-        cls.calls, cls.other, cls.loose = callers.inventory(ROOT, cls.doc)
+        cls.doc, (cls.calls, cls.other, cls.loose) = fixture.checkout()
 
     def test_the_real_tree_passes_with_a_supported_caller(self):
         found = [p for r in self.calls + self.other for p in r["problems"]] + self.loose
