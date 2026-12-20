@@ -2,6 +2,46 @@ import CGVirtualDisplayPrivate
 import CoreGraphics
 import Foundation
 
+/// Captures each physical display's mode once before a virtual display is created or mirrored,
+/// ignores further captures while a virtual display is active, and returns the saved modes once
+/// on release.
+struct SavedDisplayModes<Mode> {
+    struct Entry {
+        let id: CGDirectDisplayID
+        let mode: Mode
+    }
+
+    private(set) var entries: [Entry] = []
+    private(set) var isCaptured = false
+
+    /// Records the modes of `displays` if none are currently captured. Calling again while
+    /// active (before `take()` or `clear()`) is a no-op so mirrored modes cannot overwrite the
+    /// original physical modes.
+    mutating func captureIfNeeded(
+        displays: [CGDirectDisplayID],
+        modeOf: (CGDirectDisplayID) -> Mode?
+    ) {
+        guard !isCaptured else { return }
+        entries = displays.compactMap { id in
+            modeOf(id).map { Entry(id: id, mode: $0) }
+        }
+        isCaptured = true
+    }
+
+    /// Returns the saved entries and resets the store for the next virtual display lifecycle.
+    mutating func take() -> [Entry] {
+        let saved = entries
+        clear()
+        return saved
+    }
+
+    /// Drops any saved entries without restoring them.
+    mutating func clear() {
+        entries = []
+        isCaptured = false
+    }
+}
+
 /// The dynamic mode's display: one `CGVirtualDisplay`, sized to the client's view at 2x and
 /// made the Mac's main display, so macOS lays its desktop out for exactly that view.
 ///
@@ -65,9 +105,9 @@ final class VirtualDisplayController: @unchecked Sendable {
     private var display: CGVirtualDisplay?
     private var owner: Int?
     private var size: (width: Int, height: Int)?
-    /// The displays mirroring the virtual one, with the mode each had before, restored when
-    /// the virtual display goes.
-    private var mirrored: [(id: CGDirectDisplayID, mode: CGDisplayMode?)] = []
+    /// Each physical display's mode captured before the virtual display is created or mirrored,
+    /// restored when the virtual display goes.
+    private var savedModes = SavedDisplayModes<CGDisplayMode>()
 
     /// `width` by `height` points, clamped to the served range, in even numbers.
     static func clamp(width: UInt32, height: UInt32) -> (width: Int, height: Int) {
@@ -118,7 +158,14 @@ final class VirtualDisplayController: @unchecked Sendable {
     private func ensure(width: Int, height: Int) -> Result<CGDirectDisplayID, Failure> {
         let created = display == nil
         if created {
-            guard let next = makeDisplay() else { return .failure(.unavailable) }
+            // Capture physical display modes before creating the virtual display: macOS
+            // remembers the mirror arrangement for our vendor/product/serial and can mirror
+            // onto the new display as soon as it comes online, before `arrange` runs.
+            savedModes.captureIfNeeded(displays: Self.onlineDisplays(), modeOf: CGDisplayCopyDisplayMode)
+            guard let next = makeDisplay() else {
+                savedModes.clear()
+                return .failure(.unavailable)
+            }
             display = next
         }
         // No local strong reference to the display: `tearDown` must be able to drop the last one.
@@ -210,7 +257,10 @@ final class VirtualDisplayController: @unchecked Sendable {
         descriptor.terminationHandler = { [weak self] _, _ in
             // On `queue`: the window server ended the display.
             connLog("virtual display terminated by the system")
-            self?.forget()
+            guard let self else { return }
+            let restore = self.savedModes.take()
+            self.forget()
+            self.restoreModes(restore)
         }
         return CGVirtualDisplay(descriptor: descriptor)
     }
@@ -218,9 +268,7 @@ final class VirtualDisplayController: @unchecked Sendable {
     /// Puts the virtual display at (0, 0), so it is the main display, keeps it out of any
     /// mirror set, and has every other display mirror it.
     private func arrange(_ id: CGDirectDisplayID) {
-        mirrored = Self.onlineDisplays()
-            .filter { $0 != id }
-            .map { (id: $0, mode: CGDisplayCopyDisplayMode($0)) }
+        let others = Self.onlineDisplays().filter { $0 != id }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else {
             connLog("virtual display: could not begin a display configuration")
@@ -228,8 +276,8 @@ final class VirtualDisplayController: @unchecked Sendable {
         }
         var status = CGConfigureDisplayMirrorOfDisplay(config, id, kCGNullDirectDisplay)
         if status == .success { status = CGConfigureDisplayOrigin(config, id, 0, 0) }
-        for other in mirrored where status == .success {
-            status = CGConfigureDisplayMirrorOfDisplay(config, other.id, id)
+        for other in others where status == .success {
+            status = CGConfigureDisplayMirrorOfDisplay(config, other, id)
         }
         guard status == .success else {
             connLog("virtual display: arranging failed (CGError \(status.rawValue))")
@@ -247,7 +295,7 @@ final class VirtualDisplayController: @unchecked Sendable {
             forget()
             return
         }
-        let restore = mirrored
+        let restore = savedModes.take()
         let started = Date()
         // Dropping the last reference removes the display from the window server.
         autoreleasepool { display = nil }
@@ -264,16 +312,18 @@ final class VirtualDisplayController: @unchecked Sendable {
 
     /// Gives each display that mirrored the virtual one its mode back, if leaving the mirror
     /// set did not.
-    private func restoreModes(_ displays: [(id: CGDirectDisplayID, mode: CGDisplayMode?)]) {
-        for (id, mode) in displays {
-            guard let mode, Self.isOnline(id) else { continue }
-            if let current = CGDisplayCopyDisplayMode(id),
-               current.pixelWidth == mode.pixelWidth, current.pixelHeight == mode.pixelHeight,
-               current.width == mode.width, current.height == mode.height {
+    private func restoreModes(_ displays: [SavedDisplayModes<CGDisplayMode>.Entry]) {
+        for entry in displays {
+            guard Self.isOnline(entry.id) else { continue }
+            if let current = CGDisplayCopyDisplayMode(entry.id),
+               current.pixelWidth == entry.mode.pixelWidth,
+               current.pixelHeight == entry.mode.pixelHeight,
+               current.width == entry.mode.width,
+               current.height == entry.mode.height {
                 continue
             }
-            let status = CGDisplaySetDisplayMode(id, mode, nil)
-            connLog("display \(id): restored \(mode.width)x\(mode.height) pt (CGError \(status.rawValue))")
+            let status = CGDisplaySetDisplayMode(entry.id, entry.mode, nil)
+            connLog("display \(entry.id): restored \(entry.mode.width)x\(entry.mode.height) pt (CGError \(status.rawValue))")
         }
     }
 
@@ -281,7 +331,7 @@ final class VirtualDisplayController: @unchecked Sendable {
         display = nil
         owner = nil
         size = nil
-        mirrored = []
+        savedModes.clear()
     }
 
     /// Polls `condition` until it holds or `settleTimeout` passes.
