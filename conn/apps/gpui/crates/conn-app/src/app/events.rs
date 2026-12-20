@@ -528,6 +528,7 @@ impl ConnApp {
         }
         self.reconcile_opened_thread(None, &item);
         self.note_primary_shell_item(&item);
+        self.trace_primary_shell_item();
         let touches_projects_or_colliding_thread = match &item {
             conn_state::ShellStreamItem::Snapshot(_)
             | conn_state::ShellStreamItem::ProjectUpdated(_)
@@ -569,6 +570,7 @@ impl ConnApp {
         }
         if self.shell.synchronized {
             self.note_guest_shell_synced();
+            self.release_background_linked(cx);
         }
         self.save_primary_shell(false);
         if self.shell.synchronized
@@ -686,6 +688,8 @@ impl ConnApp {
                         status,
                         ConnectionStatus::Reconnecting { .. } | ConnectionStatus::Failed(_)
                     ) {
+                        // The primary shell will not sync soon: the other machines go ahead.
+                        self.release_background_linked(cx);
                         let env = self.server_url.clone();
                         self.fail_question_reconciles_for_env(
                             env.as_deref(),

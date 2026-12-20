@@ -8,6 +8,7 @@ use crate::sidebar::thread_menu::{
 };
 
 use super::ConnApp;
+use crate::orbit_sync::ProfileTrigger;
 
 impl ConnApp {
     /// Opens (or closes) the `Cmd+K` command palette.
@@ -172,7 +173,7 @@ impl ConnApp {
                     app.set_persist_composer_context_strip(*enabled, cx);
                 }
                 SettingsEvent::OrbitSyncNow => {
-                    app.sync_orbit_profile(true, cx);
+                    app.sync_orbit_profile(true, ProfileTrigger::Settings, cx);
                 }
                 SettingsEvent::OrbitBindProfile(profile_id) => {
                     app.bind_orbit_profile(*profile_id, cx);
@@ -211,21 +212,21 @@ impl ConnApp {
                     app.orbit.snapshot.prefs.sync_workspaces = *enabled;
                     app.orbit.persist_snapshot();
                     if *enabled {
-                        app.sync_orbit_profile(false, cx);
+                        app.sync_orbit_profile(false, ProfileTrigger::Settings, cx);
                     }
                 }
                 SettingsEvent::OrbitToggleSyncAppearance(enabled) => {
                     app.orbit.snapshot.prefs.sync_appearance = *enabled;
                     app.orbit.persist_snapshot();
                     if *enabled {
-                        app.sync_orbit_profile(true, cx);
+                        app.sync_orbit_profile(true, ProfileTrigger::Settings, cx);
                     }
                 }
                 SettingsEvent::OrbitToggleSyncDesktopSettings(enabled) => {
                     app.orbit.snapshot.prefs.sync_desktop_settings = *enabled;
                     app.orbit.persist_snapshot();
                     if *enabled {
-                        app.sync_orbit_profile(false, cx);
+                        app.sync_orbit_profile(false, ProfileTrigger::Settings, cx);
                     }
                 }
                 SettingsEvent::Close => {

@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::projects::{OrbitProjectIcon, ProjectSyncChanges, ProjectSyncSnapshot};
 use conn_desktop::orbit::{
-    CachedOrigin, CachedProjectSync, CachedSyncError, CachedSyncOutcome, ProjectIdentityCache,
+    CachedOrigin, CachedProjectSync, CachedSyncError, CachedSyncOutcome, GatewayTransport,
+    ProjectIdentityCache,
 };
 use conn_state::{HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon};
 
@@ -452,6 +453,132 @@ fn hub_icon_of(icon: &OrbitProjectIcon) -> Option<HubProjectIcon> {
     })
 }
 
+/// Why a profile read started, for `handover.log` (`orbit_profile trigger=…`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileTrigger {
+    /// The launch.
+    Startup,
+    /// Orbit realtime sent `ProfileChanged` (a notice, a reconnect, or a poll without one).
+    Realtime,
+    /// The periodic binding check.
+    Renewal,
+    /// A panel's place retried its Hub registration.
+    PanelRetry,
+    /// An Orbit Instance woke.
+    InstanceWoken,
+    /// Settings asked for it (Sync now, a sync switch turned on).
+    Settings,
+    /// "Use the profile" pulled it onto this device.
+    Pull,
+    /// A restored backup was pushed.
+    Restore,
+    /// This device was bound to a profile.
+    Bind,
+    /// A new profile was created and bound.
+    Create,
+}
+
+impl ProfileTrigger {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Realtime => "realtime",
+            Self::Renewal => "renewal",
+            Self::PanelRetry => "panel_retry",
+            Self::InstanceWoken => "instance_woken",
+            Self::Settings => "settings",
+            Self::Pull => "pull",
+            Self::Restore => "restore",
+            Self::Bind => "bind",
+            Self::Create => "create",
+        }
+    }
+}
+
+/// One asked-for profile read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProfileRequest {
+    pub(crate) allow_theme_adopt: bool,
+    pub(crate) trigger: ProfileTrigger,
+}
+
+/// What a finished profile read leads to ([`ProfileFetches::finish`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileFetchDone {
+    /// A bind or a profile creation replaced the read: its answer is dropped.
+    Stale,
+    /// Apply the answer. With `next`, a request came while it ran: that read starts now, under
+    /// the generation given.
+    Current { next: Option<(u64, ProfileRequest)> },
+}
+
+/// Runs one profile read at a time. A request while one runs marks it dirty: one more read
+/// follows it, for every request that came meanwhile, since the running one may have read
+/// before what they ask about. A bind or a profile creation replaces the running read; its
+/// answer, read for the old binding, is dropped when it comes, and what it was asked for is
+/// read again after the bind, which may fail before it reads anything.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProfileFetches {
+    /// Bumped by every read started.
+    generation: u64,
+    /// The read that runs now: its generation and, for a plain read, its request.
+    running: Option<(u64, Option<ProfileRequest>)>,
+    /// The requests that came while it ran, merged.
+    trailing: Option<ProfileRequest>,
+}
+
+impl ProfileFetches {
+    /// `request` came. Returns the generation to start its read under, or `None` when a read
+    /// runs: it follows that one.
+    pub(crate) fn request(&mut self, request: ProfileRequest) -> Option<u64> {
+        if self.running.is_none() {
+            return Some(self.start(Some(request)));
+        }
+        self.queue(request);
+        None
+    }
+
+    /// A bind or a profile creation starts and replaces the running read. The requests queued,
+    /// and the replaced read's own, follow it: the bind may fail before it reads anything.
+    /// Returns its generation.
+    pub(crate) fn supersede(&mut self) -> u64 {
+        if let Some((_, Some(replaced))) = self.running {
+            self.queue(replaced);
+        }
+        self.start(None)
+    }
+
+    /// The read started under `generation` finished.
+    pub(crate) fn finish(&mut self, generation: u64) -> ProfileFetchDone {
+        if self.running.map(|(running, _)| running) != Some(generation) {
+            return ProfileFetchDone::Stale;
+        }
+        self.running = None;
+        let next = self
+            .trailing
+            .take()
+            .map(|request| (self.start(Some(request)), request));
+        ProfileFetchDone::Current { next }
+    }
+
+    /// Merges `request` into the one queued to follow the running read.
+    fn queue(&mut self, request: ProfileRequest) {
+        self.trailing = Some(match self.trailing {
+            Some(queued) => ProfileRequest {
+                allow_theme_adopt: queued.allow_theme_adopt || request.allow_theme_adopt,
+                trigger: queued.trigger,
+            },
+            None => request,
+        });
+    }
+
+    fn start(&mut self, request: Option<ProfileRequest>) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.running = Some((self.generation, request));
+        self.generation
+    }
+}
+
 /// App-owned Orbit Nodes/Instances + profile sync state.
 #[derive(Clone, Debug)]
 pub(crate) struct OrbitSyncState {
@@ -489,6 +616,8 @@ pub(crate) struct OrbitSyncState {
     pub(crate) dark_theme_id: String,
     /// The Hub's projects, icons and thread filings for the sidebar.
     pub(crate) project_sync: HubProjectSync,
+    /// The profile read that runs, and whether another must follow it.
+    pub(crate) profile_fetches: ProfileFetches,
     /// Fleet re-reads requested in tests, which never reach the Gateway (an `RT` spawn inside a
     /// `#[gpui::test]` breaks its `TestScheduler`).
     #[cfg(test)]
@@ -543,6 +672,7 @@ impl Default for OrbitSyncState {
             light_theme_id,
             dark_theme_id,
             project_sync: HubProjectSync::default(),
+            profile_fetches: ProfileFetches::default(),
             #[cfg(test)]
             fleet_refreshes_for_test: 0,
         }
@@ -1161,134 +1291,127 @@ fn rgba_to_hex(rgba: Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// The scope `client`'s answer naming `node` confirmed, confirmed in `reader`'s cache before its
-/// read starts,
-/// so that read records its answer for that scope.
-async fn confirm_and_read(
-    client: &OrbitProfileClient,
-    node: &OrbitNode,
-    reader: Option<ProjectSyncReader>,
-) -> (Option<ConfirmedHubAccount>, Option<ProjectSyncRead>) {
-    let confirmed = ConfirmedHubAccount::of_answer(client, node);
-    let Some(reader) = reader else {
-        return (confirmed, None);
-    };
-    if let Some(who) = &confirmed {
-        reader.confirm(who);
-    }
-    (confirmed, Some(reader.read().await))
+/// One Gateway client for the calls of one profile read: `/me` makes the first TLS connection,
+/// and the calls after it reuse it or open theirs beside it. A fresh client per read, so the Hub
+/// identity read after `/me` is the chain that answered it.
+fn profile_read_gateway() -> Result<Arc<dyn GatewayTransport>, ProfileError> {
+    conn_desktop::orbit::OrbitGateway::new()
+        .map(|gateway| Arc::new(gateway) as Arc<dyn GatewayTransport>)
+        .map_err(|err| ProfileError::Unreachable(err.to_string()))
 }
 
-/// Fetches `/me`, `/profiles`, `/profiles/{id}/settings`, the Orbit Nodes & Instances fleet and,
-/// with a reader, the Hub's `project-sync` snapshot.
+/// Runs `future` and returns its output with the milliseconds it took (`handover.log`).
+async fn timed<T>(future: impl std::future::Future<Output = T>) -> (T, u128) {
+    let started = std::time::Instant::now();
+    let output = future.await;
+    (output, started.elapsed().as_millis())
+}
+
+/// Fetches `/me`, then `/profiles`, `/profiles/{id}/settings`, the Orbit Nodes & Instances fleet
+/// and, with a reader, the Hub's `project-sync` snapshot at once.
 pub(crate) async fn fetch_orbit_profile(
     project_sync: Option<ProjectSyncReader>,
+    trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    let client =
-        OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    let fleet_client =
-        OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    let mut lap = Lap::new();
-    let node = client.me().await?;
-    let me_ms = lap.next();
-    let profiles = client.profiles().await.unwrap_or_default();
-    let profiles_ms = lap.next();
-    let settings = match &node.profile {
-        Some(profile) => Some(client.settings(profile.id).await?),
-        None => None,
+    let gateway = profile_read_gateway()?;
+    let client = OrbitProfileClient::new(Arc::clone(&gateway));
+    let (node, me_ms) = timed(client.me()).await;
+    read_after_me(gateway, node?, me_ms, project_sync, trigger).await
+}
+
+/// The reads that follow a successful `/me` (or `PUT /conn/me/profile`) answer naming `node`, at
+/// once on the `gateway` that answered. The Hub and account that answer confirmed are read before
+/// any of them, so no later connection's chain can stand in for the one that answered. The
+/// settings read decides the outcome, and `project-sync` starts only once it succeeded: a fetch
+/// that fails leaves the Project identity cache as it was. The profile list and the fleet fall
+/// back as before.
+async fn read_after_me(
+    gateway: Arc<dyn GatewayTransport>,
+    node: OrbitNode,
+    me_ms: u128,
+    project_sync: Option<ProjectSyncReader>,
+    trigger: ProfileTrigger,
+) -> Result<OrbitFetchResult, ProfileError> {
+    let client = OrbitProfileClient::new(Arc::clone(&gateway));
+    let confirmed = ConfirmedHubAccount::of_answer(&client, &node);
+    let fleet_client = OrbitFleetClient::new(gateway);
+    let started = std::time::Instant::now();
+    let profile_id = node.profile.as_ref().map(|profile| profile.id);
+    let settings_then_project_sync = async {
+        let (settings, settings_ms) = timed(async {
+            match profile_id {
+                Some(id) => client.settings(id).await.map(Some),
+                None => Ok(None),
+            }
+        })
+        .await;
+        let settings = settings?;
+        let (project_sync, project_sync_ms) = timed(async {
+            let reader = project_sync?;
+            if let Some(who) = &confirmed {
+                reader.confirm(who);
+            }
+            Some(reader.read().await)
+        })
+        .await;
+        Ok::<_, ProfileError>((settings, settings_ms, project_sync, project_sync_ms))
     };
-    let settings_ms = lap.next();
-    let fleet = fleet_client
-        .list_fleet(Some(&node.name))
-        .await
-        .unwrap_or_default();
-    let fleet_ms = lap.next();
-    let (confirmed, project_sync) = confirm_and_read(&client, &node, project_sync).await;
-    let project_sync_ms = lap.next();
+    let ((profiles, profiles_ms), (fleet, fleet_ms), settings) = tokio::join!(
+        timed(client.profiles()),
+        timed(fleet_client.list_fleet(Some(&node.name))),
+        settings_then_project_sync,
+    );
+    let (settings, settings_ms, project_sync, project_sync_ms) = settings?;
     if crate::handover::waiting() {
         crate::handover::note(format_args!(
-            "orbit_profile me_ms={me_ms} profiles_ms={profiles_ms} settings_ms={settings_ms} \
-             fleet_ms={fleet_ms} project_sync_ms={project_sync_ms} total_ms={}",
-            lap.total()
+            "orbit_profile trigger={} me_ms={me_ms} profiles_ms={profiles_ms} \
+             settings_ms={settings_ms} fleet_ms={fleet_ms} project_sync_ms={project_sync_ms} \
+             total_ms={}",
+            trigger.as_str(),
+            me_ms + started.elapsed().as_millis()
         ));
     }
     Ok(OrbitFetchResult {
         node,
-        profiles,
+        profiles: profiles.unwrap_or_default(),
         settings,
-        fleet,
+        fleet: fleet.unwrap_or_default(),
         confirmed,
         project_sync,
     })
-}
-
-/// Splits one run into the milliseconds each step took (`handover.log`).
-struct Lap {
-    started: std::time::Instant,
-    last: std::time::Instant,
-}
-
-impl Lap {
-    fn new() -> Self {
-        let now = std::time::Instant::now();
-        Self {
-            started: now,
-            last: now,
-        }
-    }
-
-    /// Milliseconds since the last step.
-    fn next(&mut self) -> u128 {
-        let now = std::time::Instant::now();
-        let ms = (now - self.last).as_millis();
-        self.last = now;
-        ms
-    }
-
-    fn total(&self) -> u128 {
-        self.started.elapsed().as_millis()
-    }
 }
 
 /// Binds this Orbit Node to `profile_id` and immediately fetches the bound profile + fleet.
 pub(crate) async fn bind_and_fetch_orbit_profile(
     profile_id: i64,
     project_sync: Option<ProjectSyncReader>,
+    trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    let client =
-        OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    let fleet_client =
-        OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    let node = client.bind_profile(profile_id).await?;
-    let profiles = client.profiles().await.unwrap_or_default();
-    let settings = match &node.profile {
-        Some(profile) => Some(client.settings(profile.id).await?),
-        None => None,
-    };
-    let fleet = fleet_client
-        .list_fleet(Some(&node.name))
-        .await
-        .unwrap_or_default();
-    let (confirmed, project_sync) = confirm_and_read(&client, &node, project_sync).await;
-    Ok(OrbitFetchResult {
-        node,
-        profiles,
-        settings,
-        fleet,
-        confirmed,
-        project_sync,
-    })
+    bind_on(profile_read_gateway()?, profile_id, project_sync, trigger).await
+}
+
+async fn bind_on(
+    gateway: Arc<dyn GatewayTransport>,
+    profile_id: i64,
+    project_sync: Option<ProjectSyncReader>,
+    trigger: ProfileTrigger,
+) -> Result<OrbitFetchResult, ProfileError> {
+    let client = OrbitProfileClient::new(Arc::clone(&gateway));
+    let (node, bind_ms) = timed(client.bind_profile(profile_id)).await;
+    read_after_me(gateway, node?, bind_ms, project_sync, trigger).await
 }
 
 /// Creates a new Orbit profile (`POST /profiles`), binds this Node to it, and fetches state.
 pub(crate) async fn create_and_bind_orbit_profile(
     name: String,
     project_sync: Option<ProjectSyncReader>,
+    trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    let client =
-        OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    let created = client.create_profile(name.trim()).await?;
-    bind_and_fetch_orbit_profile(created.id, project_sync).await
+    let gateway = profile_read_gateway()?;
+    let created = OrbitProfileClient::new(Arc::clone(&gateway))
+        .create_profile(name.trim())
+        .await?;
+    bind_on(gateway, created.id, project_sync, trigger).await
 }
 
 /// Pushes an updated `appearance` section to Orbit Gateway with 3-way conflict merge.
@@ -2064,6 +2187,260 @@ pub(crate) mod tests {
             None,
             "a node id never stands in for the account"
         );
+    }
+
+    fn ask(trigger: ProfileTrigger, allow_theme_adopt: bool) -> ProfileRequest {
+        ProfileRequest {
+            allow_theme_adopt,
+            trigger,
+        }
+    }
+
+    #[test]
+    fn profile_reads_run_one_at_a_time_with_one_trailing_read_for_what_came_meanwhile() {
+        let mut fetches = ProfileFetches::default();
+        let first = fetches
+            .request(ask(ProfileTrigger::Startup, false))
+            .expect("nothing runs: it starts");
+
+        // A realtime notice, a renewal and a Settings click while it runs start nothing now.
+        assert_eq!(fetches.request(ask(ProfileTrigger::Realtime, false)), None);
+        assert_eq!(fetches.request(ask(ProfileTrigger::Renewal, false)), None);
+        assert_eq!(fetches.request(ask(ProfileTrigger::Settings, true)), None);
+
+        // They follow it as one read, which may adopt the theme as one of them asked.
+        let ProfileFetchDone::Current {
+            next: Some((second, request)),
+        } = fetches.finish(first)
+        else {
+            panic!("one read follows");
+        };
+        assert_ne!(second, first);
+        assert_eq!(request, ask(ProfileTrigger::Realtime, true));
+
+        // Nothing came while that one ran: none follows it, and the next request starts at once.
+        assert_eq!(
+            fetches.finish(second),
+            ProfileFetchDone::Current { next: None }
+        );
+        assert!(
+            fetches
+                .request(ask(ProfileTrigger::Renewal, false))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_bind_replaces_the_running_read_and_its_late_answer_is_dropped() {
+        let mut fetches = ProfileFetches::default();
+        let sync = fetches
+            .request(ask(ProfileTrigger::Startup, false))
+            .expect("starts");
+        assert_eq!(fetches.request(ask(ProfileTrigger::Realtime, true)), None);
+
+        let bind = fetches.supersede();
+        assert_eq!(
+            fetches.finish(sync),
+            ProfileFetchDone::Stale,
+            "read for the old binding"
+        );
+        assert_eq!(fetches.request(ask(ProfileTrigger::Settings, false)), None);
+        // The bind failed before it read anything: what was queued, and what the replaced read
+        // was asked for, are read now as one read.
+        assert_eq!(
+            fetches.finish(bind),
+            ProfileFetchDone::Current {
+                next: Some((bind + 1, ask(ProfileTrigger::Realtime, true)))
+            }
+        );
+        assert_eq!(
+            fetches.finish(bind),
+            ProfileFetchDone::Stale,
+            "finished once"
+        );
+        assert_eq!(
+            fetches.finish(bind + 1),
+            ProfileFetchDone::Current { next: None }
+        );
+    }
+
+    #[test]
+    fn a_failed_bind_with_nothing_queued_still_reads_what_it_replaced() {
+        let mut fetches = ProfileFetches::default();
+        let sync = fetches
+            .request(ask(ProfileTrigger::Realtime, true))
+            .expect("starts");
+        let create = fetches.supersede();
+        assert_eq!(fetches.finish(sync), ProfileFetchDone::Stale);
+        assert_eq!(
+            fetches.finish(create),
+            ProfileFetchDone::Current {
+                next: Some((create + 1, ask(ProfileTrigger::Realtime, true)))
+            },
+            "the realtime notice the replaced read was for is not lost"
+        );
+
+        // A bind replacing a bind, or one with nothing running, queues nothing.
+        let mut fetches = ProfileFetches::default();
+        let first = fetches.supersede();
+        let second = fetches.supersede();
+        assert_eq!(fetches.finish(first), ProfileFetchDone::Stale);
+        assert_eq!(
+            fetches.finish(second),
+            ProfileFetchDone::Current { next: None }
+        );
+    }
+
+    /// A Gateway whose reads after `/conn/me` only answer once all four are in flight, and whose
+    /// connections after the first name another Fleet Root.
+    struct ConcurrentGateway {
+        barrier: tokio::sync::Barrier,
+        after_me: std::sync::atomic::AtomicBool,
+    }
+
+    impl conn_desktop::orbit::GatewayTransport for ConcurrentGateway {
+        fn send(
+            &self,
+            request: conn_desktop::orbit::GatewayRequest,
+        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            '_,
+            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+        > {
+            Box::pin(async move {
+                if request.path == "/me" {
+                    let contract: Value = serde_json::from_str(CONN_ME_CONTRACT).expect("contract");
+                    let body = contract["unbound"].to_string();
+                    return Ok(GatewayResponse { status: 200, body });
+                }
+                self.after_me
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.barrier.wait().await;
+                Ok(GatewayResponse {
+                    status: 200,
+                    body: json!({"data": []}).to_string(),
+                })
+            })
+        }
+
+        fn hub_identity(&self) -> Option<String> {
+            let key = if self.after_me.load(std::sync::atomic::Ordering::SeqCst) {
+                "later"
+            } else {
+                "answered-me"
+            };
+            Some(format!("https://gateway.orbit#fleet-ca={key}"))
+        }
+    }
+
+    /// A Hub `project-sync` endpoint that counts its reads and answers none.
+    #[derive(Default)]
+    struct CountedHub(std::sync::atomic::AtomicUsize);
+
+    impl CountedHub {
+        fn reads(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl conn_desktop::orbit::GatewayTransport for CountedHub {
+        fn send(
+            &self,
+            _: conn_desktop::orbit::GatewayRequest,
+        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            '_,
+            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+        > {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Err(conn_desktop::orbit::GatewayError::Network(
+                    "down".to_owned(),
+                ))
+            })
+        }
+    }
+
+    fn counted_project_sync() -> (Arc<CountedHub>, Option<ProjectSyncReader>) {
+        let hub = Arc::new(CountedHub::default());
+        let mut sync = HubProjectSync::default();
+        sync.install(hub.clone());
+        (hub, sync.reader())
+    }
+
+    /// A Gateway answering a bound node's reads, its settings read failing.
+    struct SettingsDown;
+
+    impl conn_desktop::orbit::GatewayTransport for SettingsDown {
+        fn send(
+            &self,
+            request: conn_desktop::orbit::GatewayRequest,
+        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            '_,
+            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+        > {
+            let response = if request.path.ends_with("/settings") {
+                GatewayResponse {
+                    status: 503,
+                    body: json!({"error": {"code": "unavailable", "message": "down"}}).to_string(),
+                }
+            } else {
+                GatewayResponse {
+                    status: 200,
+                    body: json!({"data": []}).to_string(),
+                }
+            };
+            Box::pin(async move { Ok(response) })
+        }
+
+        fn hub_identity(&self) -> Option<String> {
+            Some("https://gateway.orbit#fleet-ca=answered-me".to_owned())
+        }
+    }
+
+    /// A fetch whose settings read fails never reaches `project-sync`: the reader's cache is
+    /// neither confirmed nor written, and the fetch fails as before.
+    #[test]
+    fn a_failed_settings_read_leaves_project_sync_untouched() {
+        let node = panel_fetch(7, 1, json!([])).node;
+        let (hub, reader) = counted_project_sync();
+        let fetched = futures::executor::block_on(read_after_me(
+            Arc::new(SettingsDown),
+            node,
+            0,
+            reader,
+            ProfileTrigger::Startup,
+        ));
+        assert!(fetched.is_err(), "the settings failure fails the fetch");
+        assert_eq!(hub.reads(), 0, "project-sync never started");
+    }
+
+    /// `/profiles` and the fleet's `/nodes`, `/instances` and `/projects` all run at once on the
+    /// one Gateway client, and the Hub confirmed is the one whose chain answered `/conn/me`.
+    #[test]
+    fn the_reads_after_me_run_at_once_and_confirm_the_hub_that_answered_me() {
+        let gateway = Arc::new(ConcurrentGateway {
+            barrier: tokio::sync::Barrier::new(4),
+            after_me: std::sync::atomic::AtomicBool::new(false),
+        });
+        let client = OrbitProfileClient::new(gateway.clone());
+        let (hub, reader) = counted_project_sync();
+        let fetched = futures::executor::block_on(async {
+            let node = client.me().await.expect("the contract answer decodes");
+            read_after_me(gateway.clone(), node, 0, reader, ProfileTrigger::Startup).await
+        })
+        .expect("an unbound node reads no settings");
+        assert!(fetched.settings.is_none());
+        assert_eq!(
+            hub.reads(),
+            1,
+            "project-sync reads once the settings read succeeded"
+        );
+        assert!(fetched.project_sync.is_some());
+        let confirmed = fetched.confirmed.expect("confirmed");
+        assert_eq!(
+            confirmed.hub, "https://gateway.orbit#fleet-ca=answered-me",
+            "never a later connection's chain"
+        );
+        assert!(gateway.after_me.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     pub(crate) fn panel_fetch(profile_id: i64, version: i64, items: Value) -> OrbitFetchResult {

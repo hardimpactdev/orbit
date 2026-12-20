@@ -1301,7 +1301,15 @@ impl ConnApp {
         // The catalogue depends on the cached profile, or its absence.
         app.reload_panel_addons(cx);
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
-            app.sync_orbit_profile(crate::orbit_sync::allow_startup_theme_adopt(), cx);
+            // The realtime follower starts bound to the profile this device was bound to last
+            // time, so the launch read's bind changes nothing and opens no second connection.
+            app.orbit_tasks
+                .set_orbit_profile_id(app.orbit.snapshot.profile_id);
+            app.sync_orbit_profile(
+                crate::orbit_sync::allow_startup_theme_adopt(),
+                crate::orbit_sync::ProfileTrigger::Startup,
+                cx,
+            );
             if let Some(rx) = app.orbit_tasks.subscribe_orbit_events() {
                 Self::pump_orbit_realtime(rx, cx);
             }

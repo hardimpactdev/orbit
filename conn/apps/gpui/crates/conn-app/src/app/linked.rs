@@ -106,6 +106,10 @@ struct PairFailure {
     retry_at_ms: i64,
 }
 
+/// How long a new primary connection holds the background linked connections at most, should
+/// its shell never synchronize.
+pub(super) const BACKGROUND_HOLD_LIMIT: Duration = Duration::from_secs(15);
+
 /// How long to wait after the `attempts`-th failed pairing in a row.
 fn pair_backoff_ms(attempts: u32) -> i64 {
     let doublings = attempts.saturating_sub(1).min(16);
@@ -301,6 +305,12 @@ pub(super) struct LinkedEnvironments {
     /// Last-seen state of [`ConnApp::device_screen_discovery_active`], so panel transitions
     /// trigger [`ConnApp::sync_linked_environments`] without recursing through `sync_chat`.
     device_discovery_active: bool,
+    /// While a new primary connection's shell has not synchronized, the linked environments no
+    /// one looks at wait ([`ConnApp::hold_background_linked`]): the hold's number, `None` once
+    /// released.
+    background_hold: Option<u64>,
+    /// Counts the holds, so a timer releases only its own.
+    background_holds: u64,
 }
 
 /// What the thread link directory was built from, besides the rows' titles: a change to any of
@@ -482,6 +492,12 @@ impl LinkedEnvironments {
     /// primary state before the next re-merge.
     pub(super) fn strip_from_shell(&mut self, shell: &mut conn_state::ShellState) {
         self.origins.strip_from(shell);
+        self.origins = Origins::default();
+    }
+
+    /// The merged shell was replaced whole: none of its rows came from a merge any more, so the
+    /// next merge strips nothing from it.
+    pub(super) fn forget_merged(&mut self) {
         self.origins = Origins::default();
     }
 
@@ -2556,6 +2572,100 @@ impl ConnApp {
         self.linked.load_stats
     }
 
+    /// A new primary connection starts: until its shell synchronizes, only the linked
+    /// environments the user looks at connect ([`Self::linked_foreground`]), so the primary's
+    /// connection and shell do not compete with every other machine's. The rest connect once it
+    /// synchronized, once it fails or reconnects, or after [`BACKGROUND_HOLD_LIMIT`].
+    pub(super) fn hold_background_linked(&mut self, cx: &mut Context<'_, Self>) {
+        self.linked.background_holds = self.linked.background_holds.wrapping_add(1);
+        let hold = self.linked.background_holds;
+        self.linked.background_hold = Some(hold);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(BACKGROUND_HOLD_LIMIT).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.linked.background_hold == Some(hold) {
+                    app.release_background_linked(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ends the hold, if any: the linked environments that waited connect now, after the
+    /// current update.
+    pub(super) fn release_background_linked(&mut self, cx: &mut Context<'_, Self>) {
+        if self.linked.background_hold.take().is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |app, cx| app.sync_linked_environments(cx));
+        })
+        .detach();
+    }
+
+    /// The linked environments that connect even while the hold lasts: the one the shown (or
+    /// restored) thread lists on, a subagent the user clicked, the Tasks panel's agent page.
+    fn linked_foreground(&self) -> HashSet<String> {
+        let mut wanted = HashSet::new();
+        if let Some(pending) = &self.linked.pending_child {
+            wanted.insert(pending.environment.clone());
+        }
+        if let Some(thread) = self.task_agent_thread()
+            && let Some(environment) = self.task_agent_environment(thread)
+        {
+            wanted.insert(environment.to_owned());
+        }
+        let primary = self.primary_environment_id();
+        for thread in [
+            &self.layout.selected_thread_id,
+            &self.pending_restore_thread_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let owner = self
+                .linked_environment_of_thread(thread)
+                .map(str::to_owned)
+                .or_else(|| {
+                    // Before the merge names it: the saved shell that lists it.
+                    self.linked
+                        .shells
+                        .iter()
+                        .find(|(environment, shell)| {
+                            *environment != primary && shell.find_thread(thread).is_some()
+                        })
+                        .map(|(environment, _)| environment.to_owned())
+                });
+            wanted.extend(owner.filter(|owner| *owner != primary));
+        }
+        wanted
+    }
+
+    /// Of the environments `planned` names, those that connect now (all, unless held).
+    fn admitted_linked(&self, planned: &[String]) -> Vec<String> {
+        let foreground = self
+            .linked
+            .background_hold
+            .is_some()
+            .then(|| self.linked_foreground());
+        planned
+            .iter()
+            .filter(|id| {
+                foreground
+                    .as_ref()
+                    .is_none_or(|wanted| wanted.contains(*id))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Test helper: which of `planned` would connect now.
+    #[cfg(test)]
+    pub(crate) fn admitted_linked_for_test(&self, planned: &[&str]) -> Vec<String> {
+        let planned: Vec<String> = planned.iter().map(|id| (*id).to_owned()).collect();
+        self.admitted_linked(&planned)
+    }
+
     /// Brings the linked connections in line with the Orbit fleet. Call after the fleet or the
     /// primary connection changed.
     pub(super) fn sync_linked_environments(&mut self, cx: &mut Context<'_, Self>) {
@@ -2614,8 +2724,9 @@ impl ConnApp {
             self.linked.save_settings();
             self.orbit.persist_sessions();
         }
-        self.reconnect_saved_linked(&targets, &plan.connect, now, cx);
-        for environment_id in &plan.pair {
+        let connect = self.admitted_linked(&plan.connect);
+        self.reconnect_saved_linked(&targets, &connect, now, cx);
+        for environment_id in &self.admitted_linked(&plan.pair) {
             let Some(target) = targets.iter().find(|t| &t.server_id == environment_id) else {
                 continue;
             };

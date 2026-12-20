@@ -3,6 +3,7 @@
 use gpui_kit::Context;
 
 use super::ConnApp;
+use crate::orbit_sync::{ProfileFetchDone, ProfileRequest, ProfileTrigger};
 
 /// How often the Hub's `project-sync` snapshot is read again between other triggers.
 const PROJECT_SYNC_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
@@ -46,7 +47,7 @@ impl ConnApp {
                         }
                     }
                     conn_desktop::orbit::OrbitRealtimeEvent::ProfileChanged => {
-                        app.sync_orbit_profile(true, cx);
+                        app.sync_orbit_profile(true, ProfileTrigger::Realtime, cx);
                     }
                     conn_desktop::orbit::OrbitRealtimeEvent::PullRequestsInvalidated => {
                         // Bridged web panels receive `orbit.pull_requests.invalidation` directly over SSE.
@@ -71,7 +72,7 @@ impl ConnApp {
                     .timer(std::time::Duration::from_secs(5 * 60))
                     .await;
                 let alive = this.update(cx, |app, cx| {
-                    app.sync_orbit_profile(false, cx);
+                    app.sync_orbit_profile(false, ProfileTrigger::Renewal, cx);
                 });
                 if alive.is_err() {
                     break;
@@ -308,55 +309,110 @@ impl ConnApp {
         self.panel_registration_retries += 1;
         self.reload_panel_addons(cx);
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
-            self.sync_orbit_profile(false, cx);
+            self.sync_orbit_profile(false, ProfileTrigger::PanelRetry, cx);
         }
     }
 
-    /// Syncs workspaces, appearance, and desktop settings from Orbit Gateway on `live::RT`.
+    /// Syncs workspaces, appearance, and desktop settings from Orbit Gateway on `live::RT`. One
+    /// read runs at a time: a request while one runs is read once right after it
+    /// ([`crate::orbit_sync::ProfileFetches`]).
     pub(crate) fn sync_orbit_profile(
         &mut self,
         allow_theme_adopt: bool,
+        trigger: ProfileTrigger,
         cx: &mut Context<'_, Self>,
     ) {
+        let request = ProfileRequest {
+            allow_theme_adopt,
+            trigger,
+        };
+        if let Some(generation) = self.orbit.profile_fetches.request(request) {
+            self.start_profile_read(generation, request, cx);
+        }
+    }
+
+    fn start_profile_read(
+        &mut self,
+        generation: u64,
+        request: ProfileRequest,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project_sync = self.begin_profile_fetch(cx);
+        let read = crate::orbit_sync::fetch_orbit_profile(project_sync, request.trigger);
+        self.await_profile_fetch(generation, request, read, false, cx);
+    }
+
+    /// Shows the sync as running and returns the `project-sync` reader its read goes with.
+    fn begin_profile_fetch(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<crate::orbit_sync::ProjectSyncReader> {
         self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Syncing;
         self.refresh_settings_orbit_info(cx);
-        let project_sync = self.orbit.project_sync.reader();
+        self.orbit.project_sync.reader()
+    }
+
+    /// Runs `read` on `live::RT` and applies its answer unless a newer read replaced it. A read
+    /// that came meanwhile starts after it. With `clears_notice`, its answer ends the notice.
+    fn await_profile_fetch(
+        &mut self,
+        generation: u64,
+        request: ProfileRequest,
+        read: impl std::future::Future<
+            Output = Result<crate::orbit_sync::OrbitFetchResult, conn_desktop::orbit::ProfileError>,
+        > + Send
+        + 'static,
+        clears_notice: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
         cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(crate::orbit_sync::fetch_orbit_profile(project_sync));
-            let outcome = match task.await {
+            let outcome = match crate::live::RT.spawn(read).await {
                 Ok(res) => res,
                 Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
                     err.to_string(),
                 )),
             };
             let _ = this.update(cx, |app, cx| {
-                app.finish_orbit_fetch(outcome, allow_theme_adopt, cx);
+                if clears_notice {
+                    app.orbit.notice = None;
+                }
+                app.finish_profile_fetch(generation, request, outcome, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_profile_fetch(
+        &mut self,
+        generation: u64,
+        request: ProfileRequest,
+        outcome: Result<crate::orbit_sync::OrbitFetchResult, conn_desktop::orbit::ProfileError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let ProfileFetchDone::Current { next } = self.orbit.profile_fetches.finish(generation)
+        else {
+            return;
+        };
+        self.finish_orbit_fetch(outcome, request.allow_theme_adopt, cx);
+        if let Some((generation, next)) = next {
+            self.start_profile_read(generation, next, cx);
+        }
     }
 
     /// Binds this device's Orbit Node to `profile_id` and adopts its synced workspaces & themes.
     pub(super) fn bind_orbit_profile(&mut self, profile_id: i64, cx: &mut Context<'_, Self>) {
-        self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Syncing;
-        self.refresh_settings_orbit_info(cx);
-        let project_sync = self.orbit.project_sync.reader();
-        cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(crate::orbit_sync::bind_and_fetch_orbit_profile(
-                profile_id,
-                project_sync,
-            ));
-            let outcome = match task.await {
-                Ok(res) => res,
-                Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
-                    err.to_string(),
-                )),
-            };
-            let _ = this.update(cx, |app, cx| {
-                app.finish_orbit_fetch(outcome, true, cx);
-            });
-        })
-        .detach();
+        let generation = self.orbit.profile_fetches.supersede();
+        let project_sync = self.begin_profile_fetch(cx);
+        let request = ProfileRequest {
+            allow_theme_adopt: true,
+            trigger: ProfileTrigger::Bind,
+        };
+        let read = crate::orbit_sync::bind_and_fetch_orbit_profile(
+            profile_id,
+            project_sync,
+            request.trigger,
+        );
+        self.await_profile_fetch(generation, request, read, false, cx);
     }
 
     pub(super) fn finish_orbit_fetch(
@@ -566,7 +622,7 @@ impl ConnApp {
                         app.orbit.notice = Some(format!(
                             "Orbit instance #{instance_id} is awake. Refreshing fleet…"
                         ));
-                        app.sync_orbit_profile(false, cx);
+                        app.sync_orbit_profile(false, ProfileTrigger::InstanceWoken, cx);
                         // Also kick a pairing attempt if the instance is already registered.
                         let _ = server_id;
                     }
@@ -584,27 +640,16 @@ impl ConnApp {
 
     /// Creates a new Orbit profile (`POST /profiles`), binds this Node to it, and syncs.
     pub(super) fn create_orbit_profile(&mut self, name: String, cx: &mut Context<'_, Self>) {
-        self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Syncing;
         self.orbit.notice = Some(format!("Creating Orbit profile \"{name}\"…"));
-        self.refresh_settings_orbit_info(cx);
-        let project_sync = self.orbit.project_sync.reader();
-        cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(crate::orbit_sync::create_and_bind_orbit_profile(
-                name,
-                project_sync,
-            ));
-            let outcome = match task.await {
-                Ok(res) => res,
-                Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
-                    err.to_string(),
-                )),
-            };
-            let _ = this.update(cx, |app, cx| {
-                app.orbit.notice = None;
-                app.finish_orbit_fetch(outcome, false, cx);
-            });
-        })
-        .detach();
+        let generation = self.orbit.profile_fetches.supersede();
+        let project_sync = self.begin_profile_fetch(cx);
+        let request = ProfileRequest {
+            allow_theme_adopt: false,
+            trigger: ProfileTrigger::Create,
+        };
+        let read =
+            crate::orbit_sync::create_and_bind_orbit_profile(name, project_sync, request.trigger);
+        self.await_profile_fetch(generation, request, read, true, cx);
     }
 
     /// Replaces the bound Orbit profile's appearance and desktop settings with this Mac's values.
@@ -679,7 +724,7 @@ impl ConnApp {
         self.orbit
             .backup_local_sections(current_theme.as_ref(), self.reduce_transparency);
         self.orbit.notice = Some("Pulled Orbit profile (previous settings backed up).".to_owned());
-        self.sync_orbit_profile(true, cx);
+        self.sync_orbit_profile(true, ProfileTrigger::Pull, cx);
     }
 
     /// Restores the local backup saved before the last "Use the profile" pull and pushes it.
@@ -705,7 +750,7 @@ impl ConnApp {
                     ))
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    app.sync_orbit_profile(false, cx);
+                    app.sync_orbit_profile(false, ProfileTrigger::Restore, cx);
                 });
             })
             .detach();

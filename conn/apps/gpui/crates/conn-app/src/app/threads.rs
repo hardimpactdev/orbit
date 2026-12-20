@@ -95,8 +95,8 @@ pub(super) struct Threads {
     checked_agent_parents: HashMap<(String, String), String>,
     /// Plain-connection cold parent probes (no `Engine`), so closing one releases `local`.
     cold_plain_probes: HashSet<(String, String)>,
-    /// Linked engines being opened off the main thread, by environment, with the generation
-    /// each will get; a stop or a newer start makes the opened engine stale.
+    /// Engines being opened off the main thread, by environment, with the generation each will
+    /// get; a stop or a newer start makes the opened engine stale.
     opening: HashMap<String, u64>,
     /// Distinguish two device reads of the same thread across a rapid switch.
     reads: HashMap<(String, String), u64>,
@@ -293,47 +293,85 @@ impl ConnApp {
         self.threads.local.insert(id, state);
     }
 
-    /// Starts the engine of `env` on its connection, replacing an earlier one. The primary
-    /// engine opens at once, so its saved thread list draws first; a linked one opens off the
-    /// main thread.
+    /// Starts the engine of `env` on its connection, replacing an earlier one. Every engine
+    /// opens off the main thread, while the connection's shell is already on its way: the saved
+    /// list draws only if the server's shell has not arrived first, and the primary's threads
+    /// open from the engine once it is there.
     pub(super) fn start_engine(
         &mut self,
         env: &str,
         connection: Connection,
         cx: &mut Context<'_, Self>,
     ) {
-        self.stop_engine(env);
-        let Some(path) = self.threads.prepare_db() else {
+        let Some((path, generation)) = self.begin_engine(env) else {
             return;
         };
-        self.threads.generation = self.threads.generation.wrapping_add(1);
-        let generation = self.threads.generation;
-        if self.server_url.as_deref() == Some(env) {
-            let opened = crate::live::RT.block_on(open_engine(path, env.to_owned(), connection));
-            if let Some(engine) = opened {
-                self.insert_engine(env, Slot { engine, generation }, cx);
-            }
-            self.sync_open_threads(cx);
-            return;
-        }
-        self.threads.opening.insert(env.to_owned(), generation);
         let env = env.to_owned();
+        let started = Instant::now();
         let task = crate::live::RT.spawn(open_engine(path, env.clone(), connection));
         cx.spawn(async move |this, cx| {
             let opened = task.await.ok().flatten();
             let _ = this.update(cx, |app, cx| {
-                if app.threads.opening.get(&env) != Some(&generation) {
-                    return;
-                }
-                app.threads.opening.remove(&env);
-                if let Some(engine) = opened {
-                    app.insert_engine(&env, Slot { engine, generation }, cx);
-                    // Open threads of this environment move from their plain stream to the engine.
-                    app.sync_open_threads(cx);
-                }
+                app.engine_opened(&env, generation, opened, started.elapsed(), cx);
             });
         })
         .detach();
+    }
+
+    /// Stops `env`'s engine and readies the next one's open: returns the device database and
+    /// the generation the engine will get. `None` keeps no engine (no device database).
+    fn begin_engine(&mut self, env: &str) -> Option<(PathBuf, u64)> {
+        self.stop_engine(env);
+        let path = self.threads.prepare_db()?;
+        self.threads.generation = self.threads.generation.wrapping_add(1);
+        let generation = self.threads.generation;
+        self.threads.opening.insert(env.to_owned(), generation);
+        Some((path, generation))
+    }
+
+    /// `env`'s engine opened (`None`: it would not). A stop or a newer start since makes it
+    /// stale. The primary one draws the saved list unless the server's shell came first, and
+    /// saves a shell that already synchronized.
+    fn engine_opened(
+        &mut self,
+        env: &str,
+        generation: u64,
+        opened: Option<Engine>,
+        took: Duration,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.threads.opening.get(env) != Some(&generation) {
+            return;
+        }
+        self.threads.opening.remove(env);
+        let primary = self.server_url.as_deref() == Some(env);
+        if primary {
+            self.note_primary_engine_open(took, opened.is_some());
+        }
+        if let Some(engine) = opened {
+            self.insert_engine(env, Slot { engine, generation }, cx);
+            if primary {
+                self.save_primary_shell(false);
+            }
+        }
+        // Open threads of this environment move from their plain stream to the engine; the
+        // primary's open only now.
+        self.sync_open_threads(cx);
+    }
+
+    /// [`Self::start_engine`], waiting for the open: for tests that use the engine at once.
+    #[cfg(test)]
+    pub(crate) fn start_engine_now_for_test(
+        &mut self,
+        env: &str,
+        connection: Connection,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some((path, generation)) = self.begin_engine(env) else {
+            return;
+        };
+        let opened = crate::live::RT.block_on(open_engine(path, env.to_owned(), connection));
+        self.engine_opened(env, generation, opened, Duration::ZERO, cx);
     }
 
     fn insert_engine(&mut self, env: &str, slot: Slot, cx: &mut Context<'_, Self>) {
@@ -371,6 +409,9 @@ impl ConnApp {
             .chain(&saved.archived_threads)
             .map(|t| t.id.clone())
             .collect();
+        // Linked shells may have merged into the empty list while the engine opened: the saved
+        // list holds none of their rows, so their merge record must not strip its own.
+        self.linked.forget_merged();
         self.shell = saved;
         self.reapply_hub_filings();
         self.pending_shell = Some(conn_state::ShellChange {
@@ -380,6 +421,8 @@ impl ConnApp {
         });
         conn_client::perf::shell_cached();
         self.settle_shell(cx);
+        // Drawn now, however long the server takes.
+        cx.notify();
     }
 
     /// Saves the primary environment's own thread list on the device for the next launch, when
@@ -755,7 +798,7 @@ impl ConnApp {
     pub(crate) fn use_engine_for_test(&mut self, db: &std::path::Path, cx: &mut Context<'_, Self>) {
         self.threads.db = Some(db.to_owned());
         if let (Some(env), Some(connection)) = (self.server_url.clone(), self.connection.clone()) {
-            self.start_engine(&env, connection, cx);
+            self.start_engine_now_for_test(&env, connection, cx);
         }
     }
 
@@ -1156,6 +1199,11 @@ impl ConnApp {
                     self.finish_open_later(key.clone(), generation, pending, cx);
                 }
                 self.threads.open.insert(key, Opened::Engine(generation));
+            } else if self.server_url.as_ref() == Some(&key.0)
+                && self.threads.opening.contains_key(&key.0)
+            {
+                // The primary engine opens in a moment and opens this thread from the device;
+                // a plain stream now would only be replaced.
             } else if let Some(connection) = self.connection_for_env(&key.0) {
                 if self.plain_item_is_scoped(Some(&key.0), &key.1) {
                     self.threads
@@ -1442,6 +1490,7 @@ mod tests {
     use crate::ui_tests::{kitchen_sink_shell, mount_app};
     use conn_client::{ClientEvent, Credential, ServerConfig};
     use gpui_kit::{Entity, TestAppContext};
+    use serde_json::{Value, json};
 
     pub(super) const ENV: &str = "http://127.0.0.1:9/";
     pub(super) const OTHER: &str = "thread-failed";
@@ -1471,7 +1520,7 @@ mod tests {
                 // A launch with a server starts with an empty list, not the demo.
                 app.shell = conn_state::ShellState::default();
                 app.reapply_hub_filings();
-                app.start_engine(ENV, connection, cx);
+                app.start_engine_now_for_test(ENV, connection, cx);
             })
         });
         app
@@ -1564,6 +1613,165 @@ mod tests {
             let app = second.read(cx);
             assert_eq!(ids(&app.shell), saved, "drawn from the device");
             assert!(!app.shell.synchronized, "not current yet");
+        });
+    }
+
+    /// The shell is subscribed while the engine opens. A server snapshot that comes first stays:
+    /// the saved list does not draw over it. The thread it opens waits for the engine and opens
+    /// from it, never on a plain stream that would only be replaced.
+    #[gpui_kit::test]
+    async fn a_shell_that_comes_while_the_engine_opens_stays_and_its_thread_waits_for_the_engine(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().expect("database folder");
+        let db = dir.path().join("threads.sqlite3");
+        // A launch before saved a longer list on the device.
+        let first = app_on(cx, &db);
+        cx.update(|cx| {
+            first.update(cx, |app, _| {
+                app.shell.synchronized = true;
+                app.save_primary_shell(true);
+            })
+        });
+        cx.read(|cx| first.read(cx).flush_primary_engine_for_test());
+        let saved = cx.read(|cx| first.read(cx).shell.threads.len());
+        assert!(saved > 1);
+        let thread = cx.read(|cx| {
+            serde_json::to_value(
+                first
+                    .read(cx)
+                    .shell
+                    .find_thread("thread-selected")
+                    .expect("saved thread"),
+            )
+            .expect("thread encodes")
+        });
+
+        let (_, app) = mount_app(cx);
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(ENV).expect("server URL"),
+            credential: Credential::Bearer("test".into()),
+        };
+        let (connection, _events) = Connection::start(config, crate::live::RT.handle());
+        let (path, generation) = cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.threads = Threads {
+                    db: Some(db.clone()),
+                    ..Threads::default()
+                };
+                app.server_url = Some(ENV.to_owned());
+                app.shell = conn_state::ShellState::default();
+                app.layout.selected_thread_id = None;
+                app.begin_engine(ENV).expect("an engine opens")
+            })
+        });
+        let shell_item = |cx: &mut TestAppContext, item: Value| {
+            let item = conn_contract::from_json(item).expect("shell item");
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.apply_event_for_test(ClientEvent::Shell(item), cx)
+                })
+            });
+        };
+        shell_item(
+            cx,
+            json!({"kind": "snapshot", "snapshot": {"schemaVersion": 1, "snapshotSequence": 200,
+                "projects": [], "threads": [thread], "archivedThreads": []}}),
+        );
+        shell_item(cx, json!({"kind": "synchronized"}));
+        let key = (ENV.to_owned(), "thread-selected".to_owned());
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(
+                app.layout.selected_thread_id.as_deref(),
+                Some("thread-selected")
+            );
+            assert!(!app.threads.open.contains_key(&key), "waits for the engine");
+        });
+
+        let opened = crate::live::RT.block_on(open_engine(path, ENV.to_owned(), connection));
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.engine_opened(ENV, generation, opened, Duration::ZERO, cx);
+            })
+        });
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.shell.sequence, Some(200), "the server's shell stays");
+            assert_eq!(
+                app.shell.threads.len(),
+                1,
+                "the saved list did not draw over it"
+            );
+            assert!(matches!(
+                app.threads.open.get(&key),
+                Some(Opened::Engine(g)) if *g == generation
+            ));
+        });
+    }
+
+    /// A linked shell that merged while the engine opened never wins a row the saved primary
+    /// list also holds: the primary copy draws, as it would once the server's shell arrives.
+    #[gpui_kit::test]
+    async fn the_saved_list_keeps_its_rows_over_a_linked_shell_that_merged_while_it_opened(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().expect("database folder");
+        let db = dir.path().join("threads.sqlite3");
+        let first = app_on(cx, &db);
+        cx.update(|cx| {
+            first.update(cx, |app, _| {
+                app.shell.synchronized = true;
+                app.save_primary_shell(true);
+            })
+        });
+        cx.read(|cx| first.read(cx).flush_primary_engine_for_test());
+
+        let (_, app) = mount_app(cx);
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(ENV).expect("server URL"),
+            credential: Credential::Bearer("test".into()),
+        };
+        let (connection, _events) = Connection::start(config, crate::live::RT.handle());
+        let (path, generation) = cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.threads = Threads {
+                    db: Some(db.clone()),
+                    ..Threads::default()
+                };
+                app.server_url = Some(ENV.to_owned());
+                app.shell = conn_state::ShellState::default();
+                let opening = app.begin_engine(ENV).expect("an engine opens");
+                // A machine listing the same thread ids merges into the empty list meanwhile.
+                app.add_linked_shell_for_test("mini", "mini", kitchen_sink_shell(), cx);
+                opening
+            })
+        });
+        cx.read(|cx| {
+            assert_eq!(
+                app.read(cx).linked_environment_of_thread("thread-selected"),
+                Some("mini"),
+                "the linked copy lists while nothing else does"
+            );
+        });
+
+        let opened = crate::live::RT.block_on(open_engine(path, ENV.to_owned(), connection));
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.engine_opened(ENV, generation, opened, Duration::ZERO, cx);
+            })
+        });
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.shell.sequence, Some(100), "the saved list drew");
+            assert_eq!(
+                app.linked_environment_of_thread("thread-selected"),
+                None,
+                "the primary copy wins the collision"
+            );
+            assert!(app.shell.find_thread("thread-selected").is_some());
         });
     }
 
