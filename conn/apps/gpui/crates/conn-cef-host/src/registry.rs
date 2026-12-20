@@ -1,0 +1,1282 @@
+//! The Persistent Page Registry.
+//!
+//! Pages belong to the host, not to a connection: a client attaches to a page and detaches from
+//! it, and the page lives on until a controller closes or evicts it or the host shuts down. Each
+//! page has at most one controller at a time, identified by **both** its connection and its
+//! [`ControllerEpoch`]. Every mutating command must come from the controlling connection and carry
+//! the current epoch; anything else is refused:
+//!
+//! | Sender | Epoch | Refusal |
+//! | --- | --- | --- |
+//! | not attached, or observer | the current one | `WrongConnection` |
+//! | not attached, or observer | any other | `NotController` |
+//! | the controller | an older one | `StaleEpoch` |
+//! | anyone, page without controller | any | `NoController` |
+//!
+//! A new controller epoch starts clean: input ordering restarts, CDP subscriptions are dropped,
+//! and the previous epoch's emulation overrides are cleared from the view before the new
+//! controller's first command. Pending dialogs and pickers move to the new controller.
+//!
+//! Each page also holds per-document secrets: the blob a controller hands a document and the
+//! tokens minted for its document-start script templates. They are keyed by `(PageId,
+//! DocumentId)`, never logged, and wiped when the next document commits.
+//!
+//! The registry does no I/O. [`Registry::handle`] and friends queue [`Outbound`] messages for the
+//! daemon to send; frame ring announcements carry a duplicate of the ring's descriptor.
+
+use crate::backend::{BackendEvent, PageBackend, PageSpec};
+use conn_web::ipc::{FrameRingWriter, MAX_DIMENSION};
+use conn_web_proto::{
+    CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
+    ControllerEpoch, DialogId, DialogKind, DialogReply, DialogRequest, DocumentCommitted,
+    DocumentId, ExecuteJs, FrameGeometry, FrameRingAnnouncement, HostToClient, InputEnvelope,
+    InputSeq, JsOutcome, LoadingState, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId,
+    PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, RequestId, Role,
+    ScriptTokenTemplate,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::os::fd::OwnedFd;
+
+/// A connection, as the daemon numbers them. Never reused within one host.
+pub type ConnId = u64;
+
+/// One message for the daemon to send.
+#[derive(Debug)]
+pub struct Outbound {
+    /// The receiving connection.
+    pub to: ConnId,
+    /// The message.
+    pub message: HostToClient,
+    /// The descriptor that travels with it (a frame ring's shared memory).
+    pub fd: Option<OwnedFd>,
+}
+
+/// Mints document tokens. Returns `None` when no randomness is available; the template is then
+/// not injected.
+pub type TokenSource = Box<dyn FnMut() -> Option<String> + Send>;
+
+/// 16 random bytes from `/dev/urandom` as lowercase hex.
+#[must_use]
+pub fn random_token() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+struct Controller {
+    conn: ConnId,
+    epoch: ControllerEpoch,
+    last_input: Option<InputSeq>,
+    cdp_domains: BTreeSet<String>,
+}
+
+struct PendingDialog {
+    page: PageId,
+    document: DocumentId,
+    request: DialogRequest,
+}
+
+struct PendingPicker {
+    page: PageId,
+    document: DocumentId,
+    request: PickerRequest,
+}
+
+struct Page {
+    id: PageId,
+    profile: ProfileSelector,
+    policy: PagePolicy,
+    url: String,
+    title: String,
+    loading: LoadingState,
+    can_go_back: bool,
+    can_go_forward: bool,
+    document: Option<DocumentId>,
+    origin: Option<String>,
+    revision: u64,
+    last_epoch: u64,
+    controller: Option<Controller>,
+    observers: BTreeSet<ConnId>,
+    ring: FrameRingWriter,
+    scale_milli: u32,
+    visible: bool,
+    devtools_open: bool,
+    /// `Emulation.*` overrides the current epoch set.
+    emulation: BTreeSet<String>,
+    /// The current document's blob.
+    blob: Option<(DocumentId, OpaqueBlob)>,
+    /// The current document's tokens, by template id.
+    tokens: Vec<(DocumentId, String, OpaqueBlob)>,
+    templates: BTreeMap<String, ScriptTokenTemplate>,
+}
+
+impl Page {
+    fn snapshot(&self) -> PageSnapshot {
+        let ring = self.ring.geometry();
+        PageSnapshot {
+            page: self.id,
+            revision: self.revision,
+            document: self.document,
+            url: self.url.clone(),
+            origin: self.origin.clone(),
+            title: self.title.clone(),
+            loading: self.loading,
+            can_go_back: self.can_go_back,
+            can_go_forward: self.can_go_forward,
+            controller_epoch: self.controller.as_ref().map(|c| c.epoch),
+            frame: Some(FrameGeometry {
+                generation: ring.generation,
+                width: ring.width,
+                height: ring.height,
+                scale_milli: self.scale_milli,
+            }),
+            devtools_open: self.devtools_open,
+        }
+    }
+
+    fn attached(&self) -> impl Iterator<Item = ConnId> + '_ {
+        self.controller
+            .as_ref()
+            .map(|c| c.conn)
+            .into_iter()
+            .chain(self.observers.iter().copied())
+    }
+
+    fn is_attached(&self, conn: ConnId) -> bool {
+        self.controller.as_ref().is_some_and(|c| c.conn == conn) || self.observers.contains(&conn)
+    }
+
+    fn controller_conn(&self) -> Option<ConnId> {
+        self.controller.as_ref().map(|c| c.conn)
+    }
+
+    fn announcement(&self) -> (HostToClient, Option<OwnedFd>) {
+        let ring = self.ring.geometry();
+        let message = HostToClient::FrameRing(FrameRingAnnouncement {
+            page: self.id,
+            geometry: FrameGeometry {
+                generation: ring.generation,
+                width: ring.width,
+                height: ring.height,
+                scale_milli: self.scale_milli,
+            },
+        });
+        (message, self.ring.fd().try_clone_to_owned().ok())
+    }
+}
+
+/// The host's pages and who controls them.
+pub struct Registry<B> {
+    backend: B,
+    pages: BTreeMap<PageId, Page>,
+    dialogs: BTreeMap<DialogId, PendingDialog>,
+    pickers: BTreeMap<PickerId, PendingPicker>,
+    next_page: u64,
+    next_document: u64,
+    tokens: TokenSource,
+    out: Vec<Outbound>,
+    shutting_down: bool,
+}
+
+impl<B> std::fmt::Debug for Registry<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Blobs and tokens never reach `Debug`.
+        f.debug_struct("Registry")
+            .field("pages", &self.pages.keys().collect::<Vec<_>>())
+            .field("dialogs", &self.dialogs.len())
+            .field("pickers", &self.pickers.len())
+            .field("shutting_down", &self.shutting_down)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Who may send a mutating command for a page.
+fn authorize(page: &Page, conn: ConnId, epoch: ControllerEpoch) -> Result<(), RejectReason> {
+    match &page.controller {
+        None => Err(RejectReason::NoController),
+        Some(controller) if controller.conn != conn => Err(if controller.epoch == epoch {
+            RejectReason::WrongConnection
+        } else {
+            RejectReason::NotController
+        }),
+        Some(controller) if controller.epoch != epoch => Err(RejectReason::StaleEpoch),
+        Some(_) => Ok(()),
+    }
+}
+
+fn valid_profile(profile: &ProfileSelector) -> bool {
+    match profile {
+        ProfileSelector::Shared => true,
+        ProfileSelector::Persistent { name } => {
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        }
+    }
+}
+
+fn valid_size(width: u32, height: u32, scale_milli: u32) -> bool {
+    (1..=MAX_DIMENSION).contains(&width)
+        && (1..=MAX_DIMENSION).contains(&height)
+        && (500..=8000).contains(&scale_milli)
+}
+
+fn valid_template(template: &ScriptTokenTemplate) -> bool {
+    !template.id.is_empty()
+        && !template.placeholder.is_empty()
+        && template
+            .source
+            .matches(template.placeholder.as_str())
+            .count()
+            == 1
+}
+
+/// The first console rule that matches decides; with none matching, the message is dropped.
+fn console_verdict(
+    rules: &[ConsoleRule],
+    level: ConsoleLevel,
+    origin: Option<&str>,
+    message: &str,
+) -> ConsoleAction {
+    rules
+        .iter()
+        .find(|rule| {
+            (rule.levels.is_empty() || rule.levels.contains(&level))
+                && rule.origin.as_deref().is_none_or(|o| Some(o) == origin)
+                && rule
+                    .message_contains
+                    .as_deref()
+                    .is_none_or(|needle| message.contains(needle))
+        })
+        .map_or(ConsoleAction::Drop, |rule| rule.action)
+}
+
+impl<B: PageBackend> Registry<B> {
+    /// A registry with no pages, minting document tokens from `/dev/urandom`.
+    pub fn new(backend: B) -> Self {
+        Self::with_token_source(backend, Box::new(random_token))
+    }
+
+    /// A registry minting document tokens from `tokens`.
+    pub fn with_token_source(backend: B, tokens: TokenSource) -> Self {
+        Self {
+            backend,
+            pages: BTreeMap::new(),
+            dialogs: BTreeMap::new(),
+            pickers: BTreeMap::new(),
+            next_page: 1,
+            next_document: 1,
+            tokens,
+            out: Vec::new(),
+            shutting_down: false,
+        }
+    }
+
+    /// The backend.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// True once a client asked the host to shut down.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
+    /// The pages, in id order.
+    pub fn page_ids(&self) -> Vec<PageId> {
+        self.pages.keys().copied().collect()
+    }
+
+    /// A page's current snapshot.
+    pub fn snapshot(&self, page: PageId) -> Option<PageSnapshot> {
+        self.pages.get(&page).map(Page::snapshot)
+    }
+
+    /// Whether the registry holds a blob for `(page, document)`.
+    pub fn has_blob(&self, page: PageId, document: DocumentId) -> bool {
+        self.pages
+            .get(&page)
+            .and_then(|p| p.blob.as_ref())
+            .is_some_and(|(doc, _)| *doc == document)
+    }
+
+    /// How many tokens the registry holds for `page`.
+    pub fn token_count(&self, page: PageId) -> usize {
+        self.pages.get(&page).map_or(0, |p| p.tokens.len())
+    }
+
+    /// Takes the messages queued since the last call.
+    pub fn take_outbound(&mut self) -> Vec<Outbound> {
+        std::mem::take(&mut self.out)
+    }
+
+    fn send(&mut self, to: ConnId, message: HostToClient) {
+        self.out.push(Outbound {
+            to,
+            message,
+            fd: None,
+        });
+    }
+
+    fn reject(
+        &mut self,
+        to: ConnId,
+        request: Option<RequestId>,
+        page: Option<PageId>,
+        reason: RejectReason,
+    ) {
+        self.send(
+            to,
+            HostToClient::Rejected {
+                request,
+                page,
+                reason,
+            },
+        );
+    }
+
+    /// Raises the page's revision and sends its snapshot to everyone attached.
+    fn publish(&mut self, page: PageId) {
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        p.revision += 1;
+        let snapshot = p.snapshot();
+        let to: Vec<ConnId> = p.attached().collect();
+        for conn in to {
+            self.send(conn, HostToClient::Snapshot(snapshot.clone()));
+        }
+    }
+
+    fn announce_ring_to(&mut self, page: PageId, conns: &[ConnId]) {
+        let Some(p) = self.pages.get(&page) else {
+            return;
+        };
+        for &to in conns {
+            let (message, fd) = p.announcement();
+            self.out.push(Outbound { to, message, fd });
+        }
+    }
+
+    /// Ends the page's current controller epoch, if any: clears its emulation and per-epoch
+    /// state. Returns the controller that held it.
+    fn end_term(&mut self, page: PageId) -> Option<Controller> {
+        let p = self.pages.get_mut(&page)?;
+        let previous = p.controller.take();
+        if !p.emulation.is_empty() {
+            p.emulation.clear();
+            self.backend.reset_emulation(page);
+        }
+        previous
+    }
+
+    /// Checks a mutating command; on refusal queues `Rejected` and returns `None`.
+    fn authorized(
+        &mut self,
+        conn: ConnId,
+        request: Option<RequestId>,
+        page: PageId,
+        epoch: ControllerEpoch,
+    ) -> Option<&mut Page> {
+        let verdict = match self.pages.get(&page) {
+            None => Err(RejectReason::UnknownPage),
+            Some(p) => authorize(p, conn, epoch),
+        };
+        match verdict {
+            Ok(()) => self.pages.get_mut(&page),
+            Err(reason) => {
+                self.reject(conn, request, Some(page), reason);
+                None
+            }
+        }
+    }
+
+    /// Handles one control message from `conn`.
+    pub fn handle(&mut self, conn: ConnId, message: ClientToHost) {
+        match message {
+            ClientToHost::CreatePage {
+                request,
+                url,
+                profile,
+                policy,
+                width,
+                height,
+                scale_milli,
+            } => self.create_page(
+                conn,
+                request,
+                url,
+                profile,
+                policy,
+                (width, height, scale_milli),
+            ),
+            ClientToHost::Attach {
+                request,
+                page,
+                role,
+            } => self.attach(conn, request, page, role),
+            ClientToHost::Detach { page } => self.detach(conn, page),
+            ClientToHost::ClosePage { page, epoch } => {
+                if self.authorized(conn, None, page, epoch).is_some() {
+                    self.close(page, CloseReason::Closed);
+                }
+            }
+            ClientToHost::EvictPage { page, epoch } => {
+                if self.authorized(conn, None, page, epoch).is_some() {
+                    self.close(page, CloseReason::Evicted);
+                }
+            }
+            ClientToHost::ShutdownHost { request: _ } => self.shutdown(),
+            ClientToHost::Navigate { page, epoch, url } => {
+                if self.authorized(conn, None, page, epoch).is_some()
+                    && let Err(err) = self.backend.navigate(page, &url)
+                {
+                    self.backend_failed(conn, None, page, &err);
+                }
+            }
+            ClientToHost::History { page, epoch, delta } => {
+                if self.authorized(conn, None, page, epoch).is_some()
+                    && let Err(err) = self.backend.history(page, delta)
+                {
+                    self.backend_failed(conn, None, page, &err);
+                }
+            }
+            ClientToHost::SetPolicy {
+                page,
+                epoch,
+                policy,
+            } => {
+                if self.authorized(conn, None, page, epoch).is_some() {
+                    match self.backend.set_policy(page, &policy) {
+                        Ok(()) => {
+                            if let Some(p) = self.pages.get_mut(&page) {
+                                p.policy = policy;
+                            }
+                        }
+                        Err(err) => self.backend_failed(conn, None, page, &err),
+                    }
+                }
+            }
+            ClientToHost::SetDocumentBlob {
+                page,
+                epoch,
+                document,
+                expected_origin,
+                blob,
+            } => self.set_blob(conn, page, epoch, document, &expected_origin, blob),
+            ClientToHost::ExecuteJs(request) => self.execute_js(conn, request),
+            ClientToHost::Input(envelope) => self.input(conn, envelope),
+            ClientToHost::Resize {
+                page,
+                epoch,
+                width,
+                height,
+                scale_milli,
+            } => self.resize(conn, page, epoch, (width, height, scale_milli)),
+            ClientToHost::SetVisible {
+                page,
+                epoch,
+                visible,
+            } => {
+                if self.authorized(conn, None, page, epoch).is_some() {
+                    match self.backend.set_visible(page, visible) {
+                        Ok(()) => {
+                            if let Some(p) = self.pages.get_mut(&page) {
+                                p.visible = visible;
+                            }
+                        }
+                        Err(err) => self.backend_failed(conn, None, page, &err),
+                    }
+                }
+            }
+            ClientToHost::DialogReply(reply) => self.dialog_reply(conn, reply),
+            ClientToHost::PickerReply(reply) => self.picker_reply(conn, reply),
+            ClientToHost::OpenDevTools {
+                page,
+                epoch,
+                inspect_at,
+            } => self.devtools(conn, page, epoch, true, inspect_at),
+            ClientToHost::CloseDevTools { page, epoch } => {
+                self.devtools(conn, page, epoch, false, None);
+            }
+            ClientToHost::Cdp(request) => self.cdp(conn, request),
+            ClientToHost::CdpSubscribe {
+                page,
+                epoch,
+                domains,
+            } => {
+                if let Some(p) = self.authorized(conn, None, page, epoch)
+                    && let Some(controller) = p.controller.as_mut()
+                {
+                    controller.cdp_domains = domains.into_iter().collect();
+                }
+            }
+            ClientToHost::RegisterScriptTemplate {
+                page,
+                epoch,
+                template,
+            } => {
+                if !valid_template(&template) {
+                    self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
+                } else if let Some(p) = self.authorized(conn, None, page, epoch) {
+                    p.templates.insert(template.id.clone(), template);
+                }
+            }
+            ClientToHost::UnregisterScriptTemplate { page, epoch, id } => {
+                if let Some(p) = self.authorized(conn, None, page, epoch) {
+                    p.templates.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn backend_failed(
+        &mut self,
+        conn: ConnId,
+        request: Option<RequestId>,
+        page: PageId,
+        err: &crate::backend::BackendError,
+    ) {
+        eprintln!("conn-cef-host: page {}: {err}", page.0);
+        self.reject(conn, request, Some(page), RejectReason::BackendFailed);
+    }
+
+    fn create_page(
+        &mut self,
+        conn: ConnId,
+        request: RequestId,
+        url: String,
+        profile: ProfileSelector,
+        policy: PagePolicy,
+        (width, height, scale_milli): (u32, u32, u32),
+    ) {
+        if self.shutting_down || !valid_profile(&profile) || !valid_size(width, height, scale_milli)
+        {
+            self.reject(conn, Some(request), None, RejectReason::InvalidArgument);
+            return;
+        }
+        let id = PageId(self.next_page);
+        let ring = match FrameRingWriter::create(width, height, 1) {
+            Ok(ring) => ring,
+            Err(err) => {
+                eprintln!("conn-cef-host: frame ring for page {}: {err}", id.0);
+                self.reject(conn, Some(request), None, RejectReason::BackendFailed);
+                return;
+            }
+        };
+        let spec = PageSpec {
+            url: &url,
+            profile: &profile,
+            policy: &policy,
+            width,
+            height,
+            scale_milli,
+        };
+        if let Err(err) = self.backend.create_page(id, spec) {
+            eprintln!("conn-cef-host: create page {}: {err}", id.0);
+            self.reject(conn, Some(request), None, RejectReason::BackendFailed);
+            return;
+        }
+        self.next_page += 1;
+        let page = Page {
+            id,
+            profile,
+            policy,
+            url,
+            title: String::new(),
+            loading: LoadingState::Loading { progress: 0.0 },
+            can_go_back: false,
+            can_go_forward: false,
+            document: None,
+            origin: None,
+            revision: 1,
+            last_epoch: 1,
+            controller: Some(Controller {
+                conn,
+                epoch: ControllerEpoch(1),
+                last_input: None,
+                cdp_domains: BTreeSet::new(),
+            }),
+            observers: BTreeSet::new(),
+            ring,
+            scale_milli,
+            visible: true,
+            devtools_open: false,
+            emulation: BTreeSet::new(),
+            blob: None,
+            tokens: Vec::new(),
+            templates: BTreeMap::new(),
+        };
+        let snapshot = page.snapshot();
+        self.pages.insert(id, page);
+        self.send(
+            conn,
+            HostToClient::Attached {
+                request,
+                role: Role::Controller,
+                epoch: Some(ControllerEpoch(1)),
+                snapshot,
+            },
+        );
+        self.announce_ring_to(id, &[conn]);
+    }
+
+    fn attach(&mut self, conn: ConnId, request: RequestId, page: PageId, role: Role) {
+        if !self.pages.contains_key(&page) {
+            self.reject(conn, Some(request), Some(page), RejectReason::UnknownPage);
+            return;
+        }
+        let previous = match role {
+            Role::Controller => self.end_term(page),
+            Role::Observer => {
+                let holds_control = self
+                    .pages
+                    .get(&page)
+                    .and_then(Page::controller_conn)
+                    .is_some_and(|c| c == conn);
+                if holds_control {
+                    self.end_term(page)
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        let epoch = match role {
+            Role::Controller => {
+                p.last_epoch += 1;
+                let epoch = ControllerEpoch(p.last_epoch);
+                p.observers.remove(&conn);
+                p.controller = Some(Controller {
+                    conn,
+                    epoch,
+                    last_input: None,
+                    cdp_domains: BTreeSet::new(),
+                });
+                // The previous controller keeps watching as an observer.
+                if let Some(previous) = previous.as_ref().filter(|prev| prev.conn != conn) {
+                    p.observers.insert(previous.conn);
+                }
+                Some(epoch)
+            }
+            Role::Observer => {
+                p.observers.insert(conn);
+                None
+            }
+        };
+        p.revision += 1;
+        let snapshot = p.snapshot();
+        let others: Vec<ConnId> = p.attached().filter(|&c| c != conn).collect();
+        if let (Some(previous), Some(epoch)) = (previous.as_ref(), epoch)
+            && previous.conn != conn
+        {
+            self.send(previous.conn, HostToClient::ControlRevoked { page, epoch });
+        }
+        self.send(
+            conn,
+            HostToClient::Attached {
+                request,
+                role,
+                epoch,
+                snapshot: snapshot.clone(),
+            },
+        );
+        self.announce_ring_to(page, &[conn]);
+        for other in others {
+            self.send(other, HostToClient::Snapshot(snapshot.clone()));
+        }
+        if epoch.is_some() {
+            self.route_pending_to_controller(page);
+        }
+    }
+
+    /// Sends the controller everything only a controller sees: open dialogs and pickers, and the
+    /// current document's tokens.
+    fn route_pending_to_controller(&mut self, page: PageId) {
+        let Some(p) = self.pages.get(&page) else {
+            return;
+        };
+        let Some(to) = p.controller_conn() else {
+            return;
+        };
+        let mut messages: Vec<HostToClient> = self
+            .dialogs
+            .values()
+            .filter(|d| d.page == page)
+            .map(|d| HostToClient::Dialog(d.request.clone()))
+            .collect();
+        messages.extend(
+            self.pickers
+                .values()
+                .filter(|d| d.page == page)
+                .map(|d| HostToClient::Picker(d.request.clone())),
+        );
+        messages.extend(p.tokens.iter().map(|(document, template, token)| {
+            HostToClient::DocumentToken {
+                page,
+                document: *document,
+                template: template.clone(),
+                token: token.clone(),
+            }
+        }));
+        for message in messages {
+            self.send(to, message);
+        }
+    }
+
+    fn detach(&mut self, conn: ConnId, page: PageId) {
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        if p.observers.remove(&conn) {
+            return;
+        }
+        if p.controller_conn() == Some(conn) {
+            self.end_term(page);
+            self.publish(page);
+        }
+    }
+
+    /// Detaches `conn` from every page; the daemon calls this when a connection closes.
+    pub fn disconnected(&mut self, conn: ConnId) {
+        let pages: Vec<PageId> = self
+            .pages
+            .values()
+            .filter(|p| p.is_attached(conn))
+            .map(|p| p.id)
+            .collect();
+        for page in pages {
+            self.detach(conn, page);
+        }
+    }
+
+    fn close(&mut self, page: PageId, reason: CloseReason) {
+        let Some(p) = self.pages.remove(&page) else {
+            return;
+        };
+        self.backend.close_page(page, reason);
+        p.ring.retire();
+        self.dialogs.retain(|_, d| d.page != page);
+        self.pickers.retain(|_, d| d.page != page);
+        for conn in p.attached().collect::<Vec<_>>() {
+            self.send(conn, HostToClient::PageClosed { page, reason });
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.shutting_down = true;
+        for page in self.page_ids() {
+            self.close(page, CloseReason::HostShutdown);
+        }
+    }
+
+    fn set_blob(
+        &mut self,
+        conn: ConnId,
+        page: PageId,
+        epoch: ControllerEpoch,
+        document: DocumentId,
+        expected_origin: &str,
+        blob: OpaqueBlob,
+    ) {
+        let Some(p) = self.authorized(conn, None, page, epoch) else {
+            return;
+        };
+        if p.document != Some(document) || p.origin.as_deref() != Some(expected_origin) {
+            self.reject(conn, None, Some(page), RejectReason::DocumentMismatch);
+            return;
+        }
+        self.backend.set_document_blob(page, document, Some(&blob));
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.blob = Some((document, blob));
+        }
+    }
+
+    fn execute_js(&mut self, conn: ConnId, request: ExecuteJs) {
+        let ExecuteJs {
+            request: id,
+            page,
+            epoch,
+            document,
+            expected_origin,
+            world,
+            source,
+            timeout_ms,
+        } = request;
+        let Some(p) = self.authorized(conn, Some(id), page, epoch) else {
+            return;
+        };
+        // Checked and run in one registry step: no commit can land in between.
+        let outcome = if p.document != Some(document) {
+            JsOutcome::DocumentChanged {
+                current: p.document,
+            }
+        } else if p.origin.as_deref() != Some(expected_origin.as_str()) {
+            JsOutcome::OriginMismatch {
+                actual: p.origin.clone().unwrap_or_default(),
+            }
+        } else {
+            self.backend
+                .execute_js(page, document, &world, &source, timeout_ms)
+        };
+        self.send(
+            conn,
+            HostToClient::JsResult {
+                request: id,
+                outcome,
+            },
+        );
+    }
+
+    fn input(&mut self, conn: ConnId, envelope: InputEnvelope) {
+        let InputEnvelope {
+            page,
+            epoch,
+            seq,
+            event,
+        } = envelope;
+        let Some(p) = self.authorized(conn, None, page, epoch) else {
+            return;
+        };
+        let Some(controller) = p.controller.as_mut() else {
+            return;
+        };
+        if controller.last_input.is_some_and(|last| seq <= last) {
+            self.reject(conn, None, Some(page), RejectReason::OutOfOrderInput);
+            return;
+        }
+        controller.last_input = Some(seq);
+        match self.backend.input(page, &event) {
+            Ok(()) => self.send(conn, HostToClient::InputAck { page, seq }),
+            Err(err) => self.backend_failed(conn, None, page, &err),
+        }
+    }
+
+    fn resize(
+        &mut self,
+        conn: ConnId,
+        page: PageId,
+        epoch: ControllerEpoch,
+        (width, height, scale_milli): (u32, u32, u32),
+    ) {
+        if self.authorized(conn, None, page, epoch).is_none() {
+            return;
+        }
+        if !valid_size(width, height, scale_milli) {
+            self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
+            return;
+        }
+        if let Err(err) = self.backend.resize(page, width, height, scale_milli) {
+            self.backend_failed(conn, None, page, &err);
+            return;
+        }
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        // A resize always allocates a fresh ring: macOS cannot resize shared memory in place.
+        match p.ring.resize(width, height) {
+            Ok(next) => {
+                p.ring = next;
+                p.scale_milli = scale_milli;
+            }
+            Err(err) => {
+                eprintln!("conn-cef-host: resize ring for page {}: {err}", page.0);
+                self.reject(conn, None, Some(page), RejectReason::BackendFailed);
+                return;
+            }
+        }
+        let attached: Vec<ConnId> = p.attached().collect();
+        self.announce_ring_to(page, &attached);
+        self.publish(page);
+    }
+
+    fn devtools(
+        &mut self,
+        conn: ConnId,
+        page: PageId,
+        epoch: ControllerEpoch,
+        open: bool,
+        inspect_at: Option<(f32, f32)>,
+    ) {
+        if self.authorized(conn, None, page, epoch).is_none() {
+            return;
+        }
+        match self.backend.set_devtools(page, open, inspect_at) {
+            Ok(()) => {
+                if let Some(p) = self.pages.get_mut(&page) {
+                    p.devtools_open = open;
+                }
+                self.publish(page);
+            }
+            Err(err) => self.backend_failed(conn, None, page, &err),
+        }
+    }
+
+    fn cdp(&mut self, conn: ConnId, request: CdpRequest) {
+        let CdpRequest {
+            request: id,
+            page,
+            epoch,
+            method,
+            params,
+        } = request;
+        let Some(p) = self.authorized(conn, Some(id), page, epoch) else {
+            return;
+        };
+        if method.starts_with("Emulation.") {
+            p.emulation.insert(method.clone());
+        }
+        let outcome = self.backend.cdp(page, &method, &params);
+        self.send(
+            conn,
+            HostToClient::CdpResult {
+                request: id,
+                page,
+                outcome,
+            },
+        );
+    }
+
+    fn dialog_reply(&mut self, conn: ConnId, reply: DialogReply) {
+        let DialogReply {
+            id,
+            epoch,
+            accept,
+            text,
+        } = reply;
+        let Some(pending) = self.dialogs.get(&id) else {
+            self.reject(conn, None, None, RejectReason::StaleReply);
+            return;
+        };
+        let (page, document) = (pending.page, pending.document);
+        let Some(p) = self.authorized(conn, None, page, epoch) else {
+            return;
+        };
+        if p.document != Some(document) {
+            self.dialogs.remove(&id);
+            self.reject(conn, None, Some(page), RejectReason::StaleReply);
+            return;
+        }
+        self.dialogs.remove(&id);
+        self.backend
+            .answer_dialog(page, id, accept, text.as_deref());
+    }
+
+    fn picker_reply(&mut self, conn: ConnId, reply: PickerReply) {
+        let PickerReply { id, epoch, paths } = reply;
+        let Some(pending) = self.pickers.get(&id) else {
+            self.reject(conn, None, None, RejectReason::StaleReply);
+            return;
+        };
+        let (page, document) = (pending.page, pending.document);
+        let Some(p) = self.authorized(conn, None, page, epoch) else {
+            return;
+        };
+        if p.document != Some(document) {
+            self.pickers.remove(&id);
+            self.reject(conn, None, Some(page), RejectReason::StaleReply);
+            return;
+        }
+        self.pickers.remove(&id);
+        self.backend.answer_picker(page, id, &paths);
+    }
+
+    /// Drains the backend's events into snapshots and messages.
+    pub fn pump_backend(&mut self) {
+        for event in self.backend.poll_events() {
+            self.backend_event(event);
+        }
+    }
+
+    fn backend_event(&mut self, event: BackendEvent) {
+        match event {
+            BackendEvent::DocumentCommitted {
+                page,
+                url,
+                origin,
+                can_go_back,
+                can_go_forward,
+            } => self.document_committed(page, url, origin, (can_go_back, can_go_forward)),
+            BackendEvent::TitleChanged { page, title } => {
+                if let Some(p) = self.pages.get_mut(&page) {
+                    p.title = title;
+                    self.publish(page);
+                }
+            }
+            BackendEvent::LoadingChanged { page, loading } => {
+                if let Some(p) = self.pages.get_mut(&page) {
+                    p.loading = loading;
+                    self.publish(page);
+                }
+            }
+            BackendEvent::DialogOpened { page, dialog, kind } => {
+                self.dialog_opened(page, dialog, kind)
+            }
+            BackendEvent::PickerOpened {
+                page,
+                picker,
+                mode,
+                accept_types,
+                default_name,
+            } => self.picker_opened(page, picker, mode, accept_types, default_name),
+            BackendEvent::Console {
+                page,
+                level,
+                message,
+            } => self.console(page, level, &message),
+            BackendEvent::CdpEvent {
+                page,
+                method,
+                params,
+            } => {
+                let Some(p) = self.pages.get(&page) else {
+                    return;
+                };
+                let domain = method.split('.').next().unwrap_or_default();
+                if let Some(controller) = p.controller.as_ref()
+                    && controller.cdp_domains.contains(domain)
+                {
+                    let to = controller.conn;
+                    self.send(
+                        to,
+                        HostToClient::CdpEvent {
+                            page,
+                            method,
+                            params,
+                        },
+                    );
+                }
+            }
+            BackendEvent::NewTabRequested { page, url } => {
+                if let Some(to) = self.pages.get(&page).and_then(Page::controller_conn) {
+                    self.send(to, HostToClient::NewTabRequested { page, url });
+                }
+            }
+            BackendEvent::Crashed { page } => self.close(page, CloseReason::Crashed),
+        }
+    }
+
+    fn document_committed(
+        &mut self,
+        page: PageId,
+        url: String,
+        origin: String,
+        (can_go_back, can_go_forward): (bool, bool),
+    ) {
+        if !self.pages.contains_key(&page) {
+            return;
+        }
+        let document = DocumentId(self.next_document);
+        self.next_document += 1;
+        // Dialogs and pickers of the old document can no longer be answered.
+        self.dialogs.retain(|_, d| d.page != page);
+        self.pickers.retain(|_, d| d.page != page);
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        // Wipe the previous document's secrets before anything else sees the new document.
+        if let Some((old, _)) = p.blob.take() {
+            self.backend.set_document_blob(page, old, None);
+        }
+        p.tokens.clear();
+        p.document = Some(document);
+        p.url.clone_from(&url);
+        p.origin = Some(origin.clone());
+        p.can_go_back = can_go_back;
+        p.can_go_forward = can_go_forward;
+        p.loading = LoadingState::Idle;
+
+        // Document-start templates for this origin, each with a fresh token.
+        let templates: Vec<ScriptTokenTemplate> = p
+            .templates
+            .values()
+            .filter(|t| t.origins.contains(&origin))
+            .cloned()
+            .collect();
+        let mut tokens = Vec::new();
+        for template in templates {
+            let Some(token) = (self.tokens)() else {
+                eprintln!(
+                    "conn-cef-host: no randomness for template {:?}; not injected",
+                    template.id
+                );
+                continue;
+            };
+            let literal = serde_json::Value::String(token.clone()).to_string();
+            let source = template
+                .source
+                .replacen(template.placeholder.as_str(), &literal, 1);
+            match self.backend.inject_document_start(
+                page,
+                document,
+                &source,
+                &template.world,
+                template.all_frames,
+            ) {
+                Ok(()) => tokens.push((document, template.id, OpaqueBlob(token.into_bytes()))),
+                Err(err) => eprintln!(
+                    "conn-cef-host: inject template {:?} into page {}: {err}",
+                    template.id, page.0
+                ),
+            }
+        }
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        p.tokens = tokens;
+        let to: Vec<ConnId> = p.attached().collect();
+        let commit = DocumentCommitted {
+            page,
+            document,
+            url,
+            origin,
+        };
+        for conn in to {
+            self.send(conn, HostToClient::DocumentCommitted(commit.clone()));
+        }
+        self.publish(page);
+        if let Some(p) = self.pages.get(&page)
+            && let Some(to) = p.controller_conn()
+        {
+            let messages: Vec<HostToClient> = p
+                .tokens
+                .iter()
+                .map(|(document, template, token)| HostToClient::DocumentToken {
+                    page,
+                    document: *document,
+                    template: template.clone(),
+                    token: token.clone(),
+                })
+                .collect();
+            for message in messages {
+                self.send(to, message);
+            }
+        }
+    }
+
+    fn dialog_opened(&mut self, page: PageId, dialog: DialogId, kind: DialogKind) {
+        let Some(p) = self.pages.get(&page) else {
+            self.backend.answer_dialog(page, dialog, false, None);
+            return;
+        };
+        let (Some(document), Some(origin)) = (p.document, p.origin.clone()) else {
+            self.backend.answer_dialog(page, dialog, false, None);
+            return;
+        };
+        let request = DialogRequest {
+            id: dialog,
+            page,
+            document,
+            origin,
+            kind,
+        };
+        let to = p.controller_conn();
+        self.dialogs.insert(
+            dialog,
+            PendingDialog {
+                page,
+                document,
+                request: request.clone(),
+            },
+        );
+        // Without a controller the dialog waits; the next controller receives it on attach.
+        if let Some(to) = to {
+            self.send(to, HostToClient::Dialog(request));
+        }
+    }
+
+    fn picker_opened(
+        &mut self,
+        page: PageId,
+        picker: PickerId,
+        mode: PickerMode,
+        accept_types: Vec<String>,
+        default_name: Option<String>,
+    ) {
+        let Some(document) = self.pages.get(&page).and_then(|p| p.document) else {
+            self.backend.answer_picker(page, picker, &[]);
+            return;
+        };
+        let request = PickerRequest {
+            id: picker,
+            page,
+            mode,
+            accept_types,
+            default_name,
+        };
+        let to = self.pages.get(&page).and_then(Page::controller_conn);
+        self.pickers.insert(
+            picker,
+            PendingPicker {
+                page,
+                document,
+                request: request.clone(),
+            },
+        );
+        if let Some(to) = to {
+            self.send(to, HostToClient::Picker(request));
+        }
+    }
+
+    fn console(&mut self, page: PageId, level: ConsoleLevel, message: &str) {
+        let Some(p) = self.pages.get(&page) else {
+            return;
+        };
+        let Some(document) = p.document else {
+            return;
+        };
+        let message = match console_verdict(&p.policy.console, level, p.origin.as_deref(), message)
+        {
+            ConsoleAction::Drop => return,
+            ConsoleAction::ForwardRedacted => None,
+            ConsoleAction::Forward => Some(message.to_owned()),
+        };
+        let to: Vec<ConnId> = p.attached().collect();
+        for conn in to {
+            self.send(
+                conn,
+                HostToClient::Console {
+                    page,
+                    document,
+                    level,
+                    message: message.clone(),
+                },
+            );
+        }
+    }
+
+    /// Paints every visible page that someone watches and has a new frame into its ring.
+    pub fn paint(&mut self) {
+        for p in self.pages.values_mut() {
+            if !p.visible || p.attached().next().is_none() || !self.backend.has_new_frame(p.id) {
+                continue;
+            }
+            let geometry = p.ring.geometry();
+            let (page, backend) = (p.id, &mut self.backend);
+            p.ring.write_with(|frame_no, bgra| {
+                backend.paint(page, frame_no, geometry.width, geometry.height, bgra);
+            });
+        }
+    }
+
+    /// The generation of a page's current frame ring.
+    pub fn ring_generation(&self, page: PageId) -> Option<u64> {
+        self.pages.get(&page).map(|p| p.ring.geometry().generation)
+    }
+
+    /// The profile a page lives in.
+    pub fn profile(&self, page: PageId) -> Option<&ProfileSelector> {
+        self.pages.get(&page).map(|p| &p.profile)
+    }
+}
+
+#[cfg(test)]
+#[path = "registry_tests.rs"]
+mod tests;

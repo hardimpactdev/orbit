@@ -27,8 +27,8 @@ use crate::trim_text;
 
 /// The most subtasks one `task:create` takes.
 const MAX_SUBTASKS: usize = 50;
-const TITLE_MAX: usize = 160;
-const BRIEF_MAX: usize = 8000;
+pub(crate) const TITLE_MAX: usize = 160;
+pub(crate) const BRIEF_MAX: usize = 8000;
 /// Default and largest page of `task:list`.
 pub(crate) const PAGE_DEFAULT: usize = 50;
 pub(crate) const PAGE_MAX: usize = 200;
@@ -538,7 +538,7 @@ fn unknown(e: &mut Errors, map: &Map<String, Value>, known: &[&str], what: &str)
     }
 }
 
-fn required_text(
+pub(crate) fn required_text(
     e: &mut Errors,
     map: &Map<String, Value>,
     at: &str,
@@ -566,7 +566,7 @@ fn required_text(
     }
 }
 
-fn optional_deliverables(
+pub(crate) fn optional_deliverables(
     e: &mut Errors,
     field: &str,
     v: Option<&Value>,
@@ -814,6 +814,45 @@ pub(crate) async fn create_ready(
         approved_by: Some(brief_review::CREATE_READY),
     })
     .await
+}
+
+/// The interactive Backlog task an annotation batch creates ([`crate::annotator_batch`]), in the caller's transaction
+/// (the annotator reservation's): its provenance, then Save and start, so the automatic brief review takes it on once
+/// that transaction commits. Asks the Host nothing.
+pub(crate) async fn create_annotator_task(
+    project_id: i64,
+    title: String,
+    brief: String,
+    deliverables: Vec<Deliverable>,
+    source_link: Option<String>,
+) -> Result<i64, Refusal> {
+    let id = create_group(NewTaskGroup {
+        project_id,
+        title,
+        brief,
+        status: TaskStatus::Backlog,
+        mode: TaskMode::Interactive,
+        issue: None,
+        runner: None,
+        deliverables: Some(deliverables),
+        subtasks: Vec::new(),
+        approved_by: None,
+    })
+    .await?;
+    let provenance = source_link.map(|source_link| draft::Provenance {
+        source_link: Some(source_link),
+        ..draft::Provenance::default()
+    });
+    let draft = draft::Draft {
+        submission: None,
+        provenance,
+        start: true,
+        fingerprint: String::new(),
+    };
+    let now = Utc::now();
+    draft::record(id, "", &draft, now).await?;
+    draft::start(id).await?;
+    Ok(id)
 }
 
 // The caller owns the transaction that admits the task, its subtasks, its queued start and the live event.

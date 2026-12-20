@@ -136,6 +136,11 @@ pub(crate) struct Fake {
     pub(crate) instance_override: Mutex<Option<InstanceOverride>>,
     /// The Route core answers for a domain, while set: an interactive Linux task's private preview.
     pub(super) preview_route: Mutex<Option<RouteFacts>>,
+    /// Projects `project_by_id` finds no longer, and each Conn environment's access; one not set is missing.
+    pub(crate) missing_projects: Mutex<Vec<i64>>,
+    /// Whether the Project serves the web, so an interactive task may start on a Linux copy.
+    pub(crate) serves_web: std::sync::atomic::AtomicBool,
+    pub(crate) environments: Mutex<HashMap<String, ConnEnvironmentAccess>>,
     pub(super) check_calls: Mutex<Vec<CheckCall>>,
     pub(super) check_results: Mutex<std::collections::VecDeque<HostResult<Checked>>>,
     pub(super) check_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -477,7 +482,18 @@ impl Host for Fake {
         environment: &'a str,
         consumer: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<ConnEnvironmentAccess>> {
-        unreachable!("conn_environment_access")
+        assert!(
+            consumer.is_some(),
+            "an environment access check names its consumer"
+        );
+        let access = self
+            .environments
+            .lock()
+            .unwrap()
+            .get(environment)
+            .copied()
+            .unwrap_or(ConnEnvironmentAccess::Missing);
+        Box::pin(async move { Ok(access) })
     }
 
     fn database_connection<'a>(
@@ -503,7 +519,12 @@ impl Host for Fake {
     }
 
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
+        let missing = self.missing_projects.lock().unwrap().contains(&id);
+        let serves_web = self.serves_web.load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if missing {
+                return Ok(None);
+            }
             Ok(Some(ProjectFacts {
                 id,
                 slug: "p".into(),
@@ -511,7 +532,7 @@ impl Host for Fake {
                 repository_url: None,
                 github_repository: Some("acme/shop".into()),
                 default_branch: Some("main".into()),
-                serves_web: false,
+                serves_web,
             }))
         })
     }
@@ -4038,6 +4059,9 @@ mod annotator_late_arrival_tests;
 
 #[path = "interactive_feedback_tests.rs"]
 mod interactive_feedback_tests;
+
+#[path = "annotator_intake_tests.rs"]
+mod annotator_intake_tests;
 
 /// A `task:wake` wake whose task instance was replaced after the request was accepted and before its job ran sends
 /// nothing to the node and fails with `tasks.instance_unavailable`; the task keeps no running wake.

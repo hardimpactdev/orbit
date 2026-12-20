@@ -274,6 +274,77 @@ pub fn issue_server(
     Ok((cert.pem(), Zeroizing::new(pair.serialize_pem())))
 }
 
+/// Whether `pem` holds one TLS server leaf certificate and its matching private key, signed by
+/// `root_certificate`, matching `host` (DNS name or IP address), and valid at `now` with at least
+/// [`RENEW_DAYS`] days left (or until `root_certificate` expires when that is sooner).
+pub fn server_pem_valid(root_certificate: &str, pem: &str, host: &str, now: DateTime<Utc>) -> bool {
+    let Ok(root_der) = der_of(root_certificate) else {
+        return false;
+    };
+    let Ok(root_cert) = parse(&root_der) else {
+        return false;
+    };
+    let Ok(root_end) = not_after(&root_cert) else {
+        return false;
+    };
+    if root_end <= now {
+        return false;
+    }
+    let Ok(blocks) = ::pem::parse_many(pem) else {
+        return false;
+    };
+    let (mut cert_der, mut key_pem) = (None, None);
+    for block in blocks {
+        match block.tag() {
+            "CERTIFICATE" if cert_der.is_none() => cert_der = Some(block.into_contents()),
+            "PRIVATE KEY" | "RSA PRIVATE KEY" if key_pem.is_none() => {
+                key_pem = Some(Zeroizing::new(::pem::encode(&block)));
+            }
+            _ => return false,
+        }
+    }
+    let (Some(cert_der), Some(key_pem)) = (cert_der, key_pem) else {
+        return false;
+    };
+    let Ok(leaf) = parse(&cert_der) else {
+        return false;
+    };
+    if leaf.verify_signature(Some(root_cert.public_key())).is_err() {
+        return false;
+    }
+    let Ok(pair) = key_pair(&key_pem) else {
+        return false;
+    };
+    if pair.subject_public_key_info() != leaf.tbs_certificate.subject_pki.raw {
+        return false;
+    }
+    let Some(start) = DateTime::from_timestamp(leaf.validity().not_before.timestamp(), 0) else {
+        return false;
+    };
+    let Ok(end) = not_after(&leaf) else {
+        return false;
+    };
+    let threshold = (now + TimeDelta::days(RENEW_DAYS)).min(root_end);
+    if start > now || end <= now || end < threshold {
+        return false;
+    }
+    let Ok(Some(san)) = leaf.subject_alternative_name() else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => san.value.general_names.iter().any(|name| {
+            matches!(name, x509_parser::extensions::GeneralName::IPAddress(bytes) if *bytes == v4.octets())
+        }),
+        Ok(std::net::IpAddr::V6(v6)) => san.value.general_names.iter().any(|name| {
+            matches!(name, x509_parser::extensions::GeneralName::IPAddress(bytes) if *bytes == v6.octets())
+        }),
+        Err(_) => san.value.general_names.iter().any(|name| {
+            matches!(name, x509_parser::extensions::GeneralName::DNSName(dns) if dns.eq_ignore_ascii_case(host))
+        }),
+    }
+}
+
 /// A node's intermediate: ECDSA P-256, `CA:TRUE` with path length 0, `keyCertSign`, valid for [`INTERMEDIATE_DAYS`]
 /// days (never past the root's end), and only for names under `domain` (a DNS name constraint).
 pub fn issue(

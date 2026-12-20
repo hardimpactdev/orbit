@@ -23822,6 +23822,308 @@
         }
       }
     },
+    "/api/v1/tasks/annotator-batches": {
+      "post": {
+        "operationId": "task-annotator-batch-create",
+        "summary": "Send an annotation batch to a Project's annotator task",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Gateway access, and the task records `orbit://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates an interactive task in backlog with its start requested, in the same transaction that reserves the Project; the automatic read-only brief review then moves it to todo on approval, or holds it in backlog with findings. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `deliverables` the task gets one review deliverable, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "project_id",
+                  "batch_id",
+                  "entry",
+                  "annotations"
+                ],
+                "properties": {
+                  "project_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "batch_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "The caller's ID for the batch, unique per Project. A retry sends the same ID."
+                  },
+                  "entry": {
+                    "type": "string",
+                    "enum": [
+                      "thread",
+                      "annotator"
+                    ],
+                    "description": "`thread` for Entry 1, the owning Conn thread; `annotator` for Entry 2, an external Annotator."
+                  },
+                  "annotations": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 12000,
+                    "description": "The batch's annotation text."
+                  },
+                  "title": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "description": "The task title, when the batch creates the task."
+                  },
+                  "brief": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 8000,
+                    "description": "The task brief, when the batch creates the task."
+                  },
+                  "deliverables": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "minItems": 1,
+                    "items": {
+                      "$ref": "#/components/schemas/TaskDeliverable"
+                    },
+                    "description": "The task's deliverables, when the batch creates the task."
+                  },
+                  "source_environment_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80,
+                    "pattern": "^[A-Za-z0-9._~:-]+$",
+                    "description": "Entry 1 only, required there: the Conn environment of the owning thread."
+                  },
+                  "source_thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80,
+                    "pattern": "^[A-Za-z0-9._~:-]+$",
+                    "description": "Entry 1 only, required there: the owning thread."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A batch the Project's annotator task already held: a late batch, or a replay of an accepted one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "task_id",
+                        "route",
+                        "stage",
+                        "replayed",
+                        "carried",
+                        "held_batches",
+                        "status"
+                      ],
+                      "properties": {
+                        "task_id": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "The task that holds the Project's annotator reservation and now owns the batch."
+                        },
+                        "route": {
+                          "type": "string",
+                          "enum": [
+                            "created",
+                            "held",
+                            "turn",
+                            "correction"
+                          ],
+                          "description": "Where the batch went: it created the task, waits in the task's queue, went as an interactive follow-up turn, or went as a correction round on the open pull request."
+                        },
+                        "stage": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "enum": [
+                            "pending",
+                            "editing",
+                            "finishing",
+                            "pull_request_open",
+                            "ended",
+                            null
+                          ],
+                          "description": "The reserved task's stage when the batch arrived; `null` for a batch that created its task or a replay."
+                        },
+                        "replayed": {
+                          "type": "boolean",
+                          "description": "The same `batch_id` with the same annotations was accepted before; nothing new was recorded."
+                        },
+                        "carried": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Batch IDs an ended task held before they went, now held by this task, oldest first."
+                        },
+                        "held_batches": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Batch IDs the task still holds, oldest first."
+                        },
+                        "status": {
+                          "type": "string",
+                          "description": "The task's status."
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The batch created the Project's annotator task.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "task_id",
+                        "route",
+                        "stage",
+                        "replayed",
+                        "carried",
+                        "held_batches",
+                        "status"
+                      ],
+                      "properties": {
+                        "task_id": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "The task that holds the Project's annotator reservation and now owns the batch."
+                        },
+                        "route": {
+                          "type": "string",
+                          "enum": [
+                            "created",
+                            "held",
+                            "turn",
+                            "correction"
+                          ],
+                          "description": "Where the batch went: it created the task, waits in the task's queue, went as an interactive follow-up turn, or went as a correction round on the open pull request."
+                        },
+                        "stage": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "enum": [
+                            "pending",
+                            "editing",
+                            "finishing",
+                            "pull_request_open",
+                            "ended",
+                            null
+                          ],
+                          "description": "The reserved task's stage when the batch arrived; `null` for a batch that created its task or a replay."
+                        },
+                        "replayed": {
+                          "type": "boolean",
+                          "description": "The same `batch_id` with the same annotations was accepted before; nothing new was recorded."
+                        },
+                        "carried": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Batch IDs an ended task held before they went, now held by this task, oldest first."
+                        },
+                        "held_batches": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Batch IDs the task still holds, oldest first."
+                        },
+                        "status": {
+                          "type": "string",
+                          "description": "The task's status."
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks Gateway access; an Entry 1 batch comes from an unidentified caller (`peer.identity_unknown`), names a Conn environment the caller cannot reach (`tasks.source_environment_denied`), or comes from a caller without Gateway access (`node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The Project does not exist (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`), the `batch_id` was accepted with other annotations (`tasks.idempotency_conflict`), or another batch reserved the Project at the same time (`tasks.reservation_taken`; retry the batch).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid body (`validation_failed`), or a Project that reads its repository through the GitHub CLI (`tasks.github_app_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/model-prices": {
       "get": {
         "operationId": "model-price-list",

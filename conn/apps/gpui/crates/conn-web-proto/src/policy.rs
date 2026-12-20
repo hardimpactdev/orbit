@@ -142,6 +142,30 @@ pub struct UserScript {
     pub all_frames: bool,
 }
 
+/// A document-start script that receives a fresh random token in every matching document.
+///
+/// When a document whose origin is listed in `origins` starts, the host mints a token, replaces
+/// the first occurrence of `placeholder` in `source` with it (as a JSON string literal, quotes
+/// included), injects the result before any page script, and sends the token to the controller
+/// alone as `DocumentToken`. A console bridge can then admit only messages that carry the
+/// current token, matched with an ordinary [`ConsoleRule::message_contains`] substring rule.
+/// Tokens are per document: the host forgets them when the next document commits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptTokenTemplate {
+    /// Stable id; registering a template with the same id replaces it.
+    pub id: String,
+    /// The script source, containing `placeholder` exactly once.
+    pub source: String,
+    /// The text the token replaces, quotes included (such as `"__CONN_TOKEN__"`).
+    pub placeholder: String,
+    /// Which JavaScript world it runs in.
+    pub world: ScriptWorld,
+    /// Exact serialized origins it runs in. Empty runs it nowhere.
+    pub origins: Vec<String>,
+    /// Whether it runs in subframes of a matching origin too.
+    pub all_frames: bool,
+}
+
 /// When a user script runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
