@@ -258,12 +258,12 @@ struct MarkdownView: View, Equatable {
         return MarkdownCache.inline(key) { buildInlineText(raw) }
     }
 
-    /// The Project of each thread linked in `raw`, so the cache rebuilds once the thread list
-    /// knows them (or the Hub's identity for them changes). Empty without thread links.
-    private func linkProjects(in raw: String) -> [ProjectIdentity] {
+    /// The project title of each thread linked in `raw`, so the cache rebuilds once the thread list
+    /// knows them. Empty without thread links.
+    private func linkProjects(in raw: String) -> [String] {
         guard raw.contains("thread"), let threadLinkProject else { return [] }
         return raw.matches(of: /\]\(<?((?:t3-thread|conn):\/\/[^\s>)]+)>?\)/).compactMap { match in
-            URL(string: String(match.1)).flatMap(ThreadLink.init(url:)).map { threadLinkProject($0.threadId) ?? .general }
+            URL(string: String(match.1)).flatMap(ThreadLink.init(url:)).map { threadLinkProject($0.threadId) ?? "" }
         }
     }
 
@@ -288,7 +288,7 @@ struct MarkdownView: View, Equatable {
             if let url = run.link, let link = ThreadLink(url: url) {
                 // A thread link reads like Conn mobile's chip: the project tile, then the title in
                 // medium weight, no underline.
-                tile = ProjectTileImage.image(identity: threadLinkProject?(link.threadId) ?? .general, size: bodySize * 0.95,
+                tile = ProjectTileImage.image(title: threadLinkProject?(link.threadId), size: bodySize * 0.95,
                                               dark: appearance == .dark, theme: theme)
                 piece.font = .system(size: bodySize, weight: .medium)
                 if !muted { piece.foregroundColor = theme.foreground }
@@ -409,25 +409,19 @@ struct InlineKey: Hashable {
     let style: Int
     let code: Color
     let strong: Color
-    var linkProjects: [ProjectIdentity] = []
+    var linkProjects: [String] = []
     var dark = true
 }
 
 /// The project tile (`ProjectFaviconView`) as an image, to sit inline in text.
 @MainActor
 enum ProjectTileImage {
-    private struct Key: Hashable {
-        let identity: ProjectIdentity
-        let size: CGFloat
-        let dark: Bool
-    }
+    private static var cache: [String: UIImage] = [:]
 
-    private static var cache: [Key: UIImage] = [:]
-
-    static func image(identity: ProjectIdentity, size: CGFloat, dark: Bool, theme: ConnTheme) -> UIImage? {
-        let key = Key(identity: identity, size: size, dark: dark)
+    static func image(title: String?, size: CGFloat, dark: Bool, theme: ConnTheme) -> UIImage? {
+        let key = "\(title ?? "")|\(size)|\(dark)"
         if let cached = cache[key] { return cached }
-        let renderer = ImageRenderer(content: ProjectFaviconView(identity: identity, size: size)
+        let renderer = ImageRenderer(content: ProjectFaviconView(title: title, size: size)
             .environment(\.colorScheme, dark ? .dark : .light)
             .environment(\.connTheme, theme))
         renderer.scale = UIScreen.main.scale
@@ -439,11 +433,11 @@ enum ProjectTileImage {
 }
 
 private struct ThreadLinkProjectKey: EnvironmentKey {
-    static let defaultValue: (@MainActor (String) -> ProjectIdentity?)? = nil
+    static let defaultValue: (@MainActor (String) -> String?)? = nil
 }
 
 extension EnvironmentValues {
-    var threadLinkProject: (@MainActor (String) -> ProjectIdentity?)? {
+    var threadLinkProject: (@MainActor (String) -> String?)? {
         get { self[ThreadLinkProjectKey.self] }
         set { self[ThreadLinkProjectKey.self] = newValue }
     }

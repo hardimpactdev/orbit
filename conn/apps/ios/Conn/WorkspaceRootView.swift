@@ -1,27 +1,39 @@
 import DesignKit
 import SwiftUI
 
+enum WorkspaceTab: String, Hashable {
+    case threads
+    case tasks
+    case pullRequests
+
+    var searchPlaceholder: String {
+        switch self {
+        case .threads: "Search threads"
+        case .tasks: "Search tasks"
+        case .pullRequests: "Search pull requests"
+        }
+    }
+}
+
 private enum WorkspaceSelection: Hashable {
     case section(WorkspaceTab)
     case search
 }
 
 enum WorkspaceRoute: Hashable, Codable {
+    case task(Int64)
+    case pullRequest(PullRequestRow)
     /// A pull request opened from a thread of a linked environment (`scope`).
     case scopedPullRequest(PullRequestRow, scope: String)
     case thread(String, scope: String)
     case newThreadDraft(projectId: String?, title: String, scope: String = "", prompt: String = "")
-    /// A registered Orbit panel, by registration ID.
-    case panel(String)
 }
 
 struct WorkspaceRootView: View {
     @Bindable var store: CoreStore
     @Environment(\.connTheme) private var theme
 
-    /// The root section; while searching, the one whose list Search filters. A cold launch opens on
-    /// Threads (`WorkspaceStartup`), never on the tab the app was last left on.
-    @State private var selectedTab: WorkspaceTab = WorkspaceStartup.initialTab(arguments: ProcessInfo.processInfo.arguments)
+    @AppStorage("workspace.selectedTab") private var selectedTab: WorkspaceTab = .threads
     @State private var navigationPath: [WorkspaceRoute] = []
     @State private var restoredEnvironment: String?
     @Environment(\.scenePhase) private var scenePhase
@@ -32,13 +44,35 @@ struct WorkspaceRootView: View {
     @State private var selectedProjectFilter: String? = nil
     @State private var environmentFilter: String?
     @State private var settledExpanded = false
-    @State private var panels = PanelsModel()
-    /// Bumped by the Tasks tab's reload button.
-    @State private var tasksReload = 0
-    /// Orbit's realtime notices while the Tasks or Panels list is on screen: a profile change
-    /// reads the panels again.
-    @State private var realtime: OrbitRealtimeFollower?
+    @State private var pullRequests = WorkspacePullRequests()
+    @State private var tasks = TasksModel()
     @FocusState private var searchFocused: Bool
+
+    /// Conn mobile's `WorkspacePhoneBar`: the navigation bottom toolbar holds the settings button,
+    /// the tab switcher and the new-thread button, separated by flexible spacers. UIKit draws all of
+    /// its glass, so the circles and the switcher share one material, size and centre line.
+    @ToolbarContentBuilder
+    private var workspaceToolbar: some ToolbarContent {
+        ToolbarItem(placement: .bottomBar) {
+            Button { showingSettings = true } label: {
+                ThreadGlyph(name: "more-horizontal", size: 22).foregroundStyle(theme.primary)
+            }
+            .accessibilityLabel("Open settings").accessibilityIdentifier("workspace.settingsButton")
+        }
+        ToolbarSpacer(.flexible, placement: .bottomBar)
+        // The segmented control draws its own glass track; the toolbar's shared glass behind it
+        // made a second, outer pill.
+        ToolbarItem(placement: .bottomBar) { workspaceSwitcher }
+            .sharedBackgroundVisibility(.hidden)
+        ToolbarSpacer(.flexible, placement: .bottomBar)
+        ToolbarItem(placement: .bottomBar) {
+            Button { navigationPath.append(.newThreadDraft(projectId: nil, title: "General")) } label: {
+                ThreadGlyph(name: "add", size: 22).foregroundStyle(theme.primary)
+            }
+            .disabled(store.showsOffline)
+            .accessibilityLabel("New chat").accessibilityIdentifier("inbox.newThreadButton")
+        }
+    }
 
     /// The root screens keep the system navigation bar, as a thread does, so a push or pop never
     /// hides or shows it: its glass and soft edge stay put and only these items cross-fade.
@@ -48,21 +82,8 @@ struct WorkspaceRootView: View {
             let header = rootTitle
             NavigationHeaderTitle(title: header.title, subtitle: header.subtitle, subtitleID: header.subtitleID)
         }
-        ToolbarItem(placement: .topBarLeading) {
-            Button { showingSettings = true } label: {
-                ThreadGlyph(name: "more-horizontal", size: 22).foregroundStyle(theme.primary)
-            }
-            .accessibilityLabel("Open settings").accessibilityIdentifier("workspace.settingsButton")
-        }
         ToolbarItem(placement: .topBarTrailing) { rootFilter }
             .sharedBackgroundVisibility(.hidden)
-        ToolbarItem(placement: .topBarTrailing) {
-            Button { navigationPath.append(.newThreadDraft(projectId: nil, title: "General")) } label: {
-                ThreadGlyph(name: "add", size: 22).foregroundStyle(theme.primary)
-            }
-            .disabled(store.showsOffline)
-            .accessibilityLabel("New chat").accessibilityIdentifier("inbox.newThreadButton")
-        }
     }
 
     /// What the lists show: the search query only while searching.
@@ -78,10 +99,11 @@ struct WorkspaceRootView: View {
             ).count
             return ("Threads", "\(count) \(count == 1 ? "thread" : "threads")", "inbox.threadCount")
         case .tasks:
-            return ("Tasks", nil, "tasks.subtitle")
-        case .panels:
-            let count = panels.listed(query: listQuery).count
-            return ("Panels", panels.state == .loaded ? "\(count) \(count == 1 ? "panel" : "panels")" : nil, "panels.subtitle")
+            return ("Tasks", tasks.isLoaded ? tasks.view(query: listQuery).subtitle : nil, "tasks.subtitle")
+        case .pullRequests:
+            let selected = pullRequests.selected(query: listQuery)
+            let running = selected.filter { $0.status == "Checks running" }.count
+            return ("Pull Requests", "\(selected.count) open · \(running) in progress", "pr.subtitle")
         }
     }
 
@@ -91,19 +113,45 @@ struct WorkspaceRootView: View {
         case .threads:
             InboxFilterMenu(store: store, environmentFilter: $environmentFilter, selectedProjectFilter: $selectedProjectFilter)
         case .tasks:
-            if panels.panel(id: PanelsModel.tasksPanelId) != nil {
-                Button { tasksReload &+= 1 } label: {
-                    ThreadGlyph(name: "refresh", size: 19)
-                        .foregroundStyle(theme.foreground).frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: .circle)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Reload tasks")
-                .accessibilityIdentifier("tasks.reload")
+            Menu {
+                TaskLaneMenuItems(lanes: tasks.view(query: listQuery).lanes) { tasks.lane = $0 }
+            } label: {
+                WorkspaceFilterIcon()
             }
-        case .panels:
-            PanelProjectMenu(model: panels)
+            .accessibilityLabel("Filter tasks")
+            .accessibilityIdentifier("tasks.laneMenu")
+        case .pullRequests:
+            PullRequestFilterMenu(model: pullRequests, searchQuery: listQuery)
         }
+    }
+
+    /// Mobile's switcher: 48pt tall with 4pt above and below, 64pt per item, 22pt icons; the selected
+    /// item sits in a capsule of the text colour at 12% with its icon in the accent foreground.
+    private var workspaceSwitcher: some View {
+        // iOS 26's segmented control: its Liquid Glass thumb lifts and magnifies under the finger,
+        // the tab bar's lens, while sitting in the bottom toolbar between the two circles.
+        Picker("Workspace", selection: selection) {
+            segmentIcon("thread", "Threads").tag(WorkspaceSelection.section(.threads))
+            segmentIcon("checklist", "Tasks").tag(WorkspaceSelection.section(.tasks))
+            segmentIcon("pull-request", "Pull requests").tag(WorkspaceSelection.section(.pullRequests))
+            segmentIcon("search", "Search").tag(WorkspaceSelection.search)
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.extraLarge)
+        .frame(width: 256)
+        .accessibilityIdentifier("workspace.switcher")
+    }
+
+    /// A segment's icon: the lab's 24-unit glyph drawn at 22pt as a template image, as a segmented
+    /// control needs a plain image.
+    private func segmentIcon(_ glyph: String, _ title: String) -> some View {
+        let size = CGSize(width: 22, height: 22)
+        let image = UIImage(named: "thread-" + glyph).map { source in
+            UIGraphicsImageRenderer(size: size).image { _ in source.draw(in: CGRect(origin: .zero, size: size)) }
+                .withRenderingMode(.alwaysTemplate)
+        } ?? UIImage()
+        image.accessibilityLabel = title
+        return Image(uiImage: image).accessibilityLabel(title)
     }
 
     /// Lab `.m-wsbar-circle`: a 48pt glass circle with a 20pt glyph in the primary colour.
@@ -119,38 +167,30 @@ struct WorkspaceRootView: View {
 
     var body: some View {
         NavigationStack(path: $navigationPath) {
-            // The system tab bar switches sections and stays visible on every root screen, so the
-            // embedded Tasks panel can never hide the way back to Threads. Search shows the last
-            // section's list filtered by the field above the bar.
+            // The system tab bar stays hidden; the bottom toolbar (`workspaceToolbar`) switches tabs.
             TabView(selection: selection) {
-                Tab("Threads", systemImage: "bubble.left.and.bubble.right", value: WorkspaceSelection.section(.threads)) {
-                    section(.threads)
-                }
-                Tab("Tasks", systemImage: "checklist", value: WorkspaceSelection.section(.tasks)) {
-                    section(.tasks)
-                }
-                Tab("Panels", systemImage: "square.grid.2x2", value: WorkspaceSelection.section(.panels)) {
-                    section(.panels)
-                }
-                Tab(value: WorkspaceSelection.search, role: .search) {
-                    section(selectedTab, query: searchQuery)
-                } label: {
-                    Label("Search", systemImage: "magnifyingglass")
-                }
+                Tab(value: WorkspaceSelection.section(.threads)) { section(.threads) } label: { EmptyView() }
+                Tab(value: WorkspaceSelection.section(.tasks)) { section(.tasks) } label: { EmptyView() }
+                Tab(value: WorkspaceSelection.section(.pullRequests)) { section(.pullRequests) } label: { EmptyView() }
+                Tab(value: WorkspaceSelection.search) { section(selectedTab, query: searchQuery) } label: { EmptyView() }
             }
             .tabViewStyle(.tabBarOnly)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { rootHeader }
+            .toolbar { if !isSearching { workspaceToolbar } }
+            .toolbar(isSearching ? .hidden : .visible, for: .bottomBar)
             .navigationDestination(for: WorkspaceRoute.self) { route in
                 switch route {
+                case let .task(id):
+                    TaskRecordView(id: id, model: tasks)
+                case let .pullRequest(row):
+                    PullRequestRecord(store: store, row: row)
                 case let .scopedPullRequest(row, scope):
                     if let owner = scope.isEmpty ? store : store.linked[scope] {
                         PullRequestRecord(store: owner, row: row)
                     }
                 case let .thread(threadId, scope):
                     threadDestination(threadId: threadId, scope: scope)
-                case let .panel(id):
-                    PanelHostView(panelId: id, model: panels, store: store, onTaskAgent: { openTaskAgent($0) })
                 case let .newThreadDraft(projectId, title, scope, prompt):
                     if let owner = scope.isEmpty ? store : store.linked[scope] {
                     NewThreadDraftView(
@@ -185,17 +225,11 @@ struct WorkspaceRootView: View {
             let switching = restoredEnvironment != nil
             restoredEnvironment = environment
             if switching { navigationPath = [] }
-            guard navigationPath.isEmpty, store.pendingLink == nil, store.resolvingLink == nil else { return }
-            let arguments = ProcessInfo.processInfo.arguments
-            let saved: WorkspaceRoute? = WorkspaceStartup.testSavedPanel(arguments: arguments).map { WorkspaceRoute.panel($0) }
-                ?? UserDefaults.standard.data(forKey: "workspace.route." + environment)
-                    .flatMap { try? JSONDecoder().decode(WorkspaceRoute.self, from: $0) }
-            if case let .thread(_, scope) = saved, !scope.isEmpty && store.linked[scope] == nil { return }
-            // The Tasks panel is a tab: a saved push of it opens the tab shell instead.
-            navigationPath = WorkspaceStartup.restoredPath(saved) { route in
-                if case let .panel(id) = route { return id }
-                return nil
-            }
+            guard navigationPath.isEmpty, store.pendingLink == nil, store.resolvingLink == nil,
+                  let data = UserDefaults.standard.data(forKey: "workspace.route." + environment),
+                  let route = try? JSONDecoder().decode(WorkspaceRoute.self, from: data) else { return }
+            if case let .thread(_, scope) = route, !scope.isEmpty && store.linked[scope] == nil { return }
+            navigationPath = [route]
         }
         .onChange(of: navigationPath) { _, path in
             if isSearching && !path.isEmpty { searchFocused = false }
@@ -210,14 +244,15 @@ struct WorkspaceRootView: View {
             if case .newThreadDraft = route { return }
             if let data = try? JSONEncoder().encode(route) { UserDefaults.standard.set(data, forKey: key) }
         }
-        .onChange(of: selectedTab != .threads && navigationPath.isEmpty && scenePhase == .active, initial: true) { _, visible in
-            followRealtime(visible)
+        .onChange(of: selectedTab == .tasks && navigationPath.isEmpty, initial: true) { _, visible in
+            if visible { tasks.appear() } else { tasks.disappear() }
         }
-        .onChange(of: selectedTab == .panels && navigationPath.isEmpty, initial: true) { _, visible in
-            if visible { panels.appear() } else { panels.disappear() }
+        .task(id: selectedTab == .pullRequests && navigationPath.isEmpty ? (store.environmentId ?? "") : nil) {
+            guard selectedTab == .pullRequests, navigationPath.isEmpty else { return }
+            await pullRequests.load(store: store)
         }
         .onDisappear {
-            followRealtime(false)
+            tasks.disappear()
         }
         .onChange(of: store.pendingLink) { _, _ in showPendingLink() }
         .onChange(of: store.agentLinkNotice) { _, notice in showAgentLinkNotice(notice) }
@@ -268,23 +303,14 @@ struct WorkspaceRootView: View {
                     else { store.linked[scope]?.openThread(threadId) }
                     navigationPath.append(.thread(threadId, scope: scope))
                 }
-            case .tasks:
-                if query == nil {
-                    PanelHostView(panelId: PanelsModel.tasksPanelId, model: panels, store: store,
-                                  onTaskAgent: { openTaskAgent($0) }, embedded: true, reloadRequest: tasksReload)
-                } else {
-                    // One Tasks page only: search the board inside the panel.
-                    Text("Search tasks in the Tasks panel.")
-                        .font(.system(size: 15)).foregroundStyle(theme.mutedForeground)
-                        .frame(maxWidth: .infinity).padding(.vertical, 40)
-                        .accessibilityIdentifier("tasks.searchUnavailable")
-                }
-            case .panels: PanelsTabView(model: panels, searchQuery: query ?? "")
+            case .tasks: TasksTabView(model: tasks, searchQuery: query ?? "")
+            case .pullRequests: PullRequestsTabView(store: store, searchQuery: query ?? "", model: pullRequests)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.background.ignoresSafeArea())
         .tint(theme.primary)
+        .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
                 if store.showsOffline && !store.showsSavedConnectionAlert { OfflinePill(store: store) }
@@ -315,20 +341,20 @@ struct WorkspaceRootView: View {
         }
     }
 
-    /// Shows a thread from a `conn://thread/...` URL.
+    /// Shows a thread from an `orbit://thread/...` (or older `conn://thread/...`) URL.
     /// A thread of the main store (`scope` empty) or of a linked one.
     @ViewBuilder
     private func threadDestination(threadId: String, scope: String) -> some View {
         if let owner = scope.isEmpty ? store : store.linked[scope] {
             let summary = owner.shell?.threads.first(where: { $0.id == threadId })
             let projectTitle = summary.flatMap { s in
-                ProjectIdentity.thread(s, project: owner.shell?.projects.first(where: { $0.id == s.projectId })).label
+                owner.shell?.projects.first(where: { $0.id == s.projectId })?.title
             }
             ThreadView(
                 store: owner,
                 threadId: threadId,
                 initialTitle: summary?.title ?? "Thread",
-                initialProjectTitle: projectTitle,
+                initialProjectTitle: summary?.orbitProjectSlug ?? projectTitle,
                 initialBranch: summary?.branch,
                 initialSettled: summary?.settled ?? false,
                 onOpenThread: { childId, environment in
@@ -340,9 +366,13 @@ struct WorkspaceRootView: View {
                     }
                 },
                 onOpenLink: { link in
-                    // A link in a message: Hub-first, also on this thread's own environment, and
-                    // pushed so Back returns to this thread.
-                    store.open(link, push: true)
+                    if link.taskId == nil, link.environmentId == owner.environmentId {
+                        navigationPath.append(.thread(link.threadId, scope: scope))
+                    } else {
+                        // A task agent's link asks Hub first; pushed, so Back returns to this
+                        // thread.
+                        store.open(link, push: true)
+                    }
                 },
                 onTemplate: { prompt in
                     let opened = owner.openThread
@@ -356,20 +386,13 @@ struct WorkspaceRootView: View {
                 },
                 onOpenPullRequest: { pr in
                     openPullRequest(pr, projectTitle: projectTitle, scope: scope)
-                },
-                onOpenTasks: {
-                    // A task a brief proposal saved: iOS has no task screen, so the hosted Tasks
-                    // panel opens above the thread and Back returns to it.
-                    let destination = Self.historyDestination(push: true, tab: selectedTab, path: navigationPath)
-                    selectedTab = destination.tab
-                    navigationPath = destination.path
                 }
             )
         }
     }
 
-    /// Opens a pull request from a thread's details in the native record; one the server has not
-    /// linked yet (no host) opens in the browser.
+    /// Opens a pull request from a thread's details, as the Pull requests tab does; one the
+    /// server has not linked yet (no host) opens in the browser.
     private func openPullRequest(_ pr: FfiThreadPullRequest, projectTitle: String?, scope: String) {
         guard let host = pr.host else {
             if let url = URL(string: pr.url) { UIApplication.shared.open(url) }
@@ -379,49 +402,11 @@ struct WorkspaceRootView: View {
         let row = PullRequestRow(
             projectId: pr.projectId, projectTitle: projectTitle ?? "", host: host,
             repository: pr.repository, title: pr.title, url: pr.url,
-            headBranch: pr.headBranch, baseBranch: pr.baseBranch, projectSlug: nil,
-            number: Int(pr.number), isDraft: pr.state == .draft, additions: nil, deletions: nil,
-            author: author, labels: nil, checksState: nil, updatedAt: pr.updatedAt
+            headBranch: pr.headBranch, baseBranch: pr.baseBranch, number: Int(pr.number),
+            isDraft: pr.state == .draft, author: author,
+            labels: nil, checksState: nil, updatedAt: pr.updatedAt
         )
         navigationPath.append(.scopedPullRequest(row, scope: scope))
-    }
-
-    /// Opens the native thread an authorized Tasks panel `openTaskAgent` names, pushed above the
-    /// panel so Back returns to it with its document intact. Hub answers first, also for an
-    /// environment this app already holds (`CoreStore.open`): only a fresh `Live` answer, or a
-    /// handoff without a task, opens the thread; history stays on the hosted panel, which reads
-    /// it, and nothing here wakes a sleeping Instance.
-    private func openTaskAgent(_ handoff: TaskAgentHandoff) {
-        store.open(handoff.link, push: true)
-    }
-
-    /// The scope of the store that already holds `environmentId`: `""` for the primary store, a
-    /// linked store's key, or `nil` when no store holds it.
-    static func linkScope(
-        for environmentId: String, primary: (environmentId: String?, fleetID: String?),
-        linked: [String: (environmentId: String?, fleetID: String?)]
-    ) -> String? {
-        if primary.environmentId == environmentId || primary.fleetID == environmentId { return "" }
-        if linked[environmentId] != nil { return environmentId }
-        return linked.filter { $0.value.environmentId == environmentId || $0.value.fleetID == environmentId }
-            .keys.sorted().first
-    }
-
-    /// `path` with `route` pushed on top: what is beneath, such as the panel, stays for Back.
-    static func pushing(_ route: WorkspaceRoute, onto path: [WorkspaceRoute]) -> [WorkspaceRoute] {
-        TaskAgentChat.pushing(route, onto: path)
-    }
-
-    /// Starts or stops following Orbit's realtime notices. Nothing here reads the task board.
-    private func followRealtime(_ visible: Bool) {
-        if visible {
-            if realtime == nil {
-                realtime = OrbitRealtimeFollower { [panels] in Task { await panels.refresh() } }
-            }
-            realtime?.start()
-        } else {
-            realtime?.stop()
-        }
     }
 
     private func showPendingLink() {
@@ -430,38 +415,32 @@ struct WorkspaceRootView: View {
         showingSettings = false
         isSearching = false
         searchQuery = ""
-        // A link pushed above an open screen or the Tasks tab keeps the root tab beneath it, so
-        // Back all the way returns where the user came from (a panel or the Tasks tab, for a
-        // task agent).
         if !pending.push { selectedTab = .threads }
         // An environment opened from a link is keyed by its id before it knows it.
-        let scope = Self.linkScope(
-            for: link.environmentId,
-            primary: (store.environmentId, store.fleetID),
-            linked: store.linked.mapValues { (environmentId: $0.environmentId, fleetID: $0.fleetID) }
-        ) ?? ""
+        let scope = store.linked[link.environmentId] != nil
+            ? link.environmentId
+            : store.linked.first { $0.value.environmentId == link.environmentId }?.key ?? ""
         let route = WorkspaceRoute.thread(link.threadId, scope: scope)
-        navigationPath = pending.push ? Self.pushing(route, onto: navigationPath) : [route]
+        if pending.push && !navigationPath.isEmpty {
+            navigationPath.append(route)
+        } else {
+            navigationPath = [route]
+        }
     }
 
-    /// History opens the hosted Tasks panel, which reads what Hub kept; the notice says why and
-    /// what state it is in. Nothing connects or wakes for it.
+    /// A task agent's history opens that task's record in the Tasks tab; the notice says why.
+    /// Nothing connects or wakes for it.
     private func showAgentLinkNotice(_ notice: AgentLinkNotice?) {
-        guard let notice, case .history = notice.kind else { return }
+        guard let notice, case .history = notice.kind, let taskId = notice.taskId else { return }
         showingSettings = false
         isSearching = false
         searchQuery = ""
-        let destination = Self.historyDestination(push: notice.push, tab: selectedTab, path: navigationPath)
-        selectedTab = destination.tab
-        navigationPath = destination.path
-    }
-
-    /// Where a task agent's history opens: the hosted Tasks panel. One opened above a screen (a
-    /// thread, or the panel itself) pushes the panel above it so Back returns there, or stays put
-    /// when the panel is already on top; any other opens the Tasks tab.
-    static func historyDestination(push: Bool, tab: WorkspaceTab, path: [WorkspaceRoute]) -> (tab: WorkspaceTab, path: [WorkspaceRoute]) {
-        TaskAgentChat.historyDestination(push: push, tab: tab, path: path, tasksTab: WorkspaceTab.tasks,
-                                         panel: WorkspaceRoute.panel(PanelsModel.tasksPanelId))
+        if notice.push && !navigationPath.isEmpty {
+            navigationPath.append(.task(taskId))
+        } else {
+            selectedTab = .tasks
+            navigationPath = [.task(taskId)]
+        }
     }
 }
 

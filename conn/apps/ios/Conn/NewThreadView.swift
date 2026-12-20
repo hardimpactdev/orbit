@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 /// 1:1 port of `NewTaskDraftScreen.tsx` + `DraftThreadHeader.tsx` + `DraftEnvironmentControl.tsx`.
-/// Opened directly when tapping "+" (New chat) in the workspace navigation bar.
+/// Opened directly when tapping "+" in `WorkspacePhoneBar`.
 struct NewThreadDraftView: View {
     @Bindable var store: CoreStore
     let onCreated: (String) -> Void
@@ -167,7 +167,7 @@ struct NewTaskProjectPickerView: View {
             onSelect(id, title)
         } label: {
             HStack(spacing: 12) {
-                ProjectFaviconView(identity: id == nil ? .general : .title(title), size: 28)
+                ProjectFaviconView(title: id == nil ? nil : title, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 16, weight: .medium))

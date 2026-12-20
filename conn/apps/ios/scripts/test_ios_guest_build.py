@@ -337,7 +337,7 @@ if "archive" in args:
         app.mkdir(parents=True, exist_ok=True)
         os.chmod(app, 0o755)
         info = {
-            "CFBundleDisplayName": "Commander",
+            "CFBundleDisplayName": "Conn",
             "CFBundleExecutable": "Conn",
             "CFBundleIdentifier": "com.nckrtl.conn.ios",
             "CFBundlePackageType": "APPL",

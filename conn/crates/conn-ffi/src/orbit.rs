@@ -14,16 +14,26 @@ use crate::orbit_panels::{
     FfiPanelHostActionRequest, PanelBridge, bind_panel, bind_registration, check_host_action,
     check_request_bounds, mobile_panels,
 };
-use conn_orbit::board::task_card_detail;
-use conn_orbit::detail::task_status_text;
+use conn_orbit::board::{BoardLane, task_card_detail, tasks_board_lanes};
+use conn_orbit::detail::{
+    AgentRow, StatusTone, SubtaskLead, agent_state_text, agent_state_tone, agents_for,
+    orbit_agent_driver_kind, subtask_lead, subtask_status_text, subtask_usage_text,
+    task_status_text, task_usage,
+};
+use conn_orbit::insights::{
+    ChangeTone, INSIGHTS, InsightId, TrendPoint, format_insight_value, insight_change_text,
+    insight_change_tone, insight_change_trend, insight_result, insight_trend,
+};
 use conn_orbit::tasks::{
-    AttentionKind, HubTaskState, PowerState, PullRequestState, SubtaskCounts, TaskAction,
-    TaskAttention, TaskEnvironment, TaskLabelTone, TaskLane, TaskPower, TaskProject,
+    AgentRole, AgentState, AttentionKind, ConversationRef, Deliverable, HubTaskState,
+    ImplementerMode, InsightsPeriod, PowerState, PullRequestState, Subtask, SubtaskCounts,
+    SubtaskStatus, TaskAction, TaskAgent, TaskAttention, TaskDetail, TaskEnvironment, TaskInsights,
+    TaskInsightsQuery, TaskLabelTone, TaskLane, TaskMetrics, TaskPower, TaskProject,
     TaskPullRequest, TaskReadinessIssue, TaskSetup, TaskStartWaiting, TaskStation, TaskStatus,
-    TaskSummary, TaskTodoReadiness, TaskWorkspace,
+    TaskSummary, TaskTodoReadiness, TaskWorkspace, TasksListQuery,
 };
 use conn_orbit::{
-    APPEARANCE_SECTION, CachedProjectSync, GatewayTransport, HeldSessionRequest,
+    APPEARANCE_SECTION, CachedProjectSync, GatewayTransport, HeldSessionRequest, HubFailure,
     ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance, OrbitBranchPullRequest,
     OrbitBranchSelection, OrbitBranches, OrbitConnProject, OrbitConnProjectCheck,
     OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitGateway, OrbitInstanceNameCheck,
@@ -46,6 +56,7 @@ use crate::theme::FfiAppearance;
 use crate::types::{FfiCredential, FfiError, FfiOrbitErrorReason};
 
 const CLONE_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_TASKS_LIMIT: u32 = 100;
 
 /// Foreign callback listener implemented in Swift to receive Orbit Gateway realtime invalidations.
 ///
@@ -124,12 +135,50 @@ pub struct FfiOrbitSession {
 pub enum FfiOrbitConnectFailure {
     /// The Gateway doesn't know this device's WireGuard address.
     NotANode,
-    /// The Gateway did not answer.
+    /// The Gateway did not answer: no route, a refused connection or a timeout.
     GatewayUnreachable,
     /// No registered Node carries the `agent` role.
     NoAgentNode,
     /// The Gateway would not mint a pairing for the agent Node.
     PairingRefused,
+    /// The TLS handshake with the Gateway failed, or its certificate is not trusted.
+    GatewayCertificate,
+    /// The Hub is still holding or preparing the session (a hold that ran out of time, a pending
+    /// or unavailable session).
+    SessionHeld,
+    /// The Gateway answered with a server error, or an answer Conn can't use.
+    GatewayError,
+    /// The Hub denied this device access to the server (`401`/`403`).
+    AccessDenied,
+    /// The Hub doesn't know the environment (`404`).
+    EnvironmentNotFound,
+}
+
+impl FfiOrbitConnectFailure {
+    /// The failure of a Hub connection error ([`HubFailure`]).
+    fn of_hub(failure: HubFailure) -> Self {
+        match failure {
+            HubFailure::Unreachable => Self::GatewayUnreachable,
+            HubFailure::Certificate => Self::GatewayCertificate,
+            HubFailure::Held => Self::SessionHeld,
+            HubFailure::Server { .. } | HubFailure::InvalidResponse => Self::GatewayError,
+            HubFailure::NotANode => Self::NotANode,
+            HubFailure::AccessDenied => Self::AccessDenied,
+            HubFailure::NotFound => Self::EnvironmentNotFound,
+            HubFailure::Refused { .. } => Self::PairingRefused,
+        }
+    }
+
+    /// The cause may pass by itself: a session start is tried again after a pause.
+    pub(crate) fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::GatewayUnreachable
+                | Self::GatewayCertificate
+                | Self::SessionHeld
+                | Self::GatewayError
+        )
+    }
 }
 
 /// Result of [`OrbitCore::connect_primary_agent`].
@@ -150,19 +199,30 @@ pub enum FfiOrbitConnectOutcome {
     },
 }
 
-impl FfiOrbitConnectOutcome {
-    fn failed(reason: FfiOrbitConnectFailure, detail: Option<String>) -> Self {
-        let message = match reason {
-            FfiOrbitConnectFailure::NotANode => {
+impl FfiOrbitConnectFailure {
+    /// What went wrong, in plain words.
+    fn message(self) -> &'static str {
+        match self {
+            Self::NotANode => {
                 "This iPhone isn't an Orbit Node. Turn on its WireGuard tunnel, then try again."
             }
-            FfiOrbitConnectFailure::GatewayUnreachable => "Can't reach the Orbit Gateway.",
-            FfiOrbitConnectFailure::NoAgentNode => "Orbit has no agent Node to connect to.",
-            FfiOrbitConnectFailure::PairingRefused => "Orbit couldn't pair this iPhone.",
-        };
+            Self::GatewayUnreachable => "Can't reach the Orbit Gateway.",
+            Self::NoAgentNode => "Orbit has no agent Node to connect to.",
+            Self::PairingRefused => "Orbit couldn't pair this iPhone.",
+            Self::GatewayCertificate => "Couldn't verify the Orbit Gateway's certificate (TLS).",
+            Self::SessionHeld => "Orbit is still preparing this iPhone's session.",
+            Self::GatewayError => "The Orbit Gateway answered with an error.",
+            Self::AccessDenied => "Orbit denied this iPhone access to the server.",
+            Self::EnvironmentNotFound => "Orbit doesn't know this server.",
+        }
+    }
+}
+
+impl FfiOrbitConnectOutcome {
+    pub(crate) fn failed(reason: FfiOrbitConnectFailure, detail: Option<String>) -> Self {
         Self::Failed {
             reason,
-            message: message.to_owned(),
+            message: reason.message().to_owned(),
             detail,
         }
     }
@@ -174,14 +234,17 @@ pub(crate) fn orbit_connect_failure(
     fallback: FfiOrbitConnectFailure,
 ) -> FfiOrbitConnectOutcome {
     let reason = match err {
-        FfiError::Orbit {
-            reason: FfiOrbitErrorReason::NotANode,
-            ..
-        } => FfiOrbitConnectFailure::NotANode,
-        FfiError::Orbit {
-            reason: FfiOrbitErrorReason::Unreachable,
-            ..
-        } => FfiOrbitConnectFailure::GatewayUnreachable,
+        FfiError::Orbit { reason, message } => match reason {
+            FfiOrbitErrorReason::NotANode => FfiOrbitConnectFailure::NotANode,
+            FfiOrbitErrorReason::AccessRequired => FfiOrbitConnectFailure::AccessDenied,
+            FfiOrbitErrorReason::NotFound => FfiOrbitConnectFailure::EnvironmentNotFound,
+            FfiOrbitErrorReason::InvalidResponse => FfiOrbitConnectFailure::GatewayError,
+            // A TLS failure is no answer either, but says so.
+            FfiOrbitErrorReason::Unreachable => FfiOrbitConnectFailure::of_hub(HubFailure::of(
+                &conn_orbit::ProfileError::Unreachable(message.clone()),
+            )),
+            _ => fallback,
+        },
         _ => fallback,
     };
     let detail = match err {
@@ -189,6 +252,80 @@ pub(crate) fn orbit_connect_failure(
         other => other.to_string(),
     };
     FfiOrbitConnectOutcome::failed(reason, Some(detail))
+}
+
+/// A connection the Hub could not confirm: what to show, and whether to try again later.
+#[derive(Debug)]
+pub(crate) struct HubConnectError {
+    /// The error, with the Hub's own words in its message.
+    pub(crate) error: FfiError,
+    /// The kind of failure, for the connection screen.
+    pub(crate) failure: FfiOrbitConnectFailure,
+}
+
+impl HubConnectError {
+    fn hub(error: &conn_orbit::ProfileError) -> Self {
+        let failure = FfiOrbitConnectFailure::of_hub(HubFailure::of(error));
+        Self {
+            error: FfiError::from(error.clone()),
+            failure,
+        }
+    }
+
+    /// An error that did not come from the Hub (the connection could not start, the read was
+    /// dropped). `fallback` is the failure it shows.
+    fn other(error: FfiError, fallback: FfiOrbitConnectFailure) -> Self {
+        let failure = match orbit_connect_failure(&error, fallback) {
+            FfiOrbitConnectOutcome::Failed { reason, .. } => reason,
+            FfiOrbitConnectOutcome::Connected { .. } => fallback,
+        };
+        Self { error, failure }
+    }
+
+    /// The cause may pass by itself.
+    pub(crate) fn is_transient(&self) -> bool {
+        self.failure.is_transient()
+            || matches!(
+                self.error,
+                FfiError::Connection { .. }
+                    | FfiError::Orbit {
+                        reason: FfiOrbitErrorReason::Unreachable
+                            | FfiOrbitErrorReason::InvalidResponse,
+                        ..
+                    }
+            )
+    }
+
+    /// The launch failure this error shows, with the raw error as its detail.
+    pub(crate) fn outcome(&self) -> FfiOrbitConnectOutcome {
+        let (_, detail) = self.describe();
+        FfiOrbitConnectOutcome::failed(self.failure, detail)
+    }
+
+    /// The plain-words message and the raw detail, for a failed session start.
+    pub(crate) fn describe(&self) -> (String, Option<String>) {
+        let detail = match &self.error {
+            FfiError::Orbit { message, .. } => message.clone(),
+            other => other.to_string(),
+        };
+        (self.failure.message().to_owned(), Some(detail))
+    }
+}
+
+/// A saved Orbit session's server and bearer, offered as a stand-in when the Hub cannot confirm
+/// a held session for a reason that may pass ([`HubFailure::saved_session_may_stand_in`]).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SavedBearer {
+    pub(crate) server_url: String,
+    pub(crate) bearer: String,
+}
+
+impl fmt::Debug for SavedBearer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SavedBearer")
+            .field("server_url", &self.server_url)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Registration status of an Orbit Node or Instance on the Gateway.
@@ -813,7 +950,7 @@ pub struct FfiStartedOrbitThread {
 }
 
 // ---------------------------------------------------------------------------
-// Task summary, receipt & realtime FFI types
+// Tasks Board, Detail, Insights & Realtime FFI types
 // ---------------------------------------------------------------------------
 
 #[derive(
@@ -845,6 +982,33 @@ impl From<TaskStatus> for FfiTaskStatus {
             TaskStatus::Completed => Self::Completed,
             TaskStatus::Failed => Self::Failed,
             TaskStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiSubtaskStatus {
+    Todo,
+    Reserved,
+    Running,
+    Reviewing,
+    Completed,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+impl From<SubtaskStatus> for FfiSubtaskStatus {
+    fn from(value: SubtaskStatus) -> Self {
+        match value {
+            SubtaskStatus::Todo => Self::Todo,
+            SubtaskStatus::Reserved => Self::Reserved,
+            SubtaskStatus::Running => Self::Running,
+            SubtaskStatus::Reviewing => Self::Reviewing,
+            SubtaskStatus::Completed => Self::Completed,
+            SubtaskStatus::Failed => Self::Failed,
+            SubtaskStatus::Cancelled => Self::Cancelled,
+            SubtaskStatus::Unknown => Self::Unknown,
         }
     }
 }
@@ -902,6 +1066,27 @@ impl From<TaskLabelTone> for FfiTaskLabelTone {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiStatusTone {
+    Success,
+    Info,
+    Warning,
+    Destructive,
+    Muted,
+}
+
+impl From<StatusTone> for FfiStatusTone {
+    fn from(value: StatusTone) -> Self {
+        match value {
+            StatusTone::Success => Self::Success,
+            StatusTone::Info => Self::Info,
+            StatusTone::Warning => Self::Warning,
+            StatusTone::Destructive => Self::Destructive,
+            StatusTone::Muted => Self::Muted,
+        }
+    }
+}
+
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize,
 )]
@@ -944,6 +1129,65 @@ impl From<PullRequestState> for FfiPullRequestState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiAgentRole {
+    Implementer,
+    Reviewer,
+    Unknown,
+}
+
+impl From<AgentRole> for FfiAgentRole {
+    fn from(value: AgentRole) -> Self {
+        match value {
+            AgentRole::Implementer => Self::Implementer,
+            AgentRole::Reviewer => Self::Reviewer,
+            AgentRole::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiAgentState {
+    Idle,
+    Working,
+    AskingForInput,
+    AwaitingApproval,
+    Done,
+    Failed,
+    Unknown,
+}
+
+impl From<AgentState> for FfiAgentState {
+    fn from(value: AgentState) -> Self {
+        match value {
+            AgentState::Idle => Self::Idle,
+            AgentState::Working => Self::Working,
+            AgentState::AskingForInput => Self::AskingForInput,
+            AgentState::AwaitingApproval => Self::AwaitingApproval,
+            AgentState::Done => Self::Done,
+            AgentState::Failed => Self::Failed,
+            AgentState::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiImplementerMode {
+    PerSubtask,
+    Shared,
+    Task,
+}
+
+impl From<ImplementerMode> for FfiImplementerMode {
+    fn from(value: ImplementerMode) -> Self {
+        match value {
+            ImplementerMode::PerSubtask => Self::PerSubtask,
+            ImplementerMode::Shared => Self::Shared,
+            ImplementerMode::Task => Self::Task,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
 pub enum FfiTaskEnvironmentState {
     NotStarted,
@@ -961,6 +1205,77 @@ impl From<TaskEnvironment> for FfiTaskEnvironmentState {
             TaskEnvironment::Stopped => Self::Stopped,
             TaskEnvironment::Unreachable => Self::Unreachable,
             TaskEnvironment::Ready { environment_id } => Self::Ready { environment_id },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiInsightsPeriod {
+    Day,
+    Week,
+    Month,
+}
+
+impl From<InsightsPeriod> for FfiInsightsPeriod {
+    fn from(value: InsightsPeriod) -> Self {
+        match value {
+            InsightsPeriod::Day => Self::Day,
+            InsightsPeriod::Week => Self::Week,
+            InsightsPeriod::Month => Self::Month,
+        }
+    }
+}
+
+impl From<FfiInsightsPeriod> for InsightsPeriod {
+    fn from(value: FfiInsightsPeriod) -> Self {
+        match value {
+            FfiInsightsPeriod::Day => Self::Day,
+            FfiInsightsPeriod::Week => Self::Week,
+            FfiInsightsPeriod::Month => Self::Month,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiInsightId {
+    Completed,
+    Spent,
+    Tokens,
+    Wasted,
+    Delivery,
+    FirstPass,
+    MergeWait,
+    ReviewRounds,
+}
+
+impl From<InsightId> for FfiInsightId {
+    fn from(value: InsightId) -> Self {
+        match value {
+            InsightId::Completed => Self::Completed,
+            InsightId::Spent => Self::Spent,
+            InsightId::Tokens => Self::Tokens,
+            InsightId::Wasted => Self::Wasted,
+            InsightId::Delivery => Self::Delivery,
+            InsightId::FirstPass => Self::FirstPass,
+            InsightId::MergeWait => Self::MergeWait,
+            InsightId::ReviewRounds => Self::ReviewRounds,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiChangeTone {
+    Good,
+    Bad,
+    Neutral,
+}
+
+impl From<ChangeTone> for FfiChangeTone {
+    fn from(value: ChangeTone) -> Self {
+        match value {
+            ChangeTone::Good => Self::Good,
+            ChangeTone::Bad => Self::Bad,
+            ChangeTone::Neutral => Self::Neutral,
         }
     }
 }
@@ -1323,6 +1638,301 @@ impl From<&TaskSummary> for FfiTaskSummary {
             created_at: task.created_at.clone(),
             updated_at: task.updated_at.clone(),
             last_activity_at: task.last_activity_at.clone(),
+        }
+    }
+}
+
+/// One lane on [`FfiTasksBoard`].
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTaskBoardLane {
+    pub id: FfiTaskLane,
+    pub label: String,
+    pub total: u32,
+    pub tasks: Vec<FfiTaskSummary>,
+}
+
+impl From<BoardLane<'_>> for FfiTaskBoardLane {
+    fn from(lane: BoardLane<'_>) -> Self {
+        Self {
+            id: lane.id.into(),
+            label: lane.label.to_owned(),
+            total: u32::try_from(lane.total).unwrap_or(u32::MAX),
+            tasks: lane.tasks.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// One sparkline point on an [`FfiInsightCard`].
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiInsightTrendPoint {
+    pub date: String,
+    pub value: f64,
+}
+
+impl From<TrendPoint> for FfiInsightTrendPoint {
+    fn from(value: TrendPoint) -> Self {
+        Self {
+            date: value.date,
+            value: value.value,
+        }
+    }
+}
+
+/// One KPI insight card in [`FfiTaskInsightsStrip`].
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiInsightCard {
+    pub id: FfiInsightId,
+    pub label: String,
+    pub value: Option<f64>,
+    pub formatted_value: Option<String>,
+    pub change: Option<f64>,
+    pub change_text: Option<String>,
+    pub change_tone: FfiChangeTone,
+    /// `Some(true)` = down arrow, `Some(false)` = up arrow, `None` = no arrow.
+    pub trend_down: Option<bool>,
+    pub sparkline: Vec<FfiInsightTrendPoint>,
+}
+
+/// KPI strip rendered above the Tasks board.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiTaskInsightsStrip {
+    pub period: FfiInsightsPeriod,
+    pub cards: Vec<FfiInsightCard>,
+}
+
+fn map_insights_strip(insights: &TaskInsights) -> FfiTaskInsightsStrip {
+    let cards = INSIGHTS
+        .iter()
+        .map(|spec| {
+            let result = insight_result(Some(insights), spec.id);
+            let sparkline = insight_trend(Some(insights), spec.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            FfiInsightCard {
+                id: spec.id.into(),
+                label: spec.label.to_owned(),
+                value: result.value,
+                formatted_value: result.value.map(|v| format_insight_value(spec.id, v)),
+                change: result.change,
+                change_text: insight_change_text(*spec, result),
+                change_tone: insight_change_tone(*spec, result.change).into(),
+                trend_down: insight_change_trend(result.change),
+                sparkline,
+            }
+        })
+        .collect();
+    FfiTaskInsightsStrip {
+        period: insights.period.into(),
+        cards,
+    }
+}
+
+/// Query options for [`OrbitCore::tasks_board`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTasksBoardQuery {
+    pub project_id: Option<i64>,
+    pub search_query: Option<String>,
+    pub hidden_lanes: Vec<FfiTaskLane>,
+    pub insights_period: Option<FfiInsightsPeriod>,
+    pub limit: Option<u32>,
+}
+
+/// Full Tasks board snapshot: lanes with filtered task cards plus the KPI insights strip.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiTasksBoard {
+    pub lanes: Vec<FfiTaskBoardLane>,
+    pub skipped: u32,
+    pub has_more: bool,
+    pub insights: Option<FfiTaskInsightsStrip>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct FfiTaskMetrics {
+    pub duration_ms: Option<f64>,
+    pub tokens: Option<f64>,
+    pub lines_added: Option<f64>,
+    pub lines_deleted: Option<f64>,
+}
+
+impl From<TaskMetrics> for FfiTaskMetrics {
+    fn from(value: TaskMetrics) -> Self {
+        Self {
+            duration_ms: value.duration_ms,
+            tokens: value.tokens,
+            lines_added: value.lines_added,
+            lines_deleted: value.lines_deleted,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDeliverable {
+    pub id: String,
+    pub kind: String,
+    pub description: String,
+}
+
+impl From<&Deliverable> for FfiDeliverable {
+    fn from(value: &Deliverable) -> Self {
+        Self {
+            id: value.id.clone(),
+            kind: value.kind.clone(),
+            description: value.description.clone(),
+        }
+    }
+}
+
+/// Canonical reference to a Conn conversation linked to an Orbit Task agent.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiConversationRef {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
+impl From<&ConversationRef> for FfiConversationRef {
+    fn from(value: &ConversationRef) -> Self {
+        Self {
+            environment_id: value.environment_id.clone(),
+            thread_id: value.thread_id.clone(),
+        }
+    }
+}
+
+/// One subtask on [`FfiTaskDetail`].
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiSubtask {
+    pub id: i64,
+    pub position: i64,
+    pub title: String,
+    pub brief: String,
+    pub deliverables: Vec<FfiDeliverable>,
+    pub status: FfiSubtaskStatus,
+    pub status_text: String,
+    pub tone: FfiStatusTone,
+    pub attention: Option<FfiTaskAttention>,
+    pub current_implementer_agent_id: Option<i64>,
+    pub metrics: FfiTaskMetrics,
+    pub usage_text: Option<String>,
+    pub linked_thread: Option<FfiConversationRef>,
+}
+
+fn map_subtask(task: &TaskDetail, subtask: &Subtask) -> FfiSubtask {
+    let lead = subtask_lead(task, subtask);
+    let (tone, lead_agent): (FfiStatusTone, Option<&TaskAgent>) = match lead {
+        SubtaskLead::Agent { agent, tone } => (tone.into(), Some(agent)),
+        SubtaskLead::State { tone } => (tone.into(), None),
+        SubtaskLead::Done => (FfiStatusTone::Success, None),
+        SubtaskLead::NotStarted => (FfiStatusTone::Muted, None),
+    };
+    let linked_thread = lead_agent
+        .and_then(|agent| agent.conn.as_ref())
+        .or_else(|| {
+            subtask
+                .current_implementer_agent_id
+                .and_then(|id| task.agents.iter().find(|a| a.id == id))
+                .and_then(|a| a.conn.as_ref())
+        })
+        .map(Into::into);
+    FfiSubtask {
+        id: subtask.id,
+        position: subtask.position,
+        title: subtask.title.clone(),
+        brief: subtask.brief.clone(),
+        deliverables: subtask.deliverables.iter().map(Into::into).collect(),
+        status: subtask.status.into(),
+        status_text: subtask_status_text(subtask, task).to_owned(),
+        tone,
+        attention: subtask.attention.as_ref().map(Into::into),
+        current_implementer_agent_id: subtask.current_implementer_agent_id,
+        metrics: subtask.metrics.into(),
+        usage_text: subtask_usage_text(&subtask.metrics),
+        linked_thread,
+    }
+}
+
+/// One implementer or reviewer agent row on [`FfiTaskDetail`].
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTaskAgent {
+    pub id: i64,
+    pub role: FfiAgentRole,
+    pub label: String,
+    pub subtask_ids: Vec<i64>,
+    pub current: bool,
+    pub attempt: i64,
+    pub provider: Option<String>,
+    pub driver_kind: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub state: Option<FfiAgentState>,
+    pub state_text: String,
+    pub state_tone: FfiStatusTone,
+    pub needs_input: bool,
+    pub created_at: String,
+    pub observed_at: Option<String>,
+    pub conversation: Option<FfiConversationRef>,
+}
+
+fn map_agent_row(row: AgentRow<'_>) -> FfiTaskAgent {
+    let agent = row.agent;
+    FfiTaskAgent {
+        id: agent.id,
+        role: agent.role.into(),
+        label: row.label,
+        subtask_ids: agent.subtask_ids.clone(),
+        current: agent.current,
+        attempt: agent.attempt,
+        provider: agent.provider.clone(),
+        driver_kind: orbit_agent_driver_kind(agent.provider.as_deref()),
+        model: agent.model.clone(),
+        effort: agent.effort.clone(),
+        state: agent.state.map(Into::into),
+        state_text: agent_state_text(agent).to_owned(),
+        state_tone: agent_state_tone(agent).into(),
+        needs_input: agent.needs_input,
+        created_at: agent.created_at.clone(),
+        observed_at: agent.observed_at.clone(),
+        conversation: row.conversation.map(Into::into),
+    }
+}
+
+/// Full Orbit Task detail (`GET /api/v1/conn/tasks/{id}`).
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiTaskDetail {
+    pub summary: FfiTaskSummary,
+    pub brief: String,
+    pub implementer_mode: FfiImplementerMode,
+    pub metrics: FfiTaskMetrics,
+    pub usage_text: String,
+    pub usage_description: String,
+    pub subtasks: Vec<FfiSubtask>,
+    pub agents: Vec<FfiTaskAgent>,
+}
+
+impl From<&TaskDetail> for FfiTaskDetail {
+    fn from(detail: &TaskDetail) -> Self {
+        let usage = task_usage(&detail.metrics);
+        let agents_model = agents_for(detail, None);
+        let agents = agents_model
+            .current
+            .into_iter()
+            .chain(agents_model.earlier)
+            .map(map_agent_row)
+            .collect();
+        Self {
+            summary: (&detail.summary).into(),
+            brief: detail.brief.clone(),
+            implementer_mode: detail.implementer_mode().into(),
+            metrics: detail.metrics.into(),
+            usage_text: usage.text,
+            usage_description: usage.description,
+            subtasks: detail
+                .subtasks
+                .iter()
+                .map(|sub| map_subtask(detail, sub))
+                .collect(),
+            agents,
         }
     }
 }
@@ -1944,37 +2554,100 @@ impl OrbitCore {
     /// a hold Operation must then name that Instance.
     ///
     /// The connection opens only with the held session the Hub confirms now
-    /// ([`OrbitFleetClient::resolve_environment_connect_for`]). A saved bearer never stands in.
+    /// ([`OrbitFleetClient::resolve_environment_connect_for`]).
     pub(crate) async fn connect_environment_for(
         &self,
         server_id: String,
         instance_id: Option<i64>,
         listener: Arc<dyn CoreListener>,
     ) -> Result<Arc<ConnCore>, FfiError> {
+        self.connect_environment_or_saved(server_id, instance_id, None, listener)
+            .await
+            .map_err(|err| err.error)
+    }
+
+    /// Connects with the held session the Hub confirms for `server_id`, or with `saved` when the
+    /// Hub cannot confirm for a reason that may pass (the Gateway is unreachable, a TLS failure,
+    /// a hold that ran out of time, a server error; [`HubFailure::saved_session_may_stand_in`]).
+    ///
+    /// `saved` is used only when its server still answers as `server_id`; the Conn Server checks
+    /// its bearer as for any connection. A Hub that answers and refuses (no Node, no access, an
+    /// unknown environment) is never bypassed.
+    pub(crate) async fn connect_environment_or_saved(
+        &self,
+        server_id: String,
+        instance_id: Option<i64>,
+        saved: Option<SavedBearer>,
+        listener: Arc<dyn CoreListener>,
+    ) -> Result<Arc<ConnCore>, HubConnectError> {
         let fleet = self.fleet_client();
         let request = HeldSessionRequest::new(server_id.clone()).with_instance_id(instance_id);
-        let plan = self
+        let resolved = self
             .spawn_cancellable_on_rt(async move {
-                fleet
-                    .resolve_environment_connect_for(request)
-                    .await
-                    .map_err(FfiError::from)
+                Ok(fleet.resolve_environment_connect_for(request).await)
             })
-            .await?;
-        let (server_url, token) = plan.into_parts();
+            .await
+            .map_err(|err| HubConnectError::other(err, FfiOrbitConnectFailure::PairingRefused))?;
+        let hub_error = match resolved {
+            Ok(plan) => {
+                let (server_url, token) = plan.into_parts();
+                return ConnCore::start(
+                    server_url.to_string(),
+                    FfiCredential::Bearer { token },
+                    listener,
+                    Some(server_id),
+                )
+                .map_err(|err| {
+                    HubConnectError::other(err, FfiOrbitConnectFailure::PairingRefused)
+                });
+            }
+            Err(err) => err,
+        };
+        let failure = HubFailure::of(&hub_error);
+        if let Some(saved) = saved.filter(|_| failure.saved_session_may_stand_in())
+            && let Some(core) = self
+                .start_saved(saved, server_id.clone(), Arc::clone(&listener))
+                .await
+        {
+            return Ok(core);
+        }
+        Err(HubConnectError::hub(&hub_error))
+    }
+
+    /// Starts a connection on a saved session when its server still answers as `server_id`.
+    async fn start_saved(
+        &self,
+        saved: SavedBearer,
+        server_id: String,
+        listener: Arc<dyn CoreListener>,
+    ) -> Option<Arc<ConnCore>> {
+        let url = saved.server_url.clone();
+        let answered = self
+            .spawn_on_rt(async move { Ok(crate::session::fetch_environment_id(&url).await) })
+            .await
+            .ok()
+            .flatten();
+        if answered.as_deref() != Some(server_id.as_str()) {
+            return None;
+        }
         ConnCore::start(
-            server_url.to_string(),
-            FfiCredential::Bearer { token },
+            saved.server_url,
+            FfiCredential::Bearer {
+                token: saved.bearer,
+            },
             listener,
             Some(server_id),
         )
+        .ok()
     }
 
-    /// Selects the primary Node and connects once the Hub confirms its held session. `saved`
-    /// only says which granted Node the device used last; its bearer never opens a connection.
+    /// Selects the primary Node and connects once the Hub confirms its held session. When the
+    /// Hub cannot confirm for a reason that may pass, `saved` reconnects on its own bearer
+    /// ([`Self::connect_environment_or_saved`]); a Hub that refuses, or grants no Node, opens
+    /// nothing.
     async fn connect_primary_agent_confirmed(
         &self,
-        saved_server_id: Option<String>,
+        saved: Option<FfiOrbitSession>,
         listener: Arc<dyn CoreListener>,
     ) -> FfiOrbitConnectOutcome {
         let profile = self.profile_client();
@@ -1982,53 +2655,88 @@ impl OrbitCore {
         let feed = Arc::clone(&self.profile_channels);
         let fleet = self
             .spawn_on_rt(async move {
-                // Its channel reaches the follower at once: the fleet read below may fail.
-                feed.read_me(&profile).await.map_err(FfiError::from)?;
-                client.list_fleet(None).await.map_err(FfiError::from)
+                // Its channel reaches the follower at once: the Node read below may fail. Only
+                // the Node registry decides which host Node is this device's, so an Instance or
+                // Project registry outage can neither hide its denial nor let a saved bearer in.
+                Ok(async {
+                    feed.read_me(&profile).await?;
+                    client.list_nodes(None).await
+                }
+                .await)
             })
             .await;
-        let target = match fleet {
-            Ok(fleet) => select_primary_agent_node(&fleet.nodes, None)
-                .cloned()
-                .or_else(|| {
-                    // When Orbit grants host Nodes without marking one `is_primary_agent`, prefer
-                    // the previously connected host Node if still granted, else pick deterministically.
-                    let eligible = |node: &&OrbitServerTarget| {
-                        node.is_node()
-                            && !node.cleanup_pending
-                            && node.status == OrbitTargetStatus::Registered
+        let saved_server_id = saved.as_ref().map(|s| s.server_id.clone());
+        let fleet = match fleet {
+            Ok(Ok(fleet)) => fleet,
+            Ok(Err(hub_error)) => {
+                // The Hub could not answer for a reason that may pass: the saved Node reconnects
+                // on its own bearer when its server still answers.
+                let failure = HubFailure::of(&hub_error);
+                if failure.saved_session_may_stand_in()
+                    && let Some(saved) = saved
+                {
+                    let bearer = SavedBearer {
+                        server_url: saved.server_url.clone(),
+                        bearer: saved.bearer,
                     };
-                    if let Some(saved_id) = saved_server_id.as_deref()
-                        && let Some(matched) = fleet
-                            .nodes
-                            .iter()
-                            .filter(eligible)
-                            .find(|node| node.server_id == saved_id)
+                    if let Some(core) = self
+                        .start_saved(bearer, saved.server_id.clone(), listener)
+                        .await
                     {
-                        return Some(matched.clone());
+                        return FfiOrbitConnectOutcome::Connected {
+                            core,
+                            label: saved.server_url.clone(),
+                            server_id: saved.server_id,
+                            server_url: saved.server_url,
+                        };
                     }
-                    fleet
-                        .nodes
-                        .iter()
-                        .filter(eligible)
-                        .min_by_key(|node| {
-                            (node.label.to_ascii_lowercase(), node.server_id.as_str())
-                        })
-                        .cloned()
-                }),
-            // Without the Hub there is no confirmation: a saved session opens nothing.
+                }
+                return HubConnectError::hub(&hub_error).outcome();
+            }
             Err(err) => {
                 return orbit_connect_failure(&err, FfiOrbitConnectFailure::GatewayUnreachable);
             }
         };
+        let target = select_primary_agent_node(&fleet.nodes, None)
+            .cloned()
+            .or_else(|| {
+                // When Orbit grants host Nodes without marking one `is_primary_agent`, prefer
+                // the previously connected host Node if still granted, else pick deterministically.
+                let eligible = |node: &&OrbitServerTarget| {
+                    node.is_node()
+                        && !node.cleanup_pending
+                        && node.status == OrbitTargetStatus::Registered
+                };
+                if let Some(saved_id) = saved_server_id.as_deref()
+                    && let Some(matched) = fleet
+                        .nodes
+                        .iter()
+                        .filter(eligible)
+                        .find(|node| node.server_id == saved_id)
+                {
+                    return Some(matched.clone());
+                }
+                fleet
+                    .nodes
+                    .iter()
+                    .filter(eligible)
+                    .min_by_key(|node| (node.label.to_ascii_lowercase(), node.server_id.as_str()))
+                    .cloned()
+            });
         let Some(target) = target else {
             // The Hub grants no Node: a saved one is no longer this device's to open.
             return FfiOrbitConnectOutcome::failed(FfiOrbitConnectFailure::NoAgentNode, None);
         };
         let label = target.display_title();
         let server_id = target.server_id.clone();
+        let saved = saved
+            .filter(|s| s.server_id == server_id)
+            .map(|s| SavedBearer {
+                server_url: s.server_url,
+                bearer: s.bearer,
+            });
         match self
-            .connect_environment_for(server_id.clone(), target.instance_id(), listener)
+            .connect_environment_or_saved(server_id.clone(), target.instance_id(), saved, listener)
             .await
         {
             Ok(core) => FfiOrbitConnectOutcome::Connected {
@@ -2037,7 +2745,7 @@ impl OrbitCore {
                 server_id,
                 label,
             },
-            Err(err) => orbit_connect_failure(&err, FfiOrbitConnectFailure::PairingRefused),
+            Err(err) => err.outcome(),
         }
     }
 }
@@ -2150,15 +2858,16 @@ impl OrbitCore {
     }
 
     /// The app's launch path (`docs/scope.md` §5.4): selects the primary `agent`-role Node and
-    /// connects once the Hub confirms its held session. `saved` only breaks a tie between granted
-    /// Nodes; its bearer never opens a connection, also when the Gateway can't be read.
+    /// connects once the Hub confirms its held session. `saved` breaks a tie between granted
+    /// Nodes. When the Hub cannot confirm for a reason that may pass (unreachable, TLS, a hold
+    /// that ran out of time, a server error), `saved` reconnects on its own bearer if its server
+    /// still answers as that Node; a Hub that refuses or grants no Node opens nothing.
     pub async fn connect_primary_agent(
         &self,
         saved: Option<FfiOrbitSession>,
         listener: Arc<dyn CoreListener>,
     ) -> FfiOrbitConnectOutcome {
-        self.connect_primary_agent_confirmed(saved.map(|s| s.server_id), listener)
-            .await
+        self.connect_primary_agent_confirmed(saved, listener).await
     }
 
     /// Wakes a stopped Orbit Instance (`POST /api/v1/instances/{instance_id}/wake`).
@@ -2707,6 +3416,64 @@ impl OrbitCore {
                 })
             }
         }
+    }
+
+    /// Reads the Orbit Tasks board (lanes + task summaries + KPI insights strip), mirroring
+    /// `conn_orbit::board` and `conn_orbit::insights`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] if reading the task list fails. If reading `/task-insights`
+    /// fails independently (e.g. an older Gateway), `insights` degrades gracefully to `None`.
+    pub async fn tasks_board(&self, query: FfiTasksBoardQuery) -> Result<FfiTasksBoard, FfiError> {
+        let client = self.tasks_client();
+        self.spawn_on_rt(async move {
+            let list_query = TasksListQuery {
+                project: query.project_id,
+                limit: Some(query.limit.unwrap_or(DEFAULT_TASKS_LIMIT).clamp(1, 100)),
+                ..TasksListQuery::default()
+            };
+            let insights_query = TaskInsightsQuery {
+                period: query
+                    .insights_period
+                    .map_or(InsightsPeriod::Month, Into::into),
+                project: query.project_id,
+            };
+            let (page_res, insights_res) = tokio::join!(
+                client.list_tasks(&list_query),
+                client.get_task_insights(insights_query),
+            );
+            let page = page_res.map_err(FfiError::from)?;
+            let hidden: Vec<TaskLane> = query.hidden_lanes.into_iter().map(Into::into).collect();
+            let search = query.search_query.as_deref().unwrap_or("");
+            let lanes = tasks_board_lanes(&page.tasks, search, &hidden)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            let insights = insights_res.ok().as_ref().map(map_insights_strip);
+            Ok(FfiTasksBoard {
+                lanes,
+                skipped: u32::try_from(page.skipped).unwrap_or(u32::MAX),
+                has_more: page.next_cursor.is_some(),
+                insights,
+            })
+        })
+        .await
+    }
+
+    /// Reads full detail for one Orbit Task (`GET /api/v1/conn/tasks/{task_id}`), including
+    /// subtasks, linked agent conversations, usage metrics, and pull request metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn task_detail(&self, task_id: i64) -> Result<FfiTaskDetail, FfiError> {
+        let client = self.tasks_client();
+        self.spawn_on_rt(async move {
+            let detail = client.get_task(task_id).await.map_err(FfiError::from)?;
+            Ok(FfiTaskDetail::from(&detail))
+        })
+        .await
     }
 
     /// Lists projected pull requests from Orbit Hub (`GET /api/v1/pull-requests`), returning
@@ -3920,7 +4687,57 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn maps_gateway_error_scenarios_via_fixture_transport() {
+    fn maps_tasks_board_insights_detail_and_error_scenarios_via_fixture_transport() {
+        let transport = Arc::new(FixtureTransport::new(FixtureScenario::Default));
+        let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
+
+        let board = futures::executor::block_on(orbit.tasks_board(FfiTasksBoardQuery {
+            project_id: None,
+            search_query: Some("#482".to_owned()),
+            hidden_lanes: vec![FfiTaskLane::Backlog],
+            insights_period: Some(FfiInsightsPeriod::Month),
+            limit: Some(50),
+        }))
+        .expect("tasks_board");
+
+        assert_eq!(board.lanes.len(), 3, "hidden Backlog lane excluded");
+        let in_progress = board
+            .lanes
+            .iter()
+            .find(|l| l.id == FfiTaskLane::InProgress)
+            .expect("InProgress lane");
+        assert_eq!(in_progress.tasks.len(), 1, "search matched task #482");
+        assert_eq!(in_progress.tasks[0].id, 482, "task 482 present");
+        assert_eq!(
+            in_progress.tasks[0].label.as_deref(),
+            Some("Working"),
+            "finer task label mapped"
+        );
+        assert_eq!(
+            in_progress.tasks[0]
+                .pull_request
+                .as_ref()
+                .map(|pr| pr.number),
+            Some(1931),
+            "PR link mapped"
+        );
+        let strip = board.insights.expect("insights strip populated");
+        assert_eq!(strip.cards.len(), 8, "all 8 KPI insight cards mapped");
+
+        let detail = futures::executor::block_on(orbit.task_detail(482)).expect("task_detail");
+        assert_eq!(detail.summary.id, 482, "detail summary mapped");
+        assert_eq!(detail.subtasks.len(), 4, "subtasks mapped in order");
+        assert!(!detail.agents.is_empty(), "agents mapped");
+        assert!(
+            detail.agents[0].conversation.is_some(),
+            "linked thread environment/thread id mapped on active agent"
+        );
+        assert_eq!(
+            detail.subtasks[0].linked_thread, detail.agents[0].conversation,
+            "subtask linked_thread resolved from implementer"
+        );
+
+        // Error scenario mapping.
         for (scenario, expected_reason) in [
             (FixtureScenario::NotANode, FfiOrbitErrorReason::NotANode),
             (
@@ -3939,7 +4756,8 @@ pub(crate) mod tests {
             let err_orbit = OrbitCore::with_transport(Arc::new(FixtureTransport::new(scenario)))
                 .expect("error OrbitCore");
             let err =
-                futures::executor::block_on(err_orbit.me()).expect_err("expected scenario error");
+                futures::executor::block_on(err_orbit.tasks_board(FfiTasksBoardQuery::default()))
+                    .expect_err("expected scenario error");
             assert!(
                 matches!(err, FfiError::Orbit { reason, .. } if reason == expected_reason),
                 "scenario {scenario:?} expected {expected_reason:?}, got {err:?}"
@@ -4293,8 +5111,8 @@ pub(crate) mod tests {
             "a 403 with a saved session still says not an Orbit Node"
         );
 
-        // Without Hub confirmation a saved session opens nothing: not when the Gateway is down,
-        // and not when the Hub grants no Node.
+        // A saved session whose server no longer answers opens nothing when the Gateway is
+        // down, and a Node the Hub no longer grants is never opened with its saved bearer.
         let saved = || {
             Some(FfiOrbitSession {
                 server_id: "node-agent".to_owned(),
@@ -4312,7 +5130,7 @@ pub(crate) mod tests {
         assert_eq!(
             failure_reason(outcome),
             FfiOrbitConnectFailure::GatewayUnreachable,
-            "an unreachable Gateway never falls back to the saved bearer"
+            "a saved server that doesn't answer is not used when the Gateway is down"
         );
         let no_node = OrbitCore::with_transport(MockGateway::new(|req| match req.path.as_str() {
             "/me" => Ok(GatewayResponse {
@@ -4334,6 +5152,88 @@ pub(crate) mod tests {
             FfiOrbitConnectFailure::NoAgentNode,
             "a Node the Hub no longer grants is not opened with its saved bearer"
         );
+    }
+
+    #[test]
+    fn connect_primary_agent_reconnects_a_saved_node_when_the_hub_cannot_confirm() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (url, task) = rt.block_on(spawn_mock_conn_server(
+            "node-agent",
+            "saved-bearer",
+            "unused",
+            "unused",
+            ORBIT_CLONE_WORKSPACE,
+        ));
+        let saved = || {
+            Some(FfiOrbitSession {
+                server_id: "node-agent".to_owned(),
+                server_url: url.clone(),
+                bearer: "saved-bearer".to_owned(),
+            })
+        };
+
+        // The Gateway can't be read at all.
+        let down = OrbitCore::with_transport(MockGateway::new(|_| {
+            Err(GatewayError::Network("connection refused".to_owned()))
+        }))
+        .expect("core");
+        let listener = Arc::new(TestCoreListener::default());
+        let outcome =
+            futures::executor::block_on(down.connect_primary_agent(saved(), listener.clone()));
+        assert!(
+            matches!(&outcome, FfiOrbitConnectOutcome::Connected { server_id, .. } if server_id == "node-agent"),
+            "an unreachable Gateway falls back to the saved Node: {outcome:?}"
+        );
+        assert!(
+            listener.wait_for(Duration::from_secs(10), |state| state.connected),
+            "the saved bearer connected"
+        );
+        if let FfiOrbitConnectOutcome::Connected { core, .. } = outcome {
+            core.disconnect();
+        }
+
+        // The Hub grants the Node but its held session read runs out of time.
+        let held = OrbitCore::with_transport(MockGateway::new(|req| {
+            let data = match req.path.as_str() {
+                "/me" => json!({"name":"phone","profile":null}),
+                "/nodes" => json!([{
+                    "name":"agent","host":"10.44.0.17","wireguard_ip":"10.44.0.17",
+                    "online":true,"roles":["agent"],
+                    "conn":{"environment_id":"node-agent","label":"agent",
+                            "url":"http://10.44.0.17:3773","is_primary_agent":true}
+                }]),
+                "/instances" | "/projects" => json!([]),
+                path if path.starts_with("/environments/") => {
+                    return gateway_error(504, "conn.session_timeout");
+                }
+                other => panic!("unexpected path: {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data": data}).to_string(),
+            })
+        }))
+        .expect("core");
+        let listener = Arc::new(TestCoreListener::default());
+        let outcome =
+            futures::executor::block_on(held.connect_primary_agent(saved(), listener.clone()));
+        let FfiOrbitConnectOutcome::Connected {
+            core, server_id, ..
+        } = outcome
+        else {
+            panic!("a hold that ran out of time falls back to the saved Node: {outcome:?}");
+        };
+        assert_eq!(server_id, "node-agent");
+        assert!(
+            listener.wait_for(Duration::from_secs(10), |state| state.connected),
+            "the saved bearer connected"
+        );
+        core.disconnect();
+        task.abort();
     }
 
     /// A server that answers every request, the WebSocket handshake included, with 401.
@@ -4424,6 +5324,76 @@ pub(crate) mod tests {
         );
         assert!(core.auth_rejected(), "the rejection is still recorded");
         core.disconnect();
+    }
+
+    /// The Node registry decides whether a saved host Node is still this device's. A `503` from
+    /// the Instance or Project registry neither hides a denial nor an empty grant, so the saved
+    /// bearer stays home even though its server answers.
+    #[test]
+    fn a_registry_outage_never_lets_a_revoked_saved_node_in() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (url, task) = rt.block_on(spawn_mock_conn_server(
+            "node-agent",
+            "saved-bearer",
+            "unused",
+            "unused",
+            ORBIT_CLONE_WORKSPACE,
+        ));
+        let me = || {
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":{"name":"phone","profile":null}}).to_string(),
+            })
+        };
+        let cases: Vec<(
+            &str,
+            Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>,
+            FfiOrbitConnectFailure,
+        )> = vec![
+            (
+                "no Node granted, siblings down",
+                Box::new(move |req| match req.path.as_str() {
+                    "/me" => me(),
+                    "/nodes" => Ok(GatewayResponse {
+                        status: 200,
+                        body: json!({"data":[]}).to_string(),
+                    }),
+                    _ => gateway_error(503, "http.503"),
+                }),
+                FfiOrbitConnectFailure::NoAgentNode,
+            ),
+            (
+                "Node access revoked, siblings down",
+                Box::new(move |req| match req.path.as_str() {
+                    "/me" => me(),
+                    "/nodes" => gateway_error(403, "node_access.required"),
+                    _ => gateway_error(503, "http.503"),
+                }),
+                FfiOrbitConnectFailure::AccessDenied,
+            ),
+        ];
+        for (name, handler, expected) in cases {
+            let orbit = OrbitCore::with_transport(MockGateway::new(handler)).expect("core");
+            let listener = Arc::new(TestCoreListener::default());
+            let outcome = futures::executor::block_on(orbit.connect_primary_agent(
+                Some(FfiOrbitSession {
+                    server_id: "node-agent".to_owned(),
+                    server_url: url.clone(),
+                    bearer: "saved-bearer".to_owned(),
+                }),
+                listener.clone(),
+            ));
+            assert_eq!(failure_reason(outcome), expected, "{name}");
+            assert!(
+                !listener.wait_for(Duration::from_millis(300), |state| state.connected),
+                "{name}: the saved bearer opened nothing"
+            );
+        }
+        task.abort();
     }
 
     #[test]

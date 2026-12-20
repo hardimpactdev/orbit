@@ -14,7 +14,6 @@ struct InboxView: View {
     @State private var renameOwner: CoreStore?
     @State private var renamingThread: FfiThreadSummary?
     @State private var renameDraft = ""
-    @State private var iconEdit: ProjectIconEditRequest?
 
     var body: some View {
         inboxList()
@@ -41,16 +40,6 @@ struct InboxView: View {
                 }
             }
         }
-        .sheet(item: $iconEdit) { edit in
-            ProjectIconEditorSheet(store: edit.store, target: edit.target)
-        }
-    }
-
-    /// The Hub Project a row's icon edit writes: only a Hub-covered filing whose revision a live
-    /// read confirmed, never a cached-only or Station-only one.
-    static func iconEditTarget(_ thread: FfiThreadSummary, owner: CoreStore) -> ProjectIconTarget? {
-        guard thread.orbitProjectLabel != nil, let slug = thread.orbitProjectSlug else { return nil }
-        return owner.editableProjectIcon(slug: slug)
     }
 
     struct ScopedRow: Identifiable {
@@ -197,9 +186,12 @@ struct InboxView: View {
 
     /// The environment is switched on but lost: it failed, or is still reconnecting after its
     /// first retry (desktop's grace period). Its rows wear the red bolt.
-    /// The core's Disconnected rule, the same one the open thread's activity reads.
     static func isLost(_ owner: CoreStore) -> Bool {
-        owner.status.map { connectionLost(status: $0) } ?? false
+        switch owner.status {
+        case .failed: true
+        case let .reconnecting(attempt): attempt >= 2
+        default: false
+        }
     }
 
     private func threadRow(_ thread: FfiThreadSummary, owner: CoreStore, project: FfiProject?, settled: Bool) -> some View {
@@ -208,7 +200,7 @@ struct InboxView: View {
         } label: {
             ThreadListV2RowView(
                 thread: thread,
-                project: .thread(thread, project: project),
+                projectTitle: thread.orbitProjectSlug ?? project?.title,
                 settled: settled,
                 badge: Self.isLost(owner) ? .disconnected : Self.badge(
                     thread, rolledUp: store.needsAttention(thread, owner: owner))
@@ -298,15 +290,6 @@ struct InboxView: View {
                 Label("Rename", systemImage: "pencil")
             }
 
-            if let target = Self.iconEditTarget(thread, owner: owner) {
-                Button {
-                    iconEdit = ProjectIconEditRequest(store: owner, target: target)
-                } label: {
-                    Label("Edit Project Icon", systemImage: "paintbrush")
-                }
-                .accessibilityIdentifier("inbox.editProjectIcon")
-            }
-
             Divider()
 
             Button(role: .destructive) {
@@ -361,9 +344,7 @@ struct InboxView: View {
             for project in snapshot.projects { choices[project.id] = project.title }
             let hidden = Set(snapshot.hiddenThreadIds)
             for thread in snapshot.threads where !hidden.contains(thread.id) {
-                if let label = ProjectIconStyle.label(thread.orbitProjectLabel, thread.orbitProjectSlug) {
-                    choices[thread.sidebarProjectKey] = label
-                }
+                if let slug = thread.orbitProjectSlug { choices[thread.sidebarProjectKey] = slug }
             }
         }
     }
@@ -390,8 +371,7 @@ struct InboxView: View {
                 if hidden.contains(thread.id) { continue }
                 guard projectFilter == nil || thread.sidebarProjectKey == projectFilter else { continue }
                 let project = projects[thread.projectId]
-                let projectLabel = ProjectIconStyle.label(thread.orbitProjectLabel, thread.orbitProjectSlug, project?.title)
-                if !query.isEmpty && ![thread.title, thread.branch, projectLabel, thread.orbitProjectSlug]
+                if !query.isEmpty && ![thread.title, thread.branch, thread.orbitProjectSlug ?? project?.title]
                     .compactMap({ $0 }).contains(where: { $0.lowercased().contains(query) }) { continue }
                 let row = ScopedRow(thread: thread, owner: owner, project: project)
                 if let index = listed[thread.id] {
@@ -453,7 +433,7 @@ struct InboxFilterMenu: View {
 
 private struct ThreadListV2RowView: View {
     let thread: FfiThreadSummary
-    let project: ProjectIdentity
+    let projectTitle: String?
     let settled: Bool
     let badge: RowBadge?
 
@@ -465,7 +445,7 @@ private struct ThreadListV2RowView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            ProjectFaviconView(identity: project, size: iconSize)
+            ProjectFaviconView(title: projectTitle, size: iconSize)
                 .opacity(settled ? 0.6 : 1)
                 // Settled rows draw no badge, pending attention included, as in GPUI and web.
                 .rowStatusBadge(settled ? nil : badge)
@@ -745,6 +725,84 @@ private struct TurningGlyph: UIViewRepresentable {
     }
 }
 
+// MARK: - ProjectFaviconView (1:1 port of ProjectFavicon.tsx + projectIdentity.ts)
+
+func isScratchProjectTitle(_ title: String?) -> Bool {
+    guard let t = title?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return true }
+    return t.isEmpty || t == "no project" || t == "general" || t == "scratch"
+}
+
+struct ProjectFaviconView: View {
+    let title: String?
+    let size: CGFloat
+    @Environment(\.connTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            ConnIcon("text.bubble")
+                .font(.system(size: size * 0.85))
+                .foregroundStyle(theme.mutedForeground)
+                .frame(width: size, height: size)
+        } else {
+            let name = title ?? ""
+            let monogram = deriveProjectMonogram(name)
+            let accent = deriveProjectColor(name, isDark: colorScheme == .dark)
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                    .fill(accent.opacity(0.16))
+                Text(monogram)
+                    .font(.system(size: size * 0.515, weight: .bold, design: .monospaced))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+            }
+            .frame(width: size, height: size)
+        }
+    }
+}
+
+private func deriveProjectMonogram(_ projectName: String) -> String {
+    let words = projectName
+        .precomposedStringWithCompatibilityMapping
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .components(separatedBy: CharacterSet.alphanumerics.inverted)
+        .filter { !$0.isEmpty }
+    guard let firstWord = words.first else { return "PR" }
+    let chars = Array(firstWord)
+    let first = chars.first ?? "P"
+    let second: Character =
+        chars.dropFirst().first(where: { $0.isNumber })
+        ?? (words.count > 1 ? words.last?.first : chars.last)
+        ?? first
+    return String([first, second]).uppercased()
+}
+
+private func deriveProjectColor(_ projectName: String, isDark: Bool) -> Color {
+    let darkHex: [UInt32] = [
+        0x9ca3af, 0xf87171, 0xfb923c, 0xfbbf24, 0xfacc15, 0xa3e635,
+        0x4ade80, 0x34d399, 0x2dd4bf, 0x22d3ee, 0x38bdf8, 0x60a5fa,
+        0x818cf8, 0xa78bfa, 0xc084fc, 0xe879f9, 0xf472b6, 0xfb7185,
+    ]
+    let lightHex: [UInt32] = [
+        0x4b5563, 0xdc2626, 0xea580c, 0xd97706, 0xca8a04, 0x65a30d,
+        0x16a34a, 0x059669, 0x0d9488, 0x0891b2, 0x0284c7, 0x2563eb,
+        0x4f46e5, 0x7c3aed, 0x9333ea, 0xc026d3, 0xdb2777, 0xe11d48,
+    ]
+    let seed = projectName.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var index = 0
+    for scalar in (seed.isEmpty ? "project" : seed).unicodeScalars {
+        index = (index * 31 + Int(scalar.value)) % darkHex.count
+    }
+    let hex = isDark ? darkHex[index] : lightHex[index]
+    return Color(
+        .sRGB,
+        red: Double((hex >> 16) & 0xFF) / 255.0,
+        green: Double((hex >> 8) & 0xFF) / 255.0,
+        blue: Double(hex & 0xFF) / 255.0,
+        opacity: 1.0
+    )
+}
+
 func parseISODate(from raw: String?) -> Date? {
     guard let raw, !raw.isEmpty else { return nil }
     let fractional = ISO8601DateFormatter()
@@ -829,7 +887,7 @@ struct InboxBranchFixture: View {
         List {
             ForEach(Self.threads, id: \.id) { thread in
                 Button {} label: {
-                    ThreadListV2RowView(thread: thread, project: .thread(thread, project: nil), settled: false, badge: thread.rowStatus.map(RowBadge.row))
+                    ThreadListV2RowView(thread: thread, projectTitle: "apps", settled: false, badge: thread.rowStatus.map(RowBadge.row))
                 }
                 .buttonStyle(.plain)
                 .listRowInsets(EdgeInsets())

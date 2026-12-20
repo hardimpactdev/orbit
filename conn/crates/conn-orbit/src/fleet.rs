@@ -708,15 +708,20 @@ impl OrbitFleetClient {
     /// Lists connectable targets from the core fleet registries. A Node with a registered host
     /// Conn Server (`conn` object) appears in `fleet.nodes`; every Node appears in
     /// `fleet.registry_nodes`.
+    ///
+    /// The three reads all finish. `/nodes` decides first: its error is returned before any
+    /// `/instances` or `/projects` error, so a sibling's outage never hides a Node-registry denial.
     pub async fn list_fleet(&self, local_node_name: Option<&str>) -> ProfileResult<OrbitFleet> {
-        let (nodes, instances, projects) = tokio::try_join!(
-            list_rows(&*self.transport, GatewayRequest::get("/nodes").at_root()),
+        let (nodes, instances, projects) = tokio::join!(
+            self.node_rows(),
             list_rows(
                 &*self.transport,
                 GatewayRequest::get("/instances").at_root()
             ),
             list_rows(&*self.transport, GatewayRequest::get("/projects").at_root()),
-        )?;
+        );
+        let nodes = nodes?;
+        let (instances, projects) = (instances?, projects?);
         let project_names: std::collections::HashMap<_, _> = projects
             .iter()
             .filter_map(|row| Some((row["id"].as_i64()?, row["name"].as_str()?)))
@@ -742,6 +747,27 @@ impl OrbitFleetClient {
             .filter_map(|row| serde_json::from_value(row).ok())
             .collect();
         Ok(fleet)
+    }
+
+    /// The Node registry alone (`GET /nodes`): the host Nodes, with their Conn Servers, granted to
+    /// this device. `fleet.nodes` and `fleet.registry_nodes` are filled; Instances are not read.
+    ///
+    /// This is what decides whether a saved host Node is still this device's: an outage of the
+    /// Instance or Project registries can neither hide its answer nor stand in for it.
+    pub async fn list_nodes(&self, local_node_name: Option<&str>) -> ProfileResult<OrbitFleet> {
+        let nodes = self.node_rows().await?;
+        let targets = nodes.iter().filter_map(decode_node_target).collect();
+        let mut fleet = OrbitFleet::from_targets(targets, local_node_name);
+        fleet.registry_nodes = nodes
+            .into_iter()
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .collect();
+        Ok(fleet)
+    }
+
+    /// Every row of the Node registry (`GET /nodes`).
+    async fn node_rows(&self) -> ProfileResult<Vec<Value>> {
+        list_rows(&*self.transport, GatewayRequest::get("/nodes").at_root()).await
     }
 
     /// Retained for callers with pre-cutover pairing state.
@@ -1161,6 +1187,62 @@ mod tests {
             let res = (self.handler.lock().unwrap_or_else(|e| e.into_inner()))(request);
             Box::pin(async move { res })
         }
+    }
+
+    fn rows(data: serde_json::Value) -> Result<GatewayResponse, GatewayError> {
+        Ok(GatewayResponse {
+            status: 200,
+            body: serde_json::json!({"data": data, "meta": {"next_cursor": null}}).to_string(),
+        })
+    }
+
+    fn refusal(status: u16, code: &str) -> Result<GatewayResponse, GatewayError> {
+        Ok(GatewayResponse {
+            status,
+            body: serde_json::json!({"error": {"code": code, "message": code}}).to_string(),
+        })
+    }
+
+    /// A Node-registry denial wins over an outage of its sibling registries, whichever answers
+    /// first, so a `503` from `/projects` never hides it.
+    #[tokio::test]
+    async fn a_node_registry_denial_wins_over_a_sibling_outage() {
+        let transport = MockGateway::new(|request| match request.path.as_str() {
+            "/nodes" => refusal(403, "node_access.required"),
+            "/projects" | "/instances" => refusal(503, "http.503"),
+            other => panic!("unexpected path: {other}"),
+        });
+        let client = OrbitFleetClient::new(transport);
+        let err = client.list_fleet(None).await.expect_err("denied");
+        assert!(
+            matches!(&err, ProfileError::Gateway { status: 403, code, .. } if code == "node_access.required"),
+            "the /nodes denial is the answer: {err:?}"
+        );
+        let err = client.list_nodes(None).await.expect_err("denied");
+        assert!(matches!(err, ProfileError::Gateway { status: 403, .. }));
+    }
+
+    /// The Node registry alone answers which host Nodes this device holds: a `/projects` outage
+    /// neither hides an empty grant nor reaches `list_nodes`.
+    #[tokio::test]
+    async fn list_nodes_reads_only_the_node_registry() {
+        let transport = MockGateway::new(|request| match request.path.as_str() {
+            "/nodes" => rows(serde_json::json!([])),
+            "/projects" | "/instances" => refusal(503, "http.503"),
+            other => panic!("unexpected path: {other}"),
+        });
+        let client = OrbitFleetClient::new(transport);
+        let fleet = client.list_nodes(None).await.expect("nodes answered");
+        assert!(fleet.nodes.is_empty(), "no Node is granted");
+        assert!(fleet.instances.is_empty());
+        let err = client
+            .list_fleet(None)
+            .await
+            .expect_err("a sibling is down");
+        assert!(
+            matches!(err, ProfileError::Gateway { status: 503, .. }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

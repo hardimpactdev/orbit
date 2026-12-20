@@ -80,17 +80,16 @@ final class ThreadLinkTests: XCTestCase {
                                               state: state, detail: state == .incomplete ? "export cut short" : nil))
     }
 
-    /// A bare link opens as before, after the resolver classified it, without a task.
+    /// A bare link opens at once as an ordinary thread link; Hub is not asked.
     @MainActor
     func testBareLinkOpensAsAnOrdinaryThreadLink() async {
         let asked = Calls()
         let store = makeStore { target in asked.targets.append(target); return .notTaskAgent }
         let link = ThreadLink(environmentId: "env-1", threadId: "thread-2")
         store.open(link)
-        XCTAssertNil(store.pendingLink, "nothing is pending before the resolver answers")
-        await settle(store)
-        XCTAssertEqual(asked.targets.map(\.taskId), [nil])
         XCTAssertEqual(store.pendingLink, link)
+        XCTAssertNil(store.resolvingLink)
+        XCTAssertEqual(asked.targets, [], "a link without a task never reaches Hub")
         XCTAssertEqual(store.consumePendingLink(), PendingThreadLink(link: link, push: false))
         XCTAssertNil(store.pendingLink)
         XCTAssertNil(store.agentLinkNotice)
@@ -110,8 +109,8 @@ final class ThreadLinkTests: XCTestCase {
         XCTAssertNil(store.agentLinkNotice)
     }
 
-    /// History opens no thread and no Station: the notice sends the user to the hosted Tasks
-    /// history with Hub's state.
+    /// History opens no thread and no Station: the notice names Hub's state and the task whose
+    /// record the Tasks tab opens.
     @MainActor
     func testHistoryOpensNoThreadAndNamesItsState() async {
         let expected: [(FfiAgentLinkHistoryState, String)] = [
@@ -127,6 +126,7 @@ final class ThreadLinkTests: XCTestCase {
             XCTAssertEqual(store.agentLinkNotice?.kind, .history(state))
             XCTAssertEqual(store.agentLinkNotice?.push, true)
             XCTAssertNil(store.agentLinkNotice?.retry)
+            XCTAssertEqual(store.agentLinkNotice?.taskId, 42, "\(state): the task's record opens")
             XCTAssertTrue(store.agentLinkNotice?.message.contains(words) == true, "\(state): \(store.agentLinkNotice?.message ?? "")")
         }
     }
@@ -136,7 +136,6 @@ final class ThreadLinkTests: XCTestCase {
     func testRevokedClearsThePendingLinkAndRefuses() async {
         let answers = Calls()
         answers.answers = [
-            .notTaskAgent,
             .revoked(revocation: FfiAgentLinkRevocation(taskId: 42, reason: .accessRequired, message: "Access was revoked.")),
         ]
         let store = makeStore { _ in answers.answers.removeFirst() }
@@ -223,104 +222,6 @@ final class ThreadLinkTests: XCTestCase {
         XCTAssertNil(store.pendingLink)
         XCTAssertNil(store.agentLinkNotice, "the old account's answer shows nothing")
     }
-
-    // MARK: A Tasks panel openTaskAgent (5C-6)
-
-    /// The handoff the Tasks panel sends for an agent of task 42.
-    private static let handoff = TaskAgentHandoff(environmentId: "env-panel", threadId: "thread-panel", taskId: 42,
-                                                  agentLabel: "Implementer")
-
-    /// Every live interactive state (`asking`, `awaiting_approval`, `errored`) is `Live` to Hub:
-    /// the chat opens pushed above the panel on the environment and thread Hub confirmed, never
-    /// the panel's, and only after Hub answered.
-    @MainActor
-    func testLiveTaskAgentFromThePanelOpensHubsConversationPushed() async {
-        for state in ["asking", "awaiting_approval", "errored"] {
-            let asked = Calls()
-            let store = makeStore { target in
-                asked.targets.append(target)
-                return .live(link: FfiLiveAgentLink(taskId: 42, agentId: 7, role: .implementer,
-                                                    environmentId: "env-hub-\(state)", threadId: "thread-hub-\(state)"))
-            }
-            store.open(Self.handoff.link, push: true)
-            XCTAssertNil(store.pendingLink, "\(state): nothing opens before Hub answers")
-            XCTAssertTrue(store.linked.isEmpty, "\(state): nothing connects before Hub answers")
-            await settle(store)
-            XCTAssertEqual(asked.targets, [FfiAgentLinkTarget(taskId: 42, agentId: nil, attemptId: nil,
-                                                              environmentId: "env-panel", threadId: "thread-panel")])
-            let pending = store.consumePendingLink()
-            XCTAssertEqual(pending?.link.environmentId, "env-hub-\(state)")
-            XCTAssertEqual(pending?.link.threadId, "thread-hub-\(state)")
-            XCTAssertEqual(pending?.link.taskId, 42)
-            XCTAssertEqual(pending?.link.agentId, 7)
-            XCTAssertEqual(pending?.push, true, "\(state): Back returns to the Tasks panel")
-            XCTAssertNil(store.agentLinkNotice)
-        }
-    }
-
-    /// A sleeping or deleted task's agent opens its retained history: no thread, no linked store,
-    /// so zero wakes and zero Station contact.
-    @MainActor
-    func testSleepingOrDeletedTaskAgentFromThePanelWakesNothing() async {
-        for reason in [FfiAgentLinkHistoryReason.asleep, .gone, .notReady, .staleEnvironment, .noConversation, .notStarted] {
-            let store = makeStore { _ in Self.history(.available, reason: reason) }
-            store.open(Self.handoff.link, push: true)
-            await settle(store)
-            XCTAssertNil(store.pendingLink, "\(reason): no thread opens")
-            XCTAssertTrue(store.linked.isEmpty, "\(reason): nothing connects or wakes")
-            XCTAssertEqual(store.agentLinkNotice?.kind, .history(.available))
-            XCTAssertEqual(store.agentLinkNotice?.push, true, "\(reason): history opens above the panel")
-        }
-    }
-
-    /// A revoked agent link from the panel fails closed: what was pending is cleared, nothing
-    /// connects, and Try again is not offered.
-    @MainActor
-    func testRevokedTaskAgentFromThePanelFailsClosed() async {
-        let answers = Calls()
-        answers.answers = [
-            .live(link: FfiLiveAgentLink(taskId: 42, agentId: 7, role: nil, environmentId: "env-hub", threadId: "thread-hub")),
-            .revoked(revocation: FfiAgentLinkRevocation(taskId: 42, reason: .accessRequired, message: "Access was revoked.")),
-        ]
-        let store = makeStore { _ in answers.answers.removeFirst() }
-        store.open(Self.handoff.link, push: true)
-        await settle(store)
-        XCTAssertNotNil(store.pendingLink)
-        store.open(Self.handoff.link, push: true)
-        await settle(store)
-        XCTAssertNil(store.pendingLink, "the refusal clears the earlier live conversation")
-        XCTAssertTrue(store.linked.isEmpty)
-        XCTAssertEqual(store.agentLinkNotice?.kind, .revoked)
-        XCTAssertNil(store.agentLinkNotice?.retry)
-    }
-
-    /// `CoreStore.answer` hands `TaskAgentChat` exactly what Hub said.
-    @MainActor
-    func testHubAnswersMapOntoTheSharedDecision() {
-        let live = FfiAgentLinkDisposition.live(link: FfiLiveAgentLink(taskId: 42, agentId: nil, role: nil,
-                                                                       environmentId: "env-hub", threadId: "thread-hub"))
-        XCTAssertEqual(CoreStore.answer(live), .live(environmentId: "env-hub", threadId: "thread-hub", taskId: 42, agentId: nil))
-        XCTAssertEqual(CoreStore.answer(.notTaskAgent), .notTaskAgent)
-        XCTAssertEqual(CoreStore.answer(Self.history(.archived)), .history)
-        XCTAssertEqual(CoreStore.answer(.revoked(revocation: FfiAgentLinkRevocation(taskId: 42, reason: .accessRequired, message: ""))),
-                       .revoked)
-        XCTAssertFalse(TaskAgentChat.route(CoreStore.answer(Self.history(.available)),
-                                           for: PendingThreadLink(link: Self.taskLink, push: true)).contactsStation)
-    }
-
-    /// History opens the hosted Tasks panel: above the screen it was opened from, or as the tab.
-    @MainActor
-    func testHistoryOpensTheHostedTasksPanel() {
-        let tasks = WorkspaceRoute.panel(PanelsModel.tasksPanelId)
-        let thread = WorkspaceRoute.thread("t", scope: "")
-        XCTAssertTrue(WorkspaceRootView.historyDestination(push: false, tab: .threads, path: [thread]) == (.tasks, []))
-        XCTAssertTrue(WorkspaceRootView.historyDestination(push: true, tab: .tasks, path: []) == (.tasks, []),
-                      "from the Tasks tab it stays on the board")
-        XCTAssertTrue(WorkspaceRootView.historyDestination(push: true, tab: .threads, path: [thread]) == (.threads, [thread, tasks]),
-                      "from a thread, Back returns to it")
-        XCTAssertTrue(WorkspaceRootView.historyDestination(push: true, tab: .panels, path: [tasks]) == (.panels, [tasks]),
-                      "from the pushed panel it stays put")
-    }
 }
 
 /// What a test resolver was asked and answers.
@@ -347,56 +248,4 @@ private final class ResolutionGate {
         waiters.forEach { $0.resume() }
         waiters = []
     }
-}
-
-/// Conn has no push registration: launch and sign-out reach neither APNs nor
-/// a Hub push route.
-final class NoRemotePushTests: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        PushRouteRecorder.reset()
-        URLProtocol.registerClass(PushRouteRecorder.self)
-    }
-
-    override func tearDown() {
-        URLProtocol.unregisterClass(PushRouteRecorder.self)
-        super.tearDown()
-    }
-
-    @MainActor
-    func testLaunchDoesNotRegisterForRemoteNotifications() {
-        XCTAssertFalse(UIApplication.shared.isRegisteredForRemoteNotifications)
-    }
-
-    @MainActor
-    func testSignOutCallsNoPushRoute() async throws {
-        let store = CoreStore(scope: "test-" + UUID().uuidString, deferOrbit: true)
-        store.disconnect()
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(PushRouteRecorder.requests, [])
-    }
-}
-
-/// Records, and fails, any request to a push route.
-private final class PushRouteRecorder: URLProtocol, @unchecked Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var recorded: [String] = []
-
-    static var requests: [String] { lock.withLock { recorded } }
-    static func reset() { lock.withLock { recorded = [] } }
-
-    override class func canInit(with request: URLRequest) -> Bool {
-        let path = request.url?.path() ?? ""
-        guard path.contains("/conn/me/push") || path.hasSuffix("/conn/me") else { return false }
-        lock.withLock { recorded.append("\(request.httpMethod ?? "GET") \(path)") }
-        return true
-    }
-
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
-    }
-
-    override func stopLoading() {}
 }

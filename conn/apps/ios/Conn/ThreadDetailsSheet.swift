@@ -99,7 +99,7 @@ struct ThreadDetailsSheet: View {
     private func sections(_ details: FfiThreadDetails) -> some View {
         // Running subagents come first, where the medium detent shows them.
         if !details.running.isEmpty { subagents(details) }
-        if !details.linkedPullRequests.isEmpty { pullRequests(details.linkedPullRequests) }
+        if !details.pullRequests.isEmpty { pullRequests(details.pullRequests) }
         git(details)
         if details.running.isEmpty && !details.previous.isEmpty { subagents(details) }
     }
@@ -465,9 +465,4 @@ private struct DetailsRowStyle: ButtonStyle {
         configuration.label
             .background(configuration.isPressed ? theme.foreground.opacity(0.06) : .clear)
     }
-}
-
-extension FfiThreadDetails {
-    /// The pull requests linked to the thread (the FFI `pullRequests` field).
-    var linkedPullRequests: [FfiThreadPullRequest] { pullRequests }
 }

@@ -57,14 +57,14 @@ struct ConnApp: App {
                         #endif
                     } else if store.showsWorkspace {
                         WorkspaceRootView(store: store)
-                            .alert("Couldn’t reach the Orbit server", isPresented: Binding(
+                            .alert("Couldn’t reconnect to Orbit", isPresented: Binding(
                                 get: { store.showsSavedConnectionAlert },
                                 set: { _ in }
                             )) {
                                 Button("Use offline") { store.useSavedWorkspaceOffline() }
                                 Button("Try again") { store.retrySavedConnection() }
                             } message: {
-                                Text("Check that https://gateway.orbit is available, then try again.")
+                                Text(store.savedConnectionFailure)
                             }
                     } else if let orbitConnect = store.orbitConnect {
                         OrbitConnectView(store: store, state: orbitConnect)

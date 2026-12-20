@@ -34,7 +34,7 @@ targets:
     info:
       path: Conn/Info.plist
       properties:
-        CFBundleDisplayName: Commander
+        CFBundleDisplayName: Conn
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:
@@ -42,9 +42,9 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSLocalNetworkUsageDescription: Commander connects to your Agent Station on the local network.
-        NSMicrophoneUsageDescription: Commander records your voice to dictate messages.
-        NSSpeechRecognitionUsageDescription: Commander uses speech recognition on this device to turn your dictation into text.
+        NSLocalNetworkUsageDescription: Conn connects to your Factory on the local network.
+        NSMicrophoneUsageDescription: Conn records your voice to dictate messages.
+        NSSpeechRecognitionUsageDescription: Conn uses speech recognition on this device to turn your dictation into text.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
@@ -88,10 +88,3 @@ schemes:
         Conn: all
     test:
       targets: [ConnTests, ConnUITests]
-      # PanelBridgeTests serves panels over TLS from a test-only Fleet Root CA; WebKit must trust
-      # it through the simulator's own trust store, never through a serverTrust override.
-      preActions:
-        - name: Trust the panel test Fleet Root CA
-          settingsTarget: ConnTests
-          script: |
-            "${SRCROOT}/scripts/install-panel-test-root-ca.sh"
