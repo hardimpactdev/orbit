@@ -444,7 +444,7 @@ pub(crate) async fn check_polar_host_ready(
         return Ok(PolarHostReadiness::BusyPolar);
     }
 
-    let heartbeat = gateway.presence.online_heartbeat(POLAR_HOST);
+    let heartbeat = gateway.presence.online_agent(POLAR_HOST);
     let running_sha = heartbeat
         .as_ref()
         .and_then(|hb| hb.runtime_version.as_deref())
@@ -2166,7 +2166,7 @@ where
     let was_online = gateway.presence.is_online(POLAR_HOST);
     let prev_runtime = gateway
         .presence
-        .online_heartbeat(POLAR_HOST)
+        .online_agent(POLAR_HOST)
         .and_then(|hb| hb.runtime_version);
     let mut lock_releases =
         (watch_locks == LockWatch::Release).then(|| gateway.locks.releases(Some(delay)));
@@ -2191,7 +2191,7 @@ where
                     let now_online = gateway.presence.is_online(POLAR_HOST);
                     let now_runtime = gateway
                         .presence
-                        .online_heartbeat(POLAR_HOST)
+                        .online_agent(POLAR_HOST)
                         .and_then(|hb| hb.runtime_version);
                     if (now_online && !was_online) || (now_online && now_runtime != prev_runtime) {
                         return Ok(());

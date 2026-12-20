@@ -91,3 +91,128 @@ cases:
           expect: {status: 403, code: node_access.required, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: agent-stop-and-start-updates-liveness
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [liveness, offline, recovery]
+    summary: Stopping orbit-agent marks the node offline within 15 s with agent.since set; starting it brings the node back online with agent.since cleared.
+    stages:
+      - act:
+          - node_sh: {on: app-prod, cmd: "systemctl stop orbit-agent.service"}
+          - api:
+              method: GET
+              path: nodes/app-prod
+              until_seconds: 15
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.online, equals: false}
+                  - {path: data.agent.state, equals: offline}
+                  - {path: data.agent.since, type: string, min_len: 1}
+      - act:
+          - node_sh: {on: app-prod, cmd: "systemctl start orbit-agent.service"}
+          - api:
+              method: GET
+              path: nodes/app-prod
+              until_seconds: 15
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.online, equals: true}
+                  - {path: data.agent.state, equals: online}
+                  - {path: data.agent.since, is_null: true}
+
+  - id: agent-sigkill-marks-node-offline
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [liveness, sigkill, offline]
+    summary: Killing the orbit-agent process with SIGKILL (kill -9) marks the node offline within 15 s with agent.since set, and restarting it restores online state.
+    stages:
+      - act:
+          - node_sh:
+              on: app-prod
+              cmd: >-
+                mkdir -p /run/systemd/system/orbit-agent.service.d &&
+                printf '[Service]\nRestart=no\n' > /run/systemd/system/orbit-agent.service.d/proof-no-restart.conf &&
+                systemctl daemon-reload &&
+                pid=$(systemctl show -p MainPID --value orbit-agent.service) &&
+                test "$pid" -gt 1 &&
+                kill -9 "$pid"
+          - api:
+              method: GET
+              path: nodes/app-prod
+              until_seconds: 15
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.online, equals: false}
+                  - {path: data.agent.state, equals: offline}
+                  - {path: data.agent.since, type: string, min_len: 1}
+        expect:
+          - node_sh:
+              on: app-prod
+              cmd: >-
+                rm -f /run/systemd/system/orbit-agent.service.d/proof-no-restart.conf &&
+                systemctl daemon-reload &&
+                systemctl start orbit-agent.service
+          - api:
+              method: GET
+              path: nodes/app-prod
+              until_seconds: 15
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.online, equals: true}
+                  - {path: data.agent.state, equals: online}
+                  - {path: data.agent.since, is_null: true}
+
+  - id: agent-offline-since-survives-gateway-restart
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [liveness, offline, restart, persistence]
+    summary: Persisted offline_since (data.agent.since) survives an orbit-gateway restart while the agent stays stopped, and clears when the agent starts again.
+    stages:
+      - act:
+          - node_sh: {on: app-prod, cmd: "systemctl stop orbit-agent.service"}
+          - api:
+              method: GET
+              path: nodes/app-prod
+              until_seconds: 15
+              save:
+                data.agent.since: offline_since
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.online, equals: false}
+                  - {path: data.agent.state, equals: offline}
+                  - {path: data.agent.since, type: string, min_len: 1}
+          - gateway_restart: {}
+          - api:
+              method: GET
+              path: nodes/app-prod
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.online, equals: false}
+                  - {path: data.agent.state, equals: offline}
+                  - {path: data.agent.since, equals: "${offline_since}"}
+        expect:
+          - node_sh: {on: app-prod, cmd: "systemctl start orbit-agent.service"}
+          - api:
+              method: GET
+              path: nodes/app-prod
+              until_seconds: 15
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.online, equals: true}
+                  - {path: data.agent.state, equals: online}
+                  - {path: data.agent.since, is_null: true}
