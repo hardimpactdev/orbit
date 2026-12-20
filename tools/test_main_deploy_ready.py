@@ -55,6 +55,24 @@ def planner(releases):
 
 
 class PlannerTests(unittest.TestCase):
+    def setUp(self):
+        self.deadline = gate.time.monotonic() + 900
+        self.addCleanup(gate.releases.cache_clear)
+
+    def test_only_exact_historical_declaration_enables_releases_only(self):
+        for declaration, extra in [
+            ('RELEASES_ONLY_FLAG = "--releases-only"', ["--releases-only"]),
+            ("", []),
+            ('# RELEASES_ONLY_FLAG = "--releases-only"', []),
+        ]:
+            with self.subTest(declaration=declaration):
+                gate.releases.cache_clear()
+                source = (f"{declaration}\nimport sys\n"
+                          f"assert sys.argv[1:] == {[OLD, *extra]!r}\n"
+                          "print('releases=[]')").encode()
+                with fake_git({OLD: source}):
+                    self.assertEqual(gate.releases(OLD, self.deadline), [])
+
     def test_candidate_planner_ignores_dns_only_changes(self):
         real_run = subprocess.run
 
@@ -66,19 +84,17 @@ class PlannerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, stdout=planner)
             return real_run(command, **kwargs)
 
-        self.addCleanup(gate.releases.cache_clear)
         with patch.object(subprocess, "run", side_effect=run):
             for package, expected in [(GATEWAY, [GATEWAY]), ("orbit-dns", [])]:
                 with self.subTest(package=package):
                     gate.releases.cache_clear()
                     planner = (f"import sys; assert sys.argv[1] == '{OLD}'; "
                                f"""print('releases=["{package}"]')""").encode()
-                    self.assertEqual(gate.releases(OLD), expected)
+                    self.assertEqual(gate.releases(OLD, self.deadline), expected)
                     if package == "orbit-dns":
-                        self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS), {})
+                        self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
 
     def test_crashed_or_timed_out_planner_makes_both_binaries_incompatible(self):
-        self.addCleanup(gate.releases.cache_clear)
         planners = {OLD: CRASHING_PLANNER, PARENT: b"raise SystemExit(3)", HEAD: planner([])}
         with fake_git(planners, timeouts={HEAD}):
             for sha, logged in [(OLD, "exited with 1"), (PARENT, "exited with 3"), (HEAD, "timed out")]:
@@ -86,16 +102,14 @@ class PlannerTests(unittest.TestCase):
                     gate.releases.cache_clear()
                     stderr = io.StringIO()
                     with contextlib.redirect_stderr(stderr):
-                        self.assertEqual(gate.releases(sha), list(gate.BINARIES))
+                        self.assertEqual(gate.releases(sha, self.deadline), list(gate.BINARIES))
                     self.assertIn(f"{sha}: historical planner {logged}", stderr.getvalue())
             gate.releases.cache_clear()
             # Never an empty plan: the newest complete pair stays incompatible for both binaries.
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS), {GATEWAY: 2, AGENT: 2})
+                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {GATEWAY: 2, AGENT: 2})
 
     def test_extraction_failures_and_malformed_plans_still_raise(self):
-        self.addCleanup(gate.releases.cache_clear)
-
         def unreadable(command, **kwargs):
             if command[:2] == ["git", "cat-file"]:
                 return subprocess.CompletedProcess(command, 1)
@@ -104,7 +118,7 @@ class PlannerTests(unittest.TestCase):
         gate.releases.cache_clear()
         with patch.object(subprocess, "run", side_effect=unreadable):
             with self.assertRaises(subprocess.CalledProcessError):
-                gate.releases(OLD)
+                gate.releases(OLD, self.deadline)
         for output, error in [(b"print('releases=not json')", json.JSONDecodeError),
                               (b"print('releases={\"a\": 1}')", ValueError),
                               (b"print('releases=[1]')", ValueError),
@@ -112,7 +126,7 @@ class PlannerTests(unittest.TestCase):
             with self.subTest(output=output):
                 gate.releases.cache_clear()
                 with fake_git({OLD: output}), self.assertRaises(error):
-                    gate.releases(OLD)
+                    gate.releases(OLD, self.deadline)
 
 
 class DeploymentTests(unittest.TestCase):
@@ -145,9 +159,13 @@ class DeploymentTests(unittest.TestCase):
 
         self.api = self.enterContext(patch.object(gate.github, "api", side_effect=fake_api))
         self.assets = self.enterContext(patch.object(gate.github, "assets"))
-        self.sleep = self.enterContext(patch.object(gate.time, "sleep"))
-        self.plan = self.enterContext(patch.object(gate, "releases", side_effect=lambda sha:
+        self.clock = self.enterContext(patch.object(gate.time, "monotonic", return_value=0))
+        self.sleep = self.enterContext(patch.object(gate.time, "sleep", side_effect=self.advance))
+        self.plan = self.enterContext(patch.object(gate, "releases", side_effect=lambda sha, deadline:
                                                     [GATEWAY] if sha == OLD else []))
+
+    def advance(self, seconds):
+        self.clock.return_value += seconds
 
     def test_disabled_publishing_skips_before_git_or_github(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -195,7 +213,7 @@ class DeploymentTests(unittest.TestCase):
     def test_new_build_and_unchanged_ancestor(self):
         self.assets.return_value = pair(GATEWAY, HEAD) + pair(AGENT, OLD)
         gate.wait_for_builds(CHAIN)
-        self.plan.assert_called_once_with(OLD)
+        self.plan.assert_called_once_with(OLD, 900)
         self.assertFalse([p for p in self.api_paths if "ci.yml/runs" in p])
 
     def test_failed_parent_and_unrelated_runs(self):
@@ -224,12 +242,35 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_called_once_with(15)
 
     def test_timeout(self):
-        self.assets.return_value = OLD_PAIRS
+        def assets(_):
+            self.advance(899)
+            return OLD_PAIRS
+
+        self.assets.side_effect = assets
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
-        with patch.object(gate.time, "monotonic", side_effect=[0, 899, 900]):
+        with self.assertRaisesRegex(SystemExit, "timed out.*orbit-gateway"):
+            gate.wait_for_builds(CHAIN)
+        self.sleep.assert_called_once_with(1)
+
+    def test_deadline_stops_ancestor_scan_and_bounds_subprocesses(self):
+        self.assets.return_value = pair(AGENT, HEAD)
+        self.addCleanup(REAL_RELEASES.cache_clear)
+
+        def evaluate(sha, deadline):
+            self.advance(898)
+            result = REAL_RELEASES(sha, deadline)
+            self.advance(2)
+            return result
+
+        self.plan.side_effect = evaluate
+        with fake_git({PARENT: planner([])}) as run:
             with self.assertRaisesRegex(SystemExit, "timed out.*orbit-gateway"):
                 gate.wait_for_builds(CHAIN)
-        self.sleep.assert_called_once_with(1)
+        self.plan.assert_called_once_with(PARENT, 900)
+        self.assertEqual(run.call_args.kwargs["timeout"], 2)
+        self.assertTrue(all(c.kwargs["timeout"] <= 2 for c in run.call_args_list))
+        self.assertFalse(any("head_sha=" in p for p in self.api_paths))
+        self.sleep.assert_not_called()
 
     def test_invalid_or_absent_agent(self):
         for index, key, value in [(0, "size", 0), (0, "size", 2**28 + 1), (1, "size", 513),
@@ -245,8 +286,8 @@ class DeploymentTests(unittest.TestCase):
     def stale_agent(self, planners):
         """Use the real gate planner: the newest agent pair predates 3P-9a and its planner crashes."""
         self.plan.side_effect = REAL_RELEASES
-        gate.releases.cache_clear()
-        self.addCleanup(gate.releases.cache_clear)
+        REAL_RELEASES.cache_clear()
+        self.addCleanup(REAL_RELEASES.cache_clear)
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         self.enterContext(fake_git({OLD: CRASHING_PLANNER, **planners}))
 
@@ -265,7 +306,7 @@ class DeploymentTests(unittest.TestCase):
         self.stale_agent({PARENT: planner([GATEWAY])})
         self.assets.return_value = pair(GATEWAY, HEAD) + pair(AGENT, OLD) + pair(AGENT, PARENT)
         gate.wait_for_builds(CHAIN)
-        self.assertEqual(self.plan.call_args_list, [call(PARENT)])
+        self.assertEqual(self.plan.call_args_list, [call(PARENT, 900)])
 
     def test_waits_for_fresh_agent_pair_after_crashed_planner(self):
         self.stale_agent({PARENT: planner([])})
@@ -276,7 +317,7 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_called_once_with(15)
 
     def test_revert_does_not_skip_newest_complete_pair(self):
-        self.plan.side_effect = lambda sha: [AGENT] if sha == PARENT else []
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == PARENT else []
         self.assets.return_value = OLD_PAIRS + pair(AGENT, PARENT)
         with self.assertRaisesRegex(SystemExit, f"orbit-agent.*incompatible pair at {PARENT}"):
             gate.wait_for_builds(CHAIN)
