@@ -1375,7 +1375,7 @@ struct ActiveCopy<'a> {
     runner: Option<&'a runner::Runner>,
 }
 
-/// Rechecks the base of the task's active copy ([`recheck`]), applies the start's policy to it and binds it ([`bind`]),
+/// Rechecks the base of the task's active copy ([`recheck`]), applies the start's policy to it and binds it ([`bind_base`]),
 /// while `attempt` still owns the start. A fresh clone, a recovered Linux copy and a replayed clone all end here.
 #[expect(
     clippy::too_many_arguments,
@@ -1701,24 +1701,15 @@ fn reserved_mismatch(name: &str) -> Refusal {
 }
 
 /// Binds the ready copy to the task and saves the implementer's first turn, pending, in one transaction: a restart
-/// after it commits resends that turn, and one before it leaves the start requested, so it runs again.
+/// after it commits resends that turn, and one before it leaves the start requested, so it runs again. The same
+/// transaction records what the copy actually started from and puts the base recheck's drift note, if any, into the
+/// first turn ([`recheck`]).
 ///
 /// This is the durable dispatch boundary: inside the same transaction it checks again that the task is still `todo`
 /// with an approval of its current brief version ([`check_start`]). An edit that committed while the copy was being
 /// made leaves the task unbound with no first turn saved, and the attempt fails with `tasks.brief_review_required`.
 /// Only `attempt`, while it still owns the task's start, binds: a stale one fails with [`ATTEMPT_SUPERSEDED`] and
 /// binds, flags and queues nothing.
-pub(crate) async fn bind(
-    id: i64,
-    instance: i64,
-    applied: &str,
-    attempt: &store::Attempt,
-) -> HostResult<()> {
-    bind_base(id, instance, applied, attempt, &ActualBase::default()).await
-}
-
-/// [`bind`], recording in the same fenced transaction what the copy actually started from, and putting the base
-/// recheck's drift note, if any, into the first turn ([`recheck`]).
 pub(crate) async fn bind_base(
     id: i64,
     instance: i64,
@@ -1737,6 +1728,17 @@ pub(crate) async fn bind_base(
         workflow::changed(id).await
     })
     .await
+}
+
+/// [`bind_base`] with no recorded base, for a test.
+#[cfg(test)]
+pub(crate) async fn bind(
+    id: i64,
+    instance: i64,
+    applied: &str,
+    attempt: &store::Attempt,
+) -> HostResult<()> {
+    bind_base(id, instance, applied, attempt, &ActualBase::default()).await
 }
 
 /// Claims the task's reservation for a new attempt, for a test.
@@ -1760,7 +1762,7 @@ pub(crate) const STRANDED: &str = "The Gateway stopped before it queued the impl
 
 /// Flags each `running` task that has its Instance but no workflow `turn_failed`, so `task:start` queues its first turn.
 /// Only a start a restart cut off between binding the Instance and saving the first turn, before both shared one
-/// transaction ([`bind`]), leaves one. A task another step holds is skipped: that step owns it.
+/// transaction ([`bind_base`]), leaves one. A task another step holds is skipped: that step owns it.
 pub(crate) async fn flag_stranded(host: &dyn Host) -> HostResult<()> {
     for id in store::stranded().await? {
         let _lock = match host.try_lock(SLUG, &id.to_string()) {
