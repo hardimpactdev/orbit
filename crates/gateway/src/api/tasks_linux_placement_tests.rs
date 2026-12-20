@@ -769,36 +769,33 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
     settle_linux_wakeups(&app).await;
     assert!(task_copy(project, &waiter).await.is_none());
 
-    let put = async |agent: &orbit_proto::state::AgentState| {
+    let put = async |beat: &orbit_proto::Heartbeat| {
         let now = Utc::now();
-        let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
-            "node": "beast",
-            "observed_at": now,
-            "roles": {},
-            "tools": {},
-            "settings": "s",
-            "agent": agent,
-        }))
-        .unwrap();
-        assert!(
-            orbit_gateway_core::presence::test_node_state_put(&s, observed, now, false).await,
-            "the node state is taken"
-        );
+        orbit_gateway_core::presence::take_put(
+            &s,
+            "beast",
+            &serde_json::to_vec(beat).unwrap(),
+            now,
+            now,
+        )
+        .await
+        .expect("the heartbeat is taken");
     };
-    // The old agent process keeps reporting: no event, nothing is tried again.
-    let old = s.presence.online_agent("beast").unwrap();
+    // The old agent process keeps beating: no event, nothing is tried again.
+    let old = s.presence.online_heartbeat("beast").unwrap();
     put(&old).await;
     settle_linux_wakeups(&app).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(sleeps(), 1);
 
-    // The rollout reaches the node: a new agent process takes over within the grace window, so the node never goes
+    // The rollout reaches the node: a new agent process takes over within the presence window, so the node never goes
     // offline, and it reports the same `version` as every agent does. Its own start time is new.
     AGENT_UPDATED.store(true, Ordering::SeqCst);
-    let mut updated = old.clone();
-    updated.started_at = old.started_at + chrono::Duration::seconds(5);
-    assert_eq!(updated.version, old.version);
-    put(&updated).await;
+    let mut beat = old.clone();
+    beat.started_at = old.started_at + chrono::Duration::seconds(5);
+    beat.sent_at = beat.started_at;
+    assert_eq!(beat.version, old.version);
+    put(&beat).await;
     settle_linux_wakeups(&app).await;
     settle_sleeps(2).await;
     assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "asleep");
@@ -808,8 +805,8 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
     let created = wait_create_for(&s, admitted.id).await;
     assert_eq!(created["status"], "succeeded", "{created}");
 
-    // The new process's next reports are no event either.
-    put(&updated).await;
+    // The new process's next heartbeats are no event either.
+    put(&beat).await;
     settle_linux_wakeups(&app).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(sleeps(), 2);

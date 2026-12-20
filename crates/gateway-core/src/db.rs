@@ -146,8 +146,6 @@ pub struct Node {
     pub agent: bool,
     /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap, Mailpit ports).
     pub settings: orbit_proto::RoleSettings,
-    /// When the node last went offline, persisted across Hub restarts; `None` while online or before the first disconnect.
-    pub offline_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -261,7 +259,7 @@ pub async fn reenroll_node_with_settings(
     let settings_json = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     crate::db::transaction(async |_| {
-        sql("UPDATE nodes SET host = ?2, nats_key = NULL, offline_since = NULL, settings = ?3, wireguard_ip = ?4 WHERE name = ?1")?
+        sql("UPDATE nodes SET host = ?2, nats_key = NULL, settings = ?3, wireguard_ip = ?4 WHERE name = ?1")?
             .bind(name)
             .bind(host)
             .bind(&settings_json)
@@ -327,17 +325,6 @@ pub async fn admit_presence(
     .await
 }
 
-/// Records when `name` went offline (`Some(at)`), or clears it when it comes back online (`None`).
-pub async fn set_offline_since(name: &str, since: Option<DateTime<Utc>>) -> Result<bool> {
-    let value = since.map(ts);
-    let n = sql("UPDATE nodes SET offline_since = ?2 WHERE name = ?1 AND offline_since IS NOT ?2")?
-        .bind(name)
-        .bind(&value)
-        .update()
-        .await?;
-    Ok(n > 0)
-}
-
 /// Records the node's agent version when it differs from the recorded one; answers whether it did.
 pub async fn record_version(name: &str, version: &str) -> Result<bool> {
     let n = sql("UPDATE nodes SET version = ?2 WHERE name = ?1 AND version IS NOT ?2")?
@@ -364,12 +351,11 @@ fn node_row(r: &Row) -> Result<Node> {
         agent: r.try_get::<i64>(10)? != 0,
         lan_ip: r.try_get(11)?,
         dns_server_override: r.try_get(12)?,
-        offline_since: opt_time(r, 13)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -386,7 +372,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -452,7 +438,7 @@ pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
 /// Revokes a failed, unjoined node's NATS and WireGuard access and clears its check-in fields.
 pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
     let n = sql(
-        "UPDATE nodes SET nats_key = NULL, seal_key = NULL, version = NULL, offline_since = NULL,
+        "UPDATE nodes SET nats_key = NULL, seal_key = NULL, version = NULL,
            wireguard_public_key = NULL WHERE name = ?1",
     )?
     .bind(name)

@@ -669,11 +669,10 @@ async fn serve(
                 seq += 1;
                 report.boot_id = Some(boot_id);
                 report.seq = seq;
-                if let Ok(payload) = serde_json::to_vec(&report) {
-                    match kv::put(&js, state_subj.clone(), payload).await {
-                        Ok(()) => write_health(&state, &agent, report.observed_at),
-                        Err(err) => tracing::warn!(%err, "node state put failed"),
-                    }
+                if let Ok(payload) = serde_json::to_vec(&report)
+                    && let Err(err) = kv::put(&js, state_subj.clone(), payload).await
+                {
+                    tracing::warn!(%err, "node state put failed");
                 }
             }
         }

@@ -394,10 +394,8 @@ pub struct AppState {
     pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
     /// The Gateway's NATS user and the auth callout's issuer.
     pub nats_keys: Arc<nats_auth::Keys>,
-    /// Each node's live presence (from NATS connection advisories) and admitted agent facts (from `NodeState.agent`).
+    /// Each node's presence, from the presence KV bucket.
     pub presence: presence::Presence,
-    /// Hub's NATS connection transitions (`(generation, connected)`), bumped on every connect, disconnect, and slow consumer.
-    pub nats_connection: Arc<tokio::sync::watch::Sender<(u64, bool)>>,
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
     /// The idle sleep of development containers.
@@ -426,29 +424,8 @@ impl AppState {
     /// Connects to NATS as the Gateway's own nkey user.
     pub async fn connect(config: &Config) -> anyhow::Result<Self> {
         let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?;
-        let nats_connection = Arc::new(tokio::sync::watch::Sender::new((0_u64, false)));
-        let mut options = async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed())
-            .name("orbit-gateway")
-            .event_callback({
-                let nats_connection = Arc::clone(&nats_connection);
-                move |event| {
-                    let nats_connection = Arc::clone(&nats_connection);
-                    async move {
-                        nats_connection.send_if_modified(|(generation, connected)| {
-                            match event {
-                                async_nats::Event::Connected => *connected = true,
-                                async_nats::Event::Disconnected | async_nats::Event::Closed => {
-                                    *connected = false;
-                                }
-                                async_nats::Event::SlowConsumer(_) if *connected => {}
-                                _ => return false,
-                            }
-                            *generation = generation.wrapping_add(1);
-                            true
-                        });
-                    }
-                }
-            });
+        let mut options =
+            async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed()).name("orbit-gateway");
         if config.broker.source() == BrokerSource::Handoff {
             // The old broker is fenced and the destination may still be importing its store: wait for it to start.
             options = options.retry_on_initial_connect();
@@ -491,7 +468,6 @@ impl AppState {
             operation_runs: Arc::default(),
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
-            nats_connection,
             realtime_url: config.realtime_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
@@ -552,7 +528,6 @@ impl AppState {
                     .expect("a valid test seed"),
             ),
             presence: presence::Presence::default(),
-            nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
             realtime_url: None,
             log_streams: logs::Streams::default(),
             github_api: DEFAULT_GITHUB_API.into(),

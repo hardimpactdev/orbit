@@ -3594,22 +3594,26 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
         assert_eq!(auth["nats"]["error"], "nats.node_unknown", "{auth}");
         assert!(auth["nats"].get("jwt").is_none(), "{auth}");
 
-        // Even if a late NodeState arrives on NATS (e.g. from a lingering JWT), intake refuses it.
+        // Even if a late heartbeat arrives on NATS (e.g. from a lingering JWT), intake refuses it.
         let now = Utc::now();
-        let late_state: orbit_proto::state::NodeState = serde_json::from_value(json!({
-            "node": "hub-1",
-            "observed_at": now,
-            "roles": {},
-            "tools": {},
-            "settings": "s",
-            "agent": {
-                "version": "0.1.0",
-                "started_at": now,
-                "seal_key": orbit_proto::seal::SealKey::generate().public(),
-            },
-        }))
-        .unwrap();
-        crate::presence::test_node_state_put(&state, late_state, Utc::now(), true).await;
+        let late_hb = orbit_proto::Heartbeat {
+            node: "hub-1".into(),
+            version: "0.1.0".into(),
+            started_at: now,
+            sent_at: now,
+            runtime_version: None,
+            sha256: None,
+            install: None,
+            seal_key: orbit_proto::seal::SealKey::generate().public(),
+        };
+        crate::presence::take_put(
+            &state,
+            "hub-1",
+            &serde_json::to_vec(&late_hb).unwrap(),
+            Utc::now(),
+            Utc::now(),
+        )
+        .await;
 
         let hub1 = db::get_node("hub-1").await.unwrap().unwrap();
         assert!(
@@ -3667,20 +3671,24 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
                 .is_some_and(|n| n.nats_key.is_some())
             {
                 let now = Utc::now();
-                let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
-                    "node": "hub-2",
-                    "observed_at": now,
-                    "roles": {},
-                    "tools": {},
-                    "settings": "s",
-                    "agent": {
-                        "version": "0.1.0",
-                        "started_at": now,
-                        "seal_key": agent2.seal_key("hub-2"),
-                    },
-                }))
-                .unwrap();
-                crate::presence::test_node_state_put(&state, observed, Utc::now(), true).await;
+                let hb = orbit_proto::Heartbeat {
+                    node: "hub-2".into(),
+                    version: "0.1.0".into(),
+                    started_at: now,
+                    sent_at: now,
+                    runtime_version: None,
+                    sha256: None,
+                    install: None,
+                    seal_key: agent2.seal_key("hub-2"),
+                };
+                crate::presence::take_put(
+                    &state,
+                    "hub-2",
+                    &serde_json::to_vec(&hb).unwrap(),
+                    Utc::now(),
+                    Utc::now(),
+                )
+                .await;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4123,20 +4131,24 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
                 .is_some_and(|n| n.nats_key.is_some())
             {
                 let now = Utc::now();
-                let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
-                    "node": "hub-2",
-                    "observed_at": now,
-                    "roles": {},
-                    "tools": {},
-                    "settings": "s",
-                    "agent": {
-                        "version": "0.1.0",
-                        "started_at": now,
-                        "seal_key": agent.seal_key("hub-2"),
-                    },
-                }))
-                .unwrap();
-                crate::presence::test_node_state_put(&state, observed, now, true).await;
+                let hb = orbit_proto::Heartbeat {
+                    node: "hub-2".into(),
+                    version: "0.1.0".into(),
+                    started_at: now,
+                    sent_at: now,
+                    runtime_version: None,
+                    sha256: None,
+                    install: None,
+                    seal_key: agent.seal_key("hub-2"),
+                };
+                crate::presence::take_put(
+                    &state,
+                    "hub-2",
+                    &serde_json::to_vec(&hb).unwrap(),
+                    now,
+                    Utc::now(),
+                )
+                .await;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4298,20 +4310,24 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
 
     let send_heartbeat = async |state: &TestState, agent: &Arc<crate::bus::fake::Agent>| {
         let now = Utc::now();
-        let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
-            "node": "app-1",
-            "observed_at": now,
-            "roles": {},
-            "tools": {},
-            "settings": "s",
-            "agent": {
-                "version": "0.1.0",
-                "started_at": now,
-                "seal_key": agent.seal_key("app-1"),
-            },
-        }))
-        .unwrap();
-        crate::presence::test_node_state_put(state, observed, now, true).await;
+        let hb = orbit_proto::Heartbeat {
+            node: "app-1".into(),
+            version: "0.1.0".into(),
+            started_at: now,
+            sent_at: now,
+            runtime_version: None,
+            sha256: None,
+            install: None,
+            seal_key: agent.seal_key("app-1"),
+        };
+        crate::presence::take_put(
+            state,
+            "app-1",
+            &serde_json::to_vec(&hb).unwrap(),
+            now,
+            Utc::now(),
+        )
+        .await;
     };
 
     // 1. Start node.add with node.setup held; call credentials both before check-in and after

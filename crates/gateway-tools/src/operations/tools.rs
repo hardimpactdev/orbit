@@ -15,7 +15,7 @@ use crate::operations::JobError;
 use std::time::Duration;
 
 use chrono::Utc;
-use orbit_proto::{BusyReason, InstallOutcome, action, state::AgentState};
+use orbit_proto::{BusyReason, Heartbeat, InstallOutcome, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -391,8 +391,8 @@ async fn verify_darwin_dispatch(
     if verified.is_app_bundle() {
         let running_commit = state
             .presence
-            .online_agent(&tool.node)
-            .and_then(|agent| agent.runtime_version)
+            .online_heartbeat(&tool.node)
+            .and_then(|hb| hb.runtime_version)
             .filter(|v| is_lower_hex(v, 40));
         let Some(running_commit) = running_commit else {
             return Err(JobError::coded(
@@ -563,10 +563,10 @@ async fn wait_for_swap(
     let mut changes = state.presence.changes();
     loop {
         changes.mark_unchanged();
-        if let Some(agent) = state.presence.online_agent(node)
-            && let Some(outcome) = swap_outcome(&agent, id, version)
+        if let Some(hb) = state.presence.online_heartbeat(node)
+            && let Some(outcome) = swap_outcome(&hb, id, version)
         {
-            if agent
+            if hb
                 .install
                 .as_ref()
                 .is_some_and(|install| install.outcome == InstallOutcome::RollbackFailed)
@@ -592,28 +592,23 @@ async fn wait_for_swap(
     }
 }
 
-/// What a node's agent state says about swap `id`: `None` while it does not report the swap's end. A busy
+/// What a heartbeat says about swap `id`: `None` while it does not report the swap's end. A busy
 /// refusal keeps the record's structured `busy_reason`.
-fn swap_outcome<'a>(
-    agent: &'a AgentState,
-    id: Uuid,
-    version: &str,
-) -> Option<Result<&'a str, Failed>> {
-    let install = agent
+fn swap_outcome<'a>(hb: &'a Heartbeat, id: Uuid, version: &str) -> Option<Result<&'a str, Failed>> {
+    let install = hb
         .install
         .as_ref()
         .filter(|i| i.id == id && i.version == version)?;
     match install.outcome {
         InstallOutcome::Swapping => None,
-        InstallOutcome::Installed if agent.runtime_version.as_deref() == Some(version) => {
-            Some(binary_digest(agent.sha256.as_deref()).map_err(Failed::from))
+        InstallOutcome::Installed if hb.runtime_version.as_deref() == Some(version) => {
+            Some(binary_digest(hb.sha256.as_deref()).map_err(Failed::from))
         }
         InstallOutcome::Installed => Some(Err(Failed::from(JobError::coded(
             "tool.agent_runtime_drift",
             format_args!(
                 "the swap reported installed, but the agent runs {}",
-                agent
-                    .runtime_version
+                hb.runtime_version
                     .as_deref()
                     .unwrap_or("outside the agent folder")
             ),
@@ -1005,10 +1000,12 @@ mod tests {
 
     const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn heartbeat(install: Option<InstallRecord>, runtime: Option<&str>) -> AgentState {
-        AgentState {
+    fn heartbeat(install: Option<InstallRecord>, runtime: Option<&str>) -> Heartbeat {
+        Heartbeat {
+            node: "n1".into(),
             version: "0.1.0".into(),
             started_at: Utc::now(),
+            sent_at: Utc::now(),
             runtime_version: runtime.map(Into::into),
             sha256: Some(DIGEST.into()),
             install,
