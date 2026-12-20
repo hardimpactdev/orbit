@@ -69,7 +69,7 @@ sequenceDiagram
           G->>D: Keep the failed Operation, record deferred with attempt and next retry time
           %%> Requirements:
           %%> - retryable only when every failed Node in this Operation is busy or held by a busy Node
-          %%> - busy: `result.nodes.<node>.error_code` is `tool.agent_update_busy` with `busy_reason` `replica_transfer`
+          %%> - busy: `result.nodes.<node>.error_code` is `tool.agent_update_busy` with `busy_reason` `replica_transfer` or `active_orders`
           %%> - held by a busy Node: `node.converge_held` whose `held_by` names a Node of this same Operation whose own outcome is that busy swap
           %%> - at least one Node is busy; Nodes that converged or stayed `unchanged` are already current and count for nothing
           %%> - any other code, a missing or other `busy_reason` (`swap_pending`), a generic hold, a hold whose `held_by` is not busy, or an unreadable result is a failure; text and timestamps are never read

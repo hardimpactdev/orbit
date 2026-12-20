@@ -1335,6 +1335,8 @@ pub struct InstallRecord {
 pub enum BusyReason {
     /// A development replica transfer still streamed from this node.
     ReplicaTransfer,
+    /// Orders still ran at the drain deadline.
+    ActiveOrders,
     /// Another agent swap was already pending.
     SwapPending,
 }
@@ -1342,9 +1344,10 @@ pub enum BusyReason {
 impl BusyReason {
     /// The name the API reports.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReplicaTransfer => "replica_transfer",
+            Self::ActiveOrders => "active_orders",
             Self::SwapPending => "swap_pending",
         }
     }
@@ -1736,6 +1739,7 @@ mod tests {
         assert_eq!(hb, back);
         let wire = serde_json::to_value(&hb).unwrap();
         assert_eq!(wire["install"]["outcome"], "rolled_back");
+        assert!(wire["install"].get("busy_reason").is_none());
     }
 
     #[test]
