@@ -26,6 +26,8 @@ mod popup;
 mod profile;
 #[cfg(any(target_os = "macos", test))]
 mod profile_lock;
+#[cfg(target_os = "macos")]
+pub mod proxy;
 mod request_policy;
 mod trace;
 mod wheel;

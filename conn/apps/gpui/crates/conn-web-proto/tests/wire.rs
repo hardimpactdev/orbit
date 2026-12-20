@@ -1,10 +1,11 @@
 //! Encoding of the frozen preamble and round trips of control messages.
 
 use conn_web_proto::{
-    ClientToHost, CodecError, ControllerEpoch, DocumentId, ExecuteJs, HOST_PROTOCOL_VERSION, Hello,
-    HostToClient, InputEnvelope, InputEvent, InputSeq, JsOutcome, LoadingState, MAX_MESSAGE_BYTES,
-    Modifiers, NetworkPolicy, NetworkRule, OpaqueBlob, PageId, PagePolicy, PageSnapshot,
-    PointerPhase, Preamble, RequestId, RequestKind, Role, ScriptWorld, ShutdownReason, Verdict,
+    CdpOutcome, CdpRequest, ClientToHost, CloseReason, CodecError, ControllerEpoch, DocumentId,
+    ExecuteJs, HOST_PROTOCOL_VERSION, Hello, HostToClient, InputEnvelope, InputEvent, InputSeq,
+    JsOutcome, LoadingState, MAX_MESSAGE_BYTES, Modifiers, NetworkPolicy, NetworkRule, OpaqueBlob,
+    PageId, PagePolicy, PageSnapshot, PointerPhase, Preamble, ProfileSelector, RejectReason,
+    RequestId, RequestKind, Role, ScriptTokenTemplate, ScriptWorld, ShutdownReason, Verdict,
     decode, encode, negotiate,
 };
 
@@ -89,6 +90,9 @@ fn control_messages_round_trip() {
         ClientToHost::CreatePage {
             request: RequestId(1),
             url: "https://panel.test/".into(),
+            profile: ProfileSelector::Persistent {
+                name: "panel.orbit".into(),
+            },
             policy: PagePolicy {
                 network: Some(NetworkPolicy {
                     rules: vec![NetworkRule {
@@ -140,6 +144,42 @@ fn control_messages_round_trip() {
             page: PageId(3),
             role: Role::Observer,
         },
+        ClientToHost::EvictPage {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+        },
+        ClientToHost::ShutdownHost {
+            request: RequestId(7),
+        },
+        ClientToHost::Cdp(CdpRequest {
+            request: RequestId(8),
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            method: "Emulation.setDeviceMetricsOverride".into(),
+            params: serde_json::json!({"width": 390, "height": 844, "deviceScaleFactor": 3}),
+        }),
+        ClientToHost::CdpSubscribe {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            domains: vec!["Network".into()],
+        },
+        ClientToHost::RegisterScriptTemplate {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            template: ScriptTokenTemplate {
+                id: "bridge".into(),
+                source: "window.__bridge(\"__TOKEN__\")".into(),
+                placeholder: "\"__TOKEN__\"".into(),
+                world: ScriptWorld::Main,
+                origins: vec!["https://panel.test".into()],
+                all_frames: false,
+            },
+        },
+        ClientToHost::UnregisterScriptTemplate {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            id: "bridge".into(),
+        },
     ];
     for message in messages {
         let decoded: ClientToHost = decode(&encode(&message).expect("codec")).expect("codec");
@@ -168,11 +208,69 @@ fn control_messages_round_trip() {
                 actual: "https://evil.test".into(),
             },
         },
+        HostToClient::PageClosed {
+            page: PageId(3),
+            reason: CloseReason::Evicted,
+        },
+        HostToClient::Rejected {
+            request: Some(RequestId(8)),
+            page: Some(PageId(3)),
+            reason: RejectReason::WrongConnection,
+        },
+        HostToClient::CdpResult {
+            request: RequestId(8),
+            page: PageId(3),
+            outcome: CdpOutcome::Error {
+                code: -32601,
+                message: "not found".into(),
+            },
+        },
+        HostToClient::CdpEvent {
+            page: PageId(3),
+            method: "Network.requestWillBeSent".into(),
+            params: serde_json::json!({"requestId": "1"}),
+        },
+        HostToClient::DocumentToken {
+            page: PageId(3),
+            document: DocumentId(5),
+            template: "bridge".into(),
+            token: OpaqueBlob(b"abc".to_vec()),
+        },
     ];
     for reply in replies {
         let decoded: HostToClient = decode(&encode(&reply).expect("codec")).expect("codec");
         assert_eq!(decoded, reply, "host message round trip");
     }
+}
+
+#[test]
+fn v2_encodings_are_stable() {
+    let shared = ClientToHost::ShutdownHost {
+        request: RequestId(1),
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&encode(&shared).expect("codec")),
+        r#"{"type":"shutdown_host","request":1}"#,
+        "shutdown_host encoding"
+    );
+    let profile = ProfileSelector::Shared;
+    assert_eq!(
+        String::from_utf8_lossy(&encode(&profile).expect("codec")),
+        r#"{"kind":"shared"}"#,
+        "shared profile encoding"
+    );
+}
+
+#[test]
+fn a_document_token_never_appears_in_debug_output() {
+    let message = HostToClient::DocumentToken {
+        page: PageId(1),
+        document: DocumentId(2),
+        template: "bridge".into(),
+        token: OpaqueBlob(b"secret-token".to_vec()),
+    };
+    let debug = format!("{message:?}");
+    assert!(!debug.contains("secret"), "token leaked: {debug}");
 }
 
 #[test]

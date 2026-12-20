@@ -1,0 +1,371 @@
+//! A deterministic [`PageBackend`] for offline proof and tests.
+//!
+//! It renders no web content. Navigations commit at once with the URL's origin; frames are
+//! stamped with their number and filled with one byte per frame, so a reader can tell a whole
+//! frame from a torn one. A private `Stub` CDP domain lets tests drive and inspect it:
+//!
+//! - `Stub.state` returns what the backend holds for the page (never blob or token bytes, only
+//!   their lengths), including its active emulation overrides.
+//! - `Stub.openDialog { kind, message }` and `Stub.openPicker { mode }` open a dialog or picker.
+//! - `Stub.console { level, message }` logs a console message.
+//! - `Stub.emitEvent { method, params }` emits a CDP event.
+//! - `Stub.crash` kills the page's renderer.
+//!
+//! `Emulation.set*` methods record an override that `Emulation.clear*` or
+//! [`PageBackend::reset_emulation`] removes.
+
+use crate::backend::{BackendError, BackendEvent, PageBackend, PageSpec};
+use conn_web_proto::{
+    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DialogKind, DocumentId, InputEvent, JsOutcome,
+    LoadingState, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode, ScriptWorld,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Default)]
+struct StubPage {
+    history: Vec<String>,
+    index: usize,
+    profile: String,
+    emulation: BTreeMap<String, Value>,
+    blob: Option<(DocumentId, usize)>,
+    scripts: Vec<(DocumentId, String)>,
+    inputs: u64,
+    visible: bool,
+    size: (u32, u32, u32),
+    answered_dialogs: Vec<(u64, bool)>,
+    answered_pickers: Vec<(u64, usize)>,
+}
+
+/// The deterministic backend.
+#[derive(Debug, Default)]
+pub struct StubBackend {
+    pages: BTreeMap<PageId, StubPage>,
+    events: Vec<BackendEvent>,
+    next_dialog: u64,
+    next_picker: u64,
+}
+
+fn origin_of(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization())
+}
+
+fn fill_byte(frame_no: u64) -> u8 {
+    (frame_no % 251) as u8 + 1
+}
+
+/// Checks a stub frame: its first 8 bytes name `frame_no` and every later byte is its fill byte.
+#[must_use]
+pub fn frame_is_whole(bgra: &[u8], frame_no: u64) -> bool {
+    let Some((stamp, body)) = bgra.split_first_chunk::<8>() else {
+        return false;
+    };
+    let fill = fill_byte(frame_no);
+    u64::from_le_bytes(*stamp) == frame_no && body.iter().all(|&b| b == fill)
+}
+
+fn missing(page: PageId) -> BackendError {
+    BackendError(format!("no page {}", page.0))
+}
+
+impl StubBackend {
+    /// A backend with no pages.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn commit(&mut self, page: PageId) {
+        let Some(p) = self.pages.get(&page) else {
+            return;
+        };
+        let url = p.history.get(p.index).cloned().unwrap_or_default();
+        self.events.push(BackendEvent::DocumentCommitted {
+            page,
+            origin: origin_of(&url),
+            can_go_back: p.index > 0,
+            can_go_forward: p.index + 1 < p.history.len(),
+            url: url.clone(),
+        });
+        self.events
+            .push(BackendEvent::TitleChanged { page, title: url });
+    }
+
+    fn state(&self, page: PageId) -> Value {
+        let Some(p) = self.pages.get(&page) else {
+            return Value::Null;
+        };
+        json!({
+            "url": p.history.get(p.index),
+            "profile": p.profile,
+            "emulation": p.emulation.keys().collect::<Vec<_>>(),
+            "blob": p.blob.map(|(document, len)| json!({"document": document.0, "len": len})),
+            "scripts": p.scripts.iter().map(|(document, source)| json!({
+                "document": document.0,
+                "len": source.len(),
+            })).collect::<Vec<_>>(),
+            "inputs": p.inputs,
+            "visible": p.visible,
+            "size": [p.size.0, p.size.1, p.size.2],
+            "answered_dialogs": p.answered_dialogs,
+            "answered_pickers": p.answered_pickers,
+        })
+    }
+
+    fn stub_command(&mut self, page: PageId, method: &str, params: &Value) -> CdpOutcome {
+        let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
+        match method {
+            "Stub.state" => CdpOutcome::Ok {
+                result: self.state(page),
+            },
+            "Stub.openDialog" => {
+                self.next_dialog += 1;
+                let message = text("message").to_owned();
+                let kind = match text("kind") {
+                    "confirm" => DialogKind::Confirm { message },
+                    "prompt" => DialogKind::Prompt {
+                        message,
+                        default_text: String::new(),
+                    },
+                    _ => DialogKind::Alert { message },
+                };
+                let dialog = DialogId(self.next_dialog);
+                self.events
+                    .push(BackendEvent::DialogOpened { page, dialog, kind });
+                CdpOutcome::Ok {
+                    result: json!({ "dialog": dialog.0 }),
+                }
+            }
+            "Stub.openPicker" => {
+                self.next_picker += 1;
+                let mode = match text("mode") {
+                    "save" => PickerMode::Save,
+                    "folder" => PickerMode::OpenFolder,
+                    "multiple" => PickerMode::OpenMultiple,
+                    _ => PickerMode::Open,
+                };
+                let picker = PickerId(self.next_picker);
+                self.events.push(BackendEvent::PickerOpened {
+                    page,
+                    picker,
+                    mode,
+                    accept_types: Vec::new(),
+                    default_name: None,
+                });
+                CdpOutcome::Ok {
+                    result: json!({ "picker": picker.0 }),
+                }
+            }
+            "Stub.console" => {
+                let level = match text("level") {
+                    "debug" => ConsoleLevel::Debug,
+                    "warning" => ConsoleLevel::Warning,
+                    "error" => ConsoleLevel::Error,
+                    _ => ConsoleLevel::Info,
+                };
+                self.events.push(BackendEvent::Console {
+                    page,
+                    level,
+                    message: text("message").to_owned(),
+                });
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.emitEvent" => {
+                self.events.push(BackendEvent::CdpEvent {
+                    page,
+                    method: text("method").to_owned(),
+                    params: params.get("params").cloned().unwrap_or(Value::Null),
+                });
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.crash" => {
+                self.events.push(BackendEvent::Crashed { page });
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            _ => CdpOutcome::Error {
+                code: -32601,
+                message: format!("'{method}' wasn't found"),
+            },
+        }
+    }
+}
+
+impl PageBackend for StubBackend {
+    fn create_page(&mut self, page: PageId, spec: PageSpec<'_>) -> Result<(), BackendError> {
+        let profile = match spec.profile {
+            conn_web_proto::ProfileSelector::Shared => "shared".to_owned(),
+            conn_web_proto::ProfileSelector::Persistent { name } => format!("persistent:{name}"),
+        };
+        self.pages.insert(
+            page,
+            StubPage {
+                history: vec![spec.url.to_owned()],
+                profile,
+                visible: true,
+                size: (spec.width, spec.height, spec.scale_milli),
+                ..StubPage::default()
+            },
+        );
+        self.commit(page);
+        Ok(())
+    }
+
+    fn close_page(&mut self, page: PageId, _reason: CloseReason) {
+        self.pages.remove(&page);
+    }
+
+    fn navigate(&mut self, page: PageId, url: &str) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.history.truncate(p.index + 1);
+        p.history.push(url.to_owned());
+        p.index = p.history.len() - 1;
+        self.events.push(BackendEvent::LoadingChanged {
+            page,
+            loading: LoadingState::Loading { progress: 0.1 },
+        });
+        self.commit(page);
+        Ok(())
+    }
+
+    fn history(&mut self, page: PageId, delta: i32) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        let target = i64::try_from(p.index).unwrap_or(0) + i64::from(delta);
+        let target = usize::try_from(target)
+            .ok()
+            .filter(|t| *t < p.history.len())
+            .ok_or_else(|| BackendError("no such history entry".into()))?;
+        p.index = target;
+        self.commit(page);
+        Ok(())
+    }
+
+    fn set_policy(&mut self, page: PageId, _policy: &PagePolicy) -> Result<(), BackendError> {
+        self.pages
+            .get(&page)
+            .map(|_| ())
+            .ok_or_else(|| missing(page))
+    }
+
+    fn input(&mut self, page: PageId, _event: &InputEvent) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.inputs += 1;
+        Ok(())
+    }
+
+    fn resize(
+        &mut self,
+        page: PageId,
+        width: u32,
+        height: u32,
+        scale_milli: u32,
+    ) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.size = (width, height, scale_milli);
+        Ok(())
+    }
+
+    fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.visible = visible;
+        Ok(())
+    }
+
+    fn set_devtools(
+        &mut self,
+        page: PageId,
+        _open: bool,
+        _inspect_at: Option<(f32, f32)>,
+    ) -> Result<(), BackendError> {
+        self.pages
+            .get(&page)
+            .map(|_| ())
+            .ok_or_else(|| missing(page))
+    }
+
+    fn execute_js(
+        &mut self,
+        page: PageId,
+        document: DocumentId,
+        _world: &ScriptWorld,
+        source: &str,
+        _timeout_ms: u32,
+    ) -> JsOutcome {
+        if !self.pages.contains_key(&page) {
+            return JsOutcome::DocumentChanged { current: None };
+        }
+        JsOutcome::Value {
+            json: json!({ "document": document.0, "source_len": source.len() }).to_string(),
+        }
+    }
+
+    fn cdp(&mut self, page: PageId, method: &str, params: &Value) -> CdpOutcome {
+        if method.starts_with("Stub.") {
+            return self.stub_command(page, method, params);
+        }
+        let Some(p) = self.pages.get_mut(&page) else {
+            return CdpOutcome::Error {
+                code: -32000,
+                message: "no page".into(),
+            };
+        };
+        if let Some(name) = method.strip_prefix("Emulation.set") {
+            p.emulation.insert(name.to_owned(), params.clone());
+        } else if let Some(name) = method.strip_prefix("Emulation.clear") {
+            p.emulation.remove(name);
+        }
+        CdpOutcome::Ok { result: json!({}) }
+    }
+
+    fn reset_emulation(&mut self, page: PageId) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.emulation.clear();
+        }
+    }
+
+    fn set_document_blob(&mut self, page: PageId, document: DocumentId, blob: Option<&OpaqueBlob>) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.blob = blob.map(|b| (document, b.0.len()));
+        }
+    }
+
+    fn inject_document_start(
+        &mut self,
+        page: PageId,
+        document: DocumentId,
+        source: &str,
+        _world: &ScriptWorld,
+        _all_frames: bool,
+    ) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.scripts.retain(|(doc, _)| *doc == document);
+        p.scripts.push((document, source.to_owned()));
+        Ok(())
+    }
+
+    fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, _text: Option<&str>) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.answered_dialogs.push((dialog.0, accept));
+        }
+    }
+
+    fn answer_picker(&mut self, page: PageId, picker: PickerId, paths: &[String]) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.answered_pickers.push((picker.0, paths.len()));
+        }
+    }
+
+    fn has_new_frame(&mut self, page: PageId) -> bool {
+        self.pages.get(&page).is_some_and(|p| p.visible)
+    }
+
+    fn paint(&mut self, _page: PageId, frame_no: u64, _width: u32, _height: u32, bgra: &mut [u8]) {
+        if let Some((stamp, body)) = bgra.split_first_chunk_mut::<8>() {
+            *stamp = frame_no.to_le_bytes();
+            body.fill(fill_byte(frame_no));
+        }
+    }
+
+    fn poll_events(&mut self) -> Vec<BackendEvent> {
+        std::mem::take(&mut self.events)
+    }
+}

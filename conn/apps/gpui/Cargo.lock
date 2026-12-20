@@ -1370,6 +1370,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-cef-host"
+version = "0.1.0"
+dependencies = [
+ "conn-web",
+ "conn-web-proto",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "conn-client"
 version = "0.1.0"
 dependencies = [

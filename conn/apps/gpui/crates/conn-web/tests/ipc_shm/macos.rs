@@ -21,8 +21,8 @@ use conn_web::ipc::{
     PeerRequirement, ReadOutcome,
 };
 use conn_web_proto::{
-    ClientToHost, FrameGeometry, FrameRingAnnouncement, Hello, HostToClient, PageId, Preamble,
-    RequestId, Role, ShutdownReason,
+    ClientToHost, CloseReason, FrameGeometry, FrameRingAnnouncement, Hello, HostToClient, PageId,
+    Preamble, RequestId, Role, ShutdownReason,
 };
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -464,8 +464,14 @@ fn two_reader_processes_stream_retina_frames_across_resize_with_no_torn_frames()
     drop(writer);
     let second = paint_for(&mut resized, Duration::from_millis(1000));
     for conn in &mut conns {
-        conn.send_message(&HostToClient::PageClosed { page: PAGE }, None)
-            .expect("close page");
+        conn.send_message(
+            &HostToClient::PageClosed {
+                page: PAGE,
+                reason: CloseReason::Closed,
+            },
+            None,
+        )
+        .expect("close page");
     }
 
     let outgoing = child_result(outgoing);
