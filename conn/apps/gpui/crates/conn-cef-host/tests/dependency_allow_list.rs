@@ -1,9 +1,12 @@
 //! The host's production dependency graph stays small and Commander-free.
 //!
-//! Walks the locked `cargo metadata` resolve graph from `conn-cef-host` through normal
-//! (non-dev, non-build) dependencies on every target, and fails when any package on the way is
+//! Walks the dependency graph from `conn-cef-host` through normal (non-dev) dependencies on every
+//! target, and fails when any package on the way is
 //! GPUI, a Commander or web-panel crate, MCP or Nodes, or when a workspace-local crate other than
 //! the allowed three appears.
+//!
+//! The walk needs no downloaded crates: workspace members expand through `cargo metadata
+//! --no-deps` and everything else through `Cargo.lock`.
 
 #![expect(clippy::expect_used, reason = "test assertions panic")]
 
@@ -36,12 +39,18 @@ fn metadata() -> &'static Value {
     METADATA.get_or_init(load_metadata)
 }
 
+/// Workspace metadata without the resolve graph.
+///
+/// `--no-deps` reads only the workspace manifests, so it needs no downloaded crates, and it lists
+/// every direct dependency on every target with its kind. A resolved graph would be filtered by
+/// the platform and would need the packages of every platform in the offline cache.
 fn load_metadata() -> Value {
     let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let output = Command::new(cargo)
         .args([
             "metadata",
+            "--no-deps",
             "--format-version",
             "1",
             "--locked",
@@ -59,54 +68,145 @@ fn load_metadata() -> Value {
     serde_json::from_slice(&output.stdout).expect("metadata json")
 }
 
-/// The resolved normal-dependency closure of `root`: name -> whether it is workspace-local.
-fn production_closure(root: &str) -> BTreeMap<String, bool> {
-    let metadata = metadata();
-    let packages: BTreeMap<&str, (&str, bool)> = metadata["packages"]
-        .as_array()
-        .expect("packages")
-        .iter()
-        .map(|p| {
-            (
-                p["id"].as_str().expect("id"),
-                (p["name"].as_str().expect("name"), p["source"].is_null()),
-            )
-        })
-        .collect();
-    let nodes: BTreeMap<&str, &Value> = metadata["resolve"]["nodes"]
-        .as_array()
-        .expect("resolve nodes")
-        .iter()
-        .map(|n| (n["id"].as_str().expect("node id"), n))
-        .collect();
-    let root = packages
-        .iter()
-        .find(|(_, (name, _))| *name == root)
-        .map(|(id, _)| *id)
-        .expect("root package in the workspace");
+/// One `[[package]]` entry of `Cargo.lock`.
+struct LockPackage {
+    name: String,
+    version: String,
+    local: bool,
+    dependencies: Vec<String>,
+}
 
-    let mut seen = BTreeSet::from([root]);
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let node = nodes.get(id).expect("node for package");
-        for dep in node["deps"].as_array().into_iter().flatten() {
-            let normal = dep["dep_kinds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|kind| kind["kind"].is_null());
-            let pkg = dep["pkg"].as_str().expect("dep pkg");
-            if normal && seen.insert(pkg) {
-                stack.push(pkg);
+/// The lockfile's packages. It records the normal and build dependencies of every package on
+/// every target, and never any dev-dependency of a registry or git package.
+fn lock_packages() -> &'static [LockPackage] {
+    static LOCK: OnceLock<Vec<LockPackage>> = OnceLock::new();
+    LOCK.get_or_init(|| {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
+        let text = std::fs::read_to_string(path).expect("read Cargo.lock");
+        parse_lock(&text)
+    })
+}
+
+fn parse_lock(text: &str) -> Vec<LockPackage> {
+    fn quoted(line: &str) -> Option<&str> {
+        line.trim()
+            .trim_end_matches(',')
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    }
+
+    let mut packages: Vec<LockPackage> = Vec::new();
+    let mut in_dependencies = false;
+    for line in text.lines() {
+        if line == "[[package]]" {
+            in_dependencies = false;
+            packages.push(LockPackage {
+                name: String::new(),
+                version: String::new(),
+                local: true,
+                dependencies: Vec::new(),
+            });
+        } else if let Some(package) = packages.last_mut() {
+            if in_dependencies {
+                if line.trim() == "]" {
+                    in_dependencies = false;
+                } else if let Some(entry) = quoted(line) {
+                    package.dependencies.push(entry.to_owned());
+                }
+            } else if let Some(value) = line.strip_prefix("name = ") {
+                package.name = quoted(value).expect("quoted name").to_owned();
+            } else if let Some(value) = line.strip_prefix("version = ") {
+                package.version = quoted(value).expect("quoted version").to_owned();
+            } else if line.starts_with("source = ") {
+                package.local = false;
+            } else if line == "dependencies = [" {
+                in_dependencies = true;
             }
         }
     }
-    seen.into_iter()
-        .map(|id| {
-            let (name, local) = packages[id];
-            (name.to_owned(), local)
-        })
+    packages
+}
+
+/// The lockfile entries a dependency string names: `name`, `name version` or
+/// `name version (source)`. A bare name matches every locked version of that package.
+fn lock_matches(packages: &[LockPackage], entry: &str) -> Vec<usize> {
+    let mut parts = entry.split(' ');
+    let name = parts.next().unwrap_or_default();
+    let version = parts.next();
+    packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.name == name && version.is_none_or(|v| p.version == v))
+        .map(|(index, _)| index)
         .collect()
+}
+
+/// The normal-dependency closure of `root` on every target: name -> whether it is
+/// workspace-local.
+///
+/// Workspace members expand through the manifests' direct normal dependencies, target-gated ones
+/// included. Everything else expands through `Cargo.lock`, which also lists build dependencies,
+/// so the closure can only be larger than the linked graph, never smaller.
+fn production_closure(root: &str) -> BTreeMap<String, bool> {
+    let members: BTreeMap<&str, &Value> = metadata()["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .map(|p| (p["name"].as_str().expect("name"), p))
+        .collect();
+    assert!(
+        members.contains_key(root),
+        "root package in the workspace: {root}"
+    );
+    let lock = lock_packages();
+
+    let mut closure: BTreeMap<String, bool> = BTreeMap::new();
+    let mut visited_members: BTreeSet<&str> = BTreeSet::new();
+    let mut visited_locked: BTreeSet<usize> = BTreeSet::new();
+    let mut members_todo = vec![root];
+    let mut locked_todo: Vec<usize> = Vec::new();
+
+    loop {
+        if let Some(name) = members_todo.pop() {
+            if !visited_members.insert(name) {
+                continue;
+            }
+            closure.insert(name.to_owned(), true);
+            for dep in members[name]["dependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|dep| dep["kind"].is_null())
+            {
+                // `name` is the package name; `rename` is only the local alias.
+                let dep_name = dep["name"].as_str().expect("dep name");
+                if members.contains_key(dep_name) {
+                    members_todo.push(dep_name);
+                } else {
+                    locked_todo.extend(lock_matches(lock, dep_name));
+                }
+            }
+        } else if let Some(index) = locked_todo.pop() {
+            if !visited_locked.insert(index) {
+                continue;
+            }
+            let package = &lock[index];
+            if let Some((member, _)) = members.get_key_value(package.name.as_str()) {
+                members_todo.push(member);
+                continue;
+            }
+            closure
+                .entry(package.name.clone())
+                .and_modify(|local| *local |= package.local)
+                .or_insert(package.local);
+            for entry in &package.dependencies {
+                locked_todo.extend(lock_matches(lock, entry));
+            }
+        } else {
+            break;
+        }
+    }
+    closure
 }
 
 #[test]
