@@ -479,7 +479,7 @@ async fn a_fixup_round_counts_its_review_rounds_on_its_own(_app: Application) {
         let Step::Approved(commit) = current.step else {
             panic!("expected the approved commit")
         };
-        let next = queue_fixup(&group, &work, current.orchestration, commit).await?;
+        let next = queue_fixup(&group, &work, current.orchestration, commit, None).await?;
         store::save(group.id, &next).await
     })
     .await

@@ -296,19 +296,21 @@ pub(crate) async fn context(task: i64, round: &CorrectionRound) -> HostResult<St
 }
 
 /// Records a new approval as the approved candidate of the round that led to it: the correction `round`, or the
-/// fix-up subtask `work` (source `correction:<round>`) of a round on the published pull request. Any other approval
-/// records nothing.
+/// fix-up of a round on the published pull request (source `correction:<round>`), either the subtask `work` or, for an
+/// interactive task's round on the task itself, the top-level fix-up `source`. Any other approval records nothing.
 pub(crate) async fn approved(
     task: i64,
     round: Option<&CorrectionRound>,
     work: i64,
+    source: Option<&str>,
     commit: &Commit,
     approval: Option<&str>,
 ) -> HostResult<()> {
     store::sql(
         "UPDATE task_corrections SET candidate_commit = ?4, approval_id = ?5, approved_at = ?6
          WHERE task_id = ?1 AND (round = ?2
-             OR 'correction:' || round = (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3))",
+             OR 'correction:' || round = (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3)
+             OR 'correction:' || round = ?7)",
     )?
     .bind(task)
     .bind(round.map(|round| i64::from(round.round)))
@@ -316,6 +318,7 @@ pub(crate) async fn approved(
     .bind(commit.as_str())
     .bind(approval)
     .bind(store::ts(Utc::now()))
+    .bind(source)
     .statement()
     .await
     .map_err(database_error)?;

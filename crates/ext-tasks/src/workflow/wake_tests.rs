@@ -32,6 +32,8 @@ pub(crate) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 pub(crate) const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
 pub(crate) const NAME: &str = "task-1-copy";
 pub(crate) const INSTANCE: i64 = 41;
+/// The fleet domain suffix of the fake Gateway.
+pub(crate) const PREVIEW_SUFFIX: &str = "fleet.test";
 /// GitHub's ID for the task's repository.
 const REPOSITORY_ID: i64 = 1_486_801_149;
 
@@ -132,6 +134,8 @@ pub(crate) struct Fake {
     pub(crate) annotation_purge_refusal: Mutex<Option<Refusal>>,
     pub(crate) annotation_drain_refusal: Mutex<Option<Refusal>>,
     pub(crate) instance_override: Mutex<Option<InstanceOverride>>,
+    /// The Route core answers for a domain, while set: an interactive Linux task's private preview.
+    pub(super) preview_route: Mutex<Option<RouteFacts>>,
     pub(super) check_calls: Mutex<Vec<CheckCall>>,
     pub(super) check_results: Mutex<std::collections::VecDeque<HostResult<Checked>>>,
     pub(super) check_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -444,7 +448,7 @@ impl Host for Fake {
     }
 
     fn domain_suffix(&self) -> &str {
-        unreachable!("domain_suffix")
+        PREVIEW_SUFFIX
     }
 
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
@@ -1071,7 +1075,13 @@ impl Host for Fake {
     }
 
     fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>> {
-        unreachable!("route")
+        let route = self
+            .preview_route
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|route| route.domain == domain);
+        Box::pin(async move { Ok(route) })
     }
 
     fn instance_public_proxies(&self, instance: i64) -> BoxFuture<'_, HostResult<Vec<RouteFacts>>> {
@@ -4025,6 +4035,9 @@ mod annotator_reservation_tests;
 
 #[path = "annotator_late_arrival_tests.rs"]
 mod annotator_late_arrival_tests;
+
+#[path = "interactive_feedback_tests.rs"]
+mod interactive_feedback_tests;
 
 /// A `task:wake` wake whose task instance was replaced after the request was accepted and before its job ran sends
 /// nothing to the node and fails with `tasks.instance_unavailable`; the task keeps no running wake.

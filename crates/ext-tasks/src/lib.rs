@@ -55,6 +55,15 @@ mod correction_approval_migration;
 mod deliverable;
 mod evidence;
 mod feedback;
+/// The migration that makes a fix-up's subtask nullable, for the test that it keeps every fix-up.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_20_995000_nullable_task_feedback_fixup_subtask.rs"]
+mod feedback_fixup_migration;
 mod groups;
 mod lifecycle;
 mod merge;
