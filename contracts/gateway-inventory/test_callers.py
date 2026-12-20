@@ -16,6 +16,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from functools import cache
 from pathlib import Path
 from unittest import mock
 
@@ -155,18 +156,26 @@ def problems(root: Path) -> list[str]:
     return [p for r in calls + other for p in r["problems"]] + loose
 
 
+@cache
+def checkout():
+    """Only read-only assertions share this scan. Mutations always scan their own tree."""
+    doc = callers.document_from(ROOT)
+    return doc, callers.inventory(ROOT, doc)
+
+
 class RealTree(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.doc = callers.document_from(ROOT)
-        cls.calls, cls.other, cls.loose = callers.inventory(ROOT, cls.doc)
+        cls.doc, (cls.calls, cls.other, cls.loose) = checkout()
 
     def test_the_checked_in_tree_passes(self):
         found = [p for r in self.calls + self.other for p in r["problems"]] + self.loose
         self.assertEqual(found, [])
 
     def test_the_join_returns_one_record_per_call_and_no_problem(self):
-        records = callers.validate(ROOT, self.doc)
+        with mock.patch.object(callers, "inventory", return_value=(self.calls, self.other, self.loose)) as scan:
+            records = callers.validate(ROOT, self.doc)
+            scan.assert_called_once_with(ROOT, self.doc)
         self.assertTrue(records)
         self.assertEqual([r for r in records if r["problems"]], [])
         for r in records:
@@ -610,8 +619,7 @@ class CommanderReal(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.doc = callers.document_from(ROOT)
-        cls.calls, _, _ = callers.inventory(ROOT, cls.doc)
+        cls.doc, (cls.calls, _, _) = checkout()
         cls.view = callers.commander_view(ROOT, callers.load(ROOT), cls.calls, cls.doc)
 
     def test_no_request_is_unresolved_and_the_counts_are_exact(self):
