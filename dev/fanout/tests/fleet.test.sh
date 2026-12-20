@@ -18,6 +18,8 @@ import json
 import subprocess
 import sys
 import threading
+import shutil
+import tempfile
 import unittest
 from unittest.mock import patch, call
 import urllib.parse
@@ -109,19 +111,15 @@ class FleetRemoveTest(unittest.TestCase):
         self._old_sleep = fleet.time.sleep
         self._old_poll = fleet.POLL_INTERVAL
         self._old_online_wait = fleet.ONLINE_WAIT
-        self._old_attest = fleet.attest
-        self._old_running_binary = fleet.running_binary
+        self._old_inspect = fleet.inspect_guest
         fleet.time.sleep = lambda _s: None
         fleet.POLL_INTERVAL = 0
         fleet.ONLINE_WAIT = 0
-        # check() ends with the running-binary attestation; the join tests see attested processes.
-        fleet.attest = lambda nodes=None: (0, {"ok": True, "failure": None, "processes": []})
-        # agent_current() checks the running agent when `current` matches; these tests have no guests to ask.
-        fleet.running_binary = lambda _name, _unit: {"pid": None, "digest": None, "problem": "no guests in this test"}
+        fleet.inspect_guest = lambda name: {"agent": ("v1", AGENT_BIN), "staged": AGENT_BIN,
+                                            "digest": AGENT_BIN, "pid": 1, "problem": None}
 
     def tearDown(self):
-        fleet.attest = self._old_attest
-        fleet.running_binary = self._old_running_binary
+        fleet.inspect_guest = self._old_inspect
         fleet.time.sleep = self._old_sleep
         fleet.POLL_INTERVAL = self._old_poll
         fleet.ONLINE_WAIT = self._old_online_wait
@@ -263,7 +261,7 @@ class FleetRemoveTest(unittest.TestCase):
         def online(name):
             return {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
 
-        with (patch.object(fleet, "agent_of", return_value=("v1", "digest")) as agent,
+        with (patch.object(fleet, "inspect_guest", wraps=fleet.inspect_guest) as agent,
               patch.object(fleet, "node", side_effect=online) as node,
               patch.object(fleet, "api", return_value=(200, {"data": []})) as api,
               patch.object(fleet, "wait_online", side_effect=AssertionError("duplicate poll"))):
@@ -274,11 +272,39 @@ class FleetRemoveTest(unittest.TestCase):
                 call("GET", f"/operations?status=running&node={scope}&limit=50")
                 for name in fleet.NODES for scope in (name, "*")])
 
+    def test_agents_reuses_only_stable_inspections(self):
+        def online(name):
+            return {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
+
+        for switched in (False, True):
+            with (self.subTest(switched=switched),
+                  patch.object(fleet, "node", side_effect=online),
+                  patch.object(fleet, "agent_current", side_effect=[False, switched]),
+                  patch.object(fleet, "inspect_fleet", wraps=fleet.inspect_fleet) as inspect):
+                self.assertEqual(fleet.agents(), 0)
+                self.assertEqual(inspect.call_count, 2 if switched else 1)
+
+    def test_join_discards_attestation_after_waiting_for_work(self):
+        def online(name):
+            return {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
+
+        original = fleet.inspect_guest
+        def inspect(name):
+            result = original(name)
+            if name == "app-dev" and settled.call_count == 2:
+                result["digest"] = STALE_BIN
+            return result
+
+        with (patch.object(fleet, "settle", side_effect=[False, True]) as settled,
+              patch.object(fleet, "inspect_guest", side_effect=inspect),
+              patch.object(fleet, "node", side_effect=online),
+              patch.object(fleet, "wait_online", side_effect=lambda name, bound: online(name))):
+            self.assertEqual(fleet.join(), 1)
+
     def test_switched_agent_waits_and_inactive_role_is_repaired(self):
         active = {"online": True, "roles": [{"role": "app", "status": "active"}]}
         inactive = {"online": True, "roles": [{"role": "app", "status": "failed"}]}
         with (patch.object(fleet, "NODES", {"app": {"roles": ["app"]}}),
-              patch.object(fleet, "agent_of", return_value=("v1", "digest")),
               patch.object(fleet, "agent_current", return_value=True),
               patch.object(fleet, "settle"), patch.object(fleet, "node", return_value=active),
               patch.object(fleet, "wait_online", side_effect=[inactive, inactive, active]),
@@ -324,10 +350,8 @@ class FleetRemoveTest(unittest.TestCase):
         old_nodes = fleet.NODES
         old_guest = fleet.guest
         old_agent_current = fleet.agent_current
-        old_agent_of = fleet.agent_of
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _gateway: False
-        fleet.agent_of = lambda _n: ("v1", "deadbeef")
+        fleet.agent_current = lambda _n, _gateway, _running: False
 
         def fake_guest(_name, *argv, check=True):
             if argv[0] == "ssh-keygen":
@@ -346,15 +370,13 @@ class FleetRemoveTest(unittest.TestCase):
             fleet.NODES = old_nodes
             fleet.guest = old_guest
             fleet.agent_current = old_agent_current
-            fleet.agent_of = old_agent_of
 
         self.assertEqual(rc, 0)
         deletes = [r for r in gw.requests if r["method"] == "DELETE"]
         self.assertEqual(len(deletes), 1)
         self.assertEqual(deletes[0]["body"], {"offline": True, "force": True})
 
-    @patch.object(fleet, "agent_of", return_value=("v1", "deadbeef"))
-    def test_join_aborts_when_offline_remove_refused_by_guard(self, _agent_of):
+    def test_join_aborts_when_offline_remove_refused_by_guard(self):
         def handle(req):
             if req["method"] == "GET" and req["path"] == "/api/v1/nodes/app-prod":
                 return 200, {"data": {"name": "app-prod", "online": False, "roles": [{"role": "app-prod", "status": "active"}]}}
@@ -365,7 +387,7 @@ class FleetRemoveTest(unittest.TestCase):
         old_nodes = fleet.NODES
         old_agent_current = fleet.agent_current
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _gateway: False
+        fleet.agent_current = lambda _n, _gateway, _running: False
         try:
             with MockGateway(handle) as gw:
                 with self.assertRaises(SystemExit) as ctx:
@@ -394,7 +416,7 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": {"id": "op-add", "kind": "node.add", "status": "succeeded", "poll_after_seconds": None}}
             raise AssertionError(f"unexpected request: {req}")
 
-        def fake_agent_current(name, gateway):
+        def fake_agent_current(name, gateway, running):
             events.append(f"agent {name}")
             return True
 
@@ -407,16 +429,15 @@ class FleetRemoveTest(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, "1000\n", "")
             raise AssertionError(f"unexpected guest call: {argv}")
 
-        saved = (fleet.NODES, fleet.guest, fleet.agent_current, fleet.agent_of)
+        saved = (fleet.NODES, fleet.guest, fleet.agent_current)
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
         fleet.agent_current = fake_agent_current
-        fleet.agent_of = lambda _n: ("v1", "deadbeef")
         fleet.guest = fake_guest
         try:
             with MockGateway(handle):
                 rc = fleet.join()
         finally:
-            fleet.NODES, fleet.guest, fleet.agent_current, fleet.agent_of = saved
+            fleet.NODES, fleet.guest, fleet.agent_current = saved
 
         self.assertEqual(rc, 0)
         self.assertEqual(events[0], "agent app-prod")
@@ -448,15 +469,14 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": {"id": "op-role", "kind": "node.role.add", "status": "succeeded", "poll_after_seconds": None}}
             raise AssertionError(f"unexpected request: {req}")
 
-        saved = (fleet.NODES, fleet.agent_current, fleet.agent_of)
+        saved = (fleet.NODES, fleet.agent_current)
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _gateway: False
-        fleet.agent_of = lambda _n: ("v1", "deadbeef")
+        fleet.agent_current = lambda _n, _gateway, _running: False
         try:
             with MockGateway(handle, running={"app-prod": [{"id": "op-old", "kind": "node.add", "status": "running"}]}) as gw:
                 rc = fleet.join()
         finally:
-            fleet.NODES, fleet.agent_current, fleet.agent_of = saved
+            fleet.NODES, fleet.agent_current = saved
 
         self.assertEqual(rc, 0)
         self.assertEqual(events, ["old running", "old failed", "role"])
@@ -479,14 +499,13 @@ class FleetRemoveTest(unittest.TestCase):
             guest_cmds.append((name, argv))
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        saved = (fleet.agent_of, fleet.subprocess.run, fleet.guest)
-        fleet.agent_of = lambda n: ("abc123456789", digest) if n == fleet.GATEWAY else (None, None)
+        saved = (fleet.subprocess.run, fleet.guest)
         fleet.subprocess.run = fake_run
         fleet.guest = fake_guest
         try:
-            changed = fleet.agent_current("app-dev", fleet.agent_of(fleet.GATEWAY))
+            changed = fleet.agent_current("app-dev", ("abc123456789", digest), {"agent": (None, None)})
         finally:
-            fleet.agent_of, fleet.subprocess.run, fleet.guest = saved
+            fleet.subprocess.run, fleet.guest = saved
 
         self.assertTrue(changed)
         self.assertEqual(len(guest_cmds), 1)
@@ -501,25 +520,19 @@ STALE_BIN = "c" * 64
 
 
 class FakeGuests:
-    """Guests answering `systemctl show -p MainPID --value <unit>` and `sha256sum <path>` from tables, so the attestation
-    runs offline. `pids` maps (guest, unit) to the MainPID text; `files` maps (guest, path) to a digest (absent: unreadable).
-    Each guest's `current` symlink and VERSION are irrelevant on purpose: only /proc/<pid>/exe counts."""
+    """Answer one batched shell inspection per guest from PID and digest tables."""
 
     def __init__(self, pids, files):
         self.pids, self.files, self.calls = pids, files, []
 
     def __call__(self, name, *argv, check=True, input_text=None):
         self.calls.append((name, argv))
-        if argv[:4] == ("systemctl", "show", "-p", "MainPID"):
-            pid = self.pids.get((name, argv[-1]))
-            if pid is None:
-                return subprocess.CompletedProcess(argv, 1, "", f"Failed to connect to bus in {name}\n")
-            return subprocess.CompletedProcess(argv, 0, f"{pid}\n", "")
-        if argv[0] == "sha256sum":
-            digest = self.files.get((name, argv[1]))
-            if digest is None:
-                return subprocess.CompletedProcess(argv, 1, "", f"sha256sum: {argv[1]}: No such file or directory\n")
-            return subprocess.CompletedProcess(argv, 0, f"{digest}  {argv[1]}\n", "")
+        if argv[:3] == ("sh", "-c", fleet.INSPECT):
+            unit, staged, agent, _ = argv[-4:]
+            pid = self.pids.get((name, unit), "")
+            values = ["v1", self.files.get((name, agent), ""), self.files.get((name, staged), ""),
+                      pid, self.files.get((name, f"/proc/{pid}/exe"), "")]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(values) + "\n", "")
         if argv[0] == "systemctl" and argv[1] == "restart":
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected guest call in {name}: {argv}")
@@ -532,6 +545,8 @@ def healthy_guests():
              ("gateway", "/opt/orbit-agent/current/bin/orbit-agent"): AGENT_BIN,
              ("gateway", "/proc/101/exe"): GW_BIN, ("app-dev", "/proc/202/exe"): AGENT_BIN,
              ("app-prod", "/proc/303/exe"): AGENT_BIN}
+    for name in ("app-dev", "app-prod"):
+        files[(name, "/opt/orbit-agent/current/bin/orbit-agent")] = AGENT_BIN
     return pids, files
 
 
@@ -551,6 +566,60 @@ class AttestTest(unittest.TestCase):
     def by_guest(self, evidence):
         return {p["guest"]: p for p in evidence["processes"]}
 
+    def test_follow_fast_window_and_deadline(self):
+        waits = []
+        response = (200, {"data": {"status": "running", "poll_after_seconds": 2}})
+        with (patch.object(fleet, "api", return_value=response),
+              patch.object(fleet.time, "monotonic", side_effect=lambda: sum(waits)),
+              patch.object(fleet.time, "sleep", side_effect=waits.append),
+              self.assertRaisesRegex(SystemExit, "still running")):
+            fleet.follow("op", 12.5, "test")
+        self.assertEqual(waits, [0.25] * 40 + [2, 0.5])
+
+    def test_guest_reads_overlap(self):
+        barrier = threading.Barrier(3)
+        guests = FakeGuests(*healthy_guests())
+
+        def concurrent(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return guests(*args, **kwargs)
+
+        fleet.guest = concurrent
+        self.assertEqual(fleet.attest()[0], 0)
+        self.assertEqual(len(guests.calls), 3)
+
+    def test_inspection_hashes_live_exe_only_when_needed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "sleep"
+            shutil.copy("/bin/sleep", binary)
+            with subprocess.Popen([binary, "30"]) as process:
+                try:
+                    exe = f"/proc/{process.pid}/exe"
+                    def inspect(extra=""):
+                        script = (f"systemctl() {{ echo {process.pid}; }}\n"
+                                  'sha256sum() { echo "$1" >&2; command sha256sum "$1"; }\n'
+                                  + extra + fleet.INSPECT)
+                        result = subprocess.run(["sh", "-c", script, "inspect", "unit", binary, binary, binary],
+                                                capture_output=True, text=True, check=True)
+                        return result.stdout.splitlines(), result.stderr.splitlines()
+
+                    fields, hashes = inspect()
+                    self.assertEqual(hashes, ["/proc/self/fd/3"])
+                    self.assertEqual(fields[4], fleet.sha256(binary.read_bytes()))
+                    self.assertEqual(inspect("stat() { return 1; }\n")[1], ["/proc/self/fd/3", exe])
+                    binary.unlink()
+                    binary.write_bytes(b"replacement")
+                    replaced, hashes = inspect()
+                    self.assertEqual(hashes, ["/proc/self/fd/3", exe])
+                    self.assertNotEqual(replaced[2], replaced[4])
+                    self.assertEqual(replaced[4], fields[4])
+                    binary.unlink()
+                    missing, _ = inspect()
+                    self.assertEqual(missing[2], "")
+                    self.assertEqual(missing[4], fields[4])
+                finally:
+                    process.terminate()
+
     def test_every_process_running_its_staged_binary_passes(self):
         code, evidence = self.run_attest(*healthy_guests())
         self.assertEqual(code, 0)
@@ -562,13 +631,11 @@ class AttestTest(unittest.TestCase):
         self.assertEqual(procs["app-dev"]["role"], "technician")
         self.assertEqual(procs["app-dev"]["pid"], 202)
         self.assertEqual({p["status"] for p in evidence["processes"]}, {"ok"})
-        hashed = [argv[1] for _n, argv in fleet.guest.calls if argv[0] == "sha256sum"]
-        self.assertIn("/proc/101/exe", hashed)
-        self.assertIn("/proc/303/exe", hashed)
+        self.assertCountEqual([n for n, _ in fleet.guest.calls], ["gateway", "app-dev", "app-prod"])
 
     def test_stale_technician_despite_matching_symlink_fails(self):
         pids, files = healthy_guests()
-        # app-prod's `current` points at the right build (agent_of would match), but the process still runs the old one.
+        # app-prod's `current` points at the right build, but the process still runs the old one.
         files[("app-prod", "/opt/orbit-agent/current/bin/orbit-agent")] = AGENT_BIN
         files[("app-prod", "/proc/303/exe")] = STALE_BIN
         code, evidence = self.run_attest(pids, files)
@@ -603,8 +670,6 @@ class AttestTest(unittest.TestCase):
         self.assertEqual(proc["pid"], 0)
         self.assertIsNone(proc["running_sha256"])
         self.assertIn("MainPID 0", proc["problem"])
-        hashed = [argv[1] for n, argv in fleet.guest.calls if n == "app-dev" and argv[0] == "sha256sum"]
-        self.assertEqual(hashed, [], "MainPID 0 must not hash /proc/0/exe")
         self.assertIn("infrastructure failure", "\n".join(fleet.attest_lines(evidence)))
 
     def test_unobservable_wins_over_stale(self):
@@ -649,57 +714,47 @@ class AttestTest(unittest.TestCase):
     def test_check_fails_on_a_stale_running_agent_with_a_matching_symlink(self):
         pids, files = healthy_guests()
         files[("app-dev", "/proc/202/exe")] = STALE_BIN
-        saved = (fleet.wait_online, fleet.agent_of)
+        saved = (fleet.wait_online)
         fleet.wait_online = lambda name, _b: {"name": name, "online": True,
                                               "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
-        fleet.agent_of = lambda _n: ("v1", AGENT_BIN)
         fleet.guest = FakeGuests(pids, files)
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
                 rc = fleet.check()
         finally:
-            fleet.wait_online, fleet.agent_of = saved
+            fleet.wait_online = saved
         self.assertEqual(rc, 1)
         self.assertIn("ok    app-dev", out.getvalue())
         self.assertIn("FAIL  app-dev   orbit-agent.service", out.getvalue())
 
     def test_check_fails_when_the_staged_agent_differs_from_the_gateways(self):
-        saved = (fleet.wait_online, fleet.agent_of, fleet.attest)
+        saved = fleet.wait_online
         fleet.wait_online = lambda name, _b: {"name": name, "online": True,
                                               "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
-        fleet.agent_of = lambda n: ("v2", AGENT_BIN) if n == "gateway" else ("v1", STALE_BIN)
-        fleet.attest = lambda nodes=None: (0, {"ok": True, "failure": None, "processes": []})
+        pids, files = healthy_guests()
+        files[("app-dev", "/opt/orbit-agent/current/bin/orbit-agent")] = STALE_BIN
+        fleet.guest = FakeGuests(pids, files)
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
                 rc = fleet.check()
         finally:
-            fleet.wait_online, fleet.agent_of, fleet.attest = saved
+            fleet.wait_online = saved
         self.assertEqual(rc, 1)
         self.assertIn("FAIL  app-dev", out.getvalue())
 
     def test_agent_current_restarts_a_stale_running_agent_when_current_matches(self):
         pids, files = healthy_guests()
         files[("app-dev", "/proc/202/exe")] = STALE_BIN
-        saved = fleet.agent_of
-        fleet.agent_of = lambda _n: ("v1", AGENT_BIN)
         fleet.guest = FakeGuests(pids, files)
-        try:
-            changed = fleet.agent_current("app-dev", ("v1", AGENT_BIN))
-        finally:
-            fleet.agent_of = saved
+        changed = fleet.agent_current("app-dev", ("v1", AGENT_BIN), fleet.inspect_guest("app-dev"))
         self.assertTrue(changed)
         self.assertIn(("app-dev", ("systemctl", "restart", "orbit-agent.service")), fleet.guest.calls)
 
     def test_agent_current_leaves_a_matching_running_agent_alone(self):
-        saved = fleet.agent_of
-        fleet.agent_of = lambda _n: ("v1", AGENT_BIN)
         fleet.guest = FakeGuests(*healthy_guests())
-        try:
-            changed = fleet.agent_current("app-dev", ("v1", AGENT_BIN))
-        finally:
-            fleet.agent_of = saved
+        changed = fleet.agent_current("app-dev", ("v1", AGENT_BIN), fleet.inspect_guest("app-dev"))
         self.assertFalse(changed)
         self.assertFalse([c for c in fleet.guest.calls if c[1][:2] == ("systemctl", "restart")])
 

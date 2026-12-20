@@ -78,9 +78,7 @@ const HEALTH_WAIT: Duration = Duration::from_secs(175);
 /// How often, and how many times, a node is read again after its agent switched (it reports every 5 s).
 const SWITCH_PAUSE: Duration = Duration::from_millis(250);
 const SWITCH_READS: u32 = 240;
-/// How often, and how many times, a guest that is still starting its units is read again before it is judged.
-const READY_PAUSE: Duration = Duration::from_secs(1);
-const READY_READS: u32 = 90;
+const READY_WAIT: Duration = Duration::from_secs(90);
 
 /// Where the container records the runtime and agent its fleet last converged with.
 pub fn marker(prefix: &str) -> String {
@@ -397,23 +395,41 @@ fn running_agent(sh: &mut impl Inside, node: &str) -> Option<String> {
     node_agent(sh, node).running
 }
 
-/// Reads `read` again, a second apart, while `starting` says the guest is still bringing its units up, within
-/// [`READY_READS`] and the phase's budget; a ready guest is read once, with no pause. Answers the last read, which the
-/// caller judges as it is: a unit that never came up counts as not running.
+#[derive(Default)]
+struct SettleStats {
+    retries: u32,
+    sleep: Duration,
+}
+
+fn startup_waits() -> impl Iterator<Item = Duration> {
+    let mut remaining = READY_WAIT;
+    let mut pause = Duration::from_millis(100);
+    std::iter::from_fn(move || {
+        let wait = pause.min(remaining);
+        remaining -= wait;
+        pause = (pause * 2).min(Duration::from_millis(500));
+        (!wait.is_zero()).then_some(wait)
+    })
+}
+
+/// Return the last observation once startup ends or the sleep budget runs out.
 fn settled<S: Inside, T>(
     sh: &mut S,
     budget: &Budget,
     check: &str,
+    stats: &mut SettleStats,
     mut read: impl FnMut(&mut S) -> T,
     starting: impl Fn(&T) -> bool,
 ) -> Result<T, ActionError> {
     let mut last = read(sh);
-    for _ in 1..READY_READS {
+    for wait in startup_waits() {
         if !starting(&last) {
             break;
         }
         budget.secs(sh, 0, check)?;
-        sh.pause(READY_PAUSE);
+        sh.pause(wait);
+        stats.retries += 1;
+        stats.sleep += wait;
         last = read(sh);
     }
     Ok(last)
@@ -447,8 +463,8 @@ fn api_get(sh: &mut impl Inside, fleet: &NestedFleet, path: &str) -> Result<Valu
     serde_json::from_str(&out).map_err(|e| format!("GET {path}: {e}"))
 }
 
-/// Why a node is not proved, or none: online, every role active, health `healthy`, the Gateway's agent.
-fn node_problem(node: &Value, agent_matches: bool) -> Option<String> {
+/// Why a node is not proved, or none: online, every role active, health `healthy`.
+fn node_problem(node: &Value) -> Option<String> {
     let data = &node["data"];
     if data["online"] != true {
         return Some("offline".into());
@@ -472,7 +488,18 @@ fn node_problem(node: &Value, agent_matches: bool) -> Option<String> {
     if data["health"] != "healthy" {
         return Some(format!("health {}", data["health"]));
     }
-    (!agent_matches).then(|| "runs another agent than the Gateway's".into())
+    None
+}
+
+fn proof_waits() -> impl Iterator<Item = Duration> {
+    let fast = Duration::from_secs(10);
+    [Duration::from_millis(250); 2]
+        .into_iter()
+        .chain([Duration::from_millis(500); 19])
+        .chain(ProbeBackoff {
+            pause: Duration::from_secs(1),
+            remaining: HEALTH_WAIT - fast,
+        })
 }
 
 struct ProbeBackoff {
@@ -723,6 +750,7 @@ pub fn converge(
         sh,
         &budget,
         "runtime",
+        &mut SettleStats::default(),
         |sh| identity(sh, fleet),
         runtime::Identity::starting,
     )?;
@@ -761,6 +789,7 @@ pub fn converge(
             sh,
             &budget,
             "runtime",
+            &mut SettleStats::default(),
             |sh| identity(sh, fleet),
             runtime::Identity::starting,
         )?;
@@ -803,6 +832,7 @@ pub fn converge(
             format_args!("the inner Gateway has no {AGENT_BINARY}"),
         )
     })?;
+    let mut agent_stats = SettleStats::default();
     let mut behind = Vec::new();
     for node in &fleet.nodes {
         // As for the Gateway: a node just started runs its agent a moment after Incus reports it Running.
@@ -810,6 +840,7 @@ pub fn converge(
             sh,
             &budget,
             "agent",
+            &mut agent_stats,
             |sh| node_agent(sh, node),
             NodeAgent::starting,
         )?
@@ -849,15 +880,17 @@ pub fn converge(
 
     let converge_ms = lap(sh.now());
     // 6. Proof, read until every node reported after the converge, within a bound.
-    let mut waits = ProbeBackoff::new(HEALTH_WAIT);
+    let mut waits = proof_waits();
+    let mut proof_rounds = 0;
+    let mut proof_sleep = Duration::ZERO;
     let mut problems = Vec::new();
     loop {
+        proof_rounds += 1;
         problems.clear();
         for node in &fleet.nodes {
-            let agent_matches = running_agent(sh, node).as_deref() == Some(wanted.as_str());
             match api_get(sh, fleet, &format!("/nodes/{node}")) {
                 Ok(state) => {
-                    if let Some(p) = node_problem(&state, agent_matches) {
+                    if let Some(p) = node_problem(&state) {
                         problems.push(format!("{node}: {p}"));
                     }
                 }
@@ -865,12 +898,23 @@ pub fn converge(
             }
         }
         if problems.is_empty() {
-            break;
+            for node in &fleet.nodes {
+                if running_agent(sh, node).as_deref() != Some(wanted.as_str()) {
+                    problems.push(format!("{node}: runs another agent than the Gateway's"));
+                }
+            }
+            if problems.is_empty() {
+                match gateway_ready(sh, fleet) {
+                    Ok(()) => break,
+                    Err(e) => problems.push(format!("gateway: {e}")),
+                }
+            }
         }
         let Some(wait) = waits.next() else {
             return Err(unhealthy("nodes", problems.join("; ")));
         };
         budget.secs(sh, 0, "nodes")?;
+        proof_sleep += wait;
         sh.pause(wait);
     }
     // The record names what was proved: the identity read now, which must still be the one the step settled on.
@@ -911,9 +955,13 @@ pub fn converge(
         runtime_ms,
         gateway_ready_ms,
         agents_ms,
+        agent_settle_retries = agent_stats.retries,
+        agent_settle_sleep_ms = agent_stats.sleep.as_millis(),
         join_ms,
         converge_ms,
         proof_ms,
+        proof_rounds,
+        proof_sleep_ms = proof_sleep.as_millis(),
         record_ms = lap(sh.now()),
         kept = rt.kept,
         published = rt.published,
@@ -1207,6 +1255,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         stuck: Vec<String>,
         /// The inner Gateway's NATS stays down.
         nats_down: bool,
+        stale_once_at_proof: bool,
         /// Guests the inner Incus holds no such guest for, guests in another state, and an inventory it cannot answer.
         absent: Vec<String>,
         odd: Vec<(String, &'static str)>,
@@ -1387,6 +1436,13 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 ["sh", "-c", RUNNING_AGENT] => {
                     if self.boots(guest) {
                         return Ok("system starting\nstate inactive\n".into());
+                    }
+                    if self.stale_once_at_proof
+                        && guest == "app-prod"
+                        && self.ran.iter().any(|r| r.ends_with("/nodes/app-prod"))
+                    {
+                        self.stale_once_at_proof = false;
+                        return Ok(format!("system running\nstate active\nrunning {OLD}\n"));
                     }
                     let digest = self.node_agents[guest].clone();
                     Ok(format!("system running\nstate active\nrunning {digest}\n"))
@@ -1716,6 +1772,63 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     #[test]
+    fn settled_reads_through_the_full_startup_budget() {
+        let mut sh = recorded();
+        let budget = Budget(sh.now() + Duration::from_secs(PHASE_SECONDS));
+        let mut stats = SettleStats::default();
+        let last = settled(
+            &mut sh,
+            &budget,
+            "agent",
+            &mut stats,
+            |sh| sh.clock,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(last, Duration::from_secs(90));
+        assert_eq!(stats.sleep, last);
+        assert_eq!(stats.retries, 182);
+    }
+
+    #[test]
+    fn startup_and_proof_preserve_sleep_budgets() {
+        let startup: Vec<_> = startup_waits().collect();
+        assert_eq!(
+            startup[..4],
+            [100, 200, 400, 500].map(Duration::from_millis)
+        );
+        assert!(startup.iter().all(|w| *w <= Duration::from_millis(500)));
+        assert_eq!(startup.iter().sum::<Duration>(), Duration::from_secs(90));
+        let proof: Vec<_> = proof_waits().collect();
+        assert_eq!(proof[..2], [Duration::from_millis(250); 2]);
+        assert_eq!(proof[2..21], [Duration::from_millis(500); 19]);
+        assert_eq!(proof[21..25], [1, 2, 4, 5].map(Duration::from_secs));
+        assert_eq!(proof.iter().sum::<Duration>(), Duration::from_secs(175));
+    }
+
+    #[test]
+    fn proof_rechecks_every_binary_after_a_healthy_round_has_a_stale_agent() {
+        let mut sh = recorded();
+        sh.stale_once_at_proof = true;
+        converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        assert_eq!(sh.pauses, 1);
+        let mut proof = sh.ran.iter().skip_while(|r| !r.ends_with("/nodes/app-dev"));
+        for _ in 0..2 {
+            for node in ["app-dev", "app-prod"] {
+                assert!(proof.next().unwrap().ends_with(&format!("/nodes/{node}")));
+            }
+            for node in ["app-dev", "app-prod"] {
+                assert_eq!(
+                    proof.next().unwrap(),
+                    &format!("{node}: sh -c {RUNNING_AGENT}")
+                );
+            }
+        }
+        assert!(proof.next().unwrap().ends_with("/gateway/status"));
+        assert!(proof.next().unwrap().ends_with(runtime::IDENTITY));
+    }
+
+    #[test]
     fn probe_backoff_caps_and_clamps_to_each_sleep_budget() {
         assert_eq!(ProbeBackoff::new(Duration::ZERO).next(), None);
         for seconds in [60, 175] {
@@ -1764,13 +1877,19 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             r#"instance.nested_fleet_unhealthy: nodes: app-dev: health "drifted""#
         );
         assert_eq!(sh.clock, Duration::from_secs(175));
-        assert_eq!(sh.pauses, 39);
+        assert_eq!(sh.pauses, 56);
+        assert!(
+            !sh.ran
+                .iter()
+                .skip_while(|r| !r.ends_with("/nodes/app-dev"))
+                .any(|r| r.ends_with(RUNNING_AGENT))
+        );
         assert_eq!(
             sh.ran
                 .iter()
                 .filter(|r| r.ends_with("/nodes/app-dev"))
                 .count(),
-            40
+            57
         );
     }
 
@@ -2090,7 +2209,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             || r.contains("A=/opt/orbit-agent")));
         assert_eq!(
             sh.pauses, 9,
-            "three 1 s reads for each of the three guests, no fixed wait"
+            "three retries for each of the three guests, no fixed wait"
         );
         assert_eq!(proved(&sh).commit, C1);
     }
@@ -2768,20 +2887,19 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     fn node_problems_name_offline_roles_health_and_agent() {
         let node = |online: bool, status: &str, health: &str| json!({"data": {"online": online, "health": health, "roles": [{"role": "app-dev", "status": status}]}});
         assert_eq!(
-            node_problem(&node(false, "active", "healthy"), true).unwrap(),
+            node_problem(&node(false, "active", "healthy")).unwrap(),
             "offline"
         );
         assert_eq!(
-            node_problem(&node(true, "failed", "healthy"), true).unwrap(),
+            node_problem(&node(true, "failed", "healthy")).unwrap(),
             "roles app-dev=failed"
         );
         assert!(
-            node_problem(&node(true, "active", "unverified"), true)
+            node_problem(&node(true, "active", "unverified"))
                 .unwrap()
                 .contains("unverified")
         );
-        assert!(node_problem(&node(true, "active", "healthy"), false).is_some());
-        assert!(node_problem(&node(true, "active", "healthy"), true).is_none());
+        assert!(node_problem(&node(true, "active", "healthy")).is_none());
         assert_eq!(version_commit("built=x\ncommit=abc\n"), Some("abc"));
     }
 }
