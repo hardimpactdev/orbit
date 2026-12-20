@@ -125,13 +125,18 @@ impl MacContext {
         }
     }
 
-    /// The sealed VM templates VMPal holds; none when VMPal is missing or its list cannot be read.
+    /// The sealed VM templates VMPal holds; none when VMPal is missing, its list cannot be read within its short limit,
+    /// or the agent shuts down.
     fn vm_templates(&self) -> Vec<String> {
+        if !vmpal::installed() {
+            tracing::debug!("VMPal is not installed; the node state lists no VM templates");
+            return Vec::new();
+        }
         vmpal_run_as(self.primary_user.as_deref())
             .map_err(|err| err.message().to_owned())
-            .and_then(vmpal::vm_templates)
+            .and_then(|run_as| vmpal::vm_templates(run_as, host::shutdown_flag()))
             .unwrap_or_else(|err| {
-                tracing::debug!(%err, "could not list the VMPal templates for node state");
+                tracing::warn!(%err, "could not list the VMPal templates for node state");
                 Vec::new()
             })
     }
@@ -1038,14 +1043,25 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationTok
 }
 
 /// Deletes the converge clones an earlier agent process left behind. A failure, or a Mac without VMPal, only logs.
-pub async fn sweep_converge_orphans(ctx: &Arc<MacContext>) {
+/// Shutdown kills the running VMPal command and returns once it is gone.
+pub async fn sweep_converge_orphans(ctx: &Arc<MacContext>, shutdown: &CancellationToken) {
     let user = ctx.primary_user.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let mut sweep = tokio::task::spawn_blocking(move || {
         vmpal_run_as(user.as_deref())
             .map_err(|err| err.message().to_owned())
-            .and_then(vmpal::sweep_converge_orphans)
-    })
-    .await;
+            .and_then(|run_as| vmpal::sweep_converge_orphans(run_as, flag))
+    });
+    let outcome = tokio::select! {
+        result = &mut sweep => result,
+        () = shutdown.cancelled() => {
+            // Dropping the blocking task would leave the CLI running until its two-minute timeout.
+            cancel.store(true, Ordering::Release);
+            let _ = sweep.await;
+            return;
+        }
+    };
     match outcome {
         Ok(Ok(removed)) if removed.is_empty() => {}
         Ok(Ok(removed)) => tracing::info!(?removed, "removed leftover converge clones"),

@@ -241,6 +241,11 @@ pub fn cancel_running_commands() {
     SHUTDOWN_CANCEL.store(true, Ordering::Release);
 }
 
+/// The process-wide shutdown flag, for bounded commands run outside this module.
+pub(crate) fn shutdown_flag() -> Arc<AtomicBool> {
+    Arc::clone(&SHUTDOWN_CANCEL)
+}
+
 fn format_timeout_error(limit: Duration) -> String {
     if limit >= Duration::from_secs(1) {
         format!("timed out after {}s", limit.as_secs())

@@ -157,15 +157,36 @@ pub(crate) fn clone_instances(
 }
 
 /// Deletes the converge work and verify clones an earlier agent process left behind, at agent startup. Task clones,
-/// templates and user VMs stay. Holds the VM operation lock, so no create or destroy runs meanwhile.
-pub(crate) fn sweep_converge_orphans(run_as: Option<u32>) -> Result<Vec<String>, String> {
+/// templates and user VMs stay. Holds the VM operation lock, so no create or destroy runs meanwhile. Setting `cancel`
+/// kills the running VMPal command and fails the rest at once.
+pub(crate) fn sweep_converge_orphans(
+    run_as: Option<u32>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<String>, String> {
     let _exclusive = exclusive();
-    lifecycle::sweep_converge_orphans(&SystemHost::new(run_as))
+    lifecycle::sweep_converge_orphans(&SystemHost::with_cancel(run_as, Some(cancel)))
 }
 
+/// How long the node state waits for VMPal's list of templates: well inside the state's freshness window and the
+/// `node.doctor` deadline.
+const TEMPLATE_LIST_LIMIT: Duration = Duration::from_secs(5);
+
 /// The sealed templates this Mac holds, for its node state. A read-only list, so it does not wait for a running create.
-pub(crate) fn vm_templates(run_as: Option<u32>) -> Result<Vec<String>, String> {
-    lifecycle::vm_templates(&SystemHost::new(run_as))
+/// The list is killed after [`TEMPLATE_LIST_LIMIT`] or once `cancel` is set.
+pub(crate) fn vm_templates(
+    run_as: Option<u32>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<String>, String> {
+    lifecycle::vm_templates(&template_host(run_as, cancel))
+}
+
+/// Whether this Mac has the VMPal CLI.
+pub(crate) fn installed() -> bool {
+    Path::new(cli::VMPAL_CLI).is_file()
+}
+
+fn template_host(run_as: Option<u32>, cancel: Arc<AtomicBool>) -> SystemHost {
+    SystemHost::with_cancel(run_as, Some(cancel)).capped(TEMPLATE_LIST_LIMIT)
 }
 
 /// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
@@ -1291,5 +1312,25 @@ mod tests {
         );
         assert!(refused(at));
         assert!(routes.instances().is_empty());
+    }
+
+    #[test]
+    fn template_discovery_is_capped_short_and_cancellable() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            template_host(None, Arc::clone(&cancel)).limit(&VmpalCommand::List),
+            TEMPLATE_LIST_LIMIT
+        );
+        assert!(TEMPLATE_LIST_LIMIT <= Duration::from_secs(5));
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(vm_templates(None, cancel).unwrap_err(), "cancelled");
+    }
+
+    #[test]
+    fn a_cancelled_sweep_runs_nothing_and_returns_at_once() {
+        let started = Instant::now();
+        let error = sweep_converge_orphans(None, Arc::new(AtomicBool::new(true))).unwrap_err();
+        assert_eq!(error, "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
