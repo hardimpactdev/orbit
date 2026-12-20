@@ -14,6 +14,8 @@ mod cdp;
 mod context_menu;
 mod download;
 mod frame;
+#[cfg(target_os = "macos")]
+pub mod ipc;
 mod load_error;
 #[cfg(target_os = "macos")]
 mod mac;

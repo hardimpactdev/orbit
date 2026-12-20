@@ -1,0 +1,19 @@
+[package]
+name = "conn-web-proto"
+description = "Desktop-private wire protocol between Commander (conn-app) and the persistent CEF host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true
