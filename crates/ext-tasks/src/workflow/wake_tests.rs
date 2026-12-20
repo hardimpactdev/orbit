@@ -1284,6 +1284,18 @@ impl Host for Fake {
     fn publish_live(&self, _event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn purge_archived_annotations<'a>(
+        &'a self,
+        task_ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        // The Fake keeps no annotations.
+        Box::pin(async { Ok(()) })
+    }
+
+    fn drain_annotation_purge(&self) -> BoxFuture<'_, HostResult<usize>> {
+        Box::pin(async { Ok(0) })
+    }
 }
 
 /// The merge queue as Factory runs it for a published task.

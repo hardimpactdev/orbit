@@ -47,6 +47,9 @@ fn row(r: &Row) -> Result<Asset> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
     Owned,
+    /// `owner` owns it, but it is bound to an archived Task (a parent or a subtask): its screenshot is purged and
+    /// none is taken again.
+    Archived,
     /// `owner` removed it: a tombstone holds its identity.
     Removed,
     /// No such annotation, or another thread owns it (or removed it).
@@ -55,15 +58,19 @@ pub enum Standing {
 
 /// Where annotation `id` stands for `owner`.
 pub async fn standing(id: i64, owner: &Owner) -> Result<Standing> {
-    let live: Option<i64> = sql("SELECT 1 FROM annotations
+    let live: Option<Option<i64>> = sql("SELECT task_id FROM annotations
          WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3")?
     .bind(id)
     .bind(&owner.environment_id)
     .bind(&owner.thread_id)
     .scalar()
     .await?;
-    if live.is_some() {
-        return Ok(Standing::Owned);
+    if let Some(task_id) = live {
+        return Ok(if super::annotations::task_archived(task_id).await? {
+            Standing::Archived
+        } else {
+            Standing::Owned
+        });
     }
     let removed: Option<i64> = sql("SELECT 1 FROM annotation_tombstones
          WHERE annotation_id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3")?

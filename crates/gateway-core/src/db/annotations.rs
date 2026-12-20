@@ -17,6 +17,12 @@
 //! A key's receipt names the capture, never a stored response, so a replay reads the row as it is now, through the
 //! caller's visibility.
 //!
+//! An explicit task archive ends the raw capture context of every annotation bound to the Task or one of its subtasks
+//! ([`purge_archived`]): it records their IDs in `archived_annotation_tasks`, empties each payload to `{}` and queues
+//! each screenshot file in `annotation_purge_files` for the store to unlink after the commit. The comment, summary,
+//! status, identity and request receipts stay. From then on every write that names an archived Task, as the row's
+//! binding or as a reassignment's new one, is refused as archived.
+//!
 //! The display binding's `attempt_id` names a Tasks conversation row (`task_agent_conversations`) that this crate does
 //! not own. Each write and read asks [`Attempts`] whether it still exists; a missing row is no binding.
 
@@ -155,6 +161,32 @@ impl Attempts for NoTasks {
     async fn exists(&self, _task_id: Option<i64>, _attempt_id: i64) -> Result<bool> {
         Ok(false)
     }
+}
+
+/// Whether an explicit task archive ended `task_id` (a parent or a subtask). No Task is never archived.
+pub async fn task_archived(task_id: Option<i64>) -> Result<bool> {
+    let Some(task_id) = task_id else {
+        return Ok(false);
+    };
+    let archived: Option<i64> = sql("SELECT 1 FROM archived_annotation_tasks WHERE task_id = ?1")?
+        .bind(task_id)
+        .scalar()
+        .await?;
+    Ok(archived.is_some())
+}
+
+/// Whether `owner`'s annotation `id` is bound to an archived Task. A row `owner` does not own answers `false`, so the
+/// caller's own visibility check answers for it.
+async fn bound_to_archived(id: i64, owner: &Owner) -> Result<bool> {
+    let task_id: Option<Option<i64>> = sql(
+        "SELECT task_id FROM annotations WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3",
+    )?
+    .bind(id)
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .scalar()
+    .await?;
+    task_archived(task_id.flatten()).await
 }
 
 /// The binding with its attempt dropped when the attempt's row is gone.
@@ -307,6 +339,8 @@ pub enum Intake {
     KeyConflict,
     /// The capture ID was used before for other content.
     CaptureConflict,
+    /// The binding names an archived Task.
+    Archived,
 }
 
 /// Where a known capture stands, as the asking owner may learn it.
@@ -382,6 +416,9 @@ pub async fn intake(
     let capture_print = capture_fingerprint(&new.capture);
     let request_print = request_fingerprint(new);
     super::transaction(async |_| {
+        if task_archived(new.binding.task_id).await? {
+            return Ok(Intake::Archived);
+        }
         if let Some(key) = key {
             let stored: Option<String> =
                 sql("SELECT fingerprint FROM annotation_requests WHERE caller = ?1 AND key = ?2")?
@@ -507,6 +544,8 @@ pub enum Transition {
     Conflict(Status),
     /// Another thread holds the claim. Its holder is not named.
     NotHolder,
+    /// The annotation is bound to an archived Task.
+    Archived,
 }
 
 /// Why a visible annotation refused a change: its status, or another claimant.
@@ -540,6 +579,9 @@ pub async fn claim(
     now: DateTime<Utc>,
 ) -> Result<Transition> {
     super::transaction(async |_| {
+        if bound_to_archived(id, owner).await? {
+            return Ok(Transition::Archived);
+        }
         let claimed = sql(
             "UPDATE annotations SET status = 'in_progress', claimant_thread_id = ?4, claimed_at = ?5,
                  completed_at = NULL, summary = CASE WHEN question = 1 THEN NULL ELSE summary END, question = 0,
@@ -578,6 +620,9 @@ pub async fn release(
     now: DateTime<Utc>,
 ) -> Result<Transition> {
     super::transaction(async |_| {
+        if bound_to_archived(id, owner).await? {
+            return Ok(Transition::Archived);
+        }
         let released = sql(
             "UPDATE annotations SET status = 'todo', claimant_thread_id = NULL, claimed_at = NULL,
                  revision = revision + 1, updated_at = ?5
@@ -614,6 +659,9 @@ pub async fn complete(
     now: DateTime<Utc>,
 ) -> Result<Transition> {
     super::transaction(async |_| {
+        if bound_to_archived(id, owner).await? {
+            return Ok(Transition::Archived);
+        }
         let completed = sql(
             "UPDATE annotations SET status = 'done', claimant_thread_id = NULL, completed_at = ?5,
                  summary = ?6, question = 0, revision = revision + 1, updated_at = ?5
@@ -650,6 +698,8 @@ pub enum Reassign {
     NotFound,
     /// The annotation changed since `expected_revision`; it is answered as the old owner sees it now.
     Stale(Annotation),
+    /// The annotation is bound to an archived Task, or the new binding names one.
+    Archived,
 }
 
 /// Moves `id` from `from` to `to` with a new display binding, if it is still at `expected_revision`. Its capture
@@ -665,6 +715,9 @@ pub async fn reassign(
     now: DateTime<Utc>,
 ) -> Result<Reassign> {
     super::transaction(async |_| {
+        if task_archived(binding.task_id).await? || bound_to_archived(id, from).await? {
+            return Ok(Reassign::Archived);
+        }
         let binding = checked(binding, attempts).await?;
         let moved = sql(
             "UPDATE annotations SET owner_environment_id = ?5, owner_thread_id = ?6, task_id = ?7, attempt_id = ?8,
@@ -713,7 +766,8 @@ pub enum Removal {
 }
 
 /// Removes `id` from `owner`'s annotations and keeps a tombstone of its capture, in one transaction. Its number is
-/// never used again, and the same capture is never accepted again.
+/// never used again, and the same capture is never accepted again. Its screenshot row goes with it, and the file is
+/// queued in `annotation_purge_files`: drain the store after the commit.
 pub async fn remove(id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<Removal> {
     super::transaction(async |_| {
         let tombstoned = sql(
@@ -736,6 +790,12 @@ pub async fn remove(id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<Remova
                     .scalar()
                     .await?
                     .ok_or_else(|| laravel::Error::msg("inserted tombstone missing"))?;
+            sql("INSERT OR IGNORE INTO annotation_purge_files (storage_key, created_at)
+                 SELECT storage_key, ?2 FROM annotation_assets WHERE annotation_id = ?1")?
+            .bind(id)
+            .bind(ts(now))
+            .statement()
+            .await?;
             sql("DELETE FROM annotations WHERE id = ?1")?
                 .bind(id)
                 .delete()
@@ -755,6 +815,73 @@ pub async fn remove(id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<Remova
         } else {
             Removal::NotFound
         })
+    })
+    .await
+}
+
+/// What a task archive purge changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Purge {
+    /// Annotations whose payload was emptied or whose screenshot was dropped.
+    pub annotations: usize,
+    /// Screenshot files queued for the store to unlink.
+    pub files: usize,
+}
+
+/// Ends the raw capture context of every annotation bound to one of `task_ids`, the archived parent and each of its
+/// subtasks, in one transaction (a savepoint inside the caller's): records each ID as archived, empties each payload
+/// to `{}`, queues each screenshot's file in `annotation_purge_files` and deletes its row. The comment, summary,
+/// status, identity, binding and request receipts stay. Repeating it changes nothing more. Never touches a file: drain
+/// the store once the caller's transaction commits.
+pub async fn purge_archived(task_ids: &[i64], now: DateTime<Utc>) -> Result<Purge> {
+    super::transaction(async |_| {
+        let mut purge = Purge::default();
+        let mut touched = Vec::new();
+        for &task_id in task_ids {
+            sql("INSERT OR IGNORE INTO archived_annotation_tasks (task_id, archived_at) VALUES (?1, ?2)")?
+                .bind(task_id)
+                .bind(ts(now))
+                .statement()
+                .await?;
+            touched.extend(
+                sql("SELECT id, project_id, owner_environment_id, owner_thread_id FROM annotations
+                     WHERE task_id = ?1
+                       AND (payload <> '{}' OR id IN (SELECT annotation_id FROM annotation_assets))")?
+                .bind(task_id)
+                .select()
+                .await?,
+            );
+            let queued = sql("INSERT OR IGNORE INTO annotation_purge_files (storage_key, created_at)
+                 SELECT a.storage_key, ?2 FROM annotation_assets a JOIN annotations n ON n.id = a.annotation_id
+                 WHERE n.task_id = ?1")?
+            .bind(task_id)
+            .bind(ts(now))
+            .update()
+            .await?;
+            purge.files += usize::try_from(queued).unwrap_or(0);
+            sql("DELETE FROM annotation_assets WHERE annotation_id IN (SELECT id FROM annotations WHERE task_id = ?1)")?
+                .bind(task_id)
+                .delete()
+                .await?;
+            sql("UPDATE annotations SET payload = '{}', revision = revision + 1, updated_at = ?2
+                 WHERE task_id = ?1 AND payload <> '{}'")?
+            .bind(task_id)
+            .bind(ts(now))
+            .update()
+            .await?;
+        }
+        for r in &touched {
+            let owner = Owner {
+                environment_id: r.try_get(2)?,
+                thread_id: r.try_get(3)?,
+            };
+            log_change(r.try_get(0)?, r.try_get(1)?, &owner, now).await?;
+        }
+        purge.annotations = touched.len();
+        if !touched.is_empty() {
+            crate::realtime::annotation_invalidated().await?;
+        }
+        Ok(purge)
     })
     .await
 }
@@ -1518,6 +1645,197 @@ mod tests {
         assert_eq!(last, Some(1));
         assert_eq!(count("annotation_requests").await, 0);
         assert_eq!(count("annotations").await, 2);
+    }
+
+    fn bound(project_id: i64, capture_id: &str, task_id: i64) -> NewAnnotation {
+        let mut request = new(project_id, capture_id, "Fix");
+        request.capture.payload = serde_json::from_str(
+            r#"{"origin":"https://shop.example.com","app_bundle_id":"com.example","panel_id":"p1","details":{"x":1}}"#,
+        )
+        .unwrap();
+        request.binding.task_id = Some(task_id);
+        request
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_archive_scrubs_parent_and_subtask_payloads_and_keeps_the_rest() {
+        let p = project("shop", "SHP").await;
+        let t1 = owner("t1");
+        // Task 10 is the parent, 11 its subtask, 12 another Task.
+        let parent = created(
+            intake(
+                &bound(p, "cap-1", 10),
+                Some(&key("k1")),
+                &NoTasks,
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        );
+        let subtask = created(
+            intake(&bound(p, "cap-2", 11), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        let other = created(
+            intake(&bound(p, "cap-3", 12), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        claim(parent.id, &t1, "w", &NoTasks, Utc::now())
+            .await
+            .unwrap();
+        complete(parent.id, &t1, "w", Some("Fixed it"), &NoTasks, Utc::now())
+            .await
+            .unwrap();
+        let before = change_log().await.unwrap().head;
+
+        let purge = purge_archived(&[10, 11], Utc::now()).await.unwrap();
+        assert_eq!(
+            purge,
+            Purge {
+                annotations: 2,
+                files: 0
+            }
+        );
+        // Both owners' views changed; the other Task's did not.
+        let mut touched = changed(&t1, before).await;
+        touched.sort_unstable();
+        assert_eq!(touched, [parent.id, subtask.id]);
+
+        let scrubbed = get(parent.id, &t1, &NoTasks).await.unwrap().unwrap();
+        assert!(scrubbed.payload.is_empty());
+        assert_eq!(scrubbed.comment, "Fix");
+        assert_eq!(scrubbed.summary.as_deref(), Some("Fixed it"));
+        assert_eq!(scrubbed.status, Status::Done);
+        assert_eq!(
+            (
+                scrubbed.number,
+                scrubbed.binding.task_id,
+                &scrubbed.capture_id
+            ),
+            (parent.number, Some(10), &parent.capture_id)
+        );
+        let stored: Option<String> = sql("SELECT payload FROM annotations WHERE id = ?1")
+            .unwrap()
+            .bind(subtask.id)
+            .scalar()
+            .await
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some("{}"));
+        assert_eq!(
+            get(other.id, &t1, &NoTasks).await.unwrap().unwrap().payload,
+            other.payload
+        );
+        assert_eq!(count("annotation_requests").await, 1);
+        assert!(task_archived(Some(11)).await.unwrap());
+        assert!(!task_archived(Some(12)).await.unwrap());
+        assert!(!task_archived(None).await.unwrap());
+
+        // Repeating the archive changes nothing more.
+        let head = change_log().await.unwrap().head;
+        assert_eq!(
+            purge_archived(&[10, 11, 11], Utc::now()).await.unwrap(),
+            Purge::default()
+        );
+        assert_eq!(change_log().await.unwrap().head, head);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn late_writes_naming_an_archived_parent_or_subtask_are_refused() {
+        let p = project("shop", "SHP").await;
+        let t1 = owner("t1");
+        let parent = created(
+            intake(&bound(p, "cap-1", 10), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        let subtask = created(
+            intake(&bound(p, "cap-2", 11), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        let free = created(
+            intake(&new(p, "cap-3", "Free"), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        claim(subtask.id, &t1, "w", &NoTasks, Utc::now())
+            .await
+            .unwrap();
+        purge_archived(&[10, 11], Utc::now()).await.unwrap();
+        let head = change_log().await.unwrap().head;
+
+        // Intake, even an identical retry of an earlier capture, is refused.
+        for request in [bound(p, "cap-4", 11), bound(p, "cap-1", 10)] {
+            assert_eq!(
+                intake(&request, Some(&key("late")), &NoTasks, Utc::now())
+                    .await
+                    .unwrap(),
+                Intake::Archived
+            );
+        }
+        for id in [parent.id, subtask.id] {
+            assert_eq!(
+                claim(id, &t1, "w", &NoTasks, Utc::now()).await.unwrap(),
+                Transition::Archived
+            );
+            assert_eq!(
+                release(id, &t1, "w", &NoTasks, Utc::now()).await.unwrap(),
+                Transition::Archived
+            );
+            assert_eq!(
+                complete(id, &t1, "w", None, &NoTasks, Utc::now())
+                    .await
+                    .unwrap(),
+                Transition::Archived
+            );
+            // Out of an archived Task, to no Task.
+            assert_eq!(
+                reassign(
+                    id,
+                    &t1,
+                    1,
+                    &owner("t2"),
+                    Binding::default(),
+                    &NoTasks,
+                    Utc::now()
+                )
+                .await
+                .unwrap(),
+                Reassign::Archived
+            );
+            // Another thread still learns nothing.
+            assert_eq!(
+                claim(id, &owner("t2"), "w", &NoTasks, Utc::now())
+                    .await
+                    .unwrap(),
+                Transition::NotFound
+            );
+        }
+        // Into an archived subtask.
+        let into = Binding {
+            task_id: Some(11),
+            attempt_id: None,
+        };
+        assert_eq!(
+            reassign(free.id, &t1, free.revision, &t1, into, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Reassign::Archived
+        );
+        assert_eq!(change_log().await.unwrap().head, head);
+        assert_eq!(count("annotation_requests").await, 0);
+        let held = get(subtask.id, &t1, &NoTasks).await.unwrap().unwrap();
+        assert_eq!(held.status, Status::InProgress);
+
+        // A pin with no archived Task carries on.
+        assert!(matches!(
+            claim(free.id, &t1, "w", &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::Done(_)
+        ));
     }
 
     fn scope<'a>(owner: &'a Owner, unreached: &'a [i64]) -> CursorScope<'a> {

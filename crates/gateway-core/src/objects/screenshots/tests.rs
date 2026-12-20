@@ -2,7 +2,6 @@ use std::convert::Infallible;
 
 use chrono::Utc;
 use futures::stream;
-use serde_json::Map;
 use sha2::Sha256;
 
 use super::header::fixtures;
@@ -253,13 +252,19 @@ async fn an_upload_dropped_half_way_leaves_no_file() {
     drop(tx);
 }
 
-#[tokio::test]
+#[laravel::test(app = crate::testing::testing)]
 async fn sweep_removes_temp_files_a_stopped_gateway_left() {
     let (_dir, store) = store();
-    assert_eq!(store.sweep().await.unwrap(), 0);
+    assert_eq!(store.sweep().await.unwrap(), Swept::default());
     std::fs::create_dir_all(store.temp_dir()).unwrap();
     std::fs::write(store.temp_dir().join("upload-left"), b"x").unwrap();
-    assert_eq!(store.sweep().await.unwrap(), 1);
+    assert_eq!(
+        store.sweep().await.unwrap(),
+        Swept {
+            uploads: 1,
+            purged: 0
+        }
+    );
     assert!(files(store.root()).is_empty());
 }
 
@@ -279,6 +284,11 @@ fn owner(thread: &str) -> Owner {
 }
 
 async fn annotation(capture_id: &str, thread: &str) -> i64 {
+    annotation_on(capture_id, thread, None).await
+}
+
+/// An annotation bound to `task_id`, with raw capture context in its payload.
+async fn annotation_on(capture_id: &str, thread: &str, task_id: Option<i64>) -> i64 {
     let project = match crate::db::projects::get_project("shop").await.unwrap() {
         Some(p) => p.id,
         None => crate::testing::project("shop").await,
@@ -289,13 +299,19 @@ async fn annotation(capture_id: &str, thread: &str) -> i64 {
             capture_id: capture_id.into(),
             surface: "chrome".into(),
             comment: "Fix the button".into(),
-            payload: Map::new(),
+            payload: serde_json::from_str(
+                r#"{"origin":"https://shop.example.com","panel_id":"p1","details":{"x":1}}"#,
+            )
+            .unwrap(),
         },
         created_by: "node:station".into(),
         owner: owner(thread),
         project_id: project,
         instance_id: None,
-        binding: Binding::default(),
+        binding: Binding {
+            task_id,
+            attempt_id: None,
+        },
     };
     match annotations::intake(&new, None, &NoTasks, Utc::now())
         .await
@@ -472,4 +488,203 @@ async fn summaries_carry_no_bytes_or_storage_key() {
         ]
     );
     assert_eq!(summary["mime"], "image/png");
+}
+
+async fn attached(store: &Store, id: i64, bytes: &[u8]) -> Asset {
+    match store
+        .attach(id, &owner("t1"), staged(store, bytes).await, Utc::now())
+        .await
+        .unwrap()
+    {
+        Attach::Created(asset) => asset,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn queued() -> Vec<String> {
+    crate::db::sql("SELECT storage_key FROM annotation_purge_files ORDER BY storage_key")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get(0).unwrap())
+        .collect()
+}
+
+fn sorted(mut keys: Vec<String>) -> Vec<String> {
+    keys.sort();
+    keys
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn a_task_archive_purges_parent_and_subtask_screenshots_after_the_commit() {
+    let (_dir, store) = store();
+    let png = fixtures::png(3, 4);
+    // Task 10 is the parent, 11 its subtask; 12 is another Task and the last pin has none.
+    let parent = annotation_on("cap-1", "t1", Some(10)).await;
+    let subtask = annotation_on("cap-2", "t1", Some(11)).await;
+    let other = annotation_on("cap-3", "t1", Some(12)).await;
+    let unbound = annotation_on("cap-4", "t1", None).await;
+    let parent_asset = attached(&store, parent, &png).await;
+    let subtask_asset = attached(&store, subtask, &png).await;
+    let other_asset = attached(&store, other, &png).await;
+
+    // In the archive's transaction: the rows go and the keys queue, but every file stays until the commit.
+    crate::db::transaction(async |_| {
+        annotations::purge_archived(&[10, 11], Utc::now()).await?;
+        assert!(
+            store.drain_purged().await.is_err(),
+            "no unlink inside a transaction"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(files(store.root()).len(), 3);
+    assert_eq!(
+        queued().await,
+        sorted(vec![
+            parent_asset.storage_key.clone(),
+            subtask_asset.storage_key.clone()
+        ])
+    );
+    for id in [parent, subtask] {
+        assert_eq!(
+            annotation_assets::get(id, &owner("t1")).await.unwrap(),
+            None
+        );
+        let scrubbed = annotations::get(id, &owner("t1"), &NoTasks)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(scrubbed.payload.is_empty());
+        assert_eq!(scrubbed.comment, "Fix the button");
+    }
+    for id in [other, unbound] {
+        let kept = annotations::get(id, &owner("t1"), &NoTasks)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.payload["origin"], "https://shop.example.com");
+    }
+
+    assert_eq!(store.drain_purged().await.unwrap(), 2);
+    assert_eq!(
+        files(store.root()),
+        vec![store.root().join(&other_asset.storage_key)]
+    );
+    assert!(queued().await.is_empty());
+
+    // A late upload is refused before the replay of the same bytes; another Task's pin still replays.
+    for id in [parent, subtask] {
+        let late = store
+            .attach(id, &owner("t1"), staged(&store, &png).await, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(late, Attach::Archived);
+        assert_eq!(
+            annotation_assets::standing(id, &owner("t1")).await.unwrap(),
+            Standing::Archived
+        );
+    }
+    // Another thread still learns nothing about an archived pin.
+    assert_eq!(
+        annotation_assets::standing(parent, &owner("t2"))
+            .await
+            .unwrap(),
+        Standing::NotFound
+    );
+    let replay = store
+        .attach(other, &owner("t1"), staged(&store, &png).await, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(replay, Attach::Replayed(other_asset));
+
+    // A repeated archive changes nothing more.
+    assert_eq!(
+        annotations::purge_archived(&[10, 11], Utc::now())
+            .await
+            .unwrap(),
+        annotations::Purge::default()
+    );
+    assert_eq!(store.drain_purged().await.unwrap(), 0);
+    assert_eq!(files(store.root()).len(), 1);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn a_rolled_back_archive_purges_nothing() {
+    let (_dir, store) = store();
+    let id = annotation_on("cap-1", "t1", Some(10)).await;
+    let asset = attached(&store, id, &fixtures::png(3, 4)).await;
+    let failed = crate::db::transaction(async |_| {
+        annotations::purge_archived(&[10], Utc::now()).await?;
+        Err::<(), _>(laravel::Error::msg("the archive failed later"))
+    })
+    .await;
+    assert!(failed.is_err());
+    assert!(queued().await.is_empty());
+    assert_eq!(store.drain_purged().await.unwrap(), 0);
+    assert_eq!(
+        annotation_assets::get(id, &owner("t1")).await.unwrap(),
+        Some(asset.clone())
+    );
+    assert_eq!(
+        files(store.root()),
+        vec![store.root().join(&asset.storage_key)]
+    );
+    assert!(!annotations::task_archived(Some(10)).await.unwrap());
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn a_removed_pin_leaves_no_screenshot_file() {
+    let (_dir, store) = store();
+    let id = annotation("cap-1", "t1").await;
+    let asset = attached(&store, id, &fixtures::png(3, 4)).await;
+    annotations::remove(id, &owner("t1"), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(queued().await, vec![asset.storage_key]);
+    assert_eq!(store.drain_purged().await.unwrap(), 1);
+    assert!(files(store.root()).is_empty());
+    assert!(queued().await.is_empty());
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn a_failed_unlink_stays_queued_and_sweep_retries_it_at_startup() {
+    let (_dir, store) = store();
+    let enqueue = async |key: &str| {
+        crate::db::sql(
+            "INSERT INTO annotation_purge_files (storage_key, created_at) VALUES (?1, ?2)",
+        )
+        .unwrap()
+        .bind(key)
+        .bind(crate::db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    };
+    // A file already gone counts as unlinked.
+    enqueue("7/gone.png").await;
+    // A non-empty directory where the file should be cannot be unlinked; nor can a key that leaves the store.
+    let blocked = store.root().join("8/blocked.png");
+    std::fs::create_dir_all(blocked.join("inside")).unwrap();
+    enqueue("8/blocked.png").await;
+    enqueue("../outside.png").await;
+
+    assert_eq!(store.drain_purged().await.unwrap(), 1);
+    assert_eq!(queued().await, ["../outside.png", "8/blocked.png"]);
+
+    // The next startup retries what is still queued.
+    std::fs::remove_dir_all(&blocked).unwrap();
+    std::fs::write(&blocked, b"x").unwrap();
+    assert_eq!(
+        store.sweep().await.unwrap(),
+        Swept {
+            uploads: 0,
+            purged: 1
+        }
+    );
+    assert!(files(store.root()).is_empty());
+    assert_eq!(queued().await, ["../outside.png"]);
 }

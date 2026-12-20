@@ -229,13 +229,18 @@ pub fn serve(
             }
             let state = app.resolve::<AppState>().await?;
             // Uploads a stopped Gateway left half way: no upload runs before the listener opens.
+            // Purged screenshot files a failed unlink or a stopped Gateway left are retried too.
             match state.screenshots.sweep().await {
-                Ok(0) => {}
-                Ok(removed) => {
-                    tracing::info!(removed, "removed unfinished annotation screenshot uploads");
+                Ok(swept) if swept == Default::default() => {}
+                Ok(swept) => {
+                    tracing::info!(
+                        uploads = swept.uploads,
+                        purged = swept.purged,
+                        "removed unfinished annotation screenshot uploads and purged files"
+                    );
                 }
                 Err(err) => {
-                    tracing::warn!(err = %err, "sweep unfinished annotation screenshot uploads");
+                    tracing::warn!(err = %err, "sweep annotation screenshot files");
                 }
             }
             let release = app.resolve::<crate::gateway_release::Service>().await?;
