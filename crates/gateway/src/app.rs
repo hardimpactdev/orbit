@@ -229,13 +229,18 @@ pub fn serve(
             }
             let state = app.resolve::<AppState>().await?;
             // Uploads a stopped Gateway left half way: no upload runs before the listener opens.
+            // Purged screenshot files a failed unlink or a stopped Gateway left are retried too.
             match state.screenshots.sweep().await {
-                Ok(0) => {}
-                Ok(removed) => {
-                    tracing::info!(removed, "removed unfinished annotation screenshot uploads");
+                Ok(swept) if swept == Default::default() => {}
+                Ok(swept) => {
+                    tracing::info!(
+                        uploads = swept.uploads,
+                        purged = swept.purged,
+                        "removed unfinished annotation screenshot uploads and purged files"
+                    );
                 }
                 Err(err) => {
-                    tracing::warn!(err = %err, "sweep unfinished annotation screenshot uploads");
+                    tracing::warn!(err = %err, "sweep annotation screenshot files");
                 }
             }
             let release = app.resolve::<crate::gateway_release::Service>().await?;
@@ -1104,6 +1109,8 @@ mod tests {
             "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
             "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
             "DROP TABLE project_thread_filings".to_owned(),
+            "DROP TABLE annotation_purge_files".to_owned(),
+            "DROP TABLE archived_annotation_tasks".to_owned(),
             "DROP TABLE annotation_changes".to_owned(),
             "DROP TABLE annotation_change_cursor".to_owned(),
             "DROP TABLE annotation_assets".to_owned(),
@@ -1622,6 +1629,10 @@ mod tests {
                 "DROP TABLE release_promotion",
                 "DROP TABLE release_manifests",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_000000_release_promotions'",
+                // A Gateway from before the task archive purge of annotations.
+                "DROP TABLE annotation_purge_files",
+                "DROP TABLE archived_annotation_tasks",
+                "DELETE FROM migrations WHERE migration = '2026_12_20_120000_annotation_archive_purge'",
                 // A Gateway from before the annotation change cursor.
                 "DROP TABLE annotation_changes",
                 "DROP TABLE annotation_change_cursor",

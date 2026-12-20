@@ -727,6 +727,17 @@ async fn serve() -> anyhow::Result<()> {
     result
 }
 
+/// Gives the test process the `022` umask the agent's systemd unit (and macOS launchd) runs with. Tests that check the
+/// modes of files they create, or code that refuses group-writable paths, would otherwise follow whatever umask launched
+/// the tests: Orbit's task check runs them under `0002`. Every caller sets the same value, so parallel tests agree.
+#[cfg(test)]
+pub(crate) fn standard_test_umask() {
+    // SAFETY: `umask` only replaces this process's file mode creation mask and cannot fail.
+    unsafe {
+        libc::umask(0o022);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {

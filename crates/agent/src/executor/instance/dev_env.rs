@@ -1,7 +1,8 @@
 //! `instance.dev_env`: a development container's `/etc/<prefix>/instance.env`, the one file that names the Instance's
 //! domain inside it. Every Process unit of a development container reads it (`EnvironmentFile=-`), so a domain change
 //! rewrites one file and restarts the running dev servers; nothing else in the container names the domain. A
-//! container that is not running reads the file on its next boot.
+//! container that is not running reads the file on its next boot. The same change points `ORBIT_URL` in Conn Server's
+//! separate `/etc/orbit/instance` at the new domain, when that file exists.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,6 +75,10 @@ pub trait Target {
     fn running(&mut self) -> Result<bool, String>;
     /// Runs `argv` in the container.
     fn run(&mut self, argv: &[&str]) -> Result<(), String>;
+    /// The text of the file at `path`, `None` when there is none.
+    fn read(&mut self, path: &str) -> Result<Option<String>, String>;
+    /// Asks a running Conn Server to re-read `/etc/orbit/instance`.
+    fn reload_conn(&mut self);
 }
 
 /// An Incus container.
@@ -102,6 +107,34 @@ impl Target for Incus<'_> {
     fn run(&mut self, argv: &[&str]) -> Result<(), String> {
         incus::exec(self.project, self.name, 120, argv).map(drop)
     }
+
+    fn read(&mut self, path: &str) -> Result<Option<String>, String> {
+        Ok(incus::pull_file(self.project, self.name, path)?
+            .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    fn reload_conn(&mut self) {
+        super::conn::signal_reload(self.project, self.name);
+    }
+}
+
+/// Points `ORBIT_URL` in the container's `/etc/orbit/instance` at `domain`, when the file exists (Conn's create, copy and
+/// transfer write it). It stays apart from `instance.env`. A running Conn Server is told to re-read it. Answers whether
+/// it changed.
+fn apply_orbit_url(target: &mut impl Target, domain: Option<&str>) -> Result<bool, String> {
+    let path = super::conn::ORBIT_INSTANCE_PATH;
+    let Some(file) = target.read(path)? else {
+        return Ok(false);
+    };
+    let url = domain.map(|d| format!("https://{d}"));
+    let wanted = super::conn::with_orbit_url(&file, url.as_deref());
+    if wanted == file || !target.write(path, &wanted)? {
+        return Ok(false);
+    }
+    if target.running()? {
+        target.reload_conn();
+    }
+    Ok(true)
 }
 
 /// Writes `env`'s file into the container. When the file changed and the container runs, restarts each of
@@ -115,6 +148,7 @@ pub fn apply(prefix: &str, target: &mut impl Target, env: &DevEnv) -> Result<Val
         .map(|p| unit_name(prefix, p.process_id, &p.name).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     let changed = target.write(&path(prefix), &content)?;
+    apply_orbit_url(target, env.domain.as_deref())?;
     let restarted = if changed && !units.is_empty() && target.running()? {
         let mut argv = vec!["systemctl", "try-restart", "--"];
         argv.extend(units.iter().map(String::as_str));
@@ -192,6 +226,15 @@ mod tests {
             self.ran
                 .push(argv.iter().map(|a| (*a).to_owned()).collect());
             Ok(())
+        }
+
+        fn read(&mut self, path: &str) -> Result<Option<String>, String> {
+            assert_eq!(path, "/etc/orbit/instance");
+            Ok(None)
+        }
+
+        fn reload_conn(&mut self) {
+            panic!("no /etc/orbit/instance, no reload");
         }
     }
 

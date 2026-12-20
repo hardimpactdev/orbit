@@ -537,6 +537,7 @@ async fn create(
                 "This capture ID was used before for other content.",
             ));
         }
+        Intake::Archived => return Err(task_archived()),
     })
 }
 
@@ -794,6 +795,7 @@ async fn claim(
                 "annotation.claimed",
                 format!("Another thread holds the claim on annotation {raw}."),
             )),
+            Transition::Archived => Err(task_archived()),
         }
     })
     .await?;
@@ -879,6 +881,7 @@ async fn reassign(
                 format!("Annotation {raw} changed since revision {expected}."),
             )
             .with_details(json!({"current_revision": a.revision}))),
+            Reassign::Archived => Err(task_archived()),
         }
     })
     .await?;
@@ -913,6 +916,7 @@ fn owner_query(query: Result<Query<OwnerQuery>, QueryRejection>) -> ApiResult<Ow
 }
 
 async fn delete(
+    state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
     Path(raw): Path<String>,
     query: Result<Query<OwnerQuery>, QueryRejection>,
@@ -928,6 +932,12 @@ async fn delete(
         }
     })
     .await?;
+    if removed {
+        // The removal queued its screenshot's file; it goes now that the row is gone, or at the next drain.
+        if let Err(err) = state.screenshots.drain_purged().await {
+            tracing::warn!(err = %err, "unlink removed annotation screenshots");
+        }
+    }
     Ok(data(json!({ "removed": removed })))
 }
 
@@ -943,11 +953,20 @@ async fn screenshot_access(
     require_environment(caller, &owner.environment_id).await?;
     match asset_db::standing(id, owner).await? {
         Standing::Owned => {}
+        Standing::Archived => return Err(task_archived()),
         Standing::Removed => return Err(removed(raw)),
         Standing::NotFound => return Err(not_found(raw)),
     }
     owned(state, caller, raw, id, owner, &NoTasks).await?;
     Ok(())
+}
+
+/// The refusal for a write that names an archived Task, as the annotation's binding or as a new one.
+fn task_archived() -> ApiError {
+    ApiError::conflict(
+        "annotations.task_archived",
+        "The annotation's task was archived; its annotations take no further changes or screenshots.",
+    )
 }
 
 fn removed(id: &str) -> ApiError {
@@ -1048,6 +1067,7 @@ async fn upload_screenshot(
             ));
         }
         Attach::Removed => return Err(removed(&raw)),
+        Attach::Archived => return Err(task_archived()),
         Attach::NotFound => return Err(not_found(&raw)),
     })
 }

@@ -262,3 +262,129 @@ cases:
             stored=$(find /var/lib/orbit/annotation-assets/${annotation_id} -type f -name '*.png' | wc -l)"
           contains: [temp-files=0, stored=1]
       - unchanged: {since: act, what: [operations]}
+
+  - id: task-archive-purges-a-subtask-pins-screenshot-and-refuses-late-uploads
+    batch: no-grant
+    covers: [archived, purge, summary, replay-refused, refused]
+    timeout: 900
+    summary: >-
+      An annotation bound to a subtask holds a screenshot. Archiving the ended parent task deletes the screenshot's
+      metadata and unlinks its file after the commit, empties the raw capture context to no origin and empty details,
+      and keeps the comment, number and binding. The same bytes uploaded again are refused with 409
+      annotations.task_archived before any replay, and the download is refused too; no file is left or queued.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+          save: {data.conn.environment_id: env_id}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {external_domains: [proof-screenshot-archive.example.com]}
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof archived screenshot task}
+    act:
+      - api:
+          method: POST
+          path: tasks
+          body: {parent_id: "${task.id}", title: Proof archived screenshot subtask, brief: Bind a pin.}
+          save: {data.id: subtask_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-archive
+            task_id: "${subtask_id}"
+            capture: {environment_id: "${env_id}", capture_id: cap-archive-1, comment: Proof, details: {selector: "#pay"}}
+            target: {surface: chrome, origin: "https://proof-screenshot-archive.example.com"}
+          save: {data.id: annotation_id}
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.binding.task_id, equals: "${subtask_id}"}
+              - {path: data.capture.origin, equals: "https://proof-screenshot-archive.example.com"}
+      - api:
+          method: PUT
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-archive}
+          as: app-prod
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/cancel"
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: tasks.cancel}
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/archive"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.archived_at, not_null: true}
+      - api:
+          method: PUT
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-archive}
+          as: app-prod
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: GET
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-archive}
+          as: app-prod
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-archive}
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+              - {path: data.0.screenshot, is_null: true}
+              - {path: data.0.capture, lacks_keys: [origin, app_bundle_id, panel_id]}
+              - {path: data.0.capture.details, equals: {}}
+              - {path: data.0.comment, equals: Proof}
+              - {path: data.0.number, equals: 1}
+              - {path: data.0.binding.task_id, equals: "${subtask_id}"}
+    expect:
+      - sqlite_facts:
+          query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id IN (${task.id}, ${subtask_id})"
+          expect:
+            - {path: count, equals: 2}
+      - sqlite_facts:
+          query: "SELECT storage_key FROM annotation_assets WHERE annotation_id = ${annotation_id} UNION ALL SELECT storage_key FROM annotation_purge_files WHERE storage_key LIKE '${annotation_id}/%'"
+          expect:
+            - {path: count, equals: 0}
+      - node_sh:
+          on: gateway
+          cmd: >-
+            echo "temp-files=$(find /var/lib/orbit/annotation-assets/.tmp -type f 2>/dev/null | wc -l)
+            stored=$(find /var/lib/orbit/annotation-assets/${annotation_id} -type f 2>/dev/null | wc -l)"
+          contains: [temp-files=0, stored=0]

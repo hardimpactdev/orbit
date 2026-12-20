@@ -1,6 +1,10 @@
 //! Hub annotation screenshots: durable files under `<data_dir>/annotation-assets/`, beside the Gateway's database,
 //! with their metadata in `annotation_assets` ([`crate::db::annotation_assets`]). Unlike the transfer buckets above,
-//! nothing here expires: a screenshot stays until the task archive purge removes it.
+//! nothing here expires: a screenshot stays until the task archive purge or its annotation's removal removes it.
+//!
+//! Those delete the row and queue its file in `annotation_purge_files` in their own transaction; a file is never
+//! unlinked inside a transaction that could still roll back. [`Store::drain_purged`] unlinks the queued files after
+//! the commit, and [`Store::sweep`] retries whatever a failed unlink or a stopped Gateway left, at startup.
 //!
 //! An upload streams through [`Store::ingest`] into a temp file under `.tmp/`: it counts and hashes each chunk,
 //! refuses the chunk that would pass [`MAX_BYTES`] before writing it, reads the format and dimensions from the first
@@ -150,8 +154,19 @@ pub enum Attach {
     Conflict,
     /// The caller removed the annotation.
     Removed,
+    /// The annotation is bound to an archived Task: no screenshot is taken, not even the same bytes again.
+    Archived,
     /// No such annotation, or another thread owns it.
     NotFound,
+}
+
+/// What [`Store::sweep`] cleared at startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Temp files of uploads a stopped Gateway left half way.
+    pub uploads: usize,
+    /// Queued files of purged or removed screenshots unlinked now.
+    pub purged: usize,
 }
 
 /// The answer to [`Store::open`].
@@ -194,9 +209,18 @@ impl Store {
         self.root.join(TEMP)
     }
 
-    /// Removes the temp files a stopped Gateway left. Call once at startup, before uploads are accepted: an upload in
-    /// progress keeps its file there.
-    pub async fn sweep(&self) -> io::Result<usize> {
+    /// Removes the temp files a stopped Gateway left and unlinks the files still queued in `annotation_purge_files`
+    /// ([`Self::drain_purged`]). Call once at startup, before uploads are accepted: an upload in progress keeps its
+    /// file there.
+    pub async fn sweep(&self) -> laravel::Result<Swept> {
+        let uploads = self.sweep_uploads().await.map_err(|e| {
+            laravel::Error::msg(format!("sweep unfinished screenshot uploads: {e}"))
+        })?;
+        let purged = self.drain_purged().await?;
+        Ok(Swept { uploads, purged })
+    }
+
+    async fn sweep_uploads(&self) -> io::Result<usize> {
         let mut entries = match tokio::fs::read_dir(self.temp_dir()).await {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -210,6 +234,65 @@ impl Store {
             }
         }
         Ok(removed)
+    }
+
+    /// Unlinks every file queued in `annotation_purge_files` and drops its row; answers how many went. A file already
+    /// gone counts as unlinked, so a retry is harmless. A file that cannot be unlinked is logged and keeps its row for
+    /// the next drain. Refuses inside a transaction: the rows that queued the files must have committed.
+    pub async fn drain_purged(&self) -> laravel::Result<usize> {
+        if crate::locks::in_transaction() {
+            return Err(laravel::Error::msg(
+                "annotation screenshot files are unlinked only after their transaction commits",
+            ));
+        }
+        let keys = crate::db::sql(
+            "SELECT storage_key FROM annotation_purge_files ORDER BY created_at, storage_key",
+        )?
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get::<String>(0))
+        .collect::<laravel::Result<Vec<_>>>()?;
+        let mut drained = 0;
+        for key in keys {
+            if let Err(e) = self.unlink(&key).await {
+                tracing::warn!(storage_key = %key, err = %e, "unlink purged annotation screenshot");
+                continue;
+            }
+            crate::db::sql("DELETE FROM annotation_purge_files WHERE storage_key = ?1")?
+                .bind(&key)
+                .delete()
+                .await?;
+            drained += 1;
+        }
+        Ok(drained)
+    }
+
+    /// Removes the file `storage_key` names, and its annotation's directory once empty. A missing file is no error.
+    async fn unlink(&self, storage_key: &str) -> io::Result<()> {
+        let relative = Path::new(storage_key);
+        if !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the storage key leaves the store's directory",
+            ));
+        }
+        let path = self.root.join(relative);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(dir) = path.parent()
+            && dir != self.root
+        {
+            // Only an empty directory goes; anything else in it stays.
+            let _ = tokio::fs::remove_dir(dir).await;
+        }
+        Ok(())
     }
 
     /// Streams `body` into a temp file and checks it as a `declared` screenshot. Nothing is published: see
@@ -322,6 +405,8 @@ impl Store {
             admit().await?;
             match annotation_assets::standing(annotation_id, owner).await? {
                 Standing::Owned => {}
+                // Before the replay below: an archived Task takes no screenshot, not even the same bytes again.
+                Standing::Archived => return Ok(Attach::Archived),
                 Standing::Removed => return Ok(Attach::Removed),
                 Standing::NotFound => return Ok(Attach::NotFound),
             }
