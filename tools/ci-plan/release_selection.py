@@ -116,6 +116,7 @@ PACKAGING = {
     )},
 }
 PACKAGING_TREES = {
+    f"{SERVER}/macos/ConnScreen/": ((STATION_DARWIN,), "Factory Portal screen helper embedded in Conn Server.app by macos-app.sh"),
     f"{IOS}/Conn/": ((COMMANDER_IOS,), "iPhone app source or resource"),
     f"{IOS}/ConnCore/Generated/": ((COMMANDER_IOS,), "generated Swift bindings compiled into the app"),
     f"{IOS}/Conn.xcodeproj/": ((COMMANDER_IOS,), "the iPhone app's Xcode project"),

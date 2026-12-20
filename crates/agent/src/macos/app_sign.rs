@@ -1741,11 +1741,12 @@ fn inspect_and_baseline_zip(
 
         if !expect_signed
             && (normalized == code_sig_prefix
-                || normalized.starts_with(&format!("{code_sig_prefix}/")))
+                || normalized.starts_with(&format!("{code_sig_prefix}/"))
+                || normalized.split('/').any(|seg| seg == "_CodeSignature"))
         {
             return Err(ActionError::coded(
                 err_code,
-                "unsigned input must not contain Contents/_CodeSignature",
+                "unsigned input must not contain _CodeSignature",
             ));
         }
         if !is_dir && normalized == code_resources_path {
@@ -3013,14 +3014,16 @@ fn validate_bundle_policy(
 
     let mut allowed_executables: BTreeSet<&str> = BTreeSet::new();
     allowed_executables.insert(bundle.main_executable_path());
+    let mut allowed_nested_bundles: BTreeSet<&str> = BTreeSet::new();
     for helper in helpers {
         allowed_executables.insert(helper.relative_path());
+        if let Some(nested) = helper.nested_bundle_path() {
+            allowed_nested_bundles.insert(nested);
+        }
     }
 
     for (rel, entry) in inventory {
-        if !allow_code_signature
-            && (rel == "Contents/_CodeSignature" || rel.starts_with("Contents/_CodeSignature/"))
-        {
+        if !allow_code_signature && rel.split('/').any(|seg| seg == "_CodeSignature") {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
                 "pre-existing signature metadata is not allowed in unsigned input",
@@ -3029,7 +3032,9 @@ fn validate_bundle_policy(
 
         match &entry.kind {
             EntryKind::Dir => {
-                if is_disallowed_nested_bundle_dir(rel) {
+                if !allowed_nested_bundles.contains(rel.as_str())
+                    && is_disallowed_nested_bundle_dir(rel)
+                {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
                         format!(
@@ -3238,11 +3243,24 @@ fn verify_signed_tree_diff(
         }
     }
 
+    let mut allowed_sig_dirs: Vec<String> = vec!["Contents/_CodeSignature".to_owned()];
+    for helper in helpers {
+        if let Some(nested) = helper.nested_bundle_path() {
+            allowed_sig_dirs.push(format!("{nested}/Contents/_CodeSignature"));
+        }
+    }
+
     for rel in signed.keys() {
         if baseline.contains_key(rel) {
             continue;
         }
-        if rel != "Contents/_CodeSignature" && !rel.starts_with("Contents/_CodeSignature/") {
+        let under_sig_dir = allowed_sig_dirs.iter().any(|dir| {
+            rel == dir
+                || rel
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if !under_sig_dir {
             return Err(ActionError::coded(
                 error_code::VERIFY_FAILED,
                 format!("{rel}: unexpected file added outside Contents/_CodeSignature"),
@@ -3250,16 +3268,22 @@ fn verify_signed_tree_diff(
         }
     }
 
-    match signed.get("Contents/_CodeSignature/CodeResources") {
-        Some(TreeEntry {
-            kind: EntryKind::File { size, .. },
-            ..
-        }) if *size > 0 => Ok(()),
-        _ => Err(ActionError::coded(
-            error_code::VERIFY_FAILED,
-            "Contents/_CodeSignature/CodeResources missing or empty in signed bundle",
-        )),
+    for sig_dir in &allowed_sig_dirs {
+        let code_resources = format!("{sig_dir}/CodeResources");
+        match signed.get(&code_resources) {
+            Some(TreeEntry {
+                kind: EntryKind::File { size, .. },
+                ..
+            }) if *size > 0 => {}
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{code_resources} missing or empty in signed bundle"),
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 /// Pair of original and signature-stripped (`codesign --remove-signature`) Mach-O executable bytes.
@@ -4666,6 +4690,95 @@ fn run_with_controls_inner(
     }
 }
 
+fn nested_helper_plist_targets(
+    helpers: &[ApprovedHelper],
+    prefix: &str,
+) -> Vec<(ApprovedHelper, String, String)> {
+    helpers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &helper)| {
+            helper.nested_bundle_path().map(|nested| {
+                (
+                    helper,
+                    format!("{nested}/Contents/Info.plist"),
+                    format!("{prefix}-helper-plist-{idx}"),
+                )
+            })
+        })
+        .collect()
+}
+
+fn load_and_validate_nested_helper_plists(
+    scratch: &SigningScratch,
+    tools: &ToolContext<'_>,
+    inventory: &BTreeMap<String, TreeEntry>,
+    targets: &[(ApprovedHelper, String, String)],
+    release_version: &str,
+    err_code: &'static str,
+) -> Result<(), ActionError> {
+    for (helper, plist_rel, in_name) in targets {
+        let Some(nested) = helper.nested_bundle_path() else {
+            continue;
+        };
+        if !matches!(
+            inventory.get(plist_rel.as_str()),
+            Some(TreeEntry {
+                kind: EntryKind::File { size, .. },
+                ..
+            }) if *size > 0
+        ) {
+            return Err(ActionError::coded(
+                err_code,
+                format!("{plist_rel}: required nested helper Info.plist is missing"),
+            ));
+        }
+        let path = scratch.in_file_path(in_name);
+        let path_s = path_str(&path, err_code)?;
+        let out = tools.run(
+            PLUTIL_PATH,
+            &["-convert", "xml1", "-o", "-", path_s],
+            QUICK_TOOL_TIMEOUT,
+            err_code,
+            "plutil convert helper Info.plist",
+        )?;
+        let parsed =
+            parse_top_level_plist_values(&out.stdout).map_err(|err| err.with_code(err_code))?;
+        let exec_name = helper
+            .relative_path()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        for (key, want) in [
+            ("CFBundleIdentifier", helper.identifier()),
+            ("CFBundleExecutable", exec_name),
+            ("CFBundlePackageType", "APPL"),
+            ("CFBundleShortVersionString", release_version),
+        ] {
+            if parsed.strings.get(key).map(String::as_str) != Some(want) {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{plist_rel} {key} does not match expected policy value"),
+                ));
+            }
+        }
+        let launchd_plist = format!("{nested}/Contents/Resources/{}.plist", helper.identifier());
+        if !matches!(
+            inventory.get(launchd_plist.as_str()),
+            Some(TreeEntry {
+                kind: EntryKind::File { size, .. },
+                ..
+            }) if *size > 0
+        ) {
+            return Err(ActionError::coded(
+                err_code,
+                format!("{launchd_plist}: required nested helper resource is missing or empty"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_app_sign_body(
     order: AppSignOrder,
     objects: &dyn ObjectChannel,
@@ -4715,13 +4828,20 @@ fn run_app_sign_body(
     let baseline_exe_names: Vec<String> = (0..allowed_executables.len())
         .map(|idx| format!("baseline-exe-{idx}"))
         .collect();
+    let nested_helper_plists = nested_helper_plist_targets(&sorted_helpers, "baseline");
     let mut baseline_captures: Vec<ZipCaptureTarget<'_>> =
-        Vec::with_capacity(1 + allowed_executables.len());
+        Vec::with_capacity(1 + allowed_executables.len() + nested_helper_plists.len());
     baseline_captures.push(ZipCaptureTarget {
         bundle_rel: "Contents/Info.plist",
         in_file_name: "baseline-Info.plist",
     });
     for (rel, in_name) in allowed_executables.iter().zip(&baseline_exe_names) {
+        baseline_captures.push(ZipCaptureTarget {
+            bundle_rel: rel.as_str(),
+            in_file_name: in_name.as_str(),
+        });
+    }
+    for (_, rel, in_name) in &nested_helper_plists {
         baseline_captures.push(ZipCaptureTarget {
             bundle_rel: rel.as_str(),
             in_file_name: in_name.as_str(),
@@ -4760,6 +4880,14 @@ fn run_app_sign_body(
         &plist_out.stdout,
         bundle_name,
         false,
+    )?;
+    load_and_validate_nested_helper_plists(
+        scratch,
+        &tools,
+        &baseline,
+        &nested_helper_plists,
+        &order.release_version,
+        error_code::POLICY_VIOLATION,
     )?;
 
     // 5. Create mutable subdirectories strictly as primary_user and extract immutable input ZIP.
@@ -4803,7 +4931,11 @@ fn run_app_sign_body(
     check_not_fenced(controls)?;
     let app_dir = scratch.work_dir.join(bundle_name);
     for (idx, &helper) in sorted_helpers.iter().enumerate() {
-        let helper_path = app_dir.join(helper.relative_path());
+        let helper_path = app_dir.join(
+            helper
+                .nested_bundle_path()
+                .unwrap_or_else(|| helper.relative_path()),
+        );
         let helper_str = path_str(&helper_path, error_code::SIGN_FAILED)?;
         let req_arg = format!("=designated => {}", helper.designated_requirement());
         let ent_path =
@@ -4911,13 +5043,20 @@ fn run_app_sign_body(
     let signed_exe_names: Vec<String> = (0..allowed_executables.len())
         .map(|idx| format!("signed-exe-{idx}"))
         .collect();
+    let signed_nested_helper_plists = nested_helper_plist_targets(&sorted_helpers, "signed");
     let mut signed_captures: Vec<ZipCaptureTarget<'_>> =
-        Vec::with_capacity(1 + allowed_executables.len());
+        Vec::with_capacity(1 + allowed_executables.len() + signed_nested_helper_plists.len());
     signed_captures.push(ZipCaptureTarget {
         bundle_rel: "Contents/Info.plist",
         in_file_name: "signed-Info.plist",
     });
     for (rel, in_name) in allowed_executables.iter().zip(&signed_exe_names) {
+        signed_captures.push(ZipCaptureTarget {
+            bundle_rel: rel.as_str(),
+            in_file_name: in_name.as_str(),
+        });
+    }
+    for (_, rel, in_name) in &signed_nested_helper_plists {
         signed_captures.push(ZipCaptureTarget {
             bundle_rel: rel.as_str(),
             in_file_name: in_name.as_str(),
@@ -4958,6 +5097,14 @@ fn run_app_sign_body(
         true,
     )
     .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
+    load_and_validate_nested_helper_plists(
+        scratch,
+        &tools,
+        &verified_tree,
+        &signed_nested_helper_plists,
+        &order.release_version,
+        error_code::VERIFY_FAILED,
+    )?;
     verify_signed_tree_diff(&baseline, &verified_tree, order.bundle, &sorted_helpers)?;
     verify_signed_executables(
         tools,
@@ -4986,14 +5133,18 @@ fn run_app_sign_body(
 
     let verify_app = scratch.verify_dir.join(bundle_name);
     for &helper in &sorted_helpers {
-        let verify_helper = verify_app.join(helper.relative_path());
+        let verify_helper = verify_app.join(
+            helper
+                .nested_bundle_path()
+                .unwrap_or_else(|| helper.relative_path()),
+        );
         verify_signed_target(
             tools,
             &verify_helper,
             helper.identifier(),
             &helper.designated_requirement(),
             helper.allowed_entitlements(),
-            false,
+            helper.nested_bundle_path().is_some(),
         )?;
     }
     verify_signed_target(
@@ -5785,8 +5936,33 @@ mod tests {
         )
     }
 
+    fn station_helpers() -> Vec<ApprovedHelper> {
+        vec![ApprovedHelper::FactoryPortal]
+    }
+
+    fn factory_portal_plist(version: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key><string>Factory Portal</string>
+  <key>CFBundleExecutable</key><string>ConnScreen</string>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn-screen</string>
+  <key>CFBundleName</key><string>Factory Portal</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{version}</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>"#
+        )
+    }
+
     fn station_zip_with_plist(plist: &str) -> Vec<u8> {
         let exe = fake_macho(b"conn-server-bin");
+        let portal_exe = fake_macho(b"factory-portal-bin");
+        let portal_plist = factory_portal_plist(SAMPLE_VERSION);
         build_zip(&[
             ZipFixtureEntry {
                 path: "Conn Server.app/",
@@ -5814,6 +5990,31 @@ mod tests {
                 data: &[],
             },
             ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
                 path: "Conn Server.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
                 data: plist.as_bytes(),
@@ -5832,6 +6033,21 @@ mod tests {
                 path: "Conn Server.app/Contents/Resources/sdk-host/index.mjs",
                 unix_mode: 0o100_644,
                 data: b"export default {};\n",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: portal_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                unix_mode: 0o100_755,
+                data: &portal_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/com.nckrtl.conn-screen.plist",
+                unix_mode: 0o100_644,
+                data: b"<plist><dict/></plist>\n",
             },
         ])
     }
@@ -6412,14 +6628,16 @@ mod tests {
                                 }
                                 fs::write(&p, resigned).map_err(|e| fail(e.to_string()))?;
                             }
-                            if self.faults.tamper_resource_on_sign {
+                            let is_nested_helper = target.file_name().and_then(|n| n.to_str())
+                                == Some("Factory Portal.app");
+                            if !is_nested_helper && self.faults.tamper_resource_on_sign {
                                 fs::write(
                                     target.join("Contents/Resources/AppIcon.icns"),
                                     b"tampered!",
                                 )
                                 .map_err(|e| fail(e.to_string()))?;
                             }
-                            if self.faults.tamper_plist_commit_on_sign {
+                            if !is_nested_helper && self.faults.tamper_plist_commit_on_sign {
                                 fs::write(
                                     target.join("Contents/Info.plist"),
                                     station_plist_with_meta(
@@ -6430,7 +6648,7 @@ mod tests {
                                 )
                                 .map_err(|e| fail(e.to_string()))?;
                             }
-                            if self.faults.tamper_plist_cef_on_sign {
+                            if !is_nested_helper && self.faults.tamper_plist_cef_on_sign {
                                 fs::write(
                                     target.join("Contents/Info.plist"),
                                     conn_gpui_plist_with_cef(
@@ -6445,7 +6663,7 @@ mod tests {
                                 )
                                 .map_err(|e| fail(e.to_string()))?;
                             }
-                            if self.faults.drop_extra_exec_on_sign {
+                            if !is_nested_helper && self.faults.drop_extra_exec_on_sign {
                                 let rogue = target.join("Contents/MacOS/rogue");
                                 fs::write(&rogue, fake_macho(b"rogue"))
                                     .map_err(|e| fail(e.to_string()))?;
@@ -6584,7 +6802,7 @@ mod tests {
     #[test]
     fn signs_station_and_verifies_reextracted_package_and_receipt() {
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         // Exercise __LINKEDIT.vmsize page rounding on signature replacement (Station retainedLayout).
         let runner = FakeRunner::with_faults(Faults {
@@ -6609,10 +6827,32 @@ mod tests {
         assert_eq!(receipt.bundle, ApprovedBundle::Station);
         assert_eq!(receipt.bundle_id, "com.nckrtl.conn-server");
         assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
-        assert!(receipt.signed_helpers.is_empty());
+        assert_eq!(receipt.signed_helpers, vec![ApprovedHelper::FactoryPortal]);
         assert!(receipt.signed_cef_runtime.is_none());
         assert_eq!(receipt.output.bucket, "orbit-out-mini");
         assert_eq!(receipt.output.object.as_str(), "sign-out-0000001");
+        assert_eq!(
+            *runner.signed_order.borrow(),
+            vec![
+                (
+                    "Factory Portal.app".to_owned(),
+                    "com.nckrtl.conn-screen".to_owned(),
+                ),
+                (
+                    "Conn Server.app".to_owned(),
+                    "com.nckrtl.conn-server".to_owned(),
+                ),
+            ],
+            "Factory Portal.app must be signed inside-out before Conn Server.app"
+        );
+        assert_eq!(
+            runner
+                .signed_entitlements
+                .borrow()
+                .get("Factory Portal.app"),
+            Some(&None),
+            "Factory Portal.app must receive zero entitlements"
+        );
 
         let uploaded = objects.out_bucket.borrow();
         let final_zip = uploaded.get("sign-out-0000001").expect("uploaded zip");
@@ -6652,7 +6892,8 @@ mod tests {
         assert_eq!(calls[0].last().map(String::as_str), Some("managername"));
         assert!(calls[1].contains(&SECURITY_PATH.to_owned()));
 
-        // Verify signature-normalized comparison invoked `codesign --remove-signature` on both copies.
+        // Verify signature-normalized comparison invoked `codesign --remove-signature` on both
+        // baseline and signed copies of `conn-server` and nested `ConnScreen`.
         let strip_calls = calls
             .iter()
             .filter(|a| {
@@ -6660,13 +6901,30 @@ mod tests {
                     && a.contains(&"--remove-signature".to_owned())
             })
             .count();
-        assert_eq!(strip_calls, 2);
+        assert_eq!(strip_calls, 4);
 
-        // Verify exact Station designated requirement was embedded and tested.
-        let sign_call = calls
+        // Verify exact inside-out signing: Factory Portal.app first, then Conn Server.app, each
+        // with hardened runtime, secure timestamp, strict designated requirement, zero entitlements.
+        let sign_calls: Vec<&Vec<String>> = calls
             .iter()
-            .find(|a| a.contains(&CODESIGN_PATH.to_owned()) && a.contains(&"--force".to_owned()))
-            .expect("codesign sign call");
+            .filter(|a| a.contains(&CODESIGN_PATH.to_owned()) && a.contains(&"--force".to_owned()))
+            .collect();
+        assert_eq!(
+            sign_calls.len(),
+            2,
+            "expected nested helper + outer bundle sign calls"
+        );
+        let helper_sign_call = sign_calls[0];
+        assert!(helper_sign_call.contains(&"--options".to_owned()));
+        assert!(helper_sign_call.contains(&"runtime".to_owned()));
+        assert!(helper_sign_call.contains(&"--timestamp".to_owned()));
+        assert!(!helper_sign_call.contains(&"--entitlements".to_owned()));
+        assert!(!helper_sign_call.contains(&"--deep".to_owned()));
+        assert!(helper_sign_call.contains(&format!(
+            "=designated => {}",
+            ApprovedHelper::FactoryPortal.designated_requirement()
+        )));
+        let sign_call = sign_calls[1];
         assert!(sign_call.contains(&"--options".to_owned()));
         assert!(sign_call.contains(&"runtime".to_owned()));
         assert!(sign_call.contains(&"--timestamp".to_owned()));
@@ -6974,7 +7232,7 @@ mod tests {
             .unwrap()
             .remove("signed_cef_runtime");
         let mut station_with_binding =
-            order_json(ApprovedBundle::Station, Vec::new(), &station_zip());
+            order_json(ApprovedBundle::Station, station_helpers(), &station_zip());
         station_with_binding.as_object_mut().unwrap().insert(
             "signed_cef_runtime".to_owned(),
             serde_json::to_value(&binding).unwrap(),
@@ -7153,7 +7411,8 @@ mod tests {
             "<key>OrbitCefVersion</key><string>156.0.26</string>\n  <key>LSUIElement</key><true/>",
         );
         let station_bad_zip = station_zip_with_plist(&station_with_orbit_key);
-        let station_bad_params = order_json(ApprovedBundle::Station, Vec::new(), &station_bad_zip);
+        let station_bad_params =
+            order_json(ApprovedBundle::Station, station_helpers(), &station_bad_zip);
         let objects = FakeObjects::with_input("sign-in-00000001", station_bad_zip);
         let runner = FakeRunner::new();
         let err = run(&mini_root_host(), &objects, &runner, &station_bad_params)
@@ -7306,7 +7565,7 @@ mod tests {
         // 1. Offline negative fixture: Station main executable code byte flipped during signing,
         // while keeping valid arm64 Mach-O structure and passing `codesign --verify`.
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::with_faults(Faults {
             tamper_executable_code_on_sign: true,
@@ -7446,7 +7705,7 @@ mod tests {
             ("wrong_commit", wrong_commit_zip),
             ("missing_commit", missing_commit_zip),
         ] {
-            let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+            let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
             let objects = FakeObjects::with_input("sign-in-00000001", zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -7463,7 +7722,7 @@ mod tests {
 
         // Post-sign tampering of ConnServerCommit fails verification.
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::with_faults(Faults {
             tamper_plist_commit_on_sign: true,
@@ -7478,7 +7737,7 @@ mod tests {
     #[test]
     fn refuses_non_aqua_session_and_maps_keychain_interaction_refusal() {
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
 
         // 1. launchctl managername returns Background -> refused before security find-identity.
         let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
@@ -7512,7 +7771,7 @@ mod tests {
     #[test]
     fn bounds_diagnostics_and_never_leaks_raw_tool_output_or_personal_label() {
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
         let huge_stderr = format!(
             "Developer ID Application: Alice Personal (9SVJ4SYB9B) TOKEN=s3cr3t-token {}\n",
             "x".repeat(65_536)
@@ -7547,7 +7806,7 @@ mod tests {
     #[test]
     fn fences_cancelled_and_expired_orders_before_upload() {
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
 
         // 1. Pre-cancelled order runs zero tools and uploads nothing.
         let cancel = Arc::new(AtomicBool::new(true));
@@ -7611,7 +7870,7 @@ mod tests {
     #[test]
     fn refuses_non_mini_host_non_macos_missing_user_and_inactive_console_session() {
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
 
         let cases = [
             (
@@ -7725,7 +7984,7 @@ mod tests {
     #[test]
     fn refuses_missing_revoked_or_ambiguous_developer_id_identity() {
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
 
         for bad_output in [
             "     0 valid identities found\n",
@@ -7752,7 +8011,7 @@ mod tests {
     #[test]
     fn refuses_input_digest_and_size_mismatch_before_extraction() {
         let zip = station_zip();
-        let mut params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let mut params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
         params["input"]["sha256"] = json!("f".repeat(64));
 
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
@@ -7856,7 +8115,7 @@ mod tests {
         ];
 
         for (label, zip) in bad_zips {
-            let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+            let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
             let objects = FakeObjects::with_input("sign-in-00000001", zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -7972,7 +8231,7 @@ mod tests {
             ("nested_framework", nested_fw),
             ("spoof_plist", spoof_plist),
         ] {
-            let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+            let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
             let objects = FakeObjects::with_input("sign-in-00000001", zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -7994,9 +8253,171 @@ mod tests {
     }
 
     #[test]
+    fn rejects_station_factory_portal_policy_violations() {
+        let good_plist = station_plist("com.nckrtl.conn-server");
+        let good_portal_plist = factory_portal_plist(SAMPLE_VERSION);
+        let spoof_portal_plist =
+            good_portal_plist.replace("com.nckrtl.conn-screen", "com.example.spoof");
+        let exe = fake_macho(b"conn-server-bin");
+        let portal_exe = fake_macho(b"factory-portal-bin");
+
+        let missing_portal = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/AppIcon.icns",
+                unix_mode: 0o100_644,
+                data: b"icns-data",
+            },
+        ]);
+        let wrong_portal_id = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/AppIcon.icns",
+                unix_mode: 0o100_644,
+                data: b"icns-data",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: spoof_portal_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                unix_mode: 0o100_755,
+                data: &portal_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/com.nckrtl.conn-screen.plist",
+                unix_mode: 0o100_644,
+                data: b"<plist><dict/></plist>\n",
+            },
+        ]);
+        let missing_portal_launchd_plist = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/AppIcon.icns",
+                unix_mode: 0o100_644,
+                data: b"icns-data",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_portal_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                unix_mode: 0o100_755,
+                data: &portal_exe,
+            },
+        ]);
+        let presigned_portal = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/AppIcon.icns",
+                unix_mode: 0o100_644,
+                data: b"icns-data",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_portal_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                unix_mode: 0o100_755,
+                data: &portal_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/com.nckrtl.conn-screen.plist",
+                unix_mode: 0o100_644,
+                data: b"<plist><dict/></plist>\n",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/_CodeSignature/CodeResources",
+                unix_mode: 0o100_644,
+                data: b"<plist/>",
+            },
+        ]);
+
+        for (label, zip, expected_code) in [
+            (
+                "missing_portal",
+                missing_portal,
+                error_code::POLICY_VIOLATION,
+            ),
+            (
+                "wrong_portal_id",
+                wrong_portal_id,
+                error_code::POLICY_VIOLATION,
+            ),
+            (
+                "missing_portal_launchd_plist",
+                missing_portal_launchd_plist,
+                error_code::POLICY_VIOLATION,
+            ),
+            (
+                "presigned_portal",
+                presigned_portal,
+                error_code::ARCHIVE_INVALID,
+            ),
+        ] {
+            let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", zip);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), expected_code, "case {label}: {err}");
+            assert!(
+                !runner
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|c| c.contains(&CODESIGN_PATH.to_owned())),
+                "codesign must not run on invalid Factory Portal ({label})"
+            );
+            assert!(objects.out_bucket.borrow().is_empty());
+        }
+    }
+
+    #[test]
     fn rejects_post_sign_tampering_bad_signatures_entitlements_and_cleans_temp() {
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
 
         let apple_default_req = r#"designated => anchor apple generic and identifier "com.nckrtl.conn-server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")"#;
 
@@ -8245,7 +8666,7 @@ mod tests {
     #[test]
     fn rejects_workspace_substitution_and_symlink_or_hardlink_redirection() {
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
 
         // External "private root file" on the same filesystem as `SCRATCH_PARENT` so hardlink
         // redirection tests exercise real `st_nlink > 1` checks rather than `EXDEV`.
@@ -8433,7 +8854,7 @@ mod tests {
         // during `codesign --force` propagates as `operation.cancelled` (not `SIGN_FAILED`),
         // uploads nothing, and cleans up the workspace.
         let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
         let e2e_cancel = Arc::new(AtomicBool::new(false));
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let fake_runner = FakeRunner::with_faults(Faults {
@@ -9068,7 +9489,11 @@ mod tests {
             "<key>CFBundleIconFile</key><string>AppIcon.icns</string>",
         );
         let station_suffix_zip = station_zip_with_plist(&station_suffix_plist);
-        let params = order_json(ApprovedBundle::Station, Vec::new(), &station_suffix_zip);
+        let params = order_json(
+            ApprovedBundle::Station,
+            station_helpers(),
+            &station_suffix_zip,
+        );
         run(
             &mini_root_host(),
             &FakeObjects::with_input("sign-in-00000001", station_suffix_zip),
@@ -9125,7 +9550,7 @@ mod tests {
             ("station_missing_icns", station_missing_icns),
             ("station_empty_icns", station_empty_icns),
         ] {
-            let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+            let params = order_json(ApprovedBundle::Station, station_helpers(), &zip);
             let err = run(
                 &mini_root_host(),
                 &FakeObjects::with_input("sign-in-00000001", zip),
@@ -9531,7 +9956,7 @@ mod tests {
             &mini_root_host(),
             &FakeObjects::with_input("sign-in-00000001", bad_station_zip.clone()),
             &FakeRunner::new(),
-            &order_json(ApprovedBundle::Station, Vec::new(), &bad_station_zip),
+            &order_json(ApprovedBundle::Station, station_helpers(), &bad_station_zip),
         )
         .expect_err("OrbitAppCommit on Station must still fail policy validation");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);

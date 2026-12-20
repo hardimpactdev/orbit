@@ -26,8 +26,9 @@ use crate::db::{
 use crate::github::{
     Repository,
     pull_requests::{
-        DiffParams, FileContentsParams, PrReadError, fetch_pr_activity, fetch_pr_detail,
-        fetch_pr_diff, fetch_pr_file_contents, fetch_pr_summary,
+        DiffParams, FileContentsParams, PrReadError, apply_viewer_login_to_activity,
+        fetch_pr_activity, fetch_pr_detail, fetch_pr_diff, fetch_pr_file_contents,
+        fetch_pr_summary,
         observe::PrObserver,
         writes::{self, InlineReviewCommentInput, PrWriteError},
     },
@@ -402,7 +403,18 @@ async fn show(
         }
     };
 
-    let (_login, can_write, profile_id) =
+    if view == "detail"
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("projectId".to_owned(), json!(project.id.to_string()));
+        obj.insert("projectTitle".to_owned(), json!(project.name));
+        obj.insert(
+            "workspaceRoot".to_owned(),
+            json!(project.root.as_deref().unwrap_or("")),
+        );
+    }
+
+    let (viewer_login, can_write, profile_id) =
         caller_viewer_summary(caller.as_ref().map(|Extension(c)| c)).await?;
     if view == "detail"
         && can_write
@@ -410,6 +422,23 @@ async fn show(
             resolve_user_token(&state.locks, api, profile_id, prefer_personal, Utc::now()).await
     {
         writes::apply_viewer_overlay(api, &resolved.token, &repo, number, &mut payload).await;
+    } else if view == "activity" {
+        if let Some(ref login) = viewer_login {
+            apply_viewer_login_to_activity(&mut payload, login);
+        }
+        if can_write
+            && let Ok(resolved) =
+                resolve_user_token(&state.locks, api, profile_id, prefer_personal, Utc::now()).await
+        {
+            writes::apply_activity_viewer_overlay(
+                api,
+                &resolved.token,
+                &repo,
+                number,
+                &mut payload,
+            )
+            .await;
+        }
     }
 
     Ok(data(HubPullRequestViewResponse {

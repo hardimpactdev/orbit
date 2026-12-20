@@ -984,6 +984,22 @@ fn extract_station_outer_zip(
             "Station manifest is missing non-empty app icon entry {expected_station_icon:?}"
         )));
     }
+    for helper in station_policy.helpers {
+        let expected_helper = format!(
+            "{}/{}",
+            station_policy.bundle_name(),
+            helper.relative_path()
+        );
+        if !manifest
+            .entries
+            .iter()
+            .any(|entry| entry.path == expected_helper && entry.kind == "file" && entry.size > 0)
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "Station manifest is missing non-empty helper entry {expected_helper:?}"
+            )));
+        }
+    }
 
     if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(SignError::ArchiveInvalid(
@@ -2224,8 +2240,6 @@ pub(crate) enum SigningFleetReadiness {
 /// Checks existing fleet readiness on `mini` before automatic signing spends a one-use signing
 /// key.
 ///
-/// - **Agent Station:** preserves existing behavior (requires `mini` registered as a keyed macOS
-///   agent with a fresh online heartbeat, not swapping, and no active `Node`/`MacosSigning` lock).
 /// - **Darwin Technician:** NEVER relies on `node.version` / `hb.version` (which both report
 ///   `"0.1.0"` on live `mini` and `nick`) or stale `tool.installed_version`, and NEVER admits
 ///   arbitrary legacy workers. Requires a fresh online heartbeat with a 40-char `runtime_version`,
@@ -2236,14 +2250,14 @@ pub(crate) enum SigningFleetReadiness {
 ///   2. A previously confirmed, durably retained signed Darwin Technician worker whose verified
 ///      executable and tarball digests match live `mini` and whose provenance is on protected
 ///      `refs/heads/main`.
-/// - **Commander Desktop:** independent of Commander's app `source_commit` (so GPUI-only commits
-///   ahead of the last agent release never stall, and older first-proof inputs predating rollout
-///   never dispatch to a pre-activation `mini`). Requires a fresh online heartbeat reporting a
-///   40-char `runtime_version` matching the Hub fleet rollout's selected compatible
-///   `target_agent_sha` (or a safe descendant proven on `main`), plus a healthy converged managed
-///   `orbit-agent` `Tool` (`status == "installed"`, `release.is_some()`, `desired_version ==
-///   installed_version == runtime_version`, and `hb.sha256` matching `tool.confirmed_agent_binary()`
-///   when recorded).
+/// - **Agent Station, Commander Desktop, and Orbit.app:** independent of the app's `source_commit`
+///   (so app-only commits ahead of the last agent release never stall, and protocol changes such
+///   as newly added Station helpers never dispatch to a pre-update `mini`). Requires a fresh
+///   online heartbeat reporting a 40-char `runtime_version` matching the Hub fleet rollout's
+///   selected compatible `target_agent_sha` (or a safe descendant proven on `main`), plus a
+///   healthy converged managed `orbit-agent` `Tool` (`status == "installed"`, `release.is_some()`,
+///   `desired_version == installed_version == runtime_version`, and `hb.sha256` matching
+///   `tool.confirmed_agent_binary()` when recorded).
 pub(crate) async fn check_signing_fleet_ready(
     gateway: &AppState,
     database_path: &Path,
@@ -2299,14 +2313,8 @@ pub(crate) async fn check_signing_fleet_ready(
         });
     }
 
-    // Preserve existing Agent Station behavior: Station signing does not depend on the newer
-    // Darwin Technician standalone-binary signing capability.
-    if candidate.product == SigningProduct::AgentStation {
-        return Ok(SigningFleetReadiness::Ready);
-    }
-
-    // Both Darwin Technician and Commander require a fresh heartbeat reporting a real 40-char
-    // commit SHA (never `node.version` / `hb.version` such as "0.1.0", and never stale
+    // Every mini signing product requires a fresh heartbeat reporting a real 40-char commit SHA
+    // (never `node.version` / `hb.version` such as "0.1.0", and never stale
     // `tool.installed_version`).
     let Some(running_sha) = hb.runtime_version.as_deref() else {
         return Ok(SigningFleetReadiness::WaitForPresence {
@@ -2327,7 +2335,6 @@ pub(crate) async fn check_signing_fleet_ready(
     }
 
     match candidate.product {
-        SigningProduct::AgentStation => unreachable!("handled above"),
         SigningProduct::DarwinTechnician => {
             return check_darwin_technician_signer_ready(
                 gateway,
@@ -2339,12 +2346,11 @@ pub(crate) async fn check_signing_fleet_ready(
             )
             .await;
         }
-        SigningProduct::Commander | SigningProduct::OrbitApp => {
-            // Commander capability depends strictly on the compatible Technician release selected
-            // by this Hub's fleet rollout — never on Commander's own app `source_commit`, so
-            // GPUI-only builds ahead of the last agent commit sign immediately without waiting for
-            // an unrelated future agent release, and older first-proof inputs never dispatch to a
-            // pre-activation `mini`.
+        SigningProduct::AgentStation | SigningProduct::Commander | SigningProduct::OrbitApp => {
+            // App signing capability depends strictly on the compatible Technician release
+            // selected by this Hub's fleet rollout — never on the app's own `source_commit`, so
+            // app-only builds ahead of the last agent commit sign immediately while protocol
+            // updates never dispatch to a pre-update `mini`.
             let Some(expected_agent_sha) =
                 target_agent_sha.filter(|sha| is_valid_source_commit(sha))
             else {
@@ -2374,7 +2380,7 @@ pub(crate) async fn check_signing_fleet_ready(
         }
     }
 
-    // Commander managed agent Tool state and confirmed binary digest check (unchanged).
+    // Managed agent Tool state and confirmed binary digest check for Station, Commander, and Orbit.app.
     let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
     let Some(tool) = tool else {
         return Ok(SigningFleetReadiness::WaitForPresence {

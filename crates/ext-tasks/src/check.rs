@@ -1,11 +1,17 @@
 //! Project check configuration and the Gateway-owned check Operation.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use orbit_extension::{
     Host, HostResult, OperationFacts, OperationOutput, OperationStatus, Refusal,
 };
-use orbit_proto::{instance_check::Checked, rpc};
+use orbit_proto::{
+    instance_check::{Checked, Commit},
+    rpc,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -141,6 +147,7 @@ pub(crate) fn start(
                 input,
                 lock,
                 Box::pin(async move {
+                    let started = Instant::now();
                     let result = if let Some(output) = unchanged {
                         Ok(Checked {
                             exit_code: 1,
@@ -161,14 +168,65 @@ pub(crate) fn start(
                     if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                         return result.map(|_| OperationOutput::default());
                     }
+                    let summary = summary(task, &commit, run, &result);
                     workflow::check_finished(&worker, task, handoff_id, commit, run, result)
                         .await?;
-                    Ok(OperationOutput::default())
+                    timed_output(summary, started.elapsed())
                 }),
             )
             .await?;
         workflow::record_check(task, op.id).await
     })
+}
+
+fn timed_output(mut summary: Value, elapsed: Duration) -> HostResult<OperationOutput> {
+    summary["seconds"] = json!((elapsed.as_secs_f64() * 10.0).round() / 10.0);
+    OperationOutput::new(summary)
+}
+
+/// Keep the settlement verdict and timing only. Diagnostics belong to the live review.
+fn summary(
+    task: i64,
+    commit: &Commit,
+    run: task_checks::Run,
+    result: &HostResult<Checked>,
+) -> Value {
+    let settlement = task_checks::Settlement::of(run, result);
+    let mut value = json!({
+        "task_id": task, "commit": commit, "status": settlement.status,
+        "exit_code": settlement.exit_code,
+    });
+    if let (None, Ok(checked)) = (run.refusal, result)
+        && let Some(report) = &checked.report
+        && report.is_consistent()
+        && report.exit_code == checked.exit_code
+    {
+        value["status"] = json!(report.status);
+        value["steps"] = report.clone().bounded().steps.into_iter().map(|step| {
+            let mut item = json!({"group": label(&step.group), "label": label(&step.step), "result": step.result});
+            if let Some(seconds) = step.seconds {
+                item["seconds"] = json!(seconds);
+            }
+            item
+        }).collect();
+    }
+    value
+}
+
+/// The wire sanitizer replaces credential separators such as '=' and '@' with underscores.
+fn label(text: &str) -> &str {
+    if [
+        text.to_owned(),
+        text.replace('_', "="),
+        text.replace('_', "@"),
+    ]
+    .iter()
+    .any(|candidate| orbit_redact::redact_credentials(candidate) != *candidate)
+    {
+        "[redacted]"
+    } else {
+        text
+    }
 }
 
 /// Why the delivery is refused without running the check: it names a commit that cannot have changed.
@@ -213,4 +271,47 @@ pub(crate) async fn cancel(host: &dyn Host, task: i64) -> HostResult<()> {
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_keeps_only_safe_metadata_with_or_without_a_report() {
+        let commit = Commit::parse(&"a".repeat(40)).unwrap();
+        let run = task_checks::Run {
+            kind: task_checks::Kind::Command,
+            refusal: None,
+        };
+        let mut checked: Checked = serde_json::from_value(json!({
+            "exit_code": 0, "output": "stdout stderr PASSWORD=hunter2",
+            "report": {"status":"passed", "exit_code":0, "steps":[
+                {"group":"rust", "step":"test", "result":"passed", "seconds":2.5,
+                 "command":"secret", "message":"secret"},
+                {"group":"rust", "step":"TOKEN=hunter2", "result":"skipped"}
+            ]}
+        }))
+        .unwrap();
+        let report = checked.report.take();
+        let expected =
+            json!({"task_id":7,"commit":commit,"status":"passed","exit_code":0,"seconds":12.3});
+        let receipt = |result: &HostResult<Checked>| {
+            timed_output(
+                summary(7, &commit, run, result),
+                Duration::from_millis(12340),
+            )
+            .unwrap()
+            .into_json()
+        };
+        let mut result = Ok(checked);
+        assert_eq!(receipt(&result), expected);
+        result.as_mut().unwrap().report = report;
+        let mut expected = expected;
+        expected["steps"] = json!([
+            {"group":"rust","label":"test","result":"passed","seconds":2.5},
+            {"group":"rust","label":"[redacted]","result":"skipped"}
+        ]);
+        assert_eq!(receipt(&result), expected);
+    }
 }

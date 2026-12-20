@@ -20,8 +20,9 @@
 #   --unsigned  assemble the complete bundle without signing it. The release workflow builds this
 #             on a GitHub-hosted Mac; the separate signer (tools/release/sign-macos.sh) signs it.
 #   --with-screen  build macos/ConnScreen with swift and embed it as Contents/Helpers/Factory Portal.app
-#             (com.nckrtl.conn-screen), signed before the outer bundle. Signed local builds only: the
-#             release signer's Station policy (macos.app_sign) admits no nested bundle yet.
+#             (com.nckrtl.conn-screen). In signed mode, the nested helper is signed before the outer
+#             bundle; in --unsigned mode, the helper is staged unsigned for macos.app_sign or
+#             tools/release/sign-macos.sh to sign inside-out.
 #   CONN_SIGN_IDENTITY  codesign identity (default: the Developer ID Application identity)
 # Prints the bundle path. Install it at ONE fixed path and replace it in place on updates.
 set -euo pipefail
@@ -55,7 +56,6 @@ done
 [[ -f "$from/sdk-host/index.mjs" ]] || fail "no sdk-host/index.mjs in $from"
 [[ -f "$icon_icns" ]] || fail "no icon at $icon_icns"
 if ((with_screen)); then
-  ((unsigned)) && fail "--with-screen needs a signed build: the release signer admits no nested bundle yet"
   [[ -f "$screen_pkg/Package.swift" ]] || fail "no Factory Portal package at $screen_pkg"
   command -v swift >/dev/null || fail "--with-screen needs swift (Xcode or the Command Line Tools)"
 fi
@@ -110,11 +110,19 @@ if ((with_screen)); then
   screen_bin="$("${screen_build[@]}" --show-bin-path)/ConnScreen"
   [[ -x "$screen_bin" ]] || fail "swift build made no ConnScreen binary at $screen_bin"
   mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
-  ditto "$screen_bin" "$helper/Contents/MacOS/ConnScreen"
+  if ((unsigned)); then
+    ditto --norsrc --noextattr --noacl "$screen_bin" "$helper/Contents/MacOS/ConnScreen"
+  else
+    ditto "$screen_bin" "$helper/Contents/MacOS/ConnScreen"
+  fi
   sed -e "s|__VERSION__|$version|g" -e "s|__BUILD__|$build|g" \
     "$screen_pkg/Resources/Info.plist" > "$helper/Contents/Info.plist"
   plutil -lint "$helper/Contents/Info.plist" >/dev/null
-  ditto "$screen_pkg/Resources/$SCREEN_BUNDLE_ID.plist" "$helper/Contents/Resources/$SCREEN_BUNDLE_ID.plist"
+  if ((unsigned)); then
+    ditto --norsrc --noextattr --noacl "$screen_pkg/Resources/$SCREEN_BUNDLE_ID.plist" "$helper/Contents/Resources/$SCREEN_BUNDLE_ID.plist"
+  else
+    ditto "$screen_pkg/Resources/$SCREEN_BUNDLE_ID.plist" "$helper/Contents/Resources/$SCREEN_BUNDLE_ID.plist"
+  fi
 fi
 
 cat > "$app/Contents/Info.plist" <<EOF
@@ -169,11 +177,17 @@ if ((unsigned)); then
   # before normalizing safe Unix modes on verified non-executable resources. Never strips +x
   # from real executable content (native binaries, shared libraries, or scripts) to conceal it.
   stage_check_unsigned() {
-    /usr/bin/python3 -I - "$1" "$BUNDLE_ID" "$version" "$commit" <<'PY'
+    /usr/bin/python3 -I - "$1" "$BUNDLE_ID" "$version" "$build" "$commit" "$with_screen" <<'PY'
 import os, plistlib, stat, struct, sys
 
 app_root = sys.argv[1]
-want_bundle_id, want_version, want_commit = sys.argv[2], sys.argv[3], sys.argv[4]
+want_bundle_id, want_version, want_build, want_commit = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+with_screen = sys.argv[6] == "1"
+
+HELPER_BUNDLE = "Contents/Helpers/Factory Portal.app"
+HELPER_EXE = f"{HELPER_BUNDLE}/Contents/MacOS/ConnScreen"
+HELPER_PLIST = f"{HELPER_BUNDLE}/Contents/Info.plist"
+HELPER_AGENT_PLIST = f"{HELPER_BUNDLE}/Contents/Resources/com.nckrtl.conn-screen.plist"
 
 FORBIDDEN_BUNDLE_SUFFIXES = (
     ".app", ".xpc", ".framework", ".appex", ".plugin", ".kext", ".qlgenerator", ".mdimporter",
@@ -188,12 +202,18 @@ FORBIDDEN_EXEC_SCRIPT_SUFFIXES = (
 ALLOWED_NON_EXEC_SHEBANG_MODULES = {
     "Contents/Resources/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs": b"#!/usr/bin/env node\n",
 }
-REQUIRED_FILES = (
+REQUIRED_FILES = [
     "Contents/Info.plist",
     "Contents/MacOS/conn-server",
     "Contents/Resources/AppIcon.icns",
     "Contents/Resources/sdk-host/index.mjs",
-)
+]
+ALLOWED_EXECUTABLES = {"Contents/MacOS/conn-server"}
+ALLOWED_NESTED_BUNDLES = set()
+if with_screen:
+    REQUIRED_FILES.extend([HELPER_PLIST, HELPER_EXE, HELPER_AGENT_PLIST])
+    ALLOWED_EXECUTABLES.add(HELPER_EXE)
+    ALLOWED_NESTED_BUNDLES.add(HELPER_BUNDLE)
 
 def fail(msg):
     sys.stderr.write(f"macos-app: {msg}\n")
@@ -224,6 +244,8 @@ def is_pe_executable(f, hdr):
     return f.read(4) == b"PE\x00\x00"
 
 def is_disallowed_nested_bundle(rel):
+    if rel in ALLOWED_NESTED_BUNDLES:
+        return False
     last = rel.rsplit("/", 1)[-1].lower()
     if any(last.endswith(ext) for ext in FORBIDDEN_BUNDLE_SUFFIXES):
         return True
@@ -238,6 +260,7 @@ dirs = [app_root]
 non_exec_files = []
 files_seen = set()
 macos_children = []
+helper_macos_children = []
 
 def walk(dir_bytes, rel_prefix):
     for name_bytes in sorted(os.listdir(dir_bytes)):
@@ -254,7 +277,7 @@ def walk(dir_bytes, rel_prefix):
         if lower in seen_lower:
             fail(f"case-colliding entry in unsigned bundle: {rel}")
         seen_lower.add(lower)
-        if rel == "Contents/_CodeSignature" or rel.startswith("Contents/_CodeSignature/"):
+        if name == "_CodeSignature" or "/_CodeSignature/" in f"/{rel}/":
             fail(f"unsigned bundle must not contain signature metadata: {rel}")
 
         full_bytes = os.path.join(dir_bytes, name_bytes)
@@ -271,18 +294,22 @@ def walk(dir_bytes, rel_prefix):
             files_seen.add(rel)
             if rel_prefix == "Contents/MacOS":
                 macos_children.append(name)
+            elif with_screen and rel_prefix == f"{HELPER_BUNDLE}/Contents/MacOS":
+                helper_macos_children.append(name)
             try:
                 f = open(full_bytes, "rb")
             except OSError as err:
                 fail(f"cannot read {rel}: {err}")
             with f:
                 hdr = f.read(4096)
-                if rel == "Contents/MacOS/conn-server":
+                if rel in ALLOWED_EXECUTABLES:
                     if not is_arm64_macho(hdr):
-                        fail("Contents/MacOS/conn-server is not a thin arm64 Mach-O binary")
+                        fail(f"{rel} is not a thin arm64 Mach-O binary")
                 else:
                     if rel.startswith("Contents/MacOS/"):
                         fail(f"unexpected file in Contents/MacOS: {rel}")
+                    if with_screen and rel.startswith(f"{HELPER_BUNDLE}/Contents/MacOS/"):
+                        fail(f"unexpected file in {HELPER_BUNDLE}/Contents/MacOS: {rel}")
                     if is_macho_header(hdr):
                         fail(f"unexpected Mach-O binary outside signing policy: {rel}")
                     if hdr[:4] == b"\x7fELF":
@@ -312,6 +339,8 @@ for required in REQUIRED_FILES:
         fail(f"required file missing from unsigned bundle: {required}")
 if macos_children != ["conn-server"]:
     fail(f"unexpected Contents/MacOS entries: {macos_children}")
+if with_screen and helper_macos_children != ["ConnScreen"]:
+    fail(f"unexpected {HELPER_BUNDLE}/Contents/MacOS entries: {helper_macos_children}")
 
 plist_path = os.path.join(app_root, "Contents/Info.plist")
 try:
@@ -332,10 +361,32 @@ for key, want in expect.items():
     if info.get(key) != want:
         fail(f"Info.plist {key} is {info.get(key)!r}, expected {want!r}")
 
+if with_screen:
+    helper_plist_path = os.path.join(app_root, HELPER_PLIST)
+    try:
+        with open(helper_plist_path, "rb") as f:
+            helper_info = plistlib.loads(f.read())
+    except Exception as err:
+        fail(f"invalid {HELPER_PLIST}: {err}")
+    helper_expect = {
+        "CFBundleIdentifier": "com.nckrtl.conn-screen",
+        "CFBundleDisplayName": "Factory Portal",
+        "CFBundleName": "Factory Portal",
+        "CFBundleExecutable": "ConnScreen",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": want_version,
+        "CFBundleVersion": want_build,
+        "LSUIElement": True,
+    }
+    for key, want in helper_expect.items():
+        if helper_info.get(key) != want:
+            fail(f"{HELPER_PLIST} {key} is {helper_info.get(key)!r}, expected {want!r}")
+
 # Normalize Unix modes only after every content and policy check passed.
 for d in dirs:
     os.chmod(d, 0o755)
-os.chmod(os.path.join(app_root, "Contents/MacOS/conn-server"), 0o755)
+for exe in ALLOWED_EXECUTABLES:
+    os.chmod(os.path.join(app_root, exe), 0o755)
 for f in non_exec_files:
     os.chmod(f, 0o644)
 PY

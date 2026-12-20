@@ -117,21 +117,22 @@ impl ConnApp {
             self.pending_restore_right_panel = None;
         }
         let linked_reload = self.reset_environment_state();
+        // The machines no one looks at wait for this connection's shell.
+        self.hold_background_linked(cx);
 
         let (connection, events) =
             Self::start_connection(config, self.device_name(), orbit_server_id.is_some());
         Self::pump_events(generation, orbit_server_id, events, cx);
 
         self.connection = Some(connection.clone());
-        let engine_started = std::time::Instant::now();
         if let Some(env) = self.server_url.clone() {
+            // Opens off the main thread; `engine_opened` logs how long it took.
             self.start_engine(&env, connection.clone(), cx);
         }
         if traced {
             crate::handover::note(format_args!(
-                "connect engine_open_ms={} linked_reload_ms={} linked_full={} linked_kept={} \
-                 linked_read={} linked_dropped={}",
-                engine_started.elapsed().as_millis(),
+                "connect linked_reload_ms={} linked_full={} linked_kept={} linked_read={} \
+                 linked_dropped={}",
                 linked_reload.took.as_millis(),
                 linked_reload.full,
                 linked_reload.kept,

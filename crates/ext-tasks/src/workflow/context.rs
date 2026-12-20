@@ -16,6 +16,7 @@ use crate::{
     receipt::Finding,
     runner::{self, Runner},
     store::{self as tasks_store, Row},
+    task_checks::{self, Kind, Observation},
 };
 
 /// Where Conn Server records a macOS task checkout: `/srv` maps to `/Users/Shared/srv` there.
@@ -39,6 +40,9 @@ pub(super) struct Pins<'a> {
     pub round: bool,
     /// The commit the reviewer last requested changes on in this piece of work.
     pub rejected: Option<&'a Commit>,
+    /// The Gateway's check of the candidate as it settles, before its row is kept. Without it, a review turn states
+    /// the kept check of the same piece of work and candidate.
+    pub check: Option<&'a Observation>,
 }
 
 /// A completed subtask a whole-task turn must keep.
@@ -62,6 +66,8 @@ pub(super) struct Facts {
     pub candidate: Option<Commit>,
     /// The last rejected commit and its blocking findings, on a re-review.
     pub rejected: Option<(Commit, Vec<Finding>)>,
+    /// What the Gateway's check verified on the candidate, on a review turn.
+    pub check: Option<Observation>,
     pub round: bool,
     pub project_instructions: Option<String>,
     /// On a whole-task turn of a task with subtasks.
@@ -113,6 +119,11 @@ pub(super) async fn gather(
         }
         _ => None,
     };
+    let check = match (candidate, pins.check) {
+        (Some(candidate), Some(live)) if live.commit == *candidate => Some(live.clone()),
+        (Some(candidate), None) => task_checks::observation(group.id, work.id, candidate).await?,
+        _ => None,
+    };
     // A provisioned Instance keeps its platform whatever the runner configuration says now
     // (`lifecycle::provision`); only a task without one reads the configuration.
     let (runner, branch, base, root) = match checkout {
@@ -133,6 +144,7 @@ pub(super) async fn gather(
         previous,
         candidate: candidate.cloned(),
         rejected,
+        check,
         round: pins.round,
         project_instructions: project.and_then(|p| p.instructions),
         completed,
@@ -186,11 +198,110 @@ pub(super) fn render(facts: &Facts) -> String {
             "- Automated check: the Project's task_check is null, so Orbit's check verifies only that HEAD is the delivered commit on a clean tree. It does not run typed `command` deliverables: run them yourself.\n",
         ),
     }
+    if let Some(candidate) = &facts.candidate {
+        observations(&mut out, candidate, facts.check.as_ref());
+    }
     out.push_str("- Boundaries: commit locally on the task branch and never push; Orbit publishes the branch. The task Instance holds no GitHub credentials and no Gateway API token.\n");
     if facts.runner.is_none() {
         out.push_str("- Network: HTTP and HTTPS leave only through the egress proxy in HTTP_PROXY and HTTPS_PROXY. There is no DNS, and sudo drops the proxy environment except for apt.\n");
     }
     out
+}
+
+/// What the Gateway's check verified on the candidate, and how the reviewer uses it.
+fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation>) {
+    let Some(check) = check else {
+        let _ = writeln!(
+            out,
+            "- Verified check observations: none kept for {}. Run what the review needs yourself.",
+            candidate.as_str()
+        );
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "- Verified check observations (from the Gateway, for delivery handoff {} of {}):",
+        check.handoff,
+        check.commit.as_str()
+    );
+    match check.kind {
+        Kind::Command => out.push_str("  - Ran: the Project's task_check command.\n"),
+        Kind::Verification => out.push_str(
+            "  - Ran: no command. The Project's task_check is null, so only the candidate commit, its HEAD and a clean tree were verified; typed `command` deliverables were not run.\n",
+        ),
+    }
+    let _ = write!(out, "  - Status: {}", check.status);
+    if let Some(code) = check.exit_code {
+        let _ = write!(out, ", exit code {code}");
+    }
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "  - Summary: {}",
+        crate::receipt::bounded(&check.summary)
+    );
+    match check.failure.as_deref() {
+        Some("setup") => out.push_str(
+            "  - Classification: setup failure, declared by a valid structured report; no code change fixes it.\n",
+        ),
+        Some(_) => out.push_str("  - Classification: check failure.\n"),
+        None => {}
+    }
+    match (&check.report, check.kind) {
+        (Some(report), _) => {
+            let _ = writeln!(
+                out,
+                "  - Report: {}, exit code {}, {} check and {} setup failures, {} steps.",
+                text(&report.status),
+                report.exit_code,
+                report.failures.check,
+                report.failures.setup,
+                report.steps.len()
+            );
+            for step in &report.steps {
+                let _ = write!(out, "    - {} / {}: {}", step.group, step.step, text(&step.result));
+                if let Some(class) = &step.failure {
+                    let _ = write!(out, " ({})", text(class));
+                }
+                out.push('\n');
+            }
+        }
+        (None, Kind::Command) => out.push_str(
+            "  - Report: none. The command sent no structured report, so no step results or setup classification are known.\n",
+        ),
+        (None, Kind::Verification) => {}
+    }
+    match &check.output {
+        Some(output) if output.lines.is_empty() => out.push_str("  - Output: empty.\n"),
+        Some(output) => {
+            let _ = write!(
+                out,
+                "  - Output (redacted tail, last {} lines",
+                output.lines.len()
+            );
+            if output.omitted > 0 {
+                let _ = write!(out, ", {} earlier lines omitted", output.omitted);
+            }
+            out.push_str("):\n");
+            for line in &output.lines {
+                let _ = writeln!(out, "    | {line}");
+            }
+        }
+        None => out.push_str(
+            "  - Output: not kept; only the review prompt sent as the check settled shows it.\n",
+        ),
+    }
+    out.push_str(
+        "  - Use these observations instead of re-running passing checks to transcribe their results. Judge the change independently: rerun a check only to close a genuine gap in this evidence, such as a deliverable the check does not cover.\n",
+    );
+}
+
+/// A report value as its JSON name.
+fn text(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "other".to_owned())
 }
 
 /// The application folder below the workspace, as the Gateway derives it from the effective web root: the root

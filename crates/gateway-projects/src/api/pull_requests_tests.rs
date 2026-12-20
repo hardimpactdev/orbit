@@ -345,11 +345,26 @@ async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: A
     )
     .await;
     assert_eq!(status, StatusCode::OK, "detail: {detail}");
-    assert_eq!(
-        detail["data"]["data"]["summary"]["title"],
-        "Fix station merge batch"
+    let detail_data = &detail["data"]["data"];
+    assert!(
+        detail_data.get("summary").is_none(),
+        "detail payload must be flat, not wrapped in `summary`: {detail_data}"
     );
-    assert_eq!(detail["data"]["data"]["checks"][0]["status"], "success");
+    assert_eq!(detail_data["provider"], "github");
+    assert_eq!(detail_data["projectId"], project.id.to_string());
+    assert_eq!(detail_data["projectTitle"], project.name);
+    assert_eq!(detail_data["repository"], "hardimpactdev/orbit");
+    assert_eq!(detail_data["number"], 383);
+    assert_eq!(detail_data["title"], "Fix station merge batch");
+    assert_eq!(detail_data["state"], "open");
+    assert_eq!(detail_data["isDraft"], false);
+    assert_eq!(
+        detail_data["mergeCapabilities"],
+        json!({"merge": true, "squash": true, "rebase": false})
+    );
+    assert!(detail_data["capabilities"].is_object());
+    assert!(detail_data["viewerPermissions"].is_object());
+    assert_eq!(detail_data["checks"][0]["status"], "success");
 
     // Activity view
     let (status, activity) = call(
@@ -360,7 +375,14 @@ async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: A
     )
     .await;
     assert_eq!(status, StatusCode::OK, "activity: {activity}");
-    assert!(activity["data"]["data"]["comments"].is_array());
+    let activity_data = &activity["data"]["data"];
+    assert_eq!(activity_data["author"]["login"], "nckrtl");
+    assert!(activity_data["comments"].is_array());
+    assert_eq!(activity_data["commentCount"], 0);
+    assert_eq!(activity_data["commentsTruncated"], false);
+    assert_eq!(activity_data["reviewThreadsTruncated"], false);
+    assert!(activity_data["reviewThreads"].is_array());
+    assert!(activity_data["commits"].is_array());
 
     // Diff view
     let (status, diff) = call(
@@ -557,4 +579,322 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
         matches!(cross_pr, Err(writes::PrWriteError::Forbidden(_))),
         "cross-PR review thread must return Forbidden: {cross_pr:?}"
     );
+}
+
+/// Minimal in-memory `tracing::Subscriber` that captures formatted event fields for leakage tests.
+#[derive(Clone, Default)]
+struct CaptureLogs {
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl CaptureLogs {
+    fn snapshot(&self) -> String {
+        self.lines.lock().expect("capture logs lock").join("\n")
+    }
+}
+
+struct LineVisitor(Vec<String>);
+
+impl tracing::field::Visit for LineVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{}={value:?}", field.name()));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.push(format!("{}={value}", field.name()));
+    }
+}
+
+impl tracing::Subscriber for CaptureLogs {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = LineVisitor(Vec::new());
+        event.record(&mut visitor);
+        self.lines
+            .lock()
+            .expect("capture logs lock")
+            .push(visitor.0.join(" "));
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn fork_delete_branch_refuses_without_calling_github_delete(app: Application) {
+    use crate::github::pull_requests::writes;
+
+    let s = state(&app).await;
+    let repo = crate::github::Repository::parse("hardimpactdev/orbit").unwrap();
+
+    // Only mock GraphQL `OrbitPrId`; NO DELETE route is registered, and `prevent_stray_requests`
+    // ensures any attempt to call GitHub DELETE fails the test immediately.
+    let _http = client::fake()
+        .with("api.github.com/graphql", |_req: &Request| {
+            FakeResponse::default().json(json!({
+                "data": {
+                    "repository": {
+                        "nameWithOwner": "hardimpactdev/orbit",
+                        "pullRequest": {
+                            "id": "PR_FORK_801",
+                            "headRefOid": SHA_A,
+                            "headRefName": "release",
+                            "isCrossRepository": true,
+                            "headRepository": { "nameWithOwner": "contributor/orbit" }
+                        }
+                    }
+                }
+            }))
+        })
+        .prevent_stray_requests();
+
+    let err = writes::run_pr_action(
+        s.github_api.as_ref(),
+        "ghp_valid_personal_token",
+        &repo,
+        801,
+        "delete-branch",
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(err, Err(writes::PrWriteError::Forbidden(_))),
+        "fork PR delete-branch must return Forbidden without calling GitHub DELETE: {err:?}"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn graphql_errors_redact_credentials_in_logs_and_502_responses(app: Application) {
+    use tracing::instrument::WithSubscriber;
+
+    use crate::github::pull_requests::writes;
+
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, Some("whsec-test")).await;
+    seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+
+    let leaked_ghs = "ghs_FakeUpstreamSecretToken1234567890";
+    let leaked_ghp = "ghp_AnotherUpstreamToken9876543210ab";
+    let leaked_gho = "gho_OverlaySecretToken1234567890abcd";
+
+    let _http = client::fake()
+        .with(
+            "api.github.com/repos/hardimpactdev/orbit/installation",
+            json!({"id": 42}),
+        )
+        .with(
+            "api.github.com/app/installations/42/access_tokens",
+            FakeResponse::default().status(201).json(json!({
+                "token": leaked_ghs,
+                "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+                "permissions": {
+                    "pull_requests": "read",
+                    "checks": "read",
+                    "statuses": "read"
+                }
+            })),
+        )
+        .with("api.github.com/graphql", move |req: &Request| {
+            let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
+            let q = body["query"].as_str().unwrap_or("");
+            if q.contains("OrbitUserPrViewerOverlay") {
+                return FakeResponse::default().json(json!({
+                    "errors": [
+                        {
+                            "message": format!(
+                                "Overlay rejected for {leaked_gho}: {}",
+                                "z".repeat(400)
+                            )
+                        }
+                    ]
+                }));
+            }
+            FakeResponse::default().json(json!({
+                "errors": [
+                    { "message": format!("Field 'name' doesn't exist on type 'Actor' using {leaked_ghs}") },
+                    { "message": format!("Conflict with token {leaked_ghp}") }
+                ]
+            }))
+        })
+        .prevent_stray_requests();
+
+    let logs = CaptureLogs::default();
+    let (status, body) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/383?view=detail",
+        None,
+    )
+    .with_subscriber(logs.clone())
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert_eq!(body["error"]["code"], "github.unavailable");
+    let message = body["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("Field 'name' doesn't exist on type 'Actor'"),
+        "expected safe schema diagnostic to surface, got: {message}"
+    );
+    assert!(
+        message.contains("[REDACTED]"),
+        "expected redaction marker in 502 message: {message}"
+    );
+    assert!(
+        !message.contains(leaked_ghs) && !message.contains(leaked_ghp),
+        "502 body must never leak credentials: {message}"
+    );
+
+    // Also exercise overlay error logging with a secret inside an oversized upstream error.
+    let repo = crate::github::Repository::parse("hardimpactdev/orbit").unwrap();
+    let mut detail = json!({ "state": "open", "isDraft": false });
+    writes::apply_viewer_overlay(s.github_api.as_ref(), leaked_gho, &repo, 383, &mut detail)
+        .with_subscriber(logs.clone())
+        .await;
+
+    let captured = logs.snapshot();
+    assert!(
+        captured.contains("Field 'name' doesn't exist on type 'Actor'"),
+        "expected schema diagnostic in logs: {captured}"
+    );
+    assert!(
+        !captured.contains(leaked_ghs)
+            && !captured.contains(leaked_ghp)
+            && !captured.contains(leaked_gho),
+        "tracing logs must never leak credentials: {captured}"
+    );
+    assert!(
+        captured.contains("Overlay rejected for [REDACTED]:"),
+        "expected redacted overlay warning in logs: {captured}"
+    );
+    assert!(
+        !captured.contains(&"z".repeat(300)),
+        "overlay warning log must be bounded: {captured}"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn graphql_resolver_errors_distinguish_502_404_and_usable_partial_data(app: Application) {
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, Some("whsec-test")).await;
+    seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+
+    let _http = client::fake()
+        .with(
+            "api.github.com/repos/hardimpactdev/orbit/installation",
+            json!({"id": 42}),
+        )
+        .with(
+            "api.github.com/app/installations/42/access_tokens",
+            FakeResponse::default().status(201).json(json!({
+                "token": "ghs_test_token_1234567890abcdef",
+                "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+                "permissions": {
+                    "pull_requests": "read",
+                    "checks": "read",
+                    "statuses": "read"
+                }
+            })),
+        )
+        .with("api.github.com/graphql", |req: &Request| {
+            let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
+            let number = body.pointer("/variables/number").and_then(Value::as_i64);
+            match number {
+                // Case 1: non-NOT_FOUND error with data.repository == null -> 502.
+                Some(901) => FakeResponse::default().json(json!({
+                    "data": { "repository": null },
+                    "errors": [{ "type": "INTERNAL", "message": "Upstream repository resolver failed" }]
+                })),
+                // Case 2: non-NOT_FOUND error with data.repository.pullRequest == null -> 502.
+                Some(902) => FakeResponse::default().json(json!({
+                    "data": { "repository": { "pullRequest": null } },
+                    "errors": [{ "type": "SERVICE_UNAVAILABLE", "message": "Pull request backend timed out" }]
+                })),
+                // Case 3: genuine NOT_FOUND error -> 404.
+                Some(903) => FakeResponse::default().json(json!({
+                    "data": { "repository": { "pullRequest": null } },
+                    "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a PullRequest with the number of 903." }]
+                })),
+                // Case 4: non-fatal partial error with usable non-null pullRequest -> 200.
+                Some(904) => {
+                    let payload: Value = serde_json::from_str(&format!(
+                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"autoMergeAllowed":false,"pullRequest":{{"id":"PR_904","number":904,"title":"Partial PR still loads","body":"Body","url":"https://github.com/hardimpactdev/orbit/pull/904","state":"OPEN","isDraft":false,"headRefName":"feat/partial","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isCrossRepository":false,"autoMergeRequest":null,"author":{{"__typename":"User","login":"nckrtl","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[]}}}}}}}},"errors":[{{"type":"FORBIDDEN","message":"Resource protected by organization SAML enforcement"}}]}}"#
+                    ))
+                    .unwrap();
+                    FakeResponse::default().json(payload)
+                }
+                _ => FakeResponse::default().status(404),
+            }
+        })
+        .prevent_stray_requests();
+
+    // Case 1: repository == null with non-NOT_FOUND error -> 502.
+    let (status, body) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/901?view=detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "case 1: {body}");
+    assert_eq!(body["error"]["code"], "github.unavailable");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Upstream repository resolver failed"),
+        "case 1 message: {body}"
+    );
+
+    // Case 2: pullRequest == null with non-NOT_FOUND error -> 502.
+    let (status, body) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/902?view=detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "case 2: {body}");
+    assert_eq!(body["error"]["code"], "github.unavailable");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Pull request backend timed out"),
+        "case 2 message: {body}"
+    );
+
+    // Case 3: genuine NOT_FOUND -> 404.
+    let (status, body) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/903?view=detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "case 3: {body}");
+    assert_eq!(body["error"]["code"], "not_found");
+
+    // Case 4: non-fatal partial error alongside non-null pullRequest -> 200.
+    let (status, body) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/904?view=detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "case 4: {body}");
+    assert_eq!(body["data"]["data"]["title"], "Partial PR still loads");
 }

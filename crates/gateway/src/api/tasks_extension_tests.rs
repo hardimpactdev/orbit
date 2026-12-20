@@ -6546,7 +6546,7 @@ async fn task_show_evidence_of_an_ended_task_is_read_from_its_records_only() {
                 "id": evidence["checks"][0]["id"], "subtask_id": sub, "handoff_id": delivery,
                 "operation_id": null, "kind": "verification", "commit": commit, "status": "passed",
                 "exit_code": 0, "summary": "The candidate commit verified.",
-                "created_at": "2026-01-01 00:00:00+00:00",
+                "created_at": "2026-01-01 00:00:00+00:00", "failure": null, "report": null,
             }]),
             "{evidence}"
         );

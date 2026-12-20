@@ -2449,8 +2449,9 @@ mod redirect_tests {
     }
 
     /// Minimal HTTP + WebSocket test fixture serving `/.well-known/t3/environment` and upgrading
-    /// `/ws` (either binary v3 or JSON v2).
-    async fn spawn_discovery_and_ws_fixture(
+    /// `/ws` (either binary v3 or JSON v2) on an already-bound TCP listener.
+    async fn spawn_discovery_and_ws_fixture_on(
+        listener: tokio::net::TcpListener,
         discovery_body: String,
         binary_v3: bool,
         answer_pings: Arc<AtomicBool>,
@@ -2467,10 +2468,8 @@ mod redirect_tests {
         use futures::{SinkExt as _, StreamExt as _};
         use serde_json::json;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        use tokio::net::TcpListener;
         use tokio_tungstenite::tungstenite::Message;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let ws_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ping_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2597,6 +2596,45 @@ mod redirect_tests {
         (addr, ws_accepts, ping_count, ws_times)
     }
 
+    async fn spawn_discovery_and_ws_fixture(
+        discovery_body: String,
+        binary_v3: bool,
+        answer_pings: Arc<AtomicBool>,
+        close_first_after_connect: bool,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        spawn_discovery_and_ws_fixture_on(
+            listener,
+            discovery_body,
+            binary_v3,
+            answer_pings,
+            close_first_after_connect,
+        )
+        .await
+    }
+
+    /// Binds a loopback TCP listener and UDP socket on the exact same port so tests can exercise
+    /// same-port QUIC discovery without port translation.
+    async fn bind_matching_tcp_and_udp() -> (tokio::net::TcpListener, tokio::net::UdpSocket) {
+        for _ in 0..32 {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("tcp bind");
+            let port = tcp.local_addr().expect("tcp addr").port();
+            if let Ok(udp) = tokio::net::UdpSocket::bind(("127.0.0.1", port)).await {
+                return (tcp, udp);
+            }
+        }
+        panic!("could not bind matching loopback TCP and UDP port");
+    }
+
     #[tokio::test]
     async fn quic_trust_rejection_never_downgrades_to_websocket() {
         use serde_json::json;
@@ -2612,19 +2650,28 @@ mod redirect_tests {
             return;
         }
 
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
         let discovery = json!({
             "environmentId": "env-pin-test",
             "binaryProtocolVersion": 3,
             "quic": {
-                "port": 3773,
+                "port": port,
                 "certSha256": "invalid-pin-must-reject",
                 "alpn": "conn-v3"
             }
         })
         .to_string();
-        let (addr, ws_accepts, _, _) =
-            spawn_discovery_and_ws_fixture(discovery, true, Arc::new(AtomicBool::new(true)), false)
-                .await;
+        let (addr, ws_accepts, _, _) = spawn_discovery_and_ws_fixture_on(
+            listener,
+            discovery,
+            true,
+            Arc::new(AtomicBool::new(true)),
+            false,
+        )
+        .await;
 
         let config = ServerConfig {
             http_base_url: url::Url::parse(&format!("http://{addr}")).expect("url"),
@@ -2660,14 +2707,106 @@ mod redirect_tests {
     }
 
     #[tokio::test]
+    async fn translated_quic_port_skips_quic_and_connects_over_ws_v3() {
+        use serde_json::json;
+        use std::time::Duration;
+
+        // Bind a UDP listener on a DIFFERENT port from the HTTP/WS listener (modeling a TCP-only
+        // port forward such as 10.44.0.18:3800 -> guest 3773) and advertise a pin that would
+        // trigger TrustRejected if QUIC were ever attempted.
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("tcp bind");
+        let tcp_port = tcp_listener.local_addr().expect("tcp addr").port();
+        let udp_listener = loop {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("udp bind");
+            if sock.local_addr().expect("udp addr").port() != tcp_port {
+                break sock;
+            }
+        };
+        let udp_port = udp_listener.local_addr().expect("udp addr").port();
+
+        let discovery = json!({
+            "environmentId": "env-translated-port",
+            "binaryProtocolVersion": 3,
+            "quic": {
+                "port": udp_port,
+                "certSha256": "invalid-pin-must-not-be-checked",
+                "alpn": "conn-v3"
+            }
+        })
+        .to_string();
+        let (addr, ws_accepts, _, _) = spawn_discovery_and_ws_fixture_on(
+            tcp_listener,
+            discovery,
+            true,
+            Arc::new(AtomicBool::new(true)),
+            false,
+        )
+        .await;
+
+        for pref in [
+            ProtocolPreference::Auto,
+            ProtocolPreference::QuicThenBinaryWsV3,
+        ] {
+            let (conn, mut events) = Connection::start_with_options(
+                ServerConfig {
+                    http_base_url: url::Url::parse(&format!("http://{addr}")).expect("url"),
+                    credential: Credential::Bearer("synthetic-bearer".to_owned()),
+                },
+                &tokio::runtime::Handle::current(),
+                StartOptions {
+                    protocol: pref,
+                    ..StartOptions::default()
+                },
+            );
+
+            let mut connected = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
+                    tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+                {
+                    connected = true;
+                    break;
+                }
+            }
+            assert!(
+                connected,
+                "translated port must connect over WS v3 for {pref:?}"
+            );
+            assert_eq!(
+                conn.active_transport(),
+                TransportKind::WebSocketBinaryV3,
+                "translated port must pick WebSocketBinaryV3 for {pref:?}"
+            );
+            assert!(
+                !conn.trust_rejected(),
+                "translated port must skip QUIC before checking any pin"
+            );
+            conn.close();
+        }
+
+        assert_eq!(ws_accepts.load(Ordering::SeqCst), 2);
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), udp_listener.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "no UDP datagram may be sent to a mismatched QUIC port"
+        );
+    }
+
+    #[tokio::test]
     async fn silent_udp_drop_races_ws_v3_fast_and_caches_negative_hint() {
         use serde_json::json;
         use std::time::Duration;
 
-        // Bind a UDP socket that never reads or replies (silent UDP blackhole).
-        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("udp bind");
+        // Bind a TCP listener and a silent UDP blackhole on the SAME port so equal-port QUIC is
+        // genuinely attempted and raced against binary WS v3.
+        let (tcp_listener, blackhole) = bind_matching_tcp_and_udp().await;
         let blackhole_port = blackhole.local_addr().expect("udp addr").port();
         let discovery = json!({
             "environmentId": "env-udp-drop",
@@ -2679,9 +2818,14 @@ mod redirect_tests {
             }
         })
         .to_string();
-        let (addr, ws_accepts, _, _) =
-            spawn_discovery_and_ws_fixture(discovery, true, Arc::new(AtomicBool::new(true)), true)
-                .await;
+        let (addr, ws_accepts, _, _) = spawn_discovery_and_ws_fixture_on(
+            tcp_listener,
+            discovery,
+            true,
+            Arc::new(AtomicBool::new(true)),
+            true,
+        )
+        .await;
 
         let started = std::time::Instant::now();
         let config = ServerConfig {

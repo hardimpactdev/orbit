@@ -222,9 +222,11 @@ impl ApprovedMacApp {
             ApprovedHelper::ConnCefHelper.relative_path(),
             ApprovedHelper::ConnCefRenderer.relative_path(),
         ];
+        const STATION_HELPER_PATHS: &[&str] = &[ApprovedHelper::FactoryPortal.relative_path()];
         match self {
             Self::Commander => COMMANDER_HELPER_PATHS,
-            Self::Station | Self::Orbit => &[],
+            Self::Station => STATION_HELPER_PATHS,
+            Self::Orbit => &[],
         }
     }
 
@@ -1027,8 +1029,11 @@ mod tests {
         assert!(app.matches_icon_plist_value("AppIcon.icns"));
         assert!(!app.matches_icon_plist_value("Conn"));
         assert_eq!(app.source_commit_plist_key(), "ConnServerCommit");
-        assert!(app.expected_helpers().is_empty());
-        assert!(app.expected_helper_paths().is_empty());
+        assert_eq!(app.expected_helpers(), &[ApprovedHelper::FactoryPortal]);
+        assert_eq!(
+            app.expected_helper_paths(),
+            &["Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen"]
+        );
         assert!(!app.allows_cef_runtime());
         assert!(app.allows_restart_if_running());
     }

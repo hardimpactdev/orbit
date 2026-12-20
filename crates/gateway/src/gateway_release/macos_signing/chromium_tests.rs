@@ -870,7 +870,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
                     bundle: app_order.bundle,
                     bundle_id: app_order.expected_bundle_id,
                     team_id: TRUSTED_TEAM_ID.into(),
-                    signed_helpers: Vec::new(),
+                    signed_helpers: app_order.helpers,
                     signed_cef_runtime: app_order.signed_cef_runtime,
                     sha256: sha256_hex(signed),
                     bytes: signed.len() as u64,
@@ -976,7 +976,8 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
         },
         "entries": [
             {"path": "Conn Server.app/Contents/Info.plist", "type": "file", "mode": 420, "size": 10, "sha256": null},
-            {"path": "Conn Server.app/Contents/Resources/AppIcon.icns", "type": "file", "mode": 420, "size": 64, "sha256": null}
+            {"path": "Conn Server.app/Contents/Resources/AppIcon.icns", "type": "file", "mode": 420, "size": 64, "sha256": null},
+            {"path": "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen", "type": "file", "mode": 493, "size": 128, "sha256": null}
         ],
     })
     .to_string()
@@ -1027,7 +1028,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
     let station_outcome = super::super::auto::reconcile(
         &gateway,
         &db_path,
-        Some(NEWER_COMMIT),
+        Some(PIN_COMMIT),
         &station_inspection,
         fast_timeouts(),
         || async { Ok(true) },

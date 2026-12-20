@@ -1080,6 +1080,11 @@ mod tests {
             let mut record = swap(id, InstallOutcome::RolledBack, Some(error));
             record.error_code = Some(code.into());
             record.busy_reason = reason;
+            let wire = serde_json::to_value(record).unwrap();
+            if reason.is_none() {
+                assert!(wire.get("busy_reason").is_none());
+            }
+            let record = serde_json::from_value(wire).unwrap();
             let failed = swap_outcome(&heartbeat(Some(record), Some("v1")), id, "v2")
                 .unwrap()
                 .unwrap_err();
@@ -1099,6 +1104,14 @@ mod tests {
         assert_eq!(
             refused(AGENT_UPDATE_BUSY, Some(BusyReason::SwapPending), "pending").1,
             Some(BusyReason::SwapPending)
+        );
+        assert_eq!(
+            refused(
+                AGENT_UPDATE_BUSY,
+                Some(BusyReason::ActiveOrders),
+                "orders still ran: op.instance.check.0 after 30s"
+            ),
+            (AGENT_UPDATE_BUSY.to_owned(), Some(BusyReason::ActiveOrders))
         );
         // The same words in the text, but no structured reason: no busy cause is inferred.
         assert_eq!(

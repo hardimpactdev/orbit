@@ -176,7 +176,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(station.bundle_id(), "com.nckrtl.conn-server");
     assert_eq!(station.executable_name(), "conn-server");
     assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
-    assert!(station.helpers.is_empty());
+    assert_eq!(station.helpers, &[ApprovedHelper::FactoryPortal]);
     assert!(station.is_release_signing_enabled());
     assert!(!station.requires_signed_cef_runtime());
     assert!(ReleaseTarget::AgentStation.is_release_signing_enabled());
@@ -486,7 +486,10 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     assert_eq!(signed.policy.bundle, ApprovedBundle::Station);
     assert_eq!(signed.receipt.bundle_id, "com.nckrtl.conn-server");
     assert_eq!(signed.receipt.team_id, TRUSTED_TEAM_ID);
-    assert!(signed.receipt.signed_helpers.is_empty());
+    assert_eq!(
+        signed.receipt.signed_helpers,
+        vec![ApprovedHelper::FactoryPortal]
+    );
     assert_eq!(signed.receipt.sha256, sha256_hex(SIGNED_ZIP));
     assert_eq!(signed.archive, SIGNED_ZIP);
     assert_eq!(agent.stored_object_count(), 0);
@@ -4591,4 +4594,69 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
         .unwrap_err();
     assert_eq!(err.code(), "operation.idempotency_conflict");
     assert_eq!(err.http_status(), StatusCode::CONFLICT);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn verify_retained_station_signing_accepts_legacy_empty_helpers_and_rejects_mismatch(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("station-legacy-store");
+    let req = sample_station_artifact_request("station-legacy-0.7.8");
+    let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_ZIP, &store)
+        .await
+        .expect("retained station signing succeeds");
+
+    // Simulate a Station run stored before Factory Portal was added (`helpers: []`).
+    let mut legacy_op = retained.signed.operation.clone();
+    legacy_op
+        .input
+        .as_object_mut()
+        .expect("input obj")
+        .insert("helpers".into(), json!([]));
+    let mismatched_op = legacy_op.clone();
+    legacy_op
+        .result
+        .as_mut()
+        .expect("result")
+        .as_object_mut()
+        .expect("result obj")
+        .get_mut("receipt")
+        .expect("receipt")
+        .as_object_mut()
+        .expect("receipt obj")
+        .insert("signed_helpers".into(), json!([]));
+
+    let verified = verify_retained_station_signing(
+        &s,
+        &caller,
+        &legacy_op,
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP).as_str(),
+    )
+    .await
+    .expect("legacy stored Station run with helpers=[] must stay deliverable");
+    assert_eq!(verified.signed_sha256, sha256_hex(SIGNED_ZIP));
+    assert_eq!(verified.signed_bytes, SIGNED_ZIP.len() as u64);
+
+    // Mismatched stored input (`[]`) vs receipt (`["factory_portal"]`) must still fail closed.
+    let err = verify_retained_station_signing(
+        &s,
+        &caller,
+        &mismatched_op,
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP).as_str(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::BAD_RECEIPT);
 }

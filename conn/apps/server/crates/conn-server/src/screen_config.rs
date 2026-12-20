@@ -194,6 +194,7 @@ fn run_cli(args: &[String], paths: &ScreenPaths, supported: bool) -> Result<Stri
                 "config": config_path,
                 "socket": socket,
                 "socketPresent": present,
+                "bundledHelper": supported.then(bundled_helper).flatten(),
             })
             .to_string())
         }
@@ -227,13 +228,26 @@ pub const AGENT_LABEL: &str = "com.nckrtl.conn-screen";
 
 /// `Conn Server.app/Contents/Helpers/Factory Portal.app`, beside this executable.
 fn bundled_helper() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let app = exe
-        .parent()?
-        .parent()?
-        .join("Helpers")
-        .join("Factory Portal.app");
-    app.is_dir().then_some(app)
+    bundled_helper_for(&std::env::current_exe().ok()?)
+}
+
+fn bundled_helper_for(exe: &Path) -> Option<PathBuf> {
+    let helper_beside = |path: &Path| {
+        let app = path
+            .parent()?
+            .parent()?
+            .join("Helpers")
+            .join("Factory Portal.app");
+        app.join("Contents/MacOS/ConnScreen")
+            .is_file()
+            .then_some(app)
+    };
+    helper_beside(exe).or_else(|| {
+        let resolved = std::fs::canonicalize(exe).ok()?;
+        (resolved != exe)
+            .then(|| helper_beside(&resolved))
+            .flatten()
+    })
 }
 
 /// Fills the LaunchAgent template that ships in `Factory Portal.app/Contents/Resources`.
@@ -755,6 +769,28 @@ mod tests {
             run_cli(&args("on"), &paths, true).unwrap_err().0,
             2,
             "unknown word"
+        );
+    }
+
+    #[test]
+    fn bundled_helper_resolves_directly_and_across_symlinks() {
+        let dir = Scratch::new();
+        let bundle = dir.path().join("Conn Server.app");
+        let exe = bundle.join("Contents/MacOS/conn-server");
+        let helper = bundle.join("Contents/Helpers/Factory Portal.app");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(bundled_helper_for(&exe), None);
+
+        std::fs::create_dir_all(helper.join("Contents/MacOS")).unwrap();
+        std::fs::write(helper.join("Contents/MacOS/ConnScreen"), b"").unwrap();
+        assert_eq!(bundled_helper_for(&exe), Some(helper.clone()));
+
+        let link = dir.path().join("current");
+        std::os::unix::fs::symlink(exe.parent().unwrap(), &link).unwrap();
+        assert_eq!(
+            bundled_helper_for(&link.join("conn-server")),
+            Some(std::fs::canonicalize(&helper).unwrap())
         );
     }
 }
