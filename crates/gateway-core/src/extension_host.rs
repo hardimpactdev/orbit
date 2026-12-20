@@ -1578,6 +1578,29 @@ impl<S: Resources> Host for GatewayHost<S> {
     fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(realtime::publish_extension(event))
     }
+
+    fn purge_archived_annotations<'a>(
+        &'a self,
+        task_ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            db::annotations::purge_archived(task_ids, chrono::Utc::now())
+                .await
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    fn drain_annotation_purge(&self) -> BoxFuture<'_, HostResult<usize>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            self.state
+                .screenshots
+                .drain_purged()
+                .await
+                .map_err(db_error)
+        })
+    }
 }
 
 #[cfg(test)]

@@ -1106,4 +1106,24 @@ pub trait Host: Transactions {
     fn enabled_dependents<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>>;
     /// Queues a validated client event for the current transaction's commit.
     fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>>;
+    /// Ends the raw annotation capture context of archived Tasks: records each of `task_ids` (the archived parent and
+    /// every subtask) as archived, empties the payload of each annotation bound to one, and queues its screenshot file
+    /// for unlinking. Joins the caller's transaction, so call it inside the archive's; it never touches a file.
+    /// Repeating it changes nothing more. Annotation writes that name an archived Task are refused from then on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Gateway database is unavailable.
+    fn purge_archived_annotations<'a>(
+        &'a self,
+        task_ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<()>>;
+    /// Unlinks the screenshot files queued by [`Self::purge_archived_annotations`] and answers how many went. Call it
+    /// right after the archive commits. A file that cannot be unlinked stays queued and is retried at the next drain
+    /// and at Gateway startup, so a caller may log a refusal and carry on.
+    ///
+    /// # Errors
+    ///
+    /// Refuses while a Gateway database transaction is open, or if the Gateway database is unavailable.
+    fn drain_annotation_purge(&self) -> BoxFuture<'_, HostResult<usize>>;
 }

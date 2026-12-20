@@ -1,13 +1,20 @@
 //! `task:archive` deletes every temporary export of a task in one transaction, keeps its durable evidence, repeats
-//! without change, refuses tasks that have not ended, and the database refuses exports once a task is archived.
+//! without change, refuses tasks that have not ended, and the database refuses exports once a task is archived. It
+//! has the Gateway purge the annotations of the task and its subtasks in the same transaction and drains the purged
+//! screenshot files only after the commit.
 
 use chrono::Utc;
 use laravel::Application;
+
+use std::sync::atomic::Ordering;
+
+use orbit_extension::Refusal;
 
 use super::history::{Capture, Export, store_child_export, store_export};
 use super::{Archived, archive_in_transaction};
 use crate::store::sql;
 use crate::tasks;
+use crate::workflow::wake_tests::{Fake, fake};
 
 const EXPORT: Export<'static> = Export {
     messages: "[redacted messages]",
@@ -15,8 +22,9 @@ const EXPORT: Export<'static> = Export {
     capture: Capture::COMPLETE,
 };
 
+/// The test database with the [`Fake`] Host, which records each annotation purge and drain.
 fn app() -> Application {
-    crate::tests::app()
+    crate::workflow::wake_tests::app()
 }
 
 async fn run(statement: &'static str) {
@@ -102,7 +110,22 @@ async fn fixture() {
 }
 
 async fn archive(id: i64) -> orbit_extension::HostResult<Archived> {
-    tasks::transaction(archive_in_transaction(id, Utc::now())).await
+    let host = fake("awake").await;
+    tasks::transaction(archive_in_transaction(&*host, id, Utc::now())).await
+}
+
+/// The Task IDs of each annotation purge the Host was asked for, in order.
+async fn purges() -> Vec<Vec<i64>> {
+    fake("awake")
+        .await
+        .annotation_purges
+        .lock()
+        .unwrap()
+        .clone()
+}
+
+async fn drains() -> usize {
+    fake("awake").await.annotation_drains.load(Ordering::SeqCst)
 }
 
 /// One export per conversation, never replaced once complete; an incomplete one gives way to a complete one in place;
@@ -168,6 +191,11 @@ async fn task_archive_purges_every_attempt_and_child_thread_and_keeps_evidence(_
     assert_eq!(archive(10).await.unwrap(), Archived::Now);
     assert_eq!(exports(10).await, 0);
     assert_eq!(exports(20).await, 1, "another task's history stays");
+    assert_eq!(
+        purges().await,
+        vec![vec![10, 11]],
+        "the Gateway purges the annotations of the task and its subtask"
+    );
     let row = tasks::find(10).await.unwrap();
     assert!(row.archived_at.is_some());
     assert_eq!(row.status, "completed");
@@ -209,6 +237,8 @@ async fn task_archive_repeats_without_change(_app: Application) {
     let again = tasks::find(20).await.unwrap();
     assert_eq!(again.archived_at, first.archived_at);
     assert_eq!(again.updated_at, first.updated_at);
+    // The Gateway's purge repeats without change, so a repeat asks for it again.
+    assert_eq!(purges().await, vec![vec![20], vec![20]]);
 }
 
 /// A task that has not ended and a subtask are refused, and nothing changes.
@@ -224,6 +254,51 @@ async fn task_archive_refuses_active_tasks_and_subtasks(_app: Application) {
     assert!(tasks::find(30).await.unwrap().archived_at.is_none());
     assert_eq!(exports(30).await, 1);
     assert_eq!(exports(10).await, 5);
+    assert!(
+        purges().await.is_empty(),
+        "a refused archive purges nothing"
+    );
+}
+
+/// A Gateway that refuses the annotation purge rolls back the whole archive: the task is not archived and its history
+/// stays whole.
+#[laravel::test(app = app)]
+async fn task_archive_rolls_back_when_the_annotation_purge_fails(_app: Application) {
+    fixture().await;
+    let host = fake("awake").await;
+    *host.annotation_purge_refusal.lock().unwrap() =
+        Some(Refusal::new(503, "database.unavailable", "down"));
+    assert_eq!(archive(10).await.unwrap_err().code, "database.unavailable");
+    assert!(tasks::find(10).await.unwrap().archived_at.is_none());
+    assert_eq!(exports(10).await, 5);
+    *host.annotation_purge_refusal.lock().unwrap() = None;
+    assert_eq!(archive(10).await.unwrap(), Archived::Now);
+    assert_eq!(purges().await, vec![vec![10, 11]]);
+}
+
+/// `task:archive` drains the purged screenshot files once its transaction commits, never inside it. A drain that fails
+/// leaves the files queued in the Gateway for its next drain and startup, so the archive still succeeds. A refused
+/// archive drains nothing.
+#[laravel::test(app = app)]
+async fn task_archive_drains_the_annotation_purge_after_the_commit(_app: Application) {
+    fixture().await;
+    let host: std::sync::Arc<Fake> = fake("awake").await;
+    super::archive(&*host, 10).await.unwrap();
+    assert!(tasks::find(10).await.unwrap().archived_at.is_some());
+    assert_eq!(purges().await, vec![vec![10, 11]]);
+    assert_eq!(drains().await, 1);
+
+    *host.annotation_drain_refusal.lock().unwrap() =
+        Some(Refusal::new(503, "database.unavailable", "down"));
+    super::archive(&*host, 20).await.unwrap();
+    assert!(tasks::find(20).await.unwrap().archived_at.is_some());
+    assert_eq!(drains().await, 2);
+
+    assert_eq!(
+        super::archive(&*host, 30).await.unwrap_err().code,
+        "tasks.not_archivable"
+    );
+    assert_eq!(drains().await, 2, "a refused archive drains nothing");
 }
 
 /// A purge that fails part-way rolls back the whole archive: the task is not archived and its history stays whole.

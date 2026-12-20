@@ -122,6 +122,12 @@ pub(crate) struct Fake {
     turn_status_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) turn_status_reads: std::sync::atomic::AtomicUsize,
     pub(super) node_offline: Mutex<bool>,
+    /// The Task IDs of each annotation purge, in order, and how many drains ran.
+    pub(crate) annotation_purges: Mutex<Vec<Vec<i64>>>,
+    pub(crate) annotation_drains: std::sync::atomic::AtomicUsize,
+    /// How the Gateway refuses the next annotation purges and drains, while set.
+    pub(crate) annotation_purge_refusal: Mutex<Option<Refusal>>,
+    pub(crate) annotation_drain_refusal: Mutex<Option<Refusal>>,
     pub(super) instance_override: Mutex<Option<InstanceOverride>>,
     pub(super) check_calls: Mutex<Vec<CheckCall>>,
     pub(super) check_results: Mutex<std::collections::VecDeque<HostResult<Checked>>>,
@@ -1293,6 +1299,34 @@ impl Host for Fake {
 
     fn publish_live(&self, _event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn purge_archived_annotations<'a>(
+        &'a self,
+        task_ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        // The Fake keeps no annotations: it records the call.
+        Box::pin(async move {
+            if let Some(refusal) = self.annotation_purge_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            self.annotation_purges
+                .lock()
+                .unwrap()
+                .push(task_ids.to_vec());
+            Ok(())
+        })
+    }
+
+    fn drain_annotation_purge(&self) -> BoxFuture<'_, HostResult<usize>> {
+        Box::pin(async move {
+            self.annotation_drains
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.annotation_drain_refusal.lock().unwrap().clone() {
+                Some(refusal) => Err(refusal),
+                None => Ok(0),
+            }
+        })
     }
 }
 

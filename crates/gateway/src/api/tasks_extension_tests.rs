@@ -1092,6 +1092,16 @@ async fn task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_onc
     drop(held);
     assert_eq!(show(&s, &id).await["archived_at"], Value::Null);
     assert!(wake_updates(&app).await.is_empty());
+    let archived_annotation_tasks = db::sql("SELECT count(*) FROM archived_annotation_tasks")
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(
+        archived_annotation_tasks,
+        Some(0),
+        "a refused archive purges no annotation"
+    );
 
     let (status, body) = call(&s, Method::POST, &archive, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1104,6 +1114,32 @@ async fn task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_onc
     assert_eq!(updates[0]["id"], id);
     // The event names the task only: no conversation text.
     assert_eq!(updates[0]["data"], json!({"task_id": id}));
+    // The Gateway recorded the task and both subtasks as archived for its annotations, in the archive's transaction,
+    // and drained the purge after the commit.
+    let archived_ids = db::sql("SELECT task_id FROM archived_annotation_tasks ORDER BY task_id")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get::<i64>(0).unwrap())
+        .collect::<Vec<_>>();
+    let mut expected = vec![id.as_i64().unwrap()];
+    expected.extend(
+        created["data"]["subtasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|subtask| subtask["id"].as_i64().unwrap()),
+    );
+    expected.sort_unstable();
+    assert_eq!(archived_ids, expected);
+    let queued = db::sql("SELECT count(*) FROM annotation_purge_files")
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(queued, Some(0));
 
     let (repeated, error) = tool(&s, "task-archive", json!({"task": id})).await;
     assert!(!error, "{repeated}");
