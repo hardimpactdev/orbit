@@ -73,7 +73,7 @@ sequenceDiagram
           %%> - held by a busy Node: `node.converge_held` whose `held_by` names a Node of this same Operation whose own outcome is that busy swap
           %%> - at least one Node is busy; Nodes that converged or stayed `unchanged` are already current and count for nothing
           %%> - any other code, a missing or other `busy_reason` (`swap_pending`), a generic hold, a hold whose `held_by` is not busy, or an unreadable result is a failure; text and timestamps are never read
-          %%> - retries are counted per `(node, agent_sha)` in the rollout record: at most 3 more fleet converges after 30, 60 and 120 s; each busy Node uses its next slot and the wait is the longest of their delays
+          %%> - each Node and Agent commit has separate retry limits for each cause. For `replica_transfer`, retry after 30, 60 and 120 s. For `active_orders`, retry every 60 s up to 20 times. When several Nodes are busy, wait for the longest delay
           %%> - the record survives a Gateway restart; the timer resumes from `next_retry_at`, at once if that passed
           %%> - pins, watermarks and the pause stay unchanged; the failed Operation keeps its error in history
         else Busy swap with no retry left, or any other failure

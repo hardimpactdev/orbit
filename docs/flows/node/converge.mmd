@@ -166,7 +166,7 @@ sequenceDiagram
           Note over N: Keep the running agent<br/>tool.agent_update_busy · no restart
           %%> What it does:
           %%> - a live development replica transfer keeps the swap from starting: the agent drops the plan, keeps serving the transfer and reports the install record `rolled_back` with `error_code` `tool.agent_update_busy` and `busy_reason` `replica_transfer`
-          %%> - if orders still run after 30 s, the agent reports `busy_reason` `active_orders`, leaves those orders running and accepts new orders again
+          %%> - if orders still run after 3 s, the agent reports `busy_reason` `active_orders`, leaves those orders running and accepts new orders again
           %%> - a second pending swap reports `busy_reason` `swap_pending`; an install already running refuses the order itself with no `busy_reason`
           %%> - the Gateway never forces a restart; the node fails this Operation with `tool.agent_update_busy` and its `busy_reason` in `result.nodes.<node>`
         end
