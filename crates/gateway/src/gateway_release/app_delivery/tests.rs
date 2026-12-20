@@ -2078,3 +2078,18 @@ async fn promoted_station_refuses_a_signing_run_of_another_input(app: Applicatio
     let report = reconcile_with_options(&fx.gateway, &test_opts(Utc::now())).await;
     assert_station_refused(&report, &fx.seen, "signing provenance does not verify");
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn promoted_station_refuses_delivery_when_active_promotion_is_corrupt(app: Application) {
+    use crate::gateway_release::automation::promoted::{DNS, tests};
+
+    let fx = promoted_station_fixture(&app, COMMIT_V1, &sha256_of(STATION_UNSIGNED_ZIP)).await;
+    let t0 = Utc::now();
+    publish_station_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 21_000_000, t0, true).await;
+    let mut corrupt: Value = serde_json::from_slice(&tests::promoted_manifest()).unwrap();
+    corrupt["artifacts"].as_object_mut().unwrap().remove(DNS);
+    tests::store(&orbit_gateway_projects::github::release::manifest::canonical(&corrupt)).await;
+
+    let report = reconcile_with_options(&fx.gateway, &test_opts(t0)).await;
+    assert_station_refused(&report, &fx.seen, "waits for a readable promotion");
+}

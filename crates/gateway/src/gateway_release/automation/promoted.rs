@@ -4,10 +4,11 @@
 //! Once the Hub holds an active promotion, every consumer takes the approved entry of the promoted
 //! manifest (`release_storage::promotion`), and an independent newer green build on main is never
 //! selected. A consumer moves only forward: it adopts the approved build when that build strictly
-//! advances what it already runs, and keeps what it runs otherwise. The promoted manifest is the only
-//! product version authority: a Hub without a promotion selects, pins and installs nothing and fails
-//! closed with [`RELEASE_MISSING`], and an active promotion the Hub cannot read fails closed too. No
-//! consumer ever falls back to the latest green build or to a version compiled into a binary.
+//! advances what it already runs, and keeps what it runs otherwise. Before the Hub's first
+//! promotion there is no promoted set and consumers keep their latest-green selection so continuous
+//! fleet auto-deployment keeps working. An active promotion the Hub cannot read, or whose manifest
+//! is missing or incomplete, fails closed with [`RELEASE_INVALID`] or [`RELEASE_MISSING`]: no
+//! consumer ever falls back to latest-green once a promotion is active.
 //!
 //! Pending entries (`PENDING_POLICY`) are the carried promoted bytes, built at their own commit; they
 //! are consumed as that build and never presented as a build of the candidate's source.
@@ -45,65 +46,77 @@ pub(crate) const STATION_LINUX: &str = "station-linux-x86_64";
 /// Apple signing input; the Hub delivers only the Mini-signed output its signing provenance binds to it.
 pub(crate) const STATION_DARWIN: &str = "station-darwin-arm64";
 
-/// The error code of a product selection refused because the Hub holds no promoted release.
+/// The error code of an active promotion whose stored manifest or required artifact entry is missing.
 pub(crate) const RELEASE_MISSING: &str = "release_promotion.missing";
+
+/// The error code of an active promotion that could not be read or failed manifest integrity checks.
+pub(crate) const RELEASE_INVALID: &str = "release_promotion.invalid";
 
 /// The error code of a build refused because the active promotion does not approve its commit.
 pub(crate) const NOT_PROMOTED: &str = "release_promotion.not_promoted";
 
-/// The stored active promoted release, or None while the Hub holds no promotion. Only the recipe check
-/// and baseline publication read this; every product consumer goes through [`active_release`].
+/// Classifies a promotion error string into [`RELEASE_MISSING`] or [`RELEASE_INVALID`].
+pub(crate) fn error_code(message: &str) -> &'static str {
+    if message.starts_with(RELEASE_MISSING) {
+        RELEASE_MISSING
+    } else {
+        RELEASE_INVALID
+    }
+}
+
+/// The stored active promoted release, or `Ok(None)` while the Hub holds no promotion. Fails closed
+/// with [`RELEASE_INVALID`] or [`RELEASE_MISSING`] when an active promotion cannot be read.
 pub(crate) async fn stored_release() -> Result<Option<PromotedRelease>, String> {
     let stored = promotion::active_manifest()
         .await
-        .map_err(|error| format!("read the active promoted release: {error}"))?;
-    match (
-        stored,
-        promotion::active().await.map_err(|e| e.to_string())?,
-    ) {
+        .map_err(|error| format!("{RELEASE_INVALID}: read the active promoted release: {error}"))?;
+    let active = promotion::active()
+        .await
+        .map_err(|error| format!("{RELEASE_INVALID}: read the active promoted release: {error}"))?;
+    match (stored, active) {
         (Some(stored), _) => PromotedRelease::read(&stored.manifest)
             .map(Some)
             .map_err(|error| {
                 format!(
-                    "read the active promoted release {}: {error}",
+                    "{RELEASE_INVALID}: read the active promoted release {}: {error}",
                     stored.sha256
                 )
             }),
         (None, Some(active)) => Err(format!(
-            "the active promoted release {} is not stored",
+            "{RELEASE_MISSING}: the active promoted release {} is not stored",
             active.active_sha256
         )),
         (None, None) => Ok(None),
     }
 }
 
-/// The active promoted release, the sole product version authority. Fails closed with
-/// [`RELEASE_MISSING`] while the Hub holds no promotion, and when the promotion cannot be read.
-pub(crate) async fn active_release() -> Result<PromotedRelease, String> {
-    stored_release().await?.ok_or_else(|| {
-        format!(
-            "{RELEASE_MISSING}: the Hub holds no promoted release, so no product build is selected"
-        )
-    })
+/// The approved entry of `artifact` in the active promoted release: `Ok(None)` while the Hub holds
+/// no promotion, an error when an active promotion cannot be read ([`RELEASE_INVALID`]) or does not
+/// list `artifact` ([`RELEASE_MISSING`]).
+pub(crate) async fn approved(artifact: &str) -> Result<Option<Artifact>, String> {
+    let Some(release) = stored_release().await? else {
+        return Ok(None);
+    };
+    release
+        .artifact(artifact)
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "{RELEASE_MISSING}: the promoted release {} does not list {artifact}",
+                release.sha256
+            )
+        })
 }
 
-/// The approved entry of `artifact` in the active promoted release: an error when the Hub holds no
-/// promotion ([`RELEASE_MISSING`]), when the promotion cannot be read, or when it does not list it.
-pub(crate) async fn approved(artifact: &str) -> Result<Artifact, String> {
-    let release = active_release().await?;
-    release.artifact(artifact).cloned().ok_or_else(|| {
-        format!(
-            "{RELEASE_MISSING}: the promoted release {} does not list {artifact}",
-            release.sha256
-        )
-    })
-}
-
-/// Refuses `sha256` as the build of `artifact` at `commit` unless the active promotion approves
-/// exactly that commit with exactly that digest: a replaced or tampered builds-main asset, an
-/// unpromoted commit, or a Hub without a promotion is never installed or pinned.
+/// Refuses `sha256` as the build of `artifact` at `commit` when the active promotion does not
+/// approve exactly that commit with exactly that digest: a replaced or tampered builds-main asset
+/// or an unpromoted commit is never installed or pinned while a promotion is active. Without a
+/// promotion nothing is compared; an unreadable active promotion fails closed.
 pub(crate) async fn check_digest(artifact: &str, commit: &str, sha256: &str) -> Result<(), String> {
-    let approved = approved(artifact).await?;
+    let Some(approved) = approved(artifact).await? else {
+        return Ok(());
+    };
     verify_entry(&approved, artifact, commit, sha256)
 }
 
@@ -256,24 +269,28 @@ const TECHNICIAN: &str = "technician";
 /// The Station component.
 const STATION: &str = "station";
 
-/// The approved `station-darwin-arm64` entry of the active promotion: an error while the Hub holds no
-/// promotion ([`RELEASE_MISSING`]), when it cannot be read, or when the entry is not exactly the macOS
-/// Station built at a full commit with a SHA-256 digest. Its `built_at` is the entry's own build commit,
-/// so a carried Station keeps the commit it was built at.
-pub(crate) async fn darwin_station() -> Result<Artifact, String> {
-    let entry = approved(STATION_DARWIN).await?;
+/// The approved `station-darwin-arm64` entry of the active promotion: `Ok(None)` while the Hub
+/// holds no promotion, an error when an active promotion cannot be read or the entry is not exactly
+/// the macOS Station built at a full commit with a SHA-256 digest. Its `built_at` is the entry's
+/// own build commit, so a carried Station keeps the commit it was built at.
+pub(crate) async fn darwin_station() -> Result<Option<Artifact>, String> {
+    let Some(entry) = approved(STATION_DARWIN).await? else {
+        return Ok(None);
+    };
     exact(&entry, STATION_DARWIN, STATION, "darwin-arm64")?;
-    Ok(entry)
+    Ok(Some(entry))
 }
 
-/// The approved `station-linux-x86_64` entry of the active promotion, the only Linux Station identity
-/// the Hub mirrors, pins or rolls out: an error while the Hub holds no promotion ([`RELEASE_MISSING`]),
-/// when it cannot be read, or when the entry is not exactly the Linux Station built at a full commit
-/// with a SHA-256 digest. A carried entry keeps the commit it was built at.
-pub(crate) async fn linux_station() -> Result<Artifact, String> {
-    let entry = approved(STATION_LINUX).await?;
+/// The approved `station-linux-x86_64` entry of the active promotion: `Ok(None)` while the Hub
+/// holds no promotion, an error when an active promotion cannot be read or the entry is not exactly
+/// the Linux Station built at a full commit with a SHA-256 digest. A carried entry keeps the commit
+/// it was built at.
+pub(crate) async fn linux_station() -> Result<Option<Artifact>, String> {
+    let Some(entry) = approved(STATION_LINUX).await? else {
+        return Ok(None);
+    };
     exact(&entry, STATION_LINUX, STATION, "linux-x86_64")?;
-    Ok(entry)
+    Ok(Some(entry))
 }
 
 /// Both Technician entries of one promoted release snapshot. Each platform moves to its own entry's
@@ -305,10 +322,10 @@ impl Technicians {
         })
     }
 
-    /// The Technician entries of the active promotion: an error while the Hub holds no promotion
-    /// ([`RELEASE_MISSING`]), when it cannot be read, or when an entry is not exact.
-    pub(crate) async fn active() -> Result<Self, String> {
-        Self::of(&active_release().await?)
+    /// The Technician entries of the active promotion: `Ok(None)` while the Hub holds no promotion,
+    /// an error when an active promotion cannot be read or an entry is not exact.
+    pub(crate) async fn active() -> Result<Option<Self>, String> {
+        stored_release().await?.as_ref().map(Self::of).transpose()
     }
 }
 
@@ -356,27 +373,65 @@ where
     }
 }
 
-/// The build of `artifact` a consumer running `running` should move to: the approved build when it
-/// strictly advances `running` and is not `excluded` (a failed release), else None. An independent
-/// newer green build is never chosen, and nothing is selected without a promotion. A missing or
-/// unreadable promotion is [`github::GitHubError::Unavailable`], so the consumer selects nothing,
-/// keeps what it runs, and retries.
-pub(crate) async fn select<D, DF>(
+/// Why selecting an artifact failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectError {
+    /// GitHub could not answer the legacy or ancestry check.
+    Source(github::GitHubError),
+    /// An active promotion exists, or its pointer exists, but could not be read or does not list
+    /// the artifact.
+    Promotion { code: &'static str, message: String },
+}
+
+impl SelectError {
+    pub(crate) fn from_promotion_error(message: String) -> Self {
+        let code = error_code(&message);
+        Self::Promotion { code, message }
+    }
+}
+
+impl std::fmt::Display for SelectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source(error) => error.fmt(f),
+            Self::Promotion { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl From<github::GitHubError> for SelectError {
+    fn from(error: github::GitHubError) -> Self {
+        Self::Source(error)
+    }
+}
+
+/// The build of `artifact` a consumer running `running` should move to. With an active promotion:
+/// the approved build when it strictly advances `running` and is not `excluded` (a failed release),
+/// else None; an independent newer green build is never chosen. Without a promotion: `legacy`
+/// (latest green). An active promotion that cannot be read or does not list `artifact` fails closed
+/// with [`SelectError::Promotion`] and never falls back to `legacy`.
+pub(crate) async fn select<L, LF, D, DF>(
     artifact: &str,
     running: Option<&str>,
     excluded: impl Fn(&str) -> bool,
+    legacy: L,
     descends: D,
-) -> github::Result<Option<String>>
+) -> Result<Option<String>, SelectError>
 where
+    L: FnOnce() -> LF,
+    LF: Future<Output = github::Result<Option<String>>>,
     D: FnOnce(String, String) -> DF,
     DF: Future<Output = github::Result<bool>>,
 {
     match approved(artifact).await {
-        Ok(approved) if excluded(&approved.built_at) => Ok(None),
-        Ok(approved) => successor(&approved.built_at, running, descends).await,
+        Ok(None) => legacy().await.map_err(SelectError::Source),
+        Ok(Some(approved)) if excluded(&approved.built_at) => Ok(None),
+        Ok(Some(approved)) => successor(&approved.built_at, running, descends)
+            .await
+            .map_err(SelectError::Source),
         Err(error) => {
-            tracing::warn!(%error, artifact, "no readable promoted release; selecting nothing");
-            Err(github::GitHubError::Unavailable)
+            tracing::warn!(%error, artifact, "promoted release unreadable; selecting nothing");
+            Err(SelectError::from_promotion_error(error))
         }
     }
 }

@@ -38,7 +38,113 @@ pub(super) mod fleet;
 pub(crate) mod promoted;
 
 const PERIOD: Duration = Duration::from_secs(5 * 60);
+/// Bounded exponential backoff for transient GitHub unavailability (`GitHubError::Unavailable`) in
+/// webhook mode so auto-release recovers automatically without needing another webhook.
+const SOURCE_RETRY_BACKOFFS: [Duration; 4] = [
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(900),
+];
 const PATH: &str = "/api/v1/gateway/release-automation";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SourceRetryBackoff {
+    failures: usize,
+}
+
+impl SourceRetryBackoff {
+    fn next_delay(&mut self) -> Duration {
+        let idx = self.failures.min(SOURCE_RETRY_BACKOFFS.len() - 1);
+        self.failures = self.failures.saturating_add(1);
+        SOURCE_RETRY_BACKOFFS[idx]
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+fn resolve_source_retry(
+    webhook_configured: bool,
+    backoff: &mut SourceRetryBackoff,
+    now: Instant,
+) -> Work {
+    if webhook_configured {
+        let delay = backoff.next_delay();
+        tracing::info!(
+            retry_in_secs = delay.as_secs(),
+            "scheduling bounded retry after transient GitHub source error in webhook mode"
+        );
+        Work::RetrySource(now + delay)
+    } else {
+        backoff.reset();
+        Work::Idle
+    }
+}
+
+#[derive(Debug)]
+enum InspectError {
+    Source {
+        error: github::GitHubError,
+        head: Option<String>,
+    },
+    Promotion {
+        code: &'static str,
+        message: String,
+        head: Option<String>,
+    },
+}
+
+impl InspectError {
+    fn from_select(error: promoted::SelectError, head: Option<String>) -> Self {
+        match error {
+            promoted::SelectError::Source(error) => Self::Source { error, head },
+            promoted::SelectError::Promotion { code, message } => Self::Promotion {
+                code,
+                message,
+                head,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for InspectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source { error, .. } => error.fmt(f),
+            Self::Promotion { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl From<github::GitHubError> for InspectError {
+    fn from(error: github::GitHubError) -> Self {
+        Self::Source { error, head: None }
+    }
+}
+
+fn source_error_work(error: &github::GitHubError) -> Work {
+    if *error == github::GitHubError::Unavailable {
+        Work::SourceUnavailable
+    } else {
+        Work::Idle
+    }
+}
+
+fn inspect_error_work(error: &InspectError) -> Work {
+    match error {
+        InspectError::Source { error, .. } => source_error_work(error),
+        InspectError::Promotion { .. } => Work::Idle,
+    }
+}
+
+fn select_error_work(error: &promoted::SelectError) -> Work {
+    match error {
+        promoted::SelectError::Source(error) => source_error_work(error),
+        promoted::SelectError::Promotion { .. } => Work::Idle,
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct State {
@@ -495,6 +601,11 @@ enum Work {
     },
     /// A deferred busy-swap fleet retry is due at this instant.
     RetryFleet(Instant),
+    /// Transient GitHub unavailability (`GitHubError::Unavailable`); in webhook mode the loop
+    /// turns this into [`Work::RetrySource`] with bounded backoff.
+    SourceUnavailable,
+    /// A bounded retry after transient GitHub unavailability is due at this instant.
+    RetrySource(Instant),
     WaitForMacosRollout {
         nodes: Vec<String>,
         presence: Vec<(String, fleet::NodePresenceSnapshot)>,
@@ -520,6 +631,7 @@ enum WaitFor {
     },
     PolarRetry(Instant),
     FleetRetry(Instant),
+    SourceRetry(Instant),
     MacosRollout {
         nodes: Vec<String>,
         presence: Vec<(String, fleet::NodePresenceSnapshot)>,
@@ -545,6 +657,7 @@ fn work_to_wait_for(work: Work) -> Option<WaitFor> {
         }
         Work::RetryPolar { deadline } => Some(WaitFor::PolarRetry(deadline)),
         Work::RetryFleet(deadline) => Some(WaitFor::FleetRetry(deadline)),
+        Work::RetrySource(deadline) => Some(WaitFor::SourceRetry(deadline)),
         Work::WaitForMacosRollout {
             nodes,
             presence,
@@ -556,7 +669,11 @@ fn work_to_wait_for(work: Work) -> Option<WaitFor> {
             signing: signing.and_then(|inner| work_to_wait_for(*inner).map(Box::new)),
             deadline,
         }),
-        Work::Idle | Work::Recheck | Work::Gateway(_) | Work::Fleet(_) => None,
+        Work::Idle
+        | Work::SourceUnavailable
+        | Work::Recheck
+        | Work::Gateway(_)
+        | Work::Fleet(_) => None,
     }
 }
 
@@ -631,7 +748,9 @@ impl WaitFor {
                 }
                 Ok(())
             }
-            Self::PolarRetry(deadline) | Self::FleetRetry(deadline) => {
+            Self::PolarRetry(deadline)
+            | Self::FleetRetry(deadline)
+            | Self::SourceRetry(deadline) => {
                 time::sleep_until(deadline).await;
                 Ok(())
             }
@@ -878,6 +997,7 @@ async fn pending_auto_handover_sha(release: &super::Service) -> Option<String> {
 
 pub(crate) async fn run(gateway: AppState, release: super::Service) {
     let mut fallback = None;
+    let mut source_retry = SourceRetryBackoff::default();
     let mut woke_handover_replicas_for: Option<String> = None;
     loop {
         // Trigger Linux Station discovery, S3 mirroring, and scoped `app-dev` rollout in a
@@ -899,7 +1019,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         let retry = |error: &github::GitHubError| {
             webhook_configured && *error == github::GitHubError::Unavailable
         };
-        let result = tick_with_signing_gates(
+        let result = tick_inner(
             &gateway,
             || {
                 release
@@ -922,23 +1042,47 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     },
                     retry,
                 )
-                .await?;
-                // The promoted Hub build, never an independent newer green one; nothing without a promotion.
+                .await
+                .map_err(|error| InspectError::Source { error, head: None })?;
+                // The promoted Hub build once a promotion is active, never an independent newer
+                // green one; latest green only before the Hub's first promotion.
+                let green = inspection.green.take();
+                let head = inspection.head.clone();
                 inspection.green = promoted::select(
                     promoted::HUB,
                     Some(&commit),
                     |sha| failed.contains(sha),
+                    async || Ok(green),
                     async |head, base| descends_on_main(&gateway, &release, head, base, retry).await,
                 )
-                .await?;
+                .await
+                .map_err(|err| InspectError::from_select(err, Some(head)))?;
                 Ok(inspection)
             },
             async |previous| {
-                // The promoted Linux Technician only; there is no latest-green agent selection.
+                // The promoted Linux Technician once a promotion is active; latest green only
+                // before the Hub's first promotion.
                 promoted::select(
                     promoted::TECHNICIAN_LINUX,
                     previous.as_deref(),
                     |_| false,
+                    async || {
+                        github::retry_webhook_read(
+                            || async {
+                                time::timeout(
+                                    CHECK_TIMEOUT,
+                                    release.source.newer_green_agent(
+                                        &gateway.github_api,
+                                        previous.as_deref(),
+                                    ),
+                                )
+                                .await
+                                .unwrap_or(Err(github::GitHubError::Unavailable))
+                            },
+                            retry,
+                        )
+                        .await
+                    },
                     async |head, base| descends_on_main(&gateway, &release, head, base, retry).await,
                 )
                 .await
@@ -1209,16 +1353,28 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         let mut wake_handover_replicas = false;
         let pending = match result {
             Ok(Work::Gateway(operation)) => {
+                source_retry.reset();
                 super::start(&gateway, operation);
                 None
             }
             Ok(Work::Fleet(admitted)) => {
+                source_retry.reset();
                 let id = admitted.operation.id;
                 admitted.start(&gateway);
                 Some(WaitFor::Fleet(id))
             }
-            Ok(Work::Recheck) => continue,
+            Ok(Work::Recheck) => {
+                source_retry.reset();
+                continue;
+            }
+            Ok(Work::SourceUnavailable) => {
+                wake_handover_replicas = true;
+                let work =
+                    resolve_source_retry(webhook_configured, &mut source_retry, Instant::now());
+                work_to_wait_for(work)
+            }
             Ok(work) => {
+                source_retry.reset();
                 wake_handover_replicas = !matches!(work, Work::WaitForFleet(_));
                 work_to_wait_for(work)
             }
@@ -1242,16 +1398,20 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         }
         if let Some(pending) = pending {
             tokio::select! {
-                () = wait(&release.wake, &mut fallback, webhook_configured) => {}
+                () = wait(&release.wake, &mut fallback, webhook_configured) => {
+                    source_retry.reset();
+                }
                 result = pending.ready(&gateway) => {
                     if let Err(err) = result {
                         tracing::error!(%err, "wait for fleet rollout");
                         wait(&release.wake, &mut fallback, webhook_configured).await;
+                        source_retry.reset();
                     }
                 }
             }
         } else {
             wait(&release.wake, &mut fallback, webhook_configured).await;
+            source_retry.reset();
         }
     }
 }
@@ -1359,8 +1519,8 @@ where
     .await
 }
 
-/// Read GitHub outside each transaction and fence admissions against concurrent control and release changes,
-/// then reconcile automatic macOS release signing and Polar delivery when enabled, adopted, unpaused, and idle.
+/// Test wrapper accepting plain [`github::Result`] closures for `inspect` and `newer_agent`.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "injectable GitHub, pin, migration, app-bundle, signing, and Polar hooks for deterministic tests"
@@ -1379,6 +1539,54 @@ async fn tick_with_signing_gates<I, A, P, M, MF, B, BF, S, R>(
 where
     I: Future<Output = github::Result<Inspection>> + Send,
     A: Future<Output = github::Result<Option<String>>> + Send,
+    P: Future<Output = ApiResult<fleet::ResolvedPin>> + Send,
+    M: FnMut(String) -> MF + Send,
+    MF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
+    B: FnMut(String) -> BF + Send,
+    BF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
+    S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
+    R: Future<Output = Result<polar_auto::PolarReconcileOutcome>> + Send,
+{
+    tick_inner(
+        gateway,
+        current,
+        move |sha, failed| {
+            let fut = inspect(sha, failed);
+            async move { fut.await.map_err(InspectError::from) }
+        },
+        move |previous| {
+            let fut = newer_agent(previous);
+            async move { fut.await.map_err(promoted::SelectError::from) }
+        },
+        resolve_pin,
+        darwin_migration_eligibility,
+        darwin_app_bundle_eligibility,
+        reconcile_signing,
+        reconcile_polar,
+    )
+    .await
+}
+
+/// Read GitHub outside each transaction and fence admissions against concurrent control and release changes,
+/// then reconcile automatic macOS release signing and Polar delivery when enabled, adopted, unpaused, and idle.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable GitHub, pin, migration, app-bundle, signing, and Polar hooks for deterministic tests"
+)]
+async fn tick_inner<I, A, P, M, MF, B, BF, S, R>(
+    gateway: &AppState,
+    current: impl Fn() -> Option<String> + Send + Sync,
+    inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
+    newer_agent: impl FnOnce(Option<String>) -> A + Send,
+    resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
+    darwin_migration_eligibility: M,
+    darwin_app_bundle_eligibility: B,
+    reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
+    reconcile_polar: impl FnOnce(Option<String>, SigningGate) -> R + Send,
+) -> Result<Work>
+where
+    I: Future<Output = std::result::Result<Inspection, InspectError>> + Send,
+    A: Future<Output = std::result::Result<Option<String>, promoted::SelectError>> + Send,
     P: Future<Output = ApiResult<fleet::ResolvedPin>> + Send,
     M: FnMut(String) -> MF + Send,
     MF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
@@ -1425,7 +1633,7 @@ where
             Ok(inspection) => inspection,
             Err(error) => {
                 tracing::warn!(%error, "could not check main for a newer release while paused");
-                return Ok(Work::Idle);
+                return Ok(inspect_error_work(&error));
             }
         };
         if let Some(target) = inspection
@@ -1488,7 +1696,7 @@ where
             }),
             Err(error) => {
                 tracing::warn!(%error, "could not check main for a newer agent release while paused");
-                return Ok(Work::Idle);
+                return Ok(select_error_work(&error));
             }
         };
         let Some(new_agent) = newer else {
@@ -1564,8 +1772,16 @@ where
                         save_tick(&check, Some(&inspection.head)).await?;
                         Ok(work)
                     }
-                    Err(error) => {
-                        record_source_error(&error).await?;
+                    Err(InspectError::Source { error, head }) => {
+                        record_source_error(&error, head.as_deref()).await?;
+                        Ok(Some(source_error_work(&error)))
+                    }
+                    Err(InspectError::Promotion {
+                        code,
+                        message,
+                        head,
+                    }) => {
+                        record_promotion_error(code, &message, head.as_deref()).await?;
                         Ok(Some(Work::Idle))
                     }
                 }
@@ -1580,14 +1796,23 @@ where
         match newer_agent(previous_agent.clone()).await {
             Ok(newer) => newer.or(previous_agent),
             Err(error) => {
-                db::transaction(async |_| {
-                    if gate.open().await? {
-                        record_source_error(&error).await?;
+                let work = db::transaction(async |_| {
+                    if !gate.open().await? {
+                        return Ok(Work::Idle);
                     }
-                    Ok(())
+                    match &error {
+                        promoted::SelectError::Source(source) => {
+                            record_source_error(source, None).await?;
+                            Ok(source_error_work(source))
+                        }
+                        promoted::SelectError::Promotion { code, message } => {
+                            record_promotion_error(code, message, None).await?;
+                            Ok(Work::Idle)
+                        }
+                    }
                 })
                 .await?;
-                return Ok(Work::Idle);
+                return Ok(work);
             }
         }
     };
@@ -1743,12 +1968,24 @@ fn combine_walker_work(
     }
 }
 
-async fn record_source_error(error: &github::GitHubError) -> Result<()> {
+async fn record_source_error(error: &github::GitHubError, head: Option<&str>) -> Result<()> {
     tracing::warn!(%error, "could not check main for a release");
     let mut check = Tick::new(TickResult::SourceUnavailable);
     check.error_code = Some("gateway.release_source_unavailable".into());
     check.message = Some(error.to_string());
-    save_tick(&check, None).await
+    save_tick(&check, head).await
+}
+
+async fn record_promotion_error(
+    code: &'static str,
+    message: &str,
+    head: Option<&str>,
+) -> Result<()> {
+    tracing::warn!(%code, %message, "could not read promoted release for automatic release");
+    let mut check = Tick::new(TickResult::Failed);
+    check.error_code = Some(code.into());
+    check.message = Some(message.into());
+    save_tick(&check, head).await
 }
 
 #[cfg(test)]
@@ -1803,7 +2040,7 @@ where
         gateway,
         current,
         inspect,
-        async |_| panic!("unexpected agent lookup"),
+        async |_| -> github::Result<Option<String>> { panic!("unexpected agent lookup") },
         async |_, _| panic!("unexpected pin lookup"),
     )
     .await?
@@ -2143,5 +2380,262 @@ mod tests {
         .unwrap();
         assert!(matches!(work, Work::Gateway(_)));
         assert!(!is_paused().await.unwrap());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn unpromoted_hub_selects_latest_green_for_gateway_release(app: Application) {
+        record_serving().await;
+        let gateway = crate::api::tests::state(&app).await;
+        change(Change::Enable).await.unwrap();
+
+        let work = tick_inner(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |commit, failed| {
+                let mut inspection = Inspection {
+                    head: HEAD.into(),
+                    green: Some(GREEN.into()),
+                };
+                let green = inspection.green.take();
+                let head = inspection.head.clone();
+                inspection.green = promoted::select(
+                    promoted::HUB,
+                    Some(&commit),
+                    |sha| failed.contains(sha),
+                    async || Ok(green),
+                    async |_, _| panic!("no ancestry check without a promotion"),
+                )
+                .await
+                .map_err(|err| InspectError::from_select(err, Some(head)))?;
+                Ok(inspection)
+            },
+            async |_| panic!("gateway release already admitted"),
+            async |_, _| panic!("resolve_pin must not run"),
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
+            async |_| Ok(fleet::MigrationEligibility::Ineligible),
+            async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        )
+        .await
+        .unwrap();
+
+        let Work::Gateway(op) = work else {
+            panic!("expected latest-green Gateway release when unpromoted, got {work:?}");
+        };
+        let rec = records::by_operation(op.id).await.unwrap().unwrap();
+        assert_eq!(rec.sha, GREEN);
+        assert_eq!(state().await.unwrap().branch_head.as_deref(), Some(HEAD));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn corrupt_active_promotion_records_truthful_error_and_preserves_branch_head(
+        app: Application,
+    ) {
+        record_serving().await;
+        let gateway = crate::api::tests::state(&app).await;
+        change(Change::Enable).await.unwrap();
+
+        let mut corrupt: serde_json::Value =
+            serde_json::from_slice(&promoted::tests::promoted_manifest()).unwrap();
+        corrupt["artifacts"]
+            .as_object_mut()
+            .unwrap()
+            .remove(promoted::DNS);
+        promoted::tests::store(
+            &orbit_gateway_projects::github::release::manifest::canonical(&corrupt),
+        )
+        .await;
+
+        let work = tick_inner(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |commit, failed| {
+                let mut inspection = Inspection {
+                    head: HEAD.into(),
+                    green: Some(GREEN.into()),
+                };
+                let green = inspection.green.take();
+                let head = inspection.head.clone();
+                inspection.green = promoted::select(
+                    promoted::HUB,
+                    Some(&commit),
+                    |sha| failed.contains(sha),
+                    async || Ok(green),
+                    async |_, _| panic!("no ancestry check for corrupt promotion"),
+                )
+                .await
+                .map_err(|err| InspectError::from_select(err, Some(head)))?;
+                Ok(inspection)
+            },
+            async |_| panic!("newer_agent must not run after inspect promotion error"),
+            async |_, _| panic!("resolve_pin must not run"),
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
+            async |_| Ok(fleet::MigrationEligibility::Ineligible),
+            async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(work, Work::Idle), "{work:?}");
+        assert!(!records::active().await.unwrap());
+        let after_inspect = state().await.unwrap();
+        assert_eq!(
+            after_inspect.branch_head.as_deref(),
+            Some(HEAD),
+            "branch_head read from GitHub must be preserved when promotion selection fails"
+        );
+        let last = after_inspect.last_tick.unwrap();
+        assert_eq!(last.result, TickResult::Failed);
+        assert_eq!(last.error_code.as_deref(), Some(promoted::RELEASE_INVALID));
+        let message = last.message.unwrap_or_default();
+        assert!(
+            message.contains("read the active promoted release"),
+            "expected truthful promotion error message, got: {message}"
+        );
+        assert!(
+            !message.contains("GitHub did not give a usable answer"),
+            "must never disguise promotion errors as GitHub unavailability: {message}"
+        );
+
+        // Same truthfulness when `newer_agent` fails due to a corrupt active promotion.
+        let work = tick_inner(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |_, _| {
+                Ok(Inspection {
+                    head: HEAD.into(),
+                    green: None,
+                })
+            },
+            async |previous| {
+                promoted::select(
+                    promoted::TECHNICIAN_LINUX,
+                    previous.as_deref(),
+                    |_| false,
+                    async || panic!("legacy must not run for corrupt promotion"),
+                    async |_, _| panic!("no ancestry check for corrupt promotion"),
+                )
+                .await
+            },
+            async |_, _| panic!("resolve_pin must not run"),
+            async |_| Ok(fleet::MigrationEligibility::Eligible),
+            async |_| Ok(fleet::MigrationEligibility::Ineligible),
+            async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(work, Work::Idle), "{work:?}");
+        let after_agent = state().await.unwrap();
+        assert_eq!(after_agent.branch_head.as_deref(), Some(HEAD));
+        let last = after_agent.last_tick.unwrap();
+        assert_eq!(last.result, TickResult::Failed);
+        assert_eq!(last.error_code.as_deref(), Some(promoted::RELEASE_INVALID));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn transient_github_unavailable_returns_source_unavailable_and_backs_off_in_webhook_mode(
+        app: Application,
+    ) {
+        record_serving().await;
+        let gateway = crate::api::tests::state(&app).await;
+        change(Change::Enable).await.unwrap();
+
+        // Transient GitHub outage on inspect returns Work::SourceUnavailable.
+        let work = tick(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |_, _| Err(github::GitHubError::Unavailable),
+            async |_| panic!("newer_agent must not run after inspect error"),
+            async |_, _| panic!("resolve_pin must not run"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(work, Work::SourceUnavailable), "{work:?}");
+        let last = state().await.unwrap().last_tick.unwrap();
+        assert_eq!(last.result, TickResult::SourceUnavailable);
+        assert_eq!(
+            last.error_code.as_deref(),
+            Some("gateway.release_source_unavailable")
+        );
+
+        // Transient GitHub outage on newer_agent also returns Work::SourceUnavailable.
+        let work = tick(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |_, _| {
+                Ok(Inspection {
+                    head: HEAD.into(),
+                    green: None,
+                })
+            },
+            async |_| Err(github::GitHubError::Unavailable),
+            async |_, _| panic!("resolve_pin must not run"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(work, Work::SourceUnavailable), "{work:?}");
+
+        // Permanent config error (e.g., Missing GitHub App) stays Work::Idle (no retry loop).
+        let work = tick(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |_, _| Err(github::GitHubError::Missing),
+            async |_| panic!("newer_agent must not run"),
+            async |_, _| panic!("resolve_pin must not run"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(work, Work::Idle), "{work:?}");
+
+        // Transient GitHub outage while auto-healing a fleet_rollout_failed pause also retries.
+        db::transaction(async |_| pause_fleet(CURRENT, Some("role.converge_failed")).await)
+            .await
+            .unwrap();
+        let work = tick(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |_, _| Err(github::GitHubError::Unavailable),
+            async |_| panic!("newer_agent must not run"),
+            async |_, _| panic!("resolve_pin must not run"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(work, Work::SourceUnavailable), "{work:?}");
+
+        // Verify bounded exponential backoff schedule in webhook mode and reset on recovery.
+        let base = Instant::now();
+        let mut backoff = SourceRetryBackoff::default();
+        for expected_secs in [60, 120, 300, 900, 900] {
+            let retry_work = resolve_source_retry(true, &mut backoff, base);
+            match retry_work {
+                Work::RetrySource(deadline) => {
+                    assert_eq!(
+                        deadline.duration_since(base),
+                        Duration::from_secs(expected_secs)
+                    );
+                    assert!(matches!(
+                        work_to_wait_for(Work::RetrySource(deadline)),
+                        Some(WaitFor::SourceRetry(d)) if d == deadline
+                    ));
+                }
+                other => panic!("expected RetrySource, got {other:?}"),
+            }
+        }
+        // Reset on success or explicit wake restarts at 60s.
+        backoff.reset();
+        match resolve_source_retry(true, &mut backoff, base) {
+            Work::RetrySource(deadline) => {
+                assert_eq!(deadline.duration_since(base), Duration::from_secs(60));
+            }
+            other => panic!("expected reset RetrySource(60s), got {other:?}"),
+        }
+        // In polling mode (webhook_configured == false), fallback interval handles retries.
+        assert!(matches!(
+            resolve_source_retry(false, &mut backoff, base),
+            Work::Idle
+        ));
+        assert_eq!(backoff, SourceRetryBackoff::default());
     }
 }
