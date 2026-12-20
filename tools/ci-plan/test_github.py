@@ -2,6 +2,7 @@ import hashlib
 import inspect
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -773,16 +774,19 @@ class GitHubTests(unittest.TestCase):
         def run(recorded):
             with tempfile.TemporaryDirectory() as directory:
                 folder = Path(directory)
-                (folder / "answers.json").write_text(json.dumps(recorded))
+                # Replay each route verbatim without starting Python for every API call.
+                routes = "".join(
+                    f"  {shlex.quote(route)}) printf '%s\\n' {shlex.quote(json.dumps(answer))} ;;\n"
+                    for route, answer in recorded.items()
+                )
                 fake = folder / "gh"
-                fake.write_text(f"#!{sys.executable} -I\n" + inspect.cleandoc("""
-                    import json, os, sys
-                    answers = json.load(open(os.path.join(os.path.dirname(sys.argv[0]), "answers.json")))
-                    route = sys.argv[2].removeprefix("repos/example/orbit/")
-                    if route not in answers:
-                        sys.exit("gh: Not Found (HTTP 404)")
-                    print(json.dumps(answers[route]))
-                    """) + "\n")
+                fake.write_text(
+                    '#!/bin/sh\n'
+                    'case "${2#repos/example/orbit/}" in\n'
+                    f'{routes}'
+                    '  *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;\n'
+                    'esac\n'
+                )
                 fake.chmod(0o755)
                 env = {**os.environ, "GITHUB_REPOSITORY": "example/orbit", "PATH": f"{folder}:{os.environ['PATH']}"}
                 # As ci.yml runs it: `python3 tools/ci-plan/github.py proof ...`.

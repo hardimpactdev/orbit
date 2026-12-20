@@ -4,6 +4,8 @@ The workflow jobs that write releases are simulated here: their real `if:` expre
 from the YAML and evaluated against a push to main, with the switch off and then on. Planning the
 whole import as a main push runs in monorepo/test_check.py (it needs git history and cargo)."""
 
+import copy
+from functools import cache
 from pathlib import Path
 import json
 import re
@@ -33,8 +35,18 @@ def evaluate(expression, context):
     return bool(eval(text, {"__builtins__": {}}, {}))  # noqa: S307 - the workflows' own conditions
 
 
+@cache
+def _workflow(name):
+    return yaml.safe_load((WORKFLOWS / name).read_text())
+
+
+def load_workflow(name):
+    # Parse each checked-in workflow once. Callers can edit even nested jobs and steps.
+    return copy.deepcopy(_workflow(name))
+
+
 def jobs(name):
-    return yaml.safe_load((WORKFLOWS / name).read_text())["jobs"]
+    return load_workflow(name)["jobs"]
 
 
 def simulate_ci(outputs, *, event="push", ref="refs/heads/main", repo="hardimpactdev/orbit"):
