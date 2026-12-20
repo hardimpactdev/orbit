@@ -973,6 +973,8 @@ pub(crate) async fn end(
         .bind(task)
         .statement()
         .await?;
+    // An ended task holds no Project reservation; one its successor holds stays.
+    crate::reservation::release(task).await?;
     // An ended task retries nothing.
     sql("DELETE FROM task_retries WHERE task_id = ?1")?
         .bind(task)
