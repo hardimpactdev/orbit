@@ -258,7 +258,7 @@
        "equivalence": "send_section_patches sends PATCH with the named sections, each with its version, applied all or none; no client sends PUT, which replaced the whole settings document"},
       {"request": "conn-environment-list", "method": "GET", "path": "/api/v1/conn/environments", "decision": "replaced",
        "with": [{"operationId": "node-list", "method": "GET", "path": "/api/v1/nodes"}, {"operationId": "instance-list", "method": "GET", "path": "/api/v1/instances"}, {"operationId": "project-list", "method": "GET", "path": "/api/v1/projects"}],
-       "call_site": {"file": "conn/crates/conn-orbit/src/fleet.rs", "fn": "list_fleet"},
+       "call_site": {"file": "conn/crates/conn-orbit/src/fleet.rs", "fn": "list_fleet", "via": ["node_rows"]},
        "equivalence": "OrbitTasksClient::environments (client.rs) maps the Nodes, Instances and Projects that list_fleet reads from GET /nodes, GET /instances and GET /projects into OrbitEnvironment rows; the Desktop web toolbar uses it to find a thread's Instance",
        "lost": {"what": "registered_at, server_version, the registered versus session_expired status, and registrations that are neither a Node nor an Instance", "owner": "Conn shared core (conn-orbit, conn-ffi)", "impact": "fleet.rs decode_node_target and decode_instance_target set server_version to None and status to Registered for every target, so an expired session reads as registered; the one shipped caller, the Desktop web toolbar, uses only the Instance link, and no screen shows the version, registration time or expiry", "adopted": false, "decide": "Nick"}},
       {"request": "conn-project-branches", "method": "GET", "path": "/api/v1/conn/projects/{project}/branches", "decision": "removal",

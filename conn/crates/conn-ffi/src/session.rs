@@ -4056,6 +4056,61 @@ mod tests {
         );
     }
 
+    /// A live Gateway that denies (401/403/404) but whose body is cut short is still a denial:
+    /// the restore fails and the saved bearer never reaches the Station.
+    #[test]
+    fn a_denial_cut_short_on_the_wire_is_not_bypassed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        let (url, saw_bearer) = rt.block_on(server_named("env-b"));
+        for head in [
+            "HTTP/1.1 401 Unauthorized",
+            "HTTP/1.1 403 Forbidden",
+            "HTTP/1.1 404 Not Found",
+        ] {
+            let gateway = rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                tokio::spawn(async move {
+                    while let Ok((mut tcp, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let _ = tcp.read(&mut buf).await;
+                        let reply = format!(
+                            "{head}\r\nContent-Length: 400\r\nConnection: close\r\n\r\n{{\"error\""
+                        );
+                        let _ = tcp.write_all(reply.as_bytes()).await;
+                        let _ = tcp.shutdown().await;
+                    }
+                });
+                format!("http://{addr}")
+            });
+            let recorder = Arc::new(Recorder::default());
+            let cache = tempfile::tempdir().expect("cache dir");
+            let session = ConnSession::with_orbit(
+                OrbitCore::new(Some(gateway)).expect("orbit"),
+                Some(cache.path().join("thread-cache")),
+                recorder.clone(),
+            );
+            session.restore(Some(saved(&url, Some("env-b"), Some("env-b"))));
+            assert!(
+                recorder.wait_for(|s| matches!(s.phase, FfiSessionPhase::Failed { .. })),
+                "{head}: the restore fails: {:?}",
+                session.state().phase
+            );
+            assert!(session.core().is_none(), "{head}: no connection was opened");
+        }
+        assert!(
+            !saw_bearer.load(std::sync::atomic::Ordering::SeqCst),
+            "the saved bearer never reached the Station"
+        );
+    }
+
     #[test]
     fn a_hub_failure_says_what_failed_rather_than_unreachable() {
         let rt = tokio::runtime::Builder::new_multi_thread()

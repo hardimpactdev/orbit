@@ -204,6 +204,16 @@ mod tests {
                 HubFailure::AccessDenied,
             ),
             (gateway(401, "auth.required"), HubFailure::AccessDenied),
+            // A denial whose body never arrived keeps its status (`gateway::read_answer`).
+            (
+                gateway(403, "gateway.request_failed"),
+                HubFailure::AccessDenied,
+            ),
+            (gateway(404, "gateway.request_failed"), HubFailure::NotFound),
+            (
+                gateway(403, "conn.session_malformed"),
+                HubFailure::AccessDenied,
+            ),
             (
                 gateway(404, "conn.environment_not_found"),
                 HubFailure::NotFound,

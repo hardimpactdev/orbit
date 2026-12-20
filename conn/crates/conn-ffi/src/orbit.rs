@@ -2655,10 +2655,12 @@ impl OrbitCore {
         let feed = Arc::clone(&self.profile_channels);
         let fleet = self
             .spawn_on_rt(async move {
-                // Its channel reaches the follower at once: the fleet read below may fail.
+                // Its channel reaches the follower at once: the Node read below may fail. Only
+                // the Node registry decides which host Node is this device's, so an Instance or
+                // Project registry outage can neither hide its denial nor let a saved bearer in.
                 Ok(async {
                     feed.read_me(&profile).await?;
-                    client.list_fleet(None).await
+                    client.list_nodes(None).await
                 }
                 .await)
             })
@@ -5322,6 +5324,76 @@ pub(crate) mod tests {
         );
         assert!(core.auth_rejected(), "the rejection is still recorded");
         core.disconnect();
+    }
+
+    /// The Node registry decides whether a saved host Node is still this device's. A `503` from
+    /// the Instance or Project registry neither hides a denial nor an empty grant, so the saved
+    /// bearer stays home even though its server answers.
+    #[test]
+    fn a_registry_outage_never_lets_a_revoked_saved_node_in() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (url, task) = rt.block_on(spawn_mock_conn_server(
+            "node-agent",
+            "saved-bearer",
+            "unused",
+            "unused",
+            ORBIT_CLONE_WORKSPACE,
+        ));
+        let me = || {
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":{"name":"phone","profile":null}}).to_string(),
+            })
+        };
+        let cases: Vec<(
+            &str,
+            Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>,
+            FfiOrbitConnectFailure,
+        )> = vec![
+            (
+                "no Node granted, siblings down",
+                Box::new(move |req| match req.path.as_str() {
+                    "/me" => me(),
+                    "/nodes" => Ok(GatewayResponse {
+                        status: 200,
+                        body: json!({"data":[]}).to_string(),
+                    }),
+                    _ => gateway_error(503, "http.503"),
+                }),
+                FfiOrbitConnectFailure::NoAgentNode,
+            ),
+            (
+                "Node access revoked, siblings down",
+                Box::new(move |req| match req.path.as_str() {
+                    "/me" => me(),
+                    "/nodes" => gateway_error(403, "node_access.required"),
+                    _ => gateway_error(503, "http.503"),
+                }),
+                FfiOrbitConnectFailure::AccessDenied,
+            ),
+        ];
+        for (name, handler, expected) in cases {
+            let orbit = OrbitCore::with_transport(MockGateway::new(handler)).expect("core");
+            let listener = Arc::new(TestCoreListener::default());
+            let outcome = futures::executor::block_on(orbit.connect_primary_agent(
+                Some(FfiOrbitSession {
+                    server_id: "node-agent".to_owned(),
+                    server_url: url.clone(),
+                    bearer: "saved-bearer".to_owned(),
+                }),
+                listener.clone(),
+            ));
+            assert_eq!(failure_reason(outcome), expected, "{name}");
+            assert!(
+                !listener.wait_for(Duration::from_millis(300), |state| state.connected),
+                "{name}: the saved bearer opened nothing"
+            );
+        }
+        task.abort();
     }
 
     #[test]

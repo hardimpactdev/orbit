@@ -370,8 +370,25 @@ impl OrbitGateway {
         }
         let response = builder.send().await.map_err(network_error)?;
         let status = response.status().as_u16();
-        let body = response.text().await.map_err(network_error)?;
-        Ok(GatewayResponse { status, body })
+        read_answer(status, response.text().await)
+    }
+}
+
+/// The answer to one request. A non-2xx status is the Gateway's own answer, a denial or a
+/// refusal included, so it stands even when its body can't be read (the body is then empty); only
+/// a 2xx whose body didn't arrive is a network failure. Otherwise a 401/403/404 cut short would
+/// read as "unreachable", and a saved session could stand in for an explicit denial.
+fn read_answer(
+    status: u16,
+    body: Result<String, reqwest::Error>,
+) -> Result<GatewayResponse, GatewayError> {
+    match body {
+        Ok(body) => Ok(GatewayResponse { status, body }),
+        Err(_) if !(200..300).contains(&status) => Ok(GatewayResponse {
+            status,
+            body: String::new(),
+        }),
+        Err(error) => Err(network_error(error)),
     }
 }
 
@@ -864,6 +881,59 @@ mod tests {
                 .as_deref()
                 .map(|layer| layer as &(dyn std::error::Error + 'static))
         }
+    }
+
+    /// Serves every request with `head` and then a body shorter than its `Content-Length`,
+    /// closing the connection, so the client's body read fails.
+    async fn cut_short(head: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let reply = format!(
+                    "{head}\r\nContent-Length: 400\r\nConnection: close\r\n\r\n{{\"error\""
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+                let _ = tcp.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A denial whose body is cut short is still the Gateway's denial, never "unreachable".
+    #[tokio::test]
+    async fn a_denial_whose_body_is_cut_short_keeps_its_status() {
+        for (head, status) in [
+            ("HTTP/1.1 401 Unauthorized", 401),
+            ("HTTP/1.1 403 Forbidden", 403),
+            ("HTTP/1.1 404 Not Found", 404),
+            ("HTTP/1.1 503 Service Unavailable", 503),
+        ] {
+            let gateway = OrbitGateway::with_base_url(&cut_short(head).await).expect("gateway");
+            let answer = gateway
+                .send(&GatewayRequest::get("/me"))
+                .await
+                .unwrap_or_else(|err| panic!("{status}: the status stands, got {err:?}"));
+            assert_eq!(answer.status, status);
+            assert_eq!(answer.body, "", "{status}: the unread body is empty");
+        }
+    }
+
+    /// A 2xx whose body didn't arrive is no answer: a network failure.
+    #[tokio::test]
+    async fn a_success_whose_body_is_cut_short_is_a_network_failure() {
+        let gateway =
+            OrbitGateway::with_base_url(&cut_short("HTTP/1.1 200 OK").await).expect("gateway");
+        let err = gateway
+            .send(&GatewayRequest::get("/me"))
+            .await
+            .expect_err("no complete answer");
+        assert!(matches!(err, GatewayError::Network(_)), "{err:?}");
     }
 
     #[test]
