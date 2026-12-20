@@ -899,8 +899,28 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         assert_eq!(approved["status"], "waiting_for_review");
         assert_eq!(approved["instance_id"], instance_id);
 
+        // The final approval publishes the task's one ready pull request at once, holding the task lock while it runs.
+        // Let that publication settle before the duplicate Finish.
+        for _ in 0..500 {
+            if count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.sync' AND status NOT IN ('queued', 'running')").await
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.sync'").await, 1, "one publication");
+
         // Duplicate Finish after Reviewer approval stays idempotent and never starts a second check.
-        let (post_fin, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        let mut finish_attempt = tool(&s, "task-finish", json!({"task": task_id})).await;
+        for _ in 0..100 {
+            if !(finish_attempt.1 && finish_attempt.0["error"]["code"] == "extension.busy") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            finish_attempt = tool(&s, "task-finish", json!({"task": task_id})).await;
+        }
+        let (post_fin, is_err) = finish_attempt;
         assert!(!is_err, "{post_fin}");
         lifecycle_done(&app, &post_fin["operation"], "tasks.finish").await;
         assert_eq!(
