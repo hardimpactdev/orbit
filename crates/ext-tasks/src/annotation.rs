@@ -567,14 +567,14 @@ async fn send_correction(
     text: String,
 ) -> HostResult<bool> {
     let group = tasks::find(task).await?;
-    let Some(review_approval_id) = correction::offer(&**host, &group).await else {
+    let Some(offer) = correction::offer(&**host, &group).await else {
         return Ok(false);
     };
     correction::request(
         Arc::clone(host),
         task,
         correction::Input {
-            review_approval_id,
+            head_sha: offer.head_sha,
             feedback: text,
             request_id: delivery,
         },

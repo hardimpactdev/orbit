@@ -43,6 +43,15 @@ mod check;
 mod conflict;
 mod conversations;
 mod correction;
+/// The migration that makes a correction's approval nullable, for the test that it keeps every round.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_20_990000_nullable_task_correction_approval.rs"]
+mod correction_approval_migration;
 mod deliverable;
 mod evidence;
 mod feedback;
@@ -776,11 +785,14 @@ async fn complete_route(
     .await
 }
 
+/// `task:request-changes` checks its caller's Gateway access before it reads a replay or records anything.
 async fn request_changes_route(
+    RequestExtension(caller): RequestExtension<Caller>,
     host: Inject<dyn Host>,
     Path(task): Path<String>,
     body: Bytes,
 ) -> HostResult<Response> {
+    correction::authorize(&*host, &caller).await?;
     let task = tasks::task_id(&json!(task))?;
     correction::request(host.into(), task, correction::Input::parse(&body)?).await
 }

@@ -163,3 +163,115 @@ async fn git(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> HostRe
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(at: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(at)
+            .env_clear()
+            .env("HOME", at)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Orbit",
+                "-c",
+                "user.email=orbit@example.invalid",
+            ])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(at: &Path, name: &str) -> Commit {
+        std::fs::write(at.join(name), name).unwrap();
+        run(at, &["add", name]);
+        run(at, &["commit", "-q", "-m", name]);
+        Commit::parse(&run(at, &["rev-parse", "HEAD"])).unwrap()
+    }
+
+    /// The bundle of `branch` at `commit` in `work`, as the task instance exports it.
+    fn bundle(work: &Path, branch: &str, commit: &Commit) -> Vec<u8> {
+        run(work, &["branch", "-f", branch, commit.as_str()]);
+        let path = work.join("reviewed.bundle");
+        run(
+            work,
+            &[
+                "bundle",
+                "create",
+                path.to_str().unwrap(),
+                &format!("refs/heads/{branch}"),
+            ],
+        );
+        std::fs::read(path).unwrap()
+    }
+
+    /// A revision only fast-forwards the published branch: a candidate that does not descend from the published head is
+    /// refused and leaves the branch where it was.
+    #[tokio::test]
+    async fn a_revision_that_is_not_a_fast_forward_is_refused_and_the_branch_stays() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path().join("work");
+        let remote = scratch.path().join("remote.git");
+        std::fs::create_dir(&work).unwrap();
+        run(&work, &["init", "-q"]);
+        let base = commit(&work, "base");
+        let published = commit(&work, "published");
+        run(
+            scratch.path(),
+            &["init", "-q", "--bare", remote.to_str().unwrap()],
+        );
+        run(
+            &work,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "main",
+                &format!("{}:refs/heads/task-1", published.as_str()),
+            ],
+        );
+        let push = async |commit: &Commit| {
+            let checkout = TaskCheckout {
+                instance_id: 1,
+                branch: "task-1".into(),
+                commit: commit.clone(),
+            };
+            super::push(
+                &bundle(&work, "task-1", commit),
+                &base,
+                &checkout,
+                Remote::Local(&remote),
+                async || Ok(()),
+            )
+            .await
+        };
+        let head = || run(&remote, &["rev-parse", "refs/heads/task-1"]);
+
+        // A rewritten candidate on the base, not on the published head.
+        run(&work, &["checkout", "-q", "-b", "rewritten", base.as_str()]);
+        let rewritten = commit(&work, "rewritten");
+        let refused = push(&rewritten).await.unwrap_err();
+        assert_eq!(refused.code, "tasks.branch_push_failed");
+        assert_eq!(head(), published.as_str());
+
+        // The fix-up on top of the published head fast-forwards it.
+        run(
+            &work,
+            &["checkout", "-q", "-b", "fixup", published.as_str()],
+        );
+        let fixup = commit(&work, "fixup");
+        push(&fixup).await.unwrap();
+        assert_eq!(head(), fixup.as_str());
+    }
+}

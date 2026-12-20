@@ -1,18 +1,21 @@
 # Correction of an approved task on its open pull request (`task:request-changes`, POST
-# /api/v1/tasks/{task}/request-changes and MCP `task-request-changes`): validates the body before it looks up the task,
-# refuses every caller without Gateway access and every task that is not a top-level automated task waiting for review
-# with a current, published approval, and never offers the action or an approval identifier on an ineligible read.
-# Refusals start no Operation, record no request_id and change nothing on the task. Every final approval publishes its
-# ready pull request, so no approval is held unpublished for a correction.
+# /api/v1/tasks/{task}/request-changes and MCP `task-request-changes`): checks the caller's Gateway access first, then
+# validates the body before it looks up the task, refuses the legacy body that names only the deprecated
+# review_approval_id (422 tasks.head_sha_required), refuses every task that is not a top-level automated task waiting
+# for review on the head of its open published pull request, and never offers the action or a head on an ineligible
+# read. Refusals start no Operation, record no request_id and change nothing on the task.
 #
 # Not proven here, and an explicit gap until an isolated agent provider and GitHub can drive a task to a published
-# approval: the admitted path. On a published approval, the fixup round that wakes the sleeping copy as trusted GitHub
-# feedback does, an approval whose publication has not finished refused with 409 tasks.publication_started, 409
-# tasks.approval_stale, busy, merged and ended tasks refused, and a pull request GitHub cannot confirm answered 503
-# github.unavailable with nothing recorded, are proven by the Gateway's isolated workflow tests in
-# crates/gateway/src/api/tasks_request_changes_tests.rs and the merge queue tests in
-# crates/gateway/src/api/extensions_tests/tasks_merge. The 16,000-character feedback bound and a nil request_id are
-# unit-tested in crates/ext-tasks/src/correction.rs.
+# approval: the admitted path. A stale head_sha (409 tasks.head_moved), a closed or merged pull request (409
+# tasks.pull_request_not_open), a failed dequeue or unreadable GitHub (503 tasks.github_unavailable) with nothing
+# recorded, a replay after the pull request advanced, a conflicting replay (409 tasks.idempotency_conflict), and the
+# fixup round that wakes the sleeping copy, runs a fresh implementer, check and reviewer and fast-forwards the same pull
+# request are proven by the Gateway's isolated workflow tests in crates/gateway/src/api/tasks_request_changes_tests.rs
+# and the merge queue tests in crates/gateway/src/api/extensions_tests/tasks_merge. A pull request that closed or was
+# replaced during the round failing closed without a replacement is unit-tested in
+# crates/gateway-projects/src/github/task_pr.rs, a rejected non-fast-forward push in
+# crates/gateway-projects/src/github/git_push.rs, and the body bounds and the migration in
+# crates/ext-tasks/src/correction.rs.
 command: task:request-changes
 chart: task/request-changes
 target: gateway
@@ -25,11 +28,13 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "GET /api/v1/tasks/{task} offers no request_changes action and a null hub.review_approval_id on a task without a published approval"
-      - "POST /api/v1/tasks/{task}/request-changes refuses blank feedback, a missing review_approval_id, a non-UUID request_id, a body that is not an object and unknown fields such as feedback_base or merge_round with 422 validation_failed"
+      - "GET /api/v1/tasks/{task} offers no request_changes action, a null hub.head_sha and a null deprecated hub.review_approval_id on a task without a published approval"
+      - "POST /api/v1/tasks/{task}/request-changes refuses blank feedback, a head_sha that is no full commit SHA, a non-UUID request_id, a body that is not an object and unknown fields such as feedback_base or merge_round with 422 validation_failed"
+      - "POST /api/v1/tasks/{task}/request-changes refuses the legacy body { request_id, review_approval_id, feedback } without head_sha with 422 tasks.head_sha_required, over HTTP and MCP, before any replay or record"
+      - "POST /api/v1/tasks/{task}/request-changes ignores a deprecated review_approval_id sent with head_sha"
       - "POST /api/v1/tasks/{task}/request-changes refuses a task ID that is not a whole number with 422 validation_failed, and validates the body before it looks up the task"
       - "POST /api/v1/tasks/{task}/request-changes refuses a task that is not waiting for review with 409 tasks.not_correctable"
-      - "a refused request records nothing: reusing its request_id with other feedback and another review_approval_id is refused again, never 409 tasks.idempotency_conflict"
+      - "a refused request records nothing: reusing its request_id with other feedback and another head_sha is refused again, never 409 tasks.idempotency_conflict"
       - "POST /api/v1/tasks/{task}/request-changes refuses an unknown task with 404 not_found"
       - "MCP task-request-changes returns isError with the same validation_failed, tasks.not_correctable and not_found refusals"
       - "POST /api/v1/tasks/{task}/request-changes refuses a cancelled task with 409 tasks.not_correctable"
@@ -50,18 +55,36 @@ cases:
                 json:
                   - {path: data.status, equals: todo}
                   - {path: data.hub.available_actions, not_contains: request_changes}
+                  - {path: data.hub.head_sha, equals: null}
                   - {path: data.hub.review_approval_id, equals: null}
                   - {path: data.corrections, equals: []}
           - api:
               method: POST
               path: "tasks/${backlog.id}/request-changes"
-              body: {review_approval_id: proof, feedback: "   ", request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: "   ", request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
               expect: {status: 422, code: validation_failed, request: none}
           - api:
               method: POST
               path: "tasks/${backlog.id}/request-changes"
-              body: {feedback: Fix it, request_id: not-a-uuid}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: not-a-uuid}
               expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/request-changes"
+              body: {head_sha: c111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              expect: {status: 422, code: validation_failed, request: none}
+          # The hosted Tasks panel's legacy body names only the approval: refused before any replay or record.
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/request-changes"
+              body: {request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10, review_approval_id: proof, feedback: Fix it}
+              expect: {status: 422, code: tasks.head_sha_required, request: none}
+          # The deprecated identifier next to a head is ignored, so the task's own eligibility answers.
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/request-changes"
+              body: {head_sha: c111111111111111111111111111111111111111, review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              expect: {status: 409, code: tasks.not_correctable, request: none}
           - api:
               method: POST
               path: "tasks/${backlog.id}/request-changes"
@@ -71,52 +94,57 @@ cases:
           - api:
               method: POST
               path: "tasks/${backlog.id}/request-changes"
-              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10, feedback_base: main}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10, feedback_base: main}
               expect: {status: 422, code: validation_failed, request: none}
           - api:
               method: POST
               path: "tasks/${backlog.id}/request-changes"
-              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10, merge_round: 1}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10, merge_round: 1}
               expect: {status: 422, code: validation_failed, request: none}
           - api:
               method: POST
               path: "tasks/not-a-task/request-changes"
-              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
               expect: {status: 422, code: validation_failed, request: none}
           - api:
               method: POST
               path: "tasks/999999999/request-changes"
-              body: {review_approval_id: proof, feedback: "   ", request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: "   ", request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
               expect: {status: 422, code: validation_failed, request: none}
           - api:
               method: POST
               path: "tasks/${backlog.id}/request-changes"
-              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
               expect: {status: 409, code: tasks.not_correctable, request: none}
           # The refusal above recorded nothing, so the same request_id with other inputs is no idempotency conflict.
           - api:
               method: POST
               path: "tasks/${backlog.id}/request-changes"
-              body: {review_approval_id: other-proof, feedback: Fix something else, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              body: {head_sha: c222222222222222222222222222222222222222, feedback: Fix something else, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
               expect: {status: 409, code: tasks.not_correctable, request: none}
           - api:
               method: POST
               path: "tasks/999999999/request-changes"
-              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
               expect: {status: 404, code: not_found, request: none}
           - mcp:
               tool: task-request-changes
-              arguments: {task: "${backlog.id}", review_approval_id: proof, feedback: "   ", request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d12}
+              arguments: {task: "${backlog.id}", head_sha: c111111111111111111111111111111111111111, feedback: "   ", request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d12}
               is_error: true
               expect: {status: 200, code: validation_failed, request: none}
           - mcp:
               tool: task-request-changes
-              arguments: {task: "${backlog.id}", review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d12}
+              arguments: {task: "${backlog.id}", head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d12}
               is_error: true
               expect: {status: 200, code: tasks.not_correctable, request: none}
           - mcp:
               tool: task-request-changes
-              arguments: {task: 999999999, review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d12}
+              arguments: {task: "${backlog.id}", review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d12}
+              is_error: true
+              expect: {status: 200, code: tasks.head_sha_required, request: none}
+          - mcp:
+              tool: task-request-changes
+              arguments: {task: 999999999, head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d12}
               is_error: true
               expect: {status: 200, code: not_found, request: none}
         expect:
@@ -133,6 +161,7 @@ cases:
                   - {path: data.instance_id, equals: null}
                   - {path: data.pull_request, equals: null}
                   - {path: data.hub.available_actions, not_contains: request_changes}
+                  - {path: data.hub.head_sha, equals: null}
                   - {path: data.hub.review_approval_id, equals: null}
                   - {path: data.corrections, equals: []}
       - act:
@@ -148,7 +177,7 @@ cases:
           - api:
               method: POST
               path: "tasks/${backlog.id}/request-changes"
-              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d11}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d11}
               expect: {status: 409, code: tasks.not_correctable, request: none}
           - api:
               method: GET
@@ -158,6 +187,7 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: cancelled}
+                  - {path: data.hub.head_sha, equals: null}
                   - {path: data.hub.review_approval_id, equals: null}
                   - {path: data.corrections, equals: []}
 
@@ -205,17 +235,17 @@ cases:
           - api:
               method: POST
               path: "tasks/${slice_id}/request-changes"
-              body: {review_approval_id: proof, feedback: Fix the slice, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e01}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix the slice, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e01}
               expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
           - mcp:
               tool: task-request-changes
-              arguments: {task: "${slice_id}", review_approval_id: proof, feedback: Fix the slice, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e01}
+              arguments: {task: "${slice_id}", head_sha: c111111111111111111111111111111111111111, feedback: Fix the slice, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e01}
               is_error: true
               expect: {status: 200, code: tasks.subtask_lifecycle, request: none}
           - api:
               method: POST
               path: "tasks/${group_id}/request-changes"
-              body: {review_approval_id: proof, feedback: Fix the group, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e02}
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix the group, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e02}
               expect: {status: 409, code: tasks.not_correctable, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
@@ -230,6 +260,7 @@ cases:
                   - {path: data.subtasks.0.id, equals: "${slice_id}"}
                   - {path: data.subtasks, len: 1}
                   - {path: data.hub.available_actions, not_contains: request_changes}
+                  - {path: data.hub.head_sha, equals: null}
                   - {path: data.hub.review_approval_id, equals: null}
                   - {path: data.corrections, equals: []}
           - api:
@@ -265,8 +296,8 @@ cases:
     batch: no-grant
     exclusive: true
     covers:
-      - "GET /api/v1/tasks/{task} from app-prod without Gateway access refuses 403 node_access.required, so the read never offers request_changes or a review_approval_id"
-      - "POST /api/v1/tasks/{task}/request-changes from app-prod without Gateway access refuses 403 node_access.required"
+      - "GET /api/v1/tasks/{task} from app-prod without Gateway access refuses 403 node_access.required, so the read never offers request_changes, a head_sha or a review_approval_id"
+      - "POST /api/v1/tasks/{task}/request-changes from app-prod without Gateway access refuses 403 node_access.required before the body is validated or a request_id replayed"
       - "MCP task-request-changes from app-prod without Gateway access refuses 403 node_access.required"
       - "the refusals start no Operation and leave the task unchanged"
     summary: Verify task:request-changes refuses a caller without Gateway access over HTTP and MCP, with no Operation and no change to the task.
@@ -290,7 +321,7 @@ cases:
           method: POST
           path: "tasks/${task.id}/request-changes"
           as: app-prod
-          body: {review_approval_id: proof, feedback: Fix it, request_id: 9a7e3c21-4f6b-4d8a-b1c5-2e0f8d6a3b01}
+          body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 9a7e3c21-4f6b-4d8a-b1c5-2e0f8d6a3b01}
           expect: {status: 403, code: node_access.required, request: none}
       - api:
           method: POST
@@ -302,7 +333,7 @@ cases:
             method: tools/call
             params:
               name: task-request-changes
-              arguments: {task: "${task.id}", review_approval_id: proof, feedback: Fix it, request_id: 9a7e3c21-4f6b-4d8a-b1c5-2e0f8d6a3b01}
+              arguments: {task: "${task.id}", head_sha: c111111111111111111111111111111111111111, feedback: Fix it, request_id: 9a7e3c21-4f6b-4d8a-b1c5-2e0f8d6a3b01}
           expect:
             status: 403
             code: node_access.required
@@ -320,5 +351,6 @@ cases:
             json:
               - {path: data.status, equals: todo}
               - {path: data.hub.available_actions, not_contains: request_changes}
+              - {path: data.hub.head_sha, equals: null}
               - {path: data.hub.review_approval_id, equals: null}
               - {path: data.corrections, equals: []}

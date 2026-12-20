@@ -1,74 +1,95 @@
 sequenceDiagram
   %% command: task:request-changes
   %% kind: tasks.request_changes
-  %% not built yet: the whole command; `POST /api/v1/tasks/{task}/request-changes`, the MCP tool `task-request-changes`, the `request_changes` Hub action, `hub.review_approval_id` and the `corrections` history on `task:show` come with the Gateway change, together with `docs/openapi.json` and the matching client pins
-  %% scope: every final approval publishes the task's ready pull request (see `task/publish-and-merge`), so `task:request-changes` acts only on a published approval that is the head of the task's open pull request, where it starts the fixup round trusted GitHub feedback starts; an approval whose publication has not finished waits for it
-  %% internal: on a published pull request the request records the same correction row, then appends a fixup subtask (source `correction:<round>`) and queues it with `feedback_base` exactly as `record_feedback` does for trusted GitHub feedback; its body dispatches through the same `dispatch_feedback` helper as `tasks.feedback_dispatch`, and the round's approval records its candidate on the correction row
-  %% internal: each verified approving review receipt mints a fresh opaque `review_approval_id`; a second approval of the same commit mints a new one and retires the old one, so the ID never derives from the commit
+  %% scope: every final approval publishes the task's ready pull request (see `task/publish-and-merge`), so `task:request-changes` acts only on the head of the task's open pull request, where it starts the fixup round trusted GitHub feedback starts and publishes its new approval to the same pull request
+  %% internal: the request records the correction row, then appends a fixup subtask (source `correction:<round>`) and queues it with `feedback_base` exactly as `record_feedback` does for trusted GitHub feedback; its body dispatches through the same `dispatch_feedback` helper as `tasks.feedback_dispatch`, and the round's approval records its candidate on the correction row
+  %% internal: the row keeps the head as its `prior_candidate_commit`; `review_approval_id` is null on every round since requests name the head, and rounds recorded before keep theirs
+  %% deprecated: `hub.review_approval_id` on `task:show` and `review_approval_id` on the request stay until the hosted Tasks panel sends `head_sha`; the request ignores it next to `head_sha` and refuses it without one
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   %% lane I icon=server pill=instance tone=amber
+  %% lane H icon=cloud pill=external tone=teal
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>tasks extension
   participant D as Database<br/>task records
   participant I as Task Instance<br/>Conn Server · agents · tasks.check
+  participant H as GitHub<br/>pull request · merge queue
   opt read the task first
     C->>G: task:show or task:list<br/>same Gateway access as the lifecycle commands
-    G->>D: Read the published approval and the copy<br/>status · publish history · approval · Instance
+    G->>D: Read the published approval and the copy<br/>status · publication · approval · Instance
     alt caller lacks Gateway access, or the task is not eligible
-      G-->>C: No request_changes action<br/>hub.review_approval_id null
-    else eligible published approval
-      G-->>C: request_changes in hub.available_actions<br/>hub.review_approval_id
+      G-->>C: No request_changes action<br/>hub.head_sha null
+    else eligible published head
+      G-->>C: request_changes in hub.available_actions<br/>hub.head_sha
       %%> Result:
-      %%> - `hub.review_approval_id` names the current verified approval, not its commit; it changes with every new approval, even of the same commit
-      %%> - the read shows the approved `candidate_commit`, never a raw receipt
+      %%> - `hub.head_sha` names the recorded head of the open pull request, which the held approval carries; the read never asks GitHub
+      %%> - the deprecated `hub.review_approval_id` still names the current approval for the hosted Tasks panel
     end
   end
   C->>G: task:request-changes<br/>POST /api/v1/tasks/{task}/request-changes
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/request-changes` with `{ "review_approval_id": "<id>", "feedback": "<correction>", "request_id": "<uuid>" }` and optional `Idempotency-Key`
-  %%> - MCP: `tools/call` `task-request-changes` with `{ "task": <id>, "review_approval_id": "<id>", "feedback": "...", "request_id": "<uuid>" }`
-  Note over G: Authenticate, replay or check the published approval<br/>switch · request_id · task lock · recheck under lock
+  %%> - `POST /api/v1/tasks/{task}/request-changes` with `{ "head_sha": "<sha>", "feedback": "<correction>", "request_id": "<uuid>" }` and optional `Idempotency-Key`
+  %%> - MCP: `tools/call` `task-request-changes` with `{ "task": <id>, "head_sha": "<sha>", "feedback": "...", "request_id": "<uuid>" }`
+  Note over G: Authorize, validate, replay or check the open head<br/>caller · request_id · task lock · recheck under lock
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`); a restricted guest and an MCP caller without task access get the same `403`, and a read never offers them the action. The `tasks` switch (`409 extension.disabled`)
-  %%> - a valid task ID, non-blank `feedback` of at most 16,000 characters, a non-blank `review_approval_id` and a UUID `request_id` (`422 validation_failed`)
+  %%> - WireGuard peer identity and Gateway access, before any replay or record (`403 node_access.required`). The `tasks` switch (`409 extension.disabled`)
+  %%> - a request without `head_sha`, such as the legacy `{ request_id, review_approval_id, feedback }`, is refused before any replay or record and never bound to the live head (`422 tasks.head_sha_required`)
+  %%> - a valid task ID, a full commit SHA `head_sha`, non-blank `feedback` of at most 16,000 characters and a UUID `request_id`; a deprecated `review_approval_id` is ignored (`422 validation_failed`)
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
-  %%> - a `request_id` already recorded on this task with a different `feedback` or `review_approval_id` (`409 tasks.idempotency_conflict`); with the same inputs it replays, whatever happened to the task since
+  %%> - a `request_id` already recorded on this task with a different `head_sha` or `feedback` (`409 tasks.idempotency_conflict`); with the same inputs it replays, whatever happened to the task or its pull request since
   %%> - no other start, cancel, complete, finish, publication, merge step or correction request holds the task (`409 extension.busy`)
-  %%> - under the task lock: the task is `waiting_for_review` with an approved candidate and is not an interactive task still edited before `task:finish` (`409 tasks.not_correctable`); after `task:finish` an interactive task takes changes as an automated one
-  %%> - its approval is the recorded pull request's head with no publication Operation, no conflict round, no `merged_at` and no `needs_attention`, and no trusted feedback waits for its fixup round; an approval whose publication has not started, still runs or failed is refused too (`409 tasks.publication_started`)
-  %%> - on a published pull request, after the approval check: GitHub still shows it open on the approved head (`409 tasks.publication_started`), and a queued pull request is dequeued before anything is recorded; when GitHub cannot be read or refuses the dequeue, `503 github.unavailable` records nothing, so the same `request_id` can retry
+  %%> - under the task lock: the task is `waiting_for_review` with a verified approved candidate and is not an interactive task still edited before `task:finish` (`409 tasks.not_correctable`)
+  %%> - it has a recorded pull request with no `merged_at` and no merged attention (`409 tasks.pull_request_not_open`)
+  %%> - its approval is that pull request's recorded head with no publication Operation, no conflict round and no `needs_attention`, and no trusted feedback waits for its fixup round (`409 tasks.publication_started`)
   %%> - its Instance is its own active restricted copy in the task's Project, not a production Instance (`409 tasks.instance_unavailable`)
-  %%> - `review_approval_id` is the task's current verified approval (`409 tasks.approval_stale`); an approval that a later approval, an earlier correction or a later round replaced never admits a request
+  %%> - `head_sha` is that head (`409 tasks.head_moved`)
   alt refused
-    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
-  else replay of a recorded request_id with the same inputs
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else replay of a recorded request_id with the same head_sha and feedback
     G->>D: Read the stored correction<br/>original Operation and result
     G-->>C: 202 Accepted<br/>the original tasks.request_changes Operation
     %%> Result:
-    %%> - after a lost response, a later correction round or a Gateway restart, the replay returns the same Operation and result and changes nothing; it never revokes a newer approval or sends the feedback again
-  else admitted
-    G->>D: Revoke the approval and record the correction<br/>one transaction · status running
-    %%> What it does:
-    %%> - records `request_id`, the revoked `review_approval_id`, the `feedback` and its `feedback_sha256`, the prior `candidate_commit`, and the next correction `round`, all under the task lock
-    %%> - the approval stops being current in the same transaction, so `task:complete` refuses the task (`409 tasks.not_completable`) and no publication step can use the revoked approval
-    %%> - keeps the task, its Instance, branch, agents, receipts, subtasks and earlier rounds; completed subtasks stay completed and none reruns
-    %%> - the round is a new fixup subtask that carries the exact feedback, the round and the prior candidate
-    G-)C: task.updated live event<br/>status running · no caller actions
-    G-->>C: 202 Accepted<br/>tasks.request_changes
-    %%> Result:
-    %%> - the Operation result names `task_id`, `request_id`, `round`, `review_approval_id` (the revoked approval), `prior_candidate_commit`, `feedback_sha256` and `replayed`; it holds no receipt
+    %%> - after a lost response, a later round, a pull request that advanced or a Gateway restart, the replay returns the same Operation and result and changes nothing; it never revokes a newer approval or sends the feedback again
+  else eligible
+    G->>H: Read the pull request live, dequeue it<br/>same number · open · head_sha
+    %%> Checks:
+    %%> - GitHub shows the same pull request open and ready (`409 tasks.pull_request_not_open`) on `head_sha` (`409 tasks.head_moved`)
+    %%> - a queued pull request leaves the merge queue before anything is recorded
+    alt GitHub cannot be read or refuses the dequeue
+      G--xC: 503 tasks.github_unavailable<br/>nothing recorded · retry with the same request_id
+    else closed, merged or moved
+      G--xC: 409 tasks.pull_request_not_open or tasks.head_moved<br/>nothing recorded
+    else open on head_sha
+      G->>D: Revoke the approval and record the correction<br/>one transaction · status running
+      %%> What it does:
+      %%> - records `request_id`, the `feedback` and its `feedback_sha256`, `head_sha` as the prior candidate, and the next correction `round`, all under the task lock
+      %%> - the approval stops being current in the same transaction, so `task:complete` refuses the task (`409 tasks.not_completable`) and no publication step can use the revoked approval
+      %%> - keeps the task, its Instance, branch, pull request, agents, receipts, subtasks and earlier rounds; completed subtasks stay completed and none reruns
+      %%> - the round is a new fixup subtask that carries the exact feedback, the round and the prior candidate
+      G-)C: task.updated live event<br/>status running · no caller actions
+      G-->>C: 202 Accepted<br/>tasks.request_changes
+      %%> Result:
+      %%> - the Operation result names `task_id`, `request_id`, `round`, `head_sha`, `prior_candidate_commit`, `feedback_sha256` and `replayed`; it holds no receipt
+    end
   end
-  opt admitted on a published pull request: one fixup round, as trusted GitHub feedback
-    G->>I: Wake, send the fixup turn<br/>tasks.feedback_dispatch path · same pull request
+  opt admitted: one fixup round on the same pull request, as trusted GitHub feedback
+    G->>I: Wake if asleep, send the fixup turn<br/>tasks.feedback_dispatch path
     %%> What it does:
-    %%> - wakes a sleeping task instance before the implementer turn, then runs the fixup round's check and independent review exactly as for trusted GitHub feedback (see `task/publish-and-merge` and `task/park-and-wake`)
-    I-->>G: Approved fixup commit<br/>new review_approval_id
-    G->>D: Record the round's candidate, publish to the same pull request<br/>waiting_for_review
-    %%> Result:
-    %%> - the correction history shows the round `approved` with its new candidate; the new approval is published to the existing pull request as any fixup round's is
+    %%> - wakes a sleeping task instance before the implementer turn, then runs a fresh implementer turn, the Project check, which requires a changed commit, and a fresh independent reviewer, exactly as for trusted GitHub feedback (see `task/publish-and-merge` and `task/park-and-wake`)
+    %%> - a failed check or a reviewer that requests changes stays in the round, as in any fixup round
+    I-->>G: Approved fixup commit<br/>new approval
+    G->>H: Push the branch without force, update the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
+    alt the push is not a fast-forward, or the pull request closed, was replaced or moved
+      G->>D: Flag publish_failed<br/>no other pull request is opened
+      %%> Result:
+      %%> - a rejected non-fast-forward push or a pull request that is no longer the task's open one fails closed (`tasks.branch_push_failed`, `tasks.pull_request_not_open`, `tasks.pull_request_head_mismatch`); Orbit never force-pushes and never opens a replacement pull request
+    else updated
+      G->>D: Record the round's candidate and the publication<br/>waiting_for_review
+      %%> Result:
+      %%> - the correction history shows the round `approved` with its new candidate, and `hub.head_sha` names the new head
+    end
   end
   Note over G,I: Restart, cancel and other paths<br/>recovery follows the fixup round
   %%> What it does:
