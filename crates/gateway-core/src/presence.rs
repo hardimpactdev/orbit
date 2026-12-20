@@ -936,6 +936,52 @@ mod tests {
         assert_eq!(TRIGGERS.load(Ordering::Relaxed), 1);
     }
 
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_view_keeps_each_reports_vm_templates_and_older_reports_have_none() {
+        let state = AppState::offline().await;
+        let now = Utc::now();
+        db::insert_node("studio", "192.0.2.1", &[], now)
+            .await
+            .unwrap();
+        db::set_nats_key("studio", "key-studio").await.unwrap();
+        let report = |extra: Value| {
+            let mut report = json!({
+                "node": "studio", "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
+            });
+            report
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<NodeState>(report).unwrap()
+        };
+        let templates = |state: &AppState| {
+            state
+                .node_states
+                .reported("studio", now)
+                .unwrap()
+                .vm_templates
+        };
+
+        test_report(&state, report(json!({})), now).await.unwrap();
+        assert!(templates(&state).is_empty());
+        test_report(
+            &state,
+            report(json!({"vm_templates": ["orbit-macos-a1"]})),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(templates(&state), ["orbit-macos-a1"]);
+        test_report(
+            &state,
+            report(json!({"vm_templates": ["orbit-macos-a1", "orbit-macos-b2"]})),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(templates(&state), ["orbit-macos-a1", "orbit-macos-b2"]);
+    }
+
     /// The live tests: a real `nats-server` with the Gateway's auth callout and two nodes, `a` and `b`.
     mod live {
         use std::time::Duration;

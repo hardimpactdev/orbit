@@ -696,6 +696,8 @@ async fn serve(
         state_loop.abort();
         return Ok(());
     }
+    // A converge never outlives its process: its work and verify clones go before any order runs.
+    nats::sweep_converge_orphans(&ctx).await;
     let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
         node: node.clone(),

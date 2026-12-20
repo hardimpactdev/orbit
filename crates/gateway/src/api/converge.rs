@@ -383,6 +383,7 @@ mod tests {
                 broker: None,
                 dns_resolution: None,
                 instance_power: Default::default(),
+                vm_templates: Vec::new(),
                 node: name.into(),
                 observed_at: Utc::now(),
                 roles,

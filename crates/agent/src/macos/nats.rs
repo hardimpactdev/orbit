@@ -87,6 +87,11 @@ impl MacContext {
         }
         let tool_names = host::tool_names_for_node_state(&scan.items);
         let (tool_updates, tool_updates_checked_at) = self.sync.cached_updates();
+        let vm_templates = if self.awaiting_fixed_path {
+            Vec::new()
+        } else {
+            self.vm_templates()
+        };
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -116,7 +121,19 @@ impl MacContext {
             broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
+            vm_templates,
         }
+    }
+
+    /// The sealed VM templates VMPal holds; none when VMPal is missing or its list cannot be read.
+    fn vm_templates(&self) -> Vec<String> {
+        vmpal_run_as(self.primary_user.as_deref())
+            .map_err(|err| err.message().to_owned())
+            .and_then(vmpal::vm_templates)
+            .unwrap_or_else(|err| {
+                tracing::debug!(%err, "could not list the VMPal templates for node state");
+                Vec::new()
+            })
     }
 }
 
@@ -1017,6 +1034,23 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationTok
             tracing::warn!(%err, "could not list the VMPal clones for model forwarding")
         }
         Err(err) => tracing::warn!(%err, "listing the VMPal clones for model forwarding panicked"),
+    }
+}
+
+/// Deletes the converge clones an earlier agent process left behind. A failure, or a Mac without VMPal, only logs.
+pub async fn sweep_converge_orphans(ctx: &Arc<MacContext>) {
+    let user = ctx.primary_user.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        vmpal_run_as(user.as_deref())
+            .map_err(|err| err.message().to_owned())
+            .and_then(vmpal::sweep_converge_orphans)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(removed)) if removed.is_empty() => {}
+        Ok(Ok(removed)) => tracing::info!(?removed, "removed leftover converge clones"),
+        Ok(Err(err)) => tracing::warn!(%err, "could not sweep leftover converge clones"),
+        Err(err) => tracing::warn!(%err, "sweeping leftover converge clones panicked"),
     }
 }
 

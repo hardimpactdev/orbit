@@ -34,21 +34,28 @@ impl DisplayPreset {
 pub(crate) enum VmpalCommand {
     /// `clone <template> --name <clone>`: a copy-on-write copy of a shut-down template, which is not changed.
     Clone { template: String, clone: String },
-    /// `set <name> --network on --network-mode shared --forward <host_port>:3773 [--display <preset>]`: NAT
-    /// networking switched on, the Conn Server forward and, for a task VM, its display.
+    /// `set <name> --network on --network-mode shared --forward <host_port>:3773 --clipboard off --drag-and-drop off
+    /// [--display <preset>]`: NAT networking switched on, the Conn Server forward, no clipboard or drag-and-drop
+    /// sharing with the host and, for a task VM, its display.
     Configure {
         name: String,
         host_port: u16,
         display: Option<DisplayPreset>,
     },
+    /// `set <name> --unshare <folder>`: removes one shared folder, named by its path or its name.
+    Unshare { name: String, folder: String },
     /// `start <name> --background --wait`: headless, returning once the guest can run commands.
     Start { name: String },
+    /// `stop <name> [--force]`: shuts the VM down, or turns it off at once with `force`.
+    Stop { name: String, force: bool },
     /// `delete <name> --force --permanently`: turns the VM off if it runs and deletes it for good.
     Delete { name: String },
     /// `list --json`.
     List,
     /// `status <name> --json`.
     Status { name: String },
+    /// `info <name> --json`: the VM's settings, including its clipboard, drag-and-drop and shared folders.
+    Info { name: String },
     /// `exec <name> [--cwd <dir>] --timeout <secs>s -- <command>...`: runs `command` in the guest without a shell, as
     /// the guest account. It exits with the command's status (124 on timeout, 125 when it cannot run) and prints UTF-8
     /// text only, so binary files travel with [`Self::Copy`].
@@ -96,11 +103,23 @@ impl VmpalCommand {
                     "shared".into(),
                     "--forward".into(),
                     format!("{host_port}:{GUEST_CONN_PORT}"),
+                    "--clipboard".into(),
+                    "off".into(),
+                    "--drag-and-drop".into(),
+                    "off".into(),
                 ];
                 if let Some(display) = display {
                     args.extend(["--display".to_owned(), display.arg().to_owned()]);
                 }
                 args
+            }
+            Self::Unshare { name, folder } => {
+                vec![
+                    "set".into(),
+                    name.clone(),
+                    "--unshare".into(),
+                    folder.clone(),
+                ]
             }
             Self::Start { name } => vec![
                 "start".into(),
@@ -108,6 +127,13 @@ impl VmpalCommand {
                 "--background".into(),
                 "--wait".into(),
             ],
+            Self::Stop { name, force } => {
+                let mut args = vec!["stop".to_owned(), name.clone()];
+                if *force {
+                    args.push("--force".into());
+                }
+                args
+            }
             Self::Delete { name } => vec![
                 "delete".into(),
                 name.clone(),
@@ -116,6 +142,7 @@ impl VmpalCommand {
             ],
             Self::List => vec!["list".into(), "--json".into()],
             Self::Status { name } => vec!["status".into(), name.clone(), "--json".into()],
+            Self::Info { name } => vec!["info".into(), name.clone(), "--json".into()],
             Self::Exec {
                 name,
                 cwd,
@@ -252,7 +279,11 @@ mod tests {
                 "--network-mode",
                 "shared",
                 "--forward",
-                "41000:3773"
+                "41000:3773",
+                "--clipboard",
+                "off",
+                "--drag-and-drop",
+                "off"
             ]
         );
         assert_eq!(
@@ -271,6 +302,10 @@ mod tests {
                 "shared",
                 "--forward",
                 "41000:3773",
+                "--clipboard",
+                "off",
+                "--drag-and-drop",
+                "off",
                 "--display",
                 "1440x900@2x"
             ]
@@ -282,6 +317,34 @@ mod tests {
         assert_eq!(
             VmpalCommand::Status { name: "x".into() }.args(),
             ["status", "x", "--json"]
+        );
+        assert_eq!(
+            VmpalCommand::Info { name: "x".into() }.args(),
+            ["info", "x", "--json"]
+        );
+        assert_eq!(
+            VmpalCommand::Unshare {
+                name: "x".into(),
+                folder: "/Users/nick/Shared Code".into(),
+            }
+            .args(),
+            ["set", "x", "--unshare", "/Users/nick/Shared Code"]
+        );
+        assert_eq!(
+            VmpalCommand::Stop {
+                name: "x".into(),
+                force: false,
+            }
+            .args(),
+            ["stop", "x"]
+        );
+        assert_eq!(
+            VmpalCommand::Stop {
+                name: "x".into(),
+                force: true,
+            }
+            .args(),
+            ["stop", "x", "--force"]
         );
         assert_eq!(
             VmpalCommand::Clone {

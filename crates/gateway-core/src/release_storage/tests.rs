@@ -2671,6 +2671,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 broker: None,
                 dns_resolution: None,
                 instance_power: Default::default(),
+                vm_templates: Vec::new(),
                 node: "dev-host-1".into(),
                 observed_at: base_time + TimeDelta::minutes(10),
                 tool_names: BTreeMap::new(),

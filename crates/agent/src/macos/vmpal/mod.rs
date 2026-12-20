@@ -156,6 +156,18 @@ pub(crate) fn clone_instances(
     lifecycle::clone_instances(&SystemHost::with_cancel(run_as, Some(cancel)))
 }
 
+/// Deletes the converge work and verify clones an earlier agent process left behind, at agent startup. Task clones,
+/// templates and user VMs stay. Holds the VM operation lock, so no create or destroy runs meanwhile.
+pub(crate) fn sweep_converge_orphans(run_as: Option<u32>) -> Result<Vec<String>, String> {
+    let _exclusive = exclusive();
+    lifecycle::sweep_converge_orphans(&SystemHost::new(run_as))
+}
+
+/// The sealed templates this Mac holds, for its node state. A read-only list, so it does not wait for a running create.
+pub(crate) fn vm_templates(run_as: Option<u32>) -> Result<Vec<String>, String> {
+    lifecycle::vm_templates(&SystemHost::new(run_as))
+}
+
 /// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
 /// connections close, then the clone goes, and with it the reservation and the mark. A destroy that fails keeps both,
 /// so no reconciliation or restart publishes the clone again and the destroy can be retried.
