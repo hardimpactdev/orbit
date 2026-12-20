@@ -9,7 +9,7 @@ Conn prioritizes small binaries, low idle memory, shared typed contracts, and na
 
 | Layer | Technology | Notes |
 | --- | --- | --- |
-| **Agent Station runtime** | Rust (Edition 2024, `rustc 1.99+`), `axum 0.8`, `tokio` (`rt` single-thread by default), `rusqlite`, `laravel-rust` | Built for both macOS hosts and Linux Orbit containers (one or two clients per container). |
+| **Factory runtime** | Rust (Edition 2024, `rustc 1.99+`), `axum 0.8`, `tokio` (`rt` single-thread by default), `rusqlite`, `laravel-rust` | Built for both macOS hosts and Linux Orbit containers (one or two clients per container). |
 | **Wire protocol** | Effect 4 RPC over WebSocket (`/ws?orchestrationProtocol=2`) | Hand-written codec in `conn-ws` + typed contract in `conn-contract`. |
 | **MCP server** | Hand-written Streamable HTTP `/mcp` (`conn-mcp`, ~300 LOC transport) | Deliberately rejected `rmcp` (+0.94 MB binary, +0.12 MB RSS/session, SSE-only). |
 | **Commander on Mac UI** | Rust + GPUI (`gpui-kit = "=0.9.0"`), Metal 120fps, AppKit vibrancy | Native macOS windowing; Bun web panels hosted by Orbit, none shipped in the app bundle. |
@@ -54,11 +54,11 @@ Conn prioritizes small binaries, low idle memory, shared typed contracts, and na
 | `conn-panel-device` | Native iOS Simulator and Android Emulator Device panel (streaming, input, setup, and hosts). |
 | `conn-panel-web-toolbar` / `conn-web-toolbar` | Framework-neutral web debug toolbar panel and protocol parser. |
 
-### Agent Station (`apps/server/crates/`)
+### Factory (`apps/server/crates/`)
 
 | Crate | Purpose |
 | --- | --- |
-| `conn-server` | Agent Station binary: Axum HTTP + `/ws`, `MethodTable`, bearer auth (`auth.json`), settings, `PeerLinks`, `orbit_link` (Hub held sessions), attention, worktree cleanup. |
+| `conn-server` | Factory binary: Axum HTTP + `/ws`, `MethodTable`, bearer auth (`auth.json`), settings, `PeerLinks`, `orbit_link` (Hub held sessions), attention, worktree cleanup. |
 | `conn-engine` | SQLite event store, shell/thread projections, turn queue/steer/interrupt, checkpoints, forks, merge-back, and sub-agent wake policy. |
 | `conn-ws` / `conn-contract` | Effect 4 RPC wire frames and canonical request/response/event schemas. |
 | `conn-mcp` | Streamable HTTP `/mcp` tool server, caller/sub-agent scoping, and remote task followers. |

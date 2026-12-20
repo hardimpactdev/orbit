@@ -1,9 +1,9 @@
 ---
 title: "Conn"
-description: "Commander on Mac and iPhone plus the Agent Station server: Orbit's workspace for running coding-agent threads across local and Orbit-linked machines."
+description: "Commander on Mac and iPhone plus the Factory server: Orbit's workspace for running coding-agent threads across local and Orbit-linked machines."
 ---
 
-Conn is the code base behind Orbit's multi-machine workspace for running coding agents (Claude, Codex, Antigravity, Grok, and ACP agents). **Agent Station**, the Rust server (`conn-server`), owns threads, provider sessions, git worktrees, MCP tools, files, terminals, and previews. **Commander** is the client: native on Mac (GPUI) and iPhone (SwiftUI). Both connect to Agent Station over the same typed WebSocket protocol and share one Rust core. Orbit's **Hub** (the Gateway at `gateway.orbit`) issues their sessions, and the **Technician** (`orbit-agent`) runs each Orbit node.
+Conn is the code base behind Orbit's multi-machine workspace for running coding agents (Claude, Codex, Antigravity, Grok, and ACP agents). **Factory**, the Rust server (`conn-server`), owns threads, provider sessions, git worktrees, MCP tools, files, terminals, and previews. **Commander** is the client: native on Mac (GPUI) and iPhone (SwiftUI). Both connect to Factory over the same typed WebSocket protocol and share one Rust core. Orbit's **Hub** (the Gateway at `gateway.orbit`) issues their sessions, and the **Technician** (`orbit-agent`) runs each Orbit node.
 
 <CardGroup cols={2}>
   <Card title="Architecture" icon="layers" href="/architecture">
@@ -29,7 +29,7 @@ Source paths in this guide start in the repository’s `conn/` directory.
 | Surface | Path | Stack | Role |
 | --- | --- | --- | --- |
 | **Shared Rust core** | `crates/*` | Rust (GPUI-free) | WebSocket client (`conn-client`), pure state reducers (`conn-state`), Orbit client (`conn-orbit`), themes (`conn-theme`), and UniFFI bridge (`conn-ffi`). |
-| **Agent Station** (Conn Server) | `apps/server/` | Rust (`axum`, `rusqlite`, `tokio`) | Event-sourced thread engine, provider adapters, `/ws` Effect RPC, `/mcp` Streamable HTTP, files/LSP, terminals, git, browser & device relays. |
+| **Factory** (formerly Agent Station, Conn Server) | `apps/server/` | Rust (`axum`, `rusqlite`, `tokio`) | Event-sourced thread engine, provider adapters, `/ws` Effect RPC, `/mcp` Streamable HTTP, files/LSP, terminals, git, browser & device relays. |
 | **Commander on Mac** (Conn Desktop) | `apps/gpui/` | Rust + GPUI + CEF | Native macOS Metal UI, native right-side panels (Files, Diff, Terminal, Database, API, MCP), embedded Chromium (`conn-web`), and web-panel add-ons. |
 | **Commander on iPhone** | `apps/ios/` | SwiftUI + `ConnCore.xcframework` | Native iOS client sharing `conn-client`, `conn-state`, and `conn-orbit` over UniFFI, with voice dictation. |
 
