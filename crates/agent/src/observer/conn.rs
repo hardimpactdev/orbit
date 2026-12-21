@@ -5,27 +5,39 @@ use std::{
     time::{Duration, Instant},
 };
 
-use orbit_agent::conn_relay::{Access, Instances, MAX_RECEIPT_BYTES, Session};
+use orbit_agent::conn_relay::{Access, AnnotationSessions, Instances, MAX_RECEIPT_BYTES, Session};
 use orbit_incus::{FilePath, Local};
 use orbit_proto::conn::ReceiptFile;
 
 use crate::executor::{
-    instance,
+    instance::{self, conn::RelayPurpose},
     roles::{self, Settings},
 };
 
 pub(crate) struct Guests(pub Settings);
 
-impl Instances for Guests {
-    async fn session(&self, id: u64, access: Access) -> Result<Session, String> {
+impl Guests {
+    async fn open(&self, id: u64, purpose: RelayPurpose) -> Result<Session, String> {
         let s = self.0.clone();
         let name = instance::container_name(id);
         tokio::task::spawn_blocking(move || {
             let project = instance::project_of(&s, id)?;
-            instance::conn::relay_session(&s, &project, &name, id, access)
+            instance::conn::relay_session(&s, &project, &name, id, purpose)
         })
         .await
         .map_err(|_| "conn.session_failed: the session worker stopped")?
+    }
+}
+
+impl AnnotationSessions for Guests {
+    async fn annotation_session(&self, id: u64) -> Result<Session, String> {
+        self.open(id, RelayPurpose::Annotation).await
+    }
+}
+
+impl Instances for Guests {
+    async fn session(&self, id: u64, access: Access) -> Result<Session, String> {
+        self.open(id, RelayPurpose::Task(access)).await
     }
 
     async fn receipt(&self, id: u64, handoff: &str) -> ReceiptFile {

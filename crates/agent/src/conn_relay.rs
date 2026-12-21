@@ -80,6 +80,14 @@ pub trait Instances: Send + Sync + 'static {
     fn receipt(&self, instance: u64, handoff: &str) -> impl Future<Output = ReceiptFile> + Send;
 }
 
+/// Prompt sessions for annotation owners, including ordinary development Instances.
+pub trait AnnotationSessions {
+    fn annotation_session(
+        &self,
+        instance: u64,
+    ) -> impl Future<Output = Result<Session, String>> + Send;
+}
+
 #[derive(Clone, Copy)]
 pub enum Access {
     Observe,
@@ -94,7 +102,7 @@ pub struct Relay<I> {
     wait_slots: usize,
 }
 
-impl<I: Instances> Relay<I> {
+impl<I> Relay<I> {
     pub fn new(instances: I, workspace: &'static str) -> Result<Self, reqwest::Error> {
         Ok(Self {
             instances,
@@ -105,30 +113,19 @@ impl<I: Instances> Relay<I> {
         })
     }
 
-    /// Sends the prompt and returns when Conn accepts it.
-    pub async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
-        // The Gateway call expires before the NATS reply permission does.
-        tokio::time::timeout(PROMPT_DEADLINE, async {
-            let session = self
-                .instances
-                .session(call.instance_id, Access::Prompt)
-                .await?;
-            session.turn(&self.http, self.workspace, call).await
-        })
-        .await
-        .map_err(|_| "conn.timed_out: Conn did not acknowledge the prompt")?
-    }
-
     /// Forwards one delivery to the owning Factory. Only host deliveries run the
     /// blocking host Station lookup. Instance sessions never start a container.
     pub async fn annotation_deliver(
         &self,
         call: AnnotationDeliver,
         host_prompt: impl FnOnce(&str) -> Result<Session, String> + Send + 'static,
-    ) -> Result<AnnotationDeliverReply, String> {
+    ) -> Result<AnnotationDeliverReply, String>
+    where
+        I: AnnotationSessions,
+    {
         tokio::time::timeout(PROMPT_DEADLINE, async {
             let session = match call.instance_id {
-                Some(id) => self.instances.session(id, Access::Prompt).await,
+                Some(id) => self.instances.annotation_session(id).await,
                 None => {
                     let environment = call.environment_id.clone();
                     tokio::task::spawn_blocking(move || host_prompt(&environment))
@@ -148,6 +145,22 @@ impl<I: Instances> Relay<I> {
         .await
         .map_err(|_| DELIVERY_UNAVAILABLE)?
         .map_err(str::to_owned)
+    }
+}
+
+impl<I: Instances> Relay<I> {
+    /// Sends the prompt and returns when Conn accepts it.
+    pub async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
+        // The Gateway call expires before the NATS reply permission does.
+        tokio::time::timeout(PROMPT_DEADLINE, async {
+            let session = self
+                .instances
+                .session(call.instance_id, Access::Prompt)
+                .await?;
+            session.turn(&self.http, self.workspace, call).await
+        })
+        .await
+        .map_err(|_| "conn.timed_out: Conn did not acknowledge the prompt")?
     }
 
     /// Pulls thread metrics with a read-only sidecar session.

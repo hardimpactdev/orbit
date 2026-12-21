@@ -2,12 +2,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::{Json, Router, http::HeaderMap, http::StatusCode, routing::get, routing::post};
-use orbit_proto::conn::ReceiptFile;
 use orbit_proto::rpc::{AnnotationDeliver, AnnotationDeliverReply};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::{Access, Instances, Relay, Session};
+use super::{Access, AnnotationSessions, Relay, Session};
 use crate::conn_guest;
 
 const TOKEN: &str = "fake-prompt-secret";
@@ -46,15 +45,10 @@ impl Station {
     }
 }
 
-impl Instances for Station {
-    async fn session(&self, id: u64, access: Access) -> Result<Session, String> {
+impl AnnotationSessions for Station {
+    async fn annotation_session(&self, id: u64) -> Result<Session, String> {
         assert_eq!(id, 7);
-        assert!(matches!(access, Access::Prompt));
         self.prompt()
-    }
-
-    async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
-        unreachable!()
     }
 }
 
@@ -188,17 +182,13 @@ async fn annotation_deliver_missing_route_is_unavailable() {
 
 struct Absent;
 
-impl Instances for Absent {
-    async fn session(&self, id: u64, _: Access) -> Result<Session, String> {
+impl AnnotationSessions for Absent {
+    async fn annotation_session(&self, id: u64) -> Result<Session, String> {
         match id {
             7 => Err(format!("conn.environment_asleep: {TOKEN}")),
             8 => std::future::pending().await,
             _ => unreachable!(),
         }
-    }
-
-    async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
-        unreachable!()
     }
 }
 
