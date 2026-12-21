@@ -3,7 +3,7 @@
 //! that never takes port 53, and failures after the cutover that a new request continues without ever making the
 //! source `active` again. The source keeps `vpn` throughout.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
@@ -29,8 +29,9 @@ const RETIRE_FAILS_ONCE: u8 = 3;
 /// The target's handover answers `serving`: its service already owned port 53.
 const ALREADY_SERVING: u8 = 4;
 
-/// Whether the Hub holds a verified `orbit-dns` build.
-static PIN: AtomicBool = AtomicBool::new(true);
+/// The Hub holds no verified `orbit-dns` build. A mode of its own, not a shared flag, so a test without the pin never
+/// races another test that runs at the same time.
+const NO_PIN: u8 = 5;
 
 fn key(node: &str) -> &'static str {
     match node {
@@ -100,7 +101,6 @@ fn agent(mode: u8) -> std::sync::Arc<Agent> {
 }
 
 fn app<const MODE: u8>() -> Application {
-    PIN.store(true, Ordering::SeqCst);
     crate::app::testing_with(|state| {
         state.bus = std::sync::Arc::new(
             crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent(MODE)),
@@ -108,7 +108,7 @@ fn app<const MODE: u8>() -> Application {
         state.hooks.dns_pin = Some(|_, node| {
             let node = node.to_owned();
             Box::pin(async move {
-                PIN.load(Ordering::SeqCst).then(|| {
+                (MODE != NO_PIN).then(|| {
                     json!({"commit": "c".repeat(40), "sha256": "a".repeat(64),
                         "url": format!("https://gateway.test/dns/{node}")})
                 })
@@ -353,16 +353,20 @@ async fn a_pinned_source_listener_refuses_the_move_before_anything_changes(app: 
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
 }
 
-#[laravel::test(app = app::<OK>)]
-async fn admission_refuses_without_a_pin_a_capable_technician_or_an_online_peer(app: Application) {
+#[laravel::test(app = app::<NO_PIN>)]
+async fn admission_refuses_without_a_pin(app: Application) {
     let s = state(&app).await;
     fleet(&s).await;
-
-    PIN.store(false, Ordering::SeqCst);
     let (status, reply) = relocate(&s).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "dns.pin_missing");
-    PIN.store(true, Ordering::SeqCst);
+    assert_eq!(relocations().await, 0);
+}
+
+#[laravel::test(app = app::<OK>)]
+async fn admission_refuses_without_a_capable_technician_or_an_online_peer(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
 
     s.node_states.record_known_roles(
         "dst",

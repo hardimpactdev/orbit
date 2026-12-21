@@ -1200,6 +1200,7 @@ mod tests {
             "DROP TABLE task_wake_requests".to_owned(),
             "DROP TABLE task_conflict_rounds".to_owned(),
             "DROP TABLE task_corrections".to_owned(),
+            "DROP TABLE task_published_revisions".to_owned(),
             "DROP TABLE task_publications".to_owned(),
             "DROP TABLE task_workflows".to_owned(),
             "DROP TABLE task_handoffs".to_owned(),
