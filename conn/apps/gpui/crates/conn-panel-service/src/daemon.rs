@@ -12,21 +12,36 @@
 //!   ([`OUTBOUND_QUEUE`]) that the writer thread drains, each message written by an absolute
 //!   [`WRITE_TIMEOUT`]. A full queue or a write past its deadline evicts that shell; its
 //!   sessions start their disconnect grace and the service keeps serving.
+//! - **Forwarding.** A page's `/conn/*` request goes to the shell attached to its session. While
+//!   none is, it waits in the session's FIFO grace queue ([`RelayLimits`]) with the upstream and
+//!   context keys it was made under; `AttachSession` re-checks the page's grant and both keys
+//!   (`403`, `409 context_changed`) before it dispatches the queue. A dispatched request moves
+//!   into the active shell's in-flight table before it is written, and is never sent twice: when
+//!   that shell goes away (disconnect, supersession, a stalled writer) the page gets
+//!   `503 shell_detached_in_flight`, and when a connected shell does not answer in time,
+//!   `504 shell_reply_timeout` (a late answer is dropped).
 //! - **Exit.** On `ShutdownService`, a first-frame `SHUTDOWN` (`replaced`), `SIGTERM`, or no
 //!   session for the idle timeout, the core closes every bridge, tells the shell
 //!   `ServiceExiting`, and returns; [`run`] then stops the acceptor and removes the socket. The
-//!   caller drops the lock last.
+//!   runtime is shut down with a bound, so a store operation blocked on another process's file
+//!   lock never holds the exit. The caller drops the lock last.
 
 use crate::channel::channel_name;
 use crate::http::{BridgeServer, HttpLimits, validate_config};
-use crate::state::{ServiceState, ShellGeneration};
+use crate::relay::{Capture, ForwardFailure, ForwardResult, RelayEvent, RelayLimits, RelayShared};
+use crate::sse;
+use crate::state::{ServiceState, SessionEntry, ShellGeneration};
+use conn_orbit::panels::bridge_guard::HubIdentity;
 use conn_panel_service_proto::{
-    Chunker, CloseReason, Hello, HelloReply, Preamble, Reassembler, ServiceToShell,
-    SessionSnapshot, ShellToService, ShutdownReason, decode_preamble, encode_preamble, negotiate,
+    ApiResponse, BridgeSessionId, Chunker, CloseReason, ErrorCode, ForwardKind, ForwardOutcome,
+    ForwardedRequestId, Hello, HelloReply, Preamble, Reassembler, RequestId, ServiceToShell,
+    SessionConfig, SessionSnapshot, ShellToService, ShutdownReason, SseEvent, decode_preamble,
+    encode_preamble, negotiate,
 };
 use conn_web::AppChannel;
 use conn_web::ipc::ShutdownHandle;
 use conn_web::ipc::{Connection, HostLock, IpcError, IpcServer, PeerRequirement, ReadLimit};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +49,7 @@ use std::sync::mpsc::{self as std_mpsc, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// How long a session waits for a shell to attach it after its shell left (`--disconnect-grace-ms`).
 pub const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(20);
@@ -54,6 +69,9 @@ const ACCEPTOR_JOIN_BUDGET: Duration = Duration::from_secs(3);
 const EVENT_QUEUE: usize = 1024;
 /// How often the core looks at its timers.
 const TICK: Duration = Duration::from_millis(50);
+/// How long the runtime's shutdown waits for blocking work (a store operation stuck on another
+/// process's lock) before the exit goes on without it.
+const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(1);
 
 /// What the service is and how it behaves.
 #[derive(Clone, Debug)]
@@ -70,6 +88,10 @@ pub struct DaemonConfig {
     pub idle_exit: Option<Duration>,
     /// The HTTP bridges' limits.
     pub http_limits: HttpLimits,
+    /// The forwarding limits.
+    pub relay_limits: RelayLimits,
+    /// The Orbit Hub as `/api/send` screens it.
+    pub hub: Arc<HubIdentity>,
     /// Polled by the core: `true` stops the service (the `SIGTERM` flag).
     pub terminate_requested: fn() -> bool,
 }
@@ -85,6 +107,8 @@ impl DaemonConfig {
             disconnect_grace: Some(DEFAULT_DISCONNECT_GRACE),
             idle_exit: Some(DEFAULT_IDLE_EXIT),
             http_limits: HttpLimits::default(),
+            relay_limits: RelayLimits::default(),
+            hub: Arc::new(HubIdentity::default()),
             terminate_requested: || false,
         }
     }
@@ -165,13 +189,18 @@ pub fn run(
             .spawn(move || accept_loop(&server, &hello, &events, &stopping))?
     };
     ready();
-    let reason = runtime.block_on(Core::new(config, events_tx).run(events_rx));
+    let reason = runtime.block_on(async {
+        let (relay, relay_rx) = RelayShared::new(Arc::clone(&config.hub));
+        Core::new(config, events_tx, relay)
+            .run(events_rx, relay_rx)
+            .await
+    });
     stopping.store(true, Ordering::Release);
     // The acceptor polls the flag every `ACCEPT_POLL`, whether or not the socket path still
     // exists, so it ends on its own; the join is bounded all the same, and an acceptor still
     // admitting a client past it is left behind rather than holding the lock.
     join_bounded(acceptor, ACCEPTOR_JOIN_BUDGET);
-    runtime.shutdown_timeout(Duration::from_secs(1));
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN);
     // The last reference: the socket file goes now, before the caller lets the lock go.
     drop(server);
     Ok(reason)
@@ -275,6 +304,8 @@ struct Shell {
     outbound: SyncSender<ServiceToShell>,
     shutdown: ShutdownHandle,
     writer: JoinHandle<()>,
+    /// Forwarded requests written to this shell and not answered yet.
+    in_flight: HashMap<ForwardedRequestId, InFlight>,
 }
 
 impl Shell {
@@ -306,6 +337,7 @@ impl Shell {
             outbound,
             shutdown,
             writer,
+            in_flight: HashMap::new(),
         })
     }
 
@@ -323,9 +355,11 @@ fn write_loop(
 ) {
     let mut chunker = Chunker::new();
     // Ends once the core dropped its sender and everything queued is written.
-    while let Ok(message) = queue.recv() {
+    while let Ok(mut message) = queue.recv() {
         let deadline = Instant::now() + WRITE_TIMEOUT;
-        let written = match chunker.encode(&message, &[]) {
+        // A response body travels raw beside the metadata, never escaped into it.
+        let body = message.take_body();
+        let written = match chunker.encode(&message, &body) {
             Ok(frames) => frames.into_iter().all(|frame| {
                 connection
                     .send_raw_frame_until(&frame, Some(deadline))
@@ -368,27 +402,86 @@ fn read_loop(
     let _ = events.blocking_send(Event::ReaderEnded(generation));
 }
 
+/// A forwarded request waiting for a shell to attach its session.
+struct Pending {
+    request: ForwardKind,
+    upstream_key: Option<String>,
+    context_key: Option<String>,
+    origin: Option<String>,
+    reply: oneshot::Sender<ForwardResult>,
+    queued_at: Instant,
+}
+
+/// A forwarded request written to the active shell, awaiting its answer.
+struct InFlight {
+    reply: oneshot::Sender<ForwardResult>,
+    deadline: Instant,
+}
+
+fn fail(reply: oneshot::Sender<ForwardResult>, failure: ForwardFailure) {
+    let _ = reply.send(ForwardResult::Failed(failure));
+}
+
+/// A session's bridge and its grace queue. Dropping it closes the bridge and ends what waits.
+struct Session {
+    bridge: BridgeServer,
+    grace: VecDeque<Pending>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("bridge", &self.bridge)
+            .field("grace", &self.grace.len())
+            .finish()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for pending in self.grace.drain(..) {
+            fail(pending.reply, ForwardFailure::SessionClosed);
+        }
+    }
+}
+
+/// Whether a session takes the shell's events and forwarded requests now: attached, holding the
+/// bridge switch.
+fn live(entry: &SessionEntry<Session>) -> bool {
+    entry.detached_since.is_none() && entry.snapshot.config.capabilities.api_send
+}
+
 /// The core: the session table, the active shell and the bridges.
 struct Core {
-    state: ServiceState<BridgeServer>,
+    state: ServiceState<Session>,
     shell: Option<Shell>,
     events: mpsc::Sender<Event>,
     limits: HttpLimits,
+    relay_limits: RelayLimits,
+    relay: Arc<RelayShared>,
+    next_forward: u64,
     terminate_requested: fn() -> bool,
 }
 
 impl Core {
-    fn new(config: &DaemonConfig, events: mpsc::Sender<Event>) -> Self {
+    fn new(config: &DaemonConfig, events: mpsc::Sender<Event>, relay: Arc<RelayShared>) -> Self {
         Self {
             state: ServiceState::new(config.disconnect_grace, config.idle_exit, Instant::now()),
             shell: None,
             events,
             limits: config.http_limits,
+            relay_limits: config.relay_limits,
+            relay,
+            next_forward: 1,
             terminate_requested: config.terminate_requested,
         }
     }
 
-    async fn run(mut self, mut events: mpsc::Receiver<Event>) -> ExitReason {
+    async fn run(
+        mut self,
+        mut events: mpsc::Receiver<Event>,
+        mut relay: mpsc::Receiver<RelayEvent>,
+    ) -> ExitReason {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let reason = loop {
@@ -400,6 +493,8 @@ impl Core {
                         break reason;
                     }
                 }
+                // The core holds the bridges' shared sender, so this never ends either.
+                Some(event) = relay.recv() => self.on_relay(event),
                 _ = tick.tick() => {
                     if let Some(reason) = self.on_tick() {
                         break reason;
@@ -417,7 +512,7 @@ impl Core {
             Event::ShellArrived(connection) => {
                 let (generation, _) = self.state.connect_shell(now);
                 if let Some(old) = self.shell.take() {
-                    old.disconnect();
+                    drop_shell(old);
                 }
                 match Shell::start(connection, generation, &self.events) {
                     Ok(shell) => self.shell = Some(shell),
@@ -448,13 +543,38 @@ impl Core {
         let now = Instant::now();
         for entry in self.state.expire(now) {
             let session_id = entry.snapshot.session_id;
-            // The bridge closes as the entry drops.
+            // The bridge closes as the entry drops, and what waited in its queue ends.
             drop(entry);
             self.send(ServiceToShell::SessionClosed {
                 request_id: None,
                 session_id,
                 reason: CloseReason::Expired,
             });
+        }
+        let grace = self.relay_limits.grace;
+        for entry in self.state.iter_mut() {
+            let queue = &mut entry.server.grace;
+            while queue
+                .front()
+                .is_some_and(|pending| now.saturating_duration_since(pending.queued_at) >= grace)
+            {
+                if let Some(pending) = queue.pop_front() {
+                    fail(pending.reply, ForwardFailure::GraceTimeout);
+                }
+            }
+        }
+        if let Some(shell) = self.shell.as_mut() {
+            let due: Vec<ForwardedRequestId> = shell
+                .in_flight
+                .iter()
+                .filter(|(_, in_flight)| in_flight.deadline <= now)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in due {
+                if let Some(in_flight) = shell.in_flight.remove(&id) {
+                    fail(in_flight.reply, ForwardFailure::ShellReplyTimeout);
+                }
+            }
         }
         self.state.idle_exit_due(now).then_some(ExitReason::Idle)
     }
@@ -464,7 +584,7 @@ impl Core {
         if self.state.shell_lost(generation, now)
             && let Some(shell) = self.shell.take()
         {
-            shell.disconnect();
+            drop_shell(shell);
         }
     }
 
@@ -482,75 +602,384 @@ impl Core {
         }
     }
 
-    fn error(&mut self, request_id: conn_panel_service_proto::RequestId, message: String) {
+    fn error(&mut self, request_id: RequestId, code: ErrorCode, message: String) {
         self.send(ServiceToShell::Error {
             request_id: Some(request_id),
+            code: Some(code),
             message,
         });
+    }
+
+    fn on_relay(&mut self, event: RelayEvent) {
+        match event {
+            RelayEvent::Forward {
+                session_id,
+                upstream_key,
+                context_key,
+                origin,
+                request,
+                reply,
+            } => {
+                let pending = Pending {
+                    request,
+                    upstream_key,
+                    context_key,
+                    origin,
+                    reply,
+                    queued_at: Instant::now(),
+                };
+                let shell_connected = self.shell.is_some();
+                let capacity = self.relay_limits.grace_capacity;
+                let Some(entry) = self.state.get_mut(session_id) else {
+                    fail(pending.reply, ForwardFailure::SessionClosed);
+                    return;
+                };
+                if shell_connected && entry.detached_since.is_none() {
+                    self.dispatch(session_id, pending);
+                } else if entry.server.grace.len() >= capacity {
+                    fail(pending.reply, ForwardFailure::GraceQueueFull);
+                } else {
+                    entry.server.grace.push_back(pending);
+                }
+            }
+            RelayEvent::ApiObserved {
+                session_id,
+                capture,
+                method,
+                url,
+                response,
+            } => self.observe(session_id, &capture, method, url, response),
+        }
+    }
+
+    /// Reports an `/api/send` response only when everything the page asked under still holds.
+    fn observe(
+        &mut self,
+        session_id: BridgeSessionId,
+        capture: &Capture,
+        method: String,
+        url: String,
+        response: ApiResponse,
+    ) {
+        if self.shell.is_none() {
+            return;
+        }
+        let Some(entry) = self.state.get(session_id) else {
+            return;
+        };
+        if entry.detached_since.is_some() {
+            return;
+        }
+        let served = entry.server.bridge.shared().served();
+        let config = &served.config;
+        let Some((_, requests_origin)) = &served.requests else {
+            return;
+        };
+        let still = config.observe_api_responses
+            && capture
+                .request_origin
+                .as_deref()
+                .is_none_or(|origin| origin == requests_origin)
+            && capture.upstream_key == config.upstream_key
+            && capture.context_key == config.context_key
+            && capture.registration_id == config.registration_id;
+        if still {
+            self.send(ServiceToShell::ApiResponseObserved {
+                session_id,
+                method,
+                url,
+                response,
+            });
+        }
+    }
+
+    /// Moves `pending` into the active shell's in-flight table, then writes it. Never retried.
+    fn dispatch(&mut self, session_id: BridgeSessionId, pending: Pending) {
+        let reply_timeout = self.relay_limits.reply_timeout;
+        let max_in_flight = self.relay_limits.max_in_flight;
+        let Some(shell) = self.shell.as_mut() else {
+            fail(pending.reply, ForwardFailure::ShellDetachedInFlight);
+            return;
+        };
+        if shell.in_flight.len() >= max_in_flight {
+            fail(pending.reply, ForwardFailure::TooManyInFlight);
+            return;
+        }
+        let forward_id = ForwardedRequestId(self.next_forward);
+        self.next_forward += 1;
+        shell.in_flight.insert(
+            forward_id,
+            InFlight {
+                reply: pending.reply,
+                deadline: Instant::now() + reply_timeout,
+            },
+        );
+        // A writer that cannot take it loses the shell, and with it this request: `503`.
+        self.send(ServiceToShell::ForwardRequest {
+            forward_id,
+            session_id,
+            upstream_key: pending.upstream_key,
+            context_key: pending.context_key,
+            request: pending.request,
+        });
+    }
+
+    /// Dispatches what waited for `session_id`'s shell, re-checking each request against the
+    /// session as the attaching shell left it.
+    fn drain_grace(&mut self, session_id: BridgeSessionId) {
+        let Some(entry) = self.state.get_mut(session_id) else {
+            return;
+        };
+        let queue = std::mem::take(&mut entry.server.grace);
+        let served = entry.server.bridge.shared().served();
+        for pending in queue {
+            let config = &served.config;
+            if !config.capabilities.api_send
+                || !crate::http::origin_served(pending.origin.as_deref(), &served.mounted_origin)
+            {
+                fail(pending.reply, ForwardFailure::Forbidden);
+            } else if pending.upstream_key != config.upstream_key
+                || pending.context_key != config.context_key
+            {
+                fail(pending.reply, ForwardFailure::ContextChanged);
+            } else {
+                self.dispatch(session_id, pending);
+            }
+        }
+    }
+
+    /// Replaces an attached session's configuration (checked already). Returns the snapshot.
+    fn apply_config(
+        &mut self,
+        session_id: BridgeSessionId,
+        config: SessionConfig,
+        announce: bool,
+    ) -> Option<SessionSnapshot> {
+        let entry = self.state.get_mut(session_id)?;
+        let old = std::mem::replace(&mut entry.snapshot.config, config);
+        let config = &entry.snapshot.config;
+        entry.server.bridge.update(config);
+        if announce && config.capabilities.api_send {
+            let hub = &entry.server.bridge.shared().sse;
+            if old.upstream_connected != config.upstream_connected {
+                hub.push(&sse::connection_event(config.upstream_connected));
+            }
+            if old.orbit_tasks_status != config.orbit_tasks_status {
+                hub.push(&sse::status_event(config.orbit_tasks_status));
+            }
+        }
+        Some(entry.snapshot.clone())
+    }
+
+    /// Checks a configuration for `session_id`; the error is the answer.
+    fn check_config(
+        &self,
+        session_id: BridgeSessionId,
+        config: &SessionConfig,
+    ) -> Result<(), (ErrorCode, String)> {
+        validate_config(config).map_err(|err| (ErrorCode::InvalidConfig, err.to_string()))?;
+        let entry = self.state.get(session_id).ok_or_else(|| {
+            (
+                ErrorCode::UnknownSession,
+                format!("no session {}", session_id.0),
+            )
+        })?;
+        entry.server.bridge.check_update(config).map_err(|_| {
+            (
+                ErrorCode::RequestsScopeAmbiguous,
+                format!(
+                    "session {} holds this project under another environment: open a new session",
+                    session_id.0
+                ),
+            )
+        })
+    }
+
+    /// An update of an attached session's configuration (`UpdateSession`,
+    /// `UpdateRequestsScope`).
+    fn update(
+        &mut self,
+        request_id: RequestId,
+        session_id: BridgeSessionId,
+        config: SessionConfig,
+    ) {
+        if self
+            .state
+            .get(session_id)
+            .is_some_and(|entry| entry.detached_since.is_some())
+        {
+            self.error(
+                request_id,
+                ErrorCode::NotAttached,
+                format!("attach session {} first", session_id.0),
+            );
+            return;
+        }
+        if let Err((code, message)) = self.check_config(session_id, &config) {
+            self.error(request_id, code, message);
+            return;
+        }
+        if let Some(session) = self.apply_config(session_id, config, true) {
+            self.send(ServiceToShell::SessionAttached {
+                request_id,
+                session,
+            });
+        }
+    }
+
+    fn attach(
+        &mut self,
+        request_id: RequestId,
+        session_id: BridgeSessionId,
+        config: Option<SessionConfig>,
+    ) {
+        if let Some(config) = &config
+            && let Err((code, message)) = self.check_config(session_id, config)
+        {
+            self.error(request_id, code, message);
+            return;
+        }
+        if self.state.attach(session_id).is_none() {
+            self.error(
+                request_id,
+                ErrorCode::UnknownSession,
+                format!("no session {}", session_id.0),
+            );
+            return;
+        }
+        if let Some(config) = config {
+            self.apply_config(session_id, config, false);
+        }
+        let Some(entry) = self.state.get(session_id) else {
+            return;
+        };
+        let session = entry.snapshot.clone();
+        // The streams that stayed open get the state now and reload their lists: whatever
+        // happened while no shell was attached is not replayed.
+        if session.config.capabilities.api_send {
+            let hub = &entry.server.bridge.shared().sse;
+            for event in sse::recovery_events(
+                session.config.upstream_connected,
+                session.config.orbit_tasks_status,
+            ) {
+                hub.push(&event);
+            }
+        }
+        self.send(ServiceToShell::SessionAttached {
+            request_id,
+            session,
+        });
+        self.drain_grace(session_id);
+    }
+
+    fn push_event(&mut self, session_id: BridgeSessionId, event: &SseEvent) {
+        if let Some(entry) = self.state.get(session_id).filter(|entry| live(entry)) {
+            entry.server.bridge.shared().sse.push(event);
+        }
+    }
+
+    fn broadcast_event(&mut self, upstream_key: &str, event: &SseEvent) {
+        for entry in self.state.iter_mut() {
+            if live(entry) && entry.snapshot.config.upstream_key.as_deref() == Some(upstream_key) {
+                entry.server.bridge.shared().sse.push(event);
+            }
+        }
+    }
+
+    fn forward_reply(&mut self, forward_id: ForwardedRequestId, outcome: ForwardOutcome) {
+        // A late answer (timed out, or for a request of a superseded shell) is dropped.
+        if let Some(in_flight) = self
+            .shell
+            .as_mut()
+            .and_then(|shell| shell.in_flight.remove(&forward_id))
+        {
+            let _ = in_flight.reply.send(ForwardResult::Outcome(outcome));
+        }
     }
 
     async fn on_command(&mut self, command: ShellToService) -> Option<ExitReason> {
         match command {
             ShellToService::CreateSession { request_id, config } => {
                 if let Err(err) = validate_config(&config) {
-                    self.error(request_id, err.to_string());
+                    self.error(request_id, ErrorCode::InvalidConfig, err.to_string());
                     return None;
                 }
-                match BridgeServer::start(&config, self.limits).await {
-                    Ok(server) => {
+                let session_id = self.state.next_session_id();
+                match BridgeServer::start(&config, self.limits, session_id, Arc::clone(&self.relay))
+                    .await
+                {
+                    Ok(bridge) => {
                         let snapshot = SessionSnapshot {
-                            session_id: self.state.next_session_id(),
-                            port: server.port(),
-                            bearer_token: server.bearer_token().to_owned(),
+                            session_id,
+                            port: bridge.port(),
+                            bearer_token: bridge.bearer_token().to_owned(),
                             config,
                         };
-                        self.state.insert(snapshot.clone(), server);
+                        self.state.insert(
+                            snapshot.clone(),
+                            Session {
+                                bridge,
+                                grace: VecDeque::new(),
+                            },
+                        );
                         self.send(ServiceToShell::SessionCreated {
                             request_id,
                             session: snapshot,
                         });
                     }
-                    Err(err) => self.error(request_id, format!("the bridge did not start: {err}")),
+                    Err(err) => self.error(
+                        request_id,
+                        ErrorCode::BridgeFailed,
+                        format!("the bridge did not start: {err}"),
+                    ),
                 }
             }
             ShellToService::AttachSession {
                 request_id,
                 session_id,
-            } => match self.state.attach(session_id).cloned() {
-                Some(session) => self.send(ServiceToShell::SessionAttached {
-                    request_id,
-                    session,
-                }),
-                None => self.error(request_id, format!("no session {}", session_id.0)),
-            },
+                config,
+            } => self.attach(request_id, session_id, config),
             ShellToService::UpdateSession {
                 request_id,
                 session_id,
                 config,
-            } => {
-                if let Err(err) = validate_config(&config) {
-                    self.error(request_id, err.to_string());
-                    return None;
+            } => self.update(request_id, session_id, config),
+            ShellToService::UpdateRequestsScope {
+                request_id,
+                session_id,
+                scope,
+            } => match self.state.get(session_id) {
+                Some(entry) => {
+                    let mut config = entry.snapshot.config.clone();
+                    config.requests_scope = scope;
+                    self.update(request_id, session_id, config);
                 }
-                let updated = match self.state.get_mut(session_id) {
-                    None => Err(format!("no session {}", session_id.0)),
-                    Some(entry) if entry.detached_since.is_some() => {
-                        Err(format!("attach session {} first", session_id.0))
-                    }
-                    Some(entry) => {
-                        entry.server.update(&config);
-                        entry.snapshot.config = config;
-                        Ok(entry.snapshot.clone())
-                    }
-                };
-                match updated {
-                    Ok(session) => self.send(ServiceToShell::SessionAttached {
+                None => self.error(
+                    request_id,
+                    ErrorCode::UnknownSession,
+                    format!("no session {}", session_id.0),
+                ),
+            },
+            ShellToService::BeginRequestsClose {
+                request_id,
+                session_id,
+            } => match self.state.get(session_id) {
+                Some(entry) => {
+                    // Registered before the answer, so the shell flushes the page only once
+                    // other pages on the store wait for it.
+                    let used = entry.server.bridge.begin_requests_close();
+                    self.send(ServiceToShell::RequestsCloseBegun {
                         request_id,
-                        session,
-                    }),
-                    Err(message) => self.error(request_id, message),
+                        session_id,
+                        used,
+                    });
                 }
-            }
+                None => self.error(
+                    request_id,
+                    ErrorCode::UnknownSession,
+                    format!("no session {}", session_id.0),
+                ),
+            },
             ShellToService::CloseSession {
                 request_id,
                 session_id,
@@ -563,8 +992,23 @@ impl Core {
                         reason: CloseReason::Requested,
                     });
                 }
-                None => self.error(request_id, format!("no session {}", session_id.0)),
+                None => self.error(
+                    request_id,
+                    ErrorCode::UnknownSession,
+                    format!("no session {}", session_id.0),
+                ),
             },
+            ShellToService::PushSseEvent { session_id, event } => {
+                self.push_event(session_id, &event);
+            }
+            ShellToService::BroadcastSseEvent {
+                upstream_key,
+                event,
+            } => self.broadcast_event(&upstream_key, &event),
+            ShellToService::ForwardReply {
+                forward_id,
+                outcome,
+            } => self.forward_reply(forward_id, outcome),
             ShellToService::ShutdownService => return Some(ExitReason::ShutdownRequested),
         }
         None
@@ -579,8 +1023,12 @@ impl Core {
                 outbound,
                 shutdown,
                 writer,
+                in_flight,
                 ..
             } = shell;
+            for (_, in_flight) in in_flight {
+                fail(in_flight.reply, ForwardFailure::ShellDetachedInFlight);
+            }
             // The writer drains what is queued, then sees the queue closed.
             drop(outbound);
             let joined = tokio::task::spawn_blocking(move || writer.join());
@@ -588,4 +1036,13 @@ impl Core {
             shutdown.shutdown();
         }
     }
+}
+
+/// Disconnects a shell that is no longer the active one; what it held in flight fails, never to
+/// be sent again.
+fn drop_shell(mut shell: Shell) {
+    for (_, in_flight) in shell.in_flight.drain() {
+        fail(in_flight.reply, ForwardFailure::ShellDetachedInFlight);
+    }
+    shell.disconnect();
 }

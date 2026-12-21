@@ -11,8 +11,10 @@
 //!   expires sessions no shell attached within the disconnect grace, and exits when it has had no
 //!   session for the idle timeout.
 //! - [`http`]: one session's hand-rolled HTTP/1.1 bridge: `OPTIONS` preflights, static files
-//!   under `/panels/<id>/` and the authenticated `/health`. The relays (`/api/send`,
-//!   `/api/requests`, `/conn/*`, `/mcp`, the Nodes relay) answer `501` for now.
+//!   under `/panels/<id>/`, the authenticated `/health`, and the relays: `/api/send`,
+//!   `/api/requests` ([`requests`]), the `/conn/events` stream, and `/conn/rpc`,
+//!   `/conn/pull-requests/diff` and `/conn/host-action`, which the shell performs
+//!   ([`relay`]). `/mcp` and the Nodes relay answer `501` for now.
 //! - [`client`]: Commander's side: [`client::PanelServiceClient::connect_or_start`] attaches to
 //!   the running service, or starts one, replacing a service of another protocol or build.
 //! - [`channel`]: the build channel and the socket directory it implies.
@@ -30,6 +32,14 @@ pub mod client;
 pub mod daemon;
 #[cfg(target_os = "macos")]
 pub mod http;
+#[cfg(target_os = "macos")]
+pub mod relay;
+#[cfg(target_os = "macos")]
+pub mod requests;
+#[cfg(target_os = "macos")]
+mod routes;
+#[cfg(target_os = "macos")]
+mod sse;
 #[cfg(target_os = "macos")]
 pub mod state;
 #[cfg(target_os = "macos")]

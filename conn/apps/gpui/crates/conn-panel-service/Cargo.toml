@@ -9,6 +9,10 @@ rust-version.workspace = true
 
 # No GPUI, no CEF, no Commander crates: the service is the panel bridges' daemon and nothing else.
 [dependencies]
+# `/api/send` and `/api/requests`: the request runner and the saved-requests store.
+conn-api-client.workspace = true
+# The shared `2P-2` bridge guard `/api/send` applies (`panels::bridge_guard`).
+conn-orbit.workspace = true
 conn-panel-service-proto.workspace = true
 conn-web.workspace = true
 libc.workspace = true
