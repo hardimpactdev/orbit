@@ -8,8 +8,9 @@
 //! 2. The AI forwarder admits the clone before one transfer installs both sets of files.
 //!    `home` installs the order's `agent_home_files` under the guest account's `~/.orbit`, and with Remote Control the
 //!    Hub's public key (`~/.orbit/remote-control/hub.pub`) and the Instance's id (`~/.orbit/remote-control/instance.json`).
-//! 3. `model`: `~/.config/orbit/model.env` and
-//!    `~/.codex/config.toml` land in the guest. Conn Server is then restarted on an empty state folder, so it starts
+//! 3. `model`: `~/.config/orbit/model.env`, `~/.codex/config.toml` and, when the order names the Instance's
+//!    Project, the Instance facts `~/.config/orbit/instance` land in the guest; `model.env` then names that file's
+//!    absolute path in `ORBIT_INSTANCE_FILE`. Conn Server is then restarted on an empty state folder, so it starts
 //!    with the model environment and its own environment id.
 //! 4. `checkout`: join the host bundle preparation started after `network`, then check out the base branch in
 //!    `/srv/workspace` as the task branch. Skipped without a repository.
@@ -24,6 +25,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
 use orbit_agent::conn_guest::{self, ENVIRONMENT_PATH};
 use orbit_proto::ActionError;
 use orbit_proto::instance::{AgentHomeFile, INSTANCE_VM_LIMIT_REACHED, VmTemplate};
@@ -146,6 +148,12 @@ echo "Conn Server did not answer within $2 s" >&2
 exit 1
 "#;
 
+/// The model environment under the guest account's home. The installer appends `ORBIT_INSTANCE_FILE` to it.
+const GUEST_MODEL_ENV: &str = ".config/orbit/model.env";
+/// The Instance facts under the guest account's home, in the format Linux writes to `/etc/orbit/instance`. The guest
+/// cannot write `/etc` without root, so `model.env` names it by its absolute path in `ORBIT_INSTANCE_FILE`.
+const GUEST_INSTANCE_FILE: &str = ".config/orbit/instance";
+
 /// The files a clone's model clients read: the environment, which holds the clone's placeholder, and Codex's
 /// provider configuration, which holds no secret.
 pub(crate) struct ModelFiles {
@@ -232,10 +240,40 @@ where
     Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
+/// The `conn` fields macOS reads. The Instance facts are those Linux renders into `/etc/orbit/instance`; an older
+/// Gateway's order leaves them out.
 #[derive(Debug, Deserialize)]
 struct ConnParams {
     port: u16,
     title: String,
+    #[serde(default)]
+    project_id: Option<u64>,
+    #[serde(default)]
+    instance_id: Option<u64>,
+    #[serde(default)]
+    project_slug: Option<String>,
+    #[serde(default)]
+    instance_name: Option<String>,
+    #[serde(default)]
+    node_name: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+impl ConnParams {
+    /// The guest's `~/`[`GUEST_INSTANCE_FILE`], or `None` without the Instance's ids, as Linux renders it.
+    fn orbit_instance_file(&self) -> Option<String> {
+        OrbitInstance {
+            project_id: self.project_id,
+            instance_id: self.instance_id,
+            project_slug: self.project_slug.as_deref(),
+            project_name: &self.title,
+            instance_name: self.instance_name.as_deref(),
+            node_name: self.node_name.as_deref(),
+            url: self.url.as_deref(),
+        }
+        .file()
+    }
 }
 
 impl CreateParams {
@@ -588,11 +626,18 @@ fn guest_command(name: &str, timeout: Duration, command: &[&str]) -> VmpalComman
 /// Only host-validated paths, modes and byte counts enter argv. Read the concatenated bytes from
 /// the unlinked file, replacing each destination without writing through a symlink or hard link.
 /// Exit 70 identifies a home file failure, 71 a model file failure.
+///
+/// `$2` names the file that gets `ORBIT_INSTANCE_FILE=<home>/$3` appended after its bytes, where `<home>` is the
+/// installer's working directory (the guest account's home) resolved with `pwd -P`; an empty `$2` appends nothing.
 const INSTALL_FILES: &str = r#"set -eu
 PATH=/usr/bin:/bin
 umask 077
 payload=$1
-shift
+env_file=$2
+instance_file=$3
+shift 3
+nl='
+'
 tmp=
 status=1
 trap 'rm -f -- "$payload" ${tmp:+"$tmp"}; exit "$status"' EXIT
@@ -617,6 +662,12 @@ while [ "$#" -gt 0 ]; do
     dd bs="$3" count=1 <&3 > "$tmp" 2>/dev/null
     [ "$(wc -c < "$tmp")" -eq "$3" ]
   fi
+  if [ -n "$env_file" ] && [ "$1" = "$env_file" ]; then
+    home=$(pwd -P)
+    case "$home" in /*) ;; *) false ;; esac
+    case "$home" in *"$nl"*) false ;; esac
+    printf 'ORBIT_INSTANCE_FILE=%s/%s\n' "$home" "$instance_file" >> "$tmp"
+  fi
   chmod "$2" "$tmp"
   mv -f "$tmp" "$1"
   tmp=
@@ -634,8 +685,25 @@ fn install_guest_files(
     let started = Instant::now();
     let model = (services.model)(params.instance_id).map_err(|e| failed("model", e))?;
     let file = GuestFile::new("install");
-    let mut command =
-        Vec::from(["/bin/sh", "-c", INSTALL_FILES, "orbit-guest", file.name()].map(String::from));
+    let instance_file = params.conn.orbit_instance_file();
+    let has_model = !model.env.is_empty() || !model.codex_config.is_empty();
+    let (env_file, instance_path) = if has_model && instance_file.is_some() {
+        (GUEST_MODEL_ENV, GUEST_INSTANCE_FILE)
+    } else {
+        ("", "")
+    };
+    let mut command = Vec::from(
+        [
+            "/bin/sh",
+            "-c",
+            INSTALL_FILES,
+            "orbit-guest",
+            file.name(),
+            env_file,
+            instance_path,
+        ]
+        .map(String::from),
+    );
     let home = Instant::now();
     let remote_control = remote_control_files(params);
     let bytes = params
@@ -645,7 +713,10 @@ fn install_guest_files(
         .chain(remote_control.iter().map(|(_, content)| content.len()))
         .sum::<usize>();
     let mut payload = Zeroizing::new(Vec::with_capacity(
-        bytes + model.env.len() + model.codex_config.len(),
+        bytes
+            + model.env.len()
+            + model.codex_config.len()
+            + instance_file.as_ref().map_or(0, String::len),
     ));
     let mut append = |path: &str, mode: &str, content: &str| {
         command.extend([path.to_owned(), mode.to_owned(), content.len().to_string()]);
@@ -659,9 +730,12 @@ fn install_guest_files(
     }
     let home = home.elapsed();
     let has_home = !params.agent_home_files.is_empty() || !remote_control.is_empty();
-    let has_model = !model.env.is_empty() || !model.codex_config.is_empty();
     if has_model {
-        append(".config/orbit/model.env", "0600", &model.env);
+        // Before the environment that names it, so the file exists once `ORBIT_INSTANCE_FILE` does.
+        if let Some(content) = &instance_file {
+            append(GUEST_INSTANCE_FILE, "0644", content);
+        }
+        append(GUEST_MODEL_ENV, "0600", &model.env);
         append(".codex/config.toml", "0644", &model.codex_config);
     } else if !has_home {
         return Ok(());
@@ -1754,6 +1828,208 @@ mod tests {
         install_guest_files(&host, &services, &params, &mut phases).unwrap();
         assert_eq!(phases, json!({}));
         assert!(host.runs.borrow().is_empty());
+    }
+
+    /// An order whose `conn` names the Instance's facts, as the Gateway sends them to every node.
+    fn facts_order(conn: Value) -> Value {
+        let mut params = order(json!({}));
+        let facts = json!({
+            "project_id": 12, "instance_id": 7, "project_slug": "shop", "instance_name": "feature-x",
+            "node_name": "studio", "url": "https://feature-x.shop.orbit",
+        });
+        let target = params["conn"].as_object_mut().unwrap();
+        target.extend(facts.as_object().unwrap().clone());
+        target.extend(conn.as_object().unwrap().clone());
+        params
+    }
+
+    const SERVICES_LINE: &str = "ORBIT_SERVICES_URL=http://192.168.64.1:8319\n";
+
+    /// The production model environment's tail: the placeholder and the Orbit-services door.
+    fn model_with_services(id: u64) -> Result<ModelFiles, String> {
+        Ok(ModelFiles {
+            env: Zeroizing::new(format!("ROUTER_TOKEN=placeholder-{id}\n{SERVICES_LINE}")),
+            codex_config: "model_provider = \"orbit\"\n".into(),
+        })
+    }
+
+    /// Runs `create` for `params` in a fake guest home, with the production model environment's shape.
+    fn run_in_home(params: &Value) -> (tempfile::TempDir, FakeHost, Result<Value, ActionError>) {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::with_template("mac-base");
+        host.guest_home = Some(home.path().into());
+        let origin = FakeOrigin::default();
+        let services = Services {
+            model: &model_with_services,
+            ..services(&origin)
+        };
+        let out = create(&host, &services, params);
+        (home, host, out)
+    }
+
+    fn read(home: &tempfile::TempDir, path: &str) -> String {
+        std::fs::read_to_string(home.path().join(path)).unwrap()
+    }
+
+    #[test]
+    fn guest_orbit_facts_written_in_the_one_transfer() {
+        use std::os::unix::fs::MetadataExt;
+        let (home, host, out) = run_in_home(&facts_order(json!({})));
+        out.unwrap();
+        assert_eq!(&host.words()[..PLAIN_CREATE.len()], PLAIN_CREATE);
+        assert_eq!(host.copies.borrow().len(), 1);
+        let installs = guest_commands(&host)
+            .into_iter()
+            .filter(|c| c.get(2).is_some_and(|s| s == INSTALL_FILES))
+            .count();
+        assert_eq!(installs, 1);
+        assert_clean(&host);
+        let mode = |path: &str| home.path().join(path).metadata().unwrap().mode() & 0o7777;
+        assert_eq!(mode(".config/orbit"), 0o700);
+        assert_eq!(mode(".config/orbit/instance"), 0o644);
+        assert_eq!(mode(".config/orbit/model.env"), 0o600);
+        // The format Linux renders for `/etc/orbit/instance`, from the same `conn` fields.
+        assert_eq!(
+            read(&home, ".config/orbit/instance"),
+            concat!(
+                "# Managed by Orbit.\n",
+                "ORBIT_PROJECT_ID=12\n",
+                "ORBIT_INSTANCE_ID=7\n",
+                "ORBIT_PROJECT=shop\n",
+                "ORBIT_PROJECT_NAME=\"Shop\"\n",
+                "ORBIT_INSTANCE=feature-x\n",
+                "ORBIT_NODE=studio\n",
+                "ORBIT_URL=https://feature-x.shop.orbit\n",
+            )
+        );
+        let canonical = home.path().canonicalize().unwrap();
+        assert_eq!(
+            read(&home, ".config/orbit/model.env"),
+            format!(
+                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
+                canonical.display()
+            )
+        );
+        // Both land before Conn Server restarts on fresh state, so it starts with them.
+        assert!(position(&host, ".config/orbit/instance") < position(&host, "kickstart"));
+    }
+
+    #[test]
+    fn guest_orbit_facts_instance_file_path_is_the_absolute_guest_home() {
+        let (home, host, out) = run_in_home(&facts_order(json!({})));
+        out.unwrap();
+        // The host passes only the home-relative path; the installer resolves the home it runs in (`pwd -P`).
+        let install = guest_commands(&host)
+            .into_iter()
+            .find(|c| c.get(2).is_some_and(|s| s == INSTALL_FILES))
+            .unwrap();
+        assert_eq!(
+            install[5..7],
+            [".config/orbit/model.env", ".config/orbit/instance"]
+        );
+        let env = read(&home, ".config/orbit/model.env");
+        let path = env
+            .lines()
+            .find_map(|line| line.strip_prefix("ORBIT_INSTANCE_FILE="))
+            .unwrap();
+        let path = std::path::Path::new(path);
+        assert!(path.is_absolute());
+        assert_eq!(
+            path,
+            home.path()
+                .canonicalize()
+                .unwrap()
+                .join(".config/orbit/instance")
+        );
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            read(&home, ".config/orbit/instance")
+        );
+    }
+
+    #[test]
+    fn guest_orbit_facts_old_order_without_project_writes_none() {
+        for conn in [
+            json!({"project_id": null}),
+            json!({"project_id": null, "instance_id": null, "project_slug": null}),
+        ] {
+            let mut params = facts_order(conn.clone());
+            if conn.as_object().unwrap().len() > 1 {
+                // An older Gateway sends no identity field at all.
+                params = order(json!({}));
+            }
+            let (home, host, out) = run_in_home(&params);
+            out.unwrap();
+            assert!(
+                !home.path().join(".config/orbit/instance").exists(),
+                "{conn}"
+            );
+            let env = read(&home, ".config/orbit/model.env");
+            assert_eq!(
+                env,
+                format!("ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}"),
+                "{conn}"
+            );
+            let install = guest_commands(&host)
+                .into_iter()
+                .find(|c| c.get(2).is_some_and(|s| s == INSTALL_FILES))
+                .unwrap();
+            assert_eq!(install[5..7], ["", ""], "{conn}");
+        }
+    }
+
+    #[test]
+    fn guest_orbit_facts_refused_value_is_left_out() {
+        // A refused id writes no file, as Linux does.
+        for conn in [json!({"project_id": 0}), json!({"instance_id": 0})] {
+            let (home, _, out) = run_in_home(&facts_order(conn.clone()));
+            out.unwrap();
+            assert!(
+                !home.path().join(".config/orbit/instance").exists(),
+                "{conn}"
+            );
+            assert!(!read(&home, ".config/orbit/model.env").contains("ORBIT_INSTANCE_FILE"));
+        }
+        // A refused optional fact is left out; the rest stays.
+        let (home, _, out) = run_in_home(&facts_order(json!({
+            "project_slug": " shop", "instance_name": "feature\nORBIT_PROJECT_ID=99",
+            "node_name": "\"studio", "url": "file:///etc/passwd", "title": "  ",
+        })));
+        out.unwrap();
+        assert_eq!(
+            read(&home, ".config/orbit/instance"),
+            "# Managed by Orbit.\nORBIT_PROJECT_ID=12\nORBIT_INSTANCE_ID=7\n"
+        );
+        assert!(read(&home, ".config/orbit/model.env").contains("ORBIT_INSTANCE_FILE="));
+    }
+
+    #[test]
+    fn guest_orbit_facts_install_failure_rolls_back_in_phase_model() {
+        for link in [".config/orbit/instance", ".config/orbit"] {
+            let home = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let path = home.path().join(link);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let target = if link.ends_with("instance") {
+                outside.path().join("missing")
+            } else {
+                outside.path().to_owned()
+            };
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            let mut host = FakeHost::with_template("mac-base");
+            host.guest_home = Some(home.path().into());
+            let origin = FakeOrigin::default();
+            let services = Services {
+                model: &model_with_services,
+                ..services(&origin)
+            };
+            let error = create(&host, &services, &facts_order(json!({}))).unwrap_err();
+            assert_eq!(error.phase(), Some("model"), "{link}");
+            assert!(path.is_symlink());
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+            assert!(!host.has_vm("orbit-task-7"), "{link}");
+            assert_clean(&host);
+        }
     }
 
     fn restart_trace(plists: &[&str], fail_once: bool) -> String {
