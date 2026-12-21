@@ -595,11 +595,14 @@ fn a_runtime_quit_during_a_start_reaps_the_child() {
         started.elapsed() < Duration::from_secs(3),
         "the quit did not wait for the stall"
     );
-    assert!(start.join().expect("start thread").is_err());
+    assert!(
+        start.join().expect("start thread").is_err(),
+        "the start failed"
+    );
     let pid = pid_seen.load(Ordering::SeqCst);
     assert_ne!(pid, 0, "a child was spawned");
     assert!(reaped(pid as u32), "the quit reaped the child it cancelled");
-    assert!(!runtime.is_running());
+    assert!(!runtime.is_running(), "nothing runs after the quit");
 }
 
 fn a_runtime_restarts_cleanly_after_its_host_dies() {
@@ -614,14 +617,17 @@ fn a_runtime_restarts_cleanly_after_its_host_dies() {
         }))
     };
     let first = start("exit-after-ready").expect("first start");
-    assert_eq!(runtime.generation(), Some(first));
+    assert_eq!(runtime.generation(), Some(first), "the first session runs");
     let pid = runtime.host_pid().expect("pid");
     let deadline = Instant::now() + Duration::from_secs(5);
     while runtime.is_running() {
         assert!(Instant::now() < deadline, "the host's death was noticed");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(matches!(runtime.state(), WebRuntimeState::Failed(_)));
+    assert!(
+        matches!(runtime.state(), WebRuntimeState::Failed(_)),
+        "the dead host failed the runtime"
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     while !reaped(pid) {
         assert!(Instant::now() < deadline, "the dead host was reaped");
@@ -629,9 +635,9 @@ fn a_runtime_restarts_cleanly_after_its_host_dies() {
     }
     let second = start("ready").expect("restart");
     assert!(second > first, "every session gets a higher generation");
-    assert_ne!(runtime.host_pid(), Some(pid));
+    assert_ne!(runtime.host_pid(), Some(pid), "a new host");
     let live = runtime.host_pid().expect("second pid");
     runtime.shutdown();
     assert!(reaped(live), "shutdown reaped the second host");
-    assert!(!runtime.is_running());
+    assert!(!runtime.is_running(), "nothing runs after the shutdown");
 }

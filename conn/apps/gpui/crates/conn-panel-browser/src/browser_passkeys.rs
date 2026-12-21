@@ -14,7 +14,6 @@
 //! - A page that is not HTTPS is refused with `SecurityError`.
 //! - A tab runs one ceremony at a time.
 
-use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 
 use conn_desktop::vault::{
@@ -37,6 +36,7 @@ pub(super) type SharedToken = Arc<Mutex<Option<String>>>;
 /// mints a page's real tokens; this stands in for it where there is no host (tests).
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn new_token() -> Option<String> {
+    use std::io::Read as _;
     let mut bytes = [0u8; TOKEN_BYTES];
     std::fs::File::open("/dev/urandom")
         .ok()?

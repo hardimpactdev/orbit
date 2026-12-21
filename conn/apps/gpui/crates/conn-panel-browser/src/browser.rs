@@ -1793,10 +1793,7 @@ impl BrowserPanel {
                     .map(|home| std::path::PathBuf::from(home).join("Downloads"))
                     .filter(|folder| folder.is_dir())
                     .unwrap_or_else(std::env::temp_dir);
-                let name = picker
-                    .default_name
-                    .clone()
-                    .unwrap_or_else(|| "download".to_owned());
+                let name = picker.default_name.unwrap_or_else(|| "download".to_owned());
                 let prompt = cx.prompt_for_new_path(&directory, Some(&name));
                 cx.spawn(async move |this, cx| {
                     let paths = match prompt.await {
@@ -4510,7 +4507,7 @@ mod host_tests {
             document: conn_web_proto::DocumentId(1),
             expected_origin: "https://bank.test".into(),
         };
-        assert!(fill_binding_holds(Some(&asked), Some(&asked.clone())));
+        assert!(fill_binding_holds(Some(&asked), Some(&asked)));
         let restarted = FillBinding {
             host_generation: 2,
             ..asked.clone()
@@ -4526,7 +4523,7 @@ mod host_tests {
         assert!(!fill_binding_holds(Some(&asked), Some(&navigated)));
         let other_origin = FillBinding {
             expected_origin: "https://evil.test".into(),
-            ..asked.clone()
+            ..asked
         };
         assert!(!fill_binding_holds(Some(&asked), Some(&other_origin)));
         assert!(!fill_binding_holds(Some(&asked), None), "the page went");

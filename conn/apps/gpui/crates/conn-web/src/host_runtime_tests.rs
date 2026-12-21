@@ -1,10 +1,6 @@
 //! [`HostRuntime`] and [`HostView`] against a scripted host on a real socket in this process.
 
-#![expect(
-    clippy::panic,
-    clippy::expect_used,
-    reason = "test helpers panic as assertions"
-)]
+#![expect(clippy::panic, reason = "test helpers panic as assertions")]
 
 use super::*;
 use crate::ipc::{Connection, IpcServer, PeerRequirement};
