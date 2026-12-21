@@ -1643,6 +1643,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-panel-service"
+version = "0.1.0"
+dependencies = [
+ "conn-panel-service-proto",
+ "conn-web",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "conn-panel-service-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "conn-panel-terminal"
 version = "0.1.0"
 dependencies = [

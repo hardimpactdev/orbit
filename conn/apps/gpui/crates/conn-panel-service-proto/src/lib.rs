@@ -1,0 +1,39 @@
+//! Desktop-private wire protocol between Commander (`conn-app`) and the persistent web-panel
+//! service (`conn-panel-service`).
+//!
+//! The protocol has two layers, both carried in the raw frames of `conn-web`'s authenticated Unix
+//! socket (at most [`MAX_FRAME_BYTES`] each):
+//!
+//! - The **preamble** ([`Preamble`], [`HelloReply`]): one JSON document per raw frame. Its
+//!   encoding is frozen across every protocol version so that any Commander and any service can
+//!   tell each other they do not match. The peers proceed only when
+//!   `(protocol_version, channel)` match exactly; there is no compatibility layer between
+//!   versions.
+//! - The **control messages** ([`ShellToService`], [`ServiceToShell`]) and the session types
+//!   they carry, sent through the bounded chunked codec ([`Chunker`], [`Reassembler`]): a JSON
+//!   metadata document and a raw byte body beside it, split into chunks of at most
+//!   [`MAX_CHUNK_PAYLOAD_BYTES`]. They change only together with
+//!   [`PANEL_SERVICE_PROTOCOL_VERSION`]; `tests/schema_fingerprint.rs` fails when a wire type
+//!   changes without a version bump.
+//!
+//! This crate holds no I/O and no `unsafe`.
+
+#![forbid(unsafe_code)]
+
+mod codec;
+mod preamble;
+mod session;
+
+pub use codec::{
+    CHUNK_HEADER_BYTES, Chunker, CodecError, Frames, MAX_CHUNK_PAYLOAD_BYTES, MAX_FRAME_BYTES,
+    MAX_MESSAGE_BYTES, Message, Reassembler, decode_preamble, encode_preamble,
+};
+pub use preamble::{Hello, HelloReply, Preamble, ShutdownReason, negotiate};
+pub use session::{
+    BridgeSessionId, CloseReason, RequestId, ServiceToShell, SessionCapabilities, SessionConfig,
+    SessionSnapshot, ShellToService,
+};
+
+/// Version of the control-message schema. Bump it with every change to a wire type, and update
+/// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
+pub const PANEL_SERVICE_PROTOCOL_VERSION: u32 = 1;
