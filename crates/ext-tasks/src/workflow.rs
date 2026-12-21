@@ -4317,8 +4317,10 @@ pub(crate) async fn check_finished(
         changed(task).await.map(|()| failure)
     })
     .await?;
-    if failure.is_some() && awaits_setup_recovery(task, handoff).await? {
-        recover_setup_failure(Arc::clone(host), task, handoff, operation);
+    if failure.is_some()
+        && let Some(attempt) = setup_recovery_attempt(task, handoff).await?
+    {
+        recover_setup_failure(Arc::clone(host), task, handoff, operation, attempt);
     }
     dispatch_with_host(host, task).await?;
     if failure.is_some() && needs_park_after_attention(task).await? {
@@ -4505,19 +4507,52 @@ async fn setup_failed(
 /// Whether task `task` waits in the check of delivery `handoff` for the Gateway to run it again after a setup failure:
 /// no Operation, a recovery counted for this handoff, and no flag.
 async fn awaits_setup_recovery(task: i64, handoff: i64) -> HostResult<bool> {
+    Ok(setup_recovery_attempt(task, handoff).await?.is_some())
+}
+
+/// The setup recovery that task `task` waits for in the check of delivery `handoff`, counted from 1, or `None` when it
+/// does not wait as [`awaits_setup_recovery`] says.
+async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8>> {
     let Some(workflow) = store::workflow(task).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let waits = matches!(workflow.step, Step::Checking { handoff: delivery, operation: None, .. } if delivery == handoff)
-        && workflow
-            .setup_recoveries
-            .is_some_and(|recoveries| recoveries.handoff == handoff);
-    Ok(waits && tasks::find(task).await?.attention.is_none())
+    let checking = matches!(workflow.step, Step::Checking { handoff: delivery, operation: None, .. } if delivery == handoff);
+    let attempt = workflow
+        .setup_recoveries
+        .filter(|recoveries| checking && recoveries.handoff == handoff)
+        .map(|recoveries| recoveries.count);
+    match attempt {
+        Some(attempt) if tasks::find(task).await?.attention.is_none() => Ok(Some(attempt)),
+        _ => Ok(None),
+    }
+}
+
+/// How long the Gateway waits before setup recovery `attempt` runs the check again, so a transient disk, slot, host or
+/// proxy condition can clear: 15 seconds per attempt, at most 60 seconds.
+fn setup_recovery_delay(attempt: u8) -> std::time::Duration {
+    std::time::Duration::from_secs(15 * u64::from(attempt.clamp(1, 4)))
+}
+
+/// The wait before setup recovery `attempt`: [`setup_recovery_delay`], and none in unit tests.
+fn setup_recovery_sleep(attempt: u8) -> std::time::Duration {
+    if cfg!(test) {
+        std::time::Duration::ZERO
+    } else {
+        setup_recovery_delay(attempt)
+    }
 }
 
 /// Runs the check of delivery `handoff` again once the check Operation `operation` that failed to set up has ended, so
-/// its lock is free. A check that cannot start flags `check_failed` for `task:start`.
-fn recover_setup_failure(host: Arc<dyn Host>, task: i64, handoff: i64, operation: Option<Uuid>) {
+/// its lock is free, and [`setup_recovery_delay`] for recovery `attempt` has passed without the task lock. A task that
+/// was cancelled, restarted or moved on meanwhile is left alone. A check that cannot start flags `check_failed` for
+/// `task:start`.
+fn recover_setup_failure(
+    host: Arc<dyn Host>,
+    task: i64,
+    handoff: i64,
+    operation: Option<Uuid>,
+    attempt: u8,
+) {
     laravel::task::spawn(async move {
         let run = async {
             if let Some(id) = operation {
@@ -4526,6 +4561,10 @@ fn recover_setup_failure(host: Arc<dyn Host>, task: i64, handoff: i64, operation
                     orbit_proto::instance_check::TIMEOUT + std::time::Duration::from_secs(60),
                 )
                 .await?;
+            }
+            let delay = setup_recovery_sleep(attempt);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
             let _lock = host.lock(SLUG, &task.to_string()).await?;
             if !host.extension_enabled(SLUG).await? || !awaits_setup_recovery(task, handoff).await?

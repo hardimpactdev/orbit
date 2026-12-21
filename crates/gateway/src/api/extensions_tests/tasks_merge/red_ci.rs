@@ -1091,3 +1091,120 @@ async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_i
     })
     .await;
 }
+
+const CI_INFRA_FAILURE: &str = "tasks.pr_merge.ci_infra_failure";
+
+/// The CI of task-769's run 50795484505: one concrete job cancelled, and the summary jobs above it red because of it.
+fn cancelled_contract_check() -> Vec<ActionsRun> {
+    vec![
+        (
+            "Gateway API contract and decode-check",
+            "completed",
+            Some("cancelled"),
+        ),
+        ("lint", "completed", Some("success")),
+        failure("Conn checks"),
+        failure("Checks verdict"),
+        failure("Required checks"),
+    ]
+}
+
+/// Red CI that is only CI infrastructure, a cancelled or timed out job, starts no round: the task waits with
+/// `ci_infra_failure` through a rerun that still runs, and the green rerun admits the head and clears the refusal.
+#[tokio::test]
+async fn a_cancelled_job_holds_admission_without_a_round_until_a_green_rerun_admits_the_head() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+        let held = async || {
+            tick().await;
+            crate::extensions::settle_background().await;
+            for &task in &tasks {
+                assert!(subtasks(&s, task).await.is_empty(), "task {task}");
+                assert_eq!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
+            }
+            assert!(operations("tasks.feedback_dispatch").await.is_empty());
+            assert!(github.lock().unwrap().enqueues.is_empty());
+        };
+        github.lock().unwrap().actions = cancelled_contract_check();
+        held().await;
+        // A timed out job instead is no code failure either, and a repeated read changes nothing.
+        github.lock().unwrap().actions[0].2 = Some("timed_out");
+        held().await;
+
+        // The rerun runs: the refusal stays.
+        github.lock().unwrap().actions = vec![
+            ("Gateway API contract and decode-check", "in_progress", None),
+            ("lint", "completed", Some("success")),
+            ("Required checks", "queued", None),
+        ];
+        held().await;
+
+        // The rerun is green: the head joins the merge queue and the refusal clears.
+        github.lock().unwrap().actions = vec![
+            (
+                "Gateway API contract and decode-check",
+                "completed",
+                Some("success"),
+            ),
+            ("lint", "completed", Some("success")),
+            ("Required checks", "completed", Some("success")),
+        ];
+        tick().await;
+        rounds_settled(&app, &tasks).await;
+        let queued = github.lock().unwrap().queued.clone();
+        for (number, &task) in (61..).zip(&tasks) {
+            assert!(queued.contains(&number), "pr {number}: {queued:?}");
+            assert!(subtasks(&s, task).await.is_empty(), "task {task}");
+            assert_eq!(
+                admission_refusal(&s, task).await,
+                Value::Null,
+                "task {task}"
+            );
+        }
+        assert!(operations("tasks.feedback_dispatch").await.is_empty());
+    })
+    .await;
+}
+
+/// A rerun after CI infrastructure that fails for real starts the ordinary red CI round, which ends the wait.
+#[tokio::test]
+async fn a_real_failure_on_the_rerun_after_ci_infrastructure_starts_the_round_and_ends_the_wait() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+        github.lock().unwrap().actions = cancelled_contract_check();
+        tick().await;
+        crate::extensions::settle_background().await;
+        for &task in &tasks {
+            assert_eq!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
+        }
+
+        // A fail-fast matrix: one job failed for real, so the cancelled one beside it is no infrastructure.
+        github.lock().unwrap().actions = vec![
+            failure("Gateway API contract and decode-check"),
+            ("lint", "completed", Some("cancelled")),
+            failure("Required checks"),
+        ];
+        tick().await;
+        rounds_started(&s, &tasks).await;
+        rounds_settled(&app, &tasks).await;
+        for &task in &tasks {
+            let work = subtasks(&s, task).await;
+            assert_eq!(work.len(), 1, "task {task}: {work:?}");
+            assert_eq!(work[0]["title"], "Fix red CI");
+            let brief = work[0]["brief"].as_str().unwrap();
+            assert!(
+                brief.contains("Gateway API contract and decode-check (failure)"),
+                "{brief}"
+            );
+            assert_ne!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
+        }
+        assert!(github.lock().unwrap().enqueues.is_empty());
+    })
+    .await;
+}

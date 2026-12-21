@@ -156,6 +156,11 @@ async fn setup_failure_recovery_cap_flags_attention(_app: Application) {
         settle(group.id, setup_failure()).await.expect("a failure");
         assert!(flagged(group.id).await.is_none(), "recovery {n}");
         assert!(awaits_setup_recovery(group.id, handoff).await.unwrap());
+        assert_eq!(
+            setup_recovery_attempt(group.id, handoff).await.unwrap(),
+            Some(n),
+            "recovery {n} is the attempt that waits"
+        );
     }
     let refusal = settle(group.id, setup_failure()).await.expect("a failure");
     assert_eq!(refusal.code, "tasks.check_failed");
@@ -165,6 +170,11 @@ async fn setup_failure_recovery_cap_flags_attention(_app: Application) {
     assert!(message.contains("3 times in a row"), "{message}");
     assert!(!message.contains("ghp_secret"));
     assert!(!awaits_setup_recovery(group.id, handoff).await.unwrap());
+    assert_eq!(
+        setup_recovery_attempt(group.id, handoff).await.unwrap(),
+        None,
+        "a flagged task waits for no recovery"
+    );
     let workflow = saved(group.id).await;
     assert_eq!(
         workflow.check_failures, 0,
@@ -245,4 +255,60 @@ async fn check_failure_still_spends_three_repair_attempts(_app: Application) {
         .await
         .expect("a failure");
     assert_eq!(flagged(group.id).await.unwrap().0, "check_failed");
+}
+
+#[test]
+fn setup_recovery_delay_backs_off_and_stays_bounded() {
+    use std::time::Duration;
+    assert_eq!(setup_recovery_delay(1), Duration::from_secs(15));
+    assert_eq!(setup_recovery_delay(2), Duration::from_secs(30));
+    assert_eq!(setup_recovery_delay(4), Duration::from_secs(60));
+    assert_eq!(setup_recovery_delay(u8::MAX), Duration::from_secs(60));
+    assert_eq!(
+        setup_recovery_delay(0),
+        Duration::from_secs(15),
+        "never runs again at once"
+    );
+    assert_eq!(
+        setup_recovery_sleep(1),
+        Duration::ZERO,
+        "unit tests do not wait"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn setup_recovery_attempt_ends_when_the_check_moves_on(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    let handoff = pending_check(group.id).await.unwrap().unwrap().handoff_id;
+    assert_eq!(
+        setup_recovery_attempt(group.id, handoff).await.unwrap(),
+        None
+    );
+
+    settle(group.id, setup_failure()).await.expect("a failure");
+    assert_eq!(
+        setup_recovery_attempt(group.id, handoff).await.unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        setup_recovery_attempt(group.id, handoff + 1).await.unwrap(),
+        None,
+        "another delivery waits for nothing"
+    );
+
+    // A check that started again meanwhile holds an Operation: the delayed recovery leaves it alone.
+    record_check(group.id, Uuid::new_v4()).await.unwrap();
+    assert_eq!(
+        setup_recovery_attempt(group.id, handoff).await.unwrap(),
+        None
+    );
+
+    // The delivery passes and the task moves on to its reviewer.
+    assert!(settle(group.id, failure(0, "ok")).await.is_none());
+    assert_eq!(
+        setup_recovery_attempt(group.id, handoff).await.unwrap(),
+        None
+    );
+    assert!(!awaits_setup_recovery(group.id, handoff).await.unwrap());
 }
