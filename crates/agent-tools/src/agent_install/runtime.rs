@@ -1546,17 +1546,25 @@ mod tests {
 
     fn make_staged_app(root: &Path, tag: &str, body: &str) -> PathBuf {
         let app = root.join(format!(".{tag}.app"));
-        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
-        fs::create_dir_all(app.join("Contents/Resources")).unwrap();
-        let exe = app.join("Contents/MacOS/orbit-agent");
-        fs::write(&exe, body).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(
-            app.join("Contents/Info.plist"),
-            "<plist version=\"1.0\"><dict/></plist>\n",
+        // Match the unpacked bundle's modes even when the test runner uses umask 0002.
+        crate::write_file(
+            &app.join("Contents/MacOS/orbit-agent"),
+            body.as_bytes(),
+            0o755,
         )
         .unwrap();
-        fs::write(app.join("Contents/Resources/Orbit.icns"), b"icns-data").unwrap();
+        crate::write_file(
+            &app.join("Contents/Info.plist"),
+            b"<plist version=\"1.0\"><dict/></plist>\n",
+            0o644,
+        )
+        .unwrap();
+        crate::write_file(
+            &app.join("Contents/Resources/Orbit.icns"),
+            b"icns-data",
+            0o644,
+        )
+        .unwrap();
         app
     }
 
