@@ -1081,22 +1081,34 @@ fn every_directory_check_requires_exactly_0700_and_repairs_nothing() {
     std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let link = root.path().join("link");
     std::os::unix::fs::symlink(&real, &link).expect("symlink");
-    assert!(matches!(
-        IpcServer::bind(&link, PeerRequirement::SameUser),
-        Err(IpcError::InsecureDirectory(_))
-    ));
-    assert!(matches!(
-        ipc::connect(&link, &PeerRequirement::SameUser),
-        Err(IpcError::InsecureDirectory(_))
-    ));
-    assert!(matches!(
-        HostLock::acquire(&link),
-        Err(IpcError::InsecureDirectory(_))
-    ));
-    assert!(matches!(
-        ipc::host_lock_is_held(&link),
-        Err(IpcError::InsecureDirectory(_))
-    ));
+    assert!(
+        matches!(
+            IpcServer::bind(&link, PeerRequirement::SameUser),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "IpcServer::bind refuses a symlinked directory"
+    );
+    assert!(
+        matches!(
+            ipc::connect(&link, &PeerRequirement::SameUser),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "ipc::connect refuses a symlinked directory"
+    );
+    assert!(
+        matches!(
+            HostLock::acquire(&link),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "HostLock::acquire refuses a symlinked directory"
+    );
+    assert!(
+        matches!(
+            ipc::host_lock_is_held(&link),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "ipc::host_lock_is_held refuses a symlinked directory"
+    );
     // A symlinked lock file is never followed.
     let target = root.path().join("elsewhere");
     std::fs::write(&target, b"").expect("target");
@@ -1108,7 +1120,7 @@ fn every_directory_check_requires_exactly_0700_and_repairs_nothing() {
 fn a_send_deadline_is_absolute_across_partial_writes() {
     let root = tempfile::tempdir().expect("tempdir");
     let dir = socket_dir(&root);
-    let (_server, mut host, mut client) = pair(&dir);
+    let (_server, mut host, client) = pair(&dir);
     // The client drains a few bytes at a time, so every write makes some progress and a
     // timeout per write would never fire.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1195,18 +1207,22 @@ fn the_server_reads_the_first_frame_before_its_hello() {
     client
         .send_message(&Preamble::Hello(Hello::new(ARCHIVE, "release")), None)
         .expect("send");
-    assert!(matches!(
-        host.accept_preamble(&hello(), TIMEOUT),
-        Err(IpcError::Handshake(ShutdownReason::ChannelMismatch))
-    ));
+    assert!(
+        matches!(
+            host.accept_preamble(&hello(), TIMEOUT),
+            Err(IpcError::Handshake(ShutdownReason::ChannelMismatch))
+        ),
+        "the server refuses the mismatch"
+    );
     let (first, _) = client.recv_message::<Preamble>().expect("server HELLO");
-    assert_eq!(first, Preamble::Hello(hello()));
+    assert_eq!(first, Preamble::Hello(hello()), "the server's HELLO first");
     let (second, _) = client.recv_message::<Preamble>().expect("server SHUTDOWN");
     assert_eq!(
         second,
         Preamble::Shutdown {
             reason: ShutdownReason::ChannelMismatch
-        }
+        },
+        "then SHUTDOWN"
     );
 
     // Silence is a timeout, and nothing was sent.

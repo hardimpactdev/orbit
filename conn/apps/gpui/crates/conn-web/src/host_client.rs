@@ -512,7 +512,7 @@ fn prepare_socket_dir(dir: &Path) -> Result<(), WebError> {
     ipc::ensure_private_dir(dir).map_err(insecure)?;
     if ipc::host_lock_is_held(dir).map_err(insecure)? {
         return Err(WebError::Runtime(format!(
-            "a CEF host already holds {}",
+            "a CEF host already serves {} (it holds the directory's lock)",
             dir.display()
         )));
     }

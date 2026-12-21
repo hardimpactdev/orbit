@@ -5319,7 +5319,10 @@ fn a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies(session:
         profile_locked(&profile),
         "the running host holds its profile"
     );
-    assert!(conn_web::ipc::host_lock_is_held(&dir).expect("probe"));
+    assert!(
+        conn_web::ipc::host_lock_is_held(&dir).expect("probe"),
+        "the running host holds its lock"
+    );
 
     // Watch both locks through the whole shutdown: the profile must never still be held once
     // the directory's lock is free.
@@ -5455,7 +5458,11 @@ fn the_idle_exit_waits_while_disconnected_and_fires_at_zero_views(session: &mut 
     );
     match proxy.next_event(Duration::from_secs(1)) {
         Err(ProxyError::HostShutdown(reason)) => {
-            assert_eq!(reason, conn_web_proto::ShutdownReason::HostExiting);
+            assert_eq!(
+                reason,
+                conn_web_proto::ShutdownReason::HostExiting,
+                "the idle host says it is exiting"
+            );
         }
         other => {
             // The proxy may already report the closed connection.

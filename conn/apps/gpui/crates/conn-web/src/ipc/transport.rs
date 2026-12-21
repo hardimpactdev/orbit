@@ -140,7 +140,8 @@ fn open_lock_file(dir: &Path, create: bool) -> io::Result<File> {
 /// is opened `O_CLOEXEC`, so no helper process ever holds it.
 #[derive(Debug)]
 pub struct HostLock {
-    file: File,
+    /// Holds the lock for as long as it stays open.
+    _file: File,
     dir: PathBuf,
     id: (u64, u64),
 }
@@ -163,7 +164,7 @@ impl HostLock {
         }
         let meta = file.metadata()?;
         Ok(Self {
-            file,
+            _file: file,
             dir: dir.to_path_buf(),
             id: (meta.dev(), meta.ino()),
         })
@@ -186,8 +187,6 @@ impl HostLock {
                 self.dir.join(LOCK_FILE).display()
             )));
         }
-        // The descriptor stays open (and the lock held) for as long as `self` lives.
-        let _ = &self.file;
         Ok(())
     }
 }
