@@ -844,7 +844,7 @@ pub(super) async fn feedback_group(s: &TestState, github: &MockGitHub) -> [(i64,
     tasks
 }
 
-async fn build_node_online(s: &TestState) {
+pub(super) async fn build_node_online(s: &TestState) {
     let node = s.bus.agent().unwrap();
     db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
         .await
@@ -856,7 +856,7 @@ async fn build_node_online(s: &TestState) {
     );
 }
 
-async fn awaiting_feedback(task: i64, instance: i64, number: u64) {
+pub(super) async fn awaiting_feedback(task: i64, instance: i64, number: u64) {
     let now = Utc::now();
     db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now)
         .await
@@ -1100,9 +1100,20 @@ async fn task_webhook_reactions_run_once_with_tasks_and_factory_enabled() {
     .await;
 }
 
-/// `task:request-changes` with `request_id` on task `task`, bound to the fixture's approval.
+/// `task:request-changes` with `request_id` on task `task`, bound to the fixture's published head. It still carries the
+/// deprecated approval identifier the hosted Tasks panel sends, which is ignored.
 async fn request_changes(s: &TestState, task: i64, request_id: &str) -> (StatusCode, Value) {
-    let body = json!({"review_approval_id": "a1", "feedback": REQUEST, "request_id": request_id});
+    request_changes_with(s, task, request_id, HEAD, REQUEST).await
+}
+
+async fn request_changes_with(
+    s: &TestState,
+    task: i64,
+    request_id: &str,
+    head: &str,
+    feedback: &str,
+) -> (StatusCode, Value) {
+    let body = json!({"head_sha": head, "review_approval_id": "a1", "feedback": feedback, "request_id": request_id});
     call(
         s,
         Method::POST,
@@ -1131,18 +1142,34 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         instances::set_power(instance, instances::power::ASLEEP, Utc::now()).await.unwrap();
         let request = "0195e6a0-0000-7000-8000-0000000000a1";
 
-        // A pull request GitHub closed or moved since its recorded publication takes no round.
+        // A pull request GitHub closed, merged or moved since its recorded publication takes no round.
         type Change = fn(&mut Value);
-        let cases: [(Change, Change); 2] = [
-            (|pull| pull["state"] = json!("closed"), |pull| pull["state"] = json!("open")),
-            (|pull| pull["head"]["sha"] = json!(MOVED), |pull| pull["head"]["sha"] = json!(HEAD)),
+        let cases: [(Change, Change, &str); 3] = [
+            (|pull| pull["state"] = json!("closed"), |pull| pull["state"] = json!("open"), "tasks.pull_request_not_open"),
+            (
+                |pull| {
+                    pull["state"] = json!("closed");
+                    pull["merged"] = json!(true);
+                    pull["merged_at"] = json!("2026-12-15T00:00:00Z");
+                },
+                |pull| {
+                    pull["state"] = json!("open");
+                    pull["merged"] = json!(false);
+                    pull["merged_at"] = Value::Null;
+                },
+                "tasks.pull_request_not_open",
+            ),
+            (|pull| pull["head"]["sha"] = json!(MOVED), |pull| pull["head"]["sha"] = json!(HEAD), "tasks.head_moved"),
         ];
-        for (change, undo) in cases {
+        for (change, undo, expected) in cases {
             change(github.lock().unwrap().pulls.get_mut(&61).unwrap());
             let (status, body) = request_changes(&s, task, request).await;
-            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.publication_started"), "{body}");
+            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, expected), "{body}");
             undo(github.lock().unwrap().pulls.get_mut(&61).unwrap());
         }
+        // A head that is not the published one is stale before GitHub is asked.
+        let (status, body) = request_changes_with(&s, task, request, MOVED, REQUEST).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.head_moved"), "{body}");
         // A queued pull request that GitHub will not dequeue records nothing, so the same request_id can retry.
         {
             let mut github = github.lock().unwrap();
@@ -1150,7 +1177,7 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
             github.dequeue_fails = true;
         }
         let (status, body) = request_changes(&s, task, request).await;
-        assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "github.unavailable"), "{body}");
+        assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "tasks.github_unavailable"), "{body}");
         assert_eq!(corrections(&s, task).await, json!([]));
         assert!(subtasks(&s, task).await.is_empty());
         assert!(operations("tasks.request_changes").await.is_empty());
@@ -1163,6 +1190,11 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         let (status, replay) = request_changes(&s, task, request).await;
         assert_eq!((status, &replay["data"]["id"]), (StatusCode::ACCEPTED, &body["data"]["id"]), "{replay}");
+        // The same request_id with another feedback or head is a conflict, not a second round.
+        for (head, feedback) in [(HEAD, "Something else."), (MOVED, REQUEST)] {
+            let (status, conflict) = request_changes_with(&s, task, request, head, feedback).await;
+            assert_eq!((status, code(&conflict)), (StatusCode::CONFLICT, "tasks.idempotency_conflict"), "{conflict}");
+        }
         // The round wakes the sleeping copy, then sends the fix-up turn, as trusted GitHub feedback does.
         for _ in 0..200 {
             if !runs(&s, rpc::kind::TASK_TURN).is_empty() {
@@ -1189,6 +1221,16 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         assert_eq!((&work[0]["status"], &work[1]["status"]), (&json!("completed"), &json!("running")), "{work:?}");
         let recorded = corrections(&s, task).await;
         assert_eq!((&recorded[0]["outcome"], &recorded[0]["candidate_commit"]), (&json!("approved"), &json!(MOVED)));
+        // The round names its head, never an approval.
+        assert_eq!((&recorded[0]["head_sha"], &recorded[0]["review_approval_id"]), (&json!(HEAD), &Value::Null));
+        assert_eq!(recorded.as_array().unwrap().len(), 1);
+
+        // After the pull request advanced, the identical retry still answers the original Operation and records nothing.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        let (status, replay) = request_changes(&s, task, request).await;
+        assert_eq!((status, &replay["data"]["id"]), (StatusCode::ACCEPTED, &body["data"]["id"]), "{replay}");
+        assert_eq!(corrections(&s, task).await.as_array().unwrap().len(), 1);
+        assert_eq!(operations("tasks.request_changes").await.len(), 1);
     }).await;
 }
 
@@ -1388,7 +1430,7 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
 }
 
 #[tokio::test]
-async fn red_ci_on_a_finished_interactive_task_runs_the_automated_round_and_flags_check_failed_after_three_rounds()
+async fn red_ci_on_a_finished_interactive_task_runs_its_round_on_the_task_and_flags_check_failed_after_three_rounds()
  {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
@@ -1405,16 +1447,18 @@ async fn red_ci_on_a_finished_interactive_task_runs_the_automated_round_and_flag
             .unwrap().bind(task).bind(json!({"turns": 1, "finished_commit": HEAD}).to_string())
             .statement().await.unwrap();
 
-        // Red CI leaves the merge queue and starts one fix-up round on the published head.
+        // Red CI leaves the merge queue and starts one fix-up round on the published head, on the task itself: an
+        // interactive task never has subtasks.
         github.lock().unwrap().queued = vec![61];
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
         assert!(github.lock().unwrap().queued.is_empty());
         for op in operations("tasks.feedback_dispatch").await {
             assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         }
-        let work = subtasks(&s, task).await;
-        assert_eq!(work.len(), 1);
-        assert_eq!(work[0]["title"], "Fix red CI");
+        assert!(subtasks(&s, task).await.is_empty());
+        let fixup = db::sql("SELECT subtask_id IS NULL AND completed_at IS NULL FROM task_feedback_fixups WHERE task_id = ?1 AND source = ?2")
+            .unwrap().bind(task).bind(format!("checks:{HEAD}")).scalar::<bool>().await.unwrap();
+        assert_eq!(fixup, Some(true));
         assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["status"], "running", "{shown}");
@@ -1426,26 +1470,20 @@ async fn red_ci_on_a_finished_interactive_task_runs_the_automated_round_and_flag
 
         // Start over on the same head with three earlier red CI rounds on other heads.
         set("DELETE FROM task_feedback_fixups WHERE task_id = ?1").await;
-        set("DELETE FROM tasks WHERE parent_id = ?1").await;
         set("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").await;
         db::sql("UPDATE task_workflows SET state = json_set(state, '$.step', json(?2)) WHERE task_id = ?1")
             .unwrap().bind(task).bind(json!({"Approved": HEAD}).to_string())
             .statement().await.unwrap();
-        for (position, head) in [(1, PENDING), (2, WRONG_CHECK), (3, BASE)] {
-            let subtask: i64 = db::sql(
-                "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, created_at, updated_at)
-                 SELECT project_id, id, ?2, 'Fix red CI', 'Red CI', 'completed', created_at, updated_at FROM tasks WHERE id = ?1
-                 RETURNING id",
-            ).unwrap().bind(task).bind(position).scalar().await.unwrap().unwrap();
-            db::sql("INSERT INTO task_feedback_fixups (task_id, source, subtask_id) VALUES (?1, ?2, ?3)")
-                .unwrap().bind(task).bind(format!("checks:{head}")).bind(subtask).statement().await.unwrap();
+        for head in [PENDING, WRONG_CHECK, BASE] {
+            db::sql("INSERT INTO task_feedback_fixups (task_id, source, subtask_id, completed_at) VALUES (?1, ?2, NULL, '2026-12-18 00:00:00+00:00')")
+                .unwrap().bind(task).bind(format!("checks:{head}")).statement().await.unwrap();
         }
         // The next red head flags check_failed instead of a fourth round, as on an automated task.
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
         assert!(shown["data"]["attention"]["message"].as_str().unwrap().contains("lint (failure)"));
-        assert_eq!(subtasks(&s, task).await.len(), 3);
+        assert!(subtasks(&s, task).await.is_empty());
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
     }).await;
 }

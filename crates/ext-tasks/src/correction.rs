@@ -1,15 +1,19 @@
 //! `task:request-changes` (`POST /tasks/{task}/request-changes`, MCP `task-request-changes`): sends an approved task
-//! back for one round on the same copy and branch. Every approval publishes its ready pull request, so the request acts
-//! only on an approval that its open pull request already carries: it gets a fix-up round, exactly as trusted GitHub
-//! feedback does, which publishes its new approval to the same pull request. The request is
-//! bound to one verified approval by its opaque `review_approval_id` and made idempotent by the caller's `request_id`,
-//! which `task_corrections` keeps for the life of the task.
+//! back for one round on the same copy, branch and pull request. Every approval publishes its ready pull request, so the
+//! request acts only on the head its open pull request carries: it gets a fix-up round, exactly as trusted GitHub
+//! feedback does, which fast-forwards the same branch and publishes its new approval to the same pull request. The
+//! request is bound to that head by `head_sha`, checked live on GitHub, and made idempotent by the caller's
+//! `request_id`, which `task_corrections` keeps for the life of the task with the head it acted on.
+//!
+//! `review_approval_id` is deprecated: `task:show` still names the current approval and a request may still carry one,
+//! which is ignored, until the hosted Tasks panel sends `head_sha`. A request without `head_sha` is refused, never
+//! bound to the live head in its place.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use chrono::Utc;
-use orbit_extension::{Host, HostResult, OperationOutput, Refusal};
+use orbit_extension::{Caller, Host, HostResult, OperationOutput, Refusal};
 use orbit_proto::instance_check::Commit;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -18,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     SLUG, database_error, feedback,
-    model::TaskStatus,
+    model::{AttentionReason, TaskStatus},
     publish,
     store::{self, Row},
     tasks,
@@ -32,51 +36,82 @@ const APPROVAL_ID_MAX: usize = 128;
 /// The validated body of `task:request-changes`.
 #[derive(Debug, Clone)]
 pub(crate) struct Input {
-    pub review_approval_id: String,
+    /// The open pull request's head the request acts on, as `hub.head_sha` on `task:show` names it.
+    pub head_sha: Commit,
     pub feedback: String,
     pub request_id: Uuid,
+}
+
+fn head_sha_required() -> Refusal {
+    Refusal::new(
+        422,
+        "tasks.head_sha_required",
+        "Send head_sha, the open pull request's head as hub.head_sha on task:show names it. review_approval_id alone is no longer accepted.",
+    )
 }
 
 impl Input {
     pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
         let value: Value = serde_json::from_slice(body).map_err(|_| {
-            crate::validation(
-                "Send a JSON object with review_approval_id, feedback and request_id.",
-            )
+            crate::validation("Send a JSON object with head_sha, feedback and request_id.")
         })?;
         let Some(map) = value.as_object() else {
             return Err(crate::validation("body: must be a JSON object"));
         };
+        // A legacy request names only an approval: it is refused before anything is read, never bound to the live head.
+        if matches!(map.get("head_sha"), None | Some(Value::Null)) {
+            return Err(head_sha_required());
+        }
         let mut errors = crate::deliverable::Errors::default();
         for key in map.keys() {
             if !matches!(
                 key.as_str(),
-                "review_approval_id" | "feedback" | "request_id"
+                "head_sha" | "review_approval_id" | "feedback" | "request_id"
             ) {
                 errors.add(key.clone(), "is not a task:request-changes field");
             }
         }
-        let mut text = |name: &'static str, max: usize| match map.get(name) {
+        // Deprecated and ignored, but still a bounded string when sent.
+        match map.get("review_approval_id") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) if text.chars().count() <= APPROVAL_ID_MAX => {}
+            Some(Value::String(_)) => errors.add(
+                "review_approval_id",
+                format!("must hold at most {APPROVAL_ID_MAX} characters"),
+            ),
+            Some(_) => errors.add("review_approval_id", "must be a string"),
+        }
+        let head_sha = if let Some(Value::String(text)) = map.get("head_sha") {
+            Commit::parse(text).or_else(|| {
+                errors.add("head_sha", "must be a full hexadecimal commit SHA");
+                None
+            })
+        } else {
+            errors.add("head_sha", "must be a string");
+            None
+        };
+        let feedback = match map.get("feedback") {
             Some(Value::String(text)) if crate::trim_text(text).is_empty() => {
-                errors.add(name, "is required");
+                errors.add("feedback", "is required");
                 None
             }
-            Some(Value::String(text)) if text.chars().count() > max => {
-                errors.add(name, format!("must hold at most {max} characters"));
+            Some(Value::String(text)) if text.chars().count() > FEEDBACK_MAX => {
+                errors.add(
+                    "feedback",
+                    format!("must hold at most {FEEDBACK_MAX} characters"),
+                );
                 None
             }
             Some(Value::String(text)) => Some(text.clone()),
             None | Some(Value::Null) => {
-                errors.add(name, "is required");
+                errors.add("feedback", "is required");
                 None
             }
             Some(_) => {
-                errors.add(name, "must be a string");
+                errors.add("feedback", "must be a string");
                 None
             }
         };
-        let review_approval_id = text("review_approval_id", APPROVAL_ID_MAX);
-        let feedback = text("feedback", FEEDBACK_MAX);
         let request_id = match map.get("request_id") {
             Some(Value::String(text)) => match Uuid::parse_str(text) {
                 Ok(id) if !id.is_nil() => Some(id),
@@ -95,26 +130,38 @@ impl Input {
             }
         };
         errors.finish()?;
-        let (Some(review_approval_id), Some(feedback), Some(request_id)) =
-            (review_approval_id, feedback, request_id)
+        let (Some(head_sha), Some(feedback), Some(request_id)) = (head_sha, feedback, request_id)
         else {
             unreachable!("every missing field added an error");
         };
         Ok(Self {
-            review_approval_id,
+            head_sha,
             feedback,
             request_id,
         })
     }
 }
 
-/// The result of a `tasks.request_changes` Operation. It names the revoked approval, never a receipt.
+/// The write needs the Gateway access of the other task lifecycle commands. Checked before any replay or record.
+pub(crate) async fn authorize(host: &dyn Host, caller: &Caller) -> HostResult<()> {
+    if host.gateway_access(caller).await? {
+        Ok(())
+    } else {
+        Err(Refusal::new(
+            403,
+            "node_access.required",
+            "Requesting changes on a task needs Gateway access.",
+        ))
+    }
+}
+
+/// The result of a `tasks.request_changes` Operation. It names the head it acted on, never a receipt.
 #[derive(Debug, Serialize)]
 struct Output {
     task_id: i64,
     request_id: Uuid,
     round: u32,
-    review_approval_id: String,
+    head_sha: Commit,
     prior_candidate_commit: Commit,
     feedback_sha256: String,
     replayed: bool,
@@ -136,7 +183,8 @@ fn sha256(text: &str) -> String {
 struct Record {
     round: u32,
     request_id: String,
-    review_approval_id: String,
+    /// The approval a round recorded before requests named the head; null since.
+    review_approval_id: Option<String>,
     feedback: String,
     feedback_sha256: String,
     prior_candidate_commit: String,
@@ -248,19 +296,21 @@ pub(crate) async fn context(task: i64, round: &CorrectionRound) -> HostResult<St
 }
 
 /// Records a new approval as the approved candidate of the round that led to it: the correction `round`, or the
-/// fix-up subtask `work` (source `correction:<round>`) of a round on the published pull request. Any other approval
-/// records nothing.
+/// fix-up of a round on the published pull request (source `correction:<round>`), either the subtask `work` or, for an
+/// interactive task's round on the task itself, the top-level fix-up `source`. Any other approval records nothing.
 pub(crate) async fn approved(
     task: i64,
     round: Option<&CorrectionRound>,
     work: i64,
+    source: Option<&str>,
     commit: &Commit,
     approval: Option<&str>,
 ) -> HostResult<()> {
     store::sql(
         "UPDATE task_corrections SET candidate_commit = ?4, approval_id = ?5, approved_at = ?6
          WHERE task_id = ?1 AND (round = ?2
-             OR 'correction:' || round = (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3))",
+             OR 'correction:' || round = (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3)
+             OR 'correction:' || round = ?7)",
     )?
     .bind(task)
     .bind(round.map(|round| i64::from(round.round)))
@@ -268,6 +318,7 @@ pub(crate) async fn approved(
     .bind(commit.as_str())
     .bind(approval)
     .bind(store::ts(Utc::now()))
+    .bind(source)
     .statement()
     .await
     .map_err(database_error)?;
@@ -293,7 +344,7 @@ pub(crate) async fn record_prior_reviewer(
     Ok(())
 }
 
-/// The correction history on `task:show`. It names each revoked approval, never a current one or a receipt.
+/// The correction history on `task:show`. It names each corrected head, never a current approval or a receipt.
 pub(crate) async fn history(task: &Row) -> HostResult<Value> {
     let records = all(task.id).await?;
     let last = records.last().map(|record| record.round);
@@ -312,6 +363,7 @@ pub(crate) async fn history(task: &Row) -> HostResult<Value> {
                 json!({
                     "round": record.round,
                     "request_id": record.request_id,
+                    "head_sha": record.prior_candidate_commit,
                     "review_approval_id": record.review_approval_id,
                     "feedback": record.feedback,
                     "feedback_sha256": record.feedback_sha256,
@@ -339,7 +391,29 @@ fn refusal(code: &'static str, message: &'static str) -> Refusal {
 fn publication_started() -> Refusal {
     refusal(
         "tasks.publication_started",
-        "The task's approval is not the head of its open pull request with nothing else running: a release, a merge, a feedback or conflict round or a publication exists, may exist or has not finished.",
+        "The task's approval is not the idle head of its open pull request: a release, a feedback or conflict round or a publication exists, may exist or has not finished.",
+    )
+}
+
+fn pull_request_not_open() -> Refusal {
+    refusal(
+        "tasks.pull_request_not_open",
+        "The task has no open published pull request: it was never published, or GitHub shows it closed or merged.",
+    )
+}
+
+fn head_moved() -> Refusal {
+    refusal(
+        "tasks.head_moved",
+        "head_sha is not the head of the task's open pull request. Read the task again.",
+    )
+}
+
+fn github_unavailable() -> Refusal {
+    Refusal::new(
+        503,
+        "tasks.github_unavailable",
+        "GitHub could not confirm the pull request or take it out of the merge queue. Nothing changed; retry with the same request_id.",
     )
 }
 
@@ -362,15 +436,17 @@ pub(crate) async fn own_copy(host: &dyn Host, task: &Row) -> HostResult<bool> {
     }))
 }
 
-/// The approval a request acts on.
-struct Eligible {
-    commit: Commit,
-    approval_id: Option<String>,
+/// The published head a request acts on.
+pub(crate) struct Eligible {
+    /// The approved commit, which the open pull request carries.
+    pub head_sha: Commit,
+    /// The deprecated identifier of the held approval, for reads only.
+    pub approval_id: Option<String>,
     /// The open pull request's number: only a published approval takes a round.
     published: u64,
 }
 
-/// Checks everything but the caller's approval identifier.
+/// Checks everything but the live pull request and the caller's head.
 async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
     if task.parent_id.is_some() {
         return Err(refusal(
@@ -392,26 +468,33 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
     let approval = workflow::held_approval(task.id)
         .await?
         .ok_or_else(not_correctable)?;
+    // Only a verified approving receipt for the held commit makes it an approval.
+    if !workflow::approved_review(task.id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|review| review.commit == approval.commit)
+    {
+        return Err(not_correctable());
+    }
+    // A merged pull request, or a task with no recorded one, has no open pull request to revise.
+    let merged = task.merged_at.is_some()
+        || task.attention.as_ref().map(|attention| attention.reason)
+            == Some(AttentionReason::PullRequestMerged);
+    let recorded = publish::pull_request(task.id).await?;
+    let Some(recorded) = recorded.filter(|_| !merged) else {
+        return Err(pull_request_not_open());
+    };
     // Only the open pull request's own head takes a round, as trusted GitHub feedback does, and only while no
-    // publication, merge, conflict round or attention holds the task. An approval whose publication has not finished
-    // waits for it.
-    let mut published = None;
-    if publish::started(task.id).await?
-        && task.attention.is_none()
-        && task.merged_at.is_none()
-        && workflow::conflict_view(task.id)
+    // publication, conflict round or attention holds the task. An approval whose publication has not finished waits.
+    if !publish::started(task.id).await?
+        || task.attention.is_some()
+        || recorded.commit != approval.commit
+        || !workflow::conflict_view(task.id)
             .await?
             .is_some_and(|view| view.round.is_none() && !view.publishing)
+        || feedback::pending(task.id).await?
     {
-        published = publish::pull_request(task.id)
-            .await?
-            .filter(|pr| pr.commit == approval.commit)
-            .map(|pr| pr.number);
-    }
-    let Some(published) = published else {
-        return Err(publication_started());
-    };
-    if feedback::pending(task.id).await? {
         return Err(publication_started());
     }
     if !own_copy(host, task).await? {
@@ -421,27 +504,22 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
         ));
     }
     Ok(Eligible {
-        commit: approval.commit,
+        head_sha: approval.commit,
         approval_id: approval.approval_id,
-        published,
+        published: recorded.number,
     })
 }
 
-/// The approval a read offers `request_changes` for, after the same checks as the command.
-pub(crate) async fn offer(host: &dyn Host, task: &Row) -> Option<String> {
-    let eligible = eligible(host, task).await.ok()?;
-    // Only a verified approving receipt for the held commit makes the approval current.
-    workflow::approved_review(task.id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|review| review.commit == eligible.commit)?;
-    eligible.approval_id
+/// The published head a read offers `request_changes` for, after the same stored checks as the command. The read never
+/// asks GitHub.
+pub(crate) async fn offer(host: &dyn Host, task: &Row) -> Option<Eligible> {
+    eligible(host, task).await.ok()
 }
 
 // ---- the command ----
 
-/// The stored answer to a repeated `request_id`, whatever happened to the task since.
+/// The stored answer to a repeated `request_id`, whatever happened to the task since: the same `head_sha` and
+/// `feedback` get the original Operation back, even after the pull request advanced.
 async fn replay(
     host: &dyn Host,
     task: i64,
@@ -451,11 +529,11 @@ async fn replay(
         return Ok(None);
     };
     if record.feedback_sha256 != sha256(&input.feedback)
-        || record.review_approval_id != input.review_approval_id
+        || record.prior_candidate_commit != input.head_sha.as_str()
     {
         return Err(refusal(
             "tasks.idempotency_conflict",
-            "This request_id was already used with a different feedback or review_approval_id.",
+            "This request_id was already used with a different feedback or head_sha.",
         ));
     }
     let operation = record
@@ -468,6 +546,7 @@ async fn replay(
         .ok_or_else(|| Refusal::new(500, "internal", "The correction's Operation is missing."))
 }
 
+/// Admits a round on the open pull request's head `input.head_sha`. Callers authorize first.
 pub(crate) async fn request(
     host: Arc<dyn Host>,
     id: i64,
@@ -490,39 +569,36 @@ pub(crate) async fn request(
     }
     let task = tasks::find(id).await?;
     let Eligible {
-        commit: prior,
-        approval_id: current,
+        head_sha: prior,
         published,
+        ..
     } = eligible(&*host, &task).await?;
-    let verified = workflow::approved_review(id)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|review| review.commit == prior);
-    if !verified || current.as_deref() != Some(input.review_approval_id.as_str()) {
-        return Err(refusal(
-            "tasks.approval_stale",
-            "review_approval_id is not the task's current approval. Read the task again.",
-        ));
+    if prior != input.head_sha {
+        return Err(head_moved());
     }
-    // As trusted GitHub feedback: only a pull request still open on the approved head takes the round, and it leaves
-    // GitHub's merge queue before anything is recorded, so a refusal or a failed withdrawal can be retried as it was.
+    // As trusted GitHub feedback: only a pull request still open on that head takes the round, and it leaves GitHub's
+    // merge queue before anything is recorded, so a refusal or a failed withdrawal can be retried as it was.
     let live = crate::conflict::read(task.project_id, published)
         .await
         .map_err(|error| {
-            if error.status >= 500 {
+            if error.code == "extension.disabled" || error.status == 500 {
                 error
+            } else if error.status >= 500 {
+                github_unavailable()
             } else {
-                publication_started()
+                pull_request_not_open()
             }
         })?;
-    if !live.open || live.head != prior {
-        return Err(publication_started());
+    if live.number != published || !live.open || live.draft {
+        return Err(pull_request_not_open());
+    }
+    if live.head != input.head_sha {
+        return Err(head_moved());
     }
     if live.queued {
         crate::conflict::withdraw(task.project_id, published)
             .await
-            .map_err(|_| crate::conflict::github_unavailable())?;
+            .map_err(|_| github_unavailable())?;
     }
     let round = next_round(id).await?;
     let feedback_sha256 = sha256(&input.feedback);
@@ -530,7 +606,7 @@ pub(crate) async fn request(
         task_id: id,
         request_id: input.request_id,
         round,
-        review_approval_id: input.review_approval_id.clone(),
+        head_sha: prior.clone(),
         prior_candidate_commit: prior.clone(),
         feedback_sha256: feedback_sha256.clone(),
         replayed: false,
@@ -539,15 +615,15 @@ pub(crate) async fn request(
         Box::pin(async move {
             let context = context_text(round, &prior, &input.feedback);
             tasks::transaction(async {
+                // The head is the round's prior candidate; a round names no approval.
                 store::sql(
                     "INSERT INTO task_corrections (task_id, round, request_id, review_approval_id, feedback,
                          feedback_sha256, prior_candidate_commit, operation_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
                 )?
                 .bind(id)
                 .bind(i64::from(round))
                 .bind(input.request_id.to_string())
-                .bind(&input.review_approval_id)
                 .bind(&input.feedback)
                 .bind(&feedback_sha256)
                 .bind(prior.as_str())
@@ -592,27 +668,46 @@ pub(crate) async fn request(
 
 #[cfg(test)]
 mod tests {
+    use laravel::Application;
+
     use super::*;
 
+    const HEAD: &str = "c111111111111111111111111111111111111111";
+
     #[test]
-    fn the_body_needs_bounded_feedback_an_approval_and_a_request_id() {
+    fn the_body_needs_a_head_bounded_feedback_and_a_request_id() {
         let id = Uuid::new_v4();
         let parsed = Input::parse(
-            json!({"review_approval_id": "a1", "feedback": " Fix it ", "request_id": id})
+            json!({"head_sha": HEAD, "feedback": " Fix it ", "request_id": id})
                 .to_string()
                 .as_bytes(),
         )
         .unwrap();
-        assert_eq!(parsed.feedback, " Fix it ");
-        assert_eq!(parsed.request_id, id);
+        assert_eq!(
+            (
+                parsed.head_sha.as_str(),
+                parsed.feedback.as_str(),
+                parsed.request_id
+            ),
+            (HEAD, " Fix it ", id)
+        );
+        // The deprecated approval identifier is tolerated and ignored next to a head.
+        let tolerated = Input::parse(
+            json!({"head_sha": HEAD, "review_approval_id": "a1", "feedback": "x", "request_id": id})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(tolerated.head_sha.as_str(), HEAD);
         for body in [
-            json!({}),
-            json!({"review_approval_id": "a1", "feedback": " \n", "request_id": id}),
-            json!({"review_approval_id": "", "feedback": "x", "request_id": id}),
-            json!({"review_approval_id": "a1", "feedback": "x".repeat(16_001), "request_id": id}),
-            json!({"review_approval_id": "a1", "feedback": "x", "request_id": Uuid::nil()}),
-            json!({"review_approval_id": "a1", "feedback": "x", "request_id": "nope"}),
-            json!({"review_approval_id": "a1", "feedback": "x", "request_id": id, "merge": true}),
+            json!({"head_sha": HEAD, "feedback": " \n", "request_id": id}),
+            json!({"head_sha": "c111", "feedback": "x", "request_id": id}),
+            json!({"head_sha": 7, "feedback": "x", "request_id": id}),
+            json!({"head_sha": HEAD, "feedback": "x".repeat(16_001), "request_id": id}),
+            json!({"head_sha": HEAD, "feedback": "x", "request_id": Uuid::nil()}),
+            json!({"head_sha": HEAD, "feedback": "x", "request_id": "nope"}),
+            json!({"head_sha": HEAD, "feedback": "x", "request_id": id, "merge": true}),
+            json!({"head_sha": HEAD, "review_approval_id": 1, "feedback": "x", "request_id": id}),
         ] {
             let refused = Input::parse(body.to_string().as_bytes()).unwrap_err();
             assert_eq!(
@@ -622,5 +717,149 @@ mod tests {
             );
         }
         assert!(Input::parse(b"[]").is_err());
+    }
+
+    /// The hosted Tasks panel's legacy body names only an approval: it is refused before anything is read.
+    #[test]
+    fn a_legacy_body_without_a_head_is_refused() {
+        let id = Uuid::new_v4();
+        for body in [
+            json!({"request_id": id, "review_approval_id": "a1", "feedback": "Fix it"}),
+            json!({"request_id": id, "review_approval_id": "a1", "feedback": "Fix it", "head_sha": null}),
+            json!({}),
+        ] {
+            let refused = Input::parse(body.to_string().as_bytes()).unwrap_err();
+            assert_eq!(
+                (refused.status, refused.code),
+                (422, "tasks.head_sha_required"),
+                "{body}"
+            );
+        }
+    }
+
+    async fn insert_task() -> i64 {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        store::insert(
+            &store::New {
+                project_id: 1,
+                parent: None,
+                title: "t",
+                brief: "b",
+                status: "waiting_for_review",
+                deliverables: None,
+                issue: None,
+                runner: None,
+                mode: None,
+                ready_at: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The forward migration keeps every recorded round byte for byte and both keys, and a round that names only its
+    /// head inserts with no approval.
+    #[laravel::test(app = crate::tests::app)]
+    async fn the_nullable_approval_migration_keeps_every_round_and_both_keys(_app: Application) {
+        let database = laravel::db::default_connection().unwrap();
+        let task = insert_task().await;
+        // The table as the earlier chain left it, with two historical rounds.
+        for statement in [
+            "DROP TABLE task_corrections",
+            "CREATE TABLE task_corrections (
+                id                     INTEGER PRIMARY KEY,
+                task_id                INTEGER NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+                round                  INTEGER NOT NULL,
+                request_id             TEXT NOT NULL,
+                review_approval_id     TEXT NOT NULL,
+                feedback               TEXT NOT NULL,
+                feedback_sha256        TEXT NOT NULL,
+                prior_candidate_commit TEXT NOT NULL,
+                operation_id           TEXT NOT NULL,
+                prior_reviewer         TEXT,
+                candidate_commit       TEXT,
+                approval_id            TEXT,
+                approved_at            TEXT,
+                created_at             TEXT NOT NULL,
+                UNIQUE (task_id, request_id),
+                UNIQUE (task_id, round)
+            )",
+        ] {
+            database.query(statement).statement().await.unwrap();
+        }
+        let insert = "INSERT INTO task_corrections (id, task_id, round, request_id, review_approval_id, feedback,
+                 feedback_sha256, prior_candidate_commit, operation_id, prior_reviewer, candidate_commit, approval_id,
+                 approved_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'f', 'h', 'c1', 'op', ?6, ?7, ?8, ?9, '2026-12-15 00:00:00+00:00')";
+        for (id, round, request, approval, reviewer, candidate, new_approval, approved) in [
+            (
+                5,
+                1,
+                "r1",
+                "a1",
+                Some("{}"),
+                Some("c2"),
+                Some("a2"),
+                Some("2026-12-15 01:00:00+00:00"),
+            ),
+            (9, 2, "r2", "a2", None, None, None, None),
+        ] {
+            store::sql(insert)
+                .unwrap()
+                .bind(id)
+                .bind(task)
+                .bind(round)
+                .bind(request)
+                .bind(approval)
+                .bind(reviewer)
+                .bind(candidate)
+                .bind(new_approval)
+                .bind(approved)
+                .statement()
+                .await
+                .unwrap();
+        }
+        let dump = "SELECT json_group_array(json_array(id, task_id, round, request_id, review_approval_id, feedback,
+                 feedback_sha256, prior_candidate_commit, operation_id, prior_reviewer, candidate_commit, approval_id,
+                 approved_at, created_at)) FROM (SELECT * FROM task_corrections ORDER BY id)";
+        let before: String = store::sql(dump).unwrap().scalar().await.unwrap().unwrap();
+
+        for statement in crate::correction_approval_migration::STATEMENTS {
+            database.query(statement).statement().await.unwrap();
+        }
+
+        let after: String = store::sql(dump).unwrap().scalar().await.unwrap().unwrap();
+        assert_eq!(after, before);
+        store::sql(
+            "INSERT INTO task_corrections (task_id, round, request_id, review_approval_id, feedback, feedback_sha256,
+                 prior_candidate_commit, operation_id, created_at)
+             VALUES (?1, 3, 'r3', NULL, 'f', 'h', 'c3', 'op', '2026-12-20 00:00:00+00:00')",
+        )
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+        let rounds = all(task).await.unwrap();
+        assert_eq!(rounds.len(), 3);
+        assert_eq!(rounds[0].review_approval_id.as_deref(), Some("a1"));
+        assert_eq!(rounds[2].review_approval_id, None);
+        for duplicate in [
+            "INSERT INTO task_corrections (task_id, round, request_id, feedback, feedback_sha256, prior_candidate_commit,
+                 operation_id, created_at) VALUES (?1, 4, 'r1', 'f', 'h', 'c', 'op', 'now')",
+            "INSERT INTO task_corrections (task_id, round, request_id, feedback, feedback_sha256, prior_candidate_commit,
+                 operation_id, created_at) VALUES (?1, 1, 'r4', 'f', 'h', 'c', 'op', 'now')",
+        ] {
+            assert!(
+                store::sql(duplicate).unwrap().bind(task).statement().await.is_err(),
+                "{duplicate}"
+            );
+        }
     }
 }

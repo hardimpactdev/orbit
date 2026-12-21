@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
+    fn conn_smoke_init_app();
     fn conn_cef_install_app_hooks();
     fn conn_cef_start_message_loop();
     fn conn_main_bundle_identifier() -> *const c_char;
@@ -384,6 +385,35 @@ fn is_main_thread() -> bool {
 /// main-thread time only on `execute_process`, the settings, and the timer that runs
 /// `cef_initialize`.
 pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
+    start_inner(options, false)
+}
+
+/// Starts CEF on the main thread of a process that runs no AppKit run loop of its own (the
+/// persistent CEF host): `cef_initialize` runs before this returns, with an external message
+/// pump that the caller drives through [`pump`]. The runtime reaches
+/// [`WebRuntimeState::Running`] during a later [`pump`].
+pub(crate) fn start_pumped(options: StartOptions) -> Result<(), WebError> {
+    start_inner(options, true)
+}
+
+/// Runs one pass of Chromium's message loop. Main thread only, after [`start_pumped`].
+pub(crate) fn pump() {
+    if INITIALIZE_CALLED.load(Ordering::Acquire) && !SHUT_DOWN.load(Ordering::Acquire) {
+        do_message_loop_work();
+    }
+}
+
+/// Shuts down CEF started with [`start_pumped`]; every view must be closed and pumped out
+/// first.
+pub(crate) fn shutdown_pumped() {
+    if INITIALIZE_CALLED.load(Ordering::Acquire) && !SHUT_DOWN.swap(true, Ordering::AcqRel) {
+        super::profile::forget_panel_contexts();
+        cef::shutdown();
+        set_state(WebRuntimeState::Failed("Chromium was shut down".into()));
+    }
+}
+
+fn start_inner(options: StartOptions, pumped: bool) -> Result<(), WebError> {
     if !is_main_thread() {
         return Err(WebError::Runtime(
             "WebRuntime::start() must be called on the macOS main thread".into(),
@@ -439,12 +469,17 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
 
     let _ = timed("start: api_hash", || api_hash(sys::CEF_API_VERSION_LAST, 0));
 
+    if pumped {
+        // SAFETY: Called on the main thread (checked above) to create the shared
+        // `NSApplication` with no Dock presence, which CEF's message pump requires.
+        unsafe { conn_smoke_init_app() };
+    }
     // SAFETY: `conn_cef_install_app_hooks` swizzles `NSApplication -sendEvent:`
     // once via `dispatch_once` and attaches `CefAppProtocol` on the main thread.
     unsafe { conn_cef_install_app_hooks() };
 
     let args = Args::new();
-    let mut app = BrowserApp::new(targets.renderer_subprocess.clone());
+    let mut app = BrowserApp::new(targets.renderer_subprocess.clone(), pumped);
     if timed("start: execute_process", || {
         execute_process(
             Some(args.as_main_args()),
@@ -466,7 +501,6 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
         main_bundle_path: path_to_cef_string(&targets.runtime_bundle),
         browser_subprocess_path: path_to_cef_string(&targets.browser_subprocess),
         framework_dir_path: path_to_cef_string(&targets.framework_dir),
-        external_message_pump: 0,
         multi_threaded_message_loop: 0,
         windowless_rendering_enabled: 1,
         root_cache_path: path_to_cef_string(&profile_dir),
@@ -492,10 +526,27 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
         //   are installed later by the browser main parts and do not depend on this flag.
         // - SIGPIPE stays ignored: Rust's runtime ignores it before `main`.
         disable_signal_handlers: 1,
+        external_message_pump: i32::from(pumped),
         ..Default::default()
     };
 
     set_state(WebRuntimeState::Starting);
+    if pumped {
+        let mut app = app;
+        INITIALIZE_CALLED.store(true, Ordering::Release);
+        let initialized = initialize(
+            Some(args.as_main_args()),
+            Some(&settings),
+            Some(&mut app),
+            std::ptr::null_mut(),
+        );
+        if initialized != 1 {
+            let why = format!("cef_initialize failed with exit code {}", get_exit_code());
+            set_state(WebRuntimeState::Failed(why.clone()));
+            return Err(WebError::Runtime(why));
+        }
+        return Ok(());
+    }
     PENDING.with(|pending| {
         *pending.borrow_mut() = Some(Box::new(move || {
             let mut app = app;
@@ -573,7 +624,11 @@ pub extern "C" fn conn_cef_run_message_loop() {
     }
 }
 
-fn browser_switches(command_line: &mut CommandLine) {
+/// The browser process's switches. The persistent CEF host (`host`, the pumped runtime) also
+/// turns off the back/forward cache: each history step must commit a new document, so the host's
+/// document identity, its per-document secrets and its script bindings never come back with a
+/// restored one.
+fn browser_switches(command_line: &mut CommandLine, host: bool) {
     for switch in [
         "use-mock-keychain",
         "disable-background-networking",
@@ -582,11 +637,15 @@ fn browser_switches(command_line: &mut CommandLine) {
     ] {
         command_line.append_switch(Some(&CefString::from(switch)));
     }
+    if host {
+        command_line.append_switch(Some(&CefString::from("disable-back-forward-cache")));
+    }
 }
 
 wrap_app! {
     struct BrowserApp {
         renderer_subprocess: Option<PathBuf>,
+        host: bool,
     }
 
     impl App {
@@ -597,7 +656,7 @@ wrap_app! {
         ) {
             let is_browser = process_type.is_none_or(|t| t.to_string().is_empty());
             if let (true, Some(command_line)) = (is_browser, command_line) {
-                browser_switches(command_line);
+                browser_switches(command_line, self.host);
             }
         }
 

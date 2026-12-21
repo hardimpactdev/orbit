@@ -174,6 +174,11 @@ impl Node {
             && self.wireguard_public_key.is_none()
             && !self.roles.iter().any(|r| r.status == "active")
     }
+
+    /// Whether `node:add` may adopt Technician onto the serving host's existing agentless record.
+    pub fn can_adopt_serving(&self) -> bool {
+        !self.agent && !self.has_checked_in() && self.platform == "linux"
+    }
 }
 
 /// Records a new node with its roles as `pending` and its agent Tool. Returns false when the name is taken.
@@ -435,6 +440,100 @@ pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
     .await
 }
 
+/// Prepares the serving host's existing agentless record for Technician adoption in place: keeps
+/// its name, host, WireGuard address and public key, `agent = 0`, and existing roles, clears any
+/// stale NATS key, applies non-empty settings, and queues any requested non-active roles.
+pub async fn prepare_serving_adoption(
+    name: &str,
+    roles: &[String],
+    settings: &orbit_proto::RoleSettings,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = ts(now);
+    crate::db::transaction(async |_| {
+        if settings.is_empty() {
+            sql("UPDATE nodes SET nats_key = NULL WHERE name = ?1")?
+                .bind(name)
+                .update()
+                .await?;
+        } else {
+            let settings_json = serde_json::to_string(settings)
+                .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
+            sql("UPDATE nodes SET nats_key = NULL, settings = ?2 WHERE name = ?1")?
+                .bind(name)
+                .bind(&settings_json)
+                .update()
+                .await?;
+        }
+        for role in roles {
+            sql(
+                "INSERT INTO node_roles (node, role, status, created_at)
+                 VALUES (?1, ?2, 'pending', ?3)
+                 ON CONFLICT (node, role) DO UPDATE SET status = 'pending' WHERE status != 'active'",
+            )?
+            .bind(name)
+            .bind(role)
+            .bind(&now)
+            .statement()
+            .await?;
+        }
+        realtime::updated(Record::Node(name)).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Marks an adopted serving host as running Technician (`agent = 1`) and ensures its core
+/// `orbit-agent` Tool row exists. Keeps its recorded NATS key, seal key, WireGuard identity, and
+/// roles untouched.
+pub async fn activate_adopted_agent(name: &str) -> Result<bool> {
+    crate::db::transaction(async |_| {
+        let n = sql("UPDATE nodes SET agent = 1 WHERE name = ?1")?
+            .bind(name)
+            .update()
+            .await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        sql(
+            "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
+             VALUES (?1, 'agent', 'orbit-agent', 'installed', 1, ?2, ?2)
+             ON CONFLICT (node, manager, package) DO NOTHING",
+        )?
+        .bind(name)
+        .bind(ts(Utc::now()))
+        .statement()
+        .await?;
+        realtime::updated(Record::Node(name)).await?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Returns the serving host's record to agentless: clears agent state, its NATS key, and Tool
+/// rows while keeping its name, address, WireGuard public key, roles, and access grants.
+pub async fn return_node_to_agentless(name: &str) -> Result<bool> {
+    crate::db::transaction(async |_| {
+        let n = sql(
+            "UPDATE nodes SET agent = 0, nats_key = NULL, seal_key = NULL, version = NULL
+             WHERE name = ?1",
+        )?
+        .bind(name)
+        .update()
+        .await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        sql("DELETE FROM tools WHERE node = ?1")?
+            .bind(name)
+            .delete()
+            .await?;
+        realtime::updated(Record::Node(name)).await?;
+        Ok(true)
+    })
+    .await
+}
+
 /// Revokes a failed, unjoined node's NATS and WireGuard access and clears its check-in fields.
 pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
     let n = sql(
@@ -444,6 +543,20 @@ pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
     .bind(name)
     .update()
     .await?;
+    if n > 0 {
+        realtime::updated(Record::Node(name)).await?;
+    }
+    Ok(n > 0)
+}
+
+/// Revokes a failed, unjoined serving host's NATS access and check-in fields while keeping its
+/// externally managed `wireguard_public_key` intact.
+pub async fn revoke_unjoined_serving_node(name: &str) -> Result<bool> {
+    let n =
+        sql("UPDATE nodes SET nats_key = NULL, seal_key = NULL, version = NULL WHERE name = ?1")?
+            .bind(name)
+            .update()
+            .await?;
     if n > 0 {
         realtime::updated(Record::Node(name)).await?;
     }
@@ -563,7 +676,7 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
          WHERE status IN ('queued', 'running')
            AND (
              (kind IN (
-                 'node.add', 'node.remove', 'node.role_add', 'node.role_remove',
+                 'node.add', 'node.remove', 'node.agent_remove', 'node.role_add', 'node.role_remove',
                  'node.role_relocate', 'node.converge', 'node.pool_expand'
                )
               AND node = ?1)
@@ -582,7 +695,7 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
 pub async fn has_open_node_lifecycle_operation(node: &str) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations
          WHERE status IN ('queued', 'running')
-           AND kind IN ('node.add', 'node.remove')
+           AND kind IN ('node.add', 'node.remove', 'node.agent_remove')
            AND node = ?1
          LIMIT 1")?
     .bind(node)
@@ -974,6 +1087,7 @@ fn node_operation_targets(op: &Operation) -> Vec<&str> {
             .collect(),
         kind::NODE_ADD
         | kind::NODE_REMOVE
+        | kind::NODE_AGENT_REMOVE
         | kind::ROLE_ADD
         | kind::ROLE_REMOVE
         | kind::NODE_CONVERGE

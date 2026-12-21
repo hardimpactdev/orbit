@@ -93,6 +93,12 @@ sequenceDiagram
       %%> - a node whose plan includes `nats` reloads or restarts the broker the other nodes' orders travel through, so it starts only after every other node finished, one broker host at a time, keeping the agent canary hold
       %%> - a broker host whose `nats` role is in sync gets no `nats` work, no broker config and no reload
     end
+    opt the batch includes the serving host
+      Note over GW: Converge the serving host alone last<br/>after every other node succeeds
+      %%> What it does:
+      %%> - the Gateway's serving host starts only after every other node in the batch (including any broker host) has succeeded
+      %%> - if any other node fails, the serving host is not converged and fails with `node.converge_held`, with `held_by` naming the failing node
+    end
     alt everything matches and the listener is configured
       %% path: unchanged
       Note over GW: Skip the node's roles and Tools<br/>no node.converge or tool.converge order
@@ -166,7 +172,7 @@ sequenceDiagram
           Note over N: Keep the running agent<br/>tool.agent_update_busy · no restart
           %%> What it does:
           %%> - a live development replica transfer keeps the swap from starting: the agent drops the plan, keeps serving the transfer and reports the install record `rolled_back` with `error_code` `tool.agent_update_busy` and `busy_reason` `replica_transfer`
-          %%> - if orders still run after 30 s, the agent reports `busy_reason` `active_orders`, leaves those orders running and accepts new orders again
+          %%> - if orders still run after 3 s, the agent reports `busy_reason` `active_orders`, leaves those orders running and accepts new orders again
           %%> - a second pending swap reports `busy_reason` `swap_pending`; an install already running refuses the order itself with no `busy_reason`
           %%> - the Gateway never forces a restart; the node fails this Operation with `tool.agent_update_busy` and its `busy_reason` in `result.nodes.<node>`
         end
@@ -186,7 +192,7 @@ sequenceDiagram
       %%> - records a new public key and publishes the hub's peer list and private DNS records with `vpn.converge`
       %%> - the hub node itself gets `vpn.converge` instead of a peer order
       %%> Result:
-      %%> - `result.nodes.<node>.vpn` holds the outcome, or `skipped` with `vpn.inactive` (no converged hub), `vpn.unchanged`, `vpn.peer_unmanaged`, or `vpn.peer_address_missing`
+      %%> - `result.nodes.<node>.vpn` holds the outcome, or `skipped` with `vpn.inactive` (no converged hub), `vpn.unchanged`, `vpn.peer_unmanaged` (including the serving host, whose WireGuard is externally managed), or `vpn.peer_address_missing`
       %%> - an unchanged node gets this step only while it is online
     end
     opt Each successful Linux node with WireGuard and either an enabled host selection or a ready Metrics stack with no selection

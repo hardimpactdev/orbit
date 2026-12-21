@@ -188,16 +188,29 @@ impl<'a> Stage<'a> {
             "source":{"type":"migration","mode":"push","live":false,"volume_only":false,"refresh":refresh}})
     }
 
-    fn finish(&self) -> Result<(), ActionError> {
-        let (mut meta, tag) = self.owned()?.ok_or_else(invalid)?;
+    fn checked_snapshots(&self, meta: &Value) -> Result<Vec<String>, ActionError> {
         let snapshots = self.snapshots(&self.name)?;
-        if !self.compatible(&meta)
+        if !self.compatible(meta)
             || snapshots.len() > 2
             || !snapshots.contains(&self.plan.snapshot)
             || snapshots.iter().any(|name| !super::super::valid_seed(name))
         {
             return Err(invalid());
         }
+        Ok(snapshots)
+    }
+
+    pub(super) fn ready_snapshots(&self) -> Result<Vec<String>, ActionError> {
+        let (meta, _) = self.owned()?.ok_or_else(invalid)?;
+        if meta["config"].get(INCOMPLETE).is_some() {
+            return Err(invalid());
+        }
+        self.checked_snapshots(&meta)
+    }
+
+    fn finish(&self) -> Result<(), ActionError> {
+        let (mut meta, tag) = self.owned()?.ok_or_else(invalid)?;
+        self.checked_snapshots(&meta)?;
         meta["config"]
             .as_object_mut()
             .ok_or_else(invalid)?

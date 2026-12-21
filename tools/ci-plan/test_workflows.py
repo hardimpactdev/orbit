@@ -6,6 +6,7 @@ conn-ios-checks.yml apple, apple-signing-inputs.yml build-station/build-commande
 conn-server-release.yml macos/verify-signed on orbit-nick), and the moved Conn workflows read
 their files from conn/."""
 
+from functools import cache
 from graphlib import TopologicalSorter
 from itertools import product
 import json
@@ -24,6 +25,7 @@ import yaml
 import gate
 import github
 import surfaces
+from test_publishing import load_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -284,8 +286,9 @@ _GH_EXPR_PART = re.compile(
 )
 
 
-def eval_github_expression(expression, context):
-    """Evaluate a GitHub Actions expression with case-insensitive/numeric equality and endsWith."""
+@cache
+def _compile_github_expression(expression):
+    """Compile each routing expression once, keeping the event context out of the cache."""
     text = expression.strip()
     if text.startswith("${{") and text.endswith("}}"):
         text = text[3:-2].strip()
@@ -300,13 +303,18 @@ def eval_github_expression(expression, context):
             return " or "
         if token == "!":
             return " not "
-        return f"_GHValue({context.get(token)!r})"
+        return f"_GHValue(context.get({token!r}))"
 
-    translated = _GH_EXPR_PART.sub(replace, text)
+    return compile(_GH_EXPR_PART.sub(replace, text).strip(), "<workflow expression>", "eval")
+
+
+def eval_github_expression(expression, context):
+    """Evaluate a GitHub Actions expression with case-insensitive/numeric equality and endsWith."""
     return eval(
-        translated,
+        _compile_github_expression(expression),
         {"__builtins__": {}},
         {
+            "context": context,
             "_GHValue": _GHValue,
             "true": True,
             "false": False,
@@ -335,7 +343,7 @@ def runner_policy_problem(workflow_name, job_name, runner):
 
 
 def load(name):
-    document = yaml.safe_load((WORKFLOWS / name).read_text())
+    document = load_workflow(name)
     # YAML 1.1 reads the `on:` key as True.
     document["on"] = document.pop(True, document.get("on"))
     return document
@@ -3443,6 +3451,7 @@ class WorkflowTests(unittest.TestCase):
         import json
         import plistlib
         import tarfile
+        from textwrap import dedent
         import zipfile
 
         wf = load("apple-signing-inputs.yml")
@@ -3492,7 +3501,7 @@ class WorkflowTests(unittest.TestCase):
                 "set -euo pipefail\n"
                 f'FIXTURES="{fixtures_dir}"\n'
                 'if [[ "$1" == "attestation" && "$2" == "verify" ]]; then\n'
-                '  file="$(basename "$3")"\n'
+                '  file="${3##*/}"\n'
                 '  cat "$FIXTURES/att-$file.json"\n'
                 'elif [[ "$1" == "api" ]]; then\n'
                 '  if [[ "$*" == *"/actions/runs/"*"/artifacts"* ]]; then\n'
@@ -3723,7 +3732,7 @@ class WorkflowTests(unittest.TestCase):
         sample_cef_bytes = 142345678
         sample_cef_url = f"https://github.com/hardimpactdev/orbit/releases/download/{sample_cef_tag}/conn-cef-macos-arm64.zip"
 
-        def run_commander(mutate=None, *, pin_status="pinned"):
+        def run_commander(mutate=None, *, pin_status="pinned", layout="legacy", panel_service=False):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 work = tmp_path / "work"
@@ -3771,17 +3780,62 @@ class WorkflowTests(unittest.TestCase):
                     zf.writestr(f"{app}/Contents/Info.plist", plist_bytes)
                     zf.writestr(f"{app}/Contents/MacOS/conn-app", b"app")
                     zf.writestr(f"{app}/Contents/MacOS/conn-browser-panel", b"browser")
-                    if mutate != "missing_cef_helper":
-                        zf.writestr(f"{app}/Contents/MacOS/conn-cef-helper", b"cef-bin")
-                    if mutate != "missing_cef_renderer":
-                        zf.writestr(
-                            f"{app}/Contents/MacOS/conn-cef-renderer",
-                            b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
-                        )
+                    # Flat CEF helpers belong to the legacy layout; the mixed fixture adds them
+                    # next to a nested Commander CEF Host.app.
+                    if layout == "legacy" or mutate == "nested_mixed_flat_cef":
+                        if mutate != "missing_cef_helper":
+                            zf.writestr(f"{app}/Contents/MacOS/conn-cef-helper", b"cef-bin")
+                        if mutate != "missing_cef_renderer":
+                            zf.writestr(
+                                f"{app}/Contents/MacOS/conn-cef-renderer",
+                                b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
+                            )
+                    if layout == "nested":
+                        host = f"{app}/Contents/Helpers/Commander CEF Host.app"
+                        if mutate != "nested_missing_host_plist":
+                            host_id = (
+                                "com.nckrtl.conn" if mutate == "nested_wrong_bundle_id"
+                                else "com.nckrtl.conn.cef-host"
+                            )
+                            zf.writestr(
+                                f"{host}/Contents/Info.plist",
+                                plistlib.dumps({"CFBundleIdentifier": host_id}),
+                            )
+                        if mutate != "nested_missing_cef_host":
+                            zf.writestr(
+                                f"{host}/Contents/MacOS/conn-cef-host",
+                                b"" if mutate == "nested_empty_cef_host" else b"cef-host",
+                            )
+                        if mutate != "nested_missing_cef_helper":
+                            zf.writestr(
+                                f"{host}/Contents/MacOS/conn-cef-helper",
+                                b"" if mutate == "nested_empty_cef_helpers" else b"cef-bin",
+                            )
+                        if mutate != "nested_missing_cef_renderer":
+                            nested_renderer = b"cef-bin"
+                            if mutate == "nested_mismatched_cef_bytes":
+                                nested_renderer = b"cef-different"
+                            elif mutate == "nested_empty_cef_helpers":
+                                nested_renderer = b""
+                            zf.writestr(f"{host}/Contents/MacOS/conn-cef-renderer", nested_renderer)
+                        if mutate == "nested_extra_host_bin":
+                            zf.writestr(f"{host}/Contents/MacOS/rogue", b"rogue")
+                        if mutate == "nested_codesig":
+                            zf.writestr(f"{host}/Contents/_CodeSignature/CodeResources", b"sig")
+                        if mutate == "panel_service_in_cef_host":
+                            zf.writestr(f"{host}/Contents/MacOS/conn-panel-service", b"panel")
                     if mutate != "missing_helper":
                         zf.writestr(f"{app}/Contents/MacOS/conn-database-helper", b"db")
+                    # Optional lazy panel session daemon, flat in Contents/MacOS in both layouts.
+                    if panel_service or mutate == "empty_panel_service":
+                        zf.writestr(
+                            f"{app}/Contents/MacOS/conn-panel-service",
+                            b"" if mutate == "empty_panel_service" else b"panel",
+                        )
                     if mutate == "extra_macos_bin":
                         zf.writestr(f"{app}/Contents/MacOS/rogue", b"rogue")
+                    if mutate == "misnamed_panel_service":
+                        zf.writestr(f"{app}/Contents/MacOS/conn-panel-services", b"panel")
                     if mutate == "codesig":
                         zf.writestr(f"{app}/Contents/_CodeSignature/CodeResources", b"sig")
                     if mutate == "stray_top_level_entry":
@@ -3848,6 +3902,71 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(commander_negative=bad):
                 proc, _ = run_commander(bad, pin_status=status)
                 self.assertNotEqual(proc.returncode, 0, bad)
+
+        # Nested CEF host layout: Contents/Helpers/Commander CEF Host.app holds the CEF
+        # executables, while OrbitCef* stays on the outer Commander.app Info.plist.
+        for status in ("pinned", "unpinned-bootstrap"):
+            with self.subTest(commander_nested_positive=status):
+                proc, out = run_commander(pin_status=status, layout="nested")
+                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                self.assertIn(f"cef_pin_status={status}", out)
+        for bad, status in (
+            ("nested_mixed_flat_cef", "pinned"),
+            ("nested_wrong_bundle_id", "pinned"),
+            ("nested_missing_host_plist", "pinned"),
+            ("nested_missing_cef_host", "pinned"),
+            ("nested_empty_cef_host", "pinned"),
+            ("nested_missing_cef_helper", "pinned"),
+            ("nested_missing_cef_renderer", "pinned"),
+            ("nested_mismatched_cef_bytes", "pinned"),
+            ("nested_empty_cef_helpers", "pinned"),
+            ("nested_extra_host_bin", "pinned"),
+            ("nested_codesig", "pinned"),
+            ("nested_codesig", "unpinned-bootstrap"),
+            ("codesig", "pinned"),
+            ("missing_helper", "pinned"),
+            ("extra_macos_bin", "pinned"),
+            ("pinned_missing_cef_keys", "pinned"),
+            ("pinned_wrong_cef_sha", "pinned"),
+            ("unpinned_stray_cef_key", "unpinned-bootstrap"),
+        ):
+            with self.subTest(commander_nested_negative=bad, status=status):
+                proc, _ = run_commander(bad, pin_status=status, layout="nested")
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # Optional conn-panel-service: accepted present (non-empty) or absent in both layouts,
+        # while unknown executables, an empty daemon, mixed layouts and signatures still fail.
+        for layout in ("legacy", "nested"):
+            for status in ("pinned", "unpinned-bootstrap"):
+                for panel_service in (False, True):
+                    with self.subTest(
+                        commander_panel_service_positive=layout, status=status, present=panel_service
+                    ):
+                        proc, out = run_commander(
+                            pin_status=status, layout=layout, panel_service=panel_service
+                        )
+                        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                        self.assertIn(f"cef_pin_status={status}", out)
+            for bad, panel_service in (
+                ("empty_panel_service", False),
+                ("extra_macos_bin", True),
+                ("misnamed_panel_service", False),
+                ("misnamed_panel_service", True),
+                ("missing_helper", True),
+                ("codesig", True),
+            ):
+                with self.subTest(commander_panel_service_negative=bad, layout=layout, present=panel_service):
+                    proc, _ = run_commander(bad, layout=layout, panel_service=panel_service)
+                    self.assertNotEqual(proc.returncode, 0, (bad, layout))
+        for bad in ("nested_mixed_flat_cef", "nested_codesig", "nested_extra_host_bin", "panel_service_in_cef_host"):
+            for panel_service in (False, True):
+                with self.subTest(commander_panel_service_nested_negative=bad, present=panel_service):
+                    proc, _ = run_commander(bad, layout="nested", panel_service=panel_service)
+                    self.assertNotEqual(proc.returncode, 0, bad)
+        proc, _ = run_commander("missing_cef_helper", layout="legacy", panel_service=True)
+        self.assertNotEqual(proc.returncode, 0)
+        proc, _ = run_commander("empty_panel_service", layout="nested")
+        self.assertIn("conn-panel-service must be non-empty", proc.stdout + proc.stderr)
 
         # ---- 3b. Commander pinned Chromium GitHub release metadata lookup (two-stage bootstrap) ----
         cef_lookup = next(
@@ -4200,33 +4319,35 @@ class WorkflowTests(unittest.TestCase):
                         {"stdout": json.dumps([{"artifacts": artifacts_list}]), "stderr": "", "rc": 0}
                     ]
 
-                (fixtures / "artifact-responses.json").write_text(json.dumps(artifact_responses))
-                (fixtures / "run-artifacts-responses.json").write_text(json.dumps(run_artifacts_responses))
+                # Prepare the response queues here so each gh call can replay exact bytes
+                # without starting another Python interpreter to decode the same fixtures.
+                for key, responses in (("artifact", artifact_responses), ("run-artifacts", run_artifacts_responses)):
+                    for index, response in enumerate(responses):
+                        for stream in ("stdout", "stderr"):
+                            (fixtures / f"{key}.{index}.{stream}").write_text(response.get(stream, ""))
+                        (fixtures / f"{key}.{index}.rc").write_text(str(response.get("rc", 0)))
                 (fixtures / "calls.log").write_text("")
                 (fixtures / "sleeps.log").write_text("")
 
                 gh_stub = bin_dir / "gh"
-                gh_stub.write_text(
-                    "#!/usr/bin/env python3\n"
-                    "import json, sys\n"
-                    "from pathlib import Path\n"
-                    f"fixtures = Path({str(fixtures)!r})\n"
-                    "args = sys.argv[1:]\n"
-                    "if not args or args[0] != 'api':\n"
-                    "    sys.stderr.write(f'unexpected gh invocation: {args}\\n')\n"
-                    "    sys.exit(99)\n"
-                    "is_run_list = any('/actions/runs/' in a and '/artifacts' in a for a in args)\n"
-                    "key = 'run-artifacts' if is_run_list else 'artifact'\n"
-                    "with (fixtures / 'calls.log').open('a') as fh:\n"
-                    "    fh.write(f'{key}\\n')\n"
-                    "queue_path = fixtures / f'{key}-responses.json'\n"
-                    "queue = json.loads(queue_path.read_text())\n"
-                    "resp = queue.pop(0) if len(queue) > 1 else queue[0]\n"
-                    "queue_path.write_text(json.dumps(queue))\n"
-                    "sys.stdout.write(resp.get('stdout', ''))\n"
-                    "sys.stderr.write(resp.get('stderr', ''))\n"
-                    "sys.exit(int(resp.get('rc', 0)))\n"
-                )
+                gh_stub.write_text(dedent("""\
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    cd "${0%/*}/../fixtures"
+                    [[ ${1:-} == api ]] || { echo "unexpected gh invocation: $*" >&2; exit 99; }
+                    key=artifact
+                    for arg in "$@"; do
+                        if [[ $arg == */actions/runs/* && $arg == */artifacts* ]]; then key=run-artifacts; fi
+                    done
+                    echo "$key" >> calls.log
+                    index=0
+                    if [[ -f $key.index ]]; then index=$(<"$key.index"); fi
+                    # Repeat the last response when the workflow retries.
+                    if [[ -f $key.$((index + 1)).rc ]]; then echo "$((index + 1))" > "$key.index"; fi
+                    cat "$key.$index.stdout"
+                    if [[ -s $key.$index.stderr ]]; then cat "$key.$index.stderr" >&2; fi
+                    exit "$(<"$key.$index.rc")"
+                    """))
                 gh_stub.chmod(0o755)
 
                 sleep_stub = bin_dir / "sleep"

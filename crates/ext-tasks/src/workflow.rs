@@ -237,6 +237,10 @@ struct Workflow {
     merge_round: Option<MergeRound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feedback_base: Option<Commit>,
+    /// The `task_feedback_fixups` source of the fix-up or correction round running on the task itself: an interactive
+    /// task's, which never has subtasks. Its approval completes that fix-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feedback_source: Option<String>,
     /// The implementer of a conflict round: the agent that delivered the published commit, in its own conversation.
     /// Every implementer turn of the round goes to it, never to a new agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1003,6 +1007,7 @@ async fn queue_with(
         setup_recoveries: None,
         merge_round: None,
         feedback_base: None,
+        feedback_source: None,
         conflict_implementer: None,
         publish_operation: None,
         interactive: None,
@@ -1155,6 +1160,8 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                     ),
                     None => instruction,
                 };
+                let instruction =
+                    with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?;
                 let facts = context::gather(
                     &group,
                     &work,
@@ -1273,6 +1280,7 @@ async fn resume_review_guard(
         return Ok(false);
     };
     let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
+    let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
     let work = tasks::find(workflow.work).await?;
     let mut next = queue_with(
         group,
@@ -1288,11 +1296,24 @@ async fn resume_review_guard(
     next.conflict_implementer = workflow.conflict_implementer.take();
     next.merge_round = workflow.merge_round.take();
     next.feedback_base = workflow.feedback_base.take();
+    next.feedback_source = workflow.feedback_source.take();
     next.interactive = workflow.interactive.take();
     next.correction = workflow.correction.take();
     next.review = std::mem::take(&mut workflow.review);
     *workflow = next;
     Ok(true)
+}
+
+/// Every turn of a fix-up round on the task itself keeps its requested change in view: an interactive task's round has
+/// no subtask whose brief carries it.
+async fn with_fixup(task: i64, prompt: String, source: Option<&str>) -> HostResult<String> {
+    let Some(source) = source else {
+        return Ok(prompt);
+    };
+    Ok(match feedback::top_level_brief(task, source).await? {
+        Some(brief) => format!("{prompt}\n\nThe requested change of this round:\n{brief}"),
+        None => prompt,
+    })
 }
 
 /// A conflict round's follow-up implementer prompt keeps the round's two pinned commits in view.
@@ -1604,13 +1625,15 @@ async fn feedback_admission(
     if !tasks::status_of(&group)?.active() {
         return Ok(Err(FeedbackAdmission::Ignored));
     }
+    // An interactive task takes GitHub feedback and red CI once `task:finish` handed its candidate to delivery, never
+    // while it is still edited.
+    if editing(&group, Some(&current)) {
+        return Ok(Err(FeedbackAdmission::Ignored));
+    }
     let checks = matches!(input.source, FeedbackSource::Checks(_));
-    // Red CI fixes only a task that only waits on its pull request, without an operator hold. An interactive task
-    // takes it once `task:finish` handed its candidate to delivery, never while it is still edited.
+    // Red CI fixes only a task that only waits on its pull request, without an operator hold.
     if checks
-        && (group.attention.is_some()
-            || editing(&group, Some(&current))
-            || tasks::status_of(&group)? != TaskStatus::WaitingForReview)
+        && (group.attention.is_some() || tasks::status_of(&group)? != TaskStatus::WaitingForReview)
     {
         return Ok(Err(FeedbackAdmission::Ignored));
     }
@@ -1677,7 +1700,9 @@ pub(crate) async fn begin_fixup(
     queue_feedback(&tasks::find(task).await?, current, source, title, brief).await
 }
 
-/// Appends a fix-up subtask and, on an approval, queues its implementer turn after the approved commit.
+/// Appends a fix-up and, on an approval, queues its implementer turn after the approved commit. An interactive task's
+/// fix-up is no subtask: its round runs on the task itself, and a fix-up recorded while another round runs waits for
+/// that round's approval.
 async fn queue_feedback(
     group: &Row,
     current: Workflow,
@@ -1687,7 +1712,18 @@ async fn queue_feedback(
 ) -> HostResult<()> {
     let work = feedback::append(group, source, title, brief).await?;
     if let Step::Approved(commit) = current.step {
-        let mut next = queue_fixup(group, &work, current.orchestration, commit).await?;
+        let top_level = work.id == group.id;
+        let mut next = queue_fixup(
+            group,
+            &work,
+            current.orchestration,
+            commit,
+            top_level.then_some(brief),
+        )
+        .await?;
+        if top_level {
+            next.feedback_source = Some(source.to_owned());
+        }
         next.merge_round = current.merge_round;
         next.interactive = current.interactive;
         store::save(group.id, &next).await?;
@@ -1704,23 +1740,35 @@ pub(crate) async fn dispatch_feedback(host: &dyn Host, task: i64) -> HostResult<
                 ..
             })
         )
-        && feedback::is_fixup(workflow.work).await?
+        && ((workflow.work == task
+            && workflow.feedback_base.is_some()
+            && workflow.feedback_source.is_some())
+            || feedback::is_fixup(workflow.work).await?)
     {
         dispatch(host, task).await?;
     }
     Ok(())
 }
 
+/// Queues the implementer turn of a fix-up after `base`: on its subtask `work`, or, with the requested change `brief`, on
+/// the task itself.
 async fn queue_fixup(
     group: &Row,
     work: &Row,
     orchestration: TaskOrchestration,
     base: Commit,
+    brief: Option<&str>,
 ) -> HostResult<Workflow> {
-    let instruction = format!(
-        "Address the requested change in this subtask. Preserve the existing work and deliver a new commit after {}.",
-        base.as_str(),
-    );
+    let instruction = match brief {
+        Some(brief) => format!(
+            "Address the requested change on the task pull request. Preserve the existing work and deliver a new commit after {}.\n\nThe requested change of this round:\n{brief}",
+            base.as_str(),
+        ),
+        None => format!(
+            "Address the requested change in this subtask. Preserve the existing work and deliver a new commit after {}.",
+            base.as_str(),
+        ),
+    };
     let mut next = queue(
         group,
         work,
@@ -2572,6 +2620,11 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             AgentState::Idle,
             "The task Instance was kept for its unsaved work.",
         ),
+        // Flagged by a blocker's end before the task starts, never by an agent's event.
+        AttentionReason::BlockerEnded => (
+            AgentState::Idle,
+            "A task this task waits for ended without completing.",
+        ),
     };
     flag_agent(task, agent, state, reason, message).await
 }
@@ -2686,6 +2739,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 findings_prompt(&commit, &blocking_findings),
                 workflow.merge_round.as_ref(),
             );
+            let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
             let mut next = queue_with(
                 &group,
                 &work,
@@ -2700,6 +2754,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             next.conflict_implementer = workflow.conflict_implementer.take();
             next.merge_round = workflow.merge_round.take();
             next.feedback_base = workflow.feedback_base.take();
+            next.feedback_source = workflow.feedback_source.take();
             next.interactive = workflow.interactive.take();
             next.correction = workflow.correction.take();
             // The same piece of work: count the round, and hold the next turn at the limit.
@@ -2740,7 +2795,8 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                     task,
                     &commit,
                     workflow.correction.as_ref(),
-                    workflow.merge_round.as_ref()
+                    workflow.merge_round.as_ref(),
+                    workflow.feedback_source.as_deref(),
                 )
                 .await?,
             );
@@ -2779,11 +2835,45 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             if workflow.work != group.id {
                 store::progress(workflow.work, workflow.work, TaskStatus::Completed).await?;
                 // A published correction's own fix-up is approved here, even when more fix-ups wait after it.
-                crate::correction::approved(task, None, workflow.work, &commit, None).await?;
+                crate::correction::approved(task, None, workflow.work, None, &commit, None).await?;
             }
-            if let Some(next) = next_subtask(task).await? {
+            // A fix-up round on the task itself (an interactive task's) is done at its approval.
+            let finished = workflow
+                .feedback_base
+                .is_some()
+                .then(|| workflow.feedback_source.take())
+                .flatten();
+            if let Some(source) = &finished {
+                feedback::complete(task, source).await?;
+            }
+            if let Some(pending) = feedback::next_top_level(task, finished.as_deref()).await? {
+                // A fix-up recorded while this round ran runs next on the task itself; this round's correction, if it
+                // is one, is approved here as a fix-up subtask's is.
+                crate::correction::approved(
+                    task,
+                    None,
+                    workflow.work,
+                    finished.as_deref(),
+                    &commit,
+                    None,
+                )
+                .await?;
+                let mut next = queue_fixup(
+                    &group,
+                    &group,
+                    workflow.orchestration,
+                    commit.clone(),
+                    Some(&pending.brief),
+                )
+                .await?;
+                next.feedback_source = Some(pending.source);
+                next.merge_round = workflow.merge_round.take();
+                next.interactive = workflow.interactive.take();
+                next.correction = workflow.correction.take();
+                *workflow = next;
+            } else if let Some(next) = next_subtask(task).await? {
                 let mut next = if feedback::is_fixup(next.id).await? {
-                    queue_fixup(&group, &next, workflow.orchestration, commit.clone()).await?
+                    queue_fixup(&group, &next, workflow.orchestration, commit.clone(), None).await?
                 } else {
                     let mut next = queue(
                         &group,
@@ -2809,6 +2899,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                     task,
                     workflow.correction.as_ref(),
                     workflow.work,
+                    finished.as_deref(),
                     &commit,
                     Some(&approval),
                 )
@@ -2931,6 +3022,7 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
             commit,
             title,
             body,
+            pull_request: None,
         })),
         _ => Err(Refusal::conflict(
             "tasks.approval_unavailable",
@@ -4175,6 +4267,7 @@ async fn settle_check(
                     )
                 };
                 let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
+                let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
                 let mut next = queue_with(
                     &group,
                     &work,
@@ -4192,6 +4285,7 @@ async fn settle_check(
                 next.conflict_implementer = workflow.conflict_implementer;
                 next.merge_round = workflow.merge_round;
                 next.feedback_base = workflow.feedback_base;
+                next.feedback_source = workflow.feedback_source;
                 next.interactive = workflow.interactive;
                 next.correction = workflow.correction;
                 next.review = workflow.review;
@@ -4339,11 +4433,13 @@ async fn review_instruction(
     commit: &Commit,
     correction: Option<&CorrectionRound>,
     merge_round: Option<&MergeRound>,
+    fixup: Option<&str>,
 ) -> HostResult<String> {
-    let mut instruction = format!(
+    let instruction = format!(
         "Independently review checked commit {}. Use the review receipt to record your verdict.",
         commit.as_str()
     );
+    let mut instruction = with_fixup(task, instruction, fixup).await?;
     if let Some(round) = correction {
         let _ = write!(
             instruction,
@@ -4378,6 +4474,7 @@ async fn checked_delivery(
         &commit,
         workflow.correction.as_ref(),
         workflow.merge_round.as_ref(),
+        workflow.feedback_source.as_deref(),
     )
     .await?;
     let mut correction = workflow.correction;
@@ -4432,6 +4529,7 @@ async fn checked_delivery(
     next.merge_round = workflow.merge_round;
     next.conflict_implementer = workflow.conflict_implementer;
     next.feedback_base = workflow.feedback_base;
+    next.feedback_source = workflow.feedback_source;
     next.interactive = workflow.interactive;
     next.correction = correction;
     next.review = workflow.review;

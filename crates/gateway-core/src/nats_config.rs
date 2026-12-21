@@ -4,13 +4,16 @@
 use std::{
     io::Write,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown},
     path::Path,
+    time::Duration,
 };
 
 use anyhow::Context as _;
+use chrono::{DateTime, Utc};
 use orbit_proto::nats;
 use reqwest::Url;
+use zeroize::Zeroizing;
 
 use crate::{AppState, access::WireGuardNetwork, app, db, nats_auth::Keys, pki};
 
@@ -48,6 +51,7 @@ fn parse_url(value: &str) -> anyhow::Result<Option<Url>> {
 
 pub fn from_env(
     tool: fn(&str, Option<WireGuardNetwork>) -> laravel::Application,
+    offline_tool: fn(&Path, bool) -> laravel::Application,
 ) -> anyhow::Result<String> {
     let keys = Keys::from_seed(&crate::state::nats_seed()?)?;
     let Some(url) = realtime_url()? else {
@@ -67,22 +71,64 @@ pub fn from_env(
         "ORBIT_NATS_WS_PEM must be an absolute path"
     );
 
+    let host = url.host_str().context("missing NATS WebSocket host")?;
+    let now = Utc::now();
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    let app = tool(&db_path, Some(network));
+    let stored_root = read_stored_root_certificate(Path::new(&db_path));
+    if stored_root
+        .as_deref()
+        .is_some_and(|root_cert| existing_pem_valid(root_cert, path, host, now))
+    {
+        return Ok(nats::with_websocket(
+            &keys.authorization(),
+            &listen.to_string(),
+            &pem,
+        ));
+    }
+
+    let has_root = stored_root.is_some();
+    let app = if has_root {
+        offline_tool(Path::new(&db_path), true)
+    } else {
+        tool(&db_path, Some(network))
+    };
     let root = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(app.scope(async || {
+        .block_on(app.scope(async move || {
             app::check_key()?;
-            app::migrate().await?;
+            if !has_root {
+                app::migrate().await?;
+            }
             pki::root()
                 .await
                 .map_err(|error| laravel::Error::msg(error.to_string()))
         }))
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    render(&keys, &root, &url, &listen.to_string(), &pem)
+    render_at(&keys, &root, &url, &listen.to_string(), &pem, now)
 }
 
+fn read_stored_root_certificate(db_path: &Path) -> Option<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    conn.query_row("SELECT certificate FROM fleet_ca WHERE id = 1", [], |row| {
+        row.get(0)
+    })
+    .ok()
+}
+
+fn existing_pem_valid(root_certificate: &str, path: &Path, host: &str, now: DateTime<Utc>) -> bool {
+    let Ok(existing) = std::fs::read_to_string(path).map(Zeroizing::new) else {
+        return false;
+    };
+    pki::server_pem_valid(root_certificate, &existing, host, now)
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
 fn render(
     keys: &Keys,
     root: &pki::Authority,
@@ -90,23 +136,48 @@ fn render(
     listen: &str,
     pem: &str,
 ) -> anyhow::Result<String> {
-    let host = url.host_str().context("missing NATS WebSocket host")?;
-    let (certificate, key) =
-        pki::issue_server(root, host.trim_matches(['[', ']']), chrono::Utc::now())?;
+    render_at(keys, root, url, listen, pem, Utc::now())
+}
 
-    // Both paths in nats.conf point at one PEM so the certificate and key are replaced together.
+fn render_at(
+    keys: &Keys,
+    root: &pki::Authority,
+    url: &Url,
+    listen: &str,
+    pem: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<String> {
+    let host = url.host_str().context("missing NATS WebSocket host")?;
     let path = Path::new(pem);
-    let parent = path
-        .parent()
-        .context("missing NATS WebSocket PEM directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).context("create NATS WebSocket PEM")?;
-    file.write_all(certificate.as_bytes())?;
-    file.write_all(key.as_bytes())?;
-    // A setgid directory can grant nats-server group access when it runs under another user.
-    file.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o640))?;
-    file.as_file().sync_all()?;
-    file.persist(path).context("install NATS WebSocket PEM")?;
+    if !existing_pem_valid(&root.certificate, path, host, now) {
+        let (certificate, key) = pki::issue_server(root, host.trim_matches(['[', ']']), now)?;
+
+        // Both paths in nats.conf point at one PEM so the certificate and key are replaced together.
+        let parent = path
+            .parent()
+            .context("missing NATS WebSocket PEM directory")?;
+        let existing_meta = std::fs::metadata(path).ok();
+        let mut file =
+            tempfile::NamedTempFile::new_in(parent).context("create NATS WebSocket PEM")?;
+        file.write_all(certificate.as_bytes())?;
+        file.write_all(key.as_bytes())?;
+        let mode = existing_meta
+            .as_ref()
+            .map_or(0o640, |meta| meta.mode() & 0o7777);
+        if let Some(meta) = existing_meta {
+            let current = file.as_file().metadata()?;
+            if (current.uid(), current.gid()) != (meta.uid(), meta.gid()) {
+                fchown(file.as_file(), Some(meta.uid()), Some(meta.gid()))
+                    .context("preserve NATS WebSocket PEM owner")?;
+            }
+        }
+        // A setgid directory can grant nats-server group access when it runs under another user.
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.as_file().sync_all()?;
+        file.persist(path).context("install NATS WebSocket PEM")?;
+        std::fs::File::open(parent)?.sync_all()?;
+    }
 
     Ok(nats::with_websocket(&keys.authorization(), listen, pem))
 }

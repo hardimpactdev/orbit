@@ -498,8 +498,11 @@ async fn wake(
     expected: Option<i64>,
     slot: Option<WakeSlotGuard>,
 ) -> HostResult<OperationOutput> {
-    let woken = wake_and_resume(host, task, expected, slot).await;
-    crate::merged::after_hold(task).await?;
+    let mut completion_handled = false;
+    let woken = wake_and_resume(host, task, expected, slot, &mut completion_handled).await;
+    if !completion_handled {
+        crate::merged::after_hold(task).await?;
+    }
     woken
 }
 
@@ -518,6 +521,7 @@ async fn wake_and_resume(
     task: i64,
     expected: Option<i64>,
     slot: Option<WakeSlotGuard>,
+    completion_handled: &mut bool,
 ) -> HostResult<OperationOutput> {
     let instance = store::task_instance(task)
         .await?
@@ -582,6 +586,10 @@ async fn wake_and_resume(
     {
         let failed = woken.is_err();
         let resumed = teardown_resume(host, task, end, lock, woken, output).await;
+        // A completion was either held for unknown work or handed the task lock. Only a cancel
+        // overtaken by a merge or a failure to start the resumed end still needs the merge hook.
+        *completion_handled =
+            matches!(end, lifecycle::End::Complete) && (failed || resumed.is_ok());
         if failed && had_slot {
             // The wake that failed released its node's task slot: a deferred wake may use it now.
             let _ = wake_deferred(host).await;

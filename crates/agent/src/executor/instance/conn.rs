@@ -1048,10 +1048,18 @@ fi
 "#;
 
 fn running_service_exe(project: &str, name: &str) -> Result<Option<String>, String> {
+    running_service_exe_with_limit(project, name, 15)
+}
+
+fn running_service_exe_with_limit(
+    project: &str,
+    name: &str,
+    secs: u64,
+) -> Result<Option<String>, String> {
     let out = exec(
         project,
         name,
-        15,
+        secs,
         &["sh", "-c", READ_SERVICE_EXE_SCRIPT, "sh", UNIT],
     )?;
     let exe = out.trim();
@@ -1223,7 +1231,7 @@ fn probe_active_turns(
         "orchestration:read",
     ];
     let session = issue(
-        &|a| cli_with_exe(s, project, name, id, running_exe, a),
+        &|a| cli_with_exe(s, project, name, id, running_exe, a, None),
         &args,
     )?;
     let outcome = conn_guest::active_turns(at, &session.token);
@@ -1618,7 +1626,7 @@ fn agent_command(
     client: &Local,
     project: &str,
     name: &str,
-    secs: u64,
+    deadline: Instant,
     args: &[&str],
 ) -> Result<Zeroizing<String>, String> {
     let argv: Vec<String> = ["/usr/bin/env", "HOME=/home/agent", "USER=agent"]
@@ -1638,7 +1646,7 @@ fn agent_command(
                 stdin: None,
                 max_output: MAX_ANSWER as usize,
             },
-            Instant::now() + Duration::from_secs(secs),
+            deadline,
         )
         .map_err(|error| format!("conn-server exec: {}", error.code))?;
     let stdout = Zeroizing::new(output.stdout);
@@ -1693,9 +1701,12 @@ fn container_has_runtime_binary(
     project: &str,
     name: &str,
     preferred: &str,
+    deadline: Option<Instant>,
 ) -> bool {
+    let limit = Instant::now() + Duration::from_secs(10);
+    let end = deadline.unwrap_or(limit).min(limit);
     if let Ok(path) = FilePath::new(project, name, preferred)
-        && let Ok(stat) = client.stat_file(path, Instant::now() + Duration::from_secs(10))
+        && let Ok(stat) = client.stat_file(path, end)
     {
         return stat.is_some();
     }
@@ -1708,12 +1719,22 @@ fn resolve_cli_binary_with_exe(
     project: &str,
     name: &str,
     running_exe: Option<&str>,
+    deadline: Option<Instant>,
 ) -> String {
     let runtime_root = roles::runtime::root(s);
     let preferred = runtime_binary(s);
     select_cli_binary(running_exe, &runtime_root, &preferred, || {
-        container_has_runtime_binary(client, project, name, &preferred)
+        container_has_runtime_binary(client, project, name, &preferred, deadline)
     })
+}
+
+// Incus accepts whole-second limits for the service and device lookups.
+fn remaining_secs(deadline: Instant) -> Result<u64, String> {
+    let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+    if secs == 0 {
+        return Err("conn-server lookup: timed out".into());
+    }
+    Ok(secs)
 }
 
 /// Runs the server's CLI on the Instance's own state folder, matching the live daemon's binary
@@ -1724,9 +1745,17 @@ fn cli(
     name: &str,
     id: u64,
     args: &[&str],
+    deadline: Option<Instant>,
 ) -> Result<Zeroizing<String>, String> {
-    let running_exe = running_service_exe(project, name).ok().flatten();
-    cli_with_exe(s, project, name, id, running_exe.as_deref(), args)
+    let secs = deadline
+        .map(remaining_secs)
+        .transpose()?
+        .unwrap_or(15)
+        .min(15);
+    let running_exe = running_service_exe_with_limit(project, name, secs)
+        .ok()
+        .flatten();
+    cli_with_exe(s, project, name, id, running_exe.as_deref(), args, deadline)
 }
 
 fn cli_with_exe(
@@ -1736,14 +1765,19 @@ fn cli_with_exe(
     id: u64,
     running_exe: Option<&str>,
     args: &[&str],
+    deadline: Option<Instant>,
 ) -> Result<Zeroizing<String>, String> {
     let client = Local::default();
-    let binary = resolve_cli_binary_with_exe(&client, s, project, name, running_exe);
+    let binary = resolve_cli_binary_with_exe(&client, s, project, name, running_exe, deadline);
     let state = state_dir(id);
     let mut argv = vec![binary.as_str()];
     argv.extend_from_slice(args);
     argv.extend(["--base-dir", state.as_str()]);
-    agent_command(&client, project, name, 30, &argv)
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+    if Instant::now() >= deadline {
+        return Err("conn-server exec: timed out".into());
+    }
+    agent_command(&client, project, name, deadline, &argv)
 }
 
 /// The container, refused unless it runs: a frozen or stopped Instance serves no session.
@@ -1772,8 +1806,9 @@ pub fn session_issue(ctx: &Context, params: &Value) -> Result<Value, String> {
             p.instance_id
         )
     })?;
+    let id = p.instance_id;
     conn_guest::session_issue(
-        &|args| cli(&ctx.roles, &project, &name, p.instance_id, args),
+        &|args, end| cli(&ctx.roles, &project, &name, id, args, Some(end)),
         &p,
     )
 }
@@ -1787,10 +1822,13 @@ pub fn session_revoke(ctx: &Context, params: &Value) -> Result<Value, String> {
     let Some((project, name)) = running(ctx, p.instance_id)? else {
         return Ok(p.none_held());
     };
+    let id = p.instance_id;
+    let deadline = conn_guest::session_deadline();
     conn_guest::session_revoke(
-        &|args| cli(&ctx.roles, &project, &name, p.instance_id, args),
-        &|| published(&project, &name),
+        &|args, end| cli(&ctx.roles, &project, &name, id, args, Some(end)),
+        &|| published_with_limit(&project, &name, remaining_secs(deadline)?),
         &p,
+        deadline,
     )
 }
 
@@ -1825,7 +1863,7 @@ pub(super) fn refresh_providers_if_needed(
         "--scope",
         "orchestration:read",
     ];
-    let session = issue(&|a| cli(s, project, name, id, a), &args)?;
+    let session = issue(&|a| cli(s, project, name, id, a, None), &args)?;
     let outcome =
         conn_guest::refresh_providers_if_needed(at, &session.token, available_drivers, force);
     if http(at, "POST", "/api/auth/logout", Some(&session.token), None).map(|(s, _)| s) != Ok(200) {
@@ -1851,7 +1889,7 @@ pub(crate) fn relay_session(
     let address = published_address(&read)
         .ok_or("conn.environment_missing: the Instance publishes no Conn Server")?;
     conn_guest::relay_session(
-        &|args| cli(s, project, name, id, args),
+        &|args| cli(s, project, name, id, args, None),
         format!("http://{address}"),
         access,
     )
@@ -1939,7 +1977,12 @@ pub(super) fn ensure_ready(s: &roles::Settings, project: &str, name: &str) -> Re
 
 /// Where the container's proxy device publishes the server on the node.
 fn published(project: &str, name: &str) -> Result<SocketAddrV4, String> {
-    let read = incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    published_with_limit(project, name, 30)
+}
+
+fn published_with_limit(project: &str, name: &str, secs: u64) -> Result<SocketAddrV4, String> {
+    let read = incus::read_with_limit(project, name, secs)?
+        .ok_or_else(|| format!("container {name} not found"))?;
     published_address(&read)
         .ok_or_else(|| format!("conn.environment_missing: {name} publishes no Conn Server"))
 }
@@ -3094,7 +3137,7 @@ mod tests {
             b"HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n",
         );
         assert_eq!(
-            resolve_cli_binary_with_exe(&client, &s, "orbit-instances", "instance-7", None),
+            resolve_cli_binary_with_exe(&client, &s, "orbit-instances", "instance-7", None, None),
             runtime_bin
         );
 
@@ -3106,7 +3149,7 @@ mod tests {
             b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n",
         );
         assert_eq!(
-            resolve_cli_binary_with_exe(&client, &s, "orbit-instances", "instance-7", None),
+            resolve_cli_binary_with_exe(&client, &s, "orbit-instances", "instance-7", None, None),
             LEGACY_BINARY
         );
         fake.assert_file_exchanges_finished();

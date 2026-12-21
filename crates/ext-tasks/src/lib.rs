@@ -3,6 +3,8 @@
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
+//! - Annotation batches: `POST /tasks/annotator-batches` (`task:annotator-batch:create`, HTTP only); see
+//!   [`annotator_batch`].
 //! - Archive: `POST /tasks/{task}/archive` (`task:archive`) deletes an ended task's temporary conversation history and
 //!   keeps its results; see [`archive`].
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
@@ -17,6 +19,7 @@
 //!   history goes with it.
 
 mod annotation;
+mod annotator_batch;
 mod archive;
 /// The migration that creates `task_attention_events`, for the tests of its backfill.
 #[cfg(test)]
@@ -43,9 +46,28 @@ mod check;
 mod conflict;
 mod conversations;
 mod correction;
+/// The migration that makes a correction's approval nullable, for the test that it keeps every round.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_20_990000_nullable_task_correction_approval.rs"]
+mod correction_approval_migration;
 mod deliverable;
+mod dependencies;
 mod evidence;
 mod feedback;
+/// The migration that makes a fix-up's subtask nullable, for the test that it keeps every fix-up.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_20_995000_nullable_task_feedback_fixup_subtask.rs"]
+mod feedback_fixup_migration;
 mod groups;
 mod lifecycle;
 mod merge;
@@ -133,6 +155,12 @@ impl Extension for Tasks {
     fn routes(&self, route: &mut Api<'_>) {
         route.get("task:list", "/tasks", list_route);
         route.post("task:create", "/tasks", create_route);
+        route.post(
+            "task:annotator-batch:create",
+            "/tasks/annotator-batches",
+            annotator_batch_route,
+        );
+        route.http_only("task:annotator-batch:create");
         route.get("task:show", "/tasks/{task}", show_route);
         route.get("task:agent:list", "/tasks/{task}/agents", agents_route);
         route.get("task:history", "/tasks/{task}/history", history_route);
@@ -220,6 +248,9 @@ impl Extension for Tasks {
                 });
                 // A requested Backlog start a restart cut off is reviewed, or promoted when already approved.
                 brief_review::auto::recover().await?;
+                // A blocker that ended while no Gateway listened, or whose release a restart cut off, releases or
+                // flags the tasks that wait for it now; a blocked task holds its start.
+                dependencies::recover(&host).await?;
                 // A task that entered `todo` just before a restart, before its start was queued, queues now.
                 lifecycle::queue_unqueued(&*host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
@@ -470,6 +501,8 @@ impl Extension for Tasks {
                     "The Project still has tasks that have not ended. Cancel or complete them first.",
                 ));
             }
+            // A task of another Project that waits for one of these finds its blocker gone once the deletion commits.
+            dependencies::project_deleting(project).await?;
             // The Project foreign keys cascade the deletion of task history and settings.
             for task in store::project_task_ids(project).await? {
                 tasks::publish(tasks::DELETED, task).await?;
@@ -615,6 +648,23 @@ async fn create_route(
         data(tasks::create(Some(by), &body).await?),
     )
         .into_response())
+}
+
+/// `task:annotator-batch:create` knows its caller: a thread's batch needs its environment access and Gateway access.
+async fn annotator_batch_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, Refusal> {
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    let host: std::sync::Arc<dyn Host> = host.into();
+    let (created, answer) = annotator_batch::create(&host, &caller, &body).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, data(answer)).into_response())
 }
 
 async fn show_route(
@@ -776,11 +826,14 @@ async fn complete_route(
     .await
 }
 
+/// `task:request-changes` checks its caller's Gateway access before it reads a replay or records anything.
 async fn request_changes_route(
+    RequestExtension(caller): RequestExtension<Caller>,
     host: Inject<dyn Host>,
     Path(task): Path<String>,
     body: Bytes,
 ) -> HostResult<Response> {
+    correction::authorize(&*host, &caller).await?;
     let task = tasks::task_id(&json!(task))?;
     correction::request(host.into(), task, correction::Input::parse(&body)?).await
 }
@@ -824,13 +877,67 @@ mod tests {
 
     laravel::db::migrations!(fn test_migrations = "database/test_migrations");
 
-    /// An in-memory database with the extension's tables and the Project columns it reads.
+    fn private_dir() -> tempfile::Builder<'static, 'static> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        builder
+    }
+
+    fn migrated_database() -> Vec<u8> {
+        let dir = private_dir().tempdir().unwrap();
+        let path = dir.path().join("template.db");
+        let app = builder(ConnectionConfig::new("sqlite::memory:").max_connections(1)).create();
+        laravel::testing::__run(app.scope(async || {
+            laravel::db::migrate().await.unwrap();
+            store::sql("VACUUM INTO ?1")
+                .unwrap()
+                .bind(path.to_str().unwrap())
+                .statement()
+                .await
+                .unwrap();
+        }));
+        std::fs::read(path).unwrap()
+    }
+
+    /// Each application owns a writable copy of the Tasks schema and its test Project columns.
     pub(crate) fn app() -> Application {
         app_with(|_| {})
     }
 
-    /// [`app`] with the test's own `services` bound too, such as a Host.
+    /// [`app`] with the test's own services bound too, such as a Host.
     pub(crate) fn app_with(services: fn(&mut laravel::container::Registrar)) -> Application {
+        use laravel::config::database::{SqliteJournalMode, SqliteOptions, SqliteSynchronous};
+
+        // Remove even copies held by a retained application when the test thread exits.
+        thread_local! {
+            static ROOT: tempfile::TempDir = private_dir().tempdir().unwrap();
+        }
+        static TEMPLATE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        // Keep the migration runtime separate from the caller's Tokio runtime.
+        let template =
+            TEMPLATE.get_or_init(|| std::thread::spawn(migrated_database).join().unwrap());
+        let dir = ROOT.with(|root| private_dir().tempdir_in(root).unwrap());
+        let path = dir.path().join("tasks.db");
+        std::fs::write(&path, template).unwrap();
+        let database = ConnectionConfig::sqlite(
+            SqliteOptions::new()
+                .filename(path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal)
+                .busy_timeout(std::time::Duration::from_secs(5)),
+        )
+        .max_connections(1);
+        builder(database)
+            .with_services(move |registrar| {
+                registrar.instance(dir);
+            })
+            .with_services(services)
+            .create()
+    }
+
+    fn builder(database: ConnectionConfig) -> laravel::foundation::ApplicationBuilder {
         let mut migrations = test_migrations();
         migrations.add(Tasks.migrations());
         Application::configure()
@@ -842,17 +949,12 @@ mod tests {
                     laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
                 ),
             ]))
-            .with_config(|config, _| {
-                config
-                    .database
-                    .add_connection("tasks", ConnectionConfig::new("sqlite::memory:"));
+            .with_config(move |config, _| {
+                config.database.add_connection("tasks", database);
                 config.database.default = "tasks".into();
             })
             .with_migrations(migrations)
             .with_services(orbit_extension::testing::register)
-            .with_services(services)
-            .refresh_database()
-            .create()
     }
 
     async fn task(parent: Option<(i64, i64)>) -> i64 {

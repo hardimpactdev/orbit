@@ -157,6 +157,7 @@ pub(crate) fn held(reason: AttentionReason) -> bool {
             | AttentionReason::CheckFailed
             | AttentionReason::NodeOffline
             | AttentionReason::UnsavedWork
+            | AttentionReason::BlockerEnded
     )
 }
 

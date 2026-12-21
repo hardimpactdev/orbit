@@ -310,12 +310,12 @@ impl DevicePanel {
         &mut self,
         annotations: Vec<AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
-        moves: conn_annotations::AnnotationMoves,
         project_ready: bool,
+        moves: conn_annotations::MoveTargets,
         cx: &mut Context<'_, Self>,
     ) {
         self.annotations
-            .sync(annotations, claimers, moves, project_ready);
+            .sync(annotations, claimers, project_ready, moves);
         cx.notify();
     }
 

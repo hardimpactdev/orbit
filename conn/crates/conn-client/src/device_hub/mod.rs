@@ -33,10 +33,10 @@ pub use self::sse::{
     stream_device_event_log, stream_device_foreground,
 };
 pub use self::video::{
-    AvccChunk, AvccConfig, AvccDemuxer, AvccStreamError, ParsedAnnexBAccessUnit, SEMU_FLAG_KEY,
-    SEMU_HEADER_BYTES, SEMU_MAGIC, SemuPacket, annex_b_to_avcc, avcc_stream_url,
-    normalize_avcc_to_4byte_lengths, parse_avcc_record, parse_semu_packet, split_annex_b_nals,
-    stream_avcc_chunks,
+    AvccChunk, AvccConfig, AvccDemuxer, AvccStreamError, HvccConfig, ParsedAnnexBAccessUnit,
+    SEMU_FLAG_KEY, SEMU_HEADER_BYTES, SEMU_MAGIC, SemuPacket, annex_b_to_avcc, avcc_stream_url,
+    normalize_avcc_to_4byte_lengths, parse_avcc_record, parse_hvcc_record, parse_semu_packet,
+    split_annex_b_nals, stream_avcc_chunks,
 };
 
 use crate::ClientError;

@@ -43,10 +43,12 @@ use orbit_gateway_core::macos_signing::{
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
-    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES,
-    ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY, ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY,
-    ORBIT_CEF_VERSION_PLIST_KEY, SIGNING_HOST, Sha256Hex, is_valid_release_version,
-    is_valid_source_commit,
+    ApprovedHelper, COMMANDER_CEF_HOST_BUNDLE_PATH, COMMANDER_FLAT_CEF_HELPERS,
+    COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
+    COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
+    MAX_BINARY_EXTRACTED_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
+    ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, SIGNING_HOST, Sha256Hex,
+    is_valid_release_version, is_valid_source_commit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -114,7 +116,8 @@ const MAX_COMMANDER_INFO_PLIST_BYTES: u64 = 256 * 1024;
 /// Exact `CFBundleName` and `CFBundleDisplayName` required on the unsigned `Commander.app`.
 const COMMANDER_DISPLAY_NAME: &str = "Commander";
 
-/// Exact set of executable files required under `Commander.app/Contents/MacOS/`.
+/// Exact set of executable files required under `Commander.app/Contents/MacOS/` in the legacy
+/// (rollback-compatible) flat-CEF layout.
 const COMMANDER_MACOS_ENTRIES: &[&str] = &[
     "conn-app",
     "conn-browser-panel",
@@ -122,6 +125,23 @@ const COMMANDER_MACOS_ENTRIES: &[&str] = &[
     "conn-cef-renderer",
     "conn-database-helper",
 ];
+
+/// Exact set of executable files required under `Commander.app/Contents/MacOS/` in the nested
+/// CEF host layout.
+const COMMANDER_NESTED_MACOS_ENTRIES: &[&str] =
+    &["conn-app", "conn-browser-panel", "conn-database-helper"];
+
+/// Optional outer `Commander.app/Contents/MacOS/` executable for the lazily started panel service
+/// daemon. Accepted in both the flat and nested layouts, never inside the nested CEF host.
+const COMMANDER_PANEL_SERVICE_ENTRY: &str = "conn-panel-service";
+
+/// Exact set of executable files required under
+/// `Commander.app/Contents/Helpers/Commander CEF Host.app/Contents/MacOS/`.
+const COMMANDER_CEF_HOST_MACOS_ENTRIES: &[&str] =
+    &["conn-cef-helper", "conn-cef-host", "conn-cef-renderer"];
+
+/// Maximum nested `Commander CEF Host.app/Contents/Info.plist` size (64 KiB).
+const MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES: u64 = 64 * 1024;
 
 /// Local ZIP file header magic (`PK\x03\x04`).
 const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
@@ -984,7 +1004,7 @@ fn extract_station_outer_zip(
             "Station manifest is missing non-empty app icon entry {expected_station_icon:?}"
         )));
     }
-    for helper in station_policy.helpers {
+    for helper in station_policy.helper_layouts.iter().copied().flatten() {
         let expected_helper = format!(
             "{}/{}",
             station_policy.bundle_name(),
@@ -1384,7 +1404,12 @@ fn extract_commander_outer_zip(
         ));
     }
 
-    verify_commander_unsigned_zip(&zip_bytes, &version, &candidate.source_commit, expected_cef)?;
+    let helpers = verify_commander_unsigned_zip(
+        &zip_bytes,
+        &version,
+        &candidate.source_commit,
+        expected_cef,
+    )?;
 
     let actual_bytes = zip_bytes.len() as u64;
     let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
@@ -1396,6 +1421,7 @@ fn extract_commander_outer_zip(
         candidate.source_commit.clone(),
         actual_sha.clone(),
         expected_cef.clone(),
+        helpers,
     )?;
 
     Ok(BoundSigningInput {
@@ -1406,12 +1432,74 @@ fn extract_commander_outer_zip(
     })
 }
 
+/// Reads one Commander CEF helper entry fully, bounded, and returns its `(length, SHA-256)`.
+fn digest_commander_helper(
+    entry: &mut zip::read::ZipFile<'_, std::io::Cursor<&[u8]>>,
+    rel: &str,
+) -> Result<(u64, [u8; 32]), SignError> {
+    let declared = entry.size();
+    if declared == 0 || declared > MAX_ARCHIVE_BYTES {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Commander helper {rel:?} size {declared} is out of bounds"
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    let mut limited = entry.take(MAX_ARCHIVE_BYTES.saturating_add(1));
+    loop {
+        let read = limited.read(&mut buf).map_err(|err| {
+            SignError::ArchiveInvalid(format!("read Commander helper {rel:?}: {err}"))
+        })?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_ARCHIVE_BYTES {
+            return Err(SignError::ArchiveInvalid(format!(
+                "Commander helper {rel:?} exceeded size bound"
+            )));
+        }
+        hasher.update(&buf[..read]);
+    }
+    if total != declared {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Commander helper {rel:?} extracted length {total} disagreed with header {declared}"
+        )));
+    }
+    Ok((total, hasher.finalize().into()))
+}
+
+/// Requires the two digests of one `conn-web` helper pair to be present, non-empty, and equal.
+fn require_identical_cef_helpers(
+    helper: Option<(u64, [u8; 32])>,
+    renderer: Option<(u64, [u8; 32])>,
+    location: &str,
+) -> Result<(), SignError> {
+    match (helper, renderer) {
+        (Some((len_a, sha_a)), Some((len_b, sha_b)))
+            if len_a > 0 && len_a == len_b && constant_time_eq(&sha_a, &sha_b) =>
+        {
+            Ok(())
+        }
+        _ => Err(SignError::PolicyViolation(format!(
+            "Commander {location} conn-cef-helper and conn-cef-renderer must be non-empty and byte-identical pre-sign"
+        ))),
+    }
+}
+
+/// Verifies the unsigned Commander ZIP and returns the exact helper layout it carries: the legacy
+/// flat-CEF layout ([`COMMANDER_FLAT_CEF_HELPERS`]) or the nested CEF host layout
+/// ([`COMMANDER_NESTED_CEF_HOST_HELPERS`]), each optionally with a non-empty outer
+/// `Contents/MacOS/conn-panel-service` ([`COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`],
+/// [`COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]). Mixed layouts, an empty panel
+/// service, and a panel service inside the nested CEF host are refused.
 fn verify_commander_unsigned_zip(
     zip_bytes: &[u8],
     expected_version: &str,
     expected_commit: &str,
     expected_cef: &SignedCefRuntimeBinding,
-) -> Result<(), SignError> {
+) -> Result<&'static [ApprovedHelper], SignError> {
     let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
         SignError::ArchiveInvalid(format!("Commander inner archive is not a valid ZIP: {err}"))
     })?;
@@ -1427,6 +1515,10 @@ fn verify_commander_unsigned_zip(
     let macos_prefix = format!("{app_prefix}Contents/MacOS/");
     let info_plist_path = format!("{app_prefix}Contents/Info.plist");
     let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
+    let helpers_prefix = format!("{app_prefix}Contents/Helpers/");
+    let host_prefix = format!("{app_prefix}{COMMANDER_CEF_HOST_BUNDLE_PATH}/");
+    let host_macos_prefix = format!("{host_prefix}Contents/MacOS/");
+    let host_info_plist_path = format!("{host_prefix}Contents/Info.plist");
 
     let mut seen_names = HashSet::with_capacity(inner.len());
     let mut macos_entries = BTreeSet::new();
@@ -1434,6 +1526,12 @@ fn verify_commander_unsigned_zip(
     let mut icon_present = false;
     let mut cef_helper_digest: Option<(u64, [u8; 32])> = None;
     let mut cef_renderer_digest: Option<(u64, [u8; 32])> = None;
+    let mut host_present = false;
+    let mut host_macos_entries = BTreeSet::new();
+    let mut host_info_plist_bytes: Option<Vec<u8>> = None;
+    let mut host_cef_helper_digest: Option<(u64, [u8; 32])> = None;
+    let mut host_cef_renderer_digest: Option<(u64, [u8; 32])> = None;
+    let mut panel_service_present = false;
 
     for index in 0..inner.len() {
         let mut entry = inner.by_index(index).map_err(|err| {
@@ -1495,7 +1593,27 @@ fn verify_commander_unsigned_zip(
                 "unexpected top-level entry {name:?} outside {app_prefix:?} in Commander unsigned ZIP"
             )));
         }
+        if name == host_prefix || name.starts_with(&host_prefix) {
+            host_present = true;
+        } else if name.starts_with(&helpers_prefix) && name != helpers_prefix {
+            return Err(SignError::PolicyViolation(format!(
+                "unexpected Contents/Helpers entry {name:?} outside the nested Commander CEF host bundle"
+            )));
+        }
         if entry.is_dir() {
+            for (prefix, location) in [
+                (&macos_prefix, "Contents/MacOS/"),
+                (&host_macos_prefix, "Commander CEF Host.app Contents/MacOS/"),
+            ] {
+                if name
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rel| !rel.is_empty())
+                {
+                    return Err(SignError::PolicyViolation(format!(
+                        "unexpected directory {name:?} under {location}"
+                    )));
+                }
+            }
             continue;
         }
 
@@ -1506,44 +1624,64 @@ fn verify_commander_unsigned_zip(
                 )));
             }
             macos_entries.insert(rel.to_owned());
-            if rel == "conn-cef-helper" || rel == "conn-cef-renderer" {
-                let declared = entry.size();
-                if declared == 0 || declared > MAX_ARCHIVE_BYTES {
-                    return Err(SignError::ArchiveInvalid(format!(
-                        "Commander helper {rel:?} size {declared} is out of bounds"
-                    )));
+            match rel {
+                "conn-cef-helper" => {
+                    cef_helper_digest = Some(digest_commander_helper(&mut entry, rel)?);
                 }
-                let mut hasher = Sha256::new();
-                let mut buf = [0u8; 64 * 1024];
-                let mut total = 0u64;
-                let mut limited = (&mut entry).take(MAX_ARCHIVE_BYTES.saturating_add(1));
-                loop {
-                    let read = limited.read(&mut buf).map_err(|err| {
-                        SignError::ArchiveInvalid(format!("read Commander helper {rel:?}: {err}"))
-                    })?;
-                    if read == 0 {
-                        break;
-                    }
-                    total = total.saturating_add(read as u64);
-                    if total > MAX_ARCHIVE_BYTES {
-                        return Err(SignError::ArchiveInvalid(format!(
-                            "Commander helper {rel:?} exceeded size bound"
-                        )));
-                    }
-                    hasher.update(&buf[..read]);
+                "conn-cef-renderer" => {
+                    cef_renderer_digest = Some(digest_commander_helper(&mut entry, rel)?);
                 }
-                if total != declared {
-                    return Err(SignError::ArchiveInvalid(format!(
-                        "Commander helper {rel:?} extracted length {total} disagreed with header {declared}"
-                    )));
+                COMMANDER_PANEL_SERVICE_ENTRY => {
+                    // Bounded read proves the optional daemon is non-empty and matches its header.
+                    digest_commander_helper(&mut entry, rel)?;
+                    panel_service_present = true;
                 }
-                let digest: [u8; 32] = hasher.finalize().into();
-                if rel == "conn-cef-helper" {
-                    cef_helper_digest = Some((total, digest));
-                } else {
-                    cef_renderer_digest = Some((total, digest));
-                }
+                _ => {}
             }
+        } else if let Some(rel) = name.strip_prefix(&host_macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Commander CEF Host.app Contents/MacOS/"
+                )));
+            }
+            if rel == COMMANDER_PANEL_SERVICE_ENTRY {
+                return Err(SignError::PolicyViolation(format!(
+                    "{COMMANDER_PANEL_SERVICE_ENTRY} is only permitted in the outer Commander.app Contents/MacOS/, not inside the nested Commander CEF Host.app ({name:?})"
+                )));
+            }
+            host_macos_entries.insert(rel.to_owned());
+            match rel {
+                "conn-cef-helper" => {
+                    host_cef_helper_digest = Some(digest_commander_helper(&mut entry, rel)?);
+                }
+                "conn-cef-renderer" => {
+                    host_cef_renderer_digest = Some(digest_commander_helper(&mut entry, rel)?);
+                }
+                _ => {}
+            }
+        } else if name == host_info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Commander CEF Host.app Info.plist size {declared} must be within 1..={MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!(
+                        "read Commander CEF Host.app Info.plist: {err}"
+                    ))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "Commander CEF Host.app Info.plist extracted length disagreed with ZIP header"
+                        .into(),
+                ));
+            }
+            host_info_plist_bytes = Some(raw);
         } else if name == info_plist_path {
             let declared = entry.size();
             if declared == 0 || declared > MAX_COMMANDER_INFO_PLIST_BYTES {
@@ -1590,24 +1728,60 @@ fn verify_commander_unsigned_zip(
         )));
     }
 
-    let expected_macos: BTreeSet<String> = COMMANDER_MACOS_ENTRIES
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    if macos_entries != expected_macos {
-        return Err(SignError::PolicyViolation(format!(
-            "Commander Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
-        )));
-    }
-    match (cef_helper_digest, cef_renderer_digest) {
-        (Some((len_a, sha_a)), Some((len_b, sha_b)))
-            if len_a > 0 && len_a == len_b && constant_time_eq(&sha_a, &sha_b) => {}
-        _ => {
+    let as_set =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| (*s).to_owned()).collect() };
+    // The optional panel service joins the outer `Contents/MacOS/` set of either layout.
+    let outer_set = |names: &[&str]| -> BTreeSet<String> {
+        let mut set = as_set(names);
+        if panel_service_present {
+            set.insert(COMMANDER_PANEL_SERVICE_ENTRY.to_owned());
+        }
+        set
+    };
+    let helpers = if host_present {
+        if macos_entries.contains("conn-cef-helper") || macos_entries.contains("conn-cef-renderer")
+        {
             return Err(SignError::PolicyViolation(
-                "Commander conn-cef-helper and conn-cef-renderer must be non-empty and byte-identical pre-sign".into(),
+                "Commander unsigned ZIP mixes flat Contents/MacOS CEF helpers with the nested Commander CEF Host.app".into(),
             ));
         }
-    }
+        let expected_macos = outer_set(COMMANDER_NESTED_MACOS_ENTRIES);
+        if macos_entries != expected_macos {
+            return Err(SignError::PolicyViolation(format!(
+                "Commander Contents/MacOS entries {macos_entries:?} did not match exact approved nested CEF host layout set {expected_macos:?}"
+            )));
+        }
+        let expected_host = as_set(COMMANDER_CEF_HOST_MACOS_ENTRIES);
+        if host_macos_entries != expected_host {
+            return Err(SignError::PolicyViolation(format!(
+                "Commander CEF Host.app Contents/MacOS entries {host_macos_entries:?} did not match exact approved set {expected_host:?}"
+            )));
+        }
+        require_identical_cef_helpers(
+            host_cef_helper_digest,
+            host_cef_renderer_digest,
+            "CEF Host.app",
+        )?;
+        verify_commander_cef_host_info_plist(host_info_plist_bytes.as_deref())?;
+        if panel_service_present {
+            COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
+        } else {
+            COMMANDER_NESTED_CEF_HOST_HELPERS
+        }
+    } else {
+        let expected_macos = outer_set(COMMANDER_MACOS_ENTRIES);
+        if macos_entries != expected_macos {
+            return Err(SignError::PolicyViolation(format!(
+                "Commander Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
+            )));
+        }
+        require_identical_cef_helpers(cef_helper_digest, cef_renderer_digest, "flat")?;
+        if panel_service_present {
+            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS
+        } else {
+            COMMANDER_FLAT_CEF_HELPERS
+        }
+    };
 
     let Some(plist_raw) = info_plist_bytes else {
         return Err(SignError::ArchiveInvalid(format!(
@@ -1708,6 +1882,44 @@ fn verify_commander_unsigned_zip(
             "Commander Info.plist OrbitCefArchiveBytes ({plist_bytes}) disagreed with Hub verified published Chromium runtime ({})",
             expected_cef.archive_bytes
         )));
+    }
+    Ok(helpers)
+}
+
+/// Verifies the nested `Commander CEF Host.app/Contents/Info.plist` names the approved host
+/// identity (`com.nckrtl.conn.cef-host`, executable `conn-cef-host`, package type `APPL`).
+fn verify_commander_cef_host_info_plist(raw: Option<&[u8]>) -> Result<(), SignError> {
+    let Some(raw) = raw else {
+        return Err(SignError::PolicyViolation(
+            "Commander CEF Host.app is missing Contents/Info.plist".into(),
+        ));
+    };
+    let xml = std::str::from_utf8(raw).map_err(|_| {
+        SignError::PolicyViolation(
+            "Commander CEF Host.app Info.plist is not valid UTF-8 XML".into(),
+        )
+    })?;
+    let plist = parse_top_level_plist_values(xml)?;
+    let host = ApprovedHelper::ConnCefHost;
+    let executable = host.relative_path().rsplit('/').next().unwrap_or_default();
+    for (key, want) in [
+        ("CFBundleIdentifier", host.identifier()),
+        ("CFBundleExecutable", executable),
+        ("CFBundlePackageType", "APPL"),
+    ] {
+        match plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => {}
+            Some(actual) => {
+                return Err(SignError::PolicyViolation(format!(
+                    "Commander CEF Host.app Info.plist {key} ({actual:?}) does not match expected {want:?}"
+                )));
+            }
+            None => {
+                return Err(SignError::PolicyViolation(format!(
+                    "Commander CEF Host.app Info.plist is missing required string key {key}"
+                )));
+            }
+        }
     }
     Ok(())
 }

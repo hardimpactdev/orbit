@@ -1,0 +1,3873 @@
+//! One bounded `conn-cef-host --backend cef --test-hooks` session in disposable socket and
+//! profile directories, a local HTTP server on two sites (`127.0.0.1` and `localhost`, so a
+//! navigation between them swaps renderer processes), and the scenarios run in order through
+//! one [`HostProxy`]. The host watches AppKit for its whole life; the last scenario proves it never
+//! created or showed a native window, through every dialog, picker, download, right-click menu
+//! and offscreen DevTools companion before it. The DevTools scenarios also prove the host never
+//! listens on a TCP debugging port.
+//!
+//! The server logs every request it receives (`Host` and target), so the panel isolation
+//! scenario can prove a refused request never left Chromium.
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "the scenarios panic as assertions"
+)]
+
+use conn_web::ipc::PeerRequirement;
+use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
+use conn_web_proto::{
+    ClientToHost, ContextMenuEntry, ContextMenuReply, ContextMenuRequest, Cursor, DialogKind,
+    DialogRequest, DocumentId, ExecuteJs, Hello, HiddenMode, HostToClient, INSPECT_COMMAND_ID,
+    InputEvent, JsOutcome, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, Modifiers, MouseButton,
+    NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PanelNetworkPolicy, PickerMode, PickerRequest,
+    PointerPhase, PopupPolicy, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate,
+    ScriptWorld,
+};
+use conn_web_proto::{
+    CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
+};
+use serde_json::{Value, json};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+const REQUIRE_ENV: &str = "CONN_REQUIRE_CEF_HOST_LIVE";
+const ARCHIVE: &str = "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
+const CHANNEL: &str = "dev";
+/// How long the host may take to start Chromium.
+const START_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long one page event may take.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
+/// `ExecuteJs` timeout.
+const JS_TIMEOUT_MS: u32 = 10_000;
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 400;
+const TOKEN_PLACEHOLDER: &str = "__CONN_TOKEN__";
+/// What `/download` serves.
+const DOWNLOAD_BODY: &str = "conn-live-download-body";
+
+type Scenario = fn(&mut Session);
+
+const SCENARIOS: &[(&str, Scenario)] = &[
+    (
+        "real_js_runs_and_bgra_frames_change",
+        real_js_runs_and_bgra_frames_change,
+    ),
+    (
+        "heap_and_dom_survive_reattach_and_secrets_wipe_on_navigation",
+        heap_and_dom_survive_reattach_and_secrets_wipe_on_navigation,
+    ),
+    (
+        "document_start_runs_before_the_first_inline_script",
+        document_start_runs_before_the_first_inline_script,
+    ),
+    (
+        "isolated_and_main_worlds_cannot_see_each_other",
+        isolated_and_main_worlds_cannot_see_each_other,
+    ),
+    (
+        "a_paused_script_never_reaches_a_replacement_document",
+        a_paused_script_never_reaches_a_replacement_document,
+    ),
+    (
+        "a_crashed_or_hung_renderer_fails_closed",
+        a_crashed_or_hung_renderer_fails_closed,
+    ),
+    (
+        "js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled",
+        js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled,
+    ),
+    (
+        "file_pickers_route_to_the_controller",
+        file_pickers_route_to_the_controller,
+    ),
+    (
+        "downloads_save_where_the_controller_says_or_nowhere",
+        downloads_save_where_the_controller_says_or_nowhere,
+    ),
+    (
+        "devtools_opens_offscreen_and_bridges_real_frontend_cdp",
+        devtools_opens_offscreen_and_bridges_real_frontend_cdp,
+    ),
+    (
+        "right_click_inspect_reveals_the_node_under_a_scrolled_point",
+        right_click_inspect_reveals_the_node_under_a_scrolled_point,
+    ),
+    (
+        "automation_and_the_frontend_share_the_session_without_cross_talk",
+        automation_and_the_frontend_share_the_session_without_cross_talk,
+    ),
+    (
+        "devtools_and_menus_follow_the_controller_lifecycle",
+        devtools_and_menus_follow_the_controller_lifecycle,
+    ),
+    (
+        "closing_devtools_never_leaves_the_page_paused_or_inspecting",
+        closing_devtools_never_leaves_the_page_paused_or_inspecting,
+    ),
+    (
+        "devtools_opens_no_debugging_port",
+        devtools_opens_no_debugging_port,
+    ),
+    (
+        "panel_isolation_holds_every_request_kind",
+        panel_isolation_holds_every_request_kind,
+    ),
+    (
+        "toolbar_responses_carry_headers_and_absent_ones_clear",
+        toolbar_responses_carry_headers_and_absent_ones_clear,
+    ),
+    (
+        "hidden_modes_switch_in_place_and_restore_the_frame_rate",
+        hidden_modes_switch_in_place_and_restore_the_frame_rate,
+    ),
+    (
+        "a_navigation_origin_holds_the_main_frame",
+        a_navigation_origin_holds_the_main_frame,
+    ),
+    (
+        "cursors_are_reported_and_seeded_on_reconnect",
+        cursors_are_reported_and_seeded_on_reconnect,
+    ),
+    (
+        "load_events_report_starts_ends_and_failures",
+        load_events_report_starts_ends_and_failures,
+    ),
+    (
+        "history_goes_back_forward_and_reloads",
+        history_goes_back_forward_and_reloads,
+    ),
+    (
+        "a_document_blob_is_recovered_on_reattach_and_cleared_by_a_commit",
+        a_document_blob_is_recovered_on_reattach_and_cleared_by_a_commit,
+    ),
+    (
+        "a_credential_lock_seals_the_document_and_refuses_exposure",
+        a_credential_lock_seals_the_document_and_refuses_exposure,
+    ),
+    (
+        "credential_fills_release_only_before_exposure_and_never_overlap",
+        credential_fills_release_only_before_exposure_and_never_overlap,
+    ),
+    (
+        "credential_fills_find_their_field_and_the_lock_follows_the_document",
+        credential_fills_find_their_field_and_the_lock_follows_the_document,
+    ),
+    // Last: it covers every scenario before it.
+    (
+        "no_native_window_was_created_or_shown",
+        no_native_window_was_created_or_shown,
+    ),
+];
+
+pub(crate) fn main() {
+    let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
+    let installed = conn_web::WebRuntime::global().is_installed();
+    if !installed {
+        if required {
+            println!("live_cef: {REQUIRE_ENV}=1 but the pinned CEF runtime is not installed");
+            std::process::exit(1);
+        }
+        println!("live_cef: skipped (the pinned CEF runtime is not installed)");
+        println!(
+            "\ntest result: ok. 0 passed; 0 failed; {} skipped",
+            SCENARIOS.len()
+        );
+        return;
+    }
+    let filter = std::env::args()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .unwrap_or_default();
+    let selected: Vec<&(&str, Scenario)> = SCENARIOS
+        .iter()
+        .filter(|(name, _)| name.contains(filter.as_str()))
+        .collect();
+    if required && selected.len() != SCENARIOS.len() {
+        println!("live_cef: {REQUIRE_ENV}=1 runs every scenario; a filter would skip some");
+        std::process::exit(1);
+    }
+
+    let started = Instant::now();
+    let mut session = match std::panic::catch_unwind(Session::start) {
+        Ok(session) => session,
+        Err(_) => {
+            println!("live_cef: the host session did not start");
+            std::process::exit(1);
+        }
+    };
+    println!("live_cef: host up in {:.2?}", started.elapsed());
+
+    let mut failed = Vec::new();
+    for (name, scenario) in &selected {
+        let started = Instant::now();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scenario(&mut session)));
+        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
+        println!("test {name} ... {verdict} ({:.2?})", started.elapsed());
+        if outcome.is_err() {
+            failed.push(*name);
+        }
+    }
+    let shutdown = session.shutdown();
+    println!(
+        "\ntest result: {}. {} passed; {} failed",
+        if failed.is_empty() && shutdown {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        selected.len() - failed.len(),
+        failed.len()
+    );
+    if !shutdown {
+        println!("live_cef: the host did not shut down cleanly");
+    }
+    if !failed.is_empty() || !shutdown {
+        println!("failures: {failed:?}");
+        std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------------------------
+
+struct Session {
+    daemon: Child,
+    dir: PathBuf,
+    proxy: HostProxy,
+    /// `http://127.0.0.1:<port>`.
+    site_a: String,
+    /// `http://localhost:<port>`: another site, so another renderer process.
+    site_b: String,
+    /// `http://127.0.0.1:<other port>`: a panel's bridge.
+    bridge: String,
+    next_request: u64,
+    root_dir: tempfile::TempDir,
+}
+
+impl Session {
+    fn start() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("ns");
+        let profile = root.path().join("profile");
+        let port = serve_http();
+        let bridge_port = serve_http();
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_conn-cef-host"))
+            .args([
+                "--backend",
+                "cef",
+                "--test-hooks",
+                "--cef-archive-sha256",
+                ARCHIVE,
+                "--channel",
+                CHANNEL,
+                "--frame-interval-ms",
+                "16",
+                "--socket-dir",
+            ])
+            .arg(&dir)
+            .arg("--profile-dir")
+            .arg(&profile)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn conn-cef-host");
+        let stdout = daemon.stdout.take().expect("daemon stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        let line = match rx.recv_timeout(START_TIMEOUT) {
+            Ok(line) => line,
+            Err(_) => {
+                let _ = daemon.kill();
+                panic!("conn-cef-host did not print READY in {START_TIMEOUT:?}");
+            }
+        };
+        if !line.starts_with("READY ") {
+            let _ = daemon.kill();
+            panic!("conn-cef-host did not start: {line:?}");
+        }
+        let proxy = connect(&dir);
+        Self {
+            daemon,
+            dir,
+            proxy,
+            site_a: format!("http://127.0.0.1:{port}"),
+            site_b: format!("http://localhost:{port}"),
+            bridge: format!("http://127.0.0.1:{bridge_port}"),
+            next_request: 1 << 40,
+            root_dir: root,
+        }
+    }
+
+    /// The session's disposable root: sockets, profile and test files.
+    fn root(&self) -> PathBuf {
+        self.root_dir.path().to_path_buf()
+    }
+
+    fn request_id(&mut self) -> RequestId {
+        self.next_request += 1;
+        RequestId(self.next_request)
+    }
+
+    /// Creates a page on `url` and waits for its document.
+    fn create(&self, url: &str) -> (PageHandle, DocumentId) {
+        self.create_with(url, ProfileSelector::Shared, PagePolicy::default())
+    }
+
+    /// Creates a page on `url` in `profile` under `policy` and waits for its document.
+    fn create_with(
+        &self,
+        url: &str,
+        profile: ProfileSelector,
+        policy: PagePolicy,
+    ) -> (PageHandle, DocumentId) {
+        let page = self
+            .proxy
+            .create_page(PageRequest {
+                url: url.to_owned(),
+                profile,
+                policy,
+                width: WIDTH,
+                height: HEIGHT,
+                scale_milli: 1000,
+            })
+            .expect("create page");
+        let document = self.committed(page.id(), url);
+        (page, document)
+    }
+
+    /// Navigates and waits for the new document.
+    fn navigate(&self, page: &PageHandle, url: &str) -> DocumentId {
+        page.navigate(url).expect("navigate");
+        self.committed(page.id(), url)
+    }
+
+    /// Waits for `page`'s document at `url` to commit.
+    fn committed(&self, page: PageId, url: &str) -> DocumentId {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::DocumentCommitted(commit) if commit.page == page && commit.url == url => {
+                Some(commit.document)
+            }
+            _ => None,
+        })
+    }
+
+    /// Waits for `page`'s next dialog.
+    fn dialog(&self, page: PageId) -> DialogRequest {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Dialog(dialog) if dialog.page == page => Some(dialog.clone()),
+            _ => None,
+        })
+    }
+
+    /// Waits for `page`'s next picker.
+    fn picker(&self, page: PageId) -> PickerRequest {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Picker(picker) if picker.page == page => Some(picker.clone()),
+            _ => None,
+        })
+    }
+
+    /// Waits for a `StaleReply` refusal.
+    fn stale_reply(&self) {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Rejected {
+                reason: RejectReason::StaleReply,
+                ..
+            } => Some(()),
+            _ => None,
+        });
+    }
+
+    /// Waits for `parent`'s DevTools companion to be announced; returns it.
+    fn devtools_attached(&self, parent: PageId) -> PageId {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::DevToolsAttached {
+                parent: p,
+                snapshot,
+                ..
+            } if *p == parent => Some(snapshot.page),
+            _ => None,
+        })
+    }
+
+    /// Waits for `page`'s next right-click menu.
+    fn menu(&self, page: PageId) -> ContextMenuRequest {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::ContextMenu(menu) if menu.page == page => Some(menu.clone()),
+            _ => None,
+        })
+    }
+
+    fn shutdown(mut self) -> bool {
+        let _ = self.proxy.shutdown_host();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.daemon.try_wait() {
+                return status.success() && !self.dir.join(conn_web::ipc::SOCKET_FILE).exists();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        false
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.daemon.try_wait().ok().flatten().is_none() {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+}
+
+fn connect(dir: &Path) -> HostProxy {
+    HostProxy::connect(
+        dir,
+        &PeerRequirement::SameUser,
+        &Hello::new(ARCHIVE, CHANNEL),
+    )
+    .expect("connect to the host")
+}
+
+/// The next event `pick` accepts, skipping the rest; panics after [`EVENT_TIMEOUT`].
+fn wait_event<T>(proxy: &HostProxy, mut pick: impl FnMut(&HostToClient) -> Option<T>) -> T {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match proxy.next_event(left) {
+            Ok(event) => {
+                if let Some(found) = pick(&event) {
+                    return found;
+                }
+            }
+            Err(ProxyError::Timeout) => panic!("no matching host event in {EVENT_TIMEOUT:?}"),
+            Err(err) => panic!("host connection failed: {err}"),
+        }
+    }
+}
+
+fn js(
+    page: &PageHandle,
+    document: DocumentId,
+    origin: &str,
+    world: &ScriptWorld,
+    source: &str,
+) -> JsOutcome {
+    page.execute_js(document, origin, world.clone(), source, JS_TIMEOUT_MS)
+        .expect("execute_js")
+}
+
+/// Runs `source` and parses its completion value.
+fn value(
+    page: &PageHandle,
+    document: DocumentId,
+    origin: &str,
+    world: &ScriptWorld,
+    source: &str,
+) -> Value {
+    match js(page, document, origin, world, source) {
+        JsOutcome::Value { json } => serde_json::from_str(&json).expect("JSON value"),
+        other => panic!("{source:?} gave {other:?}"),
+    }
+}
+
+fn main_world() -> ScriptWorld {
+    ScriptWorld::Main
+}
+
+fn isolated(name: &str) -> ScriptWorld {
+    ScriptWorld::Isolated {
+        name: name.to_owned(),
+    }
+}
+
+fn hook(page: &PageHandle, method: &str) -> Value {
+    match page.cdp(method, json!({})).expect("hook") {
+        conn_web_proto::CdpOutcome::Ok { result } => result,
+        other => panic!("{method}: {other:?}"),
+    }
+}
+
+/// The BGRA pixel at the frame's centre, waiting until `want` accepts one.
+fn wait_pixel(page: &mut PageHandle, want: impl Fn([u8; 4]) -> bool) -> (u64, [u8; 4]) {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Some(frame) = page.read_frame() {
+            let g = frame.geometry;
+            let at = (g.height as usize / 2) * g.stride as usize + (g.width as usize / 2) * 4;
+            let px: [u8; 4] = frame.bgra[at..at + 4].try_into().expect("pixel");
+            if want(px) {
+                return (frame.frame_no, px);
+            }
+            last = Some(px);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no frame with the wanted centre pixel; last {last:?}");
+}
+
+/// Clicks the view at (`x`, `y`): a trusted user gesture.
+fn click(page: &mut PageHandle, x: f32, y: f32) {
+    let modifiers = Modifiers::default();
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    page.input(InputEvent::Pointer {
+        phase: PointerPhase::Move,
+        x,
+        y,
+        modifiers,
+    })
+    .expect("move");
+    for down in [true, false] {
+        page.input(InputEvent::Button {
+            button: MouseButton::Left,
+            down,
+            clicks: 1,
+            x,
+            y,
+            modifiers,
+        })
+        .expect("click");
+    }
+}
+
+/// Polls `source` until its value is `want`.
+fn wait_value(page: &PageHandle, document: DocumentId, origin: &str, source: &str, want: &Value) {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let got = value(page, document, origin, &main_world(), source);
+        if &got == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{source:?} stayed {got}, never {want}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A file under `dir` (at most `depth` levels down) whose name contains `name`.
+fn find_named(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().contains(name) {
+            return Some(path);
+        }
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir
+            && depth > 0
+            && let Some(found) = find_named(&path, name, depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// What the host's native window observer saw since the host started.
+fn native_windows(page: &PageHandle) -> Value {
+    hook(page, "ConnHost.nativeWindows")
+}
+
+fn assert_no_native_windows(page: &PageHandle, label: &str) {
+    let seen = native_windows(page);
+    assert_eq!(
+        seen["total"],
+        json!(0),
+        "{label}: the host created or showed native windows: {seen}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The local web server
+// ---------------------------------------------------------------------------------------------
+
+/// Every request the server received: `<Host header> <target>`.
+static SERVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether the server received a request whose `Host` starts with `host` and whose target
+/// contains `needle`.
+fn served(host: &str, needle: &str) -> bool {
+    SERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|line| {
+            line.split_once(' ')
+                .is_some_and(|(h, target)| h.starts_with(host) && target.contains(needle))
+        })
+}
+
+/// Any request whose target contains `needle`, on any host.
+fn served_anywhere(needle: &str) -> bool {
+    served("", needle)
+}
+
+/// Waits until the server received `needle` from `host`.
+fn wait_served(host: &str, needle: &str) {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while !served(host, needle) {
+        assert!(Instant::now() < deadline, "{host} never requested {needle}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Serves the test pages on an ephemeral port of both loopback names; returns the port.
+fn serve_http() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || respond(stream));
+        }
+    });
+    port
+}
+
+fn respond(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+        match stream.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let path = head
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_owned();
+    let query = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|target| target.split_once('?'))
+        .map_or("", |(_, query)| query)
+        .to_owned();
+    let host = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("host")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_default();
+    let target = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+    SERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(format!("{host} {target}"));
+    if path == "/redirect" {
+        // `to=<url>`, unencoded: the rest of the query.
+        let to = query.strip_prefix("to=").unwrap_or("/plain");
+        let _ = write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nCache-Control: no-store\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    if path == "/toolbar" {
+        let body = "<!doctype html><title>toolbar</title><body>toolbar</body>";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+             x-toolbar: {{\"full\":\"{query}\"}}\r\nx-toolbar-summary: summary-{query}\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return;
+    }
+    if path == "/slow" {
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    if path.starts_with("/cred/") {
+        respond_credential(stream, &path, &head, &host);
+        return;
+    }
+    if path == "/download" {
+        // An attachment named by the query (`name=<file>`).
+        let name = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("name="))
+            .unwrap_or("download.bin");
+        let body = DOWNLOAD_BODY;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return;
+    }
+    let (status, body) = match path.as_str() {
+        "/cursor" => (
+            "200 OK",
+            "<!doctype html><html><head><title>cursor</title></head>\
+             <body style=\"margin:0;height:100vh;cursor:pointer\">cursor</body></html>",
+        ),
+        "/plain" | "/slow" => (
+            "200 OK",
+            "<!doctype html><html><head><title>plain</title></head>\
+             <body style=\"margin:0;background:rgb(255,255,255)\">\
+             <script>window.__pageScriptsRan = true;</script><p>plain</p></body></html>",
+        ),
+        "/order" => (
+            "200 OK",
+            "<!doctype html><html><head><title>order</title><script>\
+             window.__firstSaw = window.__connSetup ? window.__connSetup.token : null;\
+             window.__order = (window.__order || []).concat([\"inline\"]);\
+             </script></head><body>order</body></html>",
+        ),
+        "/dialogs" => (
+            "200 OK",
+            "<!doctype html><html><head><title>dialogs</title><script>\
+             window.__log = [];\
+             window.addEventListener('beforeunload', (e) => {\
+               if (window.__guard) { e.preventDefault(); e.returnValue = 'stay'; }\
+             });\
+             </script></head><body style=\"margin:0;height:100vh\">dialogs</body></html>",
+        ),
+        "/inspect" => (
+            "200 OK",
+            "<!doctype html><html><head><title>inspect-fixture</title></head>\
+             <body style=\"margin:0\">\
+             <div id=\"spacer\" style=\"height:1500px;background:rgb(255,255,255)\">top</div>\
+             <div id=\"deep-target\" style=\"height:300px;background:rgb(0,128,0)\">deep</div>\
+             <div id=\"after\" style=\"height:1500px\">after</div></body></html>",
+        ),
+        "/picker" => (
+            "200 OK",
+            "<!doctype html><html><head><title>picker</title></head><body style=\"margin:0\">\
+             <input id=\"f\" type=\"file\" accept=\".txt,image/png\" \
+             style=\"position:fixed;left:0;top:0;width:100vw;height:100vh;opacity:0.01\">\
+             <script>window.__events = [];\
+             f.addEventListener('change', () => __events.push('change:' + \
+               [...f.files].map((x) => x.name + '/' + x.size).join(',')));\
+             f.addEventListener('cancel', () => __events.push('cancel'));</script>\
+             </body></html>",
+        ),
+        _ => ("404 Not Found", "<!doctype html><title>missing</title>"),
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// The synthetic login fixture. `/cred/login` builds its form from its query:
+///
+/// - always a `#user` (`autocomplete=username`) and, unless `shadow`, a `#pw`
+///   (`current-password`) in `<form id=f method=post action=/cred/submit>` with a submit button;
+/// - `shadow`: `#pw` lives in an open shadow root instead; `two`: a second, focused `#pw2`
+///   (`new-password`); `otp`: an `#otp` text input (`one-time-code`);
+/// - `mutate=type` / `mutate=detach`: `#pw`'s focus handler turns it into a text input / removes
+///   it (kept as `window.__gone`);
+/// - `alert`: a credential change alerts the value; `debug`: a timer ticks every 30 ms;
+///   `spa`: a credential change pushes a history entry; `hang=<ms>`: the page hangs after `ms`.
+///
+/// Every input records its `input` and `change` events in `window.__events`, logs the value to
+/// the console, and keeps what it saw in `sessionStorage.cred` (the value, the fill mark, the
+/// lock flag), so a later same-origin document can read it.
+/// `/cred/sandboxed` is the login page under `Content-Security-Policy: sandbox`: an opaque
+/// security origin at an `http` URL. `/cred/submit` takes the form's POST.
+const CREDENTIAL_PAGE: &str = r#"<!doctype html><html><head><title>login</title></head>
+<body style="margin:0"><form id="f" method="post" action="/cred/submit"></form><script>
+const q = new URLSearchParams(location.search);
+const form = document.getElementById('f');
+window.__events = [];
+const add = (id, type, hint, parent) => {
+  const input = document.createElement('input');
+  input.id = id; input.name = id; input.type = type; input.autocomplete = hint;
+  input.style.cssText = 'display:block;width:240px;height:24px;margin:4px';
+  const record = (e) => {
+    window.__events.push(e.type + ':' + id + ':' + (e.inputType || ''));
+    console.log('console-saw:' + input.value);
+    if (id === 'user') { return; }
+    const d = Object.getOwnPropertyDescriptor(window, '__t3codeCredentialLocked');
+    sessionStorage.setItem('cred', JSON.stringify({
+      id, value: input.value, mark: input[Symbol.for('t3code.credentialFilled')] === true,
+      locked: !!d && d.value === true && d.writable === false && d.configurable === false,
+      events: window.__events.slice(),
+    }));
+    if (e.type === 'change' && q.has('alert')) { setTimeout(() => alert('alert-saw:' + input.value), 50); }
+    if (e.type === 'change' && q.has('spa')) { setTimeout(() => history.pushState({}, '', '/cred/login?spa=done'), 50); }
+  };
+  input.addEventListener('input', record);
+  input.addEventListener('change', record);
+  (parent || form).appendChild(input);
+  return input;
+};
+add('user', 'text', 'username');
+let pw = null;
+if (q.has('shadow')) {
+  const holder = document.createElement('div');
+  form.appendChild(holder);
+  pw = add('pw', 'password', 'current-password', holder.attachShadow({ mode: 'open' }));
+} else {
+  pw = add('pw', 'password', 'current-password');
+}
+if (q.has('two')) { add('pw2', 'password', 'new-password').focus(); }
+if (q.has('otp')) { add('otp', 'text', 'one-time-code'); }
+if (q.get('mutate') === 'type') { pw.addEventListener('focus', () => { pw.type = 'text'; }); }
+if (q.get('mutate') === 'detach') { pw.addEventListener('focus', () => { window.__gone = pw; pw.remove(); }); }
+if (q.has('debug')) { setInterval(() => { window.__tick = (window.__tick || 0) + 1; }, 30); }
+if (q.has('hang')) { setTimeout(() => { for (;;) {} }, Number(q.get('hang'))); }
+const submit = document.createElement('button');
+submit.type = 'submit'; submit.textContent = 'Sign in';
+form.appendChild(submit);
+</script></body></html>"#;
+
+fn respond_credential(mut stream: TcpStream, path: &str, head: &str, host: &str) {
+    let mut extra = String::new();
+    let body = match path {
+        "/cred/login" => CREDENTIAL_PAGE.to_owned(),
+        "/cred/sandboxed" => {
+            extra.push_str("Content-Security-Policy: sandbox allow-scripts allow-forms\r\n");
+            CREDENTIAL_PAGE.to_owned()
+        }
+        "/cred/submit" => {
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0)
+                .min(64 * 1024);
+            let mut posted = vec![0u8; length];
+            let _ = stream.read_exact(&mut posted);
+            SERVED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!(
+                    "{host} /cred/submit#posted-{}",
+                    String::from_utf8_lossy(&posted).contains("pw=")
+                ));
+            "<!doctype html><title>welcome</title><body>welcome</body>".to_owned()
+        }
+        _ => "<!doctype html><title>check</title><body>check</body>".to_owned(),
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra}\
+         Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------------------------
+
+/// (1) Real JavaScript runs in the page, and its paint reaches the shared-memory ring as
+/// changing BGRA frames.
+fn real_js_runs_and_bgra_frames_change(session: &mut Session) {
+    let url = format!("{}/plain?frames", session.site_a);
+    let (mut page, document) = session.create(&url);
+    let origin = session.site_a.clone();
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "6 * 7"),
+        json!(42),
+        "real JavaScript computes in the page"
+    );
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "[window.__pageScriptsRan, location.href]"
+        ),
+        json!([true, url]),
+        "the page's own scripts ran at its URL"
+    );
+    let red = |px: [u8; 4]| px[2] > 200 && px[1] < 50 && px[0] < 50;
+    let blue = |px: [u8; 4]| px[0] > 200 && px[1] < 50 && px[2] < 50;
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "document.body.style.background = 'rgb(255,0,0)'; 1",
+    );
+    let (red_no, _) = wait_pixel(&mut page, red);
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "document.body.style.background = 'rgb(0,0,255)'; 1",
+    );
+    let (blue_no, _) = wait_pixel(&mut page, blue);
+    assert!(blue_no > red_no, "frames advance: {red_no} then {blue_no}");
+    page.close().expect("close");
+}
+
+/// (2) The page's JS heap and DOM outlive its client (detach, disconnect, a new connection
+/// attaches); its blob and tokens are wiped when the next document commits.
+fn heap_and_dom_survive_reattach_and_secrets_wipe_on_navigation(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let url = format!("{origin}/plain?survive");
+    let (page, document) = session.create(&url);
+    let id = page.id();
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "window.__kept = { n: 41 }; document.body.dataset.kept = 'yes'; 1",
+    );
+    page.set_document_blob(
+        document,
+        &origin,
+        OpaqueBlob(b"bridge-credentials".to_vec()),
+    )
+    .expect("blob");
+    assert_eq!(
+        hook(&page, "ConnHost.state")["blob"],
+        json!(18),
+        "the host holds the blob's length only"
+    );
+
+    // Detach, drop the whole connection, and come back on a new one.
+    drop(page);
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    drop(old);
+    let page = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("reattach");
+    assert_eq!(
+        page.snapshot().and_then(|s| s.document),
+        Some(document),
+        "the reattached page keeps its document"
+    );
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "[window.__kept.n + 1, document.body.dataset.kept]"
+        ),
+        json!([42, "yes"]),
+        "heap and DOM survive detach and reconnect"
+    );
+
+    // A template gives each new document a fresh token.
+    let template = ScriptTokenTemplate {
+        id: "bridge".into(),
+        source: format!("window.__connToken = {TOKEN_PLACEHOLDER};"),
+        placeholder: TOKEN_PLACEHOLDER.into(),
+        world: ScriptWorld::Main,
+        origins: vec![origin.clone()],
+        all_frames: false,
+    };
+    page.send_with_epoch(|page, epoch| ClientToHost::RegisterScriptTemplate {
+        page,
+        epoch,
+        template,
+    })
+    .expect("register template");
+    let second = session.navigate(&page, &format!("{origin}/plain?second"));
+    let first_token = token_for(session, id, second);
+    assert_eq!(
+        hook(&page, "ConnHost.state")["blob"],
+        Value::Null,
+        "the old document's blob is wiped"
+    );
+    assert_eq!(
+        js(&page, document, &origin, &main_world(), "window.__kept"),
+        JsOutcome::DocumentChanged {
+            current: Some(second)
+        },
+        "the old document refuses scripts"
+    );
+    page.set_document_blob(document, &origin, OpaqueBlob(b"late".to_vec()))
+        .expect("send blob");
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::Rejected {
+            page: Some(p),
+            reason: RejectReason::DocumentMismatch,
+            ..
+        } if *p == id => Some(()),
+        _ => None,
+    });
+    assert_eq!(
+        value(
+            &page,
+            second,
+            &origin,
+            &main_world(),
+            "[typeof window.__kept, window.__connToken]"
+        ),
+        json!(["undefined", first_token]),
+        "the heap is new and holds the new token"
+    );
+
+    let third = session.navigate(&page, &format!("{origin}/plain?third"));
+    let second_token = token_for(session, id, third);
+    assert_ne!(
+        first_token, second_token,
+        "every document gets its own token"
+    );
+    assert_eq!(
+        value(&page, third, &origin, &main_world(), "window.__connToken"),
+        json!(second_token),
+        "the newest token is in the page"
+    );
+    page.close().expect("close");
+}
+
+fn token_for(session: &Session, page: PageId, document: DocumentId) -> String {
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::DocumentToken {
+            page: p,
+            document: d,
+            token,
+            ..
+        } if *p == page && *d == document => {
+            Some(String::from_utf8(token.0.clone()).expect("token text"))
+        }
+        _ => None,
+    })
+}
+
+/// (3) The document-start script, carrying the host-minted token, runs before the page's first
+/// inline `<script>`.
+fn document_start_runs_before_the_first_inline_script(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, _) = session.create(&format!("{origin}/plain?order-setup"));
+    let template = ScriptTokenTemplate {
+        id: "setup".into(),
+        source: format!(
+            "window.__order = ['setup']; window.__connSetup = Object.freeze({{ token: {TOKEN_PLACEHOLDER} }});"
+        ),
+        placeholder: TOKEN_PLACEHOLDER.into(),
+        world: ScriptWorld::Main,
+        origins: vec![origin.clone()],
+        all_frames: false,
+    };
+    page.send_with_epoch(|page, epoch| ClientToHost::RegisterScriptTemplate {
+        page,
+        epoch,
+        template,
+    })
+    .expect("register template");
+    for round in 0..3 {
+        let document = session.navigate(&page, &format!("{origin}/order?round={round}"));
+        let token = token_for(session, page.id(), document);
+        assert_eq!(
+            value(
+                &page,
+                document,
+                &origin,
+                &main_world(),
+                "[window.__firstSaw, window.__order]"
+            ),
+            json!([token, ["setup", "inline"]]),
+            "round {round}"
+        );
+    }
+    page.close().expect("close");
+}
+
+/// (4) An isolated world and the main world share the DOM but no globals, in either direction,
+/// and the isolated world is never the main world.
+fn isolated_and_main_worlds_cannot_see_each_other(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/plain?worlds"));
+    let iso = isolated("conn-live");
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "window.mainOnly = 1; window.shared = 'main'; \
+             Object.defineProperty(window, '__connWorldSeal', { value: 'forged' }); \
+             document.title = 'worlds'; typeof isoOnly"
+        ),
+        json!("undefined"),
+        "the main world sees no isolated global"
+    );
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &iso,
+            "globalThis.isoOnly = 1; globalThis.shared = 'iso'; \
+             [typeof mainOnly, typeof window.__pageScriptsRan, document.title]"
+        ),
+        json!(["undefined", "undefined", "worlds"]),
+        "the isolated world sees the DOM but no main global"
+    );
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "[typeof isoOnly, window.shared, window.__pageScriptsRan]"
+        ),
+        json!(["undefined", "main", true]),
+        "the main world keeps its own globals"
+    );
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &iso,
+            "[typeof isoOnly, globalThis.shared]"
+        ),
+        json!(["number", "iso"]),
+        "the named world keeps its globals within the document"
+    );
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &isolated("conn-other"),
+            "typeof isoOnly"
+        ),
+        json!("undefined"),
+        "another name is another world"
+    );
+    match js(&page, document, &origin, &iso, "throw new Error('boom')") {
+        JsOutcome::Exception { message } => assert!(message.contains("boom"), "{message}"),
+        other => panic!("an isolated exception surfaces: {other:?}"),
+    }
+    page.close().expect("close");
+}
+
+/// (5) A script the host accepted, but has not dispatched, while a same-origin replacement
+/// document (then a cross-origin one, in another renderer process) commits, reaches no document.
+fn a_paused_script_never_reaches_a_replacement_document(session: &mut Session) {
+    let origin_a = session.site_a.clone();
+    let origin_b = session.site_b.clone();
+    let (page, mut document) = session.create(&format!("{origin_a}/plain?race-0"));
+    let mut current_origin = origin_a.clone();
+    // (label, world, next URL, its origin, whether it is another site)
+    let cases = [
+        (
+            "same-origin",
+            main_world(),
+            format!("{origin_a}/plain?race-1"),
+            &origin_a,
+            false,
+        ),
+        (
+            "cross-origin",
+            main_world(),
+            format!("{origin_b}/plain?race-2"),
+            &origin_b,
+            true,
+        ),
+        (
+            "same-origin isolated",
+            isolated("race"),
+            format!("{origin_b}/plain?race-3"),
+            &origin_b,
+            false,
+        ),
+        (
+            "cross-origin isolated",
+            isolated("race"),
+            format!("{origin_a}/plain?race-4"),
+            &origin_a,
+            true,
+        ),
+    ];
+    for (label, world, next_url, next_origin, cross_site) in cases {
+        let renderer_before = hook(&page, "ConnHost.state")["renderer_pid"].clone();
+        hook(&page, "ConnHost.pauseScriptDispatch");
+        let request = session.request_id();
+        let epoch = page.epoch().expect("controller");
+        session
+            .proxy
+            .send(&ClientToHost::ExecuteJs(ExecuteJs {
+                request,
+                page: page.id(),
+                epoch,
+                document,
+                expected_origin: current_origin.clone(),
+                world: world.clone(),
+                source: "globalThis.__raced = true; document.title = 'raced'; 1".into(),
+                timeout_ms: JS_TIMEOUT_MS,
+            }))
+            .expect("send ExecuteJs");
+        // Accepted by the host and held before the renderer.
+        let deadline = Instant::now() + EVENT_TIMEOUT;
+        while hook(&page, "ConnHost.state")["held"] != json!(1) {
+            assert!(
+                Instant::now() < deadline,
+                "{label}: the script was not held"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let replacement = session.navigate(&page, &next_url);
+        assert_ne!(replacement, document, "navigation committed a new document");
+        let renderer_after = hook(&page, "ConnHost.state")["renderer_pid"].clone();
+        if cross_site {
+            assert_ne!(
+                renderer_before, renderer_after,
+                "{label}: the replacement lives in another renderer process"
+            );
+        }
+        hook(&page, "ConnHost.resumeScriptDispatch");
+        let outcome = wait_event(&session.proxy, |event| match event {
+            HostToClient::JsResult {
+                request: r,
+                outcome,
+            } if *r == request => Some(outcome.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            outcome,
+            JsOutcome::DocumentChanged {
+                current: Some(replacement)
+            },
+            "{label}"
+        );
+        assert_eq!(
+            value(
+                &page,
+                replacement,
+                next_origin,
+                &main_world(),
+                "[typeof globalThis.__raced, document.title]"
+            ),
+            json!(["undefined", "plain"]),
+            "{label}: nothing ran in the replacement's main world"
+        );
+        assert_eq!(
+            value(
+                &page,
+                replacement,
+                next_origin,
+                &world_or_probe(&world),
+                "typeof globalThis.__raced"
+            ),
+            json!("undefined"),
+            "{label}: nothing ran in the replacement's isolated world"
+        );
+        document = replacement;
+        current_origin = next_origin.clone();
+    }
+    page.close().expect("close");
+}
+
+/// The world to probe after a race: the raced isolated world itself, or one for a main-world race.
+fn world_or_probe(world: &ScriptWorld) -> ScriptWorld {
+    match world {
+        ScriptWorld::Main => isolated("race"),
+        other => other.clone(),
+    }
+}
+
+/// A request pending when its renderer crashes is answered `DocumentChanged` with no document,
+/// and the page closes as crashed; a script that never finishes is answered `Timeout`.
+fn a_crashed_or_hung_renderer_fails_closed(session: &mut Session) {
+    let origin = session.site_b.clone();
+    let (page, document) = session.create(&format!("{origin}/plain?crash"));
+    let id = page.id();
+    hook(&page, "ConnHost.pauseScriptDispatch");
+    let script = session.request_id();
+    let epoch = page.epoch().expect("controller");
+    session
+        .proxy
+        .send(&ClientToHost::ExecuteJs(ExecuteJs {
+            request: script,
+            page: id,
+            epoch,
+            document,
+            expected_origin: origin,
+            world: main_world(),
+            source: "1".into(),
+            timeout_ms: JS_TIMEOUT_MS,
+        }))
+        .expect("send ExecuteJs");
+    let crash = session.request_id();
+    session
+        .proxy
+        .send(&ClientToHost::Cdp(conn_web_proto::CdpRequest {
+            request: crash,
+            page: id,
+            epoch,
+            method: "Page.crash".into(),
+            params: json!({}),
+        }))
+        .expect("send Page.crash");
+    let (mut script_outcome, mut closed) = (None, None);
+    while script_outcome.is_none() || closed.is_none() {
+        wait_event(&session.proxy, |event| {
+            match event {
+                HostToClient::JsResult { request, outcome } if *request == script => {
+                    script_outcome = Some(outcome.clone());
+                }
+                HostToClient::PageClosed { page: p, reason } if *p == id => closed = Some(*reason),
+                _ => return None,
+            }
+            Some(())
+        });
+    }
+    assert_eq!(
+        script_outcome,
+        Some(JsOutcome::DocumentChanged { current: None }),
+        "a pending script fails closed on a crash"
+    );
+    assert_eq!(
+        closed,
+        Some(conn_web_proto::CloseReason::Crashed),
+        "the page closes as crashed"
+    );
+    drop(page);
+
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/plain?hang"));
+    let started = Instant::now();
+    assert_eq!(
+        page.execute_js(document, &origin, main_world(), "for (;;) {}", 500)
+            .expect("execute_js"),
+        JsOutcome::Timeout,
+        "a hung script times out"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "answered near its timeout"
+    );
+    page.evict().expect("evict");
+}
+
+/// (7) `alert`, `confirm`, `prompt` and `beforeunload` (keeping `is_reload`) reach the controller
+/// as `DialogRequest`s and its `DialogReply` resolves them in the page; each is answered once. A
+/// dialog whose controller disconnects is cancelled at once, and one CEF dismisses on navigation
+/// is forgotten: neither leaves the page hanging.
+fn js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/dialogs?round=1"));
+    let id = page.id();
+    let run = |page: &PageHandle, source: &str| {
+        value(page, document, &origin, &main_world(), source);
+    };
+
+    run(
+        &page,
+        "setTimeout(() => { alert('hello'); __log.push('alerted'); }, 0); 1",
+    );
+    let alert = session.dialog(id);
+    assert_eq!(
+        alert.kind,
+        DialogKind::Alert {
+            message: "hello".into()
+        },
+        "alert"
+    );
+    assert_eq!(
+        (alert.document, alert.origin.as_str()),
+        (document, origin.as_str()),
+        "the dialog names its document and origin"
+    );
+    page.reply_dialog(alert.id, true, None).expect("reply");
+
+    for accept in [false, true] {
+        run(
+            &page,
+            "setTimeout(() => { __log.push(confirm('sure?')); }, 0); 1",
+        );
+        let confirm = session.dialog(id);
+        assert_eq!(
+            confirm.kind,
+            DialogKind::Confirm {
+                message: "sure?".into()
+            },
+            "confirm"
+        );
+        page.reply_dialog(confirm.id, accept, None).expect("reply");
+    }
+
+    run(
+        &page,
+        "setTimeout(() => { __log.push(prompt('name?', 'anon')); }, 0); 1",
+    );
+    let prompt = session.dialog(id);
+    assert_eq!(
+        prompt.kind,
+        DialogKind::Prompt {
+            message: "name?".into(),
+            default_text: "anon".into()
+        },
+        "prompt keeps its default text"
+    );
+    page.reply_dialog(prompt.id, true, Some("conn".into()))
+        .expect("reply");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "__log",
+        &json!(["alerted", false, true, "conn"]),
+    );
+    page.reply_dialog(prompt.id, false, None).expect("reply");
+    session.stale_reply();
+
+    // `beforeunload` needs a user gesture first. A cancelled reload keeps the document.
+    click(&mut page, 20.0, 20.0);
+    run(&page, "window.__guard = true; 1");
+    page.send_with_epoch(|page, epoch| ClientToHost::History {
+        page,
+        epoch,
+        delta: 0,
+    })
+    .expect("reload");
+    let reload = session.dialog(id);
+    assert_eq!(
+        reload.kind,
+        DialogKind::BeforeUnload { is_reload: true },
+        "a reload keeps is_reload"
+    );
+    page.reply_dialog(reload.id, false, None).expect("stay");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "[window.__guard, __log.length]",
+        &json!([true, 4]),
+    );
+    let next = format!("{origin}/dialogs?round=2");
+    page.navigate(&next).expect("navigate");
+    let leave = session.dialog(id);
+    assert_eq!(
+        leave.kind,
+        DialogKind::BeforeUnload { is_reload: false },
+        "leaving is not a reload"
+    );
+    page.reply_dialog(leave.id, true, None).expect("leave");
+    let document = session.committed(id, &next);
+
+    // A controller that disconnects with a dialog open: cancelled at once, not left to hang.
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "setTimeout(() => { window.__answer = confirm('still there?'); }, 0); 1",
+    );
+    let lost = session.dialog(id);
+    drop(page);
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    drop(old);
+    let page = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("reattach");
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "window.__answer"),
+        json!(false),
+        "the lost controller's dialog was cancelled, and the page runs on"
+    );
+    page.reply_dialog(lost.id, true, None).expect("late reply");
+    session.stale_reply();
+
+    // A dialog still open when the page navigates elsewhere is dismissed with its document.
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "setTimeout(() => { alert('going'); }, 0); 1",
+    );
+    let going = session.dialog(id);
+    let elsewhere = format!("{}/plain?dismissed", session.site_b);
+    let replacement = session.navigate(&page, &elsewhere);
+    page.reply_dialog(going.id, true, None).expect("late reply");
+    session.stale_reply();
+    assert_eq!(
+        value(
+            &page,
+            replacement,
+            &session.site_b,
+            &main_world(),
+            "document.title"
+        ),
+        json!("plain"),
+        "the replacement document runs"
+    );
+    assert_no_native_windows(&page, "dialogs");
+    page.close().expect("close");
+}
+
+/// (8) `<input type="file">` reaches the controller as a `PickerRequest`; its `PickerReply`
+/// selects a file, and an empty one cancels.
+fn file_pickers_route_to_the_controller(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/picker"));
+    let id = page.id();
+    let chosen = session.dir.join("chosen.txt");
+    std::fs::write(&chosen, b"twelve bytes").expect("write chosen file");
+
+    click(&mut page, 100.0, 100.0);
+    let picker = session.picker(id);
+    assert_eq!(picker.mode, PickerMode::Open, "a single-file picker");
+    assert!(
+        picker.accept_types.iter().any(|t| t == ".txt"),
+        "accept types reach the controller: {:?}",
+        picker.accept_types
+    );
+    page.reply_picker(picker.id, vec![chosen.to_string_lossy().into_owned()])
+        .expect("reply");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "__events",
+        &json!(["change:chosen.txt/12"]),
+    );
+    page.reply_picker(picker.id, Vec::new())
+        .expect("late reply");
+    session.stale_reply();
+
+    click(&mut page, 100.0, 100.0);
+    let again = session.picker(id);
+    assert_ne!(again.id, picker.id, "every picker has its own id");
+    page.reply_picker(again.id, Vec::new()).expect("cancel");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "[__events, f.files.length]",
+        &json!([["change:chosen.txt/12", "cancel"], 1]),
+    );
+    assert_no_native_windows(&page, "pickers");
+    page.close().expect("close");
+}
+
+/// (9) A download asks the controller where to save (`PickerMode::Save` with the suggested
+/// name) and saves exactly there with no Save panel; cancelled, it writes nothing anywhere.
+fn downloads_save_where_the_controller_says_or_nowhere(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/plain?downloads"));
+    let id = page.id();
+    let tag = std::process::id();
+    let saved_name = format!("conn-live-saved-{tag}.txt");
+    let target = session.dir.join("downloads");
+    std::fs::create_dir_all(&target).expect("downloads dir");
+    let destination = target.join("chosen-destination.txt");
+
+    page.navigate(&format!("{origin}/download?name={saved_name}"))
+        .expect("download");
+    let save = session.picker(id);
+    assert_eq!(save.mode, PickerMode::Save, "a download is a save picker");
+    assert_eq!(
+        save.default_name.as_deref(),
+        Some(saved_name.as_str()),
+        "the suggested name reaches the controller"
+    );
+    page.reply_picker(save.id, vec![destination.to_string_lossy().into_owned()])
+        .expect("save");
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while std::fs::read_to_string(&destination).ok().as_deref() != Some(DOWNLOAD_BODY) {
+        assert!(
+            Instant::now() < deadline,
+            "the download never reached the chosen path"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let cancelled_name = format!("conn-live-cancelled-{tag}.txt");
+    page.navigate(&format!("{origin}/download?name={cancelled_name}"))
+        .expect("download");
+    let cancel = session.picker(id);
+    assert_eq!(
+        cancel.default_name.as_deref(),
+        Some(cancelled_name.as_str()),
+        "the suggested name reaches the controller"
+    );
+    page.reply_picker(cancel.id, Vec::new()).expect("cancel");
+    page.reply_picker(cancel.id, Vec::new())
+        .expect("late reply");
+    session.stale_reply();
+    // Give a wrongly continued download time to land, then look where it could: the chosen
+    // folder, the session's directories (the profile too), and the temporary directory CEF
+    // falls back to for an empty path. (`~/Downloads` is TCC-protected: reading it would block
+    // on a consent prompt, and the host never names it.)
+    std::thread::sleep(Duration::from_secs(2));
+    for place in [session.root(), std::env::temp_dir()] {
+        if let Some(found) = find_named(&place, &cancelled_name, 3) {
+            panic!("a cancelled download wrote {}", found.display());
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(&target).map(Iterator::count).ok(),
+        Some(1),
+        "only the saved download is in the chosen folder"
+    );
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "location.search"),
+        json!("?downloads"),
+        "the page stays on its document and runs on"
+    );
+    assert_no_native_windows(&page, "downloads");
+    page.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offscreen DevTools and right-click menus
+// ---------------------------------------------------------------------------------------------
+
+/// Runs `expression` on `page`'s own DevTools target (for a companion: in the frontend itself)
+/// and returns its value.
+fn evaluate(page: &PageHandle, expression: &str) -> Value {
+    match page
+        .cdp(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true,
+                "includeCommandLineAPI": true,
+            }),
+        )
+        .expect("Runtime.evaluate")
+    {
+        conn_web_proto::CdpOutcome::Ok { result } => {
+            assert!(
+                result.get("exceptionDetails").is_none(),
+                "{expression:?} threw: {result}"
+            );
+            result["result"]["value"].clone()
+        }
+        other => panic!("{expression:?}: {other:?}"),
+    }
+}
+
+/// Polls `read` until `want` accepts its value.
+fn wait_until(what: &str, mut read: impl FnMut() -> Value, want: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let got = read();
+        if want(&got) {
+            return got;
+        }
+        assert!(Instant::now() < deadline, "{what}: stayed {got}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn devtools_state(page: &PageHandle) -> Value {
+    hook(page, "ConnHost.devtools")
+}
+
+/// Waits until the page's DevTools frontend has its DOM and Overlay agents on the page.
+fn wait_frontend_ready(page: &PageHandle) -> Value {
+    wait_until(
+        "the DevTools frontend becomes ready",
+        || devtools_state(page),
+        |state| state["bridge"]["ready"] == json!(true),
+    )
+}
+
+/// The frontend's own protocol client: `body` runs with `SDK` and the inspected page's `target`.
+fn frontend_sdk(body: &str) -> String {
+    format!(
+        "(async () => {{ \
+           const SDK = await import('devtools://devtools/bundled/core/sdk/sdk.js'); \
+           const target = SDK.TargetManager.TargetManager.instance().primaryPageTarget(); \
+           {body} \
+         }})()"
+    )
+}
+
+/// Right-clicks the view at (`x`, `y`) with real right-button input.
+fn right_click(page: &mut PageHandle, x: f32, y: f32) {
+    let modifiers = Modifiers::default();
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    page.input(InputEvent::Pointer {
+        phase: PointerPhase::Move,
+        x,
+        y,
+        modifiers,
+    })
+    .expect("move");
+    for down in [true, false] {
+        page.input(InputEvent::Button {
+            button: MouseButton::Right,
+            down,
+            clicks: 1,
+            x,
+            y,
+            modifiers,
+        })
+        .expect("right click");
+    }
+}
+
+fn has_inspect(menu: &ContextMenuRequest) -> bool {
+    menu.entries.iter().any(|entry| {
+        matches!(
+            entry,
+            ContextMenuEntry::Item {
+                command_id: INSPECT_COMMAND_ID,
+                enabled: true,
+                ..
+            }
+        )
+    })
+}
+
+/// The id of the node `$0` (the node selected in the Elements panel) names in the page.
+fn selected_in_elements(page: &PageHandle) -> Value {
+    evaluate(
+        page,
+        "typeof $0 === 'undefined' || !$0 ? null : ($0.id || $0.nodeName)",
+    )
+}
+
+/// (10) DevTools opens as an offscreen companion page with its own frame ring, announced before
+/// its ring, and the real bundled frontend talks CDP to the inspected page through the bridge.
+fn devtools_opens_offscreen_and_bridges_real_frontend_cdp(session: &mut Session) {
+    let url = format!("{}/inspect?direct", session.site_a);
+    let (page, _) = session.create(&url);
+    let id = page.id();
+    page.open_devtools(None).expect("open DevTools");
+    let companion = session.devtools_attached(id);
+    let mut devtools = page.devtools().expect("a usable companion handle");
+    assert_eq!(
+        devtools.id(),
+        companion,
+        "the handle is the announced companion"
+    );
+    assert_eq!(
+        devtools.devtools_parent(),
+        Some(id),
+        "the companion knows its parent"
+    );
+    assert_eq!(
+        devtools.epoch(),
+        page.epoch(),
+        "the parent's epoch drives it"
+    );
+    let snapshot = devtools.snapshot().expect("companion snapshot");
+    assert_eq!(
+        snapshot.url,
+        conn_web::host_page::DEVTOOLS_FRONTEND_URL,
+        "the companion runs the bundled frontend"
+    );
+
+    // The frontend's own CDP request reaches the inspected page, not the frontend's document.
+    let state = wait_frontend_ready(&page);
+    assert!(
+        state["bridge"]["requests"].as_u64().unwrap_or(0) > 5,
+        "the frontend sent its own protocol traffic: {state}"
+    );
+    let title = evaluate(
+        &devtools,
+        &frontend_sdk(
+            "const r = await target.runtimeAgent().invoke_evaluate({ \
+               expression: 'document.title + \"|\" + location.pathname', returnByValue: true }); \
+             return r.result.value;",
+        ),
+    );
+    assert_eq!(
+        title,
+        json!("inspect-fixture|/inspect"),
+        "a frontend-originated request is answered by its target"
+    );
+    assert_eq!(
+        evaluate(&devtools, "document.title"),
+        json!("DevTools"),
+        "the companion's own target is the frontend"
+    );
+    let state = devtools_state(&page);
+    let records = state["bridge"]["records"].as_array().expect("records");
+    assert!(
+        records
+            .iter()
+            .any(|r| r["method"] == "Runtime.evaluate" && r["outcome"] == "ok"),
+        "the bridge carried the frontend's Runtime.evaluate and its reply: {state}"
+    );
+
+    // The companion paints into its own ring: its pixels follow the frontend's document.
+    let red = |px: [u8; 4]| px[2] > 200 && px[1] < 50 && px[0] < 50;
+    let blue = |px: [u8; 4]| px[0] > 200 && px[1] < 50 && px[2] < 50;
+    evaluate(
+        &devtools,
+        "const d = document.createElement('div'); d.id = '__probe'; \
+         d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgb(255,0,0)'; \
+         document.body.appendChild(d); 1",
+    );
+    let (first, _) = wait_pixel(&mut devtools, red);
+    evaluate(
+        &devtools,
+        "document.getElementById('__probe').style.background = 'rgb(0,0,255)'; 1",
+    );
+    let (second, _) = wait_pixel(&mut devtools, blue);
+    assert!(second > first, "the companion's ring advanced");
+    evaluate(&devtools, "document.getElementById('__probe').remove(); 1");
+    assert_no_native_windows(&page, "direct DevTools");
+    drop(devtools);
+    page.close().expect("close");
+}
+
+/// (11) A real right-click on a scrolled page reaches the controller as a menu; choosing Inspect
+/// reveals exactly the node under the point in the Elements panel.
+fn right_click_inspect_reveals_the_node_under_a_scrolled_point(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/inspect?menu"));
+    let id = page.id();
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "window.scrollTo(0, 1300); window.scrollY"
+        ),
+        json!(1300),
+        "the fixture scrolled"
+    );
+    // View y 300 is document y 1600: inside #deep-target (1500..1800), and #spacer unscrolled.
+    right_click(&mut page, 100.0, 300.0);
+    let menu = session.menu(id);
+    assert_eq!(menu.document, document, "the menu names its document");
+    assert_eq!(
+        menu.epoch,
+        page.epoch().expect("controller"),
+        "the menu names its controller epoch"
+    );
+    assert_eq!(
+        (menu.x, menu.y),
+        (100.0, 300.0),
+        "the menu names the right-click point"
+    );
+    assert!(
+        has_inspect(&menu),
+        "the menu offers Inspect: {:?}",
+        menu.entries
+    );
+    page.reply_menu(menu.id, Some(INSPECT_COMMAND_ID))
+        .expect("choose Inspect");
+    let companion = session.devtools_attached(id);
+    let devtools = page
+        .devtools()
+        .expect("a companion handle for a menu-initiated open");
+    assert_eq!(
+        devtools.id(),
+        companion,
+        "the handle is the announced companion"
+    );
+
+    wait_until(
+        "Elements selects the node under the point",
+        || selected_in_elements(&page),
+        |selected| selected == "deep-target",
+    );
+    let state = devtools_state(&page);
+    let inspect = &state["inspect"];
+    assert_eq!(inspect["view_point"], json!([100.0, 300.0]), "{state}");
+    assert_eq!(inspect["document_point"], json!([100.0, 1600.0]), "{state}");
+    assert_eq!(inspect["delivered"], json!(true), "{state}");
+    let node = inspect["backend_node_id"].clone();
+    // The frontend's own selection is that very node.
+    let shown = evaluate(
+        &devtools,
+        &frontend_sdk(
+            "const UI = await import('devtools://devtools/bundled/ui/legacy/legacy.js'); \
+             const node = UI.Context.Context.instance().flavor(SDK.DOMModel.DOMNode); \
+             return node ? [node.backendNodeId(), node.getAttribute('id')] : null;",
+        ),
+    );
+    assert_eq!(
+        shown,
+        json!([node, "deep-target"]),
+        "Elements shows the node"
+    );
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "window.scrollY"),
+        json!(1300),
+        "inspecting does not scroll the page"
+    );
+    assert_no_native_windows(&page, "right-click Inspect");
+    drop(devtools);
+    page.close().expect("close");
+}
+
+/// (12) Automation CDP and the DevTools frontend run at once on the page's one session, with
+/// overlapping request ids, and every reply reaches only its own requester.
+fn automation_and_the_frontend_share_the_session_without_cross_talk(session: &mut Session) {
+    let (page, _) = session.create(&format!("{}/inspect?concurrent", session.site_a));
+    let id = page.id();
+    page.open_devtools(None).expect("open DevTools");
+    session.devtools_attached(id);
+    let devtools = page.devtools().expect("companion");
+    wait_frontend_ready(&page);
+    assert_eq!(
+        evaluate(
+            &devtools,
+            &frontend_sdk(
+                "window.__work = (async () => { const out = []; \
+                   for (let i = 0; i < 40; i++) { \
+                     const batch = await Promise.all([0, 1, 2, 3, 4].map((j) => \
+                       target.runtimeAgent().invoke_evaluate({ \
+                         expression: `'frontend-${i}-${j}|' + document.title`, \
+                         returnByValue: true }))); \
+                     out.push(...batch.map((r) => r.result.value)); } \
+                   return out; })(); \
+                 return 'started';"
+            )
+        ),
+        json!("started"),
+        "the frontend workload started"
+    );
+    for i in 0..120 {
+        let expression = format!("'automation-{i}|' + document.title");
+        assert_eq!(
+            evaluate(&page, &expression),
+            json!(format!("automation-{i}|inspect-fixture")),
+            "automation reply {i} is its own"
+        );
+    }
+    let frontend = evaluate(&devtools, "window.__work");
+    let frontend = frontend.as_array().expect("frontend results");
+    assert_eq!(frontend.len(), 200, "every frontend request was answered");
+    for (n, got) in frontend.iter().enumerate() {
+        assert_eq!(
+            got,
+            &json!(format!("frontend-{}-{}|inspect-fixture", n / 5, n % 5)),
+            "frontend reply {n} is its own"
+        );
+    }
+    let state = devtools_state(&page);
+    let records = state["bridge"]["records"].as_array().expect("records");
+    let frontend_ids: std::collections::BTreeSet<i64> =
+        records.iter().filter_map(|r| r["id"].as_i64()).collect();
+    let upstream: Vec<(i64, i64)> = records
+        .iter()
+        .filter_map(|r| Some((r["id"].as_i64()?, r["upstream"].as_i64()?)))
+        .collect();
+    assert!(
+        upstream.iter().any(|(own, up)| own != up),
+        "frontend ids travel under remapped ids: {upstream:?}"
+    );
+    assert!(
+        upstream
+            .iter()
+            .any(|(own, up)| own != up && frontend_ids.contains(up)),
+        "an upstream id equals another frontend request's own id (they overlap)"
+    );
+    assert_eq!(
+        state["bridge"]["undelivered"],
+        json!(0),
+        "every reply and event reached the frontend: {state}"
+    );
+    assert_no_native_windows(&page, "concurrent CDP");
+    drop(devtools);
+    page.close().expect("close");
+}
+
+/// (13) DevTools is reused on repeat opens and closes with `CloseDevTools`, its parent and its
+/// controller; menus and replies never outlive the controller they were offered to.
+fn devtools_and_menus_follow_the_controller_lifecycle(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, _) = session.create(&format!("{origin}/inspect?lifecycle"));
+    let id = page.id();
+
+    // Repeat open reuses the companion.
+    page.open_devtools(None).expect("open");
+    let first = session.devtools_attached(id);
+    page.open_devtools(Some((10.0, 10.0))).expect("open again");
+    assert_eq!(session.devtools_attached(id), first, "reused");
+    wait_until(
+        "the parent's snapshot names its companion",
+        || json!(page.snapshot().and_then(|s| s.devtools).map(|p| p.0)),
+        |c| c == &json!(first.0),
+    );
+
+    // Close: the companion goes, its bridge is torn down with nothing left pending.
+    page.close_devtools().expect("close DevTools");
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::PageClosed { page: p, .. } if *p == first => Some(()),
+        _ => None,
+    });
+    let state = devtools_state(&page);
+    assert_eq!(state["open"], json!(false), "{state}");
+    assert_eq!(state["retired"]["companion"], json!(first.0), "{state}");
+    assert_eq!(state["retired"]["pending"], json!(0), "{state}");
+    assert_eq!(state["retired"]["open"], json!(false), "{state}");
+    page.open_devtools(None).expect("reopen");
+    let second = session.devtools_attached(id);
+    assert_ne!(second, first, "a reopened companion is a new page");
+
+    // A companion's control cannot be taken on its own.
+    let observer = connect(&session.dir);
+    match observer.attach(second, Role::Controller) {
+        Err(ProxyError::Rejected(RejectReason::InvalidArgument)) => {}
+        other => panic!("taking a companion's control: {other:?}"),
+    }
+
+    // A menu open at takeover is cancelled, and no reply to it is ever honoured.
+    right_click(&mut page, 50.0, 50.0);
+    let menu = session.menu(id);
+    let old_epoch = page.epoch().expect("controller");
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    let page2 = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("take over");
+    // The old controller is told both: its menu closed, and its DevTools closed.
+    let mut told = std::collections::BTreeSet::new();
+    while told.len() < 2 {
+        told.insert(wait_event(&old, |event| match event {
+            HostToClient::ContextMenuClosed { id: m, .. } if *m == menu.id => Some("menu"),
+            HostToClient::PageClosed { page: p, .. } if *p == second => Some("devtools"),
+            _ => None,
+        }));
+    }
+    old.send(&ClientToHost::ContextMenuReply(ContextMenuReply {
+        id: menu.id,
+        epoch: old_epoch,
+        command: Some(INSPECT_COMMAND_ID),
+    }))
+    .expect("stale reply");
+    wait_event(&old, |event| match event {
+        HostToClient::Rejected {
+            reason: RejectReason::StaleReply | RejectReason::NotController,
+            ..
+        } => Some(()),
+        _ => None,
+    });
+    page2
+        .reply_menu(menu.id, Some(INSPECT_COMMAND_ID))
+        .expect("late reply");
+    session.stale_reply();
+    assert_eq!(
+        page2.snapshot().and_then(|s| s.devtools),
+        None,
+        "a stale Inspect opened nothing"
+    );
+    let state = devtools_state(&page2);
+    assert_eq!(
+        state["open"],
+        json!(false),
+        "takeover closed DevTools: {state}"
+    );
+
+    // The parent's close closes its companion.
+    page2.open_devtools(None).expect("open");
+    let third = session.devtools_attached(id);
+    page2.close().expect("close parent");
+    let mut closed = std::collections::BTreeSet::new();
+    while closed.len() < 2 {
+        closed.insert(wait_event(&session.proxy, |event| match event {
+            HostToClient::PageClosed { page: p, .. } if *p == third || *p == id => Some(*p),
+            _ => None,
+        }));
+    }
+    drop(page);
+    drop(old);
+    drop(observer);
+}
+
+/// Arms what a user leaves behind in DevTools, through the real frontend: a click event-listener
+/// breakpoint, the element picker's inspect mode, and a pause the page then hits. Returns once
+/// the page is paused, after proving a script cannot run.
+fn freeze_through_the_frontend(
+    session: &Session,
+    page: &mut PageHandle,
+    document: DocumentId,
+    origin: &str,
+) -> PageHandle {
+    let id = page.id();
+    assert_eq!(
+        value(
+            page,
+            document,
+            origin,
+            &main_world(),
+            "window.__clicks = 0; window.__ran = 0; \
+             document.addEventListener('click', () => { window.__clicks += 1; }); 1"
+        ),
+        json!(1),
+        "the page counts its clicks"
+    );
+    page.send_with_epoch(|page, epoch| ClientToHost::CdpSubscribe {
+        page,
+        epoch,
+        domains: vec!["Debugger".into()],
+    })
+    .expect("subscribe");
+    page.open_devtools(None).expect("open DevTools");
+    session.devtools_attached(id);
+    let devtools = page.devtools().expect("companion");
+    wait_frontend_ready(page);
+    assert_eq!(
+        evaluate(
+            &devtools,
+            &frontend_sdk(
+                "await target.domdebuggerAgent().invoke_setEventListenerBreakpoint({ \
+                   eventName: 'click' }); \
+                 await target.overlayAgent().invoke_setInspectMode({ mode: 'searchForNode', \
+                   highlightConfig: { showInfo: true } }); \
+                 await target.debuggerAgent().invoke_pause(); \
+                 target.runtimeAgent().invoke_evaluate({ \
+                   expression: 'setTimeout(() => { window.__ran += 1; }, 0); 0' }); \
+                 return 'armed';"
+            )
+        ),
+        json!("armed"),
+        "the frontend armed a breakpoint, inspect mode and a pause"
+    );
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::CdpEvent {
+            page: p, method, ..
+        } if *p == id && method == "Debugger.paused" => Some(()),
+        _ => None,
+    });
+    // The freeze is real: the page's own work stops. Its pending timer does not run, and a
+    // real click is not counted (paused, stopped at the breakpoint, or taken by inspect mode).
+    click(page, 100.0, 100.0);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        value(
+            page,
+            document,
+            origin,
+            &main_world(),
+            "[window.__ran, window.__clicks]"
+        ),
+        json!([0, 0]),
+        "the frozen page ran no timer and took no click"
+    );
+    devtools
+}
+
+/// Waits until the page runs scripts, its paused timer ran, and a real click reaches it.
+fn assert_page_runs_and_takes_clicks(
+    page: &mut PageHandle,
+    document: DocumentId,
+    origin: &str,
+    label: &str,
+) {
+    wait_value(page, document, origin, "window.__ran", &json!(1));
+    assert_eq!(
+        value(page, document, origin, &main_world(), "6 * 7"),
+        json!(42),
+        "{label}: scripts run again"
+    );
+    click(page, 100.0, 100.0);
+    wait_value(page, document, origin, "window.__clicks", &json!(1));
+    assert_eq!(
+        value(page, document, origin, &main_world(), "window.__clicks"),
+        json!(1),
+        "{label}: the click reached the page, once, with no inspect mode or breakpoint in the way"
+    );
+}
+
+/// (14) Closing DevTools, or losing the page's control, never leaves the page paused, stopping at
+/// the frontend's breakpoints, or swallowing clicks in the frontend's inspect mode.
+fn closing_devtools_never_leaves_the_page_paused_or_inspecting(session: &mut Session) {
+    let origin = session.site_a.clone();
+
+    // CloseDevTools.
+    let (mut page, document) = session.create(&format!("{origin}/inspect?unfreeze-close"));
+    let devtools = freeze_through_the_frontend(session, &mut page, document, &origin);
+    page.close_devtools().expect("close DevTools");
+    let state = wait_until(
+        "the companion closes",
+        || devtools_state(&page),
+        |state| state["open"] == json!(false),
+    );
+    let teardown = state["retired"]["teardown"].clone();
+    for method in [
+        "Overlay.setInspectMode",
+        "DOMDebugger.removeEventListenerBreakpoint",
+        "Debugger.resume",
+        "Debugger.disable",
+    ] {
+        assert!(
+            teardown
+                .as_array()
+                .is_some_and(|sent| sent.contains(&json!(method))),
+            "closing sent {method}: {state}"
+        );
+    }
+    assert_page_runs_and_takes_clicks(&mut page, document, &origin, "after CloseDevTools");
+    drop(devtools);
+    page.close().expect("close");
+
+    // Takeover: the next controller gets a running, clickable page.
+    let (mut page, document) = session.create(&format!("{origin}/inspect?unfreeze-takeover"));
+    let id = page.id();
+    let devtools = freeze_through_the_frontend(session, &mut page, document, &origin);
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    let mut next = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("take over");
+    assert_page_runs_and_takes_clicks(&mut next, document, &origin, "after takeover");
+    assert_eq!(
+        devtools_state(&next)["open"],
+        json!(false),
+        "takeover closed DevTools"
+    );
+    assert_no_native_windows(&next, "closing DevTools");
+    drop(devtools);
+    drop(page);
+    drop(old);
+    next.close().expect("close");
+}
+
+/// (15) With DevTools open, neither the host nor any of its helper processes listens on a TCP
+/// port, none was started with a debugging port, and no `DevToolsActivePort` file exists.
+fn devtools_opens_no_debugging_port(session: &mut Session) {
+    let (page, _) = session.create(&format!("{}/inspect?port", session.site_a));
+    page.open_devtools(None).expect("open DevTools");
+    session.devtools_attached(page.id());
+    wait_frontend_ready(&page);
+    let mut pids = vec![session.daemon.id()];
+    let mut next = 0;
+    while next < pids.len() {
+        let children = Command::new("pgrep")
+            .args(["-P", &pids[next].to_string()])
+            .output()
+            .expect("pgrep");
+        pids.extend(
+            String::from_utf8_lossy(&children.stdout)
+                .split_whitespace()
+                .filter_map(|pid| pid.parse::<u32>().ok()),
+        );
+        next += 1;
+    }
+    assert!(pids.len() > 2, "the host and its helpers: {pids:?}");
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let listening = Command::new("lsof")
+        .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", &list])
+        .output()
+        .expect("lsof");
+    assert!(
+        String::from_utf8_lossy(&listening.stdout).trim().is_empty(),
+        "a host process listens on TCP: {}",
+        String::from_utf8_lossy(&listening.stdout)
+    );
+    let args = Command::new("ps")
+        .args(["-o", "args=", "-p", &list])
+        .output()
+        .expect("ps");
+    let args = String::from_utf8_lossy(&args.stdout);
+    assert!(
+        !args.contains("remote-debugging"),
+        "a host process was started with a debugging port: {args}"
+    );
+    assert!(
+        find_named(&session.root(), "DevToolsActivePort", 4).is_none(),
+        "no DevToolsActivePort file"
+    );
+    assert_no_native_windows(&page, "no debugging port");
+    page.close().expect("close");
+}
+
+/// (16) The host process created no native window and put none on screen, transient panels and
+/// sheets included, across every scenario before this one.
+fn no_native_window_was_created_or_shown(session: &mut Session) {
+    let (page, _) = session.create(&format!("{}/plain?windows", session.site_a));
+    let seen = native_windows(&page);
+    println!("live_cef: native windows observed: {seen}");
+    assert_eq!(
+        seen,
+        json!({"created": 0, "ordered": 0, "modal": 0, "sheets": 0, "notified": 0, "total": 0}),
+        "no native window, ever"
+    );
+    page.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------------------------
+// v4: panel isolation, toolbar responses, visibility, navigation origin, cursor, load events,
+// history and document blobs
+// ---------------------------------------------------------------------------------------------
+
+/// Runs `expression` (a promise or a value) and waits for it to settle: `{"ok": value}` or
+/// `{"err": message}`.
+fn settle(page: &PageHandle, document: DocumentId, origin: &str, expression: &str) -> Value {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let key = format!(
+        "__settled{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let start = format!(
+        "window.{key} = null; Promise.resolve().then(() => ({expression})).then(\
+         (v) => {{ window.{key} = {{ ok: v === undefined ? null : v }}; }},\
+         (e) => {{ window.{key} = {{ err: String(e) }}; }}); 1"
+    );
+    value(page, document, origin, &main_world(), &start);
+    wait_until(
+        expression,
+        || {
+            value(
+                page,
+                document,
+                origin,
+                &main_world(),
+                &format!("window.{key}"),
+            )
+        },
+        |got| !got.is_null(),
+    )
+}
+
+/// `host:port` of an `http://host:port` origin.
+fn authority(origin: &str) -> &str {
+    origin.strip_prefix("http://").unwrap_or(origin)
+}
+
+/// Lets anything still in flight land before a check that something never happened.
+fn settle_time() {
+    std::thread::sleep(Duration::from_millis(800));
+}
+
+/// (17) A panel page reaches its mounted origin and its bridge and nothing else: the host's CSP,
+/// WebSockets on the mount only, blob workers only, no userinfo, third-party or redirected
+/// request, and no unsolicited popup, while a user's new-tab click still becomes a tab request.
+fn panel_isolation_holds_every_request_kind(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let third = session.site_b.clone();
+    let bridge = session.bridge.clone();
+    let mount = authority(&origin).to_owned();
+    let url = format!("{origin}/plain?panel");
+    let policy = PagePolicy {
+        network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: format!("{origin}/"),
+            bridge_origin: Some(bridge.clone()),
+        })),
+        popups: PopupPolicy::RequestTab,
+        ..PagePolicy::default()
+    };
+    let profile = ProfileSelector::Persistent {
+        name: "live-panel".into(),
+    };
+    let (mut page, document) = session.create_with(&url, profile.clone(), policy);
+    let run = |expression: &str| settle(&page, document, &origin, expression);
+
+    // The host's CSP, with the view's worker rule.
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]').content"
+        ),
+        json!(format!(
+            "connect-src {origin} ws://{mount} {bridge} data: blob:; worker-src blob:"
+        )),
+        "the host's panel CSP and the view's worker rule",
+    );
+
+    // Fetch: the mount and the bridge, never a third party or a redirect to one.
+    assert_eq!(
+        run(&format!(
+            "fetch('{origin}/plain?panel-fetch').then((r) => r.status)"
+        )),
+        json!({ "ok": 200 }),
+        "a fetch on the mounted origin"
+    );
+    assert!(
+        run(&format!(
+            "fetch('{bridge}/plain?panel-bridge', {{ mode: 'no-cors' }}).then(() => 'sent')"
+        ))
+        .get("ok")
+        .is_some(),
+        "a no-cors fetch to the bridge is sent"
+    );
+    wait_served(authority(&bridge), "panel-bridge");
+    assert!(
+        run(&format!(
+            "fetch('{third}/plain?panel-3p', {{ mode: 'no-cors' }}).then(() => 'sent')"
+        ))
+        .get("err")
+        .is_some(),
+        "a third-party fetch fails"
+    );
+    assert!(
+        run(&format!(
+            "fetch('{origin}/redirect?to={third}/plain?panel-redirect').then((r) => r.status)"
+        ))
+        .get("err")
+        .is_some(),
+        "a redirect to a third party fails"
+    );
+    wait_served(&mount, "/redirect?to=");
+
+    // Workers: from blobs only, and a blob worker inherits the page's CSP.
+    assert!(
+        run(&format!(
+            "new Promise((ok, fail) => {{ try {{ const w = new Worker('{origin}/worker.js?panel-worker');\
+             w.onmessage = () => ok('ran'); w.onerror = () => fail('error'); }} \
+             catch (e) {{ fail(e); }} }})"
+        ))
+        .get("err")
+        .is_some(),
+        "a worker from a URL never runs"
+    );
+    let worker = format!(
+        "fetch('{third}/plain?panel-worker-3p', {{ mode: 'no-cors' }})\
+         .then(() => postMessage('sent'), () => postMessage('blocked'))"
+    );
+    assert_eq!(
+        run(&format!(
+            "new Promise((ok, fail) => {{ const w = new Worker(URL.createObjectURL(\
+             new Blob([{worker:?}], {{ type: 'text/javascript' }}))); \
+             w.onmessage = (e) => ok(e.data); w.onerror = (e) => fail(String(e.message)); }})"
+        )),
+        json!({ "ok": "blocked" }),
+        "a blob worker runs, held to the page's policy"
+    );
+
+    // WebSockets: the mount's own `ws` origin only.
+    for (target, label) in [
+        (format!("ws://{mount}/ws?panel-ws-ok"), "allowed"),
+        (
+            format!("ws://{}/ws?panel-ws-3p", authority(&third)),
+            "third",
+        ),
+        (
+            format!("ws://{}/ws?panel-ws-bridge", authority(&bridge)),
+            "bridge",
+        ),
+    ] {
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            &format!("try {{ new WebSocket('{target}'); }} catch (e) {{}} '{label}'"),
+        );
+    }
+    wait_served(&mount, "/ws?panel-ws-ok");
+
+    // Navigations: no third party, no userinfo, no redirect off the mount.
+    for target in [
+        format!("{third}/plain?panel-3p-nav"),
+        format!("http://user:pw@{mount}/plain?panel-userinfo"),
+        format!("{origin}/redirect?to={third}/plain?panel-nav-redirect"),
+    ] {
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            &format!("location.href = '{target}'; 1"),
+        );
+        settle_time();
+        assert_eq!(
+            value(&page, document, &origin, &main_world(), "location.href"),
+            json!(url),
+            "{target} never commits"
+        );
+    }
+    let iframe = format!(
+        "new Promise((ok) => {{ const f = document.createElement('iframe');\
+         f.src = 'http://user:pw@{mount}/plain?panel-userinfo-frame'; f.onload = () => ok('loaded');\
+         document.body.appendChild(f); setTimeout(() => ok('timeout'), 1500); }})"
+    );
+    run(&iframe);
+
+    // Popups: never unsolicited; a user's new-tab click becomes a tab request.
+    assert_eq!(
+        run(&format!(
+            "window.open('{origin}/plain?panel-popup') === null"
+        )),
+        json!({ "ok": true }),
+        "an unsolicited popup opens nothing"
+    );
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        &format!(
+            "const a = document.createElement('a'); a.href = '{third}/plain?panel-tab';\
+             a.target = '_blank'; a.textContent = 'tab';\
+             a.style = 'position:fixed;left:0;top:0;width:100vw;height:100vh;display:block';\
+             document.body.appendChild(a); 1"
+        ),
+    );
+    click(&mut page, 100.0, 100.0);
+    let id = page.id();
+    let tab = wait_event(&session.proxy, |event| match event {
+        HostToClient::NewTabRequested { page, url } if *page == id => Some(url.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        tab,
+        format!("{third}/plain?panel-tab"),
+        "a user's new-tab click becomes a tab request"
+    );
+    settle_time();
+    for refused in [
+        "panel-3p",
+        "panel-redirect",
+        "panel-worker",
+        "panel-worker-3p",
+        "panel-ws-3p",
+        "panel-ws-bridge",
+        "panel-3p-nav",
+        "panel-userinfo",
+        "panel-nav-redirect",
+        "panel-popup",
+        "panel-tab",
+    ] {
+        // Third-party and bridge WebSocket requests never reach their hosts; requests that would
+        // have gone to the mount (a popup, a URL worker, userinfo) never reach any host.
+        let on_mount = refused.ends_with("-popup")
+            || refused == "panel-worker"
+            || refused.contains("userinfo");
+        let leaked = served(authority(&third), refused)
+            || served(authority(&bridge), &format!("/ws?{refused}"))
+            || (on_mount && served_anywhere(refused));
+        assert!(!leaked, "{refused} left Chromium");
+    }
+
+    // A page under another policy never joins the panel's profile.
+    let refused = session.proxy.create_page(PageRequest {
+        url: format!("{origin}/plain?panel-mixed"),
+        profile,
+        policy: PagePolicy::default(),
+        width: WIDTH,
+        height: HEIGHT,
+        scale_milli: 1000,
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(ProxyError::Rejected(RejectReason::InvalidArgument))
+        ),
+        "{refused:?}"
+    );
+    page.close().expect("close");
+}
+
+/// (18) Toolbar responses reach the controller with all five fields; a document without the
+/// headers is reported too, so it clears what an earlier one showed.
+fn toolbar_responses_carry_headers_and_absent_ones_clear(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, _) = session.create(&format!("{origin}/plain?toolbar0"));
+    let id = page.id();
+    let toolbar = |want_url: &str| {
+        let want_url = want_url.to_owned();
+        wait_event(&session.proxy, move |event| match event {
+            HostToClient::ToolbarResponse(response)
+                if response.page == id && response.url == want_url =>
+            {
+                Some(response.clone())
+            }
+            _ => None,
+        })
+    };
+    let doc_url = format!("{origin}/toolbar?doc");
+    page.navigate(&doc_url).expect("navigate");
+    let response = toolbar(&doc_url);
+    assert!(response.document, "a main-frame document response");
+    assert_eq!(response.method, "GET", "the document's method");
+    assert_eq!(
+        response.full.as_deref(),
+        Some("{\"full\":\"doc\"}"),
+        "the document's x-toolbar header"
+    );
+    assert_eq!(
+        response.summary.as_deref(),
+        Some("summary-doc"),
+        "the document's x-toolbar-summary header"
+    );
+    let document = session.committed(id, &doc_url);
+
+    let xhr_url = format!("{origin}/toolbar?xhr");
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        &format!("fetch('{xhr_url}', {{ method: 'POST' }}); 1"),
+    );
+    let response = toolbar(&xhr_url);
+    assert!(!response.document, "a fetch response");
+    assert_eq!(response.method, "POST", "the fetch's method");
+    assert_eq!(
+        response.summary.as_deref(),
+        Some("summary-xhr"),
+        "the fetch's x-toolbar-summary header"
+    );
+
+    let plain = format!("{origin}/plain?toolbar1");
+    page.navigate(&plain).expect("navigate");
+    let response = toolbar(&plain);
+    assert!(
+        response.document,
+        "a document without the headers is reported"
+    );
+    assert_eq!(
+        (response.full, response.summary),
+        (None, None),
+        "a document without the headers clears the toolbar"
+    );
+    page.close().expect("close");
+}
+
+/// (19) Hiding suspends or keeps the page running as asked, switches mode while hidden, and a
+/// page shown after `KeepRunning` paints at its own frame rate again.
+fn hidden_modes_switch_in_place_and_restore_the_frame_rate(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/plain?hidden"));
+    let visibility = "document.visibilityState";
+    let state = |page: &PageHandle| {
+        let state = hook(page, "ConnHost.state");
+        json!([
+            state["hidden"],
+            state["keeps_running_hidden"],
+            state["audio_muted"],
+            state["frame_rate"]
+        ])
+    };
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "window.__ticks = 0; setInterval(() => window.__ticks++, 50); 1",
+    );
+    assert_eq!(
+        state(&page),
+        json!([false, false, false, 60]),
+        "shown at the default 60 fps"
+    );
+
+    page.set_visible(false, HiddenMode::Suspend).expect("hide");
+    wait_value(&page, document, &origin, visibility, &json!("hidden"));
+    assert_eq!(
+        state(&page),
+        json!([true, false, true, 60]),
+        "Suspend: hidden, muted, rate unchanged"
+    );
+
+    // Switched while hidden: the page runs again, still out of sight, at the lowest rate.
+    page.set_visible(false, HiddenMode::KeepRunning)
+        .expect("switch");
+    wait_value(&page, document, &origin, visibility, &json!("visible"));
+    assert_eq!(
+        state(&page),
+        json!([true, true, true, 1]),
+        "KeepRunning while hidden: muted at 1 fps"
+    );
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "window.__ticks = 0; 1",
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    let ticks = value(&page, document, &origin, &main_world(), "window.__ticks")
+        .as_u64()
+        .expect("ticks");
+    assert!(
+        ticks >= 10,
+        "timers run while hidden with KeepRunning: {ticks}"
+    );
+
+    // A rate set while hidden waits for the page to show.
+    page.set_frame_rate(30).expect("fps");
+    assert_eq!(
+        state(&page),
+        json!([true, true, true, 1]),
+        "a rate set while hidden waits for the page to show"
+    );
+    page.set_visible(true, HiddenMode::KeepRunning)
+        .expect("show");
+    wait_until(
+        "shown",
+        || state(&page),
+        |s| *s == json!([false, true, false, 30]),
+    );
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "document.body.style.background = 'rgb(0,255,0)'; 1",
+    );
+    wait_pixel(&mut page, |px| px[1] > 200 && px[0] < 50 && px[2] < 50);
+    for fps in [0, 121] {
+        page.set_frame_rate(fps).expect("send");
+        wait_event(&session.proxy, |event| match event {
+            HostToClient::Rejected {
+                reason: RejectReason::InvalidArgument,
+                ..
+            } => Some(()),
+            _ => None,
+        });
+    }
+    assert_eq!(
+        state(&page)[3],
+        json!(30),
+        "refused rates leave the rate alone"
+    );
+    page.close().expect("close");
+}
+
+/// (20) A navigation origin holds the main frame: a script's navigation off it never commits, a
+/// user's click off it becomes a tab request, and lifting it frees the page.
+fn a_navigation_origin_holds_the_main_frame(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let third = session.site_b.clone();
+    let url = format!("{origin}/plain?navorigin");
+    let policy = PagePolicy {
+        popups: PopupPolicy::RequestTab,
+        ..PagePolicy::default()
+    };
+    let (mut page, document) = session.create_with(&url, ProfileSelector::Shared, policy);
+    let id = page.id();
+    page.set_navigation_origin(Some(&format!("{origin}/ignored/path")))
+        .expect("hold");
+    // A round trip, so the hold is in place before the script runs.
+    hook(&page, "ConnHost.state");
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        &format!("location.href = '{third}/plain?navorigin-off'; 1"),
+    );
+    settle_time();
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "location.href"),
+        json!(url),
+        "an off-origin script navigation never commits"
+    );
+    assert!(
+        !served(authority(&third), "navorigin-off"),
+        "an off-origin script navigation requests nothing"
+    );
+
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        &format!(
+            "const a = document.createElement('a'); a.href = '{third}/plain?navorigin-click';\
+             a.textContent = 'off';\
+             a.style = 'position:fixed;left:0;top:0;width:100vw;height:100vh;display:block';\
+             document.body.appendChild(a); 1"
+        ),
+    );
+    click(&mut page, 100.0, 100.0);
+    let tab = wait_event(&session.proxy, |event| match event {
+        HostToClient::NewTabRequested { page, url } if *page == id => Some(url.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        tab,
+        format!("{third}/plain?navorigin-click"),
+        "an off-origin click becomes a tab request"
+    );
+
+    let on = format!("{origin}/plain?navorigin-on");
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        &format!("location.href = '{on}'; 1"),
+    );
+    session.committed(id, &on);
+
+    page.set_navigation_origin(None).expect("lift");
+    let free = format!("{third}/plain?navorigin-free");
+    page.navigate(&free).expect("navigate");
+    session.committed(id, &free);
+    page.close().expect("close");
+}
+
+/// Moves the pointer over `page` until `proxy` reports `want`: a move that lands before the
+/// page has laid out asks for no cursor.
+fn hover_until(proxy: &HostProxy, page: &mut PageHandle, want: Cursor) {
+    let id = page.id();
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    for step in 0u16.. {
+        assert!(
+            Instant::now() < deadline,
+            "the cursor never became {want:?}"
+        );
+        let offset = f32::from(step % 20);
+        page.input(InputEvent::Pointer {
+            phase: PointerPhase::Move,
+            x: 100.0 + offset,
+            y: 100.0 + offset,
+            modifiers: Modifiers::default(),
+        })
+        .expect("move");
+        let until = Instant::now() + Duration::from_millis(150);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match proxy.next_event(left) {
+                Ok(HostToClient::CursorChanged { page, cursor })
+                    if page == id && cursor == want =>
+                {
+                    return;
+                }
+                Ok(_) | Err(ProxyError::Timeout) => {}
+                Err(err) => panic!("host connection failed: {err}"),
+            }
+        }
+    }
+}
+
+/// (21) Cursor changes reach the client, and a client that reconnects gets the current cursor
+/// at once.
+fn cursors_are_reported_and_seeded_on_reconnect(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/cursor"));
+    let id = page.id();
+    hover_until(&session.proxy, &mut page, Cursor::Pointer);
+    assert_eq!(
+        page.cursor(),
+        Cursor::Pointer,
+        "the handle caches the reported cursor"
+    );
+
+    let other = connect(&session.dir);
+    let mut controller = other.attach(id, Role::Controller).expect("attach");
+    wait_event(&other, |event| match event {
+        HostToClient::CursorChanged { page, cursor } if *page == id => Some(*cursor),
+        _ => None,
+    });
+    assert_eq!(controller.cursor(), Cursor::Pointer, "seeded on attach");
+
+    value(
+        &controller,
+        document,
+        &origin,
+        &main_world(),
+        "document.body.style.cursor = 'text'; 1",
+    );
+    hover_until(&other, &mut controller, Cursor::Text);
+    assert_eq!(
+        controller.cursor(),
+        Cursor::Text,
+        "the reconnected controller caches the new cursor"
+    );
+    // The previous controller watches on and sees it too.
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::CursorChanged {
+            page,
+            cursor: Cursor::Text,
+        } if *page == id => Some(()),
+        _ => None,
+    });
+    drop(page);
+    controller.close().expect("close");
+}
+
+/// (22) Main-frame load start and end arrive with URL and status; failures arrive for any frame,
+/// a replaced navigation (`ERR_ABORTED`) included.
+fn load_events_report_starts_ends_and_failures(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, _) = session.create(&format!("{origin}/plain?load0"));
+    let id = page.id();
+    let next = format!("{origin}/plain?load1");
+    page.navigate(&next).expect("navigate");
+    let (mut started, mut ended, mut document) = (false, None, None);
+    wait_event(&session.proxy, |event| {
+        match event {
+            HostToClient::Load(LoadEvent::Start { page, url }) if *page == id && *url == next => {
+                started = true;
+            }
+            HostToClient::Load(LoadEvent::End { page, url, status })
+                if *page == id && *url == next =>
+            {
+                ended = Some(*status);
+            }
+            HostToClient::DocumentCommitted(commit) if commit.page == id && commit.url == next => {
+                document = Some(commit.document);
+            }
+            _ => {}
+        }
+        (started && ended.is_some() && document.is_some()).then_some(())
+    });
+    assert_eq!(ended, Some(200), "the main-frame load ends with HTTP 200");
+    let document = document.expect("document");
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "const f = document.createElement('iframe'); f.src = 'http://127.0.0.1:1/refused';\
+         document.body.appendChild(f); 1",
+    );
+    let (code, main_frame) = wait_event(&session.proxy, |event| match event {
+        HostToClient::Load(LoadEvent::Error {
+            page,
+            url,
+            code,
+            main_frame,
+            ..
+        }) if *page == id && url.contains("127.0.0.1:1/") => Some((*code, *main_frame)),
+        _ => None,
+    });
+    assert!(!main_frame && code < 0, "a subframe failure: {code}");
+
+    page.navigate(&format!("{origin}/slow?load-aborted"))
+        .expect("navigate");
+    std::thread::sleep(Duration::from_millis(300));
+    let replacement = format!("{origin}/plain?load2");
+    page.navigate(&replacement).expect("navigate");
+    let (mut aborted, mut committed) = (false, false);
+    wait_event(&session.proxy, |event| {
+        match event {
+            HostToClient::Load(LoadEvent::Error {
+                page,
+                code: -3,
+                main_frame: true,
+                ..
+            }) if *page == id => aborted = true,
+            HostToClient::DocumentCommitted(commit)
+                if commit.page == id && commit.url == replacement =>
+            {
+                committed = true;
+            }
+            _ => {}
+        }
+        (aborted && committed).then_some(())
+    });
+    page.close().expect("close");
+}
+
+/// (23) History goes back, forward and reloads, with the snapshot's history flags.
+fn history_goes_back_forward_and_reloads(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let first = format!("{origin}/plain?history1");
+    let second = format!("{origin}/plain?history2");
+    let (page, _) = session.create(&first);
+    let id = page.id();
+    session.navigate(&page, &second);
+    let flags = |page: &PageHandle| {
+        page.snapshot()
+            .map(|s| json!([s.can_go_back, s.can_go_forward]))
+            .unwrap_or(Value::Null)
+    };
+    wait_until(
+        "history after a navigation",
+        || flags(&page),
+        |f| *f == json!([true, false]),
+    );
+    page.go_back().expect("back");
+    session.committed(id, &first);
+    wait_until(
+        "history after back",
+        || flags(&page),
+        |f| *f == json!([false, true]),
+    );
+    page.go_forward().expect("forward");
+    let before = session.committed(id, &second);
+    page.reload().expect("reload");
+    let after = session.committed(id, &second);
+    assert_ne!(before, after, "a reload commits a new document");
+    page.close().expect("close");
+}
+
+/// (24) A document's blob is bounded, comes back to a controller that reattaches (never to an
+/// observer), and is gone once the next document commits.
+fn a_document_blob_is_recovered_on_reattach_and_cleared_by_a_commit(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/plain?blob1"));
+    let id = page.id();
+    page.set_document_blob(document, &origin, OpaqueBlob(b"live-secret".to_vec()))
+        .expect("blob");
+    page.set_document_blob(
+        document,
+        &origin,
+        OpaqueBlob(vec![7; MAX_DOCUMENT_BLOB_BYTES + 1]),
+    )
+    .expect("oversize");
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::Rejected {
+            page: Some(page),
+            reason: RejectReason::InvalidArgument,
+            ..
+        } if *page == id => Some(()),
+        _ => None,
+    });
+    assert_eq!(
+        hook(&page, "ConnHost.state")["blob"],
+        json!(11),
+        "the 11-byte blob stays after the oversize one is refused"
+    );
+
+    let watcher = connect(&session.dir);
+    let observer = watcher.attach(id, Role::Observer).expect("observe");
+    assert_eq!(observer.document_blob(), None, "an observer never gets it");
+
+    let other = connect(&session.dir);
+    let controller = other.attach(id, Role::Controller).expect("attach");
+    assert_eq!(
+        controller.document_blob(),
+        Some((document, OpaqueBlob(b"live-secret".to_vec()))),
+        "a reattaching controller recovers it"
+    );
+    assert!(
+        observer
+            .snapshot()
+            .is_some_and(|s| !format!("{s:?}").contains("live")),
+        "never in a snapshot"
+    );
+
+    let next = format!("{origin}/plain?blob2");
+    controller.navigate(&next).expect("navigate");
+    wait_event(&other, |event| match event {
+        HostToClient::DocumentCommitted(commit) if commit.page == id && commit.url == next => {
+            Some(())
+        }
+        _ => None,
+    });
+    assert_eq!(controller.document_blob(), None, "a commit clears it");
+    assert_eq!(
+        hook(&controller, "ConnHost.state")["blob"],
+        Value::Null,
+        "the engine holds no blob after the commit"
+    );
+    let again = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("reattach");
+    assert_eq!(
+        again.document_blob(),
+        None,
+        "the next controller recovers nothing"
+    );
+    drop((page, observer, controller));
+    again.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Credential lock and atomic FillCredential
+// ---------------------------------------------------------------------------------------------
+
+/// The credential every fill writes: non-ASCII, astral and long enough to find anywhere.
+const SECRET: &str = "s3cr\u{e9}t-\u{1F511}-ZQXJ-pw";
+/// Text that appears only where the secret leaked.
+const SECRET_NEEDLE: &str = "ZQXJ";
+
+fn fill(
+    page: &PageHandle,
+    document: DocumentId,
+    origin: &str,
+    field: CredentialField,
+    target: CredentialTarget,
+    lock: bool,
+) -> FillCredentialOutcome {
+    page.fill_credential(
+        document,
+        origin,
+        field,
+        target,
+        CredentialSecret::new(SECRET),
+        lock,
+    )
+    .expect("fill_credential")
+}
+
+fn auto(prefer_focused: bool) -> CredentialTarget {
+    CredentialTarget::Auto { prefer_focused }
+}
+
+fn css(selector: &str) -> CredentialTarget {
+    CredentialTarget::Selector(selector.to_owned())
+}
+
+fn locked(page: &PageHandle) -> bool {
+    page.credential_locked()
+}
+
+/// Waits until the cached snapshot shows the lock lifted: the host sends `DocumentCommitted`
+/// before the snapshot that follows it.
+fn wait_unlocked(page: &PageHandle, label: &str) {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while locked(page) {
+        assert!(Instant::now() < deadline, "{label}: still locked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Every event that arrives within `window`, as their `Debug` text too.
+fn collect(proxy: &HostProxy, window: Duration) -> Vec<HostToClient> {
+    let deadline = Instant::now() + window;
+    let mut events = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return events;
+        }
+        match proxy.next_event(left) {
+            Ok(event) => events.push(event),
+            Err(ProxyError::Timeout) => return events,
+            Err(err) => panic!("host connection failed: {err}"),
+        }
+    }
+}
+
+/// Like [`wait_event`], but keeps every event it skips in `log`.
+fn wait_logged<T>(
+    proxy: &HostProxy,
+    log: &mut Vec<HostToClient>,
+    mut pick: impl FnMut(&HostToClient) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match proxy.next_event(left) {
+            Ok(event) => {
+                let found = pick(&event);
+                log.push(event);
+                if let Some(found) = found {
+                    return found;
+                }
+            }
+            Err(ProxyError::Timeout) => panic!("no matching host event in {EVENT_TIMEOUT:?}"),
+            Err(err) => panic!("host connection failed: {err}"),
+        }
+    }
+}
+
+fn assert_no_secret(events: &[HostToClient], label: &str) {
+    let shown = format!("{events:?}");
+    assert!(
+        !shown.contains(SECRET_NEEDLE) && !shown.contains("s3cr"),
+        "{label}: the credential leaked: {shown}"
+    );
+}
+
+fn refused_locked<T: std::fmt::Debug>(result: Result<T, ProxyError>, label: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(ProxyError::Rejected(RejectReason::CredentialLocked))
+        ),
+        "{label}: {result:?}"
+    );
+}
+
+/// Waits for a `Rejected` of `page` for `reason`, keeping what it skips.
+fn wait_rejected(
+    proxy: &HostProxy,
+    log: &mut Vec<HostToClient>,
+    page: PageId,
+    reason: RejectReason,
+) {
+    wait_logged(proxy, log, |event| match event {
+        HostToClient::Rejected {
+            page: Some(p),
+            reason: r,
+            ..
+        } if *p == page && *r == reason => Some(()),
+        _ => None,
+    });
+}
+
+/// (25) A locking fill seals its document before the credential leaves the host and then
+/// refuses every way out: scripts in both worlds, CDP (screenshots and hooks included), DevTools,
+/// Inspect, executable or non-normalized URLs through `Navigate` and `Page.navigate`, and
+/// cross-page CDP from another page. A DevTools companion open before the lock is closed with
+/// its sessions; the page's console, its dialog text and its pre-enabled `Network`, `Runtime` and
+/// `Log` capture reveal nothing, even across the form's POST and the next document. Trusted input
+/// keeps working (it submits the form), and the new top-level document is unlocked.
+fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (other, other_doc) = session.create(&format!("{}/plain?neighbour", session.site_b));
+    let url = format!("{origin}/cred/login?alert=1");
+    let (mut page, document) = session.create(&url);
+    let id = page.id();
+    page.cdp_subscribe(["Network", "Runtime", "Page", "Log", "Debugger"])
+        .expect("subscribe");
+    for method in [
+        "Network.enable",
+        "Runtime.enable",
+        "Log.enable",
+        "Debugger.enable",
+    ] {
+        let enabled = page.cdp(method, json!({})).expect(method);
+        assert!(
+            matches!(enabled, conn_web_proto::CdpOutcome::Ok { .. }),
+            "{method}: {enabled:?}"
+        );
+    }
+    page.open_devtools(None).expect("open DevTools");
+    let companion = session.devtools_attached(id);
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut log = Vec::new();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(false),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the password fills and locks the document"
+    );
+    assert!(locked(&page), "the snapshot says locked");
+    wait_logged(&session.proxy, &mut log, |event| match event {
+        HostToClient::PageClosed { page: p, .. } if *p == companion => Some(()),
+        _ => None,
+    });
+    assert!(
+        page.snapshot()
+            .is_some_and(|s| !s.devtools_open && s.devtools.is_none()),
+        "the DevTools companion closed with the lock"
+    );
+
+    // Scripts, CDP, hooks, screenshots, DevTools and Inspect.
+    refused_locked(
+        page.execute_js(document, &origin, main_world(), "pw.value", JS_TIMEOUT_MS),
+        "main world",
+    );
+    refused_locked(
+        page.execute_js(document, &origin, isolated("probe"), "1", JS_TIMEOUT_MS),
+        "isolated world",
+    );
+    for method in [
+        "Runtime.evaluate",
+        "Page.captureScreenshot",
+        "DOM.getDocument",
+        "Network.enable",
+        "Debugger.enable",
+        "ConnHost.state",
+        "ConnHost.resumeScriptDispatch",
+    ] {
+        refused_locked(page.cdp(method, json!({"expression": "1"})), method);
+    }
+    assert!(
+        matches!(
+            page.cdp("Page.getLayoutMetrics", json!({})),
+            Ok(conn_web_proto::CdpOutcome::Ok { .. }),
+        ),
+        "the layout metrics still answer while locked"
+    );
+    page.open_devtools(None).expect("send");
+    wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
+    page.open_devtools(Some((20.0, 20.0))).expect("send");
+    wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
+
+    // (1) Executable and malformed URLs, both ways.
+    for bad in [
+        "javascript:alert(document.getElementById('pw').value)",
+        "data:text/html,<script>opener</script>",
+        "blob:http://127.0.0.1/x",
+        "file:///etc/hosts",
+        "devtools://devtools/bundled/devtools_app.html",
+        "java\tscript:1",
+        "HTTP://127.0.0.1/",
+    ] {
+        page.navigate(bad).expect("send");
+        wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
+        refused_locked(
+            page.cdp("Page.navigate", json!({ "url": bad })),
+            "Page.navigate",
+        );
+    }
+    refused_locked(
+        page.cdp(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/plain"), "frameId": "x" }),
+        ),
+        "subframe Page.navigate",
+    );
+
+    // (2) Another page's CDP stays on its own target.
+    for (method, params) in [
+        ("Target.getTargets", json!({})),
+        (
+            "Target.attachToTarget",
+            json!({ "targetId": "any", "flatten": true }),
+        ),
+        ("Target.setAutoAttach", json!({ "autoAttach": true })),
+        ("Browser.getVersion", json!({})),
+    ] {
+        let result = other.cdp(method, params);
+        assert!(
+            matches!(
+                result,
+                Err(ProxyError::Rejected(RejectReason::InvalidArgument))
+            ),
+            "{method}: {result:?}"
+        );
+    }
+    assert_eq!(
+        value(&other, other_doc, &session.site_b, &main_world(), "1 + 1"),
+        json!(2),
+        "the other page is not locked"
+    );
+
+    // (6) The page's alert of the value reaches the controller without its text.
+    let dialog = wait_logged(&session.proxy, &mut log, |event| match event {
+        HostToClient::Dialog(dialog) if dialog.page == id => Some(dialog.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        dialog.kind,
+        DialogKind::Alert {
+            message: String::new()
+        },
+        "the alert reaches the controller without its text"
+    );
+    page.reply_dialog(dialog.id, true, None).expect("dismiss");
+    log.extend(collect(&session.proxy, Duration::from_millis(400)));
+    assert!(locked(&page), "the dialog leaves the lock in place");
+
+    // Trusted input still works: Enter submits the form.
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    for (phase, text) in [
+        (conn_web_proto::KeyPhase::Down, Some("\r".to_owned())),
+        (conn_web_proto::KeyPhase::Char, Some("\r".to_owned())),
+        (conn_web_proto::KeyPhase::Up, None),
+    ] {
+        page.input(InputEvent::Key {
+            phase,
+            key_code: 13,
+            text,
+            modifiers: Modifiers::default(),
+        })
+        .expect("key");
+    }
+    let submitted = format!("{origin}/cred/submit");
+    let next = wait_logged(&session.proxy, &mut log, |event| match event {
+        HostToClient::DocumentCommitted(commit) if commit.page == id && commit.url == submitted => {
+            Some(commit.document)
+        }
+        _ => None,
+    });
+    wait_served("127.0.0.1", "/cred/submit#posted-true");
+    log.extend(collect(&session.proxy, Duration::from_millis(300)));
+    wait_unlocked(&page, "a new top-level document is unlocked");
+
+    // The capture that was on before the lock is off for good: re-enabling it after the
+    // navigation recovers nothing of the POST.
+    for method in ["Network.enable", "Runtime.enable"] {
+        assert!(
+            matches!(
+                page.cdp(method, json!({})),
+                Ok(conn_web_proto::CdpOutcome::Ok { .. }),
+            ),
+            "capture can be enabled again on the next document"
+        );
+    }
+    log.extend(collect(&session.proxy, Duration::from_millis(500)));
+    let console = log
+        .iter()
+        .filter(|e| matches!(e, HostToClient::Console { page: p, .. } if *p == id))
+        .count();
+    assert_eq!(console, 0, "no console line of the locked document");
+    let post = log.iter().any(|e| {
+        matches!(e, HostToClient::CdpEvent { page: p, params, .. }
+            if *p == id && params.to_string().contains("/cred/submit"))
+    });
+    assert!(!post, "no network event of the credential's POST");
+    assert_no_secret(&log, "events");
+
+    // The page itself saw the fill exactly as a user's typing.
+    let saw = value(
+        &page,
+        next,
+        &origin,
+        &main_world(),
+        "JSON.parse(sessionStorage.getItem('cred'))",
+    );
+    assert_eq!(saw["value"], json!(SECRET), "Unicode survives the fill");
+    assert_eq!(saw["mark"], json!(true), "the input carries the fill mark");
+    assert_eq!(saw["locked"], json!(true), "the page's lock flag is fixed");
+    assert_eq!(
+        saw["events"],
+        json!(["input:pw:insertText", "change:pw:"]),
+        "the page saw the same events as typing"
+    );
+    let seal = hook(&page, "ConnHost.credentialLock");
+    assert_eq!(seal["last_seal"]["sealed"], json!(true), "{seal}");
+    assert!(
+        seal["last_seal"]["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.len() >= 13),
+        "{seal}"
+    );
+    page.evict().expect("evict");
+    other.evict().expect("evict");
+}
+
+/// (26) Fills never overlap (`Busy`); one that fails before the credential is written (no
+/// field, a focus handler that changes or removes the input, an opaque security origin behind a
+/// web URL) releases the provisional lock and leaves nothing behind; refused values never reach
+/// the page; and a lock survives a takeover, its new controller inheriting the refusals.
+fn credential_fills_release_only_before_exposure_and_never_overlap(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/cred/login?busy"));
+    let id = page.id();
+    let epoch = page.epoch().expect("controller");
+    let (first, second) = (session.request_id(), session.request_id());
+    for req_id in [first, second] {
+        session
+            .proxy
+            .send(&ClientToHost::FillCredential(FillCredential {
+                req_id,
+                page: id,
+                epoch,
+                document,
+                expected_origin: origin.clone(),
+                field: CredentialField::Password,
+                target: css("#pw"),
+                value: CredentialSecret::new(SECRET),
+                lock_document: true,
+            }))
+            .expect("send fill");
+    }
+    let mut outcomes = std::collections::BTreeMap::new();
+    let mut log = Vec::new();
+    while outcomes.len() < 2 {
+        wait_logged(&session.proxy, &mut log, |event| match event {
+            HostToClient::FillCredentialResult {
+                req_id,
+                page: p,
+                outcome,
+            } if *p == id => {
+                outcomes.insert(req_id.0, *outcome);
+                Some(())
+            }
+            _ => None,
+        });
+    }
+    assert_eq!(
+        outcomes.values().copied().collect::<Vec<_>>(),
+        vec![
+            FillCredentialOutcome::Filled { locked: true },
+            FillCredentialOutcome::Busy
+        ],
+        "one fill ran, the overlapping one was busy"
+    );
+    assert!(locked(&page), "the first fill locked the document");
+
+    // A takeover keeps the lock; the new controller is refused too.
+    let proxy2 = connect(&session.dir);
+    let taken = proxy2.attach(id, Role::Controller).expect("take control");
+    assert!(taken.credential_locked(), "the lock outlives its epoch");
+    refused_locked(
+        taken.execute_js(document, &origin, main_world(), "1", JS_TIMEOUT_MS),
+        "new controller",
+    );
+    taken.evict().expect("evict");
+    drop(page);
+    drop(proxy2);
+
+    // Released before exposure: nothing written, nothing locked.
+    for (query, target, want, probe) in [
+        (
+            "missing",
+            css("#nowhere"),
+            FillCredentialOutcome::FieldNotFound,
+            "document.getElementById('pw').value",
+        ),
+        (
+            "user-as-password",
+            css("#user"),
+            FillCredentialOutcome::IncompatibleField,
+            "document.getElementById('user').value",
+        ),
+        (
+            "mutate=type",
+            css("#pw"),
+            FillCredentialOutcome::IncompatibleField,
+            "document.getElementById('pw').type + ':' + document.getElementById('pw').value",
+        ),
+        (
+            "mutate=detach",
+            css("#pw"),
+            FillCredentialOutcome::FieldNotFound,
+            "window.__gone.isConnected + ':' + window.__gone.value",
+        ),
+    ] {
+        let (page, document) = session.create(&format!("{origin}/cred/login?{query}"));
+        assert_eq!(
+            fill(
+                &page,
+                document,
+                &origin,
+                CredentialField::Password,
+                target,
+                true
+            ),
+            want,
+            "{query}"
+        );
+        assert!(!locked(&page), "{query}: released");
+        let seen = value(&page, document, &origin, &main_world(), probe);
+        assert!(!seen.to_string().contains(SECRET_NEEDLE), "{query}: {seen}");
+        assert_eq!(
+            value(
+                &page,
+                document,
+                &origin,
+                &main_world(),
+                "[typeof window.__t3codeCredentialLocked, window.__events.length]"
+            ),
+            json!(["undefined", 0]),
+            "{query}: no lock flag and no event"
+        );
+        if query == "mutate=type" {
+            assert_eq!(seen, json!("text:"), "the handler's change was caught");
+        }
+        page.evict().expect("evict");
+    }
+
+    // (5) An opaque security origin behind a web URL.
+    let (page, document) = session.create(&format!("{origin}/cred/sandboxed"));
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "window.origin"),
+        json!("null"),
+        "the sandboxed document's security origin is opaque"
+    );
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::OriginMismatch,
+        "an opaque security origin refuses the fill"
+    );
+    assert!(
+        !locked(&page),
+        "a refused origin releases the provisional lock"
+    );
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "document.getElementById('pw').value"
+        ),
+        json!(""),
+        "nothing was written into the sandboxed document"
+    );
+    page.evict().expect("evict");
+
+    // (8) Refused values and selectors never reach the page.
+    let (page, document) = session.create(&format!("{origin}/cred/login?refused"));
+    let invalid = FillCredentialOutcome::Rejected {
+        reason: RejectReason::InvalidArgument,
+    };
+    for (value_text, target) in [
+        ("a\0b".to_owned(), css("#pw")),
+        (
+            "x".repeat(conn_web_proto::MAX_CREDENTIAL_VALUE_BYTES + 1),
+            css("#pw"),
+        ),
+        (String::new(), css("#pw")),
+        ("ok".to_owned(), css(&"i".repeat(1025))),
+    ] {
+        let outcome = page
+            .fill_credential(
+                document,
+                &origin,
+                CredentialField::Password,
+                target,
+                CredentialSecret::new(value_text),
+                true,
+            )
+            .expect("fill");
+        assert_eq!(
+            outcome, invalid,
+            "a refused value or selector never reaches the page"
+        );
+    }
+    assert!(!locked(&page), "a refused fill locks nothing");
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "window.__events.length"
+        ),
+        json!(0),
+        "no input or change event fired"
+    );
+    page.evict().expect("evict");
+}
+
+/// (27) Targeting and the lock's life: a user name never locks; `Auto` finds the one password
+/// input in an open shadow root, refuses two equal candidates unless one is focused, and picks
+/// the one-time-code input by its hint. A fill resumes a paused debugger before writing; the
+/// lock survives an SPA route change and a failed load and ends with the next document. A
+/// renderer that stops answering times the fill out and keeps the lock.
+fn credential_fills_find_their_field_and_the_lock_follows_the_document(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let read = |page: &PageHandle, document, source: &str| {
+        value(page, document, &origin, &main_world(), source)
+    };
+
+    // A user name: no lock, no mark, the same events as typing.
+    let (page, document) = session.create(&format!("{origin}/cred/login?username"));
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Username,
+            auto(false),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: false },
+        "a user name fills without locking"
+    );
+    assert!(!locked(&page), "a user name never locks");
+    assert_eq!(
+        read(
+            &page,
+            document,
+            "const u = document.getElementById('user'); \
+             [u.value, u[Symbol.for('t3code.credentialFilled')] === true, \
+              typeof window.__t3codeCredentialLocked, window.__events, \
+              document.activeElement === u]"
+        ),
+        json!([
+            SECRET,
+            false,
+            "undefined",
+            ["input:user:insertText", "change:user:"],
+            true
+        ]),
+        "the user name holds the value, unmarked, with typing events and focus"
+    );
+    page.evict().expect("evict");
+
+    // Two equal password inputs: only the focused one, and only when asked.
+    let (page, document) = session.create(&format!("{origin}/cred/login?two"));
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(false),
+            false
+        ),
+        FillCredentialOutcome::FieldNotFound,
+        "two equal candidates are refused without focus"
+    );
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(true),
+            false
+        ),
+        FillCredentialOutcome::Filled { locked: false },
+        "the focused candidate is filled when asked"
+    );
+    assert_eq!(
+        read(
+            &page,
+            document,
+            "[document.getElementById('pw').value, document.getElementById('pw2').value]"
+        ),
+        json!(["", SECRET]),
+        "only the focused input holds the value"
+    );
+    page.evict().expect("evict");
+
+    // A one-time code by its hint.
+    let (page, document) = session.create(&format!("{origin}/cred/login?otp"));
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Otp,
+            auto(false),
+            false
+        ),
+        FillCredentialOutcome::Filled { locked: false },
+        "the one-time-code input is found by its hint"
+    );
+    assert_eq!(
+        read(&page, document, "document.getElementById('otp').value"),
+        json!(SECRET),
+        "the one-time code holds the value"
+    );
+    page.evict().expect("evict");
+
+    // (7) A paused debugger, an open shadow root, SPA and failed loads.
+    let (page, document) = session.create(&format!("{origin}/cred/login?shadow&debug&spa"));
+    let id = page.id();
+    page.cdp_subscribe(["Debugger"]).expect("subscribe");
+    page.cdp("Debugger.enable", json!({})).expect("enable");
+    page.cdp("Debugger.pause", json!({})).expect("pause");
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::CdpEvent {
+            page: p, method, ..
+        } if *p == id && method == "Debugger.paused" => Some(()),
+        _ => None,
+    });
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(false),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the shadow-root password fills through a paused debugger"
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(locked(&page), "an SPA route change keeps the lock");
+    let failing = "http://127.0.0.1:9/";
+    page.navigate(failing).expect("navigate");
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::Load(LoadEvent::Error {
+            page: p,
+            main_frame: true,
+            ..
+        }) if *p == id => Some(()),
+        _ => None,
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(locked(&page), "a failed load keeps the lock");
+    let next = session.navigate(&page, &format!("{origin}/cred/check"));
+    wait_unlocked(&page, "the next document ends it");
+    let saw = read(&page, next, "JSON.parse(sessionStorage.getItem('cred'))");
+    assert_eq!(
+        saw["id"],
+        json!("pw"),
+        "the page's record is of the password input"
+    );
+    assert_eq!(saw["value"], json!(SECRET), "written in the shadow root");
+    assert_eq!(
+        saw["locked"],
+        json!(true),
+        "the page saw its lock flag fixed"
+    );
+    let seal = hook(&page, "ConnHost.credentialLock");
+    let resumed = seal["last_seal"]["steps"].as_array().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|s| s["method"] == "Debugger.resume" && s["ok"] == json!(true))
+    });
+    assert!(resumed, "the paused debugger was resumed: {seal}");
+    page.evict().expect("evict");
+
+    // A running debugger: its resume fails harmlessly and the seal still holds.
+    let (page, document) = session.create(&format!("{origin}/cred/login?running"));
+    page.cdp("Debugger.enable", json!({})).expect("enable");
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "a running debugger does not stop the fill"
+    );
+    session.navigate(&page, &format!("{origin}/cred/check?running"));
+    wait_unlocked(&page, "running debugger");
+    let seal = hook(&page, "ConnHost.credentialLock");
+    assert_eq!(seal["last_seal"]["sealed"], json!(true), "{seal}");
+    let resume_failed = seal["last_seal"]["steps"].as_array().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|s| s["method"] == "Debugger.resume" && s["ok"] == json!(false))
+    });
+    assert!(resume_failed, "a running debugger refuses resume: {seal}");
+    page.evict().expect("evict");
+
+    // (8) A renderer that stops answering: the fill times out and the lock stays.
+    let origin_b = session.site_b.clone();
+    let (page, document) = session.create(&format!("{origin_b}/cred/login?hang=1500"));
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin_b,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the fill before the hang locks the document"
+    );
+    std::thread::sleep(Duration::from_millis(2000));
+    let started = Instant::now();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin_b,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::TimedOut,
+        "a renderer that stops answering times the fill out"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the timeout answers near its bound"
+    );
+    assert!(locked(&page), "a dropped answer keeps the lock");
+    page.evict().expect("evict");
+}

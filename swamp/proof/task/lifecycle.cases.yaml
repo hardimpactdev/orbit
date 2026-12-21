@@ -31,8 +31,16 @@
 # `merged_at`; crates/ext-tasks proves the same against a fake Host and merge queue, with a merge recorded during a
 # cancel winning and the history captured before a live-confirmed completion (`workflow::wake_tests::complete_tests`,
 # `task_history_capture_runs_before_a_live_confirmed_completion_and_never_archives`). The unsaved-work gate itself, `force: true`,
-# the empty-body compatibility and the safety wake's timeout are proven in crates/ext-tasks against a fake Host
-# (`task_teardown_safety`). A Backlog draft's private source link refused for a caller without Gateway access, read
+# the empty-body compatibility, duplicate merge notifications during a safety wake, and recovery after a failed
+# or timed-out wake are proven in crates/ext-tasks against a fake Host
+# (`task_teardown_safety`). `task:cancel` closing a published pull request (taken out of the merge queue first) before
+# any teardown, `github.unavailable` leaving the task, its start attempt and its Instance as they were with or without
+# `force`, a pull request Orbit can never close (gone, a fork, another author) not holding the cancel, a merge that wins
+# the race (directly or after GitHub refuses the close with `422`) refused with `tasks.not_cancellable` and ended as
+# merged, a signed pull request closed without a merge cancelling its task once, and late review, `/fix`, check and
+# status deliveries after the end being ignored are proven over a mock GitHub in
+# crates/gateway/src/api/extensions_tests/tasks_merge/cancel.rs and against a fake Host in crates/ext-tasks
+# (`workflow::wake_tests::cancel_pull_request`), since a proof Project's task pull requests are not on GitHub. A Backlog draft's private source link refused for a caller without Gateway access, read
 # back as null by one, and the whole draft rolled back when its record fails are proven in crates/ext-tasks against a
 # fake Host (`brief::draft::tests`), since every proof caller holds Gateway access; a Save and start that fails to record
 # its start rolling back, and its pending start left in backlog by a Gateway restart, are proven there and in
@@ -269,6 +277,83 @@ cases:
                   - {path: data.hub.instance_state, equals: unknown}
                   - {path: data.hub.instance_id, is_null: true}
                   - {path: data.hub.available_actions, equals: []}
+
+  - id: blocked-by-is-validated-shown-and-replaced
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks and PATCH /api/v1/tasks/{task} take blocked_by, a list of top-level task IDs, and task:show returns each blocker with its status"
+      - "PATCH /api/v1/tasks/{task} refuses blocked_by naming the task itself, an unknown task, an ID twice or a cycle with 422 validation_failed"
+      - "PATCH /api/v1/tasks/{task} blocked_by [] clears the list and records no new brief version"
+    summary: Set, refuse and clear blocked_by on backlog tasks.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-blocked-by}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${proj.id}", title: Proof blocker, brief: The work another task builds on.}
+              save: {data.id: blocker_id}
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${proj.id}", title: Proof dependant, brief: Builds on the blocker., blocked_by: ["${blocker_id}"]}
+              save: {data.id: task_id}
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.blocked_by.0.id, equals: "${blocker_id}"}
+                  - {path: data.blocked_by.0.status, equals: backlog}
+                  - {path: data.brief_review.version, equals: 1}
+        expect: []
+      - act:
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: ["${task_id}"]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: [999999999]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: ["${blocker_id}", "${blocker_id}"]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${blocker_id}"
+              body: {blocked_by: ["${task_id}"]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: []}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.blocked_by, equals: []}
+                  - {path: data.brief_review.version, equals: 1}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task_id}/cancel"
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - api:
+              method: POST
+              path: "tasks/${blocker_id}/cancel"
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+        expect: []
 
   - id: backlog-draft-keeps-provenance-and-answers-retries-once
     batch: enrolled-nodes

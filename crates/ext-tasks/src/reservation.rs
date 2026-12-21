@@ -20,17 +20,10 @@ use orbit_extension::Refusal;
 use crate::store::{self, sql, ts};
 
 /// The longest batch ID a caller may choose.
-const BATCH_MAX: usize = 200;
+pub(crate) const BATCH_MAX: usize = 200;
 
 /// What a Project reserves one active task for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the annotation batch entry (8C-1b) accepts batches"
-    )
-)]
 pub(crate) enum Kind {
     Annotator,
 }
@@ -45,13 +38,6 @@ impl Kind {
 
 /// How [`accept`] placed a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the annotation batch entry (8C-1b) accepts batches"
-    )
-)]
 pub(crate) enum Acceptance {
     /// The Project was free: the batch created `task`, which now owns the reservation.
     Created { task: i64 },
@@ -63,26 +49,12 @@ pub(crate) enum Acceptance {
 
 /// The reservation of `(project, kind)`: its owning task and the batch that created it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the annotation batch entry (8C-1b) accepts batches"
-    )
-)]
 pub(crate) struct Owner {
     pub task: i64,
     pub batch: String,
 }
 
 /// The reservation of `(project, kind)`, if a task holds it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the annotation batch entry (8C-1b) accepts batches"
-    )
-)]
 pub(crate) async fn owner(project: i64, kind: Kind) -> store::Result<Option<Owner>> {
     Ok(sql(
         "SELECT task_id, batch_id FROM task_project_reservations WHERE project_id = ?1 AND kind = ?2",
@@ -103,13 +75,6 @@ pub(crate) async fn owner(project: i64, kind: Kind) -> store::Result<Option<Owne
 /// Accepts annotation batch `batch` for `project` in one transaction. When the Project holds no reservation of `kind`,
 /// `create` makes the task in the same transaction and the reservation names it; any refusal, from `create` or from a
 /// reservation another acceptance took first, rolls the task back with it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the annotation batch entry (8C-1b) accepts batches"
-    )
-)]
 pub(crate) async fn accept<F, Fut>(
     project: i64,
     kind: Kind,

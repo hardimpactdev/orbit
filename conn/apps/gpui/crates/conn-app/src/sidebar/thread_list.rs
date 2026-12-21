@@ -929,7 +929,7 @@ pub(crate) fn render_thread_sidebar(
 }
 
 /// The unboxed `28px` refresh button left of Settings, sized and hovered like the gear: a quiet
-/// blue refresh glyph while the update waits, the same glyph turning in place while the new
+/// refresh glyph in the gear's muted color while the update waits, the same glyph turning in place while the new
 /// version opens, and a static destructive red one when the new version did not start, so a
 /// click retries.
 fn render_update_button(
@@ -941,19 +941,19 @@ fn render_update_button(
     // `(tint, spinner, ax_label, tooltip)`.
     let (tint, spinner, ax_label, tooltip) = match update.state {
         HandoverUiState::Idle => (
-            tokens.info,
+            tokens.sidebar_muted_foreground,
             false,
             "Update ready, restart to apply",
             update.update.tooltip_label(),
         ),
         HandoverUiState::WaitingForAgent => (
-            tokens.info,
+            tokens.sidebar_muted_foreground,
             true,
             "Waiting for an agent before updating, click again to update now",
             "Click again to update now".to_owned(),
         ),
         HandoverUiState::Preparing => (
-            tokens.info,
+            tokens.sidebar_muted_foreground,
             true,
             "Updating",
             "Opening the new version…".to_owned(),

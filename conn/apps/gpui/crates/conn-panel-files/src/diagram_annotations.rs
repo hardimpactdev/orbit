@@ -6,8 +6,8 @@
 
 use super::*;
 use conn_annotations::{
-    AnnotationAction, CreateReply, PendingPinDraft, PinComposerCallbacks, QueuePopoverAnchor,
-    QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_pin_composer,
+    AnnotationAction, CreateReply, MoveTargets, PendingPinDraft, PinComposerCallbacks,
+    QueuePopoverAnchor, QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_pin_composer,
     render_queue_popover, toggle_annotation_dictation,
 };
 use conn_state::{AnnotationPinPoint, AnnotationRecord, DetectedDomElement};
@@ -48,13 +48,13 @@ impl FilesPanel {
         &mut self,
         annotations: Vec<AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
-        moves: conn_annotations::AnnotationMoves,
         project_ready: bool,
+        moves: MoveTargets,
         cx: &mut Context<'_, Self>,
     ) {
         let was_annotating = self.annotations.annotating;
         self.annotations
-            .sync(annotations, claimers, moves, project_ready);
+            .sync(annotations, claimers, project_ready, moves);
         if was_annotating && !self.annotations.annotating {
             self.diagram_pin.anchor = None;
             self.run_diagram_script(&mermaid::annotating_script(false), cx);
@@ -396,7 +396,7 @@ impl FilesPanel {
                     });
                 })
             },
-            on_set_moving: {
+            on_toggle_move: {
                 let entity = entity.clone();
                 Rc::new(move |moving, _, cx| {
                     entity.update(cx, |this, cx| {
@@ -407,15 +407,10 @@ impl FilesPanel {
             },
             on_reassign: {
                 let entity = entity.clone();
-                Rc::new(move |id, expected_revision, to, _, cx| {
+                Rc::new(move |action, _, cx| {
                     entity.update(cx, |this, cx| {
                         this.annotations.moving = None;
-                        cx.emit(AnnotationAction::Reassign {
-                            id,
-                            expected_revision,
-                            to_environment_id: to.environment_id,
-                            to_thread_id: to.thread_id,
-                        });
+                        cx.emit(action);
                         cx.notify();
                     });
                 })

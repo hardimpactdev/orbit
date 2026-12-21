@@ -299,6 +299,7 @@ wrap_request_handler! {
         open_tab: super::view::OpenTabSlot,
         navigation_origin: super::view::NavigationOriginSlot,
         policy: super::view::SharedRequestPolicy,
+        signals: super::view::HostSignalSlot,
     }
 
     impl RequestHandler {
@@ -369,6 +370,11 @@ wrap_request_handler! {
                 "on_render_process_terminated status={status:?} code={error_code} text={:?}",
                 error_string.map(ToString::to_string).unwrap_or_default()
             ));
+            // Only host pages listen: their registry closes the page and fails its scripts.
+            let sink = self.signals.lock().ok().and_then(|slot| slot.clone());
+            if let Some(sink) = sink {
+                sink(crate::host_page::HostSignal::RendererGone);
+            }
         }
 
         fn resource_request_handler(

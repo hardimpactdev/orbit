@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use crate::brief::{self, SubtaskBrief, draft};
 use crate::brief_review;
 use crate::deliverable::{Deliverable, Errors};
+use crate::dependencies;
 use crate::lifecycle::{self, End};
 use crate::model::{SubtaskStatus, TaskMode, TaskStatus};
 use crate::publish;
@@ -27,8 +28,8 @@ use crate::trim_text;
 
 /// The most subtasks one `task:create` takes.
 const MAX_SUBTASKS: usize = 50;
-const TITLE_MAX: usize = 160;
-const BRIEF_MAX: usize = 8000;
+pub(crate) const TITLE_MAX: usize = 160;
+pub(crate) const BRIEF_MAX: usize = 8000;
 /// Default and largest page of `task:list`.
 pub(crate) const PAGE_DEFAULT: usize = 50;
 pub(crate) const PAGE_MAX: usize = 200;
@@ -164,12 +165,19 @@ async fn task_view(
     let binding = store::task_instance(r.id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
     let queued = store::position(r.id).await?;
-    let start_waiting = binding.as_ref().and_then(|i| i.waiting.as_ref()).map(|w| {
+    let waiting = binding.as_ref().and_then(|i| i.waiting.as_ref());
+    // A start that waits for its blockers names the ones that have not completed.
+    let blocker_ids = match waiting {
+        Some(w) if w.code == dependencies::BLOCKED => Some(dependencies::waiting_for(r.id).await?),
+        _ => None,
+    };
+    let start_waiting = waiting.map(|w| {
         json!({
             "code": w.code,
             "message": w.message,
             "since": w.since,
             "position": queued,
+            "blocker_ids": blocker_ids,
         })
     });
     let review = brief_review::state(r.id).await?;
@@ -229,6 +237,7 @@ async fn task_view(
             "since": a.since,
         })),
         "deliverables": r.deliverables,
+        "blocked_by": dependencies::view(r.id).await?,
         "subtasks": subtasks.iter().map(subtask_view).collect::<Vec<_>>(),
         "todo_readiness": readiness,
         "brief_review": brief_review::view(&review),
@@ -350,9 +359,11 @@ async fn hub_state(
     if End::Cancel.check(task).is_ok() {
         hub.available_actions.push(TaskAction::Cancel);
     }
-    if let Some(approval) = crate::correction::offer(host, task).await {
+    if let Some(offer) = crate::correction::offer(host, task).await {
         hub.available_actions.push(TaskAction::RequestChanges);
-        hub.review_approval_id = Some(approval);
+        hub.head_sha = Some(offer.head_sha.as_str().to_owned());
+        // Deprecated: kept for the hosted Tasks panel until it sends `head_sha`.
+        hub.review_approval_id = offer.approval_id;
     }
     if crate::wake::offered(&observed, binding) {
         hub.available_actions.push(TaskAction::Wake);
@@ -536,7 +547,7 @@ fn unknown(e: &mut Errors, map: &Map<String, Value>, known: &[&str], what: &str)
     }
 }
 
-fn required_text(
+pub(crate) fn required_text(
     e: &mut Errors,
     map: &Map<String, Value>,
     at: &str,
@@ -564,7 +575,7 @@ fn required_text(
     }
 }
 
-fn optional_deliverables(
+pub(crate) fn optional_deliverables(
     e: &mut Errors,
     field: &str,
     v: Option<&Value>,
@@ -633,6 +644,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             "runner",
             "deliverables",
             "subtasks",
+            "blocked_by",
             "submission_id",
             "start",
             "repo",
@@ -702,6 +714,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
     let runner = runner::field(map)?.and_then(runner::Change::runner);
     let own = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
     let subtasks = parse_subtasks(&mut e, map.get("subtasks"));
+    let blocked_by = dependencies::parse(&mut e, map.get("blocked_by"));
     let draft = draft::parse(&mut e, map);
     e.finish()?;
     if let Some(runner) = &runner {
@@ -744,6 +757,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             runner,
             deliverables: own,
             subtasks: subtasks.unwrap_or_default(),
+            blocked_by: blocked_by.unwrap_or_default(),
             approved_by: None,
         })
         .await?;
@@ -777,6 +791,8 @@ struct NewTaskGroup {
     runner: Option<Runner>,
     deliverables: Option<Vec<Deliverable>>,
     subtasks: Vec<NewSubtask>,
+    /// The top-level tasks this task waits for before it starts.
+    blocked_by: Vec<i64>,
     /// The system reviewer whose approval of version 1 of the brief is recorded with the group.
     approved_by: Option<&'static str>,
 }
@@ -808,10 +824,51 @@ pub(crate) async fn create_ready(
             description: draft.review.into(),
         }]),
         subtasks: Vec::new(),
+        blocked_by: Vec::new(),
         // The Gateway authored this brief, so its own version is approved with it; any later edit needs a review.
         approved_by: Some(brief_review::CREATE_READY),
     })
     .await
+}
+
+/// The interactive Backlog task an annotation batch creates ([`crate::annotator_batch`]), in the caller's transaction
+/// (the annotator reservation's): its provenance, then Save and start, so the automatic brief review takes it on once
+/// that transaction commits. Asks the Host nothing.
+pub(crate) async fn create_annotator_task(
+    project_id: i64,
+    title: String,
+    brief: String,
+    deliverables: Vec<Deliverable>,
+    source_link: Option<String>,
+) -> Result<i64, Refusal> {
+    let id = create_group(NewTaskGroup {
+        project_id,
+        title,
+        brief,
+        status: TaskStatus::Backlog,
+        mode: TaskMode::Interactive,
+        issue: None,
+        runner: None,
+        deliverables: Some(deliverables),
+        subtasks: Vec::new(),
+        blocked_by: Vec::new(),
+        approved_by: None,
+    })
+    .await?;
+    let provenance = source_link.map(|source_link| draft::Provenance {
+        source_link: Some(source_link),
+        ..draft::Provenance::default()
+    });
+    let draft = draft::Draft {
+        submission: None,
+        provenance,
+        start: true,
+        fingerprint: String::new(),
+    };
+    let now = Utc::now();
+    draft::record(id, "", &draft, now).await?;
+    draft::start(id).await?;
+    Ok(id)
 }
 
 // The caller owns the transaction that admits the task, its subtasks, its queued start and the live event.
@@ -826,6 +883,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
         runner,
         deliverables,
         subtasks,
+        blocked_by,
         approved_by,
     } = group;
     let project = store::project(project_id)
@@ -852,6 +910,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
             .collect();
         brief::assert_leaves_backlog(&brief, deliverables.as_deref(), &contract)?;
     }
+    dependencies::validate(None, &blocked_by).await?;
     let now = Utc::now();
     let id = store::insert(
         &New {
@@ -887,6 +946,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
         )
         .await?;
     }
+    dependencies::set(id, &blocked_by).await?;
     let version = brief_review::record(id, now).await?;
     if let Some(reviewer) = approved_by {
         brief_review::approve(id, version, reviewer, now).await?;
@@ -1074,6 +1134,22 @@ struct Changes {
     position: Option<i64>,
     runner: Option<runner::Change>,
     deliverables: Option<Vec<Deliverable>>,
+    /// The new `blocked_by` list, replacing the old one; empty clears it.
+    blocked_by: Option<Vec<i64>>,
+}
+
+impl Changes {
+    /// Whether the update changes only `blocked_by`.
+    fn only_blocked_by(&self) -> bool {
+        self.blocked_by.is_some()
+            && self.title.is_none()
+            && self.brief.is_none()
+            && self.status.is_none()
+            && self.mode.is_none()
+            && self.position.is_none()
+            && self.runner.is_none()
+            && self.deliverables.is_none()
+    }
 }
 
 /// Reads a `task:update` body for a task, or for a subtask of `parent`.
@@ -1090,13 +1166,22 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
     let known: &[&str] = if subtask {
         &["title", "brief", "position", "deliverables"]
     } else {
-        &["title", "brief", "status", "mode", "deliverables", "runner"]
+        &[
+            "title",
+            "brief",
+            "status",
+            "mode",
+            "deliverables",
+            "runner",
+            "blocked_by",
+        ]
     };
     for key in map.keys() {
         if !known.contains(&key.as_str()) {
             let message = match key.as_str() {
                 "status" => "the Gateway moves a subtask's status",
                 "position" => "only a subtask has a position",
+                "blocked_by" => "only a top-level task waits for other tasks",
                 _ => "is not a task:update field",
             };
             e.add(key.clone(), message);
@@ -1149,6 +1234,11 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
         },
     };
     let deliverables = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
+    let blocked_by = if subtask {
+        None
+    } else {
+        dependencies::parse(&mut e, map.get("blocked_by"))
+    };
     e.finish()?;
     let runner = if subtask { None } else { runner::field(map)? };
     Ok(Changes {
@@ -1159,6 +1249,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
         position,
         runner,
         deliverables,
+        blocked_by,
     })
 }
 
@@ -1193,6 +1284,7 @@ pub(crate) async fn promote_requested(id: i64) -> Result<(), Refusal> {
         position: None,
         runner: None,
         deliverables: None,
+        blocked_by: None,
     };
     update_task(task, changes).await?;
     publish(UPDATED, id).await
@@ -1201,11 +1293,44 @@ pub(crate) async fn promote_requested(id: i64) -> Result<(), Refusal> {
 /// Applies `c` to a task and answers its id.
 async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     let current = status_of(&task)?;
-    if current == TaskStatus::Todo && store::task_instance(task.id).await?.is_some() {
+    if c.blocked_by.is_some() && !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
         return Err(Refusal::conflict(
-            "tasks.provisioning",
-            "The task has reserved an Instance. Retry start or cancel the task.",
+            "tasks.blocked_by_locked",
+            "A task's blocked_by changes only in backlog or todo, before it starts.",
         ));
+    }
+    if current == TaskStatus::Todo
+        && let Some(binding) = store::task_instance(task.id).await?
+    {
+        // A start that waits for its blockers still takes a change of only its blockers.
+        let waits_for_blockers = binding.instance_id.is_none()
+            && binding
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.code == dependencies::BLOCKED);
+        if !(c.only_blocked_by() && waits_for_blockers) {
+            return Err(Refusal::conflict(
+                "tasks.provisioning",
+                "The task has reserved an Instance. Retry start or cancel the task.",
+            ));
+        }
+    }
+    // A change of only the blockers never touches the brief or its review: Orbit looks at the start again at once.
+    if c.only_blocked_by() {
+        let ids = c.blocked_by.unwrap_or_default();
+        dependencies::validate(Some(task.id), &ids).await?;
+        dependencies::set(task.id, &ids).await?;
+        if current == TaskStatus::Todo {
+            dependencies::changed_after_commit(task.id).await?;
+        }
+        return Ok(task.id);
+    }
+    if let Some(ids) = &c.blocked_by {
+        dependencies::validate(Some(task.id), ids).await?;
+        dependencies::set(task.id, ids).await?;
+        if current == TaskStatus::Todo {
+            dependencies::changed_after_commit(task.id).await?;
+        }
     }
     let subtasks = store::subtasks(task.id).await?;
     if (c.title.is_some() || c.brief.is_some() || c.mode.is_some_and(|m| m != task.mode))

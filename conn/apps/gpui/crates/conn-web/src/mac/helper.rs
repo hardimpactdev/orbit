@@ -151,9 +151,12 @@ fn run_execute_process(framework_binary: &Path) -> Result<i32, WebError> {
 
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
+    // The host-page render process handler: inert for every browser not created by the
+    // persistent CEF host (see `renderer.rs`), so Commander's own views are unaffected.
+    let mut app = super::renderer::RendererApp::new();
     let code = execute_process(
         Some(args.as_main_args()),
-        None::<&mut App>,
+        Some(&mut app),
         std::ptr::null_mut(),
     );
     Ok(code)

@@ -42,6 +42,11 @@ use super::{Budget, Inside, RUNTIME_REFRESH, tool, unhealthy};
 /// The workspace the fleet's runtime is built from, and where `orbit-runtime-refresh` reads the binaries.
 const WORKSPACE: &str = "/srv/workspace";
 const RELEASE: &str = "/srv/workspace/target/release";
+/// Trusted fallback for publishes without a refresh script from a verified main deploy.
+pub(super) const RUNTIME_REFRESH_SCRIPT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../dev/fanout/orbit-runtime-refresh"
+));
 /// How deep the commit's first-parent chain is searched for a published pair.
 const DEPTH: u32 = 200;
 
@@ -240,6 +245,7 @@ impl Runtime {
 /// What the Machine knows: which commits are trusted (on `main`'s first-parent chain in the node's mirror), and the
 /// repository's published builds when it has them.
 pub struct Origin<'a> {
+    pub tools: super::Tools,
     pub on_main: Box<dyn FnMut(&str) -> bool + 'a>,
     pub releases: Option<&'a mut dyn Releases>,
 }
@@ -249,6 +255,7 @@ impl Origin<'_> {
     /// No trusted commit and no published builds: the record, the `VERSION` or a local build.
     pub fn local() -> Self {
         Self {
+            tools: Default::default(),
             on_main: Box::new(|_| false),
             releases: None,
         }
@@ -329,7 +336,7 @@ pub(super) fn ensure(
         && target == Some(&(p.gateway_sha256.clone(), p.agent_sha256.clone()))
     {
         notes.push("an unfinished publish of the commit runs again".into());
-        return publish(sh, budget, pending_path, p, notes);
+        return publish(sh, budget, pending_path, p, notes, &origin.tools);
     }
 
     let eligible = match eligible(sh, commit) {
@@ -470,21 +477,26 @@ pub(super) fn ensure(
         gateway,
         agent,
     };
-    publish(sh, budget, pending_path, pending, notes)
+    publish(sh, budget, pending_path, pending, notes, &origin.tools)
 }
 
-/// Records `pending`, then hands `target/release` to `orbit-runtime-refresh`.
+/// Records `pending`, updates `orbit-runtime-refresh` in the container, then hands `target/release` to it.
 fn publish(
     sh: &mut impl Inside,
     budget: &Budget,
     pending_path: &str,
     pending: Pending,
     notes: Vec<String>,
+    tools: &super::Tools,
 ) -> Result<Runtime, ActionError> {
     tool(sh, RUNTIME_REFRESH, "runtime")?;
     let text = serde_json::to_string(&pending).map_err(|e| unhealthy("runtime", e))?;
     sh.outer(30, &["sh", "-c", super::PERSIST, "sh", pending_path, &text])
         .map_err(|e| unhealthy("runtime", e))?;
+    // A verified deploy has already synchronized its own script, even when the runtime is kept.
+    if tools.refresh.is_none() {
+        super::sync_tool(sh, RUNTIME_REFRESH, RUNTIME_REFRESH_SCRIPT, None)?;
+    }
     let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
     sh.outer(secs, &[RUNTIME_REFRESH])
         .map_err(|e| unhealthy("runtime", e))?;
@@ -809,6 +821,7 @@ mod tests {
     #[derive(Default)]
     struct Container {
         pushed: Vec<String>,
+        pushed_tools: Vec<String>,
         installed: Vec<String>,
         builds: Vec<String>,
         /// The first-parent chain `git rev-list` lists; just [`COMMIT`] when empty.
@@ -836,10 +849,20 @@ mod tests {
             Ok(())
         }
 
+        fn push_tool(&mut self, path: &str, _: &[u8]) -> Result<(), String> {
+            self.pushed_tools.push(path.into());
+            Ok(())
+        }
+
         fn outer(&mut self, _: u64, args: &[&str]) -> Result<String, String> {
             match args {
                 ["uname", "-m"] => return Ok(ARCH.into()),
-                ["sha256sum", ..] => return Ok(format!("{}\n{}", "b".repeat(64), "b".repeat(64))),
+                ["sha256sum", "--", paths @ ..] => {
+                    return Ok(paths
+                        .iter()
+                        .map(|path| format!("{}  {path}\n", "b".repeat(64)))
+                        .collect());
+                }
                 ["su", .., cmd] if cmd.contains("git rev-list") => {
                     return Ok(if self.chain.is_empty() {
                         COMMIT.into()
@@ -883,6 +906,7 @@ mod tests {
                     pending: None,
                 },
                 Origin {
+                    tools: Default::default(),
                     on_main: Box::new(|_| true),
                     releases: Some(&mut releases),
                 },
@@ -899,6 +923,7 @@ mod tests {
                     .map(|&b| staged("/stage", b, COMMIT))
                     .collect::<Vec<_>>()
             );
+            assert_eq!(sh.pushed_tools, [RUNTIME_REFRESH]);
             assert_eq!(
                 sh.installed,
                 successful
@@ -983,6 +1008,7 @@ mod tests {
                 pending: None,
             },
             Origin {
+                tools: Default::default(),
                 on_main: Box::new(|_| true),
                 releases: Some(&mut releases),
             },

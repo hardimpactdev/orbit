@@ -4032,7 +4032,7 @@ mod tests {
             window.press("cmd-shift-a", cx);
             assert!(!files.read(cx).annotations.annotating, "no project yet");
             files.update(cx, |files, cx| {
-                files.sync_annotations(Vec::new(), Default::default(), Default::default(), true, cx)
+                files.sync_annotations(Vec::new(), Default::default(), true, Default::default(), cx)
             });
             window.click("files-mermaid-annotations", cx);
             assert!(

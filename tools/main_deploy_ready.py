@@ -18,25 +18,40 @@ KEYED_LOOKUPS = 5
 BINARIES = ("orbit-gateway", "orbit-agent")
 
 
+def time_left(deadline, subject):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SystemExit(f"builds-main: timed out checking {subject}")
+    return remaining
+
+
 @cache
-def releases(base):
+def releases(base, deadline):
     """Run the candidate's planner against HEAD, as runtime.rs::planner_command does."""
+    flag = "--releases-only"
+    declaration = ("RELEASES_ONLY_FLAG = " + json.dumps(flag)).encode()
+    args = [base]
     with tempfile.TemporaryDirectory() as folder:
         for name in ("plan.py", "surfaces.py", "publishing.py", "publishing.json"):
             blob = f"{base}:tools/ci-plan/{name}"
             if name != "plan.py" and subprocess.run(
-                ["git", "cat-file", "-e", blob], stderr=subprocess.DEVNULL
+                ["git", "cat-file", "-e", blob], stderr=subprocess.DEVNULL,
+                timeout=time_left(deadline, base),
             ).returncode:
                 continue
-            Path(folder, name).write_bytes(subprocess.check_output(["git", "show", blob]))
+            data = subprocess.check_output(["git", "show", blob], timeout=time_left(deadline, base))
+            Path(folder, name).write_bytes(data)
+            # Match runtime.rs::planner_command's exact declaration in the candidate's copy.
+            if name == "plan.py" and declaration in data.splitlines():
+                args.append(flag)
         try:
             output = subprocess.check_output(
                 [sys.executable, "-I", "-B", "-c",
                  "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
                  "sys.argv[0] = sys.path[0] + '/plan.py'; runpy.run_path(sys.argv[0], run_name='__main__')",
-                 folder, base],
+                 folder, *args],
                 env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"},
-                text=True, timeout=180,
+                text=True, timeout=min(180, time_left(deadline, base)),
             )
         except subprocess.CalledProcessError as error:
             # As runtime.rs, a candidate whose own planner cannot judge HEAD is
@@ -110,7 +125,7 @@ def has_active_ancestor(candidates, recent, keyed_cache):
     return False
 
 
-def missing_pairs(chain, assets):
+def missing_pairs(chain, assets, deadline):
     sizes = {a["name"]: a["size"] for a in assets if a["state"] == "uploaded"}
     missing = {}
     for binary in BINARIES:
@@ -120,7 +135,7 @@ def missing_pairs(chain, assets):
             if (0 < sizes.get(name, 0) <= 256 * 1024 * 1024
                     and 0 < sizes.get(name + ".sha256", 0) <= 512):
                 # The runtime stops at the newest complete pair, even on a revert.
-                if index and binary in releases(sha):
+                if index and binary in releases(sha, deadline):
                     missing[binary] = index
                 break
         else:
@@ -140,34 +155,42 @@ def published_assets():
 
 def wait_for_builds(chain):
     deadline = time.monotonic() + 900
-    missing = missing_pairs(chain, published_assets())
+    missing = missing_pairs(chain, published_assets(), deadline)
     while missing:
+        waiting = ", ".join(missing)
+        time_left(deadline, waiting)
         recent = recent_push_runs()
         keyed_cache = {}
         blockers = []
         for binary, limit in missing.items():
             # Only a newer compatible first parent can supersede an unusable pair.
-            candidates = [sha for sha in chain[1:limit] if binary not in releases(sha)]
+            candidates = []
+            for sha in chain[1:limit]:
+                time_left(deadline, binary)
+                if binary not in releases(sha, deadline):
+                    candidates.append(sha)
+            time_left(deadline, binary)
             if not has_active_ancestor(candidates, recent, keyed_cache):
                 blockers.append(binary)
-        remaining = deadline - time.monotonic()
-        if blockers or remaining <= 0:
+        remaining = time_left(deadline, waiting)
+        if blockers:
             # Publication may have finished between the assets and workflow queries.
-            latest = missing_pairs(chain, published_assets())
+            latest = missing_pairs(chain, published_assets(), deadline)
             if latest != missing:
                 missing = latest
                 continue
-            reason = "no compatible ancestor CI run active" if blockers else "timed out"
+            reason = "no compatible ancestor CI run active"
             parent = chain[1] if len(chain) > 1 else "none"
             details = []
-            for binary in blockers or missing:
+            for binary in blockers:
                 limit = missing[binary]
                 last = f"incompatible pair at {chain[limit]}" if limit < len(chain) else "no complete pair"
                 details.append(f"{binary} at {chain[0]} (first parent {parent}, {last})")
             raise SystemExit(f"builds-main: {reason}: " + "; ".join(details))
-        print(f"Waiting for builds-main: {', '.join(missing)}", flush=True)
+        print(f"Waiting for builds-main: {waiting}", flush=True)
         time.sleep(min(15, remaining))
-        missing = missing_pairs(chain, published_assets())
+        time_left(deadline, waiting)
+        missing = missing_pairs(chain, published_assets(), deadline)
     print("builds-main has compatible Linux pairs for orbit-gateway and orbit-agent")
 
 

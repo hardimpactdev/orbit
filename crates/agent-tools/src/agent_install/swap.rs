@@ -88,6 +88,10 @@ pub trait Host {
     fn exe(&mut self, pid: u32) -> Option<PathBuf>;
     /// The agent's last heartbeat health file.
     fn health(&mut self) -> Option<Health>;
+    /// Atomically publishes one install record.
+    fn write_record(&mut self, path: &Path, record: &InstallRecord) -> std::io::Result<()> {
+        write_json(path, record)
+    }
     /// Executable paths of running processes on the host, used to keep versions still referenced
     /// by live sibling units (such as `<prefix>-proxy.service`). Returns `Err` when the process table cannot
     /// be read so callers fail closed instead of pruning blindly.
@@ -163,8 +167,8 @@ pub trait Host {
     fn sleep(&mut self, duration: Duration);
 }
 
-/// Runs the swap and records how it ended.
-pub fn run(plan: &Plan, host: &mut impl Host) -> InstallRecord {
+/// Runs the swap, returning an error if its recovery marker or final receipt cannot be saved.
+pub fn run(plan: &Plan, host: &mut impl Host) -> std::io::Result<InstallRecord> {
     let record = |outcome, error: Option<orbit_proto::ActionError>| InstallRecord {
         id: plan.id,
         version: plan.version.clone(),
@@ -175,7 +179,10 @@ pub fn run(plan: &Plan, host: &mut impl Host) -> InstallRecord {
         busy_reason: None,
         at: Utc::now(),
     };
-    store(plan, &record(InstallOutcome::Swapping, None));
+    // Startup recovery needs this marker even if the terminal write fails.
+    let path = record_path(&plan.state);
+    let swapping = record(InstallOutcome::Swapping, None);
+    retry_record_write(|| host.write_record(&path, &swapping))?;
     let (outcome, error) = swap(plan, host);
     if outcome == InstallOutcome::Installed {
         // Prune before storing `Installed` so the Gateway still holds the node lock and no
@@ -183,8 +190,8 @@ pub fn run(plan: &Plan, host: &mut impl Host) -> InstallRecord {
         prune_old_versions(plan, host);
     }
     let done = record(outcome, error);
-    store(plan, &done);
-    done
+    retry_record_write(|| host.write_record(&path, &done))?;
+    Ok(done)
 }
 
 /// Best-effort cleanup of older `<root>/<version>` folders after a confirmed install.
@@ -276,10 +283,18 @@ fn prune_old_versions(plan: &Plan, host: &mut impl Host) {
     }
 }
 
-pub(super) fn store(plan: &Plan, record: &InstallRecord) {
-    if let Err(err) = write_json(&record_path(&plan.state), record) {
-        tracing::error!(%err, "could not write the install record");
+/// Retry only the atomic write. The swap and its health checks must run just once.
+pub(super) fn retry_record_write(
+    mut write: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for _ in 0..2 {
+        match write() {
+            Ok(()) => return Ok(()),
+            Err(err) => tracing::warn!(%err, "retrying install record write"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
+    write()
 }
 
 fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_proto::ActionError>) {
@@ -738,7 +753,7 @@ fn healthy(
 }
 
 /// The swap's process: reads the plan, runs the swap on this node with the platform's [`Host`] and exits 0 when the
-/// new version runs, 2 when the previous version runs again, 3 when neither came up.
+/// new version runs, 1 on a plan or record error, 2 when the previous version runs again, 3 when neither came up.
 pub fn main(plan_file: &Path) -> ExitCode {
     let plan: Plan = match std::fs::read(plan_file)
         .map_err(|e| e.to_string())
@@ -751,10 +766,20 @@ pub fn main(plan_file: &Path) -> ExitCode {
         }
     };
     let mut host = super::platform::swap_host(&plan);
-    let record = run(&plan, &mut host);
-    // The plan is spent: the record holds the outcome.
-    super::remove_plan(plan_file);
+    let exit = run_plan(plan_file, &plan, &mut host);
     super::platform::swap_ended(&plan);
+    exit
+}
+
+fn run_plan(plan_file: &Path, plan: &Plan, host: &mut impl Host) -> ExitCode {
+    let record = match run(plan, host) {
+        Ok(record) => record,
+        Err(err) => {
+            tracing::error!(%err, id = %plan.id, "could not save install record, retaining plan");
+            return ExitCode::FAILURE;
+        }
+    };
+    super::remove_plan(plan_file);
     tracing::info!(outcome = ?record.outcome, error = ?record.error, "agent install ended");
     ExitCode::from(match record.outcome {
         InstallOutcome::Installed => 0,
@@ -790,12 +815,14 @@ pub(super) fn read_health(state: &Path) -> Option<Health> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_install::plan_path;
 
     /// A node whose agent (and optional sibling proxy) runs whatever binary `current` points at, as systemd would.
     struct Fake {
         plan: Plan,
         start: Instant,
         elapsed: Duration,
+        terminal_failures_left: usize,
         /// Versions whose agent binary starts and keeps publishing heartbeats.
         good: Vec<String>,
         pid: u32,
@@ -834,6 +861,7 @@ mod tests {
                 plan: plan.clone(),
                 start: Instant::now(),
                 elapsed: Duration::ZERO,
+                terminal_failures_left: 0,
                 good: good_vec.clone(),
                 pid: 100,
                 running: Some(plan.previous.clone()),
@@ -935,6 +963,13 @@ mod tests {
                 sha256: None,
                 exe: None,
             })
+        }
+        fn write_record(&mut self, path: &Path, record: &InstallRecord) -> std::io::Result<()> {
+            if record.outcome != InstallOutcome::Swapping && self.terminal_failures_left > 0 {
+                self.terminal_failures_left -= 1;
+                return Err(std::io::Error::other("receipt write failed"));
+            }
+            write_json(path, record)
         }
         fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
             self.record_outcome_during_prune = std::fs::read(record_path(&self.plan.state))
@@ -1042,14 +1077,60 @@ mod tests {
     fn a_good_version_stays_current() {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1", "v2"]);
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert_eq!(record.error, None);
         assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v2"));
         assert_eq!(host.restarts, ["v2"]);
         assert_eq!(stored(&plan), record);
         // The health window is waited out.
-        assert!(host.elapsed >= HEALTH_WINDOW);
+        assert_eq!(host.elapsed, Duration::from_secs(5));
+        clean(&plan);
+    }
+
+    #[test]
+    fn activation_requires_a_persisted_swapping_record() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]);
+        std::fs::create_dir(record_path(&plan.state)).unwrap();
+        assert!(run(&plan, &mut host).is_err());
+        assert_eq!(host.current(), "v1");
+        assert!(host.restarts.is_empty());
+        clean(&plan);
+    }
+
+    #[test]
+    fn terminal_write_retries_without_repeating_the_swap() {
+        let plan = plan();
+        let file = plan_path(&plan.state, plan.id);
+        write_json(&file, &plan).unwrap();
+        let mut host = Fake::new(&plan, &["v1", "v2"]);
+        host.terminal_failures_left = 2;
+
+        assert_eq!(run_plan(&file, &plan, &mut host), ExitCode::SUCCESS);
+        assert_eq!(host.restarts, ["v2"]);
+        assert_eq!(stored(&plan).outcome, InstallOutcome::Installed);
+        assert!(!file.exists());
+        clean(&plan);
+    }
+
+    #[test]
+    fn exhausted_terminal_writes_leave_the_plan_and_swapping_record_for_startup() {
+        let plan = plan();
+        let file = plan_path(&plan.state, plan.id);
+        write_json(&file, &plan).unwrap();
+        let mut host = Fake::new(&plan, &["v1", "v2"]);
+        host.terminal_failures_left = 4;
+
+        assert_eq!(run_plan(&file, &plan, &mut host), ExitCode::FAILURE);
+        assert_eq!(host.terminal_failures_left, 1);
+        let record = stored(&plan);
+        assert_eq!(record.outcome, InstallOutcome::Swapping);
+        assert_eq!(record.id, plan.id);
+        assert_eq!(
+            serde_json::from_slice::<Plan>(&std::fs::read(file).unwrap()).unwrap(),
+            plan
+        );
         clean(&plan);
     }
 
@@ -1057,7 +1138,7 @@ mod tests {
     fn a_version_that_exits_at_once_is_rolled_back() {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1"]);
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::RolledBack);
         assert!(
             record
@@ -1079,7 +1160,7 @@ mod tests {
     fn a_previous_version_that_fails_too_reports_rollback_failed() {
         let plan = plan();
         let mut host = Fake::new(&plan, &[]);
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::RollbackFailed);
         assert!(
             record
@@ -1123,7 +1204,7 @@ mod tests {
         }
         host.running = None;
         let mut stale = Stale(host);
-        let record = run(&plan, &mut stale);
+        let record = run(&plan, &mut stale).unwrap();
         assert_ne!(record.outcome, InstallOutcome::Installed);
         clean(&plan);
     }
@@ -1158,7 +1239,7 @@ mod tests {
         host.running_exes
             .push(runtime::agent(&plan.root, "v0-proxy"));
 
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert!(plan.root.join("v2").is_dir(), "current version kept");
         assert!(plan.root.join("v1").is_dir(), "previous version kept");
@@ -1185,7 +1266,7 @@ mod tests {
             let plan = plan();
             seed_version(&plan.root, "v0-old");
             let mut host = Fake::new(&plan, good);
-            let record = run(&plan, &mut host);
+            let record = run(&plan, &mut host).unwrap();
             assert_ne!(record.outcome, InstallOutcome::Installed);
             assert!(
                 plan.root.join("v0-old").is_dir(),
@@ -1203,7 +1284,7 @@ mod tests {
         seed_version(&plan.root, "v0-old");
         let mut host = Fake::new(&plan, &["v2"]);
         host.fail_running_exes = true;
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert!(plan.root.join("v0-old").is_dir());
         clean(&plan);
@@ -1238,7 +1319,10 @@ mod tests {
             }
         }
         let mut host = ViaCurrent(Fake::new(&plan, &["v1", "v2"]));
-        assert_eq!(run(&plan, &mut host).outcome, InstallOutcome::Installed);
+        assert_eq!(
+            run(&plan, &mut host).unwrap().outcome,
+            InstallOutcome::Installed
+        );
         clean(&plan);
     }
 
@@ -1249,7 +1333,7 @@ mod tests {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1", "v2"]);
         host.flip_fails_after_rename.push("v2".into());
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::RolledBack);
         assert_eq!(
             record.error_code.as_deref(),
@@ -1267,7 +1351,7 @@ mod tests {
         let mut host = Fake::new(&plan, &["v1", "v2"]);
         host.flip_fails_after_rename.push("v2".into());
         host.flip_fails.push("v1".into());
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::RollbackFailed);
         assert_eq!(
             record.error_code.as_deref(),
@@ -1281,7 +1365,7 @@ mod tests {
     fn running_managed_proxy_follows_the_upgraded_binary() {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert_eq!(record.error, None);
         assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v2"));
@@ -1311,7 +1395,7 @@ mod tests {
         let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v0-proxy");
         host.running_exes
             .push(runtime::agent(&plan.root, "v0-other"));
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert_eq!(host.proxy_running.as_deref(), Some("v2"));
         assert_eq!(host.proxy_restarts, ["v2"]);
@@ -1337,7 +1421,7 @@ mod tests {
         let mut host = Fake::new(&plan, &["v1", "v2"]);
         host.proxy_unit = Some("orbit-proxy.service".into());
         host.proxy_active = false;
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert!(host.proxy_restarts.is_empty());
         assert!(!host.proxy_active);
@@ -1348,7 +1432,7 @@ mod tests {
     fn proxy_already_running_target_version_and_ready_skips_restart() {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v2");
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert!(
             host.proxy_restarts.is_empty(),
@@ -1363,7 +1447,7 @@ mod tests {
         let plan = plan();
         seed_version(&plan.root, "v0-old");
         let mut host = Fake::new(&plan, &["v1"]).with_running_proxy("v1");
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::RolledBack);
         assert_eq!(
             record.error_code.as_deref(),
@@ -1387,7 +1471,7 @@ mod tests {
         let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
         host.proxy_good = vec!["v1".into()];
         host.proxy_no_listener = vec!["v2".into()];
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::RolledBack);
         assert_eq!(
             record.error_code.as_deref(),
@@ -1416,7 +1500,7 @@ mod tests {
         let plan_stale = plan();
         let mut stale_host = Fake::new(&plan_stale, &["v1", "v2"]).with_running_proxy("v1");
         stale_host.proxy_stays_stale = true;
-        let record = run(&plan_stale, &mut stale_host);
+        let record = run(&plan_stale, &mut stale_host).unwrap();
         // Because `proxy_stays_stale` keeps proxy on `v1`, rollback to `v1` succeeds cleanly!
         assert_eq!(record.outcome, InstallOutcome::RolledBack);
         assert_eq!(
@@ -1433,7 +1517,7 @@ mod tests {
         let plan_drop = plan();
         let mut drop_host = Fake::new(&plan_drop, &["v1", "v2"]).with_running_proxy("v1");
         drop_host.proxy_drop_after_ready_checks = Some(1);
-        let record = run(&plan_drop, &mut drop_host);
+        let record = run(&plan_drop, &mut drop_host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::RolledBack);
         assert_eq!(
             runtime::current(&plan_drop.root).unwrap().as_deref(),
@@ -1449,7 +1533,7 @@ mod tests {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
         host.proxy_good.clear();
-        let record = run(&plan, &mut host);
+        let record = run(&plan, &mut host).unwrap();
         assert_eq!(record.outcome, InstallOutcome::RollbackFailed);
         assert_eq!(
             record.error_code.as_deref(),

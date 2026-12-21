@@ -112,7 +112,15 @@ pub struct Offer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner_transfer: Option<InnerTransfer>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub concurrent_parts: bool,
+    pub stage_inner: bool,
+}
+
+/// A local preparation receipt. It grants no access to the source.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StagedInner {
+    pub generation: Uuid,
+    pub inner_transfer: Option<InnerTransfer>,
+    pub snapshot_digest: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -134,6 +142,15 @@ pub enum Step {
         /// Prefer this earlier seed on the source's inner ZFS stage, if present.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_base_snapshot: Option<String>,
+    },
+    // Only sent when the container offer explicitly supports separate staging.
+    StageInner {
+        expected: Identity,
+        inner_base_snapshot: Option<String>,
+    },
+    OfferStagedInner {
+        recipient: String,
+        staged: StagedInner,
     },
     Pull {
         part: Part,
@@ -191,16 +208,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn replica_offer_concurrency_is_opt_in() {
+    fn separate_staging_is_opt_in_in_both_upgrade_directions() {
+        #[derive(Deserialize)]
+        struct PreviousOffer {
+            #[serde(default)]
+            concurrent_parts: bool,
+        }
+
         let old = json!({"operation":"op","sealed":"ticket"});
         let mut offer: Offer = serde_json::from_value(old.clone()).unwrap();
-        assert!(!offer.concurrent_parts);
+        assert!(!offer.stage_inner);
         assert_eq!(json!(offer), old);
-        offer.concurrent_parts = true;
-        let wire = json!(offer);
-        assert_eq!(wire["concurrent_parts"], true);
+        let mut concurrent = old;
+        concurrent["concurrent_parts"] = json!(true);
         assert!(
-            serde_json::from_value::<Offer>(wire)
+            !serde_json::from_value::<Offer>(concurrent)
+                .unwrap()
+                .stage_inner
+        );
+
+        offer.stage_inner = true;
+        let wire = json!(offer);
+        assert_eq!(wire["stage_inner"], true);
+        assert!(
+            !serde_json::from_value::<PreviousOffer>(wire)
                 .unwrap()
                 .concurrent_parts
         );

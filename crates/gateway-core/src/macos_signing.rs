@@ -9,10 +9,13 @@
 //! - **Agent Station** ([`ReleaseTarget::AgentStation`], `Conn Server.app`, `.zip`,
 //!   `com.nckrtl.conn-server`)
 //! - **Commander** ([`ReleaseTarget::Commander`], `Commander.app`, `.zip`, `com.nckrtl.conn`,
-//!   exact four flat helpers `conn-browser-panel`, `conn-database-helper`, `conn-cef-helper`, and
-//!   `conn-cef-renderer` with `com.apple.security.cs.allow-jit` restricted exclusively to
-//!   `conn-cef-renderer`, Library Validation enabled everywhere, and gated strictly on a
-//!   Hub-verified [`SignedCefRuntimeBinding`])
+//!   exactly one helper layout: the legacy four flat helpers `conn-browser-panel`,
+//!   `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer`, or `conn-browser-panel`,
+//!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Commander CEF Host.app`
+//!   (`com.nckrtl.conn.cef-host`) holding `conn-cef-host`, `conn-cef-helper`, and
+//!   `conn-cef-renderer`; `com.apple.security.cs.allow-jit` is restricted exclusively to
+//!   `conn-cef-renderer`, Library Validation is enabled everywhere, and signing is gated strictly
+//!   on a Hub-verified [`SignedCefRuntimeBinding`])
 //! - **Darwin Technician** ([`BinaryTarget::DarwinTechnician`], standalone arm64 `orbit-agent`,
 //!   `.tar.gz`, `dev.hardimpact.orbit-agent`)
 //! - **Standalone Chromium (CEF) Runtime** ([`ChromiumTarget::CefFrameworkArm64`], pinned upstream
@@ -54,8 +57,10 @@ pub use orbit_proto::macos_signing::{
     CEF_PYTHON_EXECUTABLE, CEF_PYTHON_EXPECTED_VERSION, CEF_REDISTRIBUTION_NOTICES,
     CEF_RELEASE_TAG, CEF_SIGN_SCRIPT_REL_PATH, CEF_SIGNED_RELEASE_URL, CEF_UPSTREAM_ARCHIVE_FILE,
     CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA1, CEF_UPSTREAM_SHA256, CEF_UPSTREAM_URL, CEF_VERSION,
-    COMMANDER_APP_RECEIPT_FIELDS, COMMANDER_CEF_PLIST_KEYS, CefDistributionPlistKeys,
-    MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
+    COMMANDER_APP_RECEIPT_FIELDS, COMMANDER_CEF_HOST_BUNDLE_PATH, COMMANDER_CEF_PLIST_KEYS,
+    COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+    COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+    CefDistributionPlistKeys, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY,
     SIGNED_CEF_RUNTIME_BINDING_FIELDS, SignedCefRuntimeBinding, cef_signed_release_url,
 };
@@ -278,8 +283,9 @@ pub struct ApprovedPolicy {
     pub developer_id_application_oid: &'static str,
     /// Approved protocol bundle identity (`Conn Server.app`, `Commander.app`, `Orbit Agent.app`, or `Orbit.app`).
     pub bundle: ApprovedBundle,
-    /// Exact approved nested helpers signed inside-out before the outer `.app`.
-    pub helpers: &'static [ApprovedHelper],
+    /// Exact approved nested helper layouts. Each release binds exactly one layout, whose helpers
+    /// are signed inside-out before the outer `.app`.
+    pub helper_layouts: &'static [&'static [ApprovedHelper]],
 }
 
 /// Immutable static signing policy for one standalone macOS arm64 [`BinaryTarget`].
@@ -338,7 +344,7 @@ const AGENT_STATION_POLICY: ApprovedPolicy = ApprovedPolicy {
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
     bundle: ApprovedBundle::Station,
-    helpers: &[ApprovedHelper::FactoryPortal],
+    helper_layouts: &[&[ApprovedHelper::FactoryPortal]],
 };
 
 const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
@@ -351,11 +357,11 @@ const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
     bundle: ApprovedBundle::ConnGpui,
-    helpers: &[
-        ApprovedHelper::ConnBrowserPanel,
-        ApprovedHelper::ConnDatabaseHelper,
-        ApprovedHelper::ConnCefHelper,
-        ApprovedHelper::ConnCefRenderer,
+    helper_layouts: &[
+        COMMANDER_FLAT_CEF_HELPERS,
+        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
     ],
 };
 
@@ -369,7 +375,7 @@ const ORBIT_APP_POLICY: ApprovedPolicy = ApprovedPolicy {
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
     bundle: ApprovedBundle::Orbit,
-    helpers: &[],
+    helper_layouts: &[&[]],
 };
 
 const ORBIT_AGENT_POLICY: ApprovedPolicy = ApprovedPolicy {
@@ -382,7 +388,7 @@ const ORBIT_AGENT_POLICY: ApprovedPolicy = ApprovedPolicy {
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
     bundle: ApprovedBundle::OrbitAgent,
-    helpers: &[],
+    helper_layouts: &[&[]],
 };
 
 const DARWIN_TECHNICIAN_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
@@ -577,46 +583,54 @@ impl ApprovedPolicy {
                 self.bundle
             ));
         }
-        let permitted = self.bundle.permitted_helpers();
-        let mut seen = BTreeSet::new();
-        for &helper in self.helpers {
-            if !permitted.contains(&helper) {
-                return Err(format!(
-                    "helper {helper:?} is not permitted for bundle {:?}",
-                    self.bundle
-                ));
-            }
-            if !seen.insert(helper) {
-                return Err(format!("duplicate helper {helper:?} in static policy"));
-            }
-            verify_designated_requirement(helper.identifier(), &helper.designated_requirement())?;
-            let expected_entitlements: &[&str] = match helper {
-                ApprovedHelper::ConnCefRenderer => &[ALLOW_JIT_ENTITLEMENT],
-                ApprovedHelper::ConnBrowserPanel
-                | ApprovedHelper::ConnDatabaseHelper
-                | ApprovedHelper::ConnCefHelper
-                | ApprovedHelper::FactoryPortal => &[],
-            };
-            if helper.allowed_entitlements() != expected_entitlements {
-                return Err(format!(
-                    "helper {helper:?} entitlements {:?} violate closed policy {:?}",
-                    helper.allowed_entitlements(),
-                    expected_entitlements
-                ));
-            }
-        }
-        let required: BTreeSet<ApprovedHelper> =
-            self.bundle.required_helpers().iter().copied().collect();
-        if seen != required {
+        if self.helper_layouts.is_empty() || self.helper_layouts != self.bundle.helper_layouts() {
             return Err(format!(
-                "policy helpers {seen:?} do not match exact required helpers {required:?} for bundle {:?}",
+                "policy helper layouts {:?} do not match approved layouts {:?} for bundle {:?}",
+                self.helper_layouts,
+                self.bundle.helper_layouts(),
                 self.bundle
             ));
         }
-        for &(first, second) in self.bundle.identical_presign_helper_pairs() {
-            if !seen.contains(&first) || !seen.contains(&second) {
+        for &layout in self.helper_layouts {
+            self.bundle.helper_layout(layout)?;
+            for &helper in layout {
+                verify_designated_requirement(
+                    helper.identifier(),
+                    &helper.designated_requirement(),
+                )?;
+                let expected_entitlements: &[&str] = match helper {
+                    ApprovedHelper::ConnCefRenderer | ApprovedHelper::ConnCefHostRenderer => {
+                        &[ALLOW_JIT_ENTITLEMENT]
+                    }
+                    ApprovedHelper::ConnBrowserPanel
+                    | ApprovedHelper::ConnDatabaseHelper
+                    | ApprovedHelper::ConnCefHelper
+                    | ApprovedHelper::ConnPanelService
+                    | ApprovedHelper::ConnCefHostHelper
+                    | ApprovedHelper::ConnCefHost
+                    | ApprovedHelper::FactoryPortal => &[],
+                };
+                if helper.allowed_entitlements() != expected_entitlements {
+                    return Err(format!(
+                        "helper {helper:?} entitlements {:?} violate closed policy {:?}",
+                        helper.allowed_entitlements(),
+                        expected_entitlements
+                    ));
+                }
+            }
+            let paired: BTreeSet<ApprovedHelper> = self
+                .bundle
+                .identical_presign_helper_pairs_in(layout)
+                .flat_map(|(first, second)| [first, second])
+                .collect();
+            if layout.iter().any(|helper| {
+                helper
+                    .allowed_entitlements()
+                    .contains(&ALLOW_JIT_ENTITLEMENT)
+                    && !paired.contains(helper)
+            }) {
                 return Err(format!(
-                    "identical pre-sign helper pair ({first:?}, {second:?}) missing from bundle {:?} policy",
+                    "layout {layout:?} of bundle {:?} has a CEF renderer without its identical pre-sign helper pair",
                     self.bundle
                 ));
             }
@@ -833,6 +847,7 @@ pub struct ApprovedRelease {
     source_commit: String,
     expected_input_sha256: Sha256Hex,
     signed_cef_runtime: Option<SignedCefRuntimeBinding>,
+    helpers: &'static [ApprovedHelper],
 }
 
 impl ApprovedRelease {
@@ -859,6 +874,12 @@ impl ApprovedRelease {
                 target.policy().bundle_name(),
             )));
         }
+        let [helpers] = target.policy().helper_layouts else {
+            return Err(SignError::PolicyViolation(format!(
+                "release target {target:?} ({}) has more than one helper layout and needs an explicit layout",
+                target.policy().bundle_name(),
+            )));
+        };
         Self::build(
             target,
             repository,
@@ -866,23 +887,34 @@ impl ApprovedRelease {
             source_commit,
             expected_input_sha256,
             None,
+            helpers,
         )
     }
 
     /// Validates and binds a Commander ([`ReleaseTarget::Commander`]) `.app` release to its exact
-    /// source commit, unsigned ZIP digest, and required Hub-verified [`SignedCefRuntimeBinding`].
+    /// source commit, unsigned ZIP digest, required Hub-verified [`SignedCefRuntimeBinding`], and
+    /// the helper layout the Hub verified in the unsigned ZIP ([`COMMANDER_FLAT_CEF_HELPERS`],
+    /// [`COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`], [`COMMANDER_NESTED_CEF_HOST_HELPERS`], or
+    /// [`COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]).
     ///
     /// # Errors
-    /// Returns [`SignError::PolicyViolation`] for an unapproved repository, disabled policy, or
-    /// invalid [`SignedCefRuntimeBinding`], or [`SignError::ValidationFailed`] for a malformed
-    /// `release_version` or `source_commit`.
+    /// Returns [`SignError::PolicyViolation`] for an unapproved repository, disabled policy,
+    /// invalid [`SignedCefRuntimeBinding`], or a helper set that is not exactly one approved
+    /// Commander layout, or [`SignError::ValidationFailed`] for a malformed `release_version` or
+    /// `source_commit`.
     pub fn new_commander(
         repository: &str,
         release_version: impl Into<String>,
         source_commit: impl Into<String>,
         expected_input_sha256: Sha256Hex,
         signed_cef_runtime: SignedCefRuntimeBinding,
+        helpers: &[ApprovedHelper],
     ) -> Result<Self, SignError> {
+        let layout = ReleaseTarget::Commander
+            .policy()
+            .bundle
+            .helper_layout(helpers)
+            .map_err(SignError::PolicyViolation)?;
         Self::build(
             ReleaseTarget::Commander,
             repository,
@@ -890,6 +922,7 @@ impl ApprovedRelease {
             source_commit,
             expected_input_sha256,
             Some(signed_cef_runtime),
+            layout,
         )
     }
 
@@ -900,6 +933,7 @@ impl ApprovedRelease {
         source_commit: impl Into<String>,
         expected_input_sha256: Sha256Hex,
         signed_cef_runtime: Option<SignedCefRuntimeBinding>,
+        helpers: &'static [ApprovedHelper],
     ) -> Result<Self, SignError> {
         let policy = target.policy();
         policy
@@ -950,6 +984,7 @@ impl ApprovedRelease {
             source_commit,
             expected_input_sha256,
             signed_cef_runtime,
+            helpers,
         })
     }
 
@@ -994,6 +1029,13 @@ impl ApprovedRelease {
     #[must_use]
     pub const fn signed_cef_runtime(&self) -> Option<&SignedCefRuntimeBinding> {
         self.signed_cef_runtime.as_ref()
+    }
+
+    /// Exact approved helper layout bound to this release, signed inside-out before the outer
+    /// `.app`.
+    #[must_use]
+    pub const fn helpers(&self) -> &'static [ApprovedHelper] {
+        self.helpers
     }
 }
 
@@ -3845,7 +3887,7 @@ fn build_sign_order(
             let policy = release.policy();
             SignOrder::App(AppSignOrder {
                 bundle: policy.bundle,
-                helpers: policy.helpers.to_vec(),
+                helpers: release.helpers().to_vec(),
                 expected_bundle_id: policy.bundle_id().to_owned(),
                 release_version: release.release_version().to_owned(),
                 source_commit: release.source_commit().to_owned(),
@@ -3936,7 +3978,7 @@ fn build_operation_input(
                 "bundle": policy.bundle,
                 "bundle_id": policy.bundle_id(),
                 "team_id": policy.team_id,
-                "helpers": policy.helpers,
+                "helpers": release.helpers(),
                 "repository": release.repository(),
                 "release_version": release.release_version(),
                 "source_commit": release.source_commit(),
@@ -4738,7 +4780,7 @@ fn validate_operation_input(
                 })?;
             // Pre-Factory-Portal Station runs were signed with `helpers: []`; keep them
             // re-verifiable so promoted releases and rollbacks remain deliverable.
-            let helpers_ok = stored_helpers == policy.helpers
+            let helpers_ok = stored_helpers == release.helpers()
                 || (release.target() == ReleaseTarget::AgentStation && stored_helpers.is_empty());
             if inp.get("bundle") != expected_bundle.as_ref()
                 || inp.get("bundle_id").and_then(Value::as_str) != Some(policy.bundle_id())
@@ -5268,7 +5310,7 @@ fn validate_receipt_fields(
 
             let synthetic_order = AppSignOrder {
                 bundle: policy.bundle,
-                helpers: stored_helpers.unwrap_or(policy.helpers).to_vec(),
+                helpers: stored_helpers.unwrap_or(release.helpers()).to_vec(),
                 expected_bundle_id: policy.bundle_id().to_owned(),
                 release_version: release.release_version().to_owned(),
                 source_commit: release.source_commit().to_owned(),

@@ -55,8 +55,8 @@ pub use agent_links::{
     AgentLinkRevocation, AgentLinkRevocationReason, AgentLinkTarget, LiveAgentLink,
 };
 pub use annotations::{
-    AnnotationOwner, AnnotationReassign, AnnotationReassignError, OrbitAnnotationsClient,
-    ReassignedAnnotation,
+    AnnotationOwner, AnnotationReassign, AnnotationReassignError, AnnotationReassigned,
+    OrbitAnnotationsClient,
 };
 pub use client::{
     OrbitErrorReason, OrbitTasksClient, TasksError, TasksErrorReason, TasksInvalidation,

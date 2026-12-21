@@ -177,7 +177,8 @@ pub(super) async fn fill(cx: &Cx<'_>, args: &Args) -> ToolResult {
             "message": format!("{} Saved for: {hosts}.", status_message("origin_mismatch"))}));
     };
     let field = str_arg(args, "field").unwrap_or_default();
-    let expression = conn_preview::credential_field_expression(field, str_arg(args, "selector"))
+    let selector = str_arg(args, "selector");
+    let expression = conn_preview::credential_field_expression(field, selector)
         .map_err(|error| ToolError::Message(error.to_string()))?;
     let value = match field {
         "username" => Some(login.username.clone()),
@@ -195,8 +196,7 @@ pub(super) async fn fill(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let Some(value) = value.filter(|v| !v.is_empty()) else {
         return Ok(fill_result("no_value"));
     };
-    let input = json!({"initiator": "agent", "field": field, "expectedOrigin": origin,
-        "fieldExpression": expression, "value": value});
+    let input = fill_payload(field, &origin, &expression, selector, &value);
     let filled = if on_desktop {
         match relay("credentialFill", input, Some(tab.to_owned())).await {
             Some(Ok(relayed)) => relayed.value,
@@ -220,6 +220,23 @@ pub(super) async fn fill(cx: &Cx<'_>, args: &Args) -> ToolResult {
     };
     let status = filled["status"].as_str().unwrap_or("insert_failed");
     Ok(fill_result(status))
+}
+
+/// The `credentialFill` input. `fieldExpression` stays for older desktops and server preview
+/// tabs; `selector` carries the caller's raw CSS selector, and is left out when none was given.
+fn fill_payload(
+    field: &str,
+    origin: &str,
+    expression: &str,
+    selector: Option<&str>,
+    value: &str,
+) -> Value {
+    let mut input = json!({"initiator": "agent", "field": field, "expectedOrigin": origin,
+        "fieldExpression": expression, "value": value});
+    if let Some(selector) = selector {
+        input["selector"] = json!(selector);
+    }
+    input
 }
 
 /// Which saved test-login URLs may fill which browser origins (`credentials/credentialOrigin.ts`).
@@ -332,5 +349,37 @@ mod tests {
         );
         assert_eq!(host("ftp://myapp.test"), None);
         assert_eq!(host("\u{0085}myapp.test"), None);
+    }
+
+    #[test]
+    fn fill_payload_carries_the_raw_selector_next_to_the_field_expression() {
+        let selector = "form#login input[name=\"email\"]";
+        let expression =
+            conn_preview::credential_field_expression("username", Some(selector)).unwrap();
+        let input = fill_payload(
+            "username",
+            "https://myapp.test",
+            &expression,
+            Some(selector),
+            "user",
+        );
+        assert_eq!(input["selector"], json!(selector));
+        assert_eq!(input["fieldExpression"], json!(expression));
+        assert_eq!(input["field"], "username");
+        assert_eq!(input["expectedOrigin"], "https://myapp.test");
+        assert_eq!(input["initiator"], "agent");
+    }
+
+    #[test]
+    fn fill_payload_without_selector_keeps_the_old_shape() {
+        let expression = conn_preview::credential_field_expression("password", None).unwrap();
+        let input = fill_payload("password", "https://myapp.test", &expression, None, "pw");
+        assert_eq!(
+            input,
+            json!({"initiator": "agent", "field": "password",
+                "expectedOrigin": "https://myapp.test", "fieldExpression": expression,
+                "value": "pw"})
+        );
+        assert!(input.get("selector").is_none());
     }
 }

@@ -1370,6 +1370,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-cef-host"
+version = "0.1.0"
+dependencies = [
+ "conn-web",
+ "conn-web-proto",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "conn-client"
 version = "0.1.0"
 dependencies = [
@@ -1778,6 +1790,7 @@ dependencies = [
  "cc",
  "cef",
  "cef-dll-sys",
+ "conn-web-proto",
  "crc32fast",
  "flate2",
  "libc",
@@ -1794,6 +1807,16 @@ dependencies = [
  "tracing",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "conn-web-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

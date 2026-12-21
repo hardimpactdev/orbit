@@ -268,9 +268,10 @@ pub(super) fn bind(ip: Ipv4Addr, first: u16, reserved: &[u16]) -> Result<TcpList
 }
 
 fn grant((id, part): Key) -> String {
+    let prefix = crate::executor::firewall::REPLICA_LAN_PEER_PREFIX;
     match part {
-        Part::Container => format!("replica:{id}"),
-        Part::Inner => format!("replica:{id}:inner"),
+        Part::Container => format!("{prefix}{id}"),
+        Part::Inner => format!("{prefix}{id}:inner"),
     }
 }
 

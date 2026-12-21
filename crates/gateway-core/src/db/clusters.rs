@@ -395,3 +395,111 @@ pub async fn router_busy(id: i64) -> Result<bool> {
          AND json_extract(params, '$.cluster_id') = ?1 LIMIT 1")?
         .bind(id).scalar::<i64>().await?.is_some())
 }
+
+/// Whether `node` owns a private Route that is being published or is published.
+pub async fn owns_private_routes(node: &str) -> Result<bool> {
+    Ok(sql(
+        "SELECT 1 FROM routes WHERE node = ?1 AND publication = 'private'
+         AND status IN ('pending', 'activating', 'active') LIMIT 1",
+    )?
+    .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
+/// A member's committed LAN address change its active Router Cluster has not converged on yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanRefresh {
+    pub cluster_id: i64,
+    /// Earlier LAN addresses the Router keeps admitting until the refresh succeeds.
+    pub obsolete: Vec<String>,
+    /// The member joined or left the Cluster's LAN members: its DNS answer must still be published.
+    pub dns_pending: bool,
+}
+
+pub async fn lan_refresh(node: &str) -> Result<Option<LanRefresh>> {
+    sql("SELECT cluster_id, obsolete, dns_pending FROM cluster_lan_refreshes WHERE node = ?1")?
+        .bind(node)
+        .select_one()
+        .await?
+        .map(|r| {
+            Ok(LanRefresh {
+                cluster_id: r.try_get(0)?,
+                obsolete: json(&r, 1)?,
+                dns_pending: r.try_get::<i64>(2)? != 0,
+            })
+        })
+        .transpose()
+}
+
+/// Records a member's LAN change from `previous` to `next` for its Cluster's refresh, in the transaction that writes
+/// the address. An unfinished refresh of the same member keeps its obsolete addresses and pending DNS publication.
+pub async fn record_lan_refresh(
+    id: i64,
+    node: &str,
+    previous: Option<&str>,
+    next: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let pending = lan_refresh(node)
+        .await?
+        .filter(|pending| pending.cluster_id == id);
+    let mut obsolete = pending
+        .as_ref()
+        .map_or_else(Vec::new, |pending| pending.obsolete.clone());
+    if let Some(previous) = previous
+        && !obsolete.iter().any(|ip| ip == previous)
+    {
+        obsolete.push(previous.to_owned());
+    }
+    obsolete.retain(|ip| Some(ip.as_str()) != next);
+    obsolete.sort_unstable();
+    let dns_pending =
+        pending.is_some_and(|pending| pending.dns_pending) || previous.is_some() != next.is_some();
+    sql(
+        "INSERT INTO cluster_lan_refreshes (node, cluster_id, obsolete, dns_pending, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (node) DO UPDATE SET cluster_id = excluded.cluster_id, obsolete = excluded.obsolete,
+             dns_pending = excluded.dns_pending, created_at = excluded.created_at",
+    )?
+    .bind(node)
+    .bind(id)
+    .bind(serde_json::to_string(&obsolete).expect("strings serialize"))
+    .bind(i64::from(dns_pending))
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Ends a member's refresh once its Cluster converged on its LAN address.
+pub async fn finish_lan_refresh(node: &str) -> Result<()> {
+    sql("DELETE FROM cluster_lan_refreshes WHERE node = ?1")?
+        .bind(node)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Ends every member's unfinished LAN refresh in the Cluster after a full Router apply.
+pub async fn finish_cluster_lan_refreshes(id: i64) -> Result<()> {
+    sql("DELETE FROM cluster_lan_refreshes WHERE cluster_id = ?1")?
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The obsolete LAN addresses of the Cluster's current members, by member, that its Router still admits.
+pub async fn obsolete_lan_sources(id: i64) -> Result<Vec<(String, Vec<String>)>> {
+    sql("SELECT r.node, r.obsolete FROM cluster_lan_refreshes r
+         JOIN cluster_nodes m ON m.node = r.node AND m.cluster_id = r.cluster_id
+         WHERE r.cluster_id = ?1 ORDER BY r.node")?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, json(r, 1)?)))
+    .collect()
+}

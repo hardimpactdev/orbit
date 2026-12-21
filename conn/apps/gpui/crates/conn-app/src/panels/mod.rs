@@ -639,8 +639,8 @@ pub struct RightPanel {
     annotations: Option<(
         Vec<AnnotationRecord>,
         conn_state::ClaimerTitles,
-        conn_annotations::AnnotationMoves,
         bool,
+        conn_annotations::MoveTargets,
     )>,
     #[cfg(feature = "panel-api")]
     requests_scope: Option<conn_api_client::store::ApiProjectScope>,
@@ -1111,8 +1111,8 @@ impl RightPanel {
                 p.set_environment(environment, cx);
             }
             p.set_history_context(history.0, history.1, cx);
-            if let Some((records, claimers, moves, ready)) = annotations {
-                p.sync_annotations(records, claimers, moves, ready, cx);
+            if let Some((records, claimers, ready, moves)) = annotations {
+                p.sync_annotations(records, claimers, ready, moves, cx);
             }
             p.set_annotator_environment(self.browser_owner_environment(), cx);
             p.set_context(owner_key.clone(), thread_id, project_id, workspace_root, cx);
@@ -1281,8 +1281,8 @@ impl RightPanel {
             }
             // Before the pending address: opening it records the visit under the project.
             b.set_history_context(history.0, history.1, cx);
-            if let Some((records, claimers, moves, ready)) = annotations {
-                b.sync_annotations(records, claimers, moves, ready, cx);
+            if let Some((records, claimers, ready, moves)) = annotations {
+                b.sync_annotations(records, claimers, ready, moves, cx);
             }
             match pending {
                 Some((_, url, Navigation::User)) => b.navigate(url, cx),
@@ -2609,8 +2609,8 @@ impl RightPanel {
             }
             p.set_screen_candidates(screen_candidates, cx);
             p.set_thread(root, thread, cx);
-            if let Some((records, claimers, moves, ready)) = annotations {
-                p.sync_annotations(records, claimers, moves, ready, cx);
+            if let Some((records, claimers, ready, moves)) = annotations {
+                p.sync_annotations(records, claimers, ready, moves, cx);
             }
             p.set_visible(visible, cx);
         });
@@ -2871,15 +2871,6 @@ impl RightPanel {
             .unwrap_or_default()
     }
 
-    /// Where the Browser, Device and Files panels offer to move the shown pins.
-    #[cfg(test)]
-    pub(crate) fn annotation_moves_for_test(&self) -> conn_annotations::AnnotationMoves {
-        self.annotations
-            .as_ref()
-            .map(|(_, _, moves, _)| moves.clone())
-            .unwrap_or_default()
-    }
-
     /// The claim holders' titles the Browser, Device and Files panels show.
     #[cfg(test)]
     pub(crate) fn annotation_claimers_for_test(&self) -> conn_state::ClaimerTitles {
@@ -2895,29 +2886,29 @@ impl RightPanel {
         &mut self,
         annotations: Vec<conn_state::AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
-        moves: conn_annotations::AnnotationMoves,
         project_ready: bool,
+        moves: conn_annotations::MoveTargets,
         cx: &mut Context<'_, Self>,
     ) {
         self.annotations = Some((
             annotations.clone(),
             claimers.clone(),
-            moves.clone(),
             project_ready,
+            moves.clone(),
         ));
         self.refresh_shown_browser(cx);
         self.files.update(cx, |files, cx| {
             files.sync_annotations(
                 annotations.clone(),
                 claimers.clone(),
-                moves.clone(),
                 project_ready,
+                moves.clone(),
                 cx,
             );
         });
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| {
-                p.sync_annotations(annotations, claimers, moves, project_ready, cx);
+                p.sync_annotations(annotations, claimers, project_ready, moves, cx);
             });
         }
     }
@@ -3176,8 +3167,8 @@ impl RightPanel {
             if let Some(panel) = &self.declarative_browser {
                 let annotations = self.annotations.clone();
                 panel.update(cx, |p, cx| {
-                    if let Some((records, claimers, moves, ready)) = annotations {
-                        p.sync_annotations(records, claimers, moves, ready, cx);
+                    if let Some((records, claimers, ready, moves)) = annotations {
+                        p.sync_annotations(records, claimers, ready, moves, cx);
                     } else {
                         p.refresh_active_surface_context(cx);
                     }
@@ -3198,8 +3189,8 @@ impl RightPanel {
             );
             p.set_project(project, cx);
             p.set_workspace_root(root, cx);
-            if let Some((annotations, claimers, moves, ready)) = annotations {
-                p.sync_annotations(annotations, claimers, moves, ready, cx);
+            if let Some((annotations, claimers, ready, moves)) = annotations {
+                p.sync_annotations(annotations, claimers, ready, moves, cx);
             }
         });
     }

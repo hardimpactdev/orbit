@@ -16,6 +16,7 @@ conn-annotations = { path = "crates/conn-annotations" }
 conn-api-client = { path = "../../crates/conn-api-client" }
 conn-assets = { path = "crates/conn-assets" }
 conn-cache = { path = "../../crates/conn-cache" }
+conn-cef-host = { path = "crates/conn-cef-host" }
 conn-client = { path = "../../crates/conn-client" }
 conn-database = { path = "../../crates/conn-database", default-features = false }
 conn-desktop = { path = "crates/conn-desktop" }
@@ -41,6 +42,7 @@ conn-ui = { path = "crates/conn-ui" }
 conn-vault-xpc = { path = "crates/conn-vault-xpc" }
 conn-video = { path = "crates/conn-video" }
 conn-web = { path = "crates/conn-web" }
+conn-web-proto = { path = "crates/conn-web-proto" }
 conn-web-toolbar = { path = "crates/conn-web-toolbar" }
 
 # Shared wire and contract crates from the sibling conn-server app in this monorepo.

@@ -591,6 +591,7 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
                     Ok(CmdOutput {
                         success: self.1 == Some(0),
                         code: self.1,
+                        signal: None,
                         stdout: "partial".into(),
                         stderr: self.2.into(),
                     })

@@ -1,11 +1,12 @@
 //! `task:request-changes` on disposable fixtures over the Gateway's HTTP API and MCP, with a fake node whose Conn
 //! deduplicates turns by their client request ID and checks every candidate. Every approval publishes, so a request acts
-//! only on the approval its open pull request carries:
+//! only on the head its open pull request carries:
 //! - an approval not yet published, or one whose pull request carries another head or whose republication failed, is
 //!   neither offered nor accepted;
-//! - refusals with no side effects: unauthorized, subtask, unknown task, interactive while still edited, copy gone;
-//! - a published approval offered on a sleeping copy, with stale approvals, busy or ended tasks and a pull request GitHub
-//!   cannot confirm refused.
+//! - refusals with no side effects: unauthorized, legacy body without `head_sha`, subtask, unknown task, interactive
+//!   while still edited, copy gone;
+//! - a published head offered on a sleeping copy, with a stale head, busy, merged or ended tasks and a pull request
+//!   GitHub cannot confirm refused.
 //!
 //! The admitted fixup round on the published pull request runs in `api::extensions::tests::tasks_merge`.
 
@@ -248,7 +249,7 @@ async fn deliver_and_approve(app: &Application, conn: &FakeConn, instance: u64, 
 async fn request(
     s: &TestState,
     task: &Value,
-    approval: &Value,
+    head: &Value,
     feedback: &str,
     id: Uuid,
 ) -> (StatusCode, Value) {
@@ -256,7 +257,7 @@ async fn request(
         s,
         Method::POST,
         &format!("{T}/{task}/request-changes"),
-        Some(json!({"review_approval_id": approval, "feedback": feedback, "request_id": id})),
+        Some(json!({"head_sha": head, "feedback": feedback, "request_id": id})),
     )
     .await
 }
@@ -270,7 +271,8 @@ fn actions(task: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The published approval `task:show` offers, after checking that it is offered with complete and cancel.
+/// The published head `task:show` offers, after checking that it is offered with complete and cancel and that the
+/// deprecated approval identifier is still named next to it.
 async fn offered(s: &TestState, task: &Value) -> Value {
     let shown = show(s, task).await;
     assert_eq!(shown["status"], "waiting_for_review", "{shown}");
@@ -279,12 +281,13 @@ async fn offered(s: &TestState, task: &Value) -> Value {
         ["complete", "cancel", "request_changes"],
         "{shown}"
     );
-    let approval = shown["hub"]["review_approval_id"].clone();
     assert!(
-        approval.as_str().is_some_and(|id| !id.is_empty()),
+        shown["hub"]["review_approval_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
         "{shown}"
     );
-    approval
+    shown["hub"]["head_sha"].clone()
 }
 
 async fn set(sql: &'static str, task: &Value) {
@@ -297,14 +300,15 @@ async fn set(sql: &'static str, task: &Value) {
 }
 
 /// A refused request leaves the approval exactly as it was, and the read no longer offers it while ineligible.
-async fn refused(s: &TestState, task: &Value, approval: &Value, expected: &str) {
+async fn refused(s: &TestState, task: &Value, head: &Value, expected: &str) {
     let shown = show(s, task).await;
     assert!(
         !actions(&shown).contains(&"request_changes".to_owned()),
         "{shown}"
     );
+    assert_eq!(shown["hub"]["head_sha"], Value::Null, "{shown}");
     assert_eq!(shown["hub"]["review_approval_id"], Value::Null, "{shown}");
-    let (status, body) = request(s, task, approval, F1, Uuid::new_v4()).await;
+    let (status, body) = request(s, task, head, F1, Uuid::new_v4()).await;
     assert_eq!(
         (status, code(&body)),
         (StatusCode::CONFLICT, expected),
@@ -372,25 +376,26 @@ async fn an_unpublished_approval_is_refused_and_ineligible_requests_change_nothi
         deliver_and_approve(&app, &conn, instance, C1).await;
         deliver_and_approve(&app, &conn, instance, C2).await;
         let approval = current_approval(&task).await;
+        let head = json!(C2);
         let ops = count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.request_changes'").await;
 
         // The approval's publication started at once; until a pull request carries it, nothing is offered and the
-        // request is refused.
+        // request is refused: the task has no open published pull request.
         let failed = publication_failed(&s, &task).await;
         assert_eq!(failed["pull_request"], Value::Null, "{failed}");
-        refused(&s, &task, &approval, "tasks.publication_started").await;
+        refused(&s, &task, &head, "tasks.pull_request_not_open").await;
         set("UPDATE tasks SET attention_reason = NULL, attention_since = NULL, attention_message = NULL WHERE id = ?1", &task).await;
-        refused(&s, &task, &approval, "tasks.publication_started").await;
+        refused(&s, &task, &head, "tasks.pull_request_not_open").await;
         let (result, is_error) = tool(&s, "task-request-changes", json!({
-            "task": task, "review_approval_id": approval, "feedback": F1, "request_id": Uuid::new_v4(),
+            "task": task, "head_sha": head, "feedback": F1, "request_id": Uuid::new_v4(),
         })).await;
-        assert!(is_error && result["error"]["code"] == "tasks.publication_started", "{result}");
+        assert!(is_error && result["error"]["code"] == "tasks.pull_request_not_open", "{result}");
 
         let slices = show(&s, &task).await["subtasks"].clone();
         let subtask = &slices[0]["id"];
-        let (status, body) = request(&s, subtask, &approval, F1, Uuid::new_v4()).await;
+        let (status, body) = request(&s, subtask, &head, F1, Uuid::new_v4()).await;
         assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.subtask_lifecycle"), "{body}");
-        let (status, body) = request(&s, &json!(999_999), &approval, F1, Uuid::new_v4()).await;
+        let (status, body) = request(&s, &json!(999_999), &head, F1, Uuid::new_v4()).await;
         assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "not_found"), "{body}");
         db::insert_node("outsider", "10.44.0.81", &[], Utc::now()).await.unwrap();
         db::access::set_address("outsider", Some("10.44.0.81")).await.unwrap();
@@ -402,27 +407,49 @@ async fn an_unpublished_approval_is_refused_and_ineligible_requests_change_nothi
                 .await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
+        // An unauthorized caller is refused before its body is read, even a valid one for an offered head.
+        let response = s
+            .app
+            .request(Method::POST, format!("{T}/{task}/request-changes"))
+            .with_ip(std::net::Ipv4Addr::new(10, 44, 0, 81))
+            .json(json!({"head_sha": C2, "feedback": F1, "request_id": Uuid::new_v4()}))
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
         // A pull request whose head is another commit does not carry the approval.
         set("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, '{\"number\": 7, \"url\": \"https://github.com/acme/shop/pull/7\", \"commit\": \"c111111111111111111111111111111111111111\"}')", &task).await;
-        refused(&s, &task, &approval, "tasks.publication_started").await;
-        // Published on the approved head: offered.
+        refused(&s, &task, &head, "tasks.publication_started").await;
+        // Published on the approved head: offered, with the deprecated approval identifier still named.
         set("UPDATE task_publications SET pull_request = json_set(pull_request, '$.commit', 'c222222222222222222222222222222222222222') WHERE task_id = ?1", &task).await;
-        assert_eq!(offered(&s, &task).await, approval);
+        assert_eq!(offered(&s, &task).await, head);
+        assert_eq!(show(&s, &task).await["hub"]["review_approval_id"], approval);
+        // The hosted Tasks panel's legacy body names only the approval: refused before any replay or record, never
+        // bound to the live head, over HTTP and MCP.
+        let legacy = Uuid::new_v4();
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/request-changes"), Some(json!({
+            "request_id": legacy, "review_approval_id": approval, "feedback": F1,
+        }))).await;
+        assert_eq!((status, code(&body)), (StatusCode::UNPROCESSABLE_ENTITY, "tasks.head_sha_required"), "{body}");
+        let (result, is_error) = tool(&s, "task-request-changes", json!({
+            "task": task, "review_approval_id": approval, "feedback": F1, "request_id": legacy,
+        })).await;
+        assert!(is_error && result["error"]["code"] == "tasks.head_sha_required", "{result}");
+        // A head that is not the open pull request's is stale.
+        refused_offered(&s, &task, &json!(C1), "tasks.head_moved").await;
         // A failed republication is refused until it is published again.
         set("UPDATE tasks SET attention_reason = 'publish_failed', attention_since = '2026-12-15 00:00:00+00:00' WHERE id = ?1", &task).await;
-        refused(&s, &task, &approval, "tasks.publication_started").await;
+        refused(&s, &task, &head, "tasks.publication_started").await;
         set("UPDATE tasks SET attention_reason = NULL, attention_since = NULL WHERE id = ?1", &task).await;
         set("UPDATE instances SET status = 'failed' WHERE id = (SELECT instance_id FROM task_instances WHERE task_id = ?1)", &task).await;
-        refused(&s, &task, &approval, "tasks.instance_unavailable").await;
+        refused(&s, &task, &head, "tasks.instance_unavailable").await;
         set("UPDATE instances SET status = 'active' WHERE id = (SELECT instance_id FROM task_instances WHERE task_id = ?1)", &task).await;
         // An interactive task still edited before `task:finish` is refused; after it, it is offered as an automated one.
         set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", &task).await;
-        refused(&s, &task, &approval, "tasks.not_correctable").await;
+        refused(&s, &task, &head, "tasks.not_correctable").await;
         interactive_state(&task, &json!({"turns": 1})).await;
-        refused(&s, &task, &approval, "tasks.not_correctable").await;
+        refused(&s, &task, &head, "tasks.not_correctable").await;
         interactive_state(&task, &json!({"turns": 1, "finished_commit": C2})).await;
-        assert_eq!(offered(&s, &task).await, approval);
+        assert_eq!(offered(&s, &task).await, head);
         assert_eq!(
             count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.request_changes'").await,
             ops,
@@ -431,6 +458,19 @@ async fn an_unpublished_approval_is_refused_and_ineligible_requests_change_nothi
         assert_eq!(show(&s, &task).await["subtasks"], slices);
     })
     .await;
+}
+
+/// A refused request on an offered head leaves the task exactly as it was and still offered.
+async fn refused_offered(s: &TestState, task: &Value, head: &Value, expected: &str) {
+    let before = show(s, task).await;
+    let (status, body) = request(s, task, head, F1, Uuid::new_v4()).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, expected),
+        "{body}"
+    );
+    assert_eq!(show(s, task).await["hub"], before["hub"]);
+    assert_eq!(show(s, task).await["corrections"], json!([]));
 }
 
 /// Records that `task`'s approval of [`C1`] was published as pull request 7, as a finished release leaves it.
@@ -463,47 +503,55 @@ async fn a_published_approval_is_offered_while_asleep_and_refused_while_ineligib
         let shown = show(&s, &task).await;
         assert_eq!(shown["hub"]["power"], "asleep", "{shown}");
         assert_eq!(actions(&shown)[..3], ["complete", "cancel", "request_changes"], "{shown}");
+        let h1 = shown["hub"]["head_sha"].clone();
+        assert_eq!(h1, json!(C1), "{shown}");
         let a1 = shown["hub"]["review_approval_id"].clone();
         assert!(a1.as_str().is_some_and(|id| !id.is_empty()), "{shown}");
 
         // Ineligible requests change nothing.
         let ops = count("SELECT COUNT(*) FROM operations").await;
-        let (status, body) = request(&s, &task, &json!("old"), F1, Uuid::new_v4()).await;
-        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.approval_stale"), "{body}");
-        for (busy, undo) in [
+        let (status, body) = request(&s, &task, &json!(C2), F1, Uuid::new_v4()).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.head_moved"), "{body}");
+        for (busy, undo, expected) in [
             // A publication of the approval is running.
             (
                 "UPDATE task_workflows SET state = json_set(state, '$.publish_operation', '0195e6a0-0000-7000-8000-000000000001') WHERE task_id = ?1",
                 "UPDATE task_workflows SET state = json_set(state, '$.publish_operation', json('null')) WHERE task_id = ?1",
+                "tasks.publication_started",
             ),
             // The pull request merged.
             (
                 "UPDATE tasks SET merged_at = '2026-12-15 00:00:00+00:00' WHERE id = ?1",
                 "UPDATE tasks SET merged_at = NULL WHERE id = ?1",
+                "tasks.pull_request_not_open",
             ),
             (
                 "UPDATE tasks SET attention_reason = 'pull_request_merged', attention_since = '2026-12-15 00:00:00+00:00' WHERE id = ?1",
                 "UPDATE tasks SET attention_reason = NULL, attention_since = NULL WHERE id = ?1",
+                "tasks.pull_request_not_open",
             ),
         ] {
             set(busy, &task).await;
-            refused(&s, &task, &a1, "tasks.publication_started").await;
+            refused(&s, &task, &h1, expected).await;
             set(undo, &task).await;
         }
         for status in ["todo", "running", "completed", "cancelled"] {
             db::sql("UPDATE tasks SET status = ?2 WHERE id = ?1").unwrap()
                 .bind(task.as_i64().unwrap()).bind(status).statement().await.unwrap();
-            let (code_status, body) = request(&s, &task, &a1, F1, Uuid::new_v4()).await;
+            let (code_status, body) = request(&s, &task, &h1, F1, Uuid::new_v4()).await;
             assert_eq!((code_status, code(&body)), (StatusCode::CONFLICT, "tasks.not_correctable"), "{status}: {body}");
         }
         set("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1", &task).await;
         assert_eq!(count("SELECT COUNT(*) FROM operations").await, ops, "refusals start nothing");
         assert_eq!(show(&s, &task).await["hub"]["review_approval_id"], a1);
 
-        // Without a live GitHub answer that the pull request is still open on the approved head, nothing is recorded.
-        // The admitted round runs in `api::extensions::tests::tasks_merge`.
-        let (status, body) = request(&s, &task, &a1, F1, Uuid::new_v4()).await;
-        assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "github.unavailable"), "{body}");
+        // Without a live GitHub answer that the pull request is still open on the head, nothing is recorded. The
+        // deprecated approval identifier next to the head is ignored. The admitted round runs in
+        // `api::extensions::tests::tasks_merge`.
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/request-changes"), Some(json!({
+            "head_sha": h1, "review_approval_id": "ignored", "feedback": F1, "request_id": Uuid::new_v4(),
+        }))).await;
+        assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "tasks.github_unavailable"), "{body}");
         assert_eq!(show(&s, &task).await["corrections"], json!([]));
     })
     .await;

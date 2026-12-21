@@ -22,8 +22,11 @@ pub struct HubTaskState {
     pub instance_id: Option<i64>,
     /// Admitted transitions. An empty list grants nothing.
     pub available_actions: Vec<TaskAction>,
-    /// The current verified approval while `request_changes` is offered, otherwise null. Opaque and unique to each
-    /// approval, never derived from its commit: a new approval of the same commit has a new identifier.
+    /// The open pull request's head while `request_changes` is offered, otherwise null. Send it as `head_sha` with
+    /// task:request-changes, which refuses a head that moved since.
+    pub head_sha: Option<String>,
+    /// Deprecated: send `head_sha` instead. The current verified approval while `request_changes` is offered, otherwise
+    /// null. task:request-changes ignores it.
     pub review_approval_id: Option<String>,
 }
 

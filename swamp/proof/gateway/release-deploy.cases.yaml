@@ -104,11 +104,28 @@ cases:
   - id: healthy-release-and-explicit-rollback
     batch: managed-release-rollback
     exclusive: true
-    covers: [verified, atomic-switch, rollback, automation-pause]
+    covers: [verified, atomic-switch, broker-config-reload, rollback, automation-pause]
     timeout: 240
-    summary: A healthy candidate becomes current, and an explicit rollback serves the original binary with the same database.
+    summary: A healthy candidate updates and reloads the Hub broker config without re-issuing a valid WSS PEM before becoming current, and an explicit rollback serves the original binary without reverting the broker config.
     setup:
       - managed_gateway: {as: previous, candidate: cccccccccccccccccccccccccccccccccccccccc}
+      - node_sh:
+          on: gateway
+          save_stdout: nats_pid
+          cmd: 'systemctl show --property=MainPID --value nats-server.service'
+      - node_sh:
+          on: gateway
+          save_stdout: nats_reloads
+          cmd: 'journalctl -u nats-server.service --no-pager -o cat | grep -c "Reloaded server configuration" || true'
+      - node_sh:
+          on: gateway
+          save_stdout: ws_pem_sha
+          cmd: 'sha256sum /etc/nats/ws.pem | cut -d" " -f1'
+      - node_sh:
+          on: gateway
+          cmd: >-
+            python3 -c 'from pathlib import Path; p = Path("/etc/nats/nats-auth.conf");
+            p.write_text("# stale-broker-config-marker\n" + p.read_text())'
     stages:
       - act:
           - api:
@@ -123,6 +140,22 @@ cases:
               method: GET
               path: /health
               expect: {status: 200, json: [{path: version, equals: cccccccccccccccccccccccccccccccccccccccc}]}
+          - node_sh:
+              on: gateway
+              cmd: 'cat /etc/nats/nats-auth.conf'
+              contains:
+                - '$SYS.ACCOUNT.ORBIT.CONNECT'
+                - 'ping_interval: 20s'
+              lacks:
+                - 'stale-broker-config-marker'
+          - node_sh:
+              on: gateway
+              cmd: >-
+                test "$(stat -c %a:%U:%G /etc/nats/nats-auth.conf)" = "640:root:nats" &&
+                test "$(sha256sum /etc/nats/ws.pem | cut -d" " -f1)" = "${ws_pem_sha}" &&
+                test "$(systemctl show --property=MainPID --value nats-server.service)" = "${nats_pid}" &&
+                after="$(journalctl -u nats-server.service --no-pager -o cat | grep -c "Reloaded server configuration" || true)" &&
+                test "$after" -gt "${nats_reloads}"
       - act:
           - api:
               method: POST
@@ -136,6 +169,12 @@ cases:
           - node_sh:
               on: gateway
               cmd: 'test "$(readlink /opt/orbit-gateway/current)" = "${previous}"'
+          - node_sh:
+              on: gateway
+              cmd: 'cat /etc/nats/nats-auth.conf'
+              contains:
+                - '$SYS.ACCOUNT.ORBIT.CONNECT'
+                - 'ping_interval: 20s'
           - api:
               method: GET
               path: gateway/releases/cccccccccccc

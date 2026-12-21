@@ -78,6 +78,37 @@ pub struct Firewall<N> {
     pub policy: policy::HostPolicy,
 }
 
+impl<N> Firewall<N> {
+    /// Loads the stored operator rules and builds the exact table [`Firewall::sync`] would install,
+    /// without touching the kernel or modifying any file.
+    ///
+    /// Returns the planned [`Ruleset`] (`None` only in [`policy::PolicyMode::Coexist`] with no
+    /// operator rules) and the ordered operator rules.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.input_invalid` or `firewall.store_failed`.
+    pub fn plan(&self) -> Result<(Option<Ruleset>, Vec<FirewallRule>), Failure> {
+        if !policy::table_name(&self.table) {
+            return Err(Failure::from("firewall.input_invalid"));
+        }
+        let stored = load(&self.dir)?.unwrap_or_default();
+        let ruleset = self.ruleset(&stored.rules)?;
+        Ok((ruleset, rules::order(&stored.rules)))
+    }
+
+    /// The table the policy and rules render as; `None` only in [`policy::PolicyMode::Coexist`] with no operator rules.
+    fn ruleset(&self, rules: &[FirewallRule]) -> Result<Option<Ruleset>, Failure> {
+        if self.policy.mode == policy::PolicyMode::Coexist && rules.is_empty() {
+            return Ok(None);
+        }
+        let (input, forward) = rules::table_rules(rules);
+        policy::render_with_policy(&self.table, &input, &forward, &self.policy)
+            .map(Some)
+            .map_err(Failure::from)
+    }
+}
+
 impl<N: Netfilter> Firewall<N> {
     /// `firewall.allow` and `firewall.deny`: adds or updates one rule, then makes the table match.
     ///
@@ -87,11 +118,18 @@ impl<N: Netfilter> Firewall<N> {
     ///
     /// Admission codes from [`rules::admit`] and those of [`Firewall::converge`].
     /// `firewall.allow_unavailable` when an external firewall owns inbound access.
+    /// `firewall.protected_port` when a deny overlaps a `WireGuard` listen port in the host floor.
     pub fn ensure(&self, rule: FirewallRule) -> Result<Value, Failure> {
         if rule.action == Verdict::Allow && self.policy.mode == policy::PolicyMode::Coexist {
             return Err(Failure::new(
                 "firewall.allow_unavailable",
                 "the external firewall controls inbound access on this node",
+            ));
+        }
+        if rule.action == Verdict::Deny && self.policy.covers_wireguard_port(&rule.port) {
+            return Err(Failure::new(
+                "firewall.protected_port",
+                "a deny would overlap a WireGuard port in the node's firewall floor",
             ));
         }
         let stored = load(&self.dir)?.unwrap_or_default();
@@ -181,17 +219,6 @@ impl<N: Netfilter> Firewall<N> {
     pub fn sync(&self) -> Result<bool, Failure> {
         let stored = load(&self.dir)?.unwrap_or_default();
         self.converge(&stored.rules)
-    }
-
-    /// The table the policy and rules render as; `None` only in [`policy::PolicyMode::Coexist`] with no operator rules.
-    fn ruleset(&self, rules: &[FirewallRule]) -> Result<Option<Ruleset>, Failure> {
-        if self.policy.mode == policy::PolicyMode::Coexist && rules.is_empty() {
-            return Ok(None);
-        }
-        let (input, forward) = rules::table_rules(rules);
-        policy::render_with_policy(&self.table, &input, &forward, &self.policy)
-            .map(Some)
-            .map_err(Failure::from)
     }
 
     /// Makes the kernel's table match the rules and answers whether it changed anything. A table that already matches

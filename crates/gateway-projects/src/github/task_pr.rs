@@ -194,6 +194,33 @@ impl Branch<'_> {
     }
 }
 
+fn not_open() -> Refusal {
+    Refusal::conflict(
+        "tasks.pull_request_not_open",
+        "The task's pull request closed or was replaced during the revision. No other pull request is opened in its place.",
+    )
+}
+
+/// What a publication does on GitHub.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    /// Open the task's first pull request.
+    Open,
+    /// Update the task's open pull request with this number.
+    Update(u64),
+}
+
+/// A task with a recorded pull request only ever updates that one, still open on its branch; only a task with none
+/// opens one.
+fn target(open: Option<Pull>, recorded: Option<u64>) -> HostResult<Target> {
+    match (open, recorded) {
+        (None, None) => Ok(Target::Open),
+        (Some(pull), None) => Ok(Target::Update(pull.number)),
+        (Some(pull), Some(number)) if pull.number == number => Ok(Target::Update(number)),
+        (_, Some(_)) => Err(not_open()),
+    }
+}
+
 pub async fn ready(
     api: &str,
     token: &str,
@@ -214,8 +241,8 @@ pub async fn ready(
             send(call(Method::GET, &path).query(&[("state", "open"), ("head", source.as_str())]))
         })
         .await?;
-    let pull: Pull = match open {
-        None => {
+    let pull: Pull = match target(open, review.pull_request)? {
+        Target::Open => {
             send(call(Method::POST, &path).json(&Open {
                 text,
                 head: branch.head,
@@ -224,11 +251,17 @@ pub async fn ready(
             }))
             .await?
         }
-        Some(pull) => {
-            send(call(Method::PATCH, &format!("{path}/{}", pull.number)).json(&text)).await?
+        Target::Update(number) => {
+            send(call(Method::PATCH, &format!("{path}/{number}")).json(&text)).await?
         }
     };
     branch.verify(&pull, commit)?;
+    if review
+        .pull_request
+        .is_some_and(|number| number != pull.number)
+    {
+        return Err(not_open());
+    }
     if pull.draft {
         mark_ready(&client, api, token, &pull.node_id, commit).await?;
     }
@@ -356,6 +389,27 @@ mod tests {
         let (result, reads) = open_pull(&[Duration::ZERO; 3], |_| Ok(vec![pull(STALE)])).await;
         assert_eq!(result.err().unwrap().code, HEAD_MISMATCH);
         assert_eq!(reads, 4);
+    }
+
+    /// A revision updates only the task's recorded pull request: one that closed or was replaced fails closed instead
+    /// of opening another.
+    #[test]
+    fn a_recorded_pull_request_is_updated_and_never_replaced() {
+        assert_eq!(target(None, None).unwrap(), Target::Open);
+        assert_eq!(
+            target(Some(pull(FRESH)), None).unwrap(),
+            Target::Update(458)
+        );
+        assert_eq!(
+            target(Some(pull(FRESH)), Some(458)).unwrap(),
+            Target::Update(458)
+        );
+        for refused in [
+            target(None, Some(458)),
+            target(Some(pull(FRESH)), Some(457)),
+        ] {
+            assert_eq!(refused.unwrap_err().code, "tasks.pull_request_not_open");
+        }
     }
 
     #[tokio::test]

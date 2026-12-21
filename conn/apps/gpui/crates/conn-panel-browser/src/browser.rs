@@ -47,7 +47,7 @@ use super::browser_inline_logins::{
 use super::browser_passkeys::{self as passkeys, PasskeyGate, PasskeyMessage, PasskeyOp};
 use crate::preview_host::{BrowserHandle, PageFacts};
 use conn_annotations::{
-    AnnotationAction, AnnotationSubject, AnnotationUiState, QueuePopoverAnchor,
+    AnnotationAction, AnnotationSubject, AnnotationUiState, MoveTargets, QueuePopoverAnchor,
     QueuePopoverCallbacks, render_queue_popover,
 };
 #[cfg(feature = "panel-web-toolbar")]
@@ -931,19 +931,19 @@ impl BrowserPanel {
         &mut self,
         annotations: Vec<AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
-        moves: conn_annotations::AnnotationMoves,
         project_ready: bool,
+        moves: MoveTargets,
         cx: &mut Context<'_, Self>,
     ) {
         if self.annotations.annotations == annotations
             && self.annotations.claimers == claimers
-            && self.annotations.moves == moves
             && self.annotations.project_ready == project_ready
+            && self.annotations.moves == moves
         {
             return;
         }
         self.annotations
-            .sync(annotations, claimers, moves, project_ready);
+            .sync(annotations, claimers, project_ready, moves);
         self.annotations_revision = self.annotations_revision.wrapping_add(1);
         cx.notify();
     }
@@ -3148,7 +3148,7 @@ impl BrowserPanel {
                     });
                 })
             },
-            on_set_moving: {
+            on_toggle_move: {
                 let entity = entity.clone();
                 Rc::new(move |moving, _, cx| {
                     entity.update(cx, |this, cx| {
@@ -3159,15 +3159,10 @@ impl BrowserPanel {
             },
             on_reassign: {
                 let entity = entity.clone();
-                Rc::new(move |id, expected_revision, to, _, cx| {
+                Rc::new(move |action, _, cx| {
                     entity.update(cx, |this, cx| {
                         this.annotations.moving = None;
-                        cx.emit(AnnotationAction::Reassign {
-                            id,
-                            expected_revision,
-                            to_environment_id: to.environment_id,
-                            to_thread_id: to.thread_id,
-                        });
+                        cx.emit(action);
                         cx.notify();
                     });
                 })

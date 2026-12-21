@@ -515,6 +515,8 @@ async fn reconcile_task(
     // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
     if pull.state != "open" {
         state::closed(project, number).await?;
+        // Closed without a merge, whatever closed it: the task that published it is cancelled unless it reopens first.
+        crate::merged::closed_unmerged(project, number).await?;
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;

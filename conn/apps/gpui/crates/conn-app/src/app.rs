@@ -526,6 +526,8 @@ pub(crate) struct ConnApp {
     perf_shell_pending: bool,
     /// The project queue followed over `annotations.subscribe`, on the open thread's environment.
     annotation_subscription: Option<annotations::AnnotationSubscription>,
+    /// Move to… requests out to the Orbit Hub (`annotation:reassign`).
+    annotation_moves: annotations::AnnotationMoves,
     files_subscription: Option<FilesSubscription>,
     /// Live annotations queue for `annotation_subscription`.
     annotations: Vec<conn_state::AnnotationRecord>,
@@ -1269,6 +1271,7 @@ impl ConnApp {
             perf_open_pending_chat: false,
             perf_shell_pending: true,
             annotation_subscription: None,
+            annotation_moves: annotations::AnnotationMoves::default(),
             files_subscription: None,
             annotations: Vec::new(),
         };
