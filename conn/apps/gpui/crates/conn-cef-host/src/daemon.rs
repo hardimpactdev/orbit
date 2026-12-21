@@ -33,9 +33,7 @@
 
 use crate::backend::PageBackend;
 use crate::registry::{ConnId, Registry};
-use conn_web::ipc::{
-    Connection, FirstFrame, HostLock, IpcError, IpcServer, PeerRequirement,
-};
+use conn_web::ipc::{Connection, FirstFrame, HostLock, IpcError, IpcServer, PeerRequirement};
 use conn_web_proto::{ClientToHost, Hello, HostToClient, RejectReason, ShutdownReason};
 use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
@@ -254,11 +252,7 @@ pub fn run<B: PageBackend>(
         if let Some(exit) = exit {
             break exit;
         }
-        flush(
-            &mut registry,
-            &mut clients,
-            Instant::now() + FLUSH_BUDGET,
-        );
+        flush(&mut registry, &mut clients, Instant::now() + FLUSH_BUDGET);
     };
 
     // No new client from here on; the acceptor notices within its poll interval.
@@ -268,16 +262,21 @@ pub fn run<B: PageBackend>(
     }
     let deadline = Instant::now() + EXIT_BUDGET;
     flush(&mut registry, &mut clients, deadline);
-    for (_, conn) in std::mem::take(&mut clients) {
-        // Sequential, one budget for all: once it is spent the rest close without a word.
-        let left = deadline.min(Instant::now() + WRITE_TIMEOUT);
-        conn.close_until(exit.reason(), left);
-    }
+    say_goodbye(std::mem::take(&mut clients), exit.reason(), deadline);
     // Dropping the server stops accepting and removes the socket, under the caller's lock.
     let _ = acceptor.join();
     Stopped {
         backend: registry.into_backend(),
         result: Ok(exit),
+    }
+}
+
+/// Sends every client `SHUTDOWN` with `reason` and closes it, one after the other, all by
+/// `deadline`: each gets at most [`WRITE_TIMEOUT`], and once the deadline passed the rest close
+/// without a word.
+fn say_goodbye(clients: BTreeMap<ConnId, Connection>, reason: ShutdownReason, deadline: Instant) {
+    for (_, conn) in clients {
+        conn.close_until(reason, deadline.min(Instant::now() + WRITE_TIMEOUT));
     }
 }
 
@@ -346,12 +345,18 @@ impl Timers {
         clients: usize,
     ) -> Option<Instant> {
         if clients == 0 {
-            return self.alone_since.zip(self.grace).map(|(since, grace)| since + grace);
+            return self
+                .alone_since
+                .zip(self.grace)
+                .map(|(since, grace)| since + grace);
         }
         let orphan = self
             .grace
             .and_then(|grace| registry.next_orphan_deadline(grace));
-        let idle = self.idle_since.zip(self.idle).map(|(since, idle)| since + idle);
+        let idle = self
+            .idle_since
+            .zip(self.idle)
+            .map(|(since, idle)| since + idle);
         match (orphan, idle) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -392,7 +397,10 @@ fn flush<B: PageBackend>(
             let left = deadline.saturating_duration_since(now);
             let until = now + left.clamp(MIN_WRITE, WRITE_TIMEOUT);
             let fd = message.fd.as_ref().map(|fd| fd.as_fd());
-            if conn.send_message_until(&message.message, fd, until).is_err() {
+            if conn
+                .send_message_until(&message.message, fd, until)
+                .is_err()
+            {
                 // What the detach queues for the others goes out in the next round.
                 evict(registry, clients, message.to);
             }
@@ -435,10 +443,7 @@ fn handshake(mut conn: Connection, hello: &Hello, timeout: Duration, tx: &Sender
         Ok(FirstFrame::Shutdown(ShutdownReason::Replaced)) => {
             eprintln!("conn-cef-host: pid {pid} replaces this host");
             // Best effort: the sender may be gone already.
-            conn.close_until(
-                ShutdownReason::HostExiting,
-                Instant::now() + WRITE_TIMEOUT,
-            );
+            conn.close_until(ShutdownReason::HostExiting, Instant::now() + WRITE_TIMEOUT);
             let _ = tx.send(Event::Replaced);
         }
         Ok(FirstFrame::Shutdown(reason)) => {
@@ -476,4 +481,180 @@ fn spawn_reader(id: ConnId, mut conn: Connection, tx: Sender<Event>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stub::StubBackend;
+    use conn_web_proto::{PagePolicy, ProfileSelector, RequestId};
+
+    const ARCHIVE: &str = "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
+
+    fn config(grace_ms: u64, idle_ms: u64) -> DaemonConfig {
+        let mut config = DaemonConfig::new(PeerRequirement::SameUser, Hello::new(ARCHIVE, "dev"));
+        config.disconnect_grace = Some(Duration::from_millis(grace_ms));
+        config.idle_exit = Some(Duration::from_millis(idle_ms));
+        config
+    }
+
+    fn create(registry: &mut Registry<StubBackend>, conn: ConnId) {
+        registry.handle(
+            conn,
+            ClientToHost::CreatePage {
+                request: RequestId(1),
+                url: "https://a.test/".into(),
+                profile: ProfileSelector::Shared,
+                policy: PagePolicy::default(),
+                width: 32,
+                height: 16,
+                scale_milli: 2000,
+            },
+        );
+        registry.pump_backend();
+        drop(registry.take_outbound());
+    }
+
+    #[test]
+    fn the_disconnect_grace_runs_from_the_start_and_a_client_cancels_it() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut registry = Registry::new(StubBackend::new());
+        let mut timers = Timers::new(&config(400, 100), t0);
+        assert_eq!(timers.next_deadline(&registry, 0), Some(t0 + ms(400)));
+        assert_eq!(timers.tick(&mut registry, 0, t0 + ms(399)), None);
+        // A client cancels it.
+        assert_eq!(timers.tick(&mut registry, 1, t0 + ms(399)), None);
+        create(&mut registry, 1);
+        assert_eq!(
+            timers.tick(&mut registry, 1, t0 + ms(5_000)),
+            None,
+            "served"
+        );
+        // The last client leaves: a fresh grace.
+        let left = t0 + ms(6_000);
+        assert_eq!(timers.tick(&mut registry, 0, left), None);
+        assert_eq!(timers.next_deadline(&registry, 0), Some(left + ms(400)));
+        assert_eq!(timers.tick(&mut registry, 0, left + ms(399)), None);
+        assert_eq!(
+            timers.tick(&mut registry, 0, left + ms(400)),
+            Some(Exit::Orphaned)
+        );
+        // Turned off, it never fires.
+        let mut off = Timers::new(&config(0, 0), t0);
+        assert_eq!(off.next_deadline(&registry, 0), None);
+        assert_eq!(off.tick(&mut registry, 0, t0 + ms(3_600_000)), None);
+    }
+
+    #[test]
+    fn the_idle_exit_waits_for_a_client_and_fires_with_no_page() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut registry = Registry::new(StubBackend::new());
+        let mut timers = Timers::new(&config(10_000, 100), t0);
+        // No client and no page: only the grace runs.
+        assert_eq!(timers.tick(&mut registry, 0, t0 + ms(5_000)), None);
+        assert_eq!(timers.next_deadline(&registry, 0), Some(t0 + ms(10_000)));
+        // A client and no page: the idle clock starts.
+        let connected = t0 + ms(5_000);
+        assert_eq!(timers.tick(&mut registry, 1, connected), None);
+        assert_eq!(
+            timers.next_deadline(&registry, 1),
+            Some(connected + ms(100))
+        );
+        // A page stops it.
+        create(&mut registry, 1);
+        assert_eq!(timers.tick(&mut registry, 1, connected + ms(99)), None);
+        assert_eq!(timers.tick(&mut registry, 1, connected + ms(1_000)), None);
+        // The pages go away; it starts again and fires.
+        registry.shut_down();
+        drop(registry.take_outbound());
+        let empty = connected + ms(2_000);
+        assert_eq!(timers.tick(&mut registry, 1, empty), None);
+        assert_eq!(
+            timers.tick(&mut registry, 1, empty + ms(100)),
+            Some(Exit::Idle)
+        );
+        // Everyone leaves before it fires: the idle exit is off while alone.
+        let mut timers = Timers::new(&config(10_000, 100), t0);
+        let mut registry = Registry::new(StubBackend::new());
+        assert_eq!(timers.tick(&mut registry, 1, t0), None);
+        assert_eq!(timers.tick(&mut registry, 0, t0 + ms(50)), None);
+        assert_eq!(
+            timers.tick(&mut registry, 0, t0 + ms(5_000)),
+            None,
+            "suppressed while disconnected"
+        );
+    }
+
+    #[test]
+    fn orphan_eviction_runs_only_while_clients_are_connected() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut registry = Registry::new(StubBackend::new());
+        let mut timers = Timers::new(&config(400, 0), t0);
+        create(&mut registry, 1);
+        registry.disconnected(1);
+        drop(registry.take_outbound());
+        // Two clients are connected; the page's clock starts.
+        assert_eq!(timers.tick(&mut registry, 2, t0), None);
+        assert_eq!(timers.next_deadline(&registry, 2), Some(t0 + ms(400)));
+        // Everyone leaves: the page clock stops, only the host's grace runs.
+        assert_eq!(timers.tick(&mut registry, 0, t0 + ms(300)), None);
+        assert_eq!(timers.next_deadline(&registry, 0), Some(t0 + ms(700)));
+        // A client returns: a whole grace to attach.
+        let back = t0 + ms(600);
+        assert_eq!(timers.tick(&mut registry, 1, back), None);
+        assert_eq!(timers.tick(&mut registry, 1, back + ms(399)), None);
+        assert_eq!(registry.page_count(), 1);
+        assert_eq!(timers.tick(&mut registry, 1, back + ms(400)), None);
+        assert_eq!(registry.page_count(), 0, "evicted");
+    }
+
+    /// Connected pairs through a real socket, the host ends returned.
+    fn host_ends(
+        dir: &std::path::Path,
+        count: usize,
+    ) -> (IpcServer, Vec<Connection>, Vec<Connection>) {
+        let server = IpcServer::bind(dir, PeerRequirement::SameUser).expect("bind");
+        let mut hosts = Vec::new();
+        let mut clients = Vec::new();
+        for _ in 0..count {
+            std::thread::scope(|scope| {
+                let accept = scope.spawn(|| server.accept_timeout(Duration::from_secs(10)));
+                let client =
+                    conn_web::ipc::connect(dir, &PeerRequirement::SameUser).expect("connect");
+                hosts.push(accept.join().expect("accept thread").expect("accept"));
+                clients.push(client);
+            });
+        }
+        (server, hosts, clients)
+    }
+
+    #[test]
+    fn the_goodbye_shares_one_budget_across_stalled_clients() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_server, hosts, _clients) = host_ends(&root.path().join("ns"), 5);
+        // Fill each client's socket: nobody reads, so a `SHUTDOWN` cannot fit.
+        let mut stalled = BTreeMap::new();
+        for (id, mut host) in (1..).zip(hosts) {
+            let chunk = vec![0u8; 64 * 1024];
+            while host
+                .send_until(
+                    &chunk,
+                    None,
+                    Some(Instant::now() + Duration::from_millis(20)),
+                )
+                .is_ok()
+            {}
+            stalled.insert(id, host);
+        }
+        let started = Instant::now();
+        say_goodbye(stalled, ShutdownReason::HostExiting, started + EXIT_BUDGET);
+        let took = started.elapsed();
+        assert!(
+            took < EXIT_BUDGET + Duration::from_millis(100),
+            "five stalled clients took {took:?}, not 5 x {WRITE_TIMEOUT:?}"
+        );
+    }
 }

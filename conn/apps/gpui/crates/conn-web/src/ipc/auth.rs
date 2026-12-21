@@ -636,7 +636,11 @@ mod tests {
         #[cfg(not(conn_web_official_release))]
         {
             let peer = authenticate(a.as_fd(), &PeerRequirement::SameUser).expect("same user");
-            assert_eq!(peer.cdhash.as_deref(), Some(on_disk.as_slice()), "same user");
+            assert_eq!(
+                peer.cdhash.as_deref(),
+                Some(on_disk.as_slice()),
+                "same user"
+            );
             let identifier = own_signing_identifier().expect("identifier");
             let peer = authenticate(a.as_fd(), &PeerRequirement::AdHocIdentifier { identifier })
                 .expect("ad hoc");

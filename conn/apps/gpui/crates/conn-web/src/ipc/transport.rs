@@ -118,11 +118,7 @@ fn open_lock_file(dir: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     if create {
-        options
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600);
+        options.write(true).create(true).truncate(false).mode(0o600);
     }
     let file = options
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
@@ -763,7 +759,8 @@ fn wait_writable(socket: BorrowedFd<'_>, deadline: Instant) -> Result<bool, IpcE
             return Ok(false);
         }
         // Rounded up, so the wait never ends just before the deadline and spins.
-        let millis = libc::c_int::try_from(left.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+        let millis =
+            libc::c_int::try_from(left.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
         let mut poll = libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLOUT,

@@ -125,7 +125,10 @@ mod tests {
         assert!(!sigterm_received(), "nothing yet");
         // SAFETY: `raise` delivers the signal to this thread; the handler only sets a flag.
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-        assert!(sigterm_received(), "the flag is set and this test still runs");
+        assert!(
+            sigterm_received(),
+            "the flag is set and this test still runs"
+        );
     }
 
     #[test]

@@ -1183,7 +1183,11 @@ fn the_server_reads_the_first_frame_before_its_hello() {
     });
     let accepted = host.accept_preamble(&hello(), TIMEOUT);
     let (_client, client_result) = other.join().expect("client thread");
-    assert_eq!(accepted.expect("host"), FirstFrame::Hello, "a matching HELLO");
+    assert_eq!(
+        accepted.expect("host"),
+        FirstFrame::Hello,
+        "a matching HELLO"
+    );
     client_result.expect("the client's own handshake is unchanged");
 
     // A mismatched HELLO still gets the server's HELLO, then SHUTDOWN.
@@ -1238,7 +1242,8 @@ fn a_first_frame_replaced_is_read_after_its_sender_left() {
     });
     let mut host = accepted;
     assert_eq!(
-        host.accept_preamble(&hello(), TIMEOUT).expect("first frame"),
+        host.accept_preamble(&hello(), TIMEOUT)
+            .expect("first frame"),
         FirstFrame::Shutdown(ShutdownReason::Replaced),
         "read although its sender left"
     );
@@ -1253,8 +1258,8 @@ fn a_first_frame_replaced_is_read_after_its_sender_left() {
     // Before the server accepted: the kernel no longer names the peer, so it cannot be
     // authenticated and its frame is never read. A replacing client keeps its connection open
     // until the server accepted it (its own `connect` authenticates the server first).
-    let mut raw = std::os::unix::net::UnixStream::connect(dir.join(ipc::SOCKET_FILE))
-        .expect("raw connect");
+    let mut raw =
+        std::os::unix::net::UnixStream::connect(dir.join(ipc::SOCKET_FILE)).expect("raw connect");
     let bytes = conn_web_proto::encode(&Preamble::Shutdown {
         reason: ShutdownReason::Replaced,
     })
@@ -1263,9 +1268,14 @@ fn a_first_frame_replaced_is_read_after_its_sender_left() {
     frame.extend(&bytes);
     raw.write_all(&frame).expect("write");
     drop(raw);
-    let refused = server.accept_timeout(TIMEOUT).expect_err("an unidentifiable peer");
+    let refused = server
+        .accept_timeout(TIMEOUT)
+        .expect_err("an unidentifiable peer");
     assert!(
-        matches!(refused, IpcError::PeerRejected(PeerRejection::Credentials(_))),
+        matches!(
+            refused,
+            IpcError::PeerRejected(PeerRejection::Credentials(_))
+        ),
         "fails closed: {refused:?}"
     );
 }

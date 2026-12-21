@@ -567,7 +567,9 @@ fn commander_launch_turns_the_idle_exit_off() {
     let args = options.timer_args();
     assert_eq!(
         args,
-        ["--idle-exit-ms", "0"].map(std::ffi::OsString::from).to_vec(),
+        ["--idle-exit-ms", "0"]
+            .map(std::ffi::OsString::from)
+            .to_vec(),
         "the host is told so"
     );
 }
