@@ -23,19 +23,23 @@ Every device and thread reads the same list, so a capture made on one machine ca
 
 ## Callers inside an Instance
 
+<Note>
+The Orbit-services door is planned. No annotation route is forwarded through it yet. Mac VMs come first, see [Rollout](#rollout).
+</Note>
+
 A caller on a node reaches the Hub over WireGuard, and the Hub knows it by its WireGuard address. A process inside an Instance has no WireGuard address of its own, so it cannot call the Hub that way. A Mac VM guest (an Instance cloned from a VM template) has no other route to the Hub at all.
 
-Inside an Instance, Annotator and the Instance's Factory (Conn Server) instead call the Hub through their host's **Orbit-services door**, the same listener on the bridge address and port `8319` that serves the [container model forwarder](/concepts/ai-router#container-model-forwarder):
+Inside an Instance, Annotator and the Instance's Factory (Conn Server) will call the Hub through their host's **Orbit-services door**, the same listener on the bridge address and port `8319` that serves the [container model forwarder](/concepts/ai-router#container-model-forwarder):
 
-1. The caller sends the request to `http://<bridge>:8319` with the Hub path unchanged, and with the Instance credential as `Authorization: Bearer`.
-2. The host checks the credential and forwards only the annotation routes below. It sends the request to the Hub as the host node, with its node proof and `X-Orbit-Instance: <id>`.
-3. The Hub checks the node proof and narrows the caller to that one Instance: its own environment and the Projects it reaches. `X-Orbit-Instance` only ever narrows a caller. The Hub refuses it on a request without valid node proof.
+1. The caller will send the request to `http://<bridge>:8319` with the Hub path unchanged, and with the Instance credential as `Authorization: Bearer`.
+2. The host will check the credential and forward only the annotation routes below. It will send the request to the Hub as the host node, with its node proof and `X-Orbit-Instance: <id>`.
+3. The Hub will check the node proof and narrow the caller to that one Instance: its own environment and the Projects it reaches. `X-Orbit-Instance` only ever narrows a caller. The Hub will refuse it on a request without valid node proof.
 
-The VM or container never holds or uses the host's identity. The host proves who forwarded the request, and the Hub alone decides what the Instance may do.
+The VM or container will never hold or use the host's identity. The host will prove who forwarded the request, and the Hub alone will decide what the Instance may do.
 
 ### Routes the door forwards
 
-The door forwards these Hub routes and no others:
+Once built, the door will forward these Hub routes and no others. This is planned.
 
 | Method | Path |
 | --- | --- |
@@ -44,25 +48,25 @@ The door forwards these Hub routes and no others:
 | `POST` | `/api/v1/annotations/{id}/claim`, `/complete`, `/release`, `/reassign` |
 | `PUT`, `GET` | `/api/v1/annotations/{id}/screenshot`, at most 8 MiB, streamed |
 
-[`annotation:resolve-target`](/api/annotations/resolve-target), annotator task batches and realtime are not forwarded.
+[`annotation:resolve-target`](/api/annotations/resolve-target), annotator task batches and realtime will not be forwarded.
 
 ### Rollout
 
-Mac VMs use the door first, because they have no other way to reach the Hub. Each guest's `~/.config/orbit/model.env` gains `ORBIT_SERVICES_URL=http://192.168.64.1:8319` and `ORBIT_INSTANCE_FILE`, and the guest gets `~/.config/orbit/instance` in the same format as a container's `/etc/orbit/instance`. This is planned.
+Mac VMs will use the door first, because they have no other way to reach the Hub. Each guest's `~/.config/orbit/model.env` gains `ORBIT_SERVICES_URL=http://192.168.64.1:8319` and `ORBIT_INSTANCE_FILE`, and the guest gets `~/.config/orbit/instance` in the same format as a container's `/etc/orbit/instance`. This is planned.
 
-Linux containers keep calling the Hub directly over their node's identity. A later switch moves them to the same door. This is planned and follows the merge of the forwarder into the Orbit Proxy.
+Linux containers call the Hub directly over their node's identity today. A later switch will move them to the same door. This is planned and follows the merge of the forwarder into the Orbit Proxy.
 
 ## Default owner
 
-An Instance caller may leave out the owner thread. The Hub then files the annotation for the Instance's **root task thread**: the first implementer conversation of the Instance's active task. When the Instance has no active task, the Hub refuses the request with `409 annotations.owner_required`. This is planned.
+An Instance caller will be able to leave out the owner thread. The Hub will then file the annotation for the Instance's **root task thread**: the first implementer conversation of the Instance's active task. When the Instance has no active task, the Hub will refuse the request with `409 annotations.owner_required`. This is planned.
 
-An Instance caller may also leave out `capture.environment_id`. The capture then comes from the Instance's own environment.
+An Instance caller will also be able to leave out `capture.environment_id`. The capture then comes from the Instance's own environment. This is planned.
 
 ## Delivery to the owning thread
 
-After a change the Hub sends the fleet-wide `annotation.invalidated` event, which carries no payload, so on its own it only tells clients to read their lists again. Delivery sends the annotation itself to the thread that owns it. This is planned.
+After a change the Hub sends the fleet-wide `annotation.invalidated` event, which carries no payload, so on its own it only tells clients to read their lists again. Delivery will send the annotation itself to the thread that owns it. This is planned.
 
-The Hub records a pending delivery in the same transaction as the change. After the commit, it sends the NATS call `annotation.deliver` to the node that serves the owning environment. That node's Technician (`orbit-agent`) hands the annotation to the Factory, which posts it into the thread as one user message.
+The Hub will record a pending delivery in the same transaction as the change. After the commit, it will send the NATS call `annotation.deliver` to the node that serves the owning environment. That node's Technician (`orbit-agent`) will hand the annotation to the Factory, which will post it into the thread as one user message.
 
 - **Idempotent**: The Factory posts each annotation id and revision at most once, so a resend never duplicates the message.
 - **Resends**: A delivery that does not arrive stays pending. The Hub resends it when the node reconnects or the Instance wakes, never on a timer.
@@ -70,17 +74,17 @@ The Hub records a pending delivery in the same transaction as the change. After 
 
 ### What is delivered
 
-The Hub delivers:
+Once delivery is built, the Hub will deliver:
 
 - an intake from an Instance caller;
 - an intake with `notify_owner: true`;
 - a reassignment, to the new owner.
 
-Other intakes, claims, completions, releases, comment edits and removals are not delivered. They still send `annotation.invalidated`.
+Other intakes, claims, completions, releases, comment edits and removals will not be delivered. They still send `annotation.invalidated`.
 
 ### Screenshot timing
 
-The intake says whether a screenshot follows, so the thread does not get the text before the image it belongs to:
+The intake will say whether a screenshot follows (planned), so the thread does not get the text before the image it belongs to:
 
 | `screenshot` | Delivery |
 | --- | --- |
@@ -90,7 +94,7 @@ The intake says whether a screenshot follows, so the thread does not get the tex
 
 ### Captures on a host Mac
 
-On a host Mac such as the `nick` node, outside any Instance, Annotator sends a capture that names its owner thread with `notify_owner: true`, and the capture joins no annotator batch. A capture without an owner keeps the batch path to the Project's annotator task.
+On a host Mac such as the `nick` node, outside any Instance, Annotator will send a capture that names its owner thread with `notify_owner: true`, and the capture will join no annotator batch. This is planned. A capture without an owner keeps the batch path to the Project's annotator task.
 
 <div className="flow-at" data-chart="annotations/deliver"></div>
 
