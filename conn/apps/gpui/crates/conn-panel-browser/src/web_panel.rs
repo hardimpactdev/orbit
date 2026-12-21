@@ -1155,7 +1155,8 @@ pub struct WebPanelHost {
     card_clip: conn_ui::chrome::CardClip,
     /// The device scale the view was last made at.
     scale: f32,
-    /// Whether the panel needs a bridge session at all (`WebPanelConfig::needs_bridge`).
+    /// Whether the panel needs a bridge session at all (`WebPanelConfig::needs_bridge`), until
+    /// its tab closes.
     wants_session: bool,
     /// The panel's bridge session in the persistent panel service, once it has one.
     session: Option<SessionSnapshot>,
@@ -1757,6 +1758,10 @@ impl WebPanelHost {
     /// Asks for this panel's session: the one an earlier Commander left (recovered after the
     /// coalesced recovery pass) or a new one. The page is made when it is there.
     fn open_session(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.wants_session {
+            // A closed tab never asks again (a late reply or a lost service included).
+            return;
+        }
         self.session_generation += 1;
         let generation = self.session_generation;
         let config = self.session_config(cx);
@@ -2779,12 +2784,16 @@ impl WebPanelHost {
     /// session close. Any other panel's session closes at once.
     pub fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
         self.tab_open = false;
+        // The host is done with sessions: nothing reopens one for a closed tab.
+        self.wants_session = false;
         self.detach_preview();
         self.stop_upstream_pump();
         let Some(session) = self.session.take() else {
             return;
         };
         let session_id = session.session_id;
+        // The flush below can outlast the service: close only the session this lease names.
+        let lease = crate::panel_session::PanelSessions::lease(session_id, cx);
         self.session_generation += 1;
         self.revoke_nodes_for(session_id, "Panel closed", cx);
         let surface = self.surface.clone();
@@ -2800,7 +2809,7 @@ impl WebPanelHost {
                     crate::panel_session::Reply::CloseBegun { used: true }
                 );
                 let Some(cdp) = cdp.filter(|_| used) else {
-                    crate::panel_session::PanelSessions::close(session_id, cx);
+                    crate::panel_session::PanelSessions::close_lease(lease, cx);
                     drop(surface);
                     return;
                 };
@@ -2820,7 +2829,7 @@ impl WebPanelHost {
                         _ => log::warn!("panel closed without acknowledging its saved requests"),
                     }
                     cx.update(|cx| {
-                        crate::panel_session::PanelSessions::close(session_id, cx);
+                        crate::panel_session::PanelSessions::close_lease(lease, cx);
                         drop(surface);
                     });
                 })

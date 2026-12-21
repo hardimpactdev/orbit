@@ -90,6 +90,15 @@ impl ServiceTransport for RuntimeTransport {
     }
 }
 
+/// A session id together with the connection it was valid on; see
+/// [`PanelSessions::close_lease`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLease {
+    session_id: BridgeSessionId,
+    epoch: u64,
+    service: Option<crate::panel_service::ServiceIdentity>,
+}
+
 /// A reply to one request.
 #[derive(Clone, Debug)]
 pub enum Reply {
@@ -134,6 +143,9 @@ pub struct PanelSessions {
     /// Owner keys the recovered ledger named that no panel claimed yet.
     unclaimed: BTreeSet<String>,
     recovered_observers: Vec<RecoveredObserver>,
+    /// Bumped whenever the connection ends or a different service connects: session ids from
+    /// an older epoch may name another panel's session now.
+    epoch: u64,
     /// Every command sent, for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub sent: Vec<ShellToService>,
@@ -169,6 +181,7 @@ impl PanelSessions {
             ledger_path,
             unclaimed: BTreeSet::new(),
             recovered_observers: Vec::new(),
+            epoch: 0,
             #[cfg(any(test, feature = "test-support"))]
             sent: Vec::new(),
         }
@@ -388,6 +401,33 @@ impl PanelSessions {
         });
     }
 
+    /// What a deferred close needs to know that `session_id` still names the same session.
+    pub fn lease(session_id: BridgeSessionId, cx: &mut App) -> SessionLease {
+        Self::with(cx, |hub| SessionLease {
+            session_id,
+            epoch: hub.epoch,
+            service: hub.transport.service_identity(),
+        })
+    }
+
+    /// Closes the leased session, unless the connection ended or another service connected
+    /// since: a restarted service numbers its sessions from 1 again, so the id may name another
+    /// panel's session (the leased one ended with its service).
+    pub fn close_lease(lease: SessionLease, cx: &mut App) {
+        let current = Self::with(cx, |hub| {
+            hub.epoch == lease.epoch
+                || (lease.service.is_some() && hub.transport.service_identity() == lease.service)
+        });
+        if current {
+            Self::close(lease.session_id, cx);
+        } else {
+            log::debug!(
+                "panel session {:?} ended with its service; nothing to close",
+                lease.session_id
+            );
+        }
+    }
+
     /// Closes `session_id` and forgets it.
     pub fn close(session_id: BridgeSessionId, cx: &mut App) {
         Self::forget_session(session_id, cx);
@@ -430,6 +470,9 @@ impl PanelSessions {
     /// service's session ids would name its own, unrelated sessions.
     fn reconcile_ledger(&mut self) {
         let current = self.transport.service_identity();
+        if self.ledger.service != current {
+            self.epoch += 1;
+        }
         if self.ledger.service != current || current.is_none() {
             self.ledger.sessions.clear();
             self.unclaimed.clear();
@@ -513,6 +556,7 @@ impl PanelSessions {
                         hub.hosts.drain().map(|(_, h)| h).collect();
                     hub.ledger.sessions.clear();
                     hub.save_ledger();
+                    hub.epoch += 1;
                     (waiters, hosts)
                 });
                 for waiter in waiters {

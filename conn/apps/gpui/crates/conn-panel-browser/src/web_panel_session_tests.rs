@@ -274,15 +274,35 @@ fn a_reboot_replaces_only_bridge_backed_views(cx: &mut TestAppContext) {
         .iter()
         .map(|host| host.read_with(cx, |host, _| (host.session_id(), host.views_for_test())))
         .collect();
+    let created_before = creates(&service);
     // The service died (or the machine rebooted it away).
     service.inject(&RuntimeEvent::Lost);
     cx.run_until_parked();
+    assert_eq!(
+        creates(&service),
+        created_before + 3,
+        "each bridge-backed panel asked the new service for a session"
+    );
     for (index, host) in hosts.iter().enumerate() {
-        let (session, views) =
-            host.read_with(cx, |host, _| (host.session_id(), host.views_for_test()));
+        let (session, views, owner) = host.read_with(cx, |host, _| {
+            (
+                host.session_id(),
+                host.views_for_test(),
+                host.owner_panel_key.clone(),
+            )
+        });
         if index < 3 {
-            assert!(session.is_some(), "panel {index} has a new session");
-            assert_ne!(session, before[index].0, "panel {index}: another session");
+            // A fresh service numbers its sessions from 1 again, so the id itself may repeat:
+            // the session is new when the new service holds it for this panel.
+            let session = session.unwrap_or_else(|| panic!("panel {index} has a new session"));
+            let held = service
+                .session(session)
+                .unwrap_or_else(|| panic!("panel {index}: the new service holds its session"));
+            assert_eq!(
+                held.config.owner_panel_key,
+                Some(owner),
+                "panel {index}: the session is its own"
+            );
             assert_eq!(views, before[index].1 + 1, "panel {index}: one new view");
         } else {
             assert_eq!(session, None);
@@ -453,6 +473,62 @@ fn tab_closed_takes_the_session_flushes_saved_requests_then_closes(cx: &mut Test
     assert!(begin < closes[0], "after the page's last save");
     assert_eq!(revoked(&sent, session), vec!["Panel closed".to_owned()]);
     assert!(service.session(session).is_none());
+}
+
+#[gpui_kit::test]
+fn a_close_that_outlasts_its_service_never_closes_the_new_services_session(
+    cx: &mut TestAppContext,
+) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(
+        cx,
+        vec![
+            (static_panel(), context("env:a")),
+            (remote_panel(), context("env:a")),
+        ],
+    );
+    // Close the panel holding session 1: the fresh service hands that id out first.
+    let closing = BridgeSessionId(1);
+    let (closed, other) = if hosts[0].read_with(cx, |host, _| host.session_id()) == Some(closing) {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    assert_eq!(
+        hosts[closed].read_with(cx, |host, _| host.session_id()),
+        Some(closing)
+    );
+    // The close waits on the page's last save while the service dies and starts again.
+    service.set_manual(true);
+    hosts[closed].update(cx, |host, cx| host.tab_closed(cx));
+    service.set_manual(false);
+    let from = service.sent().len();
+    service.inject(&RuntimeEvent::Lost);
+    cx.run_until_parked();
+    let reopened = hosts[other]
+        .read_with(cx, |host, _| host.session_id())
+        .unwrap_or_else(|| panic!("the other panel reopened"));
+    assert_eq!(
+        reopened, closing,
+        "the fresh service reuses the closing panel's old id"
+    );
+    let sent = sent_since(&service, from);
+    assert!(
+        !sent
+            .iter()
+            .any(|command| matches!(command, ShellToService::CloseSession { .. })),
+        "the old session ended with its service; nothing is closed: {sent:?}"
+    );
+    assert!(
+        service.session(reopened).is_some(),
+        "the other panel's new session stays open"
+    );
+    assert_eq!(
+        hosts[closed].read_with(cx, |host, _| host.session_id()),
+        None,
+        "the closed panel never asks the new service for a session"
+    );
 }
 
 #[gpui_kit::test]
