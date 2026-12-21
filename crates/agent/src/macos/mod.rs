@@ -687,64 +687,97 @@ async fn serve(
     });
 
     let boot_id = uuid::Uuid::new_v4();
-    let mut state_loop = tokio::spawn({
-        let js = js.clone();
-        let ctx = Arc::clone(&ctx);
+    let (full_state_tx, full_state_rx) = mpsc::channel::<()>(1);
+    let _full_state_triggers = AbortOnDrop(tokio::spawn({
         let changed = Arc::clone(&changed);
-        let network_changed = Arc::clone(&network_changed);
-        let state = PathBuf::from(&state_dir);
         let mut connection = connection.clone();
+        let shutdown = shutdown.clone();
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(STATE_INTERVAL_SECS));
             // Mark the current connection state seen so an already-connected startup does not race the first tick.
             let _ = connection.borrow_and_update();
-            let mut seq: u64 = 0;
-            let mut last_report: Option<orbit_proto::state::NodeState> = None;
             loop {
-                let full_refresh = tokio::select! {
-                    _ = tick.tick() => true,
-                    _ = changed.notified() => true,
-                    () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => true,
-                    _ = network_changed.notified() => false,
-                };
-                let refreshed = if !full_refresh && let Some(mut cached) = last_report.clone() {
-                    let ctx_run = Arc::clone(&ctx);
-                    tokio::task::spawn_blocking(move || {
-                        ctx_run.refresh_network_state(&mut cached);
-                        cached
-                    })
-                    .await
-                } else {
-                    // A state sync follows a boot, a wake or a clone change; the bridge may be up by now.
-                    ai_forwarder::wake();
-                    let (ctx_run, agent_run, state_run, seal_run) = (
-                        Arc::clone(&ctx),
-                        agent.clone(),
-                        state.clone(),
-                        seal_public.clone(),
-                    );
-                    tokio::task::spawn_blocking(move || {
-                        let mut report = ctx_run.build_node_state();
-                        report.agent =
-                            Some(agent_run.agent_state(&state_run, started_at, &seal_run));
-                        report
-                    })
-                    .await
-                };
-                let Ok(mut report) = refreshed else {
-                    continue;
-                };
-                seq += 1;
-                report.boot_id = Some(boot_id);
-                report.seq = seq;
-                last_report = Some(report.clone());
-                if let Ok(payload) = serde_json::to_vec(&report) {
-                    match kv::put(&js, state_subj.clone(), payload).await {
-                        Ok(()) => write_health(&state, &agent, report.observed_at),
-                        Err(err) => tracing::warn!(%err, "node state put failed"),
-                    }
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    _ = tick.tick() => {}
+                    _ = changed.notified() => {}
+                    () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => {}
                 }
+                let _ = full_state_tx.try_send(());
             }
+        }
+    }));
+    let mut state_loop = tokio::spawn({
+        let js = js.clone();
+        let ctx_full = Arc::clone(&ctx);
+        let ctx_net = Arc::clone(&ctx);
+        let ctx_base = Arc::clone(&ctx);
+        let network_changed = Arc::clone(&network_changed);
+        let state_full = PathBuf::from(&state_dir);
+        let state_base = PathBuf::from(&state_dir);
+        let state_pub = PathBuf::from(&state_dir);
+        let agent_full = agent.clone();
+        let agent_base = agent.clone();
+        let agent_pub = agent.clone();
+        let seal_full = seal_public.clone();
+        let seal_base = seal_public.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            lan_peers::StatePublisher {
+                boot_id,
+                full_observe: move || {
+                    let ctx_run = Arc::clone(&ctx_full);
+                    let agent_run = agent_full.clone();
+                    let state_run = state_full.clone();
+                    let seal_run = seal_full.clone();
+                    async move {
+                        // A state sync follows a boot, a wake or a clone change; the bridge may be up by now.
+                        ai_forwarder::wake();
+                        tokio::task::spawn_blocking(move || {
+                            let mut report = ctx_run.build_node_state();
+                            report.agent =
+                                Some(agent_run.agent_state(&state_run, started_at, &seal_run));
+                            report
+                        })
+                        .await
+                        .ok()
+                    }
+                },
+                refresh_network: move |mut report: orbit_proto::state::NodeState| {
+                    let ctx_run = Arc::clone(&ctx_net);
+                    async move {
+                        let fallback = report.clone();
+                        tokio::task::spawn_blocking(move || {
+                            ctx_run.refresh_network_state(&mut report);
+                            report
+                        })
+                        .await
+                        .unwrap_or(fallback)
+                    }
+                },
+                fast_baseline: move || {
+                    let mut report = ctx_base.fast_baseline_node_state();
+                    report.agent =
+                        Some(agent_base.agent_state(&state_base, started_at, &seal_base));
+                    report
+                },
+                publish: move |report: orbit_proto::state::NodeState| {
+                    let js = js.clone();
+                    let state_subj = state_subj.clone();
+                    let state_pub = state_pub.clone();
+                    let agent_pub = agent_pub.clone();
+                    async move {
+                        if let Ok(payload) = serde_json::to_vec(&report) {
+                            match kv::put(&js, state_subj, payload).await {
+                                Ok(()) => write_health(&state_pub, &agent_pub, report.observed_at),
+                                Err(err) => tracing::warn!(%err, "node state put failed"),
+                            }
+                        }
+                    }
+                },
+            }
+            .run(full_state_rx, network_changed, shutdown)
+            .await;
         }
     });
 

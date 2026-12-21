@@ -31,8 +31,8 @@ use tokio_util::sync::CancellationToken;
 pub use config::{parse_interface_address, validate_config};
 
 use super::lan_peers::{
-    self, LanPhase, MacLanPlan, PlanInput, ProbeOutcome, build_wireguard_observation,
-    plan_lan_peers, validate_order,
+    self, LanPhase, MacLanPlan, PlanInput, ProbeOutcome, SettleOutcome,
+    apply_order_to_running_tunnel, build_wireguard_observation, plan_lan_peers, validate_order,
 };
 use config::{Endpoint, WgConfig, parse_config};
 use engine::{Engine, EngineCommand, EngineSnapshot, pick_address};
@@ -77,6 +77,7 @@ impl OpenedTun {
 
 type TunOpener = dyn Fn() -> io::Result<OpenedTun> + Send + Sync;
 type Resolver = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
+type SocketBinder = dyn Fn(Option<u16>) -> Result<std::net::UdpSocket, String> + Send + Sync;
 type RouteLookup = dyn Fn(IpAddr, Option<u32>) -> io::Result<Option<EndpointRoute>> + Send + Sync;
 type IfIndexLookup = dyn Fn(&str) -> Option<u32> + Send + Sync;
 
@@ -93,12 +94,13 @@ fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a tunnel touches on the host: the system commands, the tunnel device, the name resolver,
-/// and the `PF_ROUTE` endpoint route lookup.
+/// the UDP socket binder, and the `PF_ROUTE` endpoint route lookup.
 #[derive(Clone)]
 struct Backend {
     sys: Arc<dyn SysNet>,
     open_tun: Arc<TunOpener>,
     resolve: Arc<Resolver>,
+    bind_socket: Arc<SocketBinder>,
     route_lookup: Arc<RouteLookup>,
     if_index: Arc<IfIndexLookup>,
 }
@@ -109,6 +111,7 @@ impl Backend {
             sys: Arc::new(HostSysNet),
             open_tun: Arc::new(|| Utun::open().map(OpenedTun::Utun)),
             resolve: Arc::new(system_resolve),
+            bind_socket: Arc::new(bind_udp),
             route_lookup: Arc::new(lan_peers::lookup_endpoint_route),
             if_index: Arc::new(lan_peers::ifname_to_index),
         }
@@ -122,6 +125,8 @@ struct TunnelHandle {
     cmd_tx: tokio_mpsc::UnboundedSender<EngineCommand>,
     sys: Arc<dyn SysNet>,
     installed_lan_routes: Mutex<BTreeSet<Ipv4Addr>>,
+    /// Endpoint routes captured when each currently probing LAN peer started its probe.
+    probing_routes: Mutex<BTreeMap<String, EndpointRoute>>,
 }
 
 impl std::fmt::Debug for TunnelHandle {
@@ -416,31 +421,31 @@ impl WireGuardManager {
         let _ = fs::remove_file(self.lan_routes_file());
     }
 
-    /// Handles `node.wireguard_lan_peers`: validates and persists the order, rebinds `listen_port`
-    /// in place on the running tunnel (keeping the hub session intact), and immediately probes (or
-    /// clears when `lan_peers` is empty).
+    /// Handles `node.wireguard_lan_peers`: validates the order, applies dynamic peer changes
+    /// (including withdrawals and empty lists) FIRST, persists the applied peer list without
+    /// recording an unapplied port transition, and then rebinds `listen_port` in place on the
+    /// running tunnel (keeping the hub session intact).
     pub fn apply_lan_peers_order(&self, order: &WireGuardLanPeers) -> Result<Value, String> {
         let desired = validate_order(order)?;
         let _op = self.lock_lan_op();
-        self.save_lan_peers(order)
-            .map_err(|err| format!("wireguard.lan_peers_save_failed: {err}"))?;
+        let previous = self.load_lan_peers();
         let Some(handle) = self.current_handle() else {
+            self.save_lan_peers(order)
+                .map_err(|err| format!("wireguard.lan_peers_save_failed: {err}"))?;
             return Ok(json!({
                 "listen_port": order.listen_port,
                 "lan_peers": desired.len(),
                 "applied": false,
             }));
         };
-        let bound_port = handle
-            .rebind_port(order.listen_port)
-            .map_err(|err| format!("wireguard.lan_peers_apply_failed: {err}"))?;
-        let outcome = self.run_lan_phase_locked(&handle, &desired, LanPhase::Probe)?;
-        Ok(json!({
-            "listen_port": bound_port,
-            "lan_peers": desired.len(),
-            "applied": true,
-            "probing": outcome == ProbeOutcome::NeedsSettle,
-        }))
+        apply_order_to_running_tunnel(
+            &previous,
+            order,
+            desired.len(),
+            || self.run_lan_phase_locked(&handle, &desired, LanPhase::Probe),
+            |to_save| self.save_lan_peers(to_save),
+            |port| handle.rebind_port(port),
+        )
     }
 
     /// Phase 1 of event-driven LAN peer selection on the running tunnel.
@@ -461,28 +466,33 @@ impl WireGuardManager {
     }
 
     /// Phase 2 of event-driven LAN peer selection (run once after the 10 s probe deadline).
-    pub fn settle_lan_peers(&self) -> Result<bool, String> {
+    pub fn settle_lan_peers(&self) -> Result<SettleOutcome, String> {
         let _op = self.lock_lan_op();
         let Some(handle) = self.current_handle() else {
-            return Ok(false);
+            return Ok(SettleOutcome::Unchanged);
         };
         let order = self.load_lan_peers();
         let desired = match validate_order(&order) {
             Ok(parsed) => parsed,
             Err(err) => {
                 tracing::warn!(%err, "ignoring invalid persisted WireGuard LAN peers during settle");
-                return Ok(false);
+                return Ok(SettleOutcome::Unchanged);
             }
         };
         if desired.is_empty() {
-            return Ok(false);
+            return Ok(SettleOutcome::Unchanged);
         }
         let Some(snapshot) = handle.snapshot() else {
-            return Ok(false);
+            return Ok(SettleOutcome::Unchanged);
         };
         let current_routes = self.lookup_routes(&handle.ifname, &desired);
         let installed = handle
             .installed_lan_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let probing = handle
+            .probing_routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
@@ -495,11 +505,20 @@ impl WireGuardManager {
                 live: &snapshot.live_lan_peers,
                 installed_lan_routes: &installed,
                 recorded_routes: &recorded,
+                probing_routes: &probing,
                 current_routes: &current_routes,
             },
             LanPhase::Settle,
         );
-        self.apply_lan_plan(&handle, plan, &recorded)
+        let reprobing = plan.outcome == ProbeOutcome::NeedsSettle;
+        let changed = self.apply_lan_plan(&handle, plan, &recorded)?;
+        Ok(if reprobing {
+            SettleOutcome::Reprobing
+        } else if changed {
+            SettleOutcome::Changed
+        } else {
+            SettleOutcome::Unchanged
+        })
     }
 
     fn run_lan_phase_locked(
@@ -516,11 +535,17 @@ impl WireGuardManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let probing = handle
+            .probing_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let recorded = self.read_lan_routes();
         if desired.is_empty()
             && snapshot.live_lan_peers.is_empty()
             && installed.is_empty()
             && recorded.is_empty()
+            && probing.is_empty()
         {
             return Ok(ProbeOutcome::Idle);
         }
@@ -533,6 +558,7 @@ impl WireGuardManager {
                 live: &snapshot.live_lan_peers,
                 installed_lan_routes: &installed,
                 recorded_routes: &recorded,
+                probing_routes: &probing,
                 current_routes: &current_routes,
             },
             phase,
@@ -631,6 +657,10 @@ impl WireGuardManager {
         if plan.routes != *recorded {
             self.save_lan_routes(&plan.routes);
         }
+        *handle
+            .probing_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = plan.probing_routes;
         Ok(engine_changed || routes_changed)
     }
 
@@ -833,19 +863,19 @@ impl WireGuardManager {
         // comes up cleanly.
         let saved_lan = self.load_lan_peers();
         let (udp, bound_fixed_port) = if let Some(port) = saved_lan.listen_port {
-            match bind_udp(Some(port)) {
+            match (self.backend.bind_socket)(Some(port)) {
                 Ok(sock) => (sock, Some(port)),
                 Err(err) => {
                     tracing::warn!(%err, port, "could not bind saved Cluster LAN WireGuard listen port; falling back to profile port");
                     (
-                        bind_udp(cfg.interface.listen_port)?,
+                        (self.backend.bind_socket)(cfg.interface.listen_port)?,
                         cfg.interface.listen_port,
                     )
                 }
             }
         } else {
             (
-                bind_udp(cfg.interface.listen_port)?,
+                (self.backend.bind_socket)(cfg.interface.listen_port)?,
                 cfg.interface.listen_port,
             )
         };
@@ -884,6 +914,7 @@ impl WireGuardManager {
             cmd_tx,
             sys,
             installed_lan_routes: Mutex::new(BTreeSet::new()),
+            probing_routes: Mutex::new(BTreeMap::new()),
         });
 
         let cancel = CancellationToken::new();
@@ -895,12 +926,14 @@ impl WireGuardManager {
                 let teardown = Arc::clone(&teardown);
                 let id = id.to_owned();
                 let resolve = Arc::clone(&self.backend.resolve);
+                let bind_socket = Arc::clone(&self.backend.bind_socket);
                 move || {
                     let engine = EngineParts {
                         endpoints,
                         opened,
                         udp,
                         resolve,
+                        bind_socket,
                         control: cmd_rx,
                         bound_fixed_port,
                     };
@@ -1004,6 +1037,7 @@ struct EngineParts {
     opened: OpenedTun,
     udp: std::net::UdpSocket,
     resolve: Arc<Resolver>,
+    bind_socket: Arc<SocketBinder>,
     control: tokio_mpsc::UnboundedReceiver<EngineCommand>,
     bound_fixed_port: Option<u16>,
 }
@@ -1023,6 +1057,7 @@ fn run_engine(
         opened,
         udp,
         resolve,
+        bind_socket,
         control,
         bound_fixed_port,
     } = parts;
@@ -1035,7 +1070,7 @@ fn run_engine(
                 let udp = tokio::net::UdpSocket::from_std(udp)?;
                 Engine::new(cfg, &endpoints, tun, udp)
                     .resolving_with(resolve)
-                    .with_control(control, bound_fixed_port)
+                    .with_control(control, bound_fixed_port, bind_socket)
                     .run(cancel)
                     .await
             });

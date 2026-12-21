@@ -146,6 +146,54 @@ impl MacContext {
         report.wireguard = self.wireguard.observe();
     }
 
+    /// Builds a minimal in-process [`NodeState`] (without spawning package-manager or VMPal scans)
+    /// for publishing an immediate `network_changed` event if it arrives before the first full
+    /// scan completes.
+    pub fn fast_baseline_node_state(&self) -> NodeState {
+        let mut tools = BTreeMap::new();
+        if let Some(version) = &self.runtime_version {
+            tools.insert(
+                agent_install::MANAGER.into(),
+                BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]),
+            );
+        }
+        NodeState {
+            apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
+            reboot_required: false,
+            kernel: None,
+            time: None,
+            dns: None,
+            node: self.node.clone(),
+            observed_at: Utc::now(),
+            roles: BTreeMap::new(),
+            tools,
+            tool_names: BTreeMap::new(),
+            tool_updates: BTreeMap::new(),
+            tool_updates_checked_at: None,
+            settings: String::new(),
+            reserved: BTreeMap::new(),
+            apt_repositories: BTreeMap::new(),
+            role_settings: None,
+            runtimes: None,
+            station: None,
+            station_observation: None,
+            pki: None,
+            bridge_address: None,
+            firewall: None,
+            wireguard_peer: None,
+            wireguard: None,
+            broker: None,
+            dns_resolution: None,
+            instance_power: BTreeMap::new(),
+            vm_templates: Vec::new(),
+            lan_addresses: Vec::new(),
+            agent: None,
+            boot_id: None,
+            seq: 0,
+        }
+    }
+
     /// The sealed VM templates VMPal holds; none when VMPal is missing, its list cannot be read within its short limit,
     /// or the agent shuts down.
     fn vm_templates(&self) -> Vec<String> {
@@ -753,7 +801,12 @@ fn dispatch_order_with(
                         ctx.lan_peers_trigger.notify_one();
                         ActionResult::success(run_id, output)
                     }
-                    Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
+                    Err(err) => {
+                        // Peer withdrawals may have applied before a failed port rebind; wake the
+                        // controller so settle/state publication reflects the live tunnel state.
+                        ctx.lan_peers_trigger.notify_one();
+                        ActionResult::failure(run_id, ActionError::from(err))
+                    }
                 },
                 Err(err) => ActionResult::failure(
                     run_id,

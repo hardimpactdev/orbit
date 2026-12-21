@@ -22,7 +22,7 @@ use super::super::lan_peers::{DesiredDynamicPeer, LiveLanPeer, LivePeerStats};
 use super::config::{Endpoint, WgConfig};
 use super::routes::{Cidr, RouteTable};
 use super::utun::TunDevice;
-use super::{Resolver, bind_udp, system_resolve};
+use super::{Resolver, SocketBinder, bind_udp, system_resolve};
 
 /// How often the engine runs each session's timers: handshakes, rekeys and keepalives.
 const TIMER_TICK: Duration = Duration::from_millis(250);
@@ -85,6 +85,10 @@ struct Peer {
     last_resolve: Option<Instant>,
     resolving: bool,
     last_handshake_at: Option<DateTime<Utc>>,
+    /// Monotonic time since `Engine::started_at` when this peer's current probe started.
+    probe_started_at: Duration,
+    /// Monotonic time since `Engine::started_at` when this peer last completed a handshake.
+    last_handshake_monotonic: Option<Duration>,
 }
 
 /// The data plane of one tunnel.
@@ -98,6 +102,8 @@ pub struct Engine {
     static_public: PublicKey,
     rate_limiter: Arc<RateLimiter>,
     resolve: Arc<Resolver>,
+    bind_socket: Arc<SocketBinder>,
+    started_at: Instant,
     config_listen_port: Option<u16>,
     bound_fixed_port: Option<u16>,
     control: Option<mpsc::UnboundedReceiver<EngineCommand>>,
@@ -151,6 +157,8 @@ impl Engine {
                     last_resolve: None,
                     resolving: false,
                     last_handshake_at: None,
+                    probe_started_at: Duration::ZERO,
+                    last_handshake_monotonic: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -170,6 +178,8 @@ impl Engine {
             static_public,
             rate_limiter,
             resolve: Arc::new(system_resolve),
+            bind_socket: Arc::new(bind_udp),
+            started_at: Instant::now(),
             config_listen_port: cfg.interface.listen_port,
             bound_fixed_port: cfg.interface.listen_port,
             control: None,
@@ -186,10 +196,12 @@ impl Engine {
         self,
         control: mpsc::UnboundedReceiver<EngineCommand>,
         bound_fixed_port: Option<u16>,
+        bind_socket: Arc<SocketBinder>,
     ) -> Self {
         Self {
             control: Some(control),
             bound_fixed_port,
+            bind_socket,
             ..self
         }
     }
@@ -286,7 +298,7 @@ impl Engine {
         {
             return Ok(current_port.unwrap_or(0));
         }
-        let std_sock = bind_udp(target_port)?;
+        let std_sock = (self.bind_socket)(target_port)?;
         let bound_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(0);
         let dual_stack = std_sock.local_addr().is_ok_and(|a| a.is_ipv6());
         let tokio_sock =
@@ -340,6 +352,8 @@ impl Engine {
                     endpoint: peer.endpoint,
                     promoted_ip,
                     time_since_last_handshake: age,
+                    probe_started_at: peer.probe_started_at,
+                    last_handshake_monotonic: peer.last_handshake_monotonic,
                 });
             }
             let last_handshake_at = peer.last_handshake_at.or_else(|| {
@@ -427,6 +441,7 @@ impl Engine {
                     Some(Arc::clone(&self.rate_limiter)),
                 );
                 let probing = new_allowed.is_empty();
+                let probe_started_at = self.started_at.elapsed();
                 self.peers.push(Peer {
                     tunn,
                     peer_idx,
@@ -438,6 +453,8 @@ impl Engine {
                     last_resolve: None,
                     resolving: false,
                     last_handshake_at: None,
+                    probe_started_at,
+                    last_handshake_monotonic: None,
                 });
                 if probing {
                     needs_probe.push(peer_idx);
@@ -541,6 +558,7 @@ impl Engine {
             && prev_handshake.is_none_or(|prev| age < prev)
         {
             peer.last_handshake_at = Some(Utc::now());
+            peer.last_handshake_monotonic = Some(self.started_at.elapsed());
         }
         // Roaming: an authenticated packet moves the peer's endpoint to where it came from.
         if authenticated && peer.endpoint != Some(from) {
