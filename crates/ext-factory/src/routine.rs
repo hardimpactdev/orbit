@@ -92,19 +92,24 @@ async fn admit(host: &dyn Host, groups: &dyn TaskGroups, project: i64) -> HostRe
     Ok(true)
 }
 
+/// One draft per ecosystem, bounded by [`MAX_FINDINGS`] and [`MAX_FINDINGS_BYTES`]: packages with an advisory first,
+/// then plain updates. What does not fit waits for the next round, observed against the then current default branch,
+/// so no two tasks of a round touch the same lockfile.
 fn drafts(
     commit: &str,
     updates: Vec<Update>,
     advisories: Vec<Advisory>,
 ) -> HostResult<Vec<ReadyTaskGroup>> {
-    let mut findings: BTreeMap<Ecosystem, BTreeMap<Package, Vec<String>>> = BTreeMap::new();
+    // Per package: whether it has an advisory, and its findings on one line.
+    let mut findings: BTreeMap<Ecosystem, BTreeMap<Package, (bool, Vec<String>)>> = BTreeMap::new();
     for Advisory { package, id } in advisories {
-        findings
+        let (advised, changes) = findings
             .entry(package.ecosystem)
             .or_default()
             .entry(package)
-            .or_default()
-            .push(format!("affected by advisory {id:?}"));
+            .or_default();
+        *advised = true;
+        changes.push(format!("affected by advisory {id:?}"));
     }
     for Update { package, latest } in updates {
         findings
@@ -112,6 +117,7 @@ fn drafts(
             .or_default()
             .entry(package)
             .or_default()
+            .1
             .push(format!("update to {latest:?}"));
     }
     let mut drafts = Vec::new();
@@ -121,9 +127,10 @@ fn drafts(
             Ecosystem::Npm => "JavaScript",
             Ecosystem::Cargo => "Cargo",
         };
+        let (advised, plain): (Vec<_>, Vec<_>) =
+            packages.into_iter().partition(|(_, (advised, _))| *advised);
         let mut lines = String::new();
-        let mut count = 0;
-        for (package, changes) in packages {
+        for (package, (_, changes)) in advised.into_iter().chain(plain).take(MAX_FINDINGS) {
             let mut line = format!("- {:?} locked at {:?}: ", package.name, package.version);
             line.push_str(&changes.join(", "));
             line.push('\n');
@@ -134,13 +141,10 @@ fn drafts(
                     "An observed dependency finding exceeds the maintenance brief limit.",
                 ));
             }
-            if count == MAX_FINDINGS || lines.len() + line.len() > MAX_FINDINGS_BYTES {
-                drafts.push(draft(ecosystem, commit, &lines));
-                lines.clear();
-                count = 0;
+            if lines.len() + line.len() > MAX_FINDINGS_BYTES {
+                break;
             }
             lines.push_str(&line);
-            count += 1;
         }
         drafts.push(draft(ecosystem, commit, &lines));
     }
@@ -237,4 +241,115 @@ fn database_error(_: impl Sized) -> Refusal {
         "internal",
         "Could not access Factory maintenance rounds.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COMMIT: &str = "0123456789012345678901234567890123456789";
+
+    fn package(ecosystem: Ecosystem, name: &str) -> Package {
+        Package {
+            ecosystem,
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+        }
+    }
+
+    fn update(ecosystem: Ecosystem, name: &str) -> Update {
+        Update {
+            package: package(ecosystem, name),
+            latest: "2.0.0".to_owned(),
+        }
+    }
+
+    fn updates(ecosystem: Ecosystem, count: usize) -> Vec<Update> {
+        (0..count)
+            .map(|index| update(ecosystem, &format!("a-{index:02}")))
+            .collect()
+    }
+
+    fn findings(draft: &ReadyTaskGroup) -> Vec<&str> {
+        draft
+            .brief
+            .lines()
+            .filter(|line| line.starts_with("- \""))
+            .collect()
+    }
+
+    #[test]
+    fn one_ecosystem_gets_one_draft_of_at_most_max_findings() {
+        let drafts = drafts(COMMIT, updates(Ecosystem::Npm, 25), Vec::new()).unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].title, "Maintain JavaScript dependencies");
+        let lines = findings(&drafts[0]);
+        assert_eq!(lines.len(), MAX_FINDINGS);
+        assert!(lines[0].starts_with("- \"a-00\""));
+        assert!(lines[MAX_FINDINGS - 1].starts_with("- \"a-09\""));
+    }
+
+    #[test]
+    fn packages_with_an_advisory_come_before_plain_updates() {
+        let mut pending = updates(Ecosystem::Npm, 12);
+        pending.push(update(Ecosystem::Npm, "zz-advised"));
+        let advisory = Advisory {
+            package: package(Ecosystem::Npm, "zz-advised"),
+            id: "GHSA-test".to_owned(),
+        };
+        let drafts = drafts(COMMIT, pending, vec![advisory]).unwrap();
+        assert_eq!(drafts.len(), 1);
+        let lines = findings(&drafts[0]);
+        assert_eq!(lines.len(), MAX_FINDINGS);
+        assert_eq!(
+            lines[0],
+            "- \"zz-advised\" locked at \"1.0.0\": affected by advisory \"GHSA-test\", update to \"2.0.0\""
+        );
+        assert!(lines[1].starts_with("- \"a-00\""));
+        assert!(lines[MAX_FINDINGS - 1].starts_with("- \"a-08\""));
+    }
+
+    #[test]
+    fn each_ecosystem_gets_its_own_draft() {
+        let mut pending = updates(Ecosystem::Composer, 11);
+        pending.extend(updates(Ecosystem::Cargo, 11));
+        pending.extend(updates(Ecosystem::Npm, 11));
+        let drafts = drafts(COMMIT, pending, Vec::new()).unwrap();
+        let titles: Vec<_> = drafts.iter().map(|draft| draft.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Maintain Composer dependencies",
+                "Maintain JavaScript dependencies",
+                "Maintain Cargo dependencies",
+            ]
+        );
+        for draft in &drafts {
+            assert_eq!(findings(draft).len(), MAX_FINDINGS);
+        }
+    }
+
+    #[test]
+    fn the_byte_limit_ends_the_draft_and_one_oversized_finding_is_refused() {
+        // Each line is a little over a third of the limit, so two fit and the third ends the draft.
+        let long = |index: usize| update(Ecosystem::Cargo, &format!("{index}{}", "x".repeat(2000)));
+        let drafts = drafts(COMMIT, (0..5).map(long).collect(), Vec::new()).unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(findings(&drafts[0]).len(), 2);
+
+        let huge = update(Ecosystem::Cargo, &"x".repeat(MAX_FINDINGS_BYTES));
+        let refusal = super::drafts(COMMIT, vec![huge], Vec::new()).unwrap_err();
+        assert_eq!(refusal.status, 422);
+        assert_eq!(refusal.code, "factory.finding_too_large");
+
+        // An oversized finding after one that fits is refused too, never dropped from the round.
+        let fits = update(Ecosystem::Cargo, "a-small");
+        let huge = update(
+            Ecosystem::Cargo,
+            &format!("b-{}", "x".repeat(MAX_FINDINGS_BYTES)),
+        );
+        let refusal = super::drafts(COMMIT, vec![fits, huge], Vec::new()).unwrap_err();
+        assert_eq!(refusal.status, 422);
+        assert_eq!(refusal.code, "factory.finding_too_large");
+    }
 }

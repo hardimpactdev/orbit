@@ -521,16 +521,18 @@ pub async fn probe_member_lan(
     Ok(probes.len())
 }
 
-/// Converges an active Router Cluster on a member's committed LAN address while the Cluster stays active. The
-/// caller holds the Cluster through [`RouteChanges`] and the member's record lists the change
+/// Converges an active Router Cluster on a member's committed LAN or WireGuard address while the Cluster stays
+/// active. The caller holds the Cluster through [`RouteChanges`] and the member's record lists the change
 /// ([`clusters::record_lan_refresh`]).
 ///
-/// The Router takes the new upstream and admits the new address as a source, still admitting every obsolete one.
-/// When `pre_probed` is `None` (such as a retry), the Router probes the member's sites over TLS first. Then the
-/// Cluster's private DNS answer is stored and published when the member joined or left its LAN members. Only then
-/// does the Router drop the member's obsolete addresses and the refresh end. The other members' sites keep their
-/// upstreams throughout. A failure leaves the change listed, so the same `node:update` retries it.
-pub async fn refresh_member_lan(
+/// When the member's upstream is its WireGuard address (a Route owner without a LAN address), the VPN hub must first
+/// accept the peer at that address ([`vpn::accept_peers`]): the Router reaches the member through it. The Router then
+/// takes the new upstream and admits the new address as a source, still admitting every obsolete LAN address. When
+/// `pre_probed` is `None` (such as a retry or a WireGuard upstream change), the Router probes the member's sites over
+/// TLS first. Then the Cluster's private DNS answer is stored and published when the member joined or left its LAN
+/// members. Only then does the Router drop the member's obsolete addresses and the refresh end. The other members'
+/// sites keep their upstreams throughout. A failure leaves the change listed, so the same `node:update` retries it.
+pub async fn refresh_member(
     state: &AppState,
     id: i64,
     member: &str,
@@ -556,6 +558,11 @@ pub async fn refresh_member_lan(
             ));
         }
         let router = plan.node(&router_name)?.clone();
+        let hub = if plan.routes_on(member) && plan.node(member)?.lan_ip.is_none() {
+            vpn::accept_peers(state).await?
+        } else {
+            Value::Null
+        };
         let (staged, _) = plan.router_config(&router)?;
         configure(state, id, &router_name, Some(staged)).await?;
         let probed = match pre_probed {
@@ -591,6 +598,7 @@ pub async fn refresh_member_lan(
             "cluster_id": id,
             "router": router_name,
             "probed": probed,
+            "hub": hub,
             "dns": dns,
             "removed_sources": removed,
         }))

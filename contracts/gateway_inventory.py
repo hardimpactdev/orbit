@@ -233,9 +233,9 @@ def swamp_evidence(root: Path, ops: list[dict], problems: list[str]) -> dict:
     declared, exercised = {}, collections.defaultdict(set)
     endpoints = [(op, re.compile("^" + re.sub(r"\{[^}]+\}", "[^/]+", op["path"]) + "$")) for op in ops]
     by_id = {op["id"]: op for op in ops}
-    for path in sorted(proof_root.glob("*/*.cases.yaml")):
+    suites = list(runner.load_suite(proof_root, batches))
+    for path, loaded, _ in suites:
         name = rel(root, path)
-        loaded = spec.load(path, batches)
         for command in loaded.all_commands:
             declared[command.replace(":", "-")] = name
         for case in loaded.cases:
@@ -256,7 +256,7 @@ def swamp_evidence(root: Path, ops: list[dict], problems: list[str]) -> dict:
     mine = {"operations": len(ops), "declared": sum(o["id"] in declared for o in ops),
             "exercised": sum(bool(exercised[o["id"]]) for o in ops)}
     try:
-        summary = runner.validate_suite(proof_root, batches, root / "docs/openapi.json")["openapi"]
+        summary = runner.validate_loaded_suite(proof_root, batches, root / "docs/openapi.json", suites)["openapi"]
     except spec.SpecError as error:
         problems.append(f"swamp: runner.py validate fails: {str(error).splitlines()[0]}")
     else:

@@ -10,8 +10,9 @@
 //! returns [`WebRuntimeState::NotInstalled`] / [`WebError::Unsupported`].
 //!
 //! Without `cef` the crate links no Chromium: it keeps the persistent CEF host's IPC ([`ipc`]),
-//! its client proxy ([`proxy`]), the shared wire and policy helpers, and the official build's
-//! path and signature checks (`verify_official_cef_host`, `AppChannel`).
+//! its client proxy ([`proxy`]) and launcher (`host_client::HostSession`), the shared wire and
+//! policy helpers, the pinned archive digest ([`PINNED_CEF_ARCHIVE_SHA256`]), and the official
+//! build's path, identity and signature checks (`verify_official_cef_host`, `AppChannel`).
 
 #[cfg(feature = "cef")]
 mod archive;
@@ -22,6 +23,8 @@ pub mod devtools;
 #[cfg(feature = "cef")]
 mod download;
 mod frame;
+#[cfg(target_os = "macos")]
+pub mod host_client;
 pub mod host_page;
 #[cfg(target_os = "macos")]
 pub mod ipc;
@@ -36,7 +39,8 @@ mod official;
 #[cfg(target_os = "macos")]
 pub use official::{
     AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_CEF_HOST_BUNDLE_ID, OFFICIAL_HOST_BIN_NAME,
-    OFFICIAL_HOST_SIGNING_ID, OfficialCefHost, verify_official_cef_host,
+    OFFICIAL_HOST_SIGNING_ID, OfficialCefHost, RuntimeIdentity, current_runtime_identity,
+    verify_official_cef_host,
 };
 mod popup;
 mod profile;
@@ -75,6 +79,22 @@ use thiserror::Error;
 
 /// Pinned CEF build version supported by this crate.
 pub const CEF_VERSION: &str = "156.0.26+g8ea0c73+chromium-156.0.8078.88";
+
+/// SHA-256 of the pinned minimal CEF archive for macOS arm64.
+pub const CEF_ARCHIVE_SHA256_MACOSARM64: &str =
+    "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
+/// SHA-256 of the pinned minimal CEF archive for macOS x86-64.
+pub const CEF_ARCHIVE_SHA256_MACOSX64: &str =
+    "28b343526664cacb8d855891ce112c62437684b4d9cbdc55fb5a6d7e5eac18fb";
+
+/// SHA-256 of the pinned CEF archive this build runs (arm64 or x86-64), the digest development
+/// Commanders and hosts exchange in their `HELLO`. It needs no CEF: a host launcher built
+/// without the `cef` feature uses it as is.
+pub const PINNED_CEF_ARCHIVE_SHA256: &str = if cfg!(target_arch = "x86_64") {
+    CEF_ARCHIVE_SHA256_MACOSX64
+} else {
+    CEF_ARCHIVE_SHA256_MACOSARM64
+};
 
 /// Lifecycle state of the on-demand CEF runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1444,12 +1464,37 @@ impl BrowserView {
         }
     }
 
-    /// Registers a callback for the page's own icon: the page's address, then the icon as PNG bytes
-    /// (at most 64 KiB). It runs after each navigation that declares an icon, and never for a page
+    /// Registers a callback for the page's own icon: the committed address of the document that
+    /// declared it, then the icon as PNG bytes (at most 64 KiB). It runs after each navigation that declares an icon, and never for a page
     /// without one. The browser fetched and decoded the icon, so the bytes are a plain PNG.
     pub fn on_favicon(&self, callback: impl Fn(&str, Vec<u8>) + Send + Sync + 'static) {
         #[cfg(target_os = "macos")]
         self.inner.on_favicon(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
+    /// Registers a callback invoked when a new main-frame document commits, with its generation
+    /// and URL. The generation rises by one per commit, a reload of the same URL included, and
+    /// never for a request that has not committed (or never does) or a same-document change
+    /// (`history.pushState`, a hash change). It runs in the same callback as
+    /// [`Self::on_load_start`], before that document's scripts run.
+    pub fn on_document_commit(&self, callback: impl Fn(u64, &str) + Send + Sync + 'static) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_document_commit(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
+    /// [`Self::on_favicon`] naming the document that declared the icon: the generation and URL
+    /// [`Self::on_document_commit`] reported for it. The icon is reported only while that document
+    /// is still the committed one.
+    pub fn on_document_favicon(
+        &self,
+        callback: impl Fn(u64, &str, Vec<u8>) + Send + Sync + 'static,
+    ) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_document_favicon(callback);
         #[cfg(not(target_os = "macos"))]
         let _ = callback;
     }

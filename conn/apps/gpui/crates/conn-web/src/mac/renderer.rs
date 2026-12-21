@@ -24,9 +24,9 @@
 
 use crate::host_page::{
     self, BrowserMessage, CREDENTIAL_FILL_SOURCE, DEVTOOLS_BRIDGE_SOURCE, DEVTOOLS_MESSAGE_NAME,
-    DOCUMENT_START_URL, EXECUTE_URL, EXTRA_ARM_PATH, EXTRA_DEVTOOLS_FRONTEND, FillField,
-    FillOutcome, FillTarget, MESSAGE_NAME, RendererMessage, RendererOutcome, RendererSecret,
-    SEAL_GLOBAL,
+    DOCUMENT_START_URL, EXECUTE_URL, EXTRA_ARM_PATH, EXTRA_DEVTOOLS_FRONTEND, EXTRA_INERT_CSP,
+    FillField, FillOutcome, FillTarget, MESSAGE_NAME, RendererMessage, RendererOutcome,
+    RendererSecret, SEAL_GLOBAL,
 };
 use cef::*;
 use std::cell::RefCell;
@@ -51,6 +51,8 @@ struct BoundContext {
 
 struct HostBrowser {
     arm: PathBuf,
+    /// A policy page's document policy when its browser was made; the arm's sidecar wins.
+    inert_csp: Option<String>,
     current: Option<BoundContext>,
     /// Live browser objects with this id in this process. Navigating can create the next one
     /// before the previous one is destroyed, so the entry goes only with the last.
@@ -315,19 +317,45 @@ fn to_json(value: Option<&V8Value>, depth: usize, budget: &mut usize) -> serde_j
 /// Binds a new main-frame document: claims its arm, runs its document-start scripts before any
 /// page script, and reports the binding.
 fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
-    let Some(arm) = BROWSERS.with(|b| b.borrow().get(&browser_id).map(|h| h.arm.clone())) else {
-        return;
-    };
-    let (Some(nonce), Some(seal)) = (host_page::random_hex(), host_page::random_hex()) else {
-        // Without randomness nothing is bound; ExecuteJs then always reports DocumentChanged.
+    let Some((arm, inert_csp)) = BROWSERS.with(|b| {
+        b.borrow()
+            .get(&browser_id)
+            .map(|h| (h.arm.clone(), h.inert_csp.clone()))
+    }) else {
         return;
     };
     let url = frame_url(frame);
+    let (Some(nonce), Some(seal)) = (host_page::random_hex(), host_page::random_hex()) else {
+        // Without randomness nothing is bound; ExecuteJs then always reports DocumentChanged.
+        send(frame, &RendererMessage::BindFailed { url });
+        return;
+    };
     let origin = host_page::origin_of(&url);
     let armed = host_page::claim_arm(&arm, &nonce);
     let mut injected = Vec::new();
     let mut fill = None;
+    // A policy page's document without a response carries no policy of its own: add it before
+    // anything else runs (the request hooks never see a WebSocket).
+    let inert_csp = inert_csp
+        .filter(|_| host_page::is_inert_document_url(&url))
+        .map(|initial| host_page::read_inert_csp(&arm).unwrap_or(initial));
     if context.enter() == 1 {
+        if let Some(csp) = inert_csp.as_deref() {
+            let placed = eval(
+                context,
+                &host_page::inert_csp_source(csp),
+                DOCUMENT_START_URL,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.is_bool() == 1 && value.bool_value() == 1);
+            if !placed {
+                // Without its policy the document runs nothing of the controller's.
+                context.exit();
+                send(frame, &RendererMessage::BindFailed { url });
+                return;
+            }
+        }
         // First, before the controller's document-start scripts and the page's own.
         fill = eval(context, CREDENTIAL_FILL_SOURCE, DOCUMENT_START_URL)
             .ok()
@@ -577,12 +605,16 @@ wrap_render_process_handler! {
             if !arm.is_absolute() {
                 return;
             }
+            let csp_key = CefString::from(EXTRA_INERT_CSP);
+            let inert_csp = (extra.has_key(Some(&csp_key)) == 1)
+                .then(|| CefString::from(&extra.string(Some(&csp_key))).to_string());
             let id = browser.identifier();
             BROWSERS.with(|b| {
                 b.borrow_mut()
                     .entry(id)
                     .or_insert(HostBrowser {
                         arm,
+                        inert_csp,
                         current: None,
                         objects: 0,
                     })

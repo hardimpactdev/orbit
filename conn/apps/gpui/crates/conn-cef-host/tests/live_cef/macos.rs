@@ -19,11 +19,11 @@ use conn_web::ipc::PeerRequirement;
 use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
 use conn_web_proto::{
     ClientToHost, ContextMenuEntry, ContextMenuReply, ContextMenuRequest, Cursor, DialogKind,
-    DialogRequest, DocumentId, ExecuteJs, Hello, HiddenMode, HostToClient, INSPECT_COMMAND_ID,
-    InputEvent, JsOutcome, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, Modifiers, MouseButton,
-    NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PanelNetworkPolicy, PickerMode, PickerRequest,
-    PointerPhase, PopupPolicy, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate,
-    ScriptWorld,
+    DialogRequest, DocumentId, EditCommand, ExecuteJs, Hello, HiddenMode, HostToClient,
+    INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, Modifiers,
+    MouseButton, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PanelNetworkPolicy, PickerMode,
+    PickerRequest, PointerPhase, PopupPolicy, ProfileSelector, RejectReason, RequestId, Role,
+    ScriptTokenTemplate, ScriptWorld,
 };
 use conn_web_proto::{
     CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
@@ -157,6 +157,26 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     (
         "credential_fills_find_their_field_and_the_lock_follows_the_document",
         credential_fills_find_their_field_and_the_lock_follows_the_document,
+    ),
+    (
+        "edit_commands_run_and_a_lock_refuses_copy_and_cut",
+        edit_commands_run_and_a_lock_refuses_copy_and_cut,
+    ),
+    (
+        "favicons_reach_the_controller_only_for_unlocked_documents",
+        favicons_reach_the_controller_only_for_unlocked_documents,
+    ),
+    (
+        "a_same_url_reload_after_a_lock_gets_only_its_own_icon",
+        a_same_url_reload_after_a_lock_gets_only_its_own_icon,
+    ),
+    (
+        "an_unmounted_panel_holds_about_blank_and_mounts_once",
+        an_unmounted_panel_holds_about_blank_and_mounts_once,
+    ),
+    (
+        "a_host_session_child_streams_snapshots_and_is_reaped",
+        a_host_session_child_streams_snapshots_and_is_reaped,
     ),
     // Last: it covers every scenario before it.
     (
@@ -333,6 +353,17 @@ impl Session {
         profile: ProfileSelector,
         policy: PagePolicy,
     ) -> (PageHandle, DocumentId) {
+        self.create_in(url, profile, policy, "the new page's document commit")
+    }
+
+    /// [`Self::create_with`], naming `stage` if the commit never arrives.
+    fn create_in(
+        &self,
+        url: &str,
+        profile: ProfileSelector,
+        policy: PagePolicy,
+        stage: &str,
+    ) -> (PageHandle, DocumentId) {
         let page = self
             .proxy
             .create_page(PageRequest {
@@ -344,7 +375,7 @@ impl Session {
                 scale_milli: 1000,
             })
             .expect("create page");
-        let document = self.committed(page.id(), url);
+        let document = self.committed_in(page.id(), url, stage);
         (page, document)
     }
 
@@ -356,7 +387,12 @@ impl Session {
 
     /// Waits for `page`'s document at `url` to commit.
     fn committed(&self, page: PageId, url: &str) -> DocumentId {
-        wait_event(&self.proxy, |event| match event {
+        self.committed_in(page, url, "the document commit")
+    }
+
+    /// [`Self::committed`], naming `stage` on timeout.
+    fn committed_in(&self, page: PageId, url: &str, stage: &str) -> DocumentId {
+        wait_event_in(&self.proxy, stage, |event| match event {
             HostToClient::DocumentCommitted(commit) if commit.page == page && commit.url == url => {
                 Some(commit.document)
             }
@@ -374,7 +410,12 @@ impl Session {
 
     /// Waits for `page`'s next picker.
     fn picker(&self, page: PageId) -> PickerRequest {
-        wait_event(&self.proxy, |event| match event {
+        self.picker_in(page, "the file picker")
+    }
+
+    /// [`Self::picker`], naming `stage` on timeout.
+    fn picker_in(&self, page: PageId, stage: &str) -> PickerRequest {
+        wait_event_in(&self.proxy, stage, |event| match event {
             HostToClient::Picker(picker) if picker.page == page => Some(picker.clone()),
             _ => None,
         })
@@ -382,7 +423,12 @@ impl Session {
 
     /// Waits for a `StaleReply` refusal.
     fn stale_reply(&self) {
-        wait_event(&self.proxy, |event| match event {
+        self.stale_reply_in("the stale-reply refusal");
+    }
+
+    /// [`Self::stale_reply`], naming `stage` on timeout.
+    fn stale_reply_in(&self, stage: &str) {
+        wait_event_in(&self.proxy, stage, |event| match event {
             HostToClient::Rejected {
                 reason: RejectReason::StaleReply,
                 ..
@@ -445,7 +491,16 @@ fn connect(dir: &Path) -> HostProxy {
 }
 
 /// The next event `pick` accepts, skipping the rest; panics after [`EVENT_TIMEOUT`].
-fn wait_event<T>(proxy: &HostProxy, mut pick: impl FnMut(&HostToClient) -> Option<T>) -> T {
+fn wait_event<T>(proxy: &HostProxy, pick: impl FnMut(&HostToClient) -> Option<T>) -> T {
+    wait_event_in(proxy, "a matching host event", pick)
+}
+
+/// [`wait_event`], naming `stage` in the timeout panic so a failure points at its step.
+fn wait_event_in<T>(
+    proxy: &HostProxy,
+    stage: &str,
+    mut pick: impl FnMut(&HostToClient) -> Option<T>,
+) -> T {
     let deadline = Instant::now() + EVENT_TIMEOUT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -455,8 +510,10 @@ fn wait_event<T>(proxy: &HostProxy, mut pick: impl FnMut(&HostToClient) -> Optio
                     return found;
                 }
             }
-            Err(ProxyError::Timeout) => panic!("no matching host event in {EVENT_TIMEOUT:?}"),
-            Err(err) => panic!("host connection failed: {err}"),
+            Err(ProxyError::Timeout) => {
+                panic!("waiting for {stage}: no matching host event in {EVENT_TIMEOUT:?}")
+            }
+            Err(err) => panic!("waiting for {stage}: host connection failed: {err}"),
         }
     }
 }
@@ -708,6 +765,21 @@ fn respond(mut stream: TcpStream) {
         respond_credential(stream, &path, &head, &host);
         return;
     }
+    if path == "/favicon" {
+        let body = format!(
+            "<!doctype html><html><head><title>favicon</title>\
+             <link rel=\"icon\" href=\"{ICON_DATA_URL}\"></head>\
+             <body style=\"margin:0\"><p id=\"text\">favicon text to select</p>\
+             <input id=\"field\" value=\"\"></body></html>"
+        );
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return;
+    }
     if path == "/download" {
         // An attachment named by the query (`name=<file>`).
         let name = query
@@ -762,7 +834,8 @@ fn respond(mut stream: TcpStream) {
         ),
         "/picker" => (
             "200 OK",
-            "<!doctype html><html><head><title>picker</title></head><body style=\"margin:0\">\
+            "<!doctype html><html><head><title>picker</title></head>\
+             <body style=\"margin:0;background:rgb(255,0,255)\">\
              <input id=\"f\" type=\"file\" accept=\".txt,image/png\" \
              style=\"position:fixed;left:0;top:0;width:100vw;height:100vh;opacity:0.01\">\
              <script>window.__events = [];\
@@ -839,18 +912,29 @@ if (q.get('mutate') === 'type') { pw.addEventListener('focus', () => { pw.type =
 if (q.get('mutate') === 'detach') { pw.addEventListener('focus', () => { window.__gone = pw; pw.remove(); }); }
 if (q.has('debug')) { setInterval(() => { window.__tick = (window.__tick || 0) + 1; }, 30); }
 if (q.has('hang')) { setTimeout(() => { for (;;) {} }, Number(q.get('hang'))); }
+if (q.has('icon')) { setTimeout(() => {
+  const link = document.createElement('link'); link.rel = 'icon'; link.href = ICON_DATA_URL;
+  document.head.appendChild(link);
+}, Number(q.get('icon'))); }
 const submit = document.createElement('button');
 submit.type = 'submit'; submit.textContent = 'Sign in';
 form.appendChild(submit);
 </script></body></html>"#;
 
+/// A 1×1 PNG as a `data:` URL: a favicon the browser decodes without a request.
+const ICON_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+fn credential_page() -> String {
+    CREDENTIAL_PAGE.replace("ICON_DATA_URL", &format!("{ICON_DATA_URL:?}"))
+}
+
 fn respond_credential(mut stream: TcpStream, path: &str, head: &str, host: &str) {
     let mut extra = String::new();
     let body = match path {
-        "/cred/login" => CREDENTIAL_PAGE.to_owned(),
+        "/cred/login" => credential_page(),
         "/cred/sandboxed" => {
             extra.push_str("Content-Security-Policy: sandbox allow-scripts allow-forms\r\n");
-            CREDENTIAL_PAGE.to_owned()
+            credential_page()
         }
         "/cred/submit" => {
             let length = head
@@ -1529,17 +1613,42 @@ fn js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled(session: &mut 
     page.close().expect("close");
 }
 
+/// Waits until `/picker` can take a click at (100, 100): the document has loaded, the file
+/// input's box covers the point, and the fixture's own background has been painted into the
+/// offscreen frame (a blank first frame does not count). Reads no host events, so nothing the
+/// click later raises can be skipped.
+fn picker_ready(page: &mut PageHandle, document: DocumentId, origin: &str) {
+    wait_value(
+        page,
+        document,
+        origin,
+        "document.readyState === 'complete' && (() => {\
+           const r = document.getElementById('f').getBoundingClientRect();\
+           return r.left <= 100 && r.right > 100 && r.top <= 100 && r.bottom > 100;\
+         })()",
+        &json!(true),
+    );
+    // BGRA: the fixture's magenta body, seen through the near-transparent input.
+    wait_pixel(page, |px| px[0] > 200 && px[1] < 50 && px[2] > 200);
+}
+
 /// (8) `<input type="file">` reaches the controller as a `PickerRequest`; its `PickerReply`
 /// selects a file, and an empty one cancels.
 fn file_pickers_route_to_the_controller(session: &mut Session) {
     let origin = session.site_a.clone();
-    let (mut page, document) = session.create(&format!("{origin}/picker"));
+    let (mut page, document) = session.create_in(
+        &format!("{origin}/picker"),
+        ProfileSelector::Shared,
+        PagePolicy::default(),
+        "the /picker document commit",
+    );
     let id = page.id();
     let chosen = session.dir.join("chosen.txt");
     std::fs::write(&chosen, b"twelve bytes").expect("write chosen file");
 
+    picker_ready(&mut page, document, &origin);
     click(&mut page, 100.0, 100.0);
-    let picker = session.picker(id);
+    let picker = session.picker_in(id, "the first picker after the first click");
     assert_eq!(picker.mode, PickerMode::Open, "a single-file picker");
     assert!(
         picker.accept_types.iter().any(|t| t == ".txt"),
@@ -1557,10 +1666,11 @@ fn file_pickers_route_to_the_controller(session: &mut Session) {
     );
     page.reply_picker(picker.id, Vec::new())
         .expect("late reply");
-    session.stale_reply();
+    session.stale_reply_in("the stale-reply refusal of the late picker reply");
 
+    picker_ready(&mut page, document, &origin);
     click(&mut page, 100.0, 100.0);
-    let again = session.picker(id);
+    let again = session.picker_in(id, "the second picker after the second click");
     assert_ne!(again.id, picker.id, "every picker has its own id");
     page.reply_picker(again.id, Vec::new()).expect("cancel");
     wait_value(
@@ -2372,7 +2482,7 @@ fn panel_isolation_holds_every_request_kind(session: &mut Session) {
     let url = format!("{origin}/plain?panel");
     let policy = PagePolicy {
         network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
-            mounted_origin: format!("{origin}/"),
+            mounted_origin: Some(format!("{origin}/")),
             bridge_origin: Some(bridge.clone()),
         })),
         popups: PopupPolicy::RequestTab,
@@ -3870,4 +3980,476 @@ fn credential_fills_find_their_field_and_the_lock_follows_the_document(session: 
     );
     assert!(locked(&page), "a dropped answer keeps the lock");
     page.evict().expect("evict");
+}
+
+// ---------------------------------------------------------------------------------------------
+// v6: edit commands, favicons, unmounted panels and the CEF-free host launcher
+// ---------------------------------------------------------------------------------------------
+
+/// Whether a `Rejected` for `page` and `reason` arrives within `window`.
+fn rejected_within(
+    proxy: &HostProxy,
+    page: PageId,
+    reason: RejectReason,
+    window: Duration,
+) -> bool {
+    collect(proxy, window).iter().any(|event| {
+        matches!(
+            event,
+            HostToClient::Rejected { page: Some(p), reason: r, .. } if *p == page && *r == reason
+        )
+    })
+}
+
+/// (28) Edit commands run in the focused frame; a credential-locked document refuses Copy and
+/// Cut (`CredentialLocked`) and still takes Select All and Paste.
+fn edit_commands_run_and_a_lock_refuses_copy_and_cut(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/favicon?edit"));
+    let id = page.id();
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "getSelection().removeAllRanges(); 1",
+    );
+    page.execute_edit_command(EditCommand::SelectAll)
+        .expect("select all");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "getSelection().toString().includes('favicon text to select')",
+        &json!(true),
+    );
+    for command in [EditCommand::Copy, EditCommand::Undo, EditCommand::Redo] {
+        page.execute_edit_command(command)
+            .expect("unlocked command");
+    }
+    assert!(
+        !rejected_within(
+            &session.proxy,
+            id,
+            RejectReason::CredentialLocked,
+            Duration::from_millis(500)
+        ),
+        "an unlocked page takes every command"
+    );
+    page.close().expect("close");
+
+    let (page, document) = session.create(&format!("{origin}/cred/login?edit"));
+    let id = page.id();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the fill locks the document"
+    );
+    let mut log = Vec::new();
+    for command in [EditCommand::Copy, EditCommand::Cut] {
+        page.execute_edit_command(command).expect("send");
+        wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
+    }
+    for command in [EditCommand::SelectAll, EditCommand::Paste] {
+        page.execute_edit_command(command).expect("send");
+    }
+    assert!(
+        !rejected_within(
+            &session.proxy,
+            id,
+            RejectReason::CredentialLocked,
+            Duration::from_millis(800)
+        ),
+        "Select All and Paste still reach a locked page"
+    );
+    assert!(locked(&page), "still locked");
+    assert_no_secret(&log, "edit commands");
+    page.evict().expect("evict");
+}
+
+/// The favicons of `page` that arrive within `window`, as `(url, bytes)`.
+fn favicons(proxy: &HostProxy, page: PageId, window: Duration) -> Vec<(String, usize)> {
+    collect(proxy, window)
+        .into_iter()
+        .filter_map(|event| match event {
+            HostToClient::Favicon { page: p, url, png } if p == page => {
+                Some((url, png.as_bytes().len()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// (29) A document's `data:` favicon reaches its clients as bounded PNG bytes; a
+/// credential-locked document's icon never does, and neither does a locked document's late icon
+/// after the page moved on to an unlocked one.
+fn favicons_reach_the_controller_only_for_unlocked_documents(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let url = format!("{origin}/favicon?icon");
+    let (page, _) = session.create(&url);
+    let id = page.id();
+    let (icon_url, len) = wait_event(&session.proxy, |event| match event {
+        HostToClient::Favicon { page: p, url, png } if *p == id => {
+            Some((url.clone(), png.as_bytes().len()))
+        }
+        _ => None,
+    });
+    assert_eq!(
+        icon_url, url,
+        "the icon names the document that declared it"
+    );
+    assert!(
+        (1..=conn_web_proto::MAX_FAVICON_PNG_BYTES).contains(&len),
+        "bounded PNG bytes: {len}"
+    );
+    page.close().expect("close");
+
+    // The icon appears 1.5 s after load; the document is locked well before.
+    let (page, document) = session.create(&format!("{origin}/cred/login?icon=1500"));
+    let id = page.id();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the fill locks the document"
+    );
+    assert!(
+        favicons(&session.proxy, id, Duration::from_millis(3000)).is_empty(),
+        "a locked document's icon is suppressed"
+    );
+    // Another locked document whose icon is still pending when the page moves on: the next,
+    // unlocked document never receives it.
+    let late = format!("{origin}/cred/login?icon=900&late");
+    page.navigate(&late).expect("navigate");
+    let late_doc = session.committed(id, &late);
+    assert_eq!(
+        fill(
+            &page,
+            late_doc,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the second document locks too"
+    );
+    let next = format!("{origin}/plain?after-icon");
+    page.navigate(&next).expect("navigate");
+    session.committed(id, &next);
+    wait_unlocked(&page, "the next document");
+    assert!(
+        favicons(&session.proxy, id, Duration::from_millis(2500)).is_empty(),
+        "no late icon of a locked document reaches the unlocked one"
+    );
+    page.close().expect("close");
+}
+
+/// (29b) A locked document is reloaded at the same URL: its own late icon never arrives, and the
+/// reloaded, unlocked document's icon reaches its clients under that URL.
+fn a_same_url_reload_after_a_lock_gets_only_its_own_icon(session: &mut Session) {
+    let origin = session.site_a.clone();
+    // The icon appears 900 ms after load; the document is locked well before.
+    let url = format!("{origin}/cred/login?icon=900&reload");
+    let (page, document) = session.create(&url);
+    let id = page.id();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the fill locks the document"
+    );
+    assert!(
+        favicons(&session.proxy, id, Duration::from_millis(1800)).is_empty(),
+        "a locked document's icon is suppressed"
+    );
+    page.reload().expect("reload");
+    let reloaded = session.committed(id, &url);
+    assert_ne!(reloaded, document, "a reload commits a new document");
+    wait_unlocked(&page, "the reloaded document");
+    let icon_url = wait_event_in(
+        &session.proxy,
+        "the reloaded document's icon",
+        |event| match event {
+            HostToClient::Favicon { page: p, url, png } if *p == id => {
+                Some((url.clone(), png.as_bytes().len()))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(
+        icon_url.0, url,
+        "the icon names the reloaded document's URL"
+    );
+    assert!(
+        (1..=conn_web_proto::MAX_FAVICON_PNG_BYTES).contains(&icon_url.1),
+        "bounded PNG bytes: {}",
+        icon_url.1
+    );
+    page.close().expect("close");
+}
+
+/// (30) An unmounted panel page (`mounted_origin: None`) holds `about:blank`, takes `data:`
+/// subresources and its bridge, and reaches no `http(s)` origin; its initial `about:blank`
+/// carries the panel's CSP, so a WebSocket never leaves. It mounts once (`None -> Some`), and a
+/// later unmount or move is refused.
+fn an_unmounted_panel_holds_about_blank_and_mounts_once(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let bridge = session.bridge.clone();
+    let mount = authority(&origin).to_owned();
+    let unmounted = |mounted: Option<String>| PagePolicy {
+        network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: mounted,
+            bridge_origin: Some(bridge.clone()),
+        })),
+        ..PagePolicy::default()
+    };
+    let profile = ProfileSelector::Persistent {
+        name: "live-unmounted".into(),
+    };
+    let (page, document) = session.create_with("about:blank", profile, unmounted(None));
+    let id = page.id();
+    // The snapshot that follows the commit names the document's (opaque) origin.
+    let blank_origin = wait_until(
+        "the about:blank snapshot",
+        || {
+            page.snapshot()
+                .filter(|s| s.document == Some(document))
+                .and_then(|s| s.origin.clone())
+                .map_or(Value::Null, Value::String)
+        },
+        |origin| !origin.is_null(),
+    )
+    .as_str()
+    .expect("origin")
+    .to_owned();
+    let run = |expression: &str| settle(&page, document, &blank_origin, expression);
+
+    assert_eq!(
+        run(
+            "document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]')\
+             ?.getAttribute('content')"
+        ),
+        json!({"ok": format!("connect-src {bridge} data: blob:; worker-src blob:")}),
+        "the initial about:blank carries the panel's CSP"
+    );
+    assert_eq!(
+        run("fetch('data:text/plain,unmounted-data').then((r) => r.text())"),
+        json!({"ok": "unmounted-data"}),
+        "data: subresources load"
+    );
+    assert_eq!(
+        run(&format!(
+            "fetch('{bridge}/plain?unmounted-bridge', {{ mode: 'no-cors' }}).then(() => 'sent')"
+        )),
+        json!({"ok": "sent"}),
+        "the bridge is reachable"
+    );
+    wait_served(authority(&bridge), "unmounted-bridge");
+    assert!(
+        run(&format!(
+            "fetch('{origin}/plain?unmounted-fetch', {{ mode: 'no-cors' }}).then(() => 'sent')"
+        ))
+        .get("err")
+        .is_some(),
+        "an http fetch fails"
+    );
+    assert!(
+        run(
+            "fetch('https://example.com/?unmounted-https', { mode: 'no-cors' }).then(() => 'sent')"
+        )
+        .get("err")
+        .is_some(),
+        "an https fetch fails"
+    );
+    run(&format!(
+        "new Promise((ok) => {{ try {{ const ws = new WebSocket('ws://{mount}/ws?unmounted-ws'); \
+         ws.onerror = () => ok('error'); ws.onopen = () => ok('open'); }} \
+         catch (e) {{ ok('threw'); }} }})"
+    ));
+    page.navigate(&format!("{origin}/plain?unmounted-nav"))
+        .expect("navigate");
+    settle_time();
+    for refused in ["unmounted-fetch", "unmounted-ws", "unmounted-nav"] {
+        assert!(
+            !served_anywhere(refused),
+            "{refused} never reached the fixture"
+        );
+    }
+    assert_eq!(
+        page.snapshot().and_then(|s| s.document),
+        Some(document),
+        "the refused navigation committed nothing"
+    );
+
+    // Unmount and move are refused before the mount; the mount itself is accepted once.
+    let mut log = Vec::new();
+    page.set_policy(unmounted(Some(format!("{origin}/"))))
+        .expect("mount");
+    assert!(
+        !rejected_within(
+            &session.proxy,
+            id,
+            RejectReason::InvalidArgument,
+            Duration::from_millis(500)
+        ),
+        "None -> Some is accepted"
+    );
+    let mounted_url = format!("{origin}/plain?mounted");
+    let mounted_doc = session.navigate(&page, &mounted_url);
+    assert_eq!(
+        settle(
+            &page,
+            mounted_doc,
+            &origin,
+            "fetch('/plain?mounted-fetch').then((r) => r.status)"
+        ),
+        json!({"ok": 200}),
+        "the mounted origin is reachable"
+    );
+    for next in [
+        unmounted(None),
+        unmounted(Some(session.site_b.clone())),
+        PagePolicy {
+            network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
+                mounted_origin: Some(origin),
+                bridge_origin: None,
+            })),
+            ..PagePolicy::default()
+        },
+    ] {
+        page.set_policy(next).expect("send");
+        wait_rejected(&session.proxy, &mut log, id, RejectReason::InvalidArgument);
+    }
+    page.close().expect("close");
+}
+
+/// `ps` knows no such process, not even a zombie.
+fn reaped(pid: u32) -> bool {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    !output.status.success() && output.stdout.is_empty()
+}
+
+/// Waits for the next frame snapshot of `page` that `want` accepts.
+fn wait_snapshot(
+    page: &mut PageHandle,
+    want: impl Fn(&conn_web::FrameSnapshot) -> bool,
+) -> conn_web::FrameSnapshot {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        if let Some(snapshot) = page.take_frame_snapshot()
+            && want(&snapshot)
+        {
+            return snapshot;
+        }
+        assert!(Instant::now() < deadline, "no matching frame snapshot");
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+/// (31) `HostSession` launches its own `conn-cef-host --backend cef --test-hooks` child with no
+/// CEF in the launcher: frame snapshots come out tightly packed with generations that keep
+/// rising across a resize, that child shows no native window, and `shutdown()` ends and reaps
+/// it, idempotently.
+fn a_host_session_child_streams_snapshots_and_is_reaped(session: &mut Session) {
+    use conn_web::host_client::{HostCommand, HostOptions, HostSession};
+
+    let root = session.root();
+    let command = HostCommand::development(PathBuf::from(env!("CARGO_BIN_EXE_conn-cef-host")));
+    let mut options = HostOptions::new(root.join("hs-ns"), root.join("hs-profile"));
+    options.extra_args = ["--test-hooks", "--frame-interval-ms", "16"]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    options.stall_timeout = START_TIMEOUT;
+    let mut states = Vec::new();
+    let child = HostSession::start_with_progress(&command, &options, &mut |state| {
+        states.push(state);
+    })
+    .expect("the host session starts");
+    assert_eq!(
+        states,
+        vec![
+            conn_web::WebRuntimeState::Starting,
+            conn_web::WebRuntimeState::Running
+        ],
+        "an installed runtime downloads nothing"
+    );
+    let pid = child.pid();
+    assert_ne!(pid, session.daemon.id(), "its own child");
+
+    let url = format!("{}/plain?host-session", session.site_a);
+    let mut page = child
+        .proxy()
+        .create_page(PageRequest {
+            url: url.clone(),
+            profile: ProfileSelector::Shared,
+            policy: PagePolicy::default(),
+            width: WIDTH,
+            height: HEIGHT,
+            scale_milli: 1000,
+        })
+        .expect("create page in the child");
+    wait_event(child.proxy(), |event| match event {
+        HostToClient::DocumentCommitted(commit)
+            if commit.page == page.id() && commit.url == url =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    let before = wait_snapshot(&mut page, |s| (s.width, s.height) == (WIDTH, HEIGHT));
+    assert_eq!(
+        before.bgra.len(),
+        WIDTH as usize * HEIGHT as usize * 4,
+        "tightly packed"
+    );
+    let (width, height) = (WIDTH / 2 + 4, HEIGHT / 2 + 2);
+    page.resize(width, height, 1000).expect("resize");
+    let after = wait_snapshot(&mut page, |s| (s.width, s.height) == (width, height));
+    assert!(
+        after.generation > before.generation,
+        "generations rise across the ring swap ({} -> {})",
+        before.generation,
+        after.generation
+    );
+    assert_eq!(
+        after.bgra.len(),
+        width as usize * height as usize * 4,
+        "tightly packed at the new size"
+    );
+    assert_no_native_windows(&page, "the host session's child");
+    page.close().expect("close");
+
+    let status = child.shutdown().expect("exit status");
+    assert!(
+        status.success(),
+        "the child exits on ShutdownHost: {status}"
+    );
+    assert!(reaped(pid), "and is reaped");
+    assert_eq!(child.shutdown(), Some(status), "idempotent");
+    drop(child);
+    assert!(reaped(pid), "still reaped after drop");
 }

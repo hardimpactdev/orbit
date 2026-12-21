@@ -269,7 +269,12 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
     if sel.server:
         # The groups CI runs (conn-server-checks.yml): fmt, clippy, tests, decode-check,
         # gateway-api --check, cargo-deny, the sealed runner; then the release-build flows.
-        steps += [Step("conn-server", f"tools/check.sh --group {g}", "conn/apps/server", ["tools/check.sh", "--group", g], {"CARGO_INCREMENTAL": "0"}) for g in ("rust", "flows")]
+        for group in ("rust", "flows"):
+            env = {"CARGO_INCREMENTAL": "0"}
+            if group == "rust":
+                env["CONN_SERVER_PACKAGES"] = sel.conn_jobs()["conn_server_packages"]
+            steps.append(Step("conn-server", f"tools/check.sh --group {group}", "conn/apps/server",
+                              ["tools/check.sh", "--group", group], env))
     if sel.release_tools and not sel.server:
         # Conn Server's release tools without the server checks (whose check.sh --group rust runs this
         # suite): CI's tooling step, the same files.

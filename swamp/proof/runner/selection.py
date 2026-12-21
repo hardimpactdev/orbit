@@ -29,8 +29,11 @@ def definitions(cases_text, batches_text):
         cases, batches = Path(directory) / 'cases.yaml', Path(directory) / 'batches.yaml'
         cases.write_text(cases_text)
         batches.write_text(batches_text)
-        loaded = spec.load(cases, batches)
-        raw = spec.read_yaml(cases)
+        loaded, raw = spec.load_with_raw(cases, batches)
+    return definitions_from_spec(loaded, raw), raw
+
+
+def definitions_from_spec(loaded, raw):
     if not loaded.cases and not loaded.pending and not loaded.waiting:
         raise spec.SpecError('Selected command has no cases')
     for fixture in (raw.get('fixtures') or {}).values():
@@ -44,4 +47,4 @@ def definitions(cases_text, batches_text):
             raise spec.SpecError('Unknown batch construct')
         setup = spec.expand_steps(batch.get('setup') or [], 'setup', 'batch setup', {}, {}, {})
         result[case.id] = {'case': canonical(case), 'settings': settings, 'setup': canonical(setup)}
-    return result, raw
+    return result

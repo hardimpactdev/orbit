@@ -9,6 +9,7 @@
     reason = "cef-rs `wrap_client!` generates a constructor with one argument per handler"
 )]
 
+use super::address::{CommittedDocument, MainFrameAddress};
 use crate::cdp::{CdpCore, CdpHandle, DialogChangeListener, FileChooserInfo, JsDialogInfo, UiTask};
 use crate::context_menu::{self, ContextCommand, Entry, LinkTarget, MenuParams};
 use crate::frame::FrameStore;
@@ -36,6 +37,10 @@ type DocumentStartCallback = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type ConsoleMessageCallback = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// The page's address and its icon as PNG bytes.
 type FaviconCallback = Arc<dyn Fn(&str, Vec<u8>) + Send + Sync>;
+/// A committed main-frame document: its generation and URL.
+type DocumentCommitCallback = Arc<dyn Fn(u64, &str) + Send + Sync>;
+/// The icon of a committed document: its generation, its URL and the icon as PNG bytes.
+type DocumentFaviconCallback = Arc<dyn Fn(u64, &str, Vec<u8>) + Send + Sync>;
 type ContextMenuCallback = Arc<dyn Fn(ContextMenuEvent) + Send + Sync>;
 type OpenTabCallback = Arc<dyn Fn(crate::NewTabRequest) + Send + Sync>;
 /// The host's new-tab handler, shared by the popup and request handlers.
@@ -169,7 +174,8 @@ struct Shared {
     /// Bumped when the title, address, loading or history state or load error changes.
     page_state_generation: AtomicU64,
     cursor: AtomicU8,
-    url: Mutex<String>,
+    /// The shown address and the committed document (`super::address`).
+    address: MainFrameAddress,
     title: Mutex<String>,
     can_go_back: AtomicBool,
     can_go_forward: AtomicBool,
@@ -187,6 +193,10 @@ struct Shared {
     toolbar_response: super::toolbar_hooks::ToolbarResponseSlot,
     on_console_message: Mutex<Option<ConsoleMessageCallback>>,
     on_favicon: Mutex<Option<FaviconCallback>>,
+    /// [`Self::on_favicon`] with the generation of the document that declared the icon.
+    on_document_favicon: Mutex<Option<DocumentFaviconCallback>>,
+    /// A new main-frame document committed.
+    on_document_commit: Mutex<Option<DocumentCommitCallback>>,
     on_context_menu: Mutex<Option<ContextMenuCallback>>,
     on_open_tab: OpenTabSlot,
     /// The only origin the main frame may load, for a view held to one (a web panel).
@@ -557,7 +567,7 @@ impl MacBrowserView {
             paint_suppressed: AtomicBool::new(false),
             page_state_generation: AtomicU64::new(0),
             cursor: AtomicU8::new(cursor_to_u8(CursorKind::Default)),
-            url: Mutex::new(url.to_owned()),
+            address: MainFrameAddress::new(url),
             title: Mutex::new(String::new()),
             can_go_back: AtomicBool::new(false),
             can_go_forward: AtomicBool::new(false),
@@ -571,6 +581,8 @@ impl MacBrowserView {
             toolbar_response: Arc::new(Mutex::new(None)),
             on_console_message: Mutex::new(None),
             on_favicon: Mutex::new(None),
+            on_document_favicon: Mutex::new(None),
+            on_document_commit: Mutex::new(None),
             on_context_menu: Mutex::new(None),
             on_open_tab: Arc::new(Mutex::new(None)),
             navigation_origin: Arc::new(Mutex::new(None)),
@@ -598,10 +610,22 @@ impl MacBrowserView {
                 WebError::Runtime("CEF could not allocate a host page's extra_info".into())
             })?;
             match kind {
-                Hosted::Page(arm) => dict.set_string(
-                    Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
-                    Some(&CefString::from(arm.to_string_lossy().as_ref())),
-                ),
+                Hosted::Page(arm) => {
+                    // A policy page's documents without a response get its policy from the
+                    // renderer (`host_page::inert_csp_source`).
+                    if let Some(policy) = policy.as_deref() {
+                        dict.set_string(
+                            Some(&CefString::from(crate::host_page::EXTRA_INERT_CSP)),
+                            Some(&CefString::from(
+                                crate::host_page::document_csp(policy).as_str(),
+                            )),
+                        );
+                    }
+                    dict.set_string(
+                        Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
+                        Some(&CefString::from(arm.to_string_lossy().as_ref())),
+                    )
+                }
                 Hosted::DevTools => dict.set_bool(
                     Some(&CefString::from(crate::host_page::EXTRA_DEVTOOLS_FRONTEND)),
                     1,
@@ -727,9 +751,8 @@ impl MacBrowserView {
             return;
         }
         self.shared.mark_load_began();
-        if let Ok(mut current) = self.shared.url.lock() {
-            *current = url.to_owned();
-        }
+        // Shown only: the committed document changes when (and if) the load commits.
+        self.shared.address.show(url);
         if let Some(frame) = self.browser.main_frame() {
             frame.load_url(Some(&CefString::from(url)));
         }
@@ -754,11 +777,7 @@ impl MacBrowserView {
     }
 
     pub(crate) fn url(&self) -> String {
-        self.shared
-            .url
-            .lock()
-            .map(|u| u.clone())
-            .unwrap_or_default()
+        self.shared.address.url()
     }
 
     pub(crate) fn title(&self) -> String {
@@ -932,6 +951,21 @@ impl MacBrowserView {
 
     pub(crate) fn on_favicon(&self, callback: impl Fn(&str, Vec<u8>) + Send + Sync + 'static) {
         if let Ok(mut slot) = self.shared.on_favicon.lock() {
+            *slot = Some(Arc::new(callback));
+        }
+    }
+
+    pub(crate) fn on_document_favicon(
+        &self,
+        callback: impl Fn(u64, &str, Vec<u8>) + Send + Sync + 'static,
+    ) {
+        if let Ok(mut slot) = self.shared.on_document_favicon.lock() {
+            *slot = Some(Arc::new(callback));
+        }
+    }
+
+    pub(crate) fn on_document_commit(&self, callback: impl Fn(u64, &str) + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.shared.on_document_commit.lock() {
             *slot = Some(Arc::new(callback));
         }
     }
@@ -1298,6 +1332,12 @@ impl MacBrowserView {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_favicon.lock() {
+            slot.take();
+        }
+        if let Ok(mut slot) = self.shared.on_document_favicon.lock() {
+            slot.take();
+        }
+        if let Ok(mut slot) = self.shared.on_document_commit.lock() {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_open_tab.lock() {
@@ -2077,18 +2117,33 @@ const MAX_FAVICON_PNG_BYTES: usize = 64 * 1024;
 wrap_download_image_callback! {
     struct FaviconDownload {
         shared: Arc<Shared>,
+        // The committed document that declared the icon.
+        document: CommittedDocument,
     }
 
     impl DownloadImageCallback {
         // The browser fetched and decoded the page's declared icon; it comes back as PNG, whatever
-        // the source format was. A failed fetch gives no image and nothing is reported.
+        // the source format was. A failed fetch gives no image and nothing is reported, and an
+        // icon that arrives after another main-frame document committed belongs to one that is
+        // gone.
         fn on_download_image_finished(
             &self,
             _image_url: Option<&CefString>,
             _http_status_code: c_int,
             image: Option<&mut Image>,
         ) {
-            let Some(png) = image.and_then(|image| image.as_png(2.0, 1, None, None)) else {
+            if !self.shared.address.is_committed(self.document.generation) {
+                trace("favicon dropped: another document committed");
+                return;
+            }
+            let Some(image) = image else {
+                trace(&format!("favicon dropped: no image (HTTP {_http_status_code})"));
+                return;
+            };
+            // CEF refuses (returns no PNG) unless both size out-parameters are given.
+            let (mut width, mut height) = (0, 0);
+            let Some(png) = image.as_png(2.0, 1, Some(&mut width), Some(&mut height)) else {
+                trace("favicon dropped: no PNG");
                 return;
             };
             let mut bytes = vec![0_u8; png.size()];
@@ -2098,20 +2153,27 @@ wrap_download_image_callback! {
             {
                 return;
             }
-            let page = self
-                .shared
-                .url
-                .lock()
-                .map(|url| url.clone())
-                .unwrap_or_default();
-            let callback = self
+            let CommittedDocument { generation, url } = &self.document;
+            let plain = self
                 .shared
                 .on_favicon
                 .lock()
                 .ok()
                 .and_then(|slot| slot.clone());
-            if let Some(callback) = callback {
-                callback(&page, bytes);
+            let of_document = self
+                .shared
+                .on_document_favicon
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            match (plain, of_document) {
+                (Some(plain), Some(of_document)) => {
+                    plain(url, bytes.clone());
+                    of_document(*generation, url, bytes);
+                }
+                (Some(plain), None) => plain(url, bytes),
+                (None, Some(of_document)) => of_document(*generation, url, bytes),
+                (None, None) => {}
             }
         }
     }
@@ -2630,6 +2692,18 @@ wrap_load_handler! {
             };
             let url = CefString::from(&frame.url()).to_string();
             trace(&format!("on_load_start {url} {}", self.shared.since_load()));
+            // Called once per committed document (never for a same-document navigation): the
+            // only place a new document generation begins.
+            let committed = self.shared.address.commit(&url);
+            let on_commit = self
+                .shared
+                .on_document_commit
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(on_commit) = on_commit {
+                on_commit(committed.generation, &committed.url);
+            }
             // Run in the frame's own callback, the earliest the browser process can, so a script
             // reaches the new document ahead of the page's.
             let document_script = self
@@ -2717,10 +2791,8 @@ wrap_load_handler! {
             let url = frame
                 .map(|f| CefString::from(&f.url()).to_string())
                 .unwrap_or_default();
-            if let Ok(mut current) = self.shared.url.lock()
-                && !url.is_empty()
-            {
-                *current = url.clone();
+            if !url.is_empty() {
+                self.shared.address.show(&url);
             }
             let cb = self
                 .shared
@@ -2765,9 +2837,14 @@ wrap_display_handler! {
                 .into_iter()
                 .find(|url| url.starts_with("https://") || url.starts_with("data:image/"))
             else {
+                trace("favicon: no https or data: icon declared");
                 return;
             };
-            let mut callback = FaviconDownload::new(self.shared.clone());
+            trace("favicon declared");
+            // Bound to the document that declares it: the committed one, never a requested URL
+            // that has not committed yet.
+            let document = self.shared.address.committed();
+            let mut callback = FaviconDownload::new(self.shared.clone(), document);
             host.download_image(
                 Some(&CefString::from(url.as_str())),
                 1,
@@ -2787,9 +2864,8 @@ wrap_display_handler! {
                 return;
             }
             let url = url.map(|u| u.to_string()).unwrap_or_default();
-            if let Ok(mut current) = self.shared.url.lock() {
-                current.clone_from(&url);
-            }
+            // A load's commit, or a same-document change: no new document (`on_load_start`).
+            self.shared.address.show(&url);
             trace(&format!("address changed {}", self.shared.since_load()));
             let callback = self
                 .shared

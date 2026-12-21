@@ -842,29 +842,35 @@ OPERATION_PROOF_ALIASES = frozenset({'conn:event-path', 'database:write', 'gatew
                                      'node:converge:busy-swap', 'node:role:relocate:nats-cutover'})
 
 
+def load_suite(proof_root, batches_file):
+    for path in sorted(proof_root.glob('*/*.cases.yaml')):
+        loaded, raw = spec_module.load_with_raw(path, batches_file)
+        yield path, loaded, raw
+
+
 def validate_suite(proof_root=PROOF_ROOT, batches_file=BATCHES, openapi_path=None):
     """Validate every cases file, batch setup, slice5 manifest, and optional OpenAPI coverage."""
     proof_root = Path(proof_root)
     batches_file = Path(batches_file)
-    batches_text = batches_file.read_text()
-    cases_files = sorted(proof_root.glob('*/*.cases.yaml'))
-    if not cases_files:
-        raise spec_module.SpecError(f'no cases files found under {proof_root}')
+    return validate_loaded_suite(proof_root, batches_file, openapi_path, load_suite(proof_root, batches_file))
 
+
+def validate_loaded_suite(proof_root, batches_file, openapi_path, suites):
+    # Report an unreadable batches file before any suite errors, even for an empty suite.
+    batches_file.read_text()
     errors = []
     declared_map = {}
     loaded_specs = []
     total_cases = 0
     total_pending = 0
 
-    for path in cases_files:
+    for path, loaded, raw in suites:
         rel = str(path.relative_to(proof_root))
-        loaded = spec_module.load(path, batches_file)
         if not loaded.cases and not loaded.pending:
             errors.append(f'{rel}: has no cases or pending entries')
         if loaded.cases and not spec_module.plan(loaded):
             errors.append(f'{rel}: planned no batches')
-        defs, _ = selection.definitions(path.read_text(), batches_text)
+        defs = selection.definitions_from_spec(loaded, raw)
         if len(defs) != len(loaded.cases):
             errors.append(f'{rel}: canonical definition count mismatch ({len(defs)} != {len(loaded.cases)})')
         for cmd in loaded.all_commands:
@@ -875,6 +881,9 @@ def validate_suite(proof_root=PROOF_ROOT, batches_file=BATCHES, openapi_path=Non
         loaded_specs.append((rel, loaded))
         total_cases += len(loaded.cases)
         total_pending += len(loaded.pending)
+
+    if not loaded_specs:
+        raise spec_module.SpecError(f'no cases files found under {proof_root}')
 
     # Validate slice5 manifest entries
     slice5_manifest = proof_root / 'slice5.txt'
@@ -959,7 +968,7 @@ def validate_suite(proof_root=PROOF_ROOT, batches_file=BATCHES, openapi_path=Non
 
     return {
         'ok': True,
-        'files': len(cases_files),
+        'files': len(loaded_specs),
         'commands': len(declared_map),
         'cases': total_cases,
         'pending': total_pending,
