@@ -3002,7 +3002,7 @@ async fn reconcile_watchdog_flags_stalls_without_killing_active_or_waiting_turns
     );
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
-    // 3. Same metrics 20m later (total 50m since start, only 20m since last progress < 45m): still active!
+    // 3. Same metrics 20m later (total 50m since start, only 20m since last progress < 30m): still active!
     assert!(
         !reconcile_active_turn(&host, group.id, base_now + TimeDelta::minutes(50))
             .await
@@ -3028,7 +3028,7 @@ async fn reconcile_watchdog_flags_stalls_without_killing_active_or_waiting_turns
     );
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
-    // Clear the operator question -> now 50m since last progress (30m) >= 45m inactivity threshold -> flags TurnFailed!
+    // Clear the operator question -> now 50m since last progress (30m) >= 30m inactivity threshold -> flags TurnFailed!
     let mut wf = store::workflow(group.id).await.unwrap().unwrap();
     if let Step::Agent(active) = &mut wf.step
         && let Turn::Accepted { requests, .. } = &mut active.turn
@@ -3211,6 +3211,7 @@ fn activity(
         run_count,
         item_count,
         updated_at: Some(updated_at.into()),
+        last_work_progress_at: None,
         work_settled,
     }
 }
@@ -3285,12 +3286,12 @@ async fn reconcile_watchdog_keeps_a_long_single_turn_whose_items_grow(_app: Appl
         )),
     );
     assert!(
-        !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(90))
+        !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(79))
             .await
             .unwrap()
     );
     assert!(
-        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(96))
+        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(80))
             .await
             .unwrap()
     );
@@ -3420,7 +3421,7 @@ async fn repeated_unchanged_metrics_never_move_last_activity_at(_app: Applicatio
         assert_eq!(activity_at, progressed);
     }
     let mut stamped = metrics_at().await;
-    for tick in 3..=8_i64 {
+    for tick in 3..=7_i64 {
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(
             !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(tick * 5))
@@ -3613,15 +3614,70 @@ async fn reconcile_watchdog_counts_the_settle_window_from_continuation_progress(
     );
 }
 
-/// #322 / #767: the run ended into a background wait. Metrics stay flat, and Conn reports either
-/// unsettled background work (`UNSETTLED_WORK_STALL` = check timeout + settle margin) or a live
-/// continuation run (`INACTIVITY_STALL` = 45 m). Each waits through `wait_minutes` and stalls at
-/// `stall_at`.
-async fn assert_settle_waits_while_conn_holds_work(
-    live: orbit_proto::conn::ThreadActivity,
-    wait_minutes: &[i64],
-    stall_at: i64,
-) {
+/// Neither metrics route answers, and only the work timestamp changes during a long build.
+async fn assert_work_progress_keeps_turn_alive(run: Option<&str>) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, group.id, None).await.unwrap();
+    let base = Utc::now();
+    if run.is_none() {
+        mark_turn_ended(group.id, base).await;
+    }
+    let probe = |progress: Option<&str>| {
+        let mut live = activity(1, 30, "2026-12-17T22:00:00Z", run, Some(false));
+        live.last_work_progress_at = progress.map(str::to_owned);
+        *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+            usage: None,
+            line_diff: None,
+            activity: Some(Box::new(live)),
+        });
+    };
+    // Conn starts reporting work mid-turn. A missing or stale reading cannot erase the newest one.
+    probe(None);
+    assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
+    for (minute, stamp, last_change) in [
+        (20, Some("2026-12-17T22:20:00Z"), 20),
+        (40, Some("2026-12-17T22:40:00Z"), 40),
+        (60, Some("2026-12-17T23:00:00Z"), 60),
+        (65, None, 60),
+        (70, Some("2026-12-17T23:00:00Z"), 60),
+        (75, Some("2026-12-17T22:40:00Z"), 60),
+        (80, Some("2026-12-18T00:00:00+01:00"), 60),
+        (89, Some("2026-12-17T23:00:00Z"), 60),
+    ] {
+        probe(stamp);
+        let at = base + TimeDelta::minutes(minute);
+        assert!(
+            !reconcile_active_turn(&host, group.id, at).await.unwrap(),
+            "minute {minute}"
+        );
+        let workflow = store::workflow(group.id).await.unwrap().unwrap();
+        assert_eq!(
+            workflow.live_progress_at(),
+            Some(base + TimeDelta::minutes(last_change)),
+            "minute {minute}"
+        );
+    }
+    assert!(
+        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(90))
+            .await
+            .unwrap()
+    );
+}
+
+#[laravel::test(app = app)]
+async fn live_run_progress_alone_resets_inactivity(_app: Application) {
+    assert_work_progress_keeps_turn_alive(Some("run:1")).await;
+}
+
+#[laravel::test(app = app)]
+async fn background_work_progress_alone_resets_inactivity(_app: Application) {
+    assert_work_progress_keeps_turn_alive(None).await;
+}
+
+/// A live continuation and unsettled background work share the same silence limit.
+async fn assert_silent_work_stalls(live: orbit_proto::conn::ThreadActivity) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
@@ -3635,7 +3691,7 @@ async fn assert_settle_waits_while_conn_holds_work(
     assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
     mark_turn_ended(group.id, base).await;
 
-    for &minutes in wait_minutes {
+    for minutes in [16, 29] {
         assert!(
             !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(minutes))
                 .await
@@ -3646,7 +3702,7 @@ async fn assert_settle_waits_while_conn_holds_work(
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
     assert!(
-        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(stall_at))
+        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(30))
             .await
             .unwrap()
     );
@@ -3665,30 +3721,29 @@ async fn assert_settle_waits_while_conn_holds_work(
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_waits_for_a_settle_while_conn_holds_delegated_work(_app: Application) {
-    // Ended run + no live run + unsettled background work (e.g. Project task check):
-    // no stall at 46 m (or 74 m), stalls past `UNSETTLED_WORK_STALL` (check timeout 60 m + 15 m).
-    let check_bound = UNSETTLED_WORK_STALL.num_minutes();
-    assert_settle_waits_while_conn_holds_work(
-        activity(1, 30, "2026-12-17T22:47:19.000Z", None, Some(false)),
-        &[10, 16, 20, 40, 46, check_bound - 1],
-        check_bound + 1,
-    )
+    assert_silent_work_stalls(activity(
+        1,
+        30,
+        "2026-12-17T22:47:19.000Z",
+        None,
+        Some(false),
+    ))
     .await;
 }
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_waits_for_a_settle_while_conn_reports_a_live_run(_app: Application) {
-    // Live run with no items still stalls at 46 m (`INACTIVITY_STALL` = 45 m).
-    assert_settle_waits_while_conn_holds_work(
-        activity(2, 31, "2026-12-17T22:47:19.000Z", Some("run:2"), None),
-        &[10, 16, 20, 40],
-        46,
-    )
+    assert_silent_work_stalls(activity(
+        2,
+        31,
+        "2026-12-17T22:47:19.000Z",
+        Some("run:2"),
+        None,
+    ))
     .await;
 }
 
-/// A failed wait or activity read keeps Conn's last answer: unsettled background work Conn
-/// reported stays unsettled until `UNSETTLED_WORK_STALL`.
+/// A failed wait or activity read keeps Conn's last answer until the inactivity limit.
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Application) {
     let group = task_with_instance().await;
@@ -3709,15 +3764,13 @@ async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Applic
     );
     assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
     mark_turn_ended(group.id, base).await;
-    let check_bound = UNSETTLED_WORK_STALL.num_minutes();
     for (minutes, live) in [
         (5, Some(activity(1, 30, stamp, None, Some(false)))),
         (10, Some(activity(1, 30, stamp, None, Some(false)))),
         // The wait fails; then the whole activity read fails.
         (16, Some(activity(1, 30, stamp, None, None))),
         (20, None),
-        (46, Some(activity(1, 30, stamp, None, None))),
-        (check_bound - 1, None),
+        (29, None),
     ] {
         turn_status(&fake, usage(), live);
         assert!(
@@ -3728,7 +3781,7 @@ async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Applic
         );
     }
     assert!(
-        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(check_bound + 1))
+        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(30))
             .await
             .unwrap()
     );
@@ -3761,7 +3814,7 @@ async fn stalled_turn_retries_once_waking_asleep_instance_then_parks_on_second_s
     let thread = agent.conversation_id.clone().unwrap();
     let base = Utc::now();
 
-    // Seed progress on a live run, then stall at +46 m (`INACTIVITY_STALL`).
+    // Seed progress on a live run, then stall at +30 m (`INACTIVITY_STALL`).
     turn_status(
         &fake,
         sample_usage(&thread, 1, 0, 900),
@@ -3776,7 +3829,7 @@ async fn stalled_turn_retries_once_waking_asleep_instance_then_parks_on_second_s
     assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
     fake.calls.lock().unwrap().clear();
 
-    let stall1 = base + TimeDelta::minutes(46);
+    let stall1 = base + TimeDelta::minutes(30);
     reconcile_active_turns(&host, stall1).await.unwrap();
     crate::park::settled().await;
     // First stall: flagged `TurnFailed`, 1-attempt retry recorded, and NOT parked.
@@ -3817,9 +3870,18 @@ async fn stalled_turn_retries_once_waking_asleep_instance_then_parks_on_second_s
     assert_eq!(claimed.attempts, 1);
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
-    // Second stall on that retried turn (zero-progress past 25 m): budget spent -> parks for attention.
+    // The retry makes progress, then its work timestamp stops advancing for 30 minutes.
+    let mut live = activity(2, 10, "2026-12-21T00:15:00Z", Some("run:2"), None);
+    live.last_work_progress_at = Some("2026-12-21T00:15:00Z".into());
+    turn_status(&fake, sample_usage(&thread, 1, 0, 900), Some(live));
+    let resumed = stall1 + TimeDelta::minutes(5);
+    assert!(
+        !reconcile_active_turn(&host, group.id, resumed)
+            .await
+            .unwrap()
+    );
     fake.calls.lock().unwrap().clear();
-    reconcile_active_turns(&host, stall1 + TimeDelta::minutes(35))
+    reconcile_active_turns(&host, resumed + TimeDelta::minutes(30))
         .await
         .unwrap();
     crate::park::settled().await;
@@ -3880,7 +3942,7 @@ async fn stalled_turn_failed_resend_after_claim_exhausts_and_parks_on_next_tick(
     fake.calls.lock().unwrap().clear();
 
     // First stall records the 1-attempt `stalled_turn` retry and leaves the instance awake.
-    let stall1 = base + TimeDelta::minutes(46);
+    let stall1 = base + TimeDelta::minutes(30);
     reconcile_active_turns(&host, stall1).await.unwrap();
     crate::park::settled().await;
     assert_eq!(
@@ -4052,6 +4114,7 @@ fn turn_progress_rows_without_activity_still_decode() {
         run_count: 1,
         item_count: 9,
         updated_at: None,
+        last_work_progress_at: None,
         work_settled: None,
         live_run: false,
     });

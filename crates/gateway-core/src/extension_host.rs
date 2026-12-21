@@ -142,8 +142,9 @@ async fn extension_job(
 }
 
 /// Classifies a live `task.metrics` reply for active-turn reconciliation:
-/// - Both HTTP 404 -> `Failed` (thread no longer exists on Conn Server).
-/// - Both non-404 errors (or unreadable/mismatched thread IDs) -> `Unknown` (never fail a healthy
+/// - The agent verifies the thread ID on activity reads, so activity alone confirms the thread exists.
+/// - Both HTTP 404 without activity -> `Failed` (thread no longer exists on Conn Server).
+/// - No valid reading otherwise -> `Unknown` (never fail a healthy
 ///   turn on transient 500/502/503 or transport errors).
 /// - At least one valid metric matching `thread_id` -> `Active`.
 fn classify_metrics_reply(
@@ -160,13 +161,10 @@ fn classify_metrics_reply(
         .as_ref()
         .err()
         .is_some_and(|error| error.contains("HTTP 404"));
-    if missing_usage && missing_diff {
+    if reply.activity.is_none() && missing_usage && missing_diff {
         return TaskTurnStatus::Failed {
             message: "The agent's Conn thread no longer exists on the task Instance.".into(),
         };
-    }
-    if reply.usage.is_err() && reply.line_diff.is_err() {
-        return TaskTurnStatus::Unknown;
     }
     let usage = reply
         .usage
@@ -176,7 +174,7 @@ fn classify_metrics_reply(
         .line_diff
         .ok()
         .filter(|diff| diff.thread_id == thread_id);
-    if usage.is_none() && line_diff.is_none() {
+    if usage.is_none() && line_diff.is_none() && reply.activity.is_none() {
         return TaskTurnStatus::Unknown;
     }
     TaskTurnStatus::Active {
@@ -1716,6 +1714,25 @@ mod tests {
         let activity = activity.unwrap();
         assert_eq!(activity.item_count, 193);
         assert!(activity.busy());
+
+        // The agent checks the activity's thread ID independently of both metrics routes.
+        for error in ["HTTP 503", "HTTP 404"] {
+            assert!(matches!(
+                classify_metrics_reply(
+                    "t1",
+                    TaskMetricsReply {
+                        usage: Err(error.into()),
+                        line_diff: Err(error.into()),
+                        activity: Some(orbit_proto::conn::ThreadActivity::default()),
+                    }
+                ),
+                TaskTurnStatus::Active {
+                    usage: None,
+                    line_diff: None,
+                    activity: Some(_),
+                }
+            ));
+        }
 
         // Mismatched thread_id on both -> Unknown.
         assert!(matches!(
