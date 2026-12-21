@@ -475,11 +475,13 @@ struct McpClient {
 
 /// Runs a single call with the current ACP thread's MCP session credential.
 pub fn acp_mcp_call(args: &[String]) -> i32 {
-    let (Ok(endpoint), Ok(authorization)) = (
+    let (Ok(endpoint), Some(authorization)) = (
         std::env::var("T3_ACP_MCP_ENDPOINT"),
-        std::env::var("T3_ACP_MCP_AUTHORIZATION"),
+        crate::acp_mcp_bridge::authorization_from_env(),
     ) else {
-        eprintln!("acp-mcp-call requires T3_ACP_MCP_ENDPOINT and T3_ACP_MCP_AUTHORIZATION.");
+        eprintln!(
+            "acp-mcp-call requires T3_ACP_MCP_ENDPOINT and a valid CONN_ACP_MCP_AUTHORIZATION or T3_ACP_MCP_AUTHORIZATION."
+        );
         return 2;
     };
     let [tool, arguments] = args else {
@@ -533,6 +535,12 @@ pub fn acp_mcp_call(args: &[String]) -> i32 {
             0
         }
         Err(error) => {
+            // JSON-RPC errors can echo the request's bearer token.
+            let token = client.authorization.split_ascii_whitespace().nth(1);
+            let error = match token {
+                Some(token) => error.replace(token, "<redacted>"),
+                None => "Invalid ACP authorization.".to_owned(),
+            };
             eprintln!("acp-mcp-call: {error}");
             1
         }
