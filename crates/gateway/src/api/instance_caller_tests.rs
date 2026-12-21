@@ -1034,6 +1034,57 @@ mod delivery {
         .await;
     }
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn annotation_delivery_pre_upgrade_instance_key_replays_without_delivery(
+        app: Application,
+    ) {
+        let f = vouching_fleet(&app).await;
+        let intake = || {
+            let mut call = f.vouched(f.shop);
+            call.key = Some("before-upgrade");
+            call.json = Some(owned_capture("guest", "cap"));
+            call
+        };
+        let uri = "/api/v1/annotations";
+        let (status, created) = send(&app, Method::POST, uri, intake()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["data"]["id"].as_i64().unwrap();
+
+        // Keep the authenticated caller scope and restore the receipt as it was before
+        // delivery existed. The migration leaves these fingerprints untouched.
+        db::sql("DELETE FROM annotation_deliveries WHERE annotation_id = ?1")
+            .unwrap()
+            .bind(id)
+            .delete()
+            .await
+            .unwrap();
+        let updated =
+            db::sql("UPDATE annotation_requests SET fingerprint = ?1 WHERE key = 'before-upgrade'")
+                .unwrap()
+                .bind("25cccb3a08fc2b62c24261aab6cb13aac7e4613833eac03ed3e98e7bea686bd9")
+                .update()
+                .await
+                .unwrap();
+        assert_eq!(updated, 1);
+
+        let (status, replay) = send(&app, Method::POST, uri, intake()).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["meta"]["replayed"], true);
+        assert_eq!(replay["data"]["id"], id);
+        assert_eq!(state().await, None);
+
+        let mut changed = intake();
+        changed.json.as_mut().unwrap()["notify_owner"] = json!(true);
+        let answer = send(&app, Method::POST, uri, changed).await;
+        assert_eq!(
+            code(&answer),
+            (
+                StatusCode::CONFLICT,
+                "annotation.idempotency_conflict".into()
+            )
+        );
+    }
+
     async fn waiting(app: &Application) -> Value {
         fleet().await;
         keys(app).await;

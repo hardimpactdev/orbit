@@ -381,7 +381,7 @@ fn create_request(
                 && (capture_environment.is_some() || default_capture_environment) =>
         {
             Ok(CreateRequest {
-                notify_owner: vouched || notify_owner,
+                notify_owner,
                 screenshot_expected,
                 owner,
                 capture_environment,
@@ -630,7 +630,13 @@ async fn create(
         payload.insert(context.to_owned(), Value::String(value));
         payload.insert("details".to_owned(), Value::Object(request.details.clone()));
         let new = NewAnnotation {
-            notify_owner: request.notify_owner,
+            notification: if request.notify_owner {
+                adb::OwnerNotification::Requested
+            } else if instance.is_some() {
+                adb::OwnerNotification::Automatic
+            } else {
+                adb::OwnerNotification::None
+            },
             screenshot_expected: request.screenshot_expected,
             capture: Capture {
                 environment_id: capture_environment,

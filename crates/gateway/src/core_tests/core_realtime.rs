@@ -753,7 +753,7 @@ async fn realtime_annotation_changes_send_one_opaque_invalidation_after_commit(a
         thread_id: thread.into(),
     };
     let new = |capture_id: &str| NewAnnotation {
-        notify_owner: false,
+        notification: db::annotations::OwnerNotification::None,
         screenshot_expected: false,
         capture: Capture {
             environment_id: "env-private".into(),

@@ -97,10 +97,19 @@ pub struct Capture {
     pub payload: Map<String, Value>,
 }
 
+/// Only an explicit request changes the idempotency fingerprint. An Instance caller
+/// also gets delivery when it sends the same body it used before delivery existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerNotification {
+    None,
+    Automatic,
+    Requested,
+}
+
 /// One annotation to accept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAnnotation {
-    pub notify_owner: bool,
+    pub notification: OwnerNotification,
     pub screenshot_expected: bool,
     pub capture: Capture,
     /// The authenticated caller that sent it.
@@ -254,7 +263,7 @@ pub fn request_fingerprint(new: &NewAnnotation) -> String {
         "attempt_id": new.binding.attempt_id,
     });
     // Preserve existing request keys for intakes with the defaults.
-    if new.notify_owner {
+    if new.notification == OwnerNotification::Requested {
         request["notify_owner"] = json!(true);
     }
     if new.screenshot_expected {
@@ -506,7 +515,7 @@ pub async fn intake(
         let created = visible(id, &new.owner, attempts)
             .await?
             .ok_or_else(|| laravel::Error::msg("inserted annotation missing"))?;
-        if new.notify_owner {
+        if new.notification != OwnerNotification::None {
             delivery::replace(&created, now).await?;
         }
         Ok(Intake::Created(created))
@@ -1338,7 +1347,7 @@ mod tests {
         let mut payload = Map::new();
         payload.insert("origin".into(), "https://shop.example.com".into());
         NewAnnotation {
-            notify_owner: false,
+            notification: OwnerNotification::None,
             screenshot_expected: false,
             capture: Capture {
                 environment_id: "env-1".into(),
@@ -1380,7 +1389,7 @@ mod tests {
 
     async fn pending() -> Annotation {
         let mut request = new(project("shop", "SHP").await, "cap", "Private");
-        request.notify_owner = true;
+        request.notification = OwnerNotification::Requested;
         request.screenshot_expected = true;
         created(intake(&request, None, &NoTasks, Utc::now()).await.unwrap())
     }

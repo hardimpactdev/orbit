@@ -294,7 +294,7 @@ async fn annotation_on(capture_id: &str, thread: &str, task_id: Option<i64>) -> 
         None => crate::testing::project("shop").await,
     };
     let new = NewAnnotation {
-        notify_owner: false,
+        notification: annotations::OwnerNotification::None,
         screenshot_expected: false,
         capture: Capture {
             environment_id: "env-1".into(),
