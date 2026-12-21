@@ -422,7 +422,8 @@ impl WireGuardManager {
     pub fn apply_lan_peers_order(&self, order: &WireGuardLanPeers) -> Result<Value, String> {
         let desired = validate_order(order)?;
         let _op = self.lock_lan_op();
-        self.save_lan_peers(order)?;
+        self.save_lan_peers(order)
+            .map_err(|err| format!("wireguard.lan_peers_save_failed: {err}"))?;
         let Some(handle) = self.current_handle() else {
             return Ok(json!({
                 "listen_port": order.listen_port,

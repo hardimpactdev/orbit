@@ -925,9 +925,28 @@ mod darwin {
         copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFRef>,
     }
 
+    #[repr(C)]
+    struct OpaqueStatic {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct CFRunLoopSourceContext {
+        version: CFIndex,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFRef>,
+        equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> u8>,
+        hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+        schedule: Option<unsafe extern "C" fn(*mut c_void, CFRef, CFRef)>,
+        cancel: Option<unsafe extern "C" fn(*mut c_void, CFRef, CFRef)>,
+        perform: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        static kCFTypeArrayCallBacks: c_void;
+        static kCFTypeArrayCallBacks: OpaqueStatic;
         static kCFRunLoopDefaultMode: CFRef;
         fn CFStringCreateWithBytes(
             alloc: CFRef,
@@ -954,6 +973,13 @@ mod darwin {
         fn CFRelease(cf: CFRef);
         fn CFRunLoopGetCurrent() -> CFRef;
         fn CFRunLoopAddSource(rl: CFRef, source: CFRef, mode: CFRef);
+        fn CFRunLoopSourceCreate(
+            allocator: CFRef,
+            order: CFIndex,
+            context: *mut CFRunLoopSourceContext,
+        ) -> CFRef;
+        fn CFRunLoopSourceSignal(source: CFRef);
+        fn CFRunLoopWakeUp(rl: CFRef);
         fn CFRunLoopRun();
         fn CFRunLoopStop(rl: CFRef);
     }
@@ -994,18 +1020,31 @@ mod darwin {
         }
     }
 
-    /// Thread-safe handle to a retained `CFRunLoopRef`, used solely to call `CFRunLoopStop` on
-    /// shutdown (`CFRunLoopStop` is documented thread-safe by Apple).
-    struct RunLoopRef(CFRef);
+    /// Thread-safe handle to a retained `CFRunLoopRef` + version-0 stop `CFRunLoopSourceRef`.
+    /// Signaling `stop_source` is sticky, so `Drop` stops the run loop cleanly even if called
+    /// before the monitor thread finishes entering `CFRunLoopRun`.
+    struct RunLoopStopHandle {
+        run_loop: CFRef,
+        stop_source: CFRef,
+    }
 
-    // SAFETY: `CFRunLoopStop` and `CFRelease` are documented thread-safe on a retained `CFRunLoopRef`.
-    unsafe impl Send for RunLoopRef {}
+    // SAFETY: `CFRunLoopSourceSignal`, `CFRunLoopWakeUp`, and `CFRelease` are documented
+    // thread-safe on retained `CFRunLoopRef` / `CFRunLoopSourceRef` handles.
+    unsafe impl Send for RunLoopStopHandle {}
 
-    impl Drop for RunLoopRef {
+    impl Drop for RunLoopStopHandle {
         fn drop(&mut self) {
-            // SAFETY: `self.0` was retained via `CFRetain` before being wrapped in `RunLoopRef`.
-            unsafe { CFRelease(self.0) };
+            // SAFETY: both handles were retained via `CFRetain` before being stored here.
+            unsafe {
+                CFRelease(self.stop_source);
+                CFRelease(self.run_loop);
+            }
         }
+    }
+
+    unsafe extern "C" fn stop_source_perform(_info: *mut c_void) {
+        // SAFETY: invoked on the `orbit-sc-netmon` run loop thread to exit `CFRunLoopRun`.
+        unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
     }
 
     fn cf_string(s: &str) -> Option<CfOwned> {
@@ -1032,7 +1071,7 @@ mod darwin {
                 std::ptr::null(),
                 ptrs.as_ptr(),
                 count,
-                &raw const kCFTypeArrayCallBacks,
+                (&raw const kCFTypeArrayCallBacks).cast(),
             )
         })
     }
@@ -1045,7 +1084,7 @@ mod darwin {
         if info.is_null() {
             return;
         }
-        let _ = std::panic::catch_unwind(|| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: `info` points to a `mpsc::Sender<()>` kept alive on the `orbit-sc-netmon`
             // thread for the entire lifetime of `SCDynamicStore` / `CFRunLoopRun`.
             let tx = unsafe { &*info.cast::<mpsc::Sender<()>>() };
@@ -1082,7 +1121,7 @@ mod darwin {
                 // Bounded capacity 1 coalesces bursts without dropping a pending wakeup.
                 let _ = tx.try_send(());
             }
-        });
+        }));
     }
 
     /// Event-driven macOS IPv4 network change monitor backed by `SCDynamicStore`.
@@ -1090,7 +1129,7 @@ mod darwin {
     /// Subscribes to `State:/Network/Global/IPv4` and `State:/Network/Interface/.*/IPv4`.
     /// Dropping stops the run loop and joins the monitor thread.
     pub struct NetworkMonitor {
-        run_loop: Option<RunLoopRef>,
+        stop_handle: Option<RunLoopStopHandle>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -1099,7 +1138,7 @@ mod darwin {
         /// to `events`.
         pub fn start(events: mpsc::Sender<()>) -> Result<Self, String> {
             let (ready_tx, ready_rx) =
-                std::sync::mpsc::sync_channel::<Result<RunLoopRef, String>>(1);
+                std::sync::mpsc::sync_channel::<Result<RunLoopStopHandle, String>>(1);
             let thread = std::thread::Builder::new()
                 .name("orbit-sc-netmon".into())
                 .spawn(move || {
@@ -1159,20 +1198,46 @@ mod darwin {
                             .send(Err("SCDynamicStoreCreateRunLoopSource returned null".into()));
                         return;
                     };
+                    let mut stop_ctx = CFRunLoopSourceContext {
+                        version: 0,
+                        info: std::ptr::null_mut(),
+                        retain: None,
+                        release: None,
+                        copy_description: None,
+                        equal: None,
+                        hash: None,
+                        schedule: None,
+                        cancel: None,
+                        perform: Some(stop_source_perform),
+                    };
+                    // SAFETY: `stop_ctx` is a valid version-0 `CFRunLoopSourceContext`.
+                    let Some(stop_source) = CfOwned::new(unsafe {
+                        CFRunLoopSourceCreate(std::ptr::null(), 0, &raw mut stop_ctx)
+                    }) else {
+                        let _ = ready_tx.send(Err("CFRunLoopSourceCreate returned null".into()));
+                        return;
+                    };
                     // SAFETY: `CFRunLoopGetCurrent` returns this thread's run loop; retaining it
-                    // allows the owning handle to stop it safely from another thread.
+                    // and `stop_source` lets `Drop` wake and stop the run loop race-free.
                     let rl = unsafe { CFRunLoopGetCurrent() };
-                    // SAFETY: `rl`, `source`, and `kCFRunLoopDefaultMode` are valid CF objects.
+                    // SAFETY: `rl`, `source`, `stop_source`, and `kCFRunLoopDefaultMode` are valid.
                     unsafe {
                         CFRetain(rl);
+                        CFRetain(stop_source.as_ptr());
                         CFRunLoopAddSource(rl, source.as_ptr(), kCFRunLoopDefaultMode);
+                        CFRunLoopAddSource(rl, stop_source.as_ptr(), kCFRunLoopDefaultMode);
                     }
-                    if ready_tx.send(Ok(RunLoopRef(rl))).is_err() {
+                    let handle = RunLoopStopHandle {
+                        run_loop: rl,
+                        stop_source: stop_source.as_ptr(),
+                    };
+                    if ready_tx.send(Ok(handle)).is_err() {
                         return;
                     }
-                    // SAFETY: runs this thread's run loop until `CFRunLoopStop` is called on Drop.
+                    // SAFETY: runs this thread's run loop until `stop_source` is signaled on Drop.
                     unsafe { CFRunLoopRun() };
-                    // `source`, `store` drop before `tx_box` so no callback can run after `tx_box` frees.
+                    // Drop CF objects before `tx_box` so no callback can run after `tx_box` frees.
+                    drop(stop_source);
                     drop(source);
                     drop(store);
                     drop(tx_box);
@@ -1180,8 +1245,8 @@ mod darwin {
                 .map_err(|err| format!("spawn SCDynamicStore monitor thread: {err}"))?;
 
             match ready_rx.recv() {
-                Ok(Ok(run_loop)) => Ok(Self {
-                    run_loop: Some(run_loop),
+                Ok(Ok(stop_handle)) => Ok(Self {
+                    stop_handle: Some(stop_handle),
                     thread: Some(thread),
                 }),
                 Ok(Err(err)) => {
@@ -1198,10 +1263,15 @@ mod darwin {
 
     impl Drop for NetworkMonitor {
         fn drop(&mut self) {
-            if let Some(rl) = self.run_loop.take() {
-                // SAFETY: `CFRunLoopStop` is thread-safe on a retained `CFRunLoopRef`.
-                unsafe { CFRunLoopStop(rl.0) };
-                drop(rl);
+            if let Some(handle) = self.stop_handle.take() {
+                // SAFETY: `CFRunLoopSourceSignal` and `CFRunLoopWakeUp` are thread-safe on
+                // retained handles; signaling the version-0 source is sticky even before
+                // `CFRunLoopRun` starts.
+                unsafe {
+                    CFRunLoopSourceSignal(handle.stop_source);
+                    CFRunLoopWakeUp(handle.run_loop);
+                }
+                drop(handle);
             }
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
