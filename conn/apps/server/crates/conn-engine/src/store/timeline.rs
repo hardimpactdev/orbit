@@ -819,7 +819,15 @@ impl StoreRead<'_> {
             .collect();
         let shell = self.stored_shell(thread_id)?.unwrap_or(Value::Null);
 
+        let progress = self
+            .conn
+            .prepare_cached("SELECT observed_ms FROM thread_work_progress WHERE thread_id = ?1")
+            .map_err(err)?
+            .query_row([thread_id], |row| row.get::<_, i64>(0))
+            .optional()
+            .map_err(err)?;
         Ok(Some(ThreadReadPage {
+            last_work_progress_at: progress.map(conn_support::time::iso_from_millis),
             thread,
             updated_at,
             item_count: sink.item_count,

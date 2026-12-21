@@ -78,6 +78,74 @@ fn streams_only(event_type: &str, payload: &Value) -> bool {
     )
 }
 
+/// A workflow and its agents report elapsed time even when idle.
+fn same_workflow(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.iter().all(|(key, value)| {
+                key == "durationMs" || b.get(key).is_some_and(|other| same_workflow(value, other))
+            }) && b
+                .keys()
+                .all(|key| key == "durationMs" || a.contains_key(key))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_workflow(a, b))
+        }
+        _ => a == b,
+    }
+}
+
+fn tracks_work(kind: &str, row: &Value) -> bool {
+    match kind {
+        "runs" | "attempts" | "providerTurns" | "subagents" | "plans" => true,
+        "messages" => row["role"] == "assistant",
+        "turnItems" => matches!(
+            row["type"].as_str(),
+            Some(
+                "assistant_message"
+                    | "reasoning"
+                    | "proposed_plan"
+                    | "todo_list"
+                    | "file_change"
+                    | "command_execution"
+                    | "file_search"
+                    | "web_search"
+                    | "subagent"
+                    | "dynamic_tool"
+                    | "compaction"
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn work_changed(kind: &str, old: &Value, new: &Value) -> bool {
+    match kind {
+        "runs" | "attempts" | "providerTurns" => {
+            old["status"] != new["status"] && new["status"] != "queued"
+        }
+        // Reading a result can acknowledge its delivery. Only the child's work counts.
+        "subagents" => {
+            ["status", "progress", "result", "completedAt"]
+                .iter()
+                .any(|key| old[key] != new[key])
+                || !same_workflow(&old["workflow"], &new["workflow"])
+        }
+        _ => {
+            // A re-emitted running item is not evidence that the command wrote anything.
+            let changed = |a: &Value, b: &Value| {
+                a.as_object().is_some_and(|fields| {
+                    fields.iter().any(|(key, value)| {
+                        !matches!(key.as_str(), "updatedAt" | "awaited")
+                            && b.get(key) != Some(value)
+                    })
+                })
+            };
+            changed(old, new) || changed(new, old)
+        }
+    }
+}
+
 impl Tx<'_> {
     /// The open transaction, for a module that keeps its own tables (`outbox.rs`).
     pub(crate) fn sql(&self) -> &Connection {
@@ -303,6 +371,94 @@ impl Tx<'_> {
             .map_err(err)
     }
 
+    /// Native child commands belong to a provider turn without an app run.
+    /// After its owner settles, only a running command explicitly awaited counts.
+    pub(crate) fn command_is_work(&self, thread: &str, item: &str) -> StoreResult<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT 1 FROM history_rows AS i
+                 WHERE i.thread_id = ?1 AND i.kind = 'turnItems' AND i.id = ?2
+                   AND i.descriptor ->> '$.type' = 'command_execution'
+                   AND i.descriptor ->> '$.status' = 'running'
+                   AND (EXISTS (
+                       SELECT 1 FROM history_rows AS owner
+                       WHERE owner.thread_id = ?1
+                         AND owner.kind = CASE WHEN i.descriptor ->> '$.runId' IS NULL
+                                               THEN 'providerTurns' ELSE 'runs' END
+                         AND owner.id = COALESCE(i.descriptor ->> '$.runId', (
+                             SELECT body ->> '$.providerTurnId' FROM entities
+                             WHERE thread_id = ?1 AND kind = 'turnItems' AND id = ?2))
+                         AND owner.descriptor ->> '$.status' IN ('preparing','starting','running','waiting'))
+                     OR EXISTS (
+                       SELECT 1 FROM entities AS e, json_each(e.body, '$.pendingBackgroundTasks') AS t
+                       WHERE e.thread_id = ?1 AND e.kind = 'providerThreads'
+                         AND t.value ->> '$.awaited' = 1
+                         AND COALESCE(t.value ->> '$.itemId', t.value ->> '$.taskId') = ?2))",
+            )
+            .map_err(err)?
+            .exists(params![thread, item])
+            .map_err(err)
+    }
+
+    /// One checkpoint per thread, independent of the timeline and its read marks.
+    /// Follow only current subagent links with work or a result still owed. A fork,
+    /// detached child or historical task must not keep its former parent alive.
+    pub(crate) fn record_work_progress(
+        &self,
+        thread_id: &str,
+        observed_ms: u64,
+    ) -> StoreResult<()> {
+        const MAX_DEPTH: usize = 32;
+        let observed_ms = i64::try_from(observed_ms).unwrap_or(i64::MAX);
+        let mut current = thread_id.to_owned();
+        let mut seen = Vec::new();
+        while seen.len() < MAX_DEPTH && !seen.contains(&current) {
+            let parent = self
+                .tx
+                .prepare_cached(
+                    "SELECT CASE WHEN thread ->> '$.lineage.relationshipToParent' = 'subagent'
+                            THEN thread ->> '$.lineage.parentThreadId' END
+                     FROM threads WHERE id = ?1 AND deleted = 0",
+                )
+                .map_err(err)?
+                .query_row([&current], |row| row.get::<_, Option<String>>(0))
+                .optional()
+                .map_err(err)?;
+            let Some(parent) = parent else { break };
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO thread_work_progress(thread_id, observed_ms) VALUES (?1, ?2)
+                     ON CONFLICT(thread_id) DO UPDATE SET observed_ms = excluded.observed_ms
+                     WHERE observed_ms < excluded.observed_ms",
+                )
+                .map_err(err)?
+                .execute(params![current, observed_ms])
+                .map_err(err)?;
+            let Some(parent) = parent else { break };
+            // A child can have many historical tasks. Stream only the matching
+            // rows and stop as soon as one still holds completion.
+            let mut query = self
+                .tx
+                .prepare_cached(
+                    "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'subagents'
+                       AND body ->> '$.childThreadId' = ?2",
+                )
+                .map_err(err)?;
+            let mut rows = query.query(params![parent, current]).map_err(err)?;
+            loop {
+                let Some(row) = rows.next().map_err(err)? else {
+                    return Ok(());
+                };
+                if crate::families::subagent_holds_completion(&parse(row.get(0).map_err(err)?)?) {
+                    break;
+                }
+            }
+            seen.push(current);
+            current = parent;
+        }
+        Ok(())
+    }
+
     /// Appends one domain event and applies it to the projection. Returns its sequence.
     pub(crate) fn append(&mut self, draft: Draft) -> StoreResult<u64> {
         let seq = self.alloc();
@@ -386,6 +542,16 @@ impl Tx<'_> {
                     payload["text"].as_str().unwrap_or(""),
                 )?;
             }
+            if tracks_work(kind, &payload) {
+                let previous = if inserted {
+                    None
+                } else {
+                    self.entity(&thread_id, kind, &id)?
+                };
+                if work_changed(kind, previous.as_ref().unwrap_or(&Value::Null), &payload) {
+                    self.record_work_progress(&thread_id, self.now_ms)?;
+                }
+            }
             let first_seq = existing.map(|(first, _)| first).unwrap_or(seq as i64);
             self.tx
                 .prepare_cached(
@@ -450,6 +616,12 @@ impl Tx<'_> {
                 _ => self.now.clone(),
             };
             if deleted {
+                self.tx
+                    .execute(
+                        "DELETE FROM thread_work_progress WHERE thread_id = ?1",
+                        [&thread_id],
+                    )
+                    .map_err(err)?;
                 self.tx
                     .execute(
                         "DELETE FROM mcp_app_model_context WHERE thread_id=?1",

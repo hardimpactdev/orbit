@@ -612,6 +612,18 @@ mod tests {
             if ours["name"] == "conn_thread_launch" {
                 without_existing_folder(&mut ours);
             }
+            // Only Conn reports observed work. Check its optional field independently
+            // and keep comparing every upstream property and the entire required list.
+            if ours["name"] == "conn_thread_read" {
+                let thread = &mut ours["outputSchema"]["properties"]["thread"];
+                assert_eq!(
+                    thread["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("lastWorkProgressAt"),
+                    Some(json!({"type":"string","format":"date-time"}))
+                );
+            }
             // The dump is an outside client's list with links off: the tools that act as a
             // thread, and those that only serve links, are missing.
             if !offered_with_links(line_name(line), true, false) {

@@ -2472,6 +2472,22 @@ fn task<'a>(roster: &'a Value, task_id: &str) -> Option<&'a Value> {
     roster.as_array()?.iter().find(|t| t["taskId"] == task_id)
 }
 
+#[test]
+fn idle_process_exit_clears_awaited_commands_and_owed_wakes() {
+    let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
+    let thread = provider_thread("s");
+    mapper.begin_turn(&turn_input(1, &thread, "run", "full-access"), "default");
+    launch(&mut mapper, "bg", Some("toolu-bg"), "Run tests");
+    roster_now(&mut mapper, &thread, "bg");
+    mapper.handle(Inbound::from_value(final_result("waiting")));
+    assert!(!mapper.turn_active());
+    assert!(mapper.has_pending_background_work());
+    let outs = mapper.on_exit(false, "lost CLI");
+    assert_eq!(last_roster(&outs), Some(json!([])));
+    assert!(!mapper.has_pending_background_work());
+    assert!(mapper.on_exit(true, "closed").is_empty());
+}
+
 /// An awaited command that finishes while Claude writes its final reply stays listed with its
 /// wait mark and launch identity until its wake takes it in. A second awaited command, still
 /// running, and an unawaited one keep their own state.

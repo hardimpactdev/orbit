@@ -980,6 +980,10 @@ pub enum ProviderEvent {
         item_id: TurnItemId,
         chunk: String,
     },
+    /// Internal evidence of new bytes or completion of a background task in this
+    /// session. No command output or synthetic timeline item goes to clients.
+    #[serde(rename = "background_task.progress")]
+    BackgroundTaskProgress,
     /// A permission prompt or user question, or its resolution.
     #[serde(rename = "runtime_request.updated")]
     RuntimeRequestUpdated {

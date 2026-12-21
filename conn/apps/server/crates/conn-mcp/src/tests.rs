@@ -1250,9 +1250,13 @@ pub(crate) fn agent_of(f: &Fixture, thread_id: &str) -> Caller {
 }
 
 fn agent_with_preview(f: &Fixture, thread_id: &str, preview: bool) -> Caller {
+    agent_for_provider(f, thread_id, "claudeAgent", preview)
+}
+
+fn agent_for_provider(f: &Fixture, thread_id: &str, instance: &str, preview: bool) -> Caller {
     let entry = f.service.issue_thread_credential(ThreadCredentialRequest {
         thread_id: thread_id.to_owned(),
-        provider_instance_id: "claudeAgent".into(),
+        provider_instance_id: instance.into(),
         subagent: false,
         preview,
         device: false,
@@ -1730,6 +1734,192 @@ async fn until_provider_turn(f: &Fixture, thread_id: &str) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no provider turn ran on {thread_id}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn thread_read_tracks_real_output_in_the_child_and_parent() {
+    use conn_provider::ProviderEvent;
+    let fake = FakeProvider::new("claudeAgent");
+    let last = fake.last_events.clone();
+    let f = fixture_with("work-progress", None, fake);
+    let (parent, mut reader, mut agent) = parent_with_agent(&f).await;
+    let parent_events = last.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+    let task = agent
+        .ok("delegate_task", json!({"task":"background-task-hang"}))
+        .await;
+    let child = task["childThreadId"].as_str().unwrap();
+    until_provider_turn(&f, child).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while projection_of(&f, child).await["providerThreads"][0]["pendingBackgroundTasks"][0]["taskId"] != "bg-1" {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let events = last.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+    let projection = projection_of(&f, child).await;
+    for (id, status) in [("done", "completed"), ("cmd", "running")] {
+        events
+            .send(ProviderEvent::TurnItemUpdated {
+                turn_item: from_json(json!({
+                    "id":id,"threadId":child,"type":"command_execution","input":"make",
+                    "runId":projection["runs"][0]["id"],"ordinal":1,"status":status,
+                    "updatedAt":"2026-01-01T00:00:00.000Z"
+                }))
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !projection_of(&f, child).await["turnItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "cmd")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let output = |item: &str, chunk: &str| ProviderEvent::CommandOutputDelta {
+        thread_id: child.into(),
+        item_id: item.into(),
+        chunk: chunk.into(),
+    };
+    let read = |id: &str| json!({"threadId": id});
+    let before = reader.ok("conn_thread_read", read(child)).await;
+    let before = &before["thread"];
+    assert!(before["lastWorkProgressAt"].is_string(), "{before}");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    events.send(output("cmd", "one line\n")).await.unwrap();
+    let after = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let result = reader.ok("conn_thread_read", read(child)).await;
+            if result["thread"]["lastWorkProgressAt"] != before["lastWorkProgressAt"] {
+                break result["thread"].clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for field in ["updatedAt", "itemCount"] {
+        assert_eq!(before[field], after[field]);
+    }
+    let progress = &after["lastWorkProgressAt"];
+    assert!(progress.as_str().unwrap() > before["lastWorkProgressAt"].as_str().unwrap());
+    assert_eq!(
+        &reader.ok("conn_thread_read", read(&parent)).await["thread"]["lastWorkProgressAt"],
+        progress
+    );
+
+    // A provider-thread update fences the empty delta. The same roster, even with a
+    // fresh timestamp, changes updatedAt but cannot move the work clock.
+    let projection = projection_of(&f, child).await;
+    let provider_thread = &projection["providerThreads"][0];
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // Route these through the parent's pump as native child output. A late
+    // chunk for a completed command must fail the same check as root output.
+    parent_events.send(output("cmd", "")).await.unwrap();
+    parent_events.send(output("done", "late")).await.unwrap();
+    parent_events
+        .send(ProviderEvent::ProviderThreadUpdated {
+            provider_thread: from_json(provider_thread.clone()).unwrap(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let result = reader.ok("conn_thread_read", read(child)).await;
+            assert_eq!(&result["thread"]["lastWorkProgressAt"], progress);
+            if result["thread"]["updatedAt"] != after["updatedAt"] {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    events
+        .send(ProviderEvent::BackgroundTaskProgress)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let result = reader.ok("conn_thread_read", read(&parent)).await;
+            if result["thread"]["lastWorkProgressAt"].as_str() > progress.as_str() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_background_wait_membership_does_not_count_as_work_progress() {
+    use conn_provider::ProviderEvent;
+    let fake = FakeProvider::new("codex").with_driver("codex");
+    let last = fake.last_events.clone();
+    let f = fixture_with("codex-wait-progress", None, fake);
+    let mut reader = Client::open(&f.service, client(true)).await;
+    let launched = reader
+        .ok(
+            "conn_thread_launch",
+            json!({
+                "projectId":project_id(),"title":"Wait","message":"background-task-hang",
+                "modelSelection":{"instanceId":"codex","model":"gpt-6-astra"}
+            }),
+        )
+        .await;
+    let id = launched["threadId"].as_str().unwrap();
+    until_provider_turn(&f, id).await;
+    let mut agent = Client::open(&f.service, agent_for_provider(&f, id, "codex", true)).await;
+    let events = last.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+    let read = json!({"threadId":id});
+    let before = reader.ok("conn_thread_read", read.clone()).await;
+    let at = &before["thread"]["lastWorkProgressAt"];
+    assert!(at.is_string());
+
+    // The fake keeps unmarked entries. Replay Codex's empty roster when
+    // unmarked, so marking adds the command and releasing removes it.
+    for waiting in [false, true, false] {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let result = agent
+            .ok(
+                "conn_background_wait",
+                json!({"taskIds":["bg-1"],"waiting":waiting}),
+            )
+            .await;
+        assert_eq!(result["matched"], json!(["bg-1"]));
+        if !waiting {
+            let mut row = projection_of(&f, id).await["providerThreads"][0].clone();
+            row["pendingBackgroundTasks"] = json!([]);
+            events
+                .send(ProviderEvent::ProviderThreadUpdated {
+                    provider_thread: from_json(row).unwrap(),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let p = projection_of(&f, id).await;
+                let tasks = &p["providerThreads"][0]["pendingBackgroundTasks"];
+                if (waiting && tasks[0]["awaited"] == true) || (!waiting && tasks == &json!([])) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            &reader.ok("conn_thread_read", read.clone()).await["thread"]["lastWorkProgressAt"],
+            at
+        );
+    }
 }
 
 /// `conn_background_wait` (`toolkits/orchestrator`): `actsAsCaller`; the calling thread's live
