@@ -51,5 +51,5 @@ sequenceDiagram
       G->>G: Fail with dns.agent_unsupported
     end
     G->>N: Apply peer policy to online peers (Linux node.wireguard_converge + firewall.cluster_lan, macOS node.wireguard_lan_peers; macOS peers presence-gated by NodeState.lan_addresses)
-    N-->>G: Peer keys, applied input digests, or per-node errors (action.unknown retried on next refresh)
+    N-->>G: Peer keys, applied input digests, or per-node errors (node.unsupported_platform on older Macs retried on next refresh)
   end

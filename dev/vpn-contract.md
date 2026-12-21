@@ -106,7 +106,8 @@ Managed macOS nodes own their hub tunnel through their hand-imported WireGuard c
 - `listen_port` (optional, omitted when not in a Cluster or without `lan_ip`): the fleet's fixed WireGuard listen port.
 - `lan_peers` (always present, `[]` when leaving a Cluster, clearing `lan_ip`, or when no peers are present on the LAN): same-Cluster present peers built with the same presence-gating rule as Linux.
 - **Hub peer untouched:** the order carries no `address`, `hub`, or `dns`; the hand-imported config keeps owning the hub peer.
-- **Rolling upgrades:** older macOS agents answer `action.unknown`. Hub records the per-node error in the peer-policy result without failing the operation and withholds recording `peer_policy`, so the next refresh retries until the agent is upgraded.
+- **Rolling upgrades:** older macOS agents answer `node.unsupported_platform`. Hub records the per-node error in the peer-policy result without failing the operation and withholds recording `peer_policy` (clearing any previously acknowledged digest before applying a changed policy), so the next refresh retries until the agent is upgraded and a later revert still withdraws partially applied peers.
+- **Reconnect catch-up:** when a managed macOS node transitions online, Hub sends it its current `node.wireguard_lan_peers` (including `{"lan_peers": []}` with no `listen_port` when it is no longer a Cluster member) regardless of the fleet's stored `peer_policy` digest. After a KV seed (startup or watch recovery), Hub reconciles desired peer policy once so an off-LAN departure missed during the outage is pushed.
 
 ## Boot unit and the move off `wg-quick`
 

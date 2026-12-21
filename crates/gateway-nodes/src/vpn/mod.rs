@@ -1274,6 +1274,23 @@ async fn send_macos_lan_peers(
     listen_port: Option<u16>,
     lan_peers: &[LanPeer],
 ) -> JobResult {
+    let _peer = state
+        .locks
+        .claim(
+            [Key::new(ResourceKind::VpnSend, format!("peer/{node}"))],
+            None,
+        )
+        .await
+        .expect("an untimed peer claim waits until free");
+    send_macos_lan_peers_claimed(state, node, listen_port, lan_peers).await
+}
+
+async fn send_macos_lan_peers_claimed(
+    state: &AppState,
+    node: &str,
+    listen_port: Option<u16>,
+    lan_peers: &[LanPeer],
+) -> JobResult {
     let input = params(WireGuardLanPeers {
         listen_port,
         lan_peers: lan_peers.to_vec(),
@@ -1290,6 +1307,67 @@ async fn send_macos_lan_peers(
         input,
     )
     .await
+}
+
+/// Sends a single managed macOS node its current `node.wireguard_lan_peers` payload (including
+/// `{"lan_peers": []}` with no `listen_port` when it is no longer a Cluster member), regardless of
+/// the fleet's stored `peer_policy` digest. Called when a macOS node comes online so it catches up
+/// on membership or peer changes that happened while it was asleep or disconnected.
+pub async fn sync_macos_lan_peers_for(state: &AppState, node: &str) {
+    let result = async {
+        let _peer = state
+            .locks
+            .claim(
+                [Key::new(ResourceKind::VpnSend, format!("peer/{node}"))],
+                None,
+            )
+            .await
+            .expect("an untimed peer claim waits until free");
+        let Some(hub) = hub().await? else {
+            return Ok(());
+        };
+        if hub.settings.converged_at.is_none() || hub.node.name == node {
+            return Ok(());
+        }
+        if state.is_serving_node(node) || !state.presence.is_online(node) {
+            return Ok(());
+        }
+        let Some(record) = db::get_node(node).await? else {
+            return Ok(());
+        };
+        if !record.agent
+            || record.platform != "macos"
+            || record.wireguard_ip.is_none()
+            || db::node_removal::claimed(node).await?
+        {
+            return Ok(());
+        }
+        let desired = desired(
+            &hub.settings,
+            Some(&hub.node.name),
+            None,
+            Some(&state.node_states),
+        )
+        .await?;
+        let listen_port = desired
+            .lan_listen_nodes
+            .contains(node)
+            .then_some(hub.settings.listen_port);
+        let lan_peers = desired.lan_peers.get(node).cloned().unwrap_or_default();
+        if let Err(error) = send_macos_lan_peers_claimed(state, node, listen_port, &lan_peers).await
+        {
+            tracing::warn!(
+                %node,
+                error = %error.message(),
+                "could not sync macOS Cluster LAN WireGuard peers on reconnect"
+            );
+        }
+        Ok::<(), laravel::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::error!(%node, %error, "could not compute macOS Cluster LAN WireGuard peers");
+    }
 }
 
 /// Syncs `node`'s Cluster LAN allow rules directly (including clearing them to empty when the node leaves a Cluster
@@ -1470,6 +1548,13 @@ async fn publish_peer_policy(
     }))?;
     if push != Push::Explicit && hub.settings.peer_policy.as_deref() == Some(&policy) {
         return Ok(out);
+    }
+    // Clear any previously acknowledged digest before fanning out a changed policy: if this
+    // delivery partially fails (for example, Linux accepts a new peer while an older Mac rejects
+    // its order) and the desired policy later reverts to the old digest, the next refresh must
+    // not mistake the stale digest for an up-to-date fleet and skip withdrawing the partial peer.
+    if hub.settings.peer_policy.is_some() {
+        store::clear_peer_policy().await.map_err(db_err)?;
     }
 
     let nodes = db::list_nodes(None, usize::MAX >> 1)

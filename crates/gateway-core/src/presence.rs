@@ -515,7 +515,7 @@ pub async fn test_seen(node: &str, version: &str, at: DateTime<Utc>) -> db::Resu
 
 /// Drives the live online-transition path for `node` in tests (matching a main NATS CONNECT
 /// advisory), clearing `offline_since`, emitting `node.updated`, and firing ingress catch-up,
-/// fleet rollout wake, task capacity/agent-return wake, and replica retry.
+/// fleet rollout wake, task capacity/agent-return wake, replica retry, and macOS LAN peer sync.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn test_come_online(state: &AppState, node: &str, at: DateTime<Utc>) -> db::Result<bool> {
     if db::get_node(node).await?.is_none() {
@@ -851,7 +851,7 @@ async fn apply_advisory(state: &AppState, subject: &str, payload: &[u8], grace: 
 }
 
 /// Fires the online-transition side effects (`node.updated` + ingress catch-up + fleet rollout
-/// wake + task capacity/agent-return wake + replica retry).
+/// wake + task capacity/agent-return wake + replica retry + macOS LAN peer sync).
 async fn on_came_online(state: &AppState, node: &str) {
     node_updated(node).await;
     ingress_came_online(state, node).await;
@@ -860,6 +860,18 @@ async fn on_came_online(state: &AppState, node: &str) {
     }
     task_node_came_online(node).await;
     retry_replicas(state, node);
+    sync_macos_lan_peers(state, node);
+}
+
+fn sync_macos_lan_peers(state: &AppState, node: &str) {
+    let Some(sync) = state.hooks.sync_macos_lan_peers else {
+        return;
+    };
+    let state = state.clone();
+    let node = node.to_owned();
+    laravel::task::spawn(async move {
+        sync(&state, &node).await;
+    });
 }
 
 /// Follows NATS connection advisories and the node state KV bucket for the Gateway's life.
@@ -899,6 +911,57 @@ async fn record_state(
     if queue_events && was_on_lan != now_on_lan {
         refresh_cluster_lan_peers(state, &node.name);
     }
+}
+
+/// Reconciles the fleet's desired Cluster LAN peer policy once after a KV seed.
+/// Digest comparison in `vpn::refresh_peers` suppresses delivery when nothing changed.
+fn reconcile_vpn_peers(state: &AppState) {
+    let Some(refresh) = state.hooks.refresh_vpn_peers else {
+        return;
+    };
+    let state = state.clone();
+    laravel::task::spawn(async move {
+        refresh(&state).await;
+    });
+}
+
+/// Marks `node` offline immediately in tests (simulating a disconnected agent after grace expiry)
+/// without disturbing any other node's connections.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_go_offline(state: &AppState, node: &str, at: DateTime<Utc>) {
+    let conn_gen = {
+        let mut nodes = state
+            .presence
+            .nodes
+            .write()
+            .expect("presence lock poisoned");
+        let Some(entry) = nodes.get_mut(node) else {
+            return;
+        };
+        entry.connections.clear();
+        entry.conn_gen = entry.conn_gen.wrapping_add(1);
+        entry.conn_gen
+    };
+    if state.presence.expire_grace(node, conn_gen, at) {
+        let _ = db::set_offline_since(node, Some(at)).await;
+    }
+}
+
+/// Simulates a KV reseed after a watch outage in tests: records `states` with `queue_events = false`
+/// (exact same path as `Follower::seed`), then reconciles desired peer policy once.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_reseed_node_states(
+    state: &AppState,
+    states: Vec<NodeState>,
+    at: DateTime<Utc>,
+) -> db::Result<()> {
+    for observed in states {
+        if let Some(node) = db::get_node(&observed.node).await? {
+            record_state(state, &node, observed, at, false).await;
+        }
+    }
+    reconcile_vpn_peers(state);
+    Ok(())
 }
 
 /// Drives the live node state path for `observed` in tests (matching a node state KV put without
@@ -1124,6 +1187,9 @@ impl Follower {
         let (entries, state_seq) = snapshot(&self.node_states).await?;
         for entry in entries {
             self.node_state(entry, false).await;
+        }
+        if queue_events {
+            reconcile_vpn_peers(&self.state);
         }
         Ok((advisories, state_seq))
     }

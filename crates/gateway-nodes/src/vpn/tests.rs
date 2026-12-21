@@ -678,8 +678,8 @@ async fn failed_cluster_lan_firewall_order_retries_on_unchanged_refresh(app: App
     );
     assert_eq!(
         store::settings().await.unwrap().unwrap().peer_policy,
-        old_policy,
-        "failed firewall order must not record the new peer_policy digest"
+        None,
+        "failed firewall order must clear the stale peer_policy digest without recording the new one"
     );
     assert!(
         agent.runs()[before..]
@@ -745,8 +745,8 @@ fn macos_lan_agent() -> Application {
                 if *fail == Some(node) {
                     fail.take();
                     return Err(orbit_proto::ActionError::coded(
-                        "action.unknown",
-                        "unknown action: node.wireguard_lan_peers",
+                        "node.unsupported_platform",
+                        "node.wireguard_lan_peers is not supported on this macos agent",
                     ));
                 }
                 Ok(json!({"changed": true}))
@@ -914,13 +914,15 @@ async fn macos_member_receives_lan_peers_and_listen_port_without_touching_hub_pe
 }
 
 #[laravel::test(app = macos_lan_agent)]
-async fn old_macos_agent_answering_action_unknown_is_retried_on_next_refresh(app: Application) {
+async fn old_macos_agent_answering_unsupported_platform_is_retried_on_next_refresh(
+    app: Application,
+) {
     let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     let _cluster_id = seed_linux_and_macos_lan_cluster(&s).await;
 
-    // First converge: old macOS agent rejects node.wireguard_lan_peers with action.unknown.
+    // First converge: old macOS agent rejects node.wireguard_lan_peers with node.unsupported_platform.
     *FAIL_MACOS_LAN_PEERS_ON.lock().unwrap() = Some("nick");
     let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
     let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
@@ -934,7 +936,7 @@ async fn old_macos_agent_answering_action_unknown_is_retried_on_next_refresh(app
     assert_eq!(
         store::settings().await.unwrap().unwrap().peer_policy,
         None,
-        "action.unknown on macOS must not advance peer_policy so refresh retries"
+        "node.unsupported_platform on macOS must not advance peer_policy so refresh retries"
     );
 
     // Next unchanged refresh against an upgraded agent retries and stores peer_policy.
@@ -1057,4 +1059,228 @@ async fn macos_lan_presence_gates_linux_lan_peers_and_pushes_on_state_events(app
         .map(|p| p["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["beast"]);
+}
+
+#[laravel::test(app = macos_lan_agent)]
+async fn partial_mac_failure_does_not_skip_withdrawal_when_policy_reverts(app: Application) {
+    let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let _cluster_id = seed_linux_and_macos_lan_cluster(&s).await;
+
+    // Policy A (nick off-LAN) is converged and acknowledged.
+    let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
+    let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let policy_a = store::settings().await.unwrap().unwrap().peer_policy;
+    assert!(policy_a.is_some(), "policy A must be acknowledged");
+
+    // Policy B (nick present on LAN) is partly applied: Linux accepts nick, old Mac rejects its order.
+    *FAIL_MACOS_LAN_PEERS_ON.lock().unwrap() = Some("nick");
+    let before_b = agent.runs().len();
+    crate::presence::test_report(&s, macos_state("nick", &["192.168.6.50"]), Utc::now())
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if agent.runs()[before_b..]
+            .iter()
+            .any(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    wait_for_vpn_converge_settled().await;
+    let runs_b = agent.runs();
+    let shark_b = runs_b[before_b..]
+        .iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("shark received policy B with nick");
+    let names_b: Vec<&str> = shark_b.params["lan_peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names_b, ["beast", "nick"]);
+    // Stored digest must have been cleared before fanning out B (not left as policy A).
+    assert_eq!(
+        store::settings().await.unwrap().unwrap().peer_policy,
+        None,
+        "partial delivery must leave peer_policy cleared"
+    );
+
+    // Policy reverts to A (nick left home): refresh must NOT skip and must withdraw nick from Linux.
+    let before_revert = agent.runs().len();
+    crate::presence::test_report(&s, macos_state("nick", &["172.20.10.2"]), Utc::now())
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if agent.runs()[before_revert..]
+            .iter()
+            .any(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    wait_for_vpn_converge_settled().await;
+    let runs_revert = agent.runs();
+    let shark_revert = runs_revert[before_revert..]
+        .iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("reverting to policy A after partial B must send Linux the withdrawal");
+    let names_revert: Vec<&str> = shark_revert.params["lan_peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names_revert, ["beast"]);
+    assert_eq!(
+        store::settings().await.unwrap().unwrap().peer_policy,
+        policy_a
+    );
+}
+
+#[laravel::test(app = macos_lan_agent)]
+async fn offline_macos_member_receives_clearing_order_on_reconnect(app: Application) {
+    let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let cluster_id = seed_linux_and_macos_lan_cluster(&s).await;
+
+    // Initial converge succeeds while nick is online and in the Cluster.
+    let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
+    let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .any(|r| r.node == "nick" && r.kind == action::NODE_WIREGUARD_LAN_PEERS)
+    );
+
+    // nick goes offline, then leaves the Cluster while disconnected.
+    crate::presence::test_go_offline(&s, "nick", Utc::now()).await;
+    assert!(!s.presence.is_online("nick"));
+    clusters::remove_member(cluster_id, "nick", Utc::now())
+        .await
+        .unwrap();
+    let before_offline_push = agent.runs().len();
+    super::publish(&s, super::Push::Changed).await.unwrap();
+    assert!(
+        !agent.runs()[before_offline_push..]
+            .iter()
+            .any(|r| r.node == "nick"),
+        "offline nick is skipped during fleet push"
+    );
+    // Fleet peer_policy digest is now recorded for the post-removal state.
+    assert!(
+        store::settings()
+            .await
+            .unwrap()
+            .unwrap()
+            .peer_policy
+            .is_some()
+    );
+
+    // nick reconnects with no other change and no explicit converge: Hub sends the clearing order.
+    let before_reconnect = agent.runs().len();
+    assert!(
+        crate::presence::test_come_online(&s, "nick", Utc::now())
+            .await
+            .unwrap()
+    );
+    for _ in 0..200 {
+        if agent.runs()[before_reconnect..]
+            .iter()
+            .any(|r| r.node == "nick" && r.kind == action::NODE_WIREGUARD_LAN_PEERS)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let runs_reconnect = agent.runs();
+    let cleared = runs_reconnect[before_reconnect..]
+        .iter()
+        .find(|r| r.node == "nick" && r.kind == action::NODE_WIREGUARD_LAN_PEERS)
+        .expect("reconnecting Mac must receive clearing node.wireguard_lan_peers");
+    assert_eq!(cleared.params, json!({"lan_peers": []}));
+}
+
+#[laravel::test(app = macos_lan_agent)]
+async fn kv_reseed_reconciles_off_lan_departure_missed_during_watch_outage(app: Application) {
+    let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let _cluster_id = seed_linux_and_macos_lan_cluster(&s).await;
+
+    // Converge with nick present on LAN so Linux peers hold nick's /32 and peer_policy is stored.
+    s.node_states
+        .record(macos_state("nick", &["192.168.6.50"]), Utc::now());
+    let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
+    let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let shark_before = agent
+        .runs()
+        .into_iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("shark converged with nick");
+    let names_before: Vec<&str> = shark_before.params["lan_peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names_before, ["beast", "nick"]);
+
+    // During a KV watch outage, nick departs the LAN; reseed ingests the new snapshot with
+    // queue_events=false and reconciles desired peer policy once, withdrawing nick from Linux.
+    let before_reseed = agent.runs().len();
+    crate::presence::test_reseed_node_states(
+        &s,
+        vec![macos_state("nick", &["172.20.10.2"])],
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..200 {
+        if agent.runs()[before_reseed..]
+            .iter()
+            .any(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    wait_for_vpn_converge_settled().await;
+    let runs_reseed = agent.runs();
+    let shark_after = runs_reseed[before_reseed..]
+        .iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("reseed must withdraw nick from Linux after departure during outage");
+    let names_after: Vec<&str> = shark_after.params["lan_peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names_after, ["beast"]);
+
+    // A subsequent reseed with unchanged state suppresses delivery via digest comparison.
+    let before_noop = agent.runs().len();
+    crate::presence::test_reseed_node_states(
+        &s,
+        vec![macos_state("nick", &["172.20.10.2"])],
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    wait_for_vpn_converge_settled().await;
+    assert!(
+        agent.runs()[before_noop..].is_empty(),
+        "unchanged reseed must suppress delivery"
+    );
 }

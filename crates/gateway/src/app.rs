@@ -353,6 +353,13 @@ pub fn serve(
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
+            // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
+            // happened while the Gateway was down withdraws its direct peer; digest comparison
+            // suppresses delivery when nothing changed.
+            laravel::task::spawn({
+                let state = (*state).clone();
+                async move { crate::vpn::refresh_peers(&state).await }
+            });
             // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
             laravel::task::spawn(operations::clusters::resume_router_lan_changes(
                 (*state).clone(),
@@ -453,6 +460,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         refresh_vpn: Some(|state| Box::pin(crate::vpn::refresh(state))),
         refresh_vpn_peers: Some(|state| Box::pin(crate::vpn::refresh_peers(state))),
+        sync_macos_lan_peers: Some(|state, node| {
+            Box::pin(crate::vpn::sync_macos_lan_peers_for(state, node))
+        }),
         settle_release: Some(|op, outcome| {
             Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))
         }),
