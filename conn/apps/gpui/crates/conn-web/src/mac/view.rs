@@ -543,10 +543,11 @@ impl MacBrowserView {
         }
         // First, so a profile that cannot be opened opens no view at all.
         let mut context = super::profile::request_context(profile)?;
-        // The page's workers send requests with no browser; in a panel's own profile they are
-        // held to the same policy as the page.
+        // The page's service and shared workers send requests with no browser; in a panel's own
+        // profile they are held to the page's worker policy (by default, the page's own).
         if let Some(policy) = &policy {
-            super::profile::hold_workers_to(profile, policy.clone());
+            let workers = policy.worker_policy().unwrap_or_else(|| policy.clone());
+            super::profile::hold_workers_to(profile, workers);
         }
 
         let width = (bounds.width.max(1.0).round() as i32).max(1);

@@ -446,6 +446,20 @@ fn refuses_upstream(probes: &[Value]) -> bool {
     hit && refused.take().is_some()
 }
 
+/// The Router's next Caddy configure containing this proxy upstream (`address:port`) fails once.
+static REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM: std::sync::Mutex<Option<&'static str>> =
+    std::sync::Mutex::new(None);
+
+fn refuses_router_configure(config: &Value) -> bool {
+    let mut refused = REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap();
+    let hit = refused.is_some_and(|target| {
+        config["proxies"]
+            .as_array()
+            .is_some_and(|proxies| proxies.iter().any(|p| p["upstream"] == target))
+    });
+    hit && refused.take().is_some()
+}
+
 /// While set, the hub refuses every `vpn.converge` that names a peer at this address.
 static REFUSE_HUB_PEER: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 
@@ -553,6 +567,14 @@ fn router_agent() -> Application {
                 "wireguard": {"public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="},
                 "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             })),
+            action::CLUSTER_CADDY_CONFIGURE
+                if node == "router" && refuses_router_configure(&params["config"]) =>
+            {
+                Err(orbit_proto::ActionError::coded(
+                    "caddy.apply_failed",
+                    "test refused Router Caddy configure",
+                ))
+            }
             action::CLUSTER_ROUTER_PROBE => {
                 let probes = params["probes"].as_array().unwrap();
                 if let Some(answer) = probe_listeners(node, probes) {
@@ -1390,7 +1412,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         .filter(|run| {
             !matches!(
                 run.kind.as_str(),
-                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_CLUSTER_LAN
             )
         })
         .collect();
@@ -1744,7 +1766,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
         .filter(|run| {
             !matches!(
                 run.kind.as_str(),
-                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_CLUSTER_LAN
             )
         })
         .collect();
@@ -2530,21 +2552,21 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
     assert_eq!(
         kinds,
         [
-            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
         ],
         "{steps:?}"
     );
-    let staged = &steps[0].params["config"];
+    assert_eq!(
+        probe_targets(&steps[0]),
+        [("existing.prod", "192.168.6.21:443")]
+    );
+    let staged = &steps[1].params["config"];
     assert_eq!(upstream(staged, "existing.prod"), "192.168.6.21:443");
     assert_eq!(upstream(staged, "joining.prod"), "192.168.6.12:443");
     assert!(sources(staged).contains(&"192.168.6.11"), "{staged}");
     assert!(sources(staged).contains(&"192.168.6.21"), "{staged}");
-    assert_eq!(
-        probe_targets(&steps[1]),
-        [("existing.prod", "192.168.6.21:443")]
-    );
     let converged = &steps[2].params["config"];
     assert_eq!(converged["proxies"], staged["proxies"]);
     assert!(!sources(converged).contains(&"192.168.6.11"), "{converged}");
@@ -2576,24 +2598,24 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
     assert_eq!(
         kinds,
         [
-            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("vpn", action::VPN_CONVERGE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
         ],
         "{steps:?}"
     );
     assert_eq!(
-        upstream(&steps[0].params["config"], "existing.prod"),
+        probe_targets(&steps[0]),
+        [("existing.prod", "10.44.0.11:443")]
+    );
+    assert_eq!(
+        upstream(&steps[1].params["config"], "existing.prod"),
         "10.44.0.11:443"
     );
     assert_eq!(
-        upstream(&steps[0].params["config"], "joining.prod"),
+        upstream(&steps[1].params["config"], "joining.prod"),
         "192.168.6.12:443"
-    );
-    assert_eq!(
-        probe_targets(&steps[1]),
-        [("existing.prod", "10.44.0.11:443")]
     );
     let dns = &steps[2].params["dns"];
     assert!(dns["overrides"].get("existing").is_none(), "{dns}");
@@ -2621,8 +2643,8 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
     assert_eq!(
         kinds,
         [
-            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("vpn", action::VPN_CONVERGE),
         ],
         "{steps:?}"
@@ -2795,39 +2817,47 @@ async fn a_failed_live_lan_refresh_is_reported_and_the_same_request_retries_it(a
     two_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
 
-    // The new upstream fails its probe: the address stays saved, the Router keeps admitting the old source.
+    // The new upstream fails its pre-commit probe: refused with route.probe_failed, old lan_ip kept,
+    // Router Caddy untouched, and no pending refresh recorded.
+    let before = agent.runs().len();
     *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.41:443");
     let body = json!({"lan_ip": "192.168.6.41"});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
-    assert_eq!(
-        reply["error"]["code"], "cluster.member_refresh_failed",
-        "{reply}"
-    );
+    assert_eq!(reply["error"]["code"], "route.probe_failed", "{reply}");
     assert!(reply.get("meta").is_none(), "{reply}");
     let node = db::get_node("existing").await.unwrap().unwrap();
-    assert_eq!(node.lan_ip.as_deref(), Some("192.168.6.41"));
-    let pending = db::clusters::lan_refresh("existing")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(pending.obsolete, ["192.168.6.11"]);
-    let staged = last_config(&s, "router");
-    assert!(sources(&staged).contains(&"192.168.6.11"), "{staged}");
-    assert_eq!(upstream(&staged, "joining.prod"), "192.168.6.12:443");
+    assert_eq!(
+        node.lan_ip.as_deref(),
+        Some("192.168.6.11"),
+        "failed probe must keep the old lan_ip"
+    );
+    assert!(
+        db::clusters::lan_refresh("existing")
+            .await
+            .unwrap()
+            .is_none(),
+        "failed probe must record no pending refresh"
+    );
+    let steps = membership_steps(&s, before);
+    assert_eq!(steps.len(), 1, "only the pre-commit probe ran: {steps:?}");
+    assert_eq!(steps[0].kind, action::CLUSTER_ROUTER_PROBE);
+    assert_eq!(
+        upstream(&last_config(&s, "router"), "existing.prod"),
+        "192.168.6.11:443"
+    );
 
-    // The same request retries and converges.
+    // Once reachable, the same request passes its pre-commit probe, commits, and converges.
     let before = agent.runs().len();
     let (status, reply) = patch_node(&s, "existing", body).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["meta"]["skipped"], "node.unchanged");
     assert_eq!(
         reply["meta"]["cluster_refresh"]["removed_sources"],
         json!(["192.168.6.11"])
     );
     let steps = membership_steps(&s, before);
     assert_eq!(
-        probe_targets(&steps[1]),
+        probe_targets(&steps[0]),
         [("existing.prod", "192.168.6.41:443")]
     );
     let converged = last_config(&s, "router");
@@ -2900,17 +2930,16 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
         }
     };
 
-    // A failed refresh, then the old procedure: deactivate and activate. The reactivated Router converges on the new
-    // address and no longer admits the old one.
-    *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.41:443");
-    let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": "192.168.6.41"})).await;
+    // A failed post-commit refresh (DNS refuses after probe passed), then the old procedure: deactivate and activate.
+    // The reactivated Router converges on the new address and no longer admits the old one.
+    REFUSE_EXISTING_LAN_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": null})).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert!(sources(&last_config(&s, "router")).contains(&"192.168.6.11"));
     cycle().await;
     let config = last_config(&s, "router");
     assert!(!sources(&config).contains(&"192.168.6.11"), "{config}");
-    assert!(sources(&config).contains(&"192.168.6.41"), "{config}");
-    assert_eq!(upstream(&config, "existing.prod"), "192.168.6.41:443");
+    assert_eq!(upstream(&config, "existing.prod"), "10.44.0.11:443");
     assert!(
         db::clusters::lan_refresh("existing")
             .await
@@ -2918,9 +2947,11 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
             .is_none()
     );
 
-    // While a refresh is unfinished, a live Route publication keeps the old address admitted.
-    *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
-    let body = json!({"lan_ip": "192.168.6.51"});
+    // Restore LAN address, then fail a second post-commit refresh so a live Route publication keeps the old address.
+    let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": "192.168.6.41"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    REFUSE_EXISTING_LAN_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+    let body = json!({"lan_ip": null});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     private_route(&s, "joining", "second.prod").await;
@@ -2948,7 +2979,7 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
     activate(&s).await;
     let config = last_config(&s, "router");
     assert!(!sources(&config).contains(&"192.168.6.41"), "{config}");
-    assert!(sources(&config).contains(&"192.168.6.51"), "{config}");
+    assert_eq!(upstream(&config, "existing.prod"), "10.44.0.11:443");
     assert_eq!(upstream(&config, "second.prod"), "192.168.6.12:443");
 }
 
@@ -3462,4 +3493,179 @@ async fn live_wireguard_changes_keep_every_other_refusal(app: Application) {
         .unwrap();
     refused("joining", json!({"wireguard_ip": "10.44.0.40"}), required).await;
     assert_eq!(wireguard("joining").await.as_deref(), Some("10.44.0.12"));
+}
+
+#[laravel::test(app = router_agent)]
+async fn failed_post_commit_lan_refresh_still_queues_vpn_converge_and_retry_converges(
+    app: Application,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    for (name, byte) in [("router", 10u8), ("existing", 11u8), ("joining", 12u8)] {
+        db::node_settings::set_wireguard_key(name, &STANDARD.encode([byte; 32]))
+            .await
+            .unwrap();
+    }
+    let vpn_ops = || async {
+        db::list_operations(
+            &db::OperationFilter {
+                node: None,
+                kind: Some("vpn.converge"),
+                status: None,
+                before: None,
+            },
+            100,
+        )
+        .await
+        .unwrap()
+        .len()
+    };
+
+    let before_ops = vpn_ops().await;
+    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
+    let body = json!({"lan_ip": "192.168.6.51"});
+    let (status, reply) = patch_node(&s, "existing", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(
+        reply["error"]["code"], "cluster.member_refresh_failed",
+        "{reply}"
+    );
+    let after_fail_ops = vpn_ops().await;
+    assert!(
+        after_fail_ops > before_ops,
+        "vpn.converge must be queued immediately after commit even when cluster_refresh fails"
+    );
+    let (vpn_status, vpn_reply) = call(&s, Method::GET, "/api/v1/vpn", None).await;
+    assert_eq!(vpn_status, StatusCode::OK, "{vpn_reply}");
+    let router_lan_peers = vpn_reply["data"]["lan_peers"]["router"]
+        .as_array()
+        .expect("router lan_peers");
+    assert!(
+        router_lan_peers
+            .iter()
+            .any(|p| p["name"] == "existing" && p["endpoint"] == "192.168.6.51:51820"),
+        "GET /api/v1/vpn must expose the new LAN endpoint after commit: {vpn_reply}"
+    );
+
+    // Repeating the same request retries the Cluster refresh and queues VPN convergence too.
+    let (status, reply) = patch_node(&s, "existing", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let after_retry_ops = vpn_ops().await;
+    assert!(
+        after_retry_ops > after_fail_ops,
+        "lan_retry must also queue vpn.converge"
+    );
+    let converged = last_config(&s, "router");
+    assert_eq!(upstream(&converged, "existing.prod"), "192.168.6.51:443");
+    assert!(
+        !sources(&converged).contains(&"192.168.6.11"),
+        "{converged}"
+    );
+    assert!(
+        db::clusters::lan_refresh("existing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[laravel::test(app = router_agent)]
+async fn removing_app_prod_member_from_no_dns_cluster_republishes_zone_suffix(app: Application) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let now = Utc::now();
+    for (name, wg, lan, role) in [
+        ("vpn", "10.44.0.1", None, "vpn"),
+        ("router", "10.44.0.10", Some("192.168.6.10"), "ingress"),
+        ("app", "10.44.0.11", Some("192.168.6.11"), "app-prod"),
+    ] {
+        node(name, lan).await;
+        db::vpn::set_wireguard_ip(name, Some(wg.parse().unwrap()))
+            .await
+            .unwrap();
+        db::set_role(name, role, "active", now).await.unwrap();
+        if role == "vpn" {
+            db::set_role(name, "dns", "active", now).await.unwrap();
+        }
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    db::vpn::set_settings(
+        &db::vpn::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: None,
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    // Active Router Cluster with no TLD and no private routes.
+    assert_eq!(create(&s, json!({"name": "NoDns"})).await["id"], 1);
+    for member in ["router", "app"] {
+        clusters::add_member(1, member, now).await.unwrap();
+    }
+    let op = router_operation(
+        &s,
+        Method::PUT,
+        "/api/v1/clusters/1/router/router",
+        None,
+        "cluster.router_set",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let op = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/clusters/1/activate",
+        None,
+        "cluster.activate",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let (status, reply) = call(&s, Method::POST, "/api/v1/vpn/converge", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let op = crate::api::tests::finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(
+        zone_answer(&s).await["suffixes"].get("app").is_none(),
+        "an active app-prod Cluster member has no standalone <name> suffix"
+    );
+
+    // Removing the app-prod member from the no-DNS Cluster republishes the private DNS zone
+    // so the member's <name> suffix is answered again.
+    let before = agent.runs().len();
+    let op = router_operation(
+        &s,
+        Method::DELETE,
+        "/api/v1/clusters/1/nodes/app",
+        Some(json!({"force": true})),
+        "cluster.node_remove",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = agent.runs();
+    let published = runs[before..]
+        .iter()
+        .find(|run| run.kind == action::VPN_CONVERGE)
+        .expect("node_remove_job must republish the private DNS zone even without Cluster DNS");
+    assert_eq!(published.params["dns"]["suffixes"]["app"], "10.44.0.11");
+    assert_eq!(zone_answer(&s).await["suffixes"]["app"], "10.44.0.11");
 }

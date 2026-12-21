@@ -41,16 +41,16 @@ sequenceDiagram
   %%> - two members of a Cluster never share a `lan_ip` (`409 cluster.lan_ip_conflict`)
   %%> - in a Cluster, `409 cluster.router_change_required` refuses: any address or Caddy port change while a Router change is unfinished; any address or Caddy port change in an active direct-mode Cluster; a Caddy port change in an active Cluster with a Router, also beside an address change; and a `lan_ip` or `wireguard_ip` change of the active Router itself, which needs a Router change
   %%> - a member of an active Router Cluster that serves private Routes and would have no WireGuard address after the request keeps its `lan_ip` (`409 cluster.lan_ip_required`); a `wireguard_ip` in the same request counts
-  %%> - a `lan_ip` or `wireguard_ip` change of another member of an active Router Cluster holds the Cluster as Route publication and Router changes do; under that lock the same checks run again, and a running Router, mode or membership Operation refuses it (`409 cluster.router_busy`); the checks run a third time inside the transaction
+  %%> - a `lan_ip` or `wireguard_ip` change of another member of an active Router Cluster holds the Cluster as Route publication and Router changes do; under that lock the same checks run again, and a running Router, mode or membership Operation refuses it (`409 cluster.router_busy`); before saving a `lan_ip` change (unless clearing `lan_ip` alongside a new `wireguard_ip`), the active Router probes the member's private Routes against the candidate address (`cluster.router_probe`) and refuses with `502 route.probe_failed` without changing the stored `lan_ip` when unreachable; the checks run a third time inside the transaction
   %%> - a new name, WireGuard key or `wireguard_ip` revokes the node's identity before the transaction; a failed revocation saves nothing and records no Cluster refresh (`502 node_access.revoke_failed`)
   %%> - a node whose agent has connected keeps its name (`409 node.rename_managed`)
   %%> - changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`)
   %%> - turning `nested_fleet` off while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`); turning it on is not, and the next `node:converge` lets the node's Instance project hold nested containers (`restricted.containers.nesting` and `restricted.containers.interception` set to `allow`)
-  alt settings refused
+  alt settings refused or pre-commit probe failed
     %% path: settings-refused
-    GW--xC: 404 · 409 · 422
+    GW--xC: 404 · 409 · 422 · 502 route.probe_failed
     %%> Result:
-    %%> - nothing changes
+    %%> - nothing changes; the previous `lan_ip` and Router configuration stay untouched
   else records change
     %% path: records
     Note over GW: Save the records<br/>one transaction

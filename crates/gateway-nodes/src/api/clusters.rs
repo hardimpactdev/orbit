@@ -802,6 +802,7 @@ async fn node_remove(
         changed(id, ClusterChange::Updated).await
     })
     .await?;
+    crate::vpn::sync_cluster_lan_firewall_for(&state, &node).await;
     Ok(response.into_response())
 }
 

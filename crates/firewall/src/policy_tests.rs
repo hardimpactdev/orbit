@@ -969,3 +969,73 @@ fn lan_dns_opens_udp_and_tcp_53_only_from_the_source_lan_subnet() {
     let legacy = serde_json::to_value(HostPolicy::enforce()).unwrap();
     assert!(legacy.get("lan_dns").is_none(), "absent when empty");
 }
+
+#[test]
+fn cluster_lan_allows_render_in_enforce_and_coexist_modes_only_for_private_ipv4() {
+    use std::net::Ipv4Addr;
+    use std::num::NonZeroU16;
+
+    let wg_rule = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 40),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    };
+    let caddy_rule = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 20),
+        protocol: ClusterLanProtocol::Tcp,
+        port: NonZeroU16::new(8443).unwrap(),
+    };
+    let public_rule = ClusterLanAllow {
+        source: Ipv4Addr::new(203, 0, 113, 10),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    };
+
+    for mut policy in [HostPolicy::coexist(), HostPolicy::enforce()] {
+        policy.cluster_lan_allows = vec![wg_rule, caddy_rule, wg_rule, public_rule];
+        assert!(policy.has_coexist_rules());
+        let rules = floor_after("input", &policy);
+        let cluster_rules: Vec<_> = rules
+            .iter()
+            .filter(|(comment, _, _)| comment == "floor:cluster-lan")
+            .collect();
+        assert_eq!(
+            cluster_rules.len(),
+            2,
+            "deduplicated private rules only for {:?}",
+            policy.mode
+        );
+        if policy.mode == PolicyMode::Coexist {
+            assert_eq!(
+                rules.len(),
+                2,
+                "coexist mode emits only floor:cluster-lan in floor_after"
+            );
+            assert_eq!(floor_after("forward", &policy).len(), 0);
+        }
+        assert!(cluster_rules.iter().any(|(_, exprs, action)| {
+            *action == Action::Accept
+                && exprs.contains(&cmp(CmpOp::EQ, wg_rule.source.octets()))
+                && exprs.contains(&cmp(CmpOp::EQ, [Protocol::Udp.number()]))
+                && exprs.contains(&cmp(CmpOp::EQ, 51820u16.to_be_bytes()))
+        }));
+        assert!(cluster_rules.iter().any(|(_, exprs, action)| {
+            *action == Action::Accept
+                && exprs.contains(&cmp(CmpOp::EQ, caddy_rule.source.octets()))
+                && exprs.contains(&cmp(CmpOp::EQ, [Protocol::Tcp.number()]))
+                && exprs.contains(&cmp(CmpOp::EQ, 8443u16.to_be_bytes()))
+        }));
+        assert!(
+            !cluster_rules
+                .iter()
+                .any(|(_, exprs, _)| exprs.contains(&cmp(CmpOp::EQ, public_rule.source.octets())))
+        );
+    }
+
+    let empty = HostPolicy::coexist();
+    assert!(!empty.has_coexist_rules());
+    assert_eq!(hash_with_policy(&[], &[], &empty), hash(&[], &[]));
+    let mut with_lan = HostPolicy::coexist();
+    with_lan.cluster_lan_allows = vec![wg_rule];
+    assert_ne!(hash_with_policy(&[], &[], &with_lan), hash(&[], &[]));
+}

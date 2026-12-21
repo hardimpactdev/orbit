@@ -611,6 +611,9 @@ pub mod action {
     pub const FIREWALL_DENY: &str = "firewall.deny";
     /// Removes a rule. Uses [`crate::firewall::Mutation<crate::firewall::IdentityInput>`].
     pub const FIREWALL_REMOVE: &str = "firewall.remove";
+    /// Sets the node's Cluster LAN allow rules (WireGuard UDP from cluster peers, Caddy TCP from cluster Router).
+    /// Applies in every firewall mode, including `coexist`. Uses [`crate::firewall::ClusterLanRules`].
+    pub const FIREWALL_CLUSTER_LAN: &str = "firewall.cluster_lan";
     /// Params `{"manager", "package", "desired_version", "package_owned", "repository", "repository_packages"}`.
     /// Installs a Tool's package; refuses a present package Orbit does not own.
     pub const TOOL_INSTALL: &str = "tool.install";
@@ -821,6 +824,7 @@ pub mod action {
         FIREWALL_ALLOW,
         FIREWALL_DENY,
         FIREWALL_REMOVE,
+        FIREWALL_CLUSTER_LAN,
         TOOL_INSTALL,
         TOOL_UPDATE,
         TOOL_REMOVE,

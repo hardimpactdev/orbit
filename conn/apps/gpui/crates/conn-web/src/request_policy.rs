@@ -58,6 +58,16 @@ pub trait RequestPolicy: Send + Sync + fmt::Debug {
     fn content_security_policy(&self) -> Option<String> {
         None
     }
+
+    /// The policy the page's profile holds its service and shared workers to: their requests
+    /// carry no browser, so the view's own hooks never see them, and one profile's workers serve
+    /// every page in it. `None` holds them to this policy itself. A page whose own policy admits
+    /// something its profile's workers must not reach (a web panel's own bridge) names a
+    /// narrower one. The view holds the profile to it when the view is made; the policy may
+    /// change what it admits later (a panel's first mount), as long as it stays cheap.
+    fn worker_policy(&self) -> Option<std::sync::Arc<dyn RequestPolicy>> {
+        None
+    }
 }
 
 /// What a policy view's worker scripts may be: blobs only. A worker loaded from a URL (or a

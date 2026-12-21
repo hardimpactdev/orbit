@@ -43,8 +43,14 @@ pub enum NetworkPolicy {
 /// A web panel's network isolation. The host validates and normalizes both origins and derives
 /// the whole policy itself: which navigations, subframes, subresources, fetches, WebSockets and
 /// redirects the page may make, and the Content-Security-Policy that holds what its request
-/// hooks cannot see. A panel page must live in a [`crate::ProfileSelector::Persistent`] profile
-/// that only pages with the same panel policy use.
+/// hooks cannot see.
+///
+/// A panel page lives in a [`crate::ProfileSelector::Ephemeral`] profile of its own or in a
+/// [`crate::ProfileSelector::Persistent`] profile that only panel pages use. Panel pages that
+/// share a persistent profile are all mounted at one origin (or not mounted yet), and each may
+/// hold a bridge of its own; a page served by its bridge (`mounted_origin == bridge_origin`)
+/// shares its profile only with pages of exactly its policy. The profile's service and shared
+/// workers reach the mounted origin only, never a bridge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelNetworkPolicy {
     /// The origin the panel is mounted at: `https` on any host, or `http` on `localhost`,
@@ -175,7 +181,7 @@ pub struct UserScript {
 
 /// A document-start script that receives a fresh random token in every matching document.
 ///
-/// When a document whose origin is listed in `origins` starts, the host mints a token, replaces
+/// When a document that `origins` matches starts, the host mints a token, replaces
 /// the first occurrence of `placeholder` in `source` with it (as a JSON string literal, quotes
 /// included), injects the result before any page script, and sends the token to the controller
 /// alone as `DocumentToken`. A console bridge can then admit only messages that carry the
@@ -191,10 +197,27 @@ pub struct ScriptTokenTemplate {
     pub placeholder: String,
     /// Which JavaScript world it runs in.
     pub world: ScriptWorld,
-    /// Exact serialized origins it runs in. Empty runs it nowhere.
-    pub origins: Vec<String>,
-    /// Whether it runs in subframes of a matching origin too.
+    /// Which documents it runs in.
+    pub origins: ScriptOrigins,
+    /// Whether it runs in subframes of a matching origin too. An [`ScriptOrigins::AnyHttps`]
+    /// template runs in main frames only, so the host refuses it with `true`.
     pub all_frames: bool,
+}
+
+/// Which documents a [`ScriptTokenTemplate`] runs in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScriptOrigins {
+    /// Documents whose serialized origin is exactly one of these. The host refuses an empty
+    /// list.
+    Exact {
+        /// Serialized origins (`scheme://host[:port]`).
+        origins: Vec<String>,
+    },
+    /// Every main-frame document whose own URL has the scheme `https`, no userinfo and a host:
+    /// a tuple origin. A `blob:https://...`, `data:`, `about:` or `http:` document never
+    /// matches, whatever it inherits.
+    AnyHttps,
 }
 
 /// When a user script runs.

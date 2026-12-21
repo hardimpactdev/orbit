@@ -262,6 +262,19 @@ cases:
       - api:
           method: PATCH
           path: nodes/app-prod
+          body: {lan_ip: '192.168.254.254'}
+          expect: {status: 502, code: route.probe_failed, request: none}
+      - api:
+          method: GET
+          path: nodes/app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.lan_ip, equals: '${prod_host}'}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
           body: {lan_ip: null}
           expect:
             status: 200

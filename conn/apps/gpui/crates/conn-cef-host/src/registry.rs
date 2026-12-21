@@ -115,6 +115,7 @@ use crate::backend::{
     ArmedScript, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
 };
 use crate::panel::PanelRules;
+use conn_web::host_page;
 use conn_web::ipc::{FrameRingWriter, MAX_DIMENSION};
 use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
@@ -125,7 +126,7 @@ use conn_web_proto::{
     InputEnvelope, InputSeq, JsOutcome, LoadingState, MAX_CREDENTIAL_SELECTOR_BYTES,
     MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy,
     PageSnapshot, PickerId, PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason,
-    RequestId, Role, ScriptTokenTemplate,
+    RequestId, Role, ScriptOrigins, ScriptTokenTemplate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -322,8 +323,8 @@ struct PendingRequest {
 /// A page's next document, as armed.
 struct Armed {
     document: DocumentId,
-    /// Template id and token, for every armed script.
-    tokens: Vec<(String, OpaqueBlob)>,
+    /// Template id, the documents it was armed for, and token, for every armed script.
+    tokens: Vec<(String, ScriptOrigins, OpaqueBlob)>,
 }
 
 struct Page {
@@ -486,7 +487,7 @@ fn authorize(page: &Page, conn: ConnId, epoch: ControllerEpoch) -> Result<(), Re
 
 fn valid_profile(profile: &ProfileSelector) -> bool {
     match profile {
-        ProfileSelector::Shared => true,
+        ProfileSelector::Shared | ProfileSelector::Ephemeral => true,
         ProfileSelector::Persistent { name } => {
             (1..=64).contains(&name.len())
                 && name
@@ -497,10 +498,11 @@ fn valid_profile(profile: &ProfileSelector) -> bool {
 }
 
 /// Checks `policy` for a page in `profile` and returns it with a panel policy's origins
-/// normalized. A panel policy needs valid origins and a persistent profile.
+/// normalized. A panel policy needs valid origins and a profile of panels: a persistent one, or
+/// an ephemeral one of the page's own. The shared profile of Browser tabs never holds one.
 fn checked_policy(profile: &ProfileSelector, mut policy: PagePolicy) -> Option<PagePolicy> {
     if let Some(NetworkPolicy::Panel(panel)) = &policy.network {
-        if !matches!(profile, ProfileSelector::Persistent { .. }) {
+        if matches!(profile, ProfileSelector::Shared) {
             return None;
         }
         let rules = PanelRules::new(panel)?;
@@ -536,6 +538,33 @@ fn panel_of(policy: &PagePolicy) -> Option<&conn_web_proto::PanelNetworkPolicy> 
     }
 }
 
+/// Whether two pages with panel policies `a` and `b` (checked, so normalized; `None` for a page
+/// without one) may share a persistent profile, whose cookies, storage and workers they then
+/// share:
+///
+/// - A panel page never shares with a page without a panel policy; rule and unrestricted pages
+///   share with each other.
+/// - Mounted panel pages share one mounted origin. A page not mounted yet may join, and may
+///   mount only there later. Each page keeps a bridge of its own, which the other pages' rules
+///   never admit.
+/// - A page served by its bridge (`mounted_origin == bridge_origin`) shares only with pages of
+///   exactly its policy: its mounted origin *is* its bridge, which every page mounted there
+///   would otherwise reach.
+fn panels_may_share(
+    a: Option<&conn_web_proto::PanelNetworkPolicy>,
+    b: Option<&conn_web_proto::PanelNetworkPolicy>,
+) -> bool {
+    match (a.and_then(PanelRules::new), b.and_then(PanelRules::new)) {
+        (None, None) => a.is_none() && b.is_none(),
+        (Some(a), Some(b)) if a.serves_itself() || b.serves_itself() => a == b,
+        (Some(a), Some(b)) => match (a.mounted(), b.mounted()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
 /// The normalized serialized origin of `raw`, for `SetNavigationOrigin`: a tuple origin of a URL
 /// with a host and no userinfo.
 fn navigation_origin(raw: &str) -> Option<String> {
@@ -553,8 +582,15 @@ fn valid_size(width: u32, height: u32, scale_milli: u32) -> bool {
         && (500..=8000).contains(&scale_milli)
 }
 
+/// A template runs somewhere, once: an exact origin list names at least one origin, and an
+/// any-`https` template runs in main frames only.
 fn valid_template(template: &ScriptTokenTemplate) -> bool {
-    !template.id.is_empty()
+    let runs_somewhere = match &template.origins {
+        ScriptOrigins::Exact { origins } => !origins.is_empty(),
+        ScriptOrigins::AnyHttps => !template.all_frames,
+    };
+    runs_somewhere
+        && !template.id.is_empty()
         && !template.placeholder.is_empty()
         && template
             .source
@@ -897,7 +933,7 @@ impl<B: PageBackend> Registry<B> {
                 let policy = checked_policy(&profile, policy).filter(|policy| {
                     policy_transition_allowed(p.policy.network.as_ref(), policy.network.as_ref())
                 });
-                // Every page of a persistent profile holds the same panel policy.
+                // The page's profile admits its new policy beside its other pages.
                 let policy =
                     policy.filter(|policy| self.profile_admits(&profile, policy, Some(page)));
                 let Some(policy) = policy else {
@@ -1168,9 +1204,9 @@ impl<B: PageBackend> Registry<B> {
     }
 
     /// Whether a page with `policy` (checked) may live in `profile` beside its other pages
-    /// (all but `except`, the page taking the policy). A persistent profile's workers are held to
-    /// one policy, so a panel page shares its profile only with pages of exactly the same panel
-    /// policy, and a page without one never joins a panel's profile. DevTools companions hold no
+    /// (all but `except`, the page taking the policy), as [`panels_may_share`] says for each of
+    /// them. Only a persistent profile is shared: an ephemeral profile is the page's own, and the
+    /// shared profile never holds a panel ([`checked_policy`]). DevTools companions hold no
     /// policy of their own and are not counted.
     fn profile_admits(
         &self,
@@ -1185,7 +1221,7 @@ impl<B: PageBackend> Registry<B> {
         self.pages
             .values()
             .filter(|p| p.parent.is_none() && &p.profile == profile && Some(p.id) != except)
-            .all(|p| panel_of(&p.policy) == panel)
+            .all(|p| panels_may_share(panel_of(&p.policy), panel))
     }
 
     /// Sends `conn` the page's current cursor.
@@ -1459,10 +1495,14 @@ impl<B: PageBackend> Registry<B> {
                     .source
                     .replacen(template.placeholder.as_str(), &literal, 1),
                 world: template.world,
-                origins: template.origins,
+                origins: template.origins.clone(),
                 all_frames: template.all_frames,
             });
-            tokens.push((template.id, OpaqueBlob(token.into_bytes())));
+            tokens.push((
+                template.id,
+                template.origins,
+                OpaqueBlob(token.into_bytes()),
+            ));
         }
         let armed = match self.backend.arm_document(page, document, &scripts) {
             Ok(()) => Some(Armed { document, tokens }),
@@ -2179,13 +2219,18 @@ impl<B: PageBackend> Registry<B> {
                 None
             }
         };
+        // A token reaches the controller only for a script the backend ran in this document, and
+        // only if the document is one its template runs in: the host checks the committed URL
+        // again rather than trusting the report alone.
         let (document, tokens) = match claimed {
             Some(Armed { document, tokens }) => (
                 document,
                 tokens
                     .into_iter()
-                    .filter(|(id, _)| injected.contains(id))
-                    .map(|(id, token)| (document, id, token))
+                    .filter(|(id, origins, _)| {
+                        injected.contains(id) && host_page::script_matches(origins, &url)
+                    })
+                    .map(|(id, _, token)| (document, id, token))
                     .collect(),
             ),
             None => {

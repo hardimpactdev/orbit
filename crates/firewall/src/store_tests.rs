@@ -514,3 +514,53 @@ fn deny_overlapping_wireguard_floor_is_refused_without_changing_table_or_file() 
     assert_eq!(fw.list().unwrap().rules.len(), 1);
     fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn coexist_mode_installs_cluster_lan_allows_and_keeps_operator_allows_refused() {
+    use std::net::Ipv4Addr;
+    use std::num::NonZeroU16;
+
+    let kernel = Kernel::default();
+    let mut fw = firewall(&kernel);
+    fw.policy.cluster_lan_allows = vec![
+        policy::ClusterLanAllow {
+            source: Ipv4Addr::new(192, 168, 6, 40),
+            protocol: policy::ClusterLanProtocol::Udp,
+            port: NonZeroU16::new(51820).unwrap(),
+        },
+        policy::ClusterLanAllow {
+            source: Ipv4Addr::new(192, 168, 6, 20),
+            protocol: policy::ClusterLanProtocol::Tcp,
+            port: NonZeroU16::new(8443).unwrap(),
+        },
+    ];
+
+    assert!(fw.sync().unwrap());
+    assert!(!fw.sync().unwrap(), "repeat sync is a no-op");
+    let listed = fw.list().unwrap();
+    assert!(listed.present);
+    assert!(listed.in_sync);
+    assert!(
+        listed.live.is_empty(),
+        "floor:cluster-lan stays out of operator live rules"
+    );
+    assert_eq!(
+        comments(&kernel, "input")
+            .iter()
+            .filter(|c| c.as_str() == "floor:cluster-lan")
+            .count(),
+        2
+    );
+
+    // Operator allow rules remain refused in coexist mode.
+    let err = fw
+        .ensure(rule(Verdict::Allow, 1, "8080", "tcp", "any"))
+        .unwrap_err();
+    assert_eq!(err.code, "firewall.allow_unavailable");
+
+    // Clearing cluster LAN allows removes the table when no operator rules exist.
+    fw.policy.cluster_lan_allows.clear();
+    assert!(fw.sync().unwrap());
+    assert!(kernel.tables.borrow().is_empty());
+    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
+}
