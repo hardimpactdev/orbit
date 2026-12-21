@@ -474,3 +474,326 @@ fn synthetic_compare_thread_read_vs_full_projection_5k() {
     drop(store);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn work_progress_survives_restart_and_ignores_roster_rebroadcasts() {
+    let dir = std::env::temp_dir().join(format!("conn-progress-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("engine.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    let clock = std::sync::Arc::new(crate::clock::ManualClock::at(0));
+    store.set_clock(clock.clone());
+    let read = |store: &Store| {
+        store
+            .reader()
+            .thread_read(
+                "t",
+                &ThreadReadQuery {
+                    view: ThreadReadView::Activity,
+                    selection: ThreadReadSelection::OldestFirst {
+                        after: -1,
+                        limit: 1,
+                    },
+                    run_limit: 1,
+                },
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let append = |store: &mut Store, event, row| {
+        clock.advance(std::time::Duration::from_secs(1));
+        let mut tx = store.tx().unwrap();
+        tx.append(Draft::new("t", event, row)).unwrap();
+        tx.commit(None).unwrap();
+    };
+    append(
+        &mut store,
+        "thread.created",
+        json!({"id":"t","projectId":"p","title":"T"}),
+    );
+    assert!(read(&store).last_work_progress_at.is_none());
+    let mut roster = json!({"id":"pt","appThreadId":"t","status":"active","pendingBackgroundTasks":[
+        {"taskId":"a","kind":"command"},{"taskId":"b","kind":"command"}
+    ]});
+    append(&mut store, "provider-thread.updated", roster.clone());
+    assert!(read(&store).last_work_progress_at.is_none());
+    append(
+        &mut store,
+        "turn-item.updated",
+        json!({
+            "id":"cmd","type":"command_execution","status":"completed","output":"done"
+        }),
+    );
+    let start = read(&store);
+    assert_eq!(
+        start.last_work_progress_at.as_deref(),
+        Some("1970-01-01T00:00:03.000Z")
+    );
+    roster["pendingBackgroundTasks"][0]["awaited"] = json!(true);
+    roster["pendingBackgroundTasks"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    for _ in 0..2 {
+        append(&mut store, "provider-thread.updated", roster.clone());
+        let again = read(&store);
+        assert_ne!(again.updated_at, start.updated_at);
+        assert_eq!(again.last_work_progress_at, start.last_work_progress_at);
+    }
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    clock.advance(std::time::Duration::from_secs(1));
+    store.set_clock(clock);
+    let mut tx = store.tx().unwrap();
+    assert_eq!(
+        crate::restart::lost_background_work(&mut tx, "t", None)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        tx.entity("t", "providerThreads", "pt").unwrap().unwrap()["pendingBackgroundTasks"],
+        json!([])
+    );
+    tx.commit(None).unwrap();
+    assert_eq!(
+        read(&store).last_work_progress_at,
+        start.last_work_progress_at
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn work_progress_follows_only_completion_holding_links_and_stops_at_a_cycle() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let clock = std::sync::Arc::new(crate::clock::ManualClock::at(0));
+    store.set_clock(clock.clone());
+    let mut tx = store.tx().unwrap();
+    for (child, parent) in [("a", "b"), ("b", "c"), ("c", "a")] {
+        tx.append(Draft::new(
+            child,
+            "thread.created",
+            json!({
+                "id":child,"projectId":"p","title":child,
+                "lineage":{"relationshipToParent":"subagent","parentThreadId":parent}
+            }),
+        ))
+        .unwrap();
+    }
+    let task = |child, status| json!({"id":child,"childThreadId":child,"status":status});
+    for (child, parent) in [("a", "b"), ("b", "c"), ("c", "a")] {
+        tx.append(Draft::new(
+            parent,
+            "subagent.updated",
+            task(child, "running"),
+        ))
+        .unwrap();
+    }
+    tx.commit(None).unwrap();
+    let at = |store: &Store, id: &str| {
+        store
+            .conn
+            .query_row(
+                "SELECT observed_ms FROM thread_work_progress WHERE thread_id=?1",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    clock.advance(std::time::Duration::from_secs(1));
+    let mut tx = store.tx().unwrap();
+    let mut item =
+        json!({"id":"cmd","type":"command_execution","status":"running","output":"first"});
+    tx.append(Draft::new("a", "turn-item.updated", item.clone()))
+        .unwrap();
+    tx.commit(None).unwrap();
+    assert_eq!(at(&store, "c"), 1000);
+    clock.advance(std::time::Duration::from_secs(1));
+    let mut tx = store.tx().unwrap();
+    item["updatedAt"] = json!(tx.now());
+    tx.append(Draft::new("a", "turn-item.updated", item.clone()))
+        .unwrap();
+    let mut observed = task("b", "running");
+    observed["completionDelivery"] = json!({"state":"acknowledged"});
+    tx.append(Draft::new("c", "subagent.updated", observed))
+        .unwrap();
+    tx.commit(None).unwrap();
+    assert_eq!(at(&store, "c"), 1000);
+    let mut tx = store.tx().unwrap();
+    tx.append(Draft::new("c", "subagent.updated", task("b", "completed")))
+        .unwrap();
+    tx.commit(None).unwrap();
+    clock.advance(std::time::Duration::from_secs(1));
+    let mut tx = store.tx().unwrap();
+    item["output"] = json!("next");
+    tx.append(Draft::new("a", "turn-item.updated", item))
+        .unwrap();
+    tx.commit(None).unwrap();
+    assert_eq!(at(&store, "b"), 3000);
+    assert_eq!(at(&store, "c"), 2000, "a completed child cannot refresh c");
+}
+
+#[test]
+fn old_commands_only_count_while_awaited_even_during_another_run() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut tx = store.tx().unwrap();
+    tx.append(Draft::new(
+        "t",
+        "thread.created",
+        json!({"id":"t","projectId":"p","title":"T"}),
+    ))
+    .unwrap();
+    tx.append(Draft::new(
+        "t",
+        "run.updated",
+        json!({"id":"new","status":"running","ordinal":2}),
+    ))
+    .unwrap();
+    for run in ["old", "new"] {
+        tx.append(Draft::new(
+            "t",
+            "turn-item.updated",
+            json!({
+                "id":format!("cmd-{run}"), "type":"command_execution","runId":run,"status":"running"
+            }),
+        ))
+        .unwrap();
+    }
+    assert!(tx.command_is_work("t", "cmd-new").unwrap());
+    assert!(!tx.command_is_work("t", "before-item").unwrap());
+    assert!(!tx.command_is_work("t", "cmd-old").unwrap());
+    tx.append(Draft::new(
+        "t",
+        "provider-thread.updated",
+        json!({
+            "id":"pt","appThreadId":"t","pendingBackgroundTasks":[
+                {"taskId":"123","itemId":"cmd-old","kind":"command","awaited":true}
+            ]
+        }),
+    ))
+    .unwrap();
+    assert!(tx.command_is_work("t", "cmd-old").unwrap());
+    tx.append(Draft::new(
+        "t",
+        "run.updated",
+        json!({"id":"new","status":"completed","ordinal":2}),
+    ))
+    .unwrap();
+    assert!(!tx.command_is_work("t", "cmd-new").unwrap());
+    assert!(tx.command_is_work("t", "cmd-old").unwrap());
+
+    tx.append(Draft::new(
+        "t",
+        "turn-item.updated",
+        json!({
+            "id":"cmd-old","type":"command_execution","runId":"old","status":"completed"
+        }),
+    ))
+    .unwrap();
+    assert!(
+        !tx.command_is_work("t", "cmd-old").unwrap(),
+        "a stale wait cannot revive a command"
+    );
+}
+
+#[test]
+fn command_is_work_only_for_running_commands_on_active_runs_or_native_turns() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut tx = store.tx().unwrap();
+    for (thread, run) in [("root", Some("run")), ("child", None)] {
+        tx.append(Draft::new(
+            thread,
+            "thread.created",
+            json!({"id":thread,"projectId":"p","title":thread}),
+        ))
+        .unwrap();
+        if let Some(run) = run {
+            tx.append(Draft::new(
+                thread,
+                "run.updated",
+                json!({"id":run,"status":"running","ordinal":1}),
+            ))
+            .unwrap();
+        }
+        tx.append(Draft::new(
+            thread,
+            "provider-turn.updated",
+            json!({"id":"turn","status":"running"}),
+        ))
+        .unwrap();
+        for (kind, status, expected) in [
+            ("command_execution", "completed", false),
+            ("dynamic_tool", "running", false),
+            ("command_execution", "running", true),
+        ] {
+            tx.append(Draft::new(
+                thread,
+                "turn-item.updated",
+                json!({
+                    "id":"item","runId":run,"providerTurnId":"turn","type":kind,"status":status
+                }),
+            ))
+            .unwrap();
+            assert_eq!(
+                tx.command_is_work(thread, "item").unwrap(),
+                expected,
+                "{thread} {kind} {status}"
+            );
+        }
+    }
+    tx.append(Draft::new(
+        "child",
+        "provider-turn.updated",
+        json!({"id":"turn","status":"completed"}),
+    ))
+    .unwrap();
+    assert!(!tx.command_is_work("child", "item").unwrap());
+}
+
+#[test]
+fn workflow_durations_alone_never_count_as_progress() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let clock = std::sync::Arc::new(crate::clock::ManualClock::at(0));
+    store.set_clock(clock.clone());
+    let mut tx = store.tx().unwrap();
+    tx.append(Draft::new(
+        "t",
+        "thread.created",
+        json!({"id":"t","projectId":"p","title":"T"}),
+    ))
+    .unwrap();
+    tx.commit(None).unwrap();
+    let mut update = |workflow: &Value| {
+        clock.advance(std::time::Duration::from_secs(1));
+        let mut tx = store.tx().unwrap();
+        tx.append(Draft::new(
+            "t",
+            "subagent.updated",
+            json!({
+                "id":"wf","status":"running","workflow":workflow,"updatedAt":tx.now()
+            }),
+        ))
+        .unwrap();
+        tx.commit(None).unwrap();
+        store
+            .conn
+            .query_row(
+                "SELECT observed_ms FROM thread_work_progress WHERE thread_id='t'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let mut workflow = json!({"agents":[{"state":"running","toolCalls":1}],"phases":[]});
+    assert_eq!(update(&workflow), 1000);
+    workflow["durationMs"] = json!(5000);
+    assert_eq!(update(&workflow), 1000);
+    workflow["agents"][0]["durationMs"] = json!(6000);
+    assert_eq!(update(&workflow), 1000);
+    workflow["durationMs"] = json!(8000);
+    workflow["agents"][0]["durationMs"] = json!(7000);
+    assert_eq!(update(&workflow), 1000);
+    workflow["agents"][0]["toolCalls"] = json!(2);
+    assert_eq!(update(&workflow), 5000);
+}

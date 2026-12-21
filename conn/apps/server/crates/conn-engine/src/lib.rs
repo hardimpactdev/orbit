@@ -1139,6 +1139,8 @@ pub struct ThreadReadQuery {
 /// One bounded page and thread summary returned by [`Engine::thread_read`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThreadReadPage {
+    /// Latest observed work in this thread or a child holding its completion, in UTC.
+    pub last_work_progress_at: Option<String>,
     pub thread: Value,
     pub updated_at: String,
     pub item_count: usize,
