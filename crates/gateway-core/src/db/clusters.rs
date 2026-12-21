@@ -482,6 +482,15 @@ pub async fn finish_lan_refresh(node: &str) -> Result<()> {
     Ok(())
 }
 
+/// Ends every member's unfinished LAN refresh in the Cluster after a full Router apply.
+pub async fn finish_cluster_lan_refreshes(id: i64) -> Result<()> {
+    sql("DELETE FROM cluster_lan_refreshes WHERE cluster_id = ?1")?
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// The obsolete LAN addresses of the Cluster's current members, by member, that its Router still admits.
 pub async fn obsolete_lan_sources(id: i64) -> Result<Vec<(String, Vec<String>)>> {
     sql("SELECT r.node, r.obsolete FROM cluster_lan_refreshes r

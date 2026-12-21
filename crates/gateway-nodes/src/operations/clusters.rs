@@ -96,12 +96,14 @@ struct Plan {
     cluster: Cluster,
     nodes: BTreeMap<String, Node>,
     routes: Vec<(String, String)>,
-    /// Earlier LAN addresses of members whose LAN change the Cluster has not converged on yet, by member. The Router
-    /// keeps admitting them until that member's refresh succeeds.
+    /// Earlier LAN addresses of members whose LAN change the Cluster has not converged on yet, by member. Only a live
+    /// change of an active Router ([`Plan::load_live`]) keeps admitting them until that member's refresh succeeds; a
+    /// full Router apply converges every member and leaves them out.
     obsolete: BTreeMap<String, Vec<String>>,
 }
 
 impl Plan {
+    /// The Cluster as a full Router apply converges it: every member at its current addresses, no obsolete source.
     async fn load(id: i64) -> Result<Self, JobError> {
         let cluster = clusters::get(id)
             .await
@@ -118,17 +120,24 @@ impl Plan {
             nodes.insert(name.clone(), node);
         }
         let routes = clusters::private_routes(id).await.map_err(db_error)?;
-        let obsolete = clusters::obsolete_lan_sources(id)
-            .await
-            .map_err(db_error)?
-            .into_iter()
-            .collect();
         Ok(Self {
             cluster,
             nodes,
             routes,
-            obsolete,
+            obsolete: BTreeMap::new(),
         })
+    }
+
+    /// The Cluster as a live change of its active Router sees it: the Router keeps admitting the obsolete LAN
+    /// addresses of members whose refresh has not finished.
+    async fn load_live(id: i64) -> Result<Self, JobError> {
+        let mut plan = Self::load(id).await?;
+        plan.obsolete = clusters::obsolete_lan_sources(id)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .collect();
+        Ok(plan)
     }
 
     fn node(&self, name: &str) -> Result<&Node, JobError> {
@@ -451,7 +460,7 @@ pub async fn refresh_routes(
 ) -> Result<(), JobError> {
     cancel::settling(async {
         for (&id, members) in members {
-            let plan = Plan::load(id).await?;
+            let plan = Plan::load_live(id).await?;
             let Some(name) = plan.cluster.active_router() else {
                 continue;
             };
@@ -484,7 +493,7 @@ pub async fn refresh_routes(
 pub async fn refresh_member_lan(state: &AppState, id: i64, member: &str) -> JobResult {
     cancel::settling(async {
         let pending = clusters::lan_refresh(member).await.map_err(db_error)?;
-        let mut plan = Plan::load(id).await?;
+        let mut plan = Plan::load_live(id).await?;
         let router_name = plan
             .cluster
             .active_router()
@@ -793,7 +802,16 @@ async fn finish_cutover(
         None => Value::Null,
     };
     record(c, Some(&router.name), Some("active"), None, State::Active).await?;
+    end_lan_refreshes(c.id).await?;
     Ok(json!({"router": router.name, "dns": dns, "withdrawn": withdrawn}))
+}
+
+/// Ends every member's unfinished LAN refresh once a full Router apply converged the whole Cluster on the members'
+/// current addresses: the Router no longer admits any obsolete one.
+async fn end_lan_refreshes(id: i64) -> Result<(), JobError> {
+    clusters::finish_cluster_lan_refreshes(id)
+        .await
+        .map_err(db_error)
 }
 
 /// Withdraws the Cluster's DNS answers and every member's and Router's configuration. Members must answer; the
@@ -938,7 +956,11 @@ async fn record_membership(
         let now = Utc::now();
         match change {
             MembershipChange::Add => clusters::add_member(id, member, now).await?,
-            MembershipChange::Remove => clusters::remove_member(id, member, now).await?,
+            MembershipChange::Remove => {
+                clusters::remove_member(id, member, now).await?;
+                // A member that leaves takes its unfinished LAN refresh with it.
+                clusters::finish_lan_refresh(member).await?;
+            }
         }
         if let Some(answer) = dns {
             db::vpn::set_cluster_answer(answer, now).await?;
@@ -964,7 +986,7 @@ fn restored(error: JobError, recovery: JobResult) -> JobError {
 }
 
 pub async fn node_add_job(state: AppState, id: i64, router: String, member: String) -> JobResult {
-    let mut candidate = Plan::load(id).await?;
+    let mut candidate = Plan::load_live(id).await?;
     let (original, _) = candidate.router_config(candidate.node(&router)?)?;
     let node = db::get_node(&member)
         .await
@@ -1038,7 +1060,7 @@ pub async fn node_remove_job(
     router: String,
     member: String,
 ) -> JobResult {
-    let mut after = Plan::load(id).await?;
+    let mut after = Plan::load_live(id).await?;
     let used_dns = after.uses_dns();
     let has_routes = after.routes_on(&member);
     let previous_dns = has_routes
@@ -1554,6 +1576,7 @@ async fn finish_router(state: &AppState, plan: &Plan, router: &Node, dns: Value)
         None,
     )
     .await?;
+    end_lan_refreshes(plan.cluster.id).await?;
     Ok(json!({"mode": "router", "router": router.name, "dns": dns}))
 }
 

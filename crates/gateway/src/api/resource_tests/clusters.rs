@@ -2827,3 +2827,70 @@ async fn a_failed_live_lan_refresh_is_reported_and_the_same_request_retries_it(a
     assert_eq!(reply["meta"], json!({"skipped": "node.unchanged"}));
     assert!(membership_steps(&s, before).is_empty());
 }
+
+#[laravel::test(app = router_agent)]
+async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let cycle = async || {
+        for (path, kind) in [
+            ("/api/v1/clusters/1/deactivate", "cluster.deactivate"),
+            ("/api/v1/clusters/1/activate", "cluster.activate"),
+        ] {
+            let op = router_operation(&s, Method::POST, path, None, kind).await;
+            assert_eq!(op["status"], "succeeded", "{op}");
+        }
+    };
+
+    // A failed refresh, then the old procedure: deactivate and activate. The reactivated Router converges on the new
+    // address and no longer admits the old one.
+    *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.41:443");
+    let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": "192.168.6.41"})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert!(sources(&last_config(&s, "router")).contains(&"192.168.6.11"));
+    cycle().await;
+    let config = last_config(&s, "router");
+    assert!(!sources(&config).contains(&"192.168.6.11"), "{config}");
+    assert!(sources(&config).contains(&"192.168.6.41"), "{config}");
+    assert_eq!(upstream(&config, "existing.prod"), "192.168.6.41:443");
+    assert!(
+        db::clusters::lan_refresh("existing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // While a refresh is unfinished, a live Route publication keeps the old address admitted.
+    *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
+    let body = json!({"lan_ip": "192.168.6.51"});
+    let (status, reply) = patch_node(&s, "existing", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    private_route(&s, "joining", "second.prod").await;
+    assert!(sources(&last_config(&s, "router")).contains(&"192.168.6.41"));
+
+    // The same request on the deactivated Cluster ends the refresh, and activation admits only current addresses.
+    let op = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/clusters/1/deactivate",
+        None,
+        "cluster.deactivate",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let (status, reply) = patch_node(&s, "existing", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["meta"].get("cluster_refresh").is_none(), "{reply}");
+    assert!(
+        db::clusters::lan_refresh("existing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    activate(&s).await;
+    let config = last_config(&s, "router");
+    assert!(!sources(&config).contains(&"192.168.6.41"), "{config}");
+    assert!(sources(&config).contains(&"192.168.6.51"), "{config}");
+    assert_eq!(upstream(&config, "second.prod"), "192.168.6.12:443");
+}

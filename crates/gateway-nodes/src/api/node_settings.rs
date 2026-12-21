@@ -771,21 +771,22 @@ async fn update_node(
                 ));
             }
             sdb::set_lan_ip(&current.name, lan_ip).await?;
-            match live {
-                Some(id) => {
-                    db::clusters::record_lan_refresh(
-                        id,
-                        &current.name,
-                        fresh.lan_ip.as_deref(),
-                        lan_ip.map(|ip| ip.to_string()).as_deref(),
-                        chrono::Utc::now(),
-                    )
-                    .await?;
-                }
-                // Outside an active Router Cluster, the next activation or Router change applies the address in
-                // full: no earlier address stays admitted.
-                None => db::clusters::finish_lan_refresh(&current.name).await?,
+            if let Some(id) = live {
+                db::clusters::record_lan_refresh(
+                    id,
+                    &current.name,
+                    fresh.lan_ip.as_deref(),
+                    lan_ip.map(|ip| ip.to_string()).as_deref(),
+                    chrono::Utc::now(),
+                )
+                .await?;
             }
+        }
+        // Outside an active Router Cluster nothing admits an earlier address: a deactivated Cluster's Router was
+        // withdrawn, and its next activation or Router change applies every member's address in full. A `lan_ip`
+        // sent then, changed or the same, ends an unfinished refresh.
+        if live.is_none() && body.contains_key("lan_ip") {
+            db::clusters::finish_lan_refresh(&current.name).await?;
         }
         if let Some((next, _)) = resolver {
             sdb::set_dns_server_override(&current.name, next).await?;

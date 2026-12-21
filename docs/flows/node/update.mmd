@@ -112,6 +112,7 @@ sequenceDiagram
         %%> - the `lan_ip` stays saved and the refresh stays recorded; the Router keeps admitting the earlier addresses
         %%> Retry:
         %%> - send the same request again
+        %%> - a later activation or Router change applies every member's current address in full and ends the refresh; so does sending the `lan_ip` while the Cluster is not active
       else converged
         GW->>R: Drop the earlier addresses<br/>cluster.caddy_configure · router_sources
         Note over GW: End the refresh<br/>meta.cluster_refresh
