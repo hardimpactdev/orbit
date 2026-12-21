@@ -20,10 +20,10 @@ sequenceDiagram
   %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`) with their versions, and a keyed digest of the agent settings
   %%> - the SHA-256 of the Fleet Root CA PEM on Linux, or `missing` if its file is absent
   %%> When:
-  %%> - after each action, when dpkg's status or a role mark changes (checked every 5 s), and at least every 30 s
+  %%> - on every NATS connect, after each action, and when dpkg's status or a role mark changes (checked every 5 s)
   B-->>GW: Record node state<br/>KV watch · kept in memory
   %%> What it does:
-  %%> - the Gateway seeds its view from the `orbit_node_state` bucket (max age 75 s) at start and follows it with a KV watch
+  %%> - the Gateway seeds its view from the `orbit_node_state` bucket (no max age) at start and follows it with a KV watch; the last state stays current while the node is online
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
@@ -77,9 +77,9 @@ sequenceDiagram
     %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
-    %%> - a pinned agent Tool matches when its heartbeat reports the desired runtime version and the confirmed binary digest
-    %%> - compares the Fleet Root CA digest when the Gateway has a root and the node's fresh report includes the digest or `missing`
-    %%> - `full` runs every role and Tool and checks Fleet Root CA installation on nodes that report it. Without a node state report from the last 75 seconds, Orbit reapplies other Tools and roles.
+    %%> - a pinned agent Tool matches when the online node reports the desired runtime version and the confirmed binary digest
+    %%> - compares the Fleet Root CA digest when the Gateway has a root and the online node's latest report includes the digest or `missing`
+    %%> - `full` runs every role and Tool and checks Fleet Root CA installation on nodes that report it. If the node is offline or has not reported state yet, Orbit reapplies other Tools and roles.
     %% deviation: canary-first agent Tool rollout replaces fleet:rollout — agent is managed as a Tool
     opt the agent Tool differs on several nodes
       Note over GW: Converge one of them first<br/>wait for its new agent
@@ -155,7 +155,7 @@ sequenceDiagram
       opt the Instance bridge address changed under a database server
         Note over GW,N: Bind database servers again<br/>database_server.create
         %%> What it does:
-        %%> - a node whose fresh report names another Instance bridge address than an active database server recorded gets `database_server.create` again, so the server binds the bridge as it is now
+        %%> - an online node whose latest report names another Instance bridge address than an active database server recorded gets `database_server.create` again, so the server binds the bridge as it is now
         %%> - the websocket listener is configured again for the same reason, also when the caller named only other roles
       end
       opt app-dev converges or its Mailpit Route differs
