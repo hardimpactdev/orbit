@@ -1385,6 +1385,10 @@ struct MergeQueue {
     state: Mutex<Option<HostResult<orbit_extension::task_merge::PullRequestState>>>,
     /// How many times `pull_state` read the pull request.
     state_reads: Mutex<usize>,
+    /// GitHub's answer to `close_pull_request`; unset, the pull request closes.
+    close: Mutex<Option<HostResult<orbit_extension::task_merge::PullRequestState>>>,
+    /// Each pull request `close_pull_request` closed, in order, with the Host steps called before it.
+    closed: Mutex<Vec<(u64, Vec<&'static str>)>>,
 }
 
 impl TaskMergeQueue for MergeQueue {
@@ -1431,6 +1435,20 @@ impl TaskMergeQueue for MergeQueue {
                     "GitHub is down.",
                 ))
             })
+        })
+    }
+
+    fn close_pull_request(
+        &self,
+        _project: i64,
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::PullRequestState>> {
+        Box::pin(async move {
+            let before = laravel::container::resolve::<Fake>().await.unwrap().calls();
+            self.closed.lock().unwrap().push((number, before));
+            self.close.lock().unwrap().clone().unwrap_or(Ok(
+                orbit_extension::task_merge::PullRequestState::ClosedUnmerged,
+            ))
         })
     }
 
@@ -4032,6 +4050,9 @@ mod task_teardown_safety;
 
 #[path = "task_history_capture.rs"]
 mod task_history_capture;
+
+#[path = "cancel_pull_request.rs"]
+mod cancel_pull_request;
 
 #[path = "publication_tests.rs"]
 mod publication_tests;

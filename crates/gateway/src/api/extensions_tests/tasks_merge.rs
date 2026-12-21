@@ -38,6 +38,9 @@ mod conflict;
 #[path = "tasks_merge/reconcile.rs"]
 mod reconcile;
 
+#[path = "tasks_merge/cancel.rs"]
+mod cancel;
+
 #[path = "tasks_merge/red_ci.rs"]
 mod red_ci;
 
@@ -90,6 +93,12 @@ struct GitHub {
     revoked: Vec<&'static str>,
     /// GitHub answers each pull request read with `500` while set, as during an outage.
     pull_fails: bool,
+    /// Pull requests GitHub answers with `404`.
+    gone: Vec<u64>,
+    /// Every pull request GitHub closed, in order.
+    closed: Vec<u64>,
+    /// GitHub merges the pull request just before Orbit's close reaches it, so the close is refused with `422`.
+    merge_on_close: bool,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -117,7 +126,10 @@ fn merge_app_with(
         )
         .route("/app/installations/5/access_tokens", post(mint))
         .route("/repos/acme/probe-project/pulls", get(open_pulls))
-        .route("/repos/acme/probe-project/pulls/{number}", get(pull))
+        .route(
+            "/repos/acme/probe-project/pulls/{number}",
+            get(pull).patch(close_pull),
+        )
         .route(
             "/repos/acme/probe-project/pulls/{number}/reviews",
             get(pull_reviews),
@@ -280,6 +292,9 @@ async fn pull(
         let failed = Json(json!({"message": "Server Error"}));
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, failed).into_response();
     }
+    if github.lock().unwrap().gone.contains(&number) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     if let Some(pull) = github.lock().unwrap().pulls.get(&number) {
         return Json(pull.clone()).into_response();
     }
@@ -299,6 +314,45 @@ async fn pull(
 }
 
 /// Every open pull request the fixture serves from [`GitHub::pulls`].
+/// `PATCH /pulls/{number}` with `{"state": "closed"}`: closes an open pull request; one that merged is refused with
+/// `422`, as GitHub refuses it.
+async fn close_pull(
+    State(github): State<MockGitHub>,
+    Path(number): Path<u64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    use axum::http::StatusCode as Status;
+    use axum::response::IntoResponse as _;
+    token_auth(&headers);
+    assert_eq!(body, json!({"state": "closed"}));
+    let mut github = github.lock().unwrap();
+    if github.pull_fails {
+        return Status::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if github.gone.contains(&number) {
+        return Status::NOT_FOUND.into_response();
+    }
+    let merge = github.merge_on_close;
+    let pull = github
+        .pulls
+        .entry(number)
+        .or_insert_with(|| pull_json(number, BRANCH));
+    if merge {
+        pull["state"] = json!("closed");
+        pull["merged"] = json!(true);
+        pull["merged_at"] = json!(Utc::now());
+        pull["merge_commit_sha"] = json!(GROUP);
+    }
+    if pull["merged"] == json!(true) {
+        return Status::UNPROCESSABLE_ENTITY.into_response();
+    }
+    pull["state"] = json!("closed");
+    let pull = pull.clone();
+    github.closed.push(number);
+    Json(pull).into_response()
+}
+
 async fn open_pulls(State(github): State<MockGitHub>, headers: HeaderMap) -> Json<Value> {
     token_auth(&headers);
     let github = github.lock().unwrap();
