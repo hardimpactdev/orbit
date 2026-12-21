@@ -7,7 +7,9 @@
 //! - each [`Operation`] owns its `paths/<path>/<method>`;
 //! - each schema [`components()`] derives owns its `components/schemas/<name>`.
 //! - [`orbit_gateway_operations::task::HubTaskState`] owns `components/schemas/Task/properties/hub`
-//!   within the otherwise hand-written task schema.
+//!   within the otherwise hand-written task schema, and
+//!   [`orbit_gateway_operations::task::TaskDeliveryRevision`] owns the items of
+//!   `components/schemas/Task/properties/delivery_revisions` (optional, never in `required`).
 //!
 //! An owned slot has one author, the Rust definition: whatever the document held there is the
 //! previous output, and a hand edit there is drift that `--check` reports and a write replaces.
@@ -193,7 +195,14 @@ pub fn assemble(
         .and_then(|task| task.get_mut("properties"))
         .and_then(Value::as_object_mut)
     {
+        // Both owned slots end the properties in this order, so one restored after a hand removal lands where it was.
+        properties.shift_remove("hub");
+        properties.shift_remove("delivery_revisions");
         properties.insert("hub".into(), components::hub_task_state());
+        properties.insert(
+            "delivery_revisions".into(),
+            components::delivery_revisions(),
+        );
     }
 
     let fragments = operations

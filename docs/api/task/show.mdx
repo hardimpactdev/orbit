@@ -28,6 +28,7 @@ curl -s "$GATEWAY/api/v1/tasks/1"
   - `usage`: those conversations' usage summed, each conversation's latest cumulative usage counted once, or `null` when none has usage. `costUsd` is `null` and `costSource` is `unreported` unless every conversation with usage reports a cost.
 
   A subtask's `evidence` holds its own checks, receipts and findings, and the conversations of its own `per_subtask` agents. A completed, cancelled or torn-down task answers the evidence it recorded. Conversations from before the Gateway kept them are recorded only if an agent still held them then. [`task:agent:list`](/api/task/agent-list) lists each agent's `conversations` and `usage_total` too.
+- **Delivery revisions**: A top-level task's read adds `delivery_revisions`, each revision Orbit published on the task's pull request, oldest first. It is empty before the first publication. A subtask read, [`task:list`](/api/task/list) rows and broadcast task events never carry it. See [Delivery revisions](#delivery-revisions).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-show` when `tasks` is enabled.
 
 ## Task instance state
@@ -55,6 +56,25 @@ A top-level task's `hub` reports four facts that change independently: the task'
 `hub.instance_id` is `null` when no task instance is verified: for `unassigned`, `missing` and `unknown`, and when the caller lacks Gateway access. It is also `null` while a restricted copy exists under the task's reserved name but the Gateway has not recorded it on the task yet. That copy reports `creating` (or `failed` or `removing`, as its own status says) and grants nothing: `power`, `setup` and `station` stay `unknown`, no `wake` action is offered, and `task:wake` refuses it with `409 tasks.instance_unavailable`. Reading it still sends nothing to the node and opens no session.
 
 `hub.instance_state`, `hub.instance_id` and the `wake` action are additions. `power`, `setup`, `station`, `review_approval_id` and the other actions keep their values and meanings, so a client that ignores unknown fields and actions keeps working unchanged.
+
+## Delivery revisions
+
+`delivery_revisions` lists every revision of a top-level task that Orbit published: the first publication, and each correction or conflict round that put a new commit on its pull request. Each entry has `revision` (from 1), `commit`, `published_at`, `current` (true on the latest only) and `stages`. The read builds it from the Gateway's records only: it never asks GitHub and never wakes the task instance. A task published before the Gateway kept every revision lists only its latest one.
+
+`stages` always holds the same eight stages. Each has a `state` (`passed`, `active`, `pending`, `failed`, `blocked`, `superseded` or `not_applicable`), and a `detail`, `url` and `at` that are `null` when they do not apply.
+
+| Stage | States |
+| --- | --- |
+| `review` | The latest review receipt for the commit: `passed` (approved, with `at`), `failed` (changes requested) or `blocked`. `not_applicable` when no review of the commit was recorded. |
+| `checks` | On the current revision, a red GitHub check recorded on the commit is `failed`, with the check's name in `detail`. Otherwise the latest check the Gateway ran on the delivered commit: `passed`, `failed` (also refused or errored) or `pending` (unverified). With no check, `pending` while the current revision's pull request is open, otherwise `not_applicable`. |
+| `preview` | `active` with its `url` only for the current revision of an interactive task that has not ended and shows a live `interactive.preview`. Otherwise `not_applicable`. |
+| `pr` | `superseded` for an earlier revision. On the current one: `passed` once merged, `failed` when the task was cancelled or the pull request was last seen closed unmerged, otherwise `active` with the pull request `url`. |
+| `queue` | `superseded` for an earlier revision. `passed` once merged, `not_applicable` when the task was cancelled or the Project has `auto_merge` off, `blocked` when GitHub dequeued the commit or the last queue admission was refused (`detail` says why), otherwise `pending`. |
+| `merge` | `superseded` for an earlier revision. `passed` once merged, with the merge commit in `detail`; `not_applicable` for a cancelled task; otherwise `pending`. |
+| `deployment` | `not_applicable` for an earlier revision, a cancelled task, or a merge recorded without its merge commit. `passed` when a verified deployment is recorded (`detail` is the release), `failed` when it failed or was rolled back, otherwise `pending`. |
+| `verification` | `not_applicable` as for `deployment`. `passed` only when a verified deployment settled (`detail` is the release commit), `failed` when it failed or was rolled back, otherwise `pending`. |
+
+A merged pull request never implies a deployment or its verification, and a missing preview implies nothing about either. A merged task whose Project has no production or default Instance, so nothing deploys it, keeps `deployment` and `verification` at `pending`.
 
 ## Error codes
 
