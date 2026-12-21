@@ -212,6 +212,104 @@ async fn tasks_runner_configuration_is_checked_when_it_is_set(app: Application) 
     assert_eq!(show(&s, &before["id"]).await["runner"], Value::Null);
 }
 
+async fn placement(s: &TestState, changes: Value) -> (StatusCode, Value) {
+    call(s, Method::PATCH, "/api/v1/projects/shop", Some(changes)).await
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_declared_mac_requires_a_project_runner_even_with_an_override(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    branch_from_main().await;
+    node(&s, MAC, "macos", true).await;
+    let mac = runner(MAC, "base");
+    for invalid in [
+        json!("mac_runner"),
+        json!("mac"),
+        json!(false),
+        json!({"web_lab": null}),
+    ] {
+        let (status, body) = placement(&s, json!({"task_execution": invalid})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(code(&body), "validation.failed");
+    }
+    let (status, body) =
+        placement(&s, json!({"task_execution":"mac_runner","task_runner":mac})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["task_execution"], "mac_runner");
+    let (status, body) = set_project_runner(&s, Value::Null).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let inherited = todo(&s, project, json!({})).await;
+    assert_eq!(inherited["runner"], mac);
+    let own = todo(&s, project, json!({"runner":mac})).await;
+    // Simulate a missing configuration after the update. Even a task override cannot repair it.
+    db::sql("DELETE FROM task_project_runners")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    for task in [inherited, own] {
+        assert_eq!(
+            show(&s, &task["id"]).await["hub"]["available_actions"],
+            json!(["cancel"])
+        );
+        let (status, body) = start(&s, &task).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(code(&body), "validation.failed");
+        assert_eq!(reserved(&task["id"]).await, None);
+    }
+    assert!(creates(&s).is_empty());
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_web_lab_ignores_stored_mac_and_rejects_overrides(app: Application) {
+    let (s, project) = ready(&app).await;
+    node(&s, MAC, "macos", true).await;
+    let mac = runner(MAC, "base");
+    let own = todo(&s, project, json!({"runner":mac})).await;
+    let inherited = todo(&s, project, json!({})).await;
+    assert_eq!(set_project_runner(&s, mac.clone()).await.0, StatusCode::OK);
+    let (status, body) = placement(&s, json!({"task_execution":"web_lab"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["task_execution"], "web_lab");
+    assert_eq!(body["data"]["task_runner"], mac);
+    let shown = show(&s, &inherited["id"]).await;
+    assert_eq!(shown["runner"], Value::Null);
+    assert!(
+        shown["hub"]["available_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("start"))
+    );
+    assert_eq!(
+        show(&s, &own["id"]).await["hub"]["available_actions"],
+        json!(["cancel"])
+    );
+    for (status, body) in [
+        placement(&s, json!({"task_execution":"web_lab","task_runner":mac})).await,
+        set_project_runner(&s, mac.clone()).await,
+        create(
+            &s,
+            json!({"project_id":project,"title":"Fix","brief":"x","runner":mac}),
+        )
+        .await,
+        update(&s, &inherited["id"], json!({"runner":mac})).await,
+        start(&s, &own).await,
+    ] {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(code(&body), "validation.failed");
+    }
+    assert_eq!(reserved(&own["id"]).await, None);
+    let (status, body) = update(&s, &own["id"], json!({"runner":null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["runner"], Value::Null);
+    let (status, body) = placement(&s, json!({"task_execution":null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].get("task_execution"), Some(&Value::Null));
+    assert_eq!(show(&s, &inherited["id"]).await["runner"], mac);
+}
+
 #[laravel::test(app = mac_app)]
 async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: Application) {
     let (s, project) = ready(&app).await;
@@ -221,6 +319,8 @@ async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: A
     assert_eq!(status, StatusCode::OK, "{body}");
     let task = todo(&s, project, json!({})).await;
 
+    let (status, body) = placement(&s, json!({"task_execution":"mac_runner"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     // The node went offline after it was configured.
     s.presence.forget(MAC);
     assert_eq!(
@@ -230,6 +330,30 @@ async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: A
     let (status, body) = start(&s, &task).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(code(&body), "node.unavailable");
+
+    // POST checks the declared runner even before a new task's first brief approval.
+    let mut draft = json!({
+        "project_id": project, "title": "Fix", "brief": super::READY, "deliverables": command(),
+        "status": "todo",
+    });
+    let (status, body) = call(&s, Method::POST, T, Some(draft.clone())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(code(&body), "node.unavailable");
+    assert_eq!(count("SELECT COUNT(*) FROM tasks").await, 1);
+    draft["status"] = json!("backlog");
+    let (status, body) = create(&s, draft).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = &body["data"]["id"];
+    super::approve(&s, id).await;
+    assert_eq!(
+        show(&s, id).await["hub"]["available_actions"],
+        json!(["cancel"])
+    );
+    let (status, body) = update(&s, id, json!({"status":"todo"})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(code(&body), "node.unavailable");
+    assert_eq!(show(&s, id).await["status"], "backlog");
+    assert_eq!(reserved(id).await, None);
 
     // It came back as a Linux node, then it was removed from the Gateway.
     crate::presence::test_seen(MAC, "0.1.0", Utc::now())
@@ -373,6 +497,192 @@ async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(ap
             Some(template)
         );
     }
+}
+
+async fn blocked_mac_start(app: &Application) -> (TestState, Value) {
+    let (s, project) = ready(app).await;
+    branch_from_main().await;
+    node(&s, MAC, "macos", true).await;
+    let mac = runner(MAC, "base");
+    let (status, body) =
+        placement(&s, json!({"task_execution":"mac_runner","task_runner":mac})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let blocker = super::backlog_task(&s, project).await;
+    let (status, body) = create(
+        &s,
+        json!({
+            "project_id": project, "title": "Blocked", "status": "todo", "brief": super::READY,
+            "deliverables": command(), "runner": mac, "blocked_by": [blocker],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = &body["data"]["id"];
+    crate::extensions::settle_background().await;
+    task_settled(app, id).await;
+    assert_eq!(show(&s, id).await["start_waiting"]["code"], "tasks.blocked");
+    assert!(reserved(id).await.is_some());
+    assert_eq!(
+        count("SELECT COUNT(*) FROM task_instances WHERE host IS NOT NULL").await,
+        0
+    );
+
+    (s, id.clone())
+}
+
+async fn assert_blocked_start_refused(app: &Application, s: &TestState, id: &Value) {
+    let (status, body) = update(s, id, json!({"blocked_by": []})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    crate::extensions::settle_background().await;
+    task_settled(app, id).await;
+    let shown = show(s, id).await;
+    assert!(shown["start_waiting"].is_null(), "{shown}");
+    assert_eq!(shown["attention"]["reason"], "start_failed");
+    assert!(creates(s).is_empty());
+    assert_eq!(reserved(id).await, None);
+    let (status, body) = update(s, id, json!({"runner": null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The response can still show the inherited Project runner after the override is cleared.
+    assert_eq!(
+        count("SELECT COUNT(*) FROM tasks WHERE runner_node IS NOT NULL").await,
+        0
+    );
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_web_lab_releases_a_blocked_start_after_a_policy_change(app: Application) {
+    let (s, id) = blocked_mac_start(&app).await;
+    let (status, body) = placement(&s, json!({"task_execution":"web_lab"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_blocked_start_refused(&app, &s, &id).await;
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_releases_a_blocked_start_when_the_required_node_disappears(app: Application) {
+    let (s, id) = blocked_mac_start(&app).await;
+    db::sql("DELETE FROM nodes WHERE name = ?1")
+        .unwrap()
+        .bind(MAC)
+        .statement()
+        .await
+        .unwrap();
+    assert_blocked_start_refused(&app, &s, &id).await;
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_web_lab_releases_obsolete_mac_queue_reservations(app: Application) {
+    let s = super::state(&app).await;
+    let (default, project) = super::waiting_fixture(&s, "shop", 81200).await;
+    db::set_nats_key("dev", "nats-dev").await.unwrap();
+    db::record_seal_key("dev", &s.bus.agent().unwrap().seal_key("dev"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    node(&s, MAC, "macos", true).await;
+    let mac = runner(MAC, "base");
+    let (status, body) =
+        placement(&s, json!({"task_execution":"mac_runner","task_runner":mac})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let settings = format!("/api/v1/nodes/{MAC}/settings");
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &settings,
+        Some(json!({"max_concurrent_vms":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let holder = super::todo_task(&s, project).await;
+    super::wake_bind_on(MAC, project, &holder, "running", "active", "awake").await;
+    db::sql("UPDATE task_instances SET host = ?1, slot_taken_at = ?2 WHERE task_id = ?3")
+        .unwrap()
+        .bind(MAC)
+        .bind(Utc::now().to_rfc3339())
+        .bind(holder.as_i64().unwrap())
+        .statement()
+        .await
+        .unwrap();
+
+    let own = todo(&s, project, json!({"runner":mac})).await;
+    let inherited = todo(&s, project, json!({})).await;
+    for task in [&own, &inherited] {
+        let result = super::start_task(&app, &s, &task["id"], None).await;
+        assert_eq!(
+            result["waiting"]["code"],
+            orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED
+        );
+    }
+    let name = reserved(&inherited["id"]).await.unwrap();
+    let (status, body) = placement(&s, json!({"task_execution":"web_lab"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Only one slot opens. The conflicting override must return it and wake the next start.
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &settings,
+        Some(json!({"max_concurrent_vms":2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    crate::extensions::settle_background().await;
+    task_settled(&app, &own["id"]).await;
+    assert_eq!(reserved(&own["id"]).await, None);
+    assert_eq!(
+        show(&s, &own["id"]).await["attention"]["reason"],
+        "start_failed"
+    );
+    let (status, body) = update(&s, &own["id"], json!({"runner":null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    created(&s, 1).await;
+    let copy = db::instances::by_name(project, &name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.node, "dev");
+    assert_eq!(copy.source_instance_id, Some(default));
+    assert_eq!(count("SELECT COUNT(*) FROM task_instances WHERE host IS NOT NULL OR slot_taken_at IS NOT NULL OR queued_at IS NOT NULL").await, 1);
+    assert_eq!(show(&s, &inherited["id"]).await["runner"], Value::Null);
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_bound_instances_keep_their_placement_across_policy_changes(app: Application) {
+    let (s, project) = ready(&app).await;
+    node(&s, MAC, "macos", true).await;
+    node(&s, "dev", "linux", true).await;
+    let linux = todo(&s, project, json!({})).await;
+    let linux_id =
+        super::wake_bind_on("dev", project, &linux["id"], "running", "active", "awake").await;
+    let mac = runner(MAC, "base");
+    let (status, body) =
+        placement(&s, json!({"task_execution":"mac_runner","task_runner":mac})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let shown = show(&s, &linux["id"]).await;
+    assert_eq!(shown["instance_id"], linux_id);
+    assert_eq!(shown["runner"], Value::Null);
+
+    let task = todo(&s, project, json!({"runner":mac})).await;
+    let vm = super::wake_bind_on(MAC, project, &task["id"], "running", "active", "awake").await;
+    db::instances::set_vm_template(vm, "actual").await.unwrap();
+    let (status, body) =
+        placement(&s, json!({"task_execution":"web_lab","task_runner":null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["instance_id"], vm);
+    assert_eq!(shown["runner"], runner(MAC, "actual"));
+    assert!(
+        shown["hub"]["available_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("start"))
+    );
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    assert_eq!(show(&s, &task["id"]).await["instance_id"], vm);
+    assert!(creates(&s).is_empty());
 }
 
 /// A macOS VM checks its branch out from the Project's default branch, so a start without one is refused before

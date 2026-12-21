@@ -4157,6 +4157,18 @@
                     "additionalProperties": false,
                     "description": "Requires the Tasks extension. The Project's role defaults: omitted roles keep their value, null clears a role back to the built-in default, and null clears both. A task's own selection comes first."
                   },
+                  "task_execution": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "web_lab",
+                      "mac_runner",
+                      null
+                    ],
+                    "description": "Requires the Tasks extension. web_lab ignores a stored task_runner and rejects a non-null task_runner in the update or a task runner override. mac_runner requires a stored or supplied task_runner and refuses admission when unavailable. Omit to keep the declaration or send null to infer placement from runner settings. Provisioned tasks keep their Instances."
+                  },
                   "task_runner": {
                     "oneOf": [
                       {
@@ -4166,7 +4178,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Requires the Tasks extension. The macOS runner the Project's tasks start on, checked when it is set (`422 validation.failed`: an unknown node, a node that is not macOS, or a template that is not a plain name). null clears it, so tasks clone the Project's default on a Linux node again."
+                    "description": "Requires the Tasks extension. The macOS runner the Project's tasks start on, checked when it is set (`422 validation.failed`: an unknown node, a node that is not macOS, or a template that is not a plain name). null clears it unless task_execution requires mac_runner."
                   },
                   "mail": {
                     "$ref": "#/components/schemas/DevelopmentMail"
@@ -23775,7 +23787,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. A new task's brief is version 1 with no verdict, so a task created in todo is refused `409 tasks.brief_review_required`: create it in backlog, approve it with task:brief-review, then move it to todo. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`. Save and start (`start: true`, which needs a `submission_id`) saves the draft and records its requested start (`start_requested_at`) in the same transaction; the task stays in backlog with no `ready_at`, and nothing starts it until its brief is approved and it moves to todo. Save and Save and start of one `submission_id` are the same task: switching between them, or retrying either, answers it without a duplicate, and a start once requested stays requested.",
+        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. When creating a task in todo, Orbit checks runner admission before brief approval. A new task's brief is version 1 with no verdict, so after runner admission it is refused `409 tasks.brief_review_required`: create it in backlog, approve it with task:brief-review, then move it to todo. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`. Save and start (`start: true`, which needs a `submission_id`) saves the draft and records its requested start (`start_requested_at`) in the same transaction; the task stays in backlog with no `ready_at`, and nothing starts it until its brief is approved and it moves to todo. Save and Save and start of one `submission_id` are the same task: switching between them, or retrying either, answers it without a duplicate, and a start once requested stays requested.",
         "requestBody": {
           "required": true,
           "content": {
@@ -23871,7 +23883,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "A macOS runner for this task, checked when it is set (`422 validation.failed`). Omit or send null to use the Project's `task_runner`."
+                    "description": "A macOS runner for this task, checked when it is set (`422 validation.failed`). web_lab rejects an override. Omit or send null to inherit Project placement."
                   },
                   "mode": {
                     "type": [
@@ -24041,6 +24053,16 @@
           },
           "422": {
             "description": "Invalid task fields or readiness requirements, or a `repo` that is not the Project's repository (`tasks.repository_mismatch`). Field errors use `validation_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Creating a task in todo on a Project that declares `mac_runner` fails with `node.unavailable` when the selected Mac node is offline. This check precedes `409 tasks.brief_review_required`. No task is created.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26155,7 +26177,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Changes the task's own macOS runner in backlog or todo (`409 tasks.runner_locked` after that). null clears it so the Project's `task_runner` applies."
+                    "description": "Changes the task's own macOS runner in backlog or todo (`409 tasks.runner_locked` after that). web_lab rejects an override. null restores Project placement."
                   },
                   "mode": {
                     "type": "string",
@@ -26262,6 +26284,16 @@
           },
           "422": {
             "description": "Invalid task fields or readiness requirements. Field errors use `validation_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Moving a task to todo on a Project that declares `mac_runner` fails with `node.unavailable` when the selected Mac node is offline. The task stays in backlog.",
             "content": {
               "application/json": {
                 "schema": {
@@ -32114,6 +32146,18 @@
             ],
             "description": "Present on project:show and project:update while the Tasks extension is enabled."
           },
+          "task_execution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "web_lab",
+              "mac_runner",
+              null
+            ],
+            "description": "The Project's declared task placement while Tasks is enabled. null means a task uses its own runner, then the Project's runner, otherwise Linux."
+          },
           "task_runner": {
             "oneOf": [
               {
@@ -37431,7 +37475,7 @@
                 "type": "null"
               }
             ],
-            "description": "The macOS runner the task starts on: the task's own, else its Project's `task_runner`; null starts a Linux Instance as before."
+            "description": "The provisioned macOS runner or the runner selected by Project policy before provisioning. null means no Mac runner is selected and does not guarantee admission."
           },
           "mode": {
             "type": "string",
