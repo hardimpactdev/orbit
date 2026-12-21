@@ -2102,9 +2102,9 @@ fn dispatch_inner<'a>(
                         .await?
                         .filter(|pending| pending.operation.is_none())
                     {
-                        // A check waiting out its setup failure backoff starts from its own timer.
+                        // A check after a setup failure starts from its recovery timer or from `task:start`.
                         if let Some(arc) = arc_host
-                            && !awaits_setup_recovery(task, pending.handoff_id).await?
+                            && !workflow.recovers_setup(pending.handoff_id)
                         {
                             check::start(arc, task, pending).await?;
                         }
@@ -2291,8 +2291,9 @@ async fn observe_with(
         .await?
         .filter(|pending| pending.operation.is_none())
     {
-        // A check waiting out its setup failure backoff starts from its own timer, not from a late observation.
-        if !awaits_setup_recovery(task, pending.handoff_id).await? {
+        // A check after a setup failure starts from its recovery timer or, once the recoveries are spent and the task is
+        // flagged `check_failed`, from `task:start`: never from a late observation.
+        if !workflow.recovers_setup(pending.handoff_id) {
             check::start(&host, task, pending).await?;
         }
     } else if matches!(&workflow.step, Step::Agent(ActiveAgent {
@@ -3007,6 +3008,13 @@ impl Workflow {
             .is_some_and(|state| state.finished_commit.is_none())
     }
 
+    /// Whether a setup failure of the check of delivery `handoff` is counted: the Gateway's own recovery runs that check
+    /// again, or, once the recoveries are spent, `task:start` does. Nothing else starts it.
+    fn recovers_setup(&self, handoff: i64) -> bool {
+        self.setup_recoveries
+            .is_some_and(|recoveries| recoveries.handoff == handoff)
+    }
+
     /// Every final approval publishes its ready pull request; nothing holds it back.
     fn publication_candidate(&self) -> Option<&Commit> {
         match &self.step {
@@ -3287,10 +3295,7 @@ fn check_waits_to_start(workflow: &Workflow) -> bool {
     else {
         return false;
     };
-    workflow.correction.is_some()
-        || workflow
-            .setup_recoveries
-            .is_some_and(|recoveries| recoveries.handoff == handoff)
+    workflow.correction.is_some() || workflow.recovers_setup(handoff)
 }
 
 /// What [`reconcile`] does for one active workflow.
@@ -4522,14 +4527,8 @@ async fn setup_failed(
     Ok(Refusal::conflict("tasks.check_failed", message))
 }
 
-/// Whether task `task` waits in the check of delivery `handoff` for the Gateway to run it again after a setup failure:
-/// no Operation, a recovery counted for this handoff, and no flag.
-async fn awaits_setup_recovery(task: i64, handoff: i64) -> HostResult<bool> {
-    Ok(setup_recovery_attempt(task, handoff).await?.is_some())
-}
-
-/// The setup recovery that task `task` waits for in the check of delivery `handoff`, counted from 1, or `None` when it
-/// does not wait as [`awaits_setup_recovery`] says.
+/// The setup recovery that task `task` waits for in the check of delivery `handoff` for the Gateway to run, counted from
+/// 1: no Operation, a recovery counted for this handoff, and no flag. `None` when it does not wait for one.
 async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8>> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(None);
@@ -4537,7 +4536,7 @@ async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8
     let checking = matches!(workflow.step, Step::Checking { handoff: delivery, operation: None, .. } if delivery == handoff);
     let attempt = workflow
         .setup_recoveries
-        .filter(|recoveries| checking && recoveries.handoff == handoff)
+        .filter(|_| checking && workflow.recovers_setup(handoff))
         .map(|recoveries| recoveries.count);
     match attempt {
         Some(attempt) if tasks::find(task).await?.attention.is_none() => Ok(Some(attempt)),

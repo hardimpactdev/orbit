@@ -106,7 +106,12 @@ async fn setup_failure_routes_to_recovery_without_spending_repair_budget(_app: A
         Some(SetupRecoveries { handoff, count: 1 })
     );
     assert!(flagged(group.id).await.is_none());
-    assert!(awaits_setup_recovery(group.id, handoff).await.unwrap());
+    assert!(
+        setup_recovery_attempt(group.id, handoff)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // The check runs again on the same delivery and passes: the reviewer is next, with the repair budget whole.
     assert!(settle(group.id, failure(0, "ok")).await.is_none());
@@ -155,7 +160,12 @@ async fn setup_failure_recovery_cap_flags_attention(_app: Application) {
     for n in 1..=SETUP_FAILURE_RECOVERY_LIMIT {
         settle(group.id, setup_failure()).await.expect("a failure");
         assert!(flagged(group.id).await.is_none(), "recovery {n}");
-        assert!(awaits_setup_recovery(group.id, handoff).await.unwrap());
+        assert!(
+            setup_recovery_attempt(group.id, handoff)
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             setup_recovery_attempt(group.id, handoff).await.unwrap(),
             Some(n),
@@ -169,7 +179,10 @@ async fn setup_failure_recovery_cap_flags_attention(_app: Application) {
     assert!(message.contains("could not set up"), "{message}");
     assert!(message.contains("3 times in a row"), "{message}");
     assert!(!message.contains("ghp_secret"));
-    assert!(!awaits_setup_recovery(group.id, handoff).await.unwrap());
+    assert_eq!(
+        setup_recovery_attempt(group.id, handoff).await.unwrap(),
+        None
+    );
     assert_eq!(
         setup_recovery_attempt(group.id, handoff).await.unwrap(),
         None,
@@ -310,7 +323,10 @@ async fn setup_recovery_attempt_ends_when_the_check_moves_on(_app: Application) 
         setup_recovery_attempt(group.id, handoff).await.unwrap(),
         None
     );
-    assert!(!awaits_setup_recovery(group.id, handoff).await.unwrap());
+    assert_eq!(
+        setup_recovery_attempt(group.id, handoff).await.unwrap(),
+        None
+    );
 }
 
 #[laravel::test(app = app)]

@@ -385,3 +385,45 @@ async fn a_late_observation_does_not_start_a_check_waiting_out_its_setup_recover
     observe(Arc::clone(&host), &late("late-2")).await.unwrap();
     assert_eq!(fake.check_operations().len(), 1);
 }
+
+#[laravel::test(app = app)]
+async fn a_late_observation_does_not_restart_a_check_whose_setup_recoveries_are_spent(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    // Three setup failures in a row: the recoveries are spent and the task waits for `task:start`.
+    awaiting_setup_recovery(&group, SETUP_FAILURE_RECOVERY_LIMIT + 1).await;
+    check_attention(
+        group.id,
+        "The Project check could not set up 3 times in a row.",
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup_recovery_attempt(group.id, 1).await.unwrap(), None);
+
+    let late = Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: "late-after-cap".into(),
+        thread_id: "another-thread".into(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: super::super::tests::finished("run-late"),
+    };
+    observe(Arc::clone(&host), &late).await.unwrap();
+    assert!(fake.check_operations().is_empty(), "the cap holds");
+    assert_eq!(
+        attention(group.id).await,
+        Some(AttentionReason::CheckFailed)
+    );
+    assert!(matches!(
+        store::workflow(group.id).await.unwrap().unwrap().step,
+        Step::Checking {
+            operation: None,
+            ..
+        }
+    ));
+}
