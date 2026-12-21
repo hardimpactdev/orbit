@@ -19,8 +19,19 @@ pub enum WireGuardInterfaceState {
     Missing,
 }
 
+/// The active transport path chosen for a Cluster LAN WireGuard peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WireGuardPeerPath {
+    /// Traffic to this peer takes the direct LAN WireGuard endpoint (`/32` route).
+    Lan,
+    /// Traffic to this peer goes through the VPN hub.
+    Hub,
+}
+
 /// One peer of the Node's WireGuard device as the kernel runs it. A hub has one entry per Node; a peer has one entry
-/// per hub it holds (normally one).
+/// per hub it holds (normally one) plus one entry per configured Cluster LAN peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WireGuardPeerObservation {
@@ -36,6 +47,10 @@ pub struct WireGuardPeerObservation {
     /// Bytes sent to the peer since the peer was configured.
     #[serde(default)]
     pub tx_bytes: Option<u64>,
+    /// Chosen path for a Cluster LAN peer (`lan` when direct LAN is active, `hub` when traffic uses the hub);
+    /// omitted for non-LAN peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<WireGuardPeerPath>,
 }
 
 /// The Node's WireGuard tunnel, read from the kernel without changing it.
@@ -67,7 +82,13 @@ impl WireGuardObservation {
             self.peers.as_ref().map(|peers| {
                 peers
                     .iter()
-                    .map(|peer| (&peer.public_key, peer.last_handshake_at.is_some()))
+                    .map(|peer| {
+                        (
+                            &peer.public_key,
+                            peer.last_handshake_at.is_some(),
+                            peer.path,
+                        )
+                    })
                     .collect::<Vec<_>>()
             }),
         )
@@ -283,6 +304,10 @@ pub struct WireGuardPeerHealth {
     pub rx_bytes: Option<u64>,
     /// Bytes sent to the peer since the peer was configured.
     pub tx_bytes: Option<u64>,
+    /// Chosen path for a Cluster LAN peer (`lan` when direct LAN is active, `hub` when traffic uses the hub);
+    /// omitted for non-LAN peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<WireGuardPeerPath>,
 }
 
 /// The Node's WireGuard tunnel health as the Hub reads its latest report. An observation only: it never marks the
@@ -402,6 +427,7 @@ mod tests {
                 last_handshake_at: handshake.map(Into::into),
                 rx_bytes: Some(rx),
                 tx_bytes: Some(rx * 2),
+                path: None,
             }]),
             observed_at: Some("2026-12-18T00:00:00Z".into()),
         }
@@ -419,6 +445,9 @@ mod tests {
         assert_eq!(facts(&before), facts(&after));
         // A first handshake, a lost interface or another peer is a change.
         assert_ne!(facts(&wireguard(None, 0)), facts(&before));
+        let mut with_path = before.clone();
+        with_path.peers.as_mut().unwrap()[0].path = Some(WireGuardPeerPath::Lan);
+        assert_ne!(facts(&before), facts(&with_path));
         after.interface_state = Some(WireGuardInterfaceState::Down);
         after.peers = None;
         assert_ne!(facts(&before), facts(&after));

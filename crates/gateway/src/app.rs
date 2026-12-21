@@ -1711,9 +1711,10 @@ mod tests {
                 // A Gateway from before live Cluster Router LAN changes.
                 "DROP TABLE cluster_router_lan_changes",
                 "DELETE FROM migrations WHERE migration = '2026_12_21_090000_cluster_router_lan_changes'",
-                // A Gateway from before live Cluster LAN refreshes.
+                // A Gateway from before live Cluster LAN refreshes, and so before their applied upstreams.
                 "DROP TABLE cluster_lan_refreshes",
                 "DELETE FROM migrations WHERE migration = '2026_12_20_130000_cluster_lan_refreshes'",
+                "DELETE FROM migrations WHERE migration = '2026_12_21_150000_cluster_lan_refresh_upstream'",
                 // A Gateway from before the task archive purge of annotations.
                 "DROP TABLE annotation_purge_files",
                 "DROP TABLE archived_annotation_tasks",

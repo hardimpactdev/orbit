@@ -59,7 +59,8 @@ sequenceDiagram
     %%> What it does:
     %%> - saves the changes in one transaction
     %%> - a rename moves the node's records. Run `node:converge` to apply changed settings, except `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in Gateway at once without `node:converge`; lowering `task_slots` or setting `task_instances` to `false` only governs future admissions and never stops existing running Instances
-    %%> - a `lan_ip` change of a member of an active Router Cluster also records the member's unfinished Cluster refresh with its earlier LAN addresses
+    %%> - a `lan_ip` change of a member of an active Router Cluster also records the member's unfinished Cluster refresh with its earlier LAN addresses and the upstream the Router proxies its private Routes to before the change; an unfinished refresh keeps the upstream it recorded
+    %%> - while that refresh is unfinished, every live Router rebuild (Route publication, membership change, another member's refresh, the Router's own LAN change) proxies the member's private Routes to that recorded upstream, never to an address the Router has not reached yet
     %%> - a `lan_ip` change of the active Router records the Cluster's unfinished Router LAN change with the Router's earlier LAN addresses and the LAN address of the last acknowledged DNS answer, beside the address; the Router stays selected and active, so it is neither a Router change nor a `staging` or `activating` status
     %%> - so does a `wireguard_ip` change that moves the Router's upstream (a Route owner without a `lan_ip`), with no obsolete addresses: the Router admits the whole WireGuard network, and an unfinished refresh keeps its earlier LAN addresses and pending DNS
     %%> - a `wireguard_ip` change queues the VPN peer, private DNS and firewall refreshes; private DNS identifies the member by its new address, so its LAN overrides follow it. Orbit does not configure the tunnel on such a node: the operator sets the address there
@@ -144,12 +145,16 @@ sequenceDiagram
         %%> What it does:
         %%> - the Router reaches the member only once the hub accepted its new address; a hub that already holds this input is not sent again
       end
+      GW->>R: cluster.router_probe<br/>the member's new upstream · SNI · Fleet Root CA trust
+      %%> What it does:
+      %%> - runs after the transaction commits, still holding the Cluster, and before the Router's configuration changes; the agent connects straight to `<new LAN, else WireGuard>:<member caddy_https_port>` with each private Route's SNI, and the member must admit the Router's own addresses
+      %%> - a repeated request with the same `lan_ip` or `wireguard_ip` runs this refresh again while it is unfinished, without revoking the identity again
+      %%> Skipped:
+      %%> - when this request already probed the new `lan_ip` before saving it
       GW->>R: Stage the member's new upstream<br/>cluster.caddy_configure · router_sources keep old addresses
       %%> What it does:
-      %%> - runs after the transaction commits, still holding the Cluster; the Cluster stays active and other members' sites keep their upstreams
-      %%> - proxies the member's private Routes to `<new LAN, else WireGuard>:<member caddy_https_port>` and admits the new LAN address as a source beside every earlier one
-      %%> - a repeated request with the same `lan_ip` or `wireguard_ip` runs this refresh again while it is unfinished, without revoking the identity again
-      GW->>R: cluster.router_probe<br/>the member's upstream · SNI · Fleet Root CA trust
+      %%> - only after the probe passed; the Cluster stays active and other members' sites keep their upstreams
+      %%> - proxies the member's private Routes to the new upstream and admits the new LAN address as a source beside every earlier one; the refresh records the new upstream as the one the Router applied
       opt the member joined or left the LAN members
         GW->>V: Publish the Cluster's private DNS answer<br/>per-member LAN overrides
       end
@@ -157,7 +162,9 @@ sequenceDiagram
         R--xGW: route.probe_failed · vpn.apply_failed · unreachable
         GW--xC: 502 cluster.member_refresh_failed
         %%> Failure:
-        %%> - the `lan_ip` and `wireguard_ip` stay saved and the refresh stays recorded; the Router keeps admitting the earlier addresses, and after a hub failure keeps its previous upstream
+        %%> - the `lan_ip` and `wireguard_ip` stay saved and the refresh stays recorded; the Router keeps admitting the earlier addresses
+        %%> - after a hub or probe failure the Router is sent no configuration and keeps its previous upstream, and live Router rebuilds keep it until a retry's probe passes
+        %%> - for a WireGuard upstream the hub already replaced the peer's allowed IPs with the new address, so the previous upstream can stop answering anyway; keeping the old WireGuard address alive is out of scope
         %%> Retry:
         %%> - send the same request again
         %%> - a later activation or Router change applies every member's current address in full and ends the refresh; so does sending the `lan_ip` or `wireguard_ip` while the Cluster is not active

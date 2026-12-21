@@ -83,6 +83,8 @@ pub struct Context {
     /// Containers whose Conn Server Station restart was deferred due to active turns, swept
     /// lazily once idle.
     pub deferred_stations: std::sync::Arc<orbit_agent::conn_guest::DeferredStationSet>,
+    /// Wakes the event-driven WireGuard LAN peer controller after `node.wireguard_converge`.
+    pub lan_peers_trigger: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -400,6 +402,7 @@ pub(crate) mod tests {
             deferred_stations: std::sync::Arc::new(
                 orbit_agent::conn_guest::DeferredStationSet::default(),
             ),
+            lan_peers_trigger: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
 

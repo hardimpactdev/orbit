@@ -23,6 +23,16 @@ pub struct Stored {
     pub peers: Vec<StoredPeer>,
 }
 
+impl Stored {
+    /// Whether this file describes a hub interface rather than a peer interface.
+    ///
+    /// Both a hub and a Cluster-member peer carry `ListenPort`; a peer file always carries its hub peer with an
+    /// `Endpoint`, whereas a hub file has only inbound peers (no `Endpoint`).
+    pub fn is_hub(&self) -> bool {
+        self.listen_port.is_some() && self.peers.iter().all(|peer| peer.endpoint.is_none())
+    }
+}
+
 /// Keys older agents wrote, which the boot unit ignores: the hooks ran `wg` and `resolvectl`, which the agent now does
 /// itself from the key file and the DNS marker.
 const LEGACY: &[&str] = &[
@@ -164,6 +174,20 @@ mod tests {
         let stored = parse(&text).unwrap();
         assert_eq!(stored.listen_port, Some(51820));
         assert_eq!(stored.peers[0].endpoint, None);
+        assert!(stored.is_hub());
+    }
+
+    #[test]
+    fn peer_file_with_listen_port_is_not_a_hub() {
+        let text = format!(
+            "[Interface]\nAddress = 10.6.0.5/24\nListenPort = 51820\n\n[Peer]\nPublicKey = {HUB}\nEndpoint = vpn.example.net:51820\nAllowedIPs = 10.6.0.0/24\nPersistentKeepalive = 25\n"
+        );
+        let stored = parse(&text).unwrap();
+        assert_eq!(stored.listen_port, Some(51820));
+        assert!(!stored.is_hub());
+
+        let empty_hub = parse("[Interface]\nAddress = 10.6.0.1/24\nListenPort = 51820\n").unwrap();
+        assert!(empty_hub.is_hub());
     }
 
     #[test]

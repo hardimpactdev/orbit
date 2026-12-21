@@ -200,6 +200,12 @@ pub(super) fn render(facts: &Facts) -> String {
     }
     if let Some(candidate) = &facts.candidate {
         observations(&mut out, candidate, facts.check.as_ref());
+    } else if facts.task_check.is_some() {
+        out.push_str(
+            "- Run targeted checks for your changes and deliverables. When fixing a Project check or CI failure, \
+             reproduce and verify the failing steps locally. Do not run the full Project task_check yourself. \
+             Orbit automatically runs it once on your delivered commit at handoff as the authoritative check.\n",
+        );
     }
     out.push_str("- Boundaries: commit locally on the task branch and never push; Orbit publishes the branch. The task Instance holds no GitHub credentials and no Gateway API token.\n");
     if facts.runner.is_none() {

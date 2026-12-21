@@ -100,6 +100,10 @@ struct Plan {
     /// change of an active Router ([`Plan::load_live`]) keeps admitting them until that member's refresh succeeds; a
     /// full Router apply converges every member and leaves them out.
     obsolete: BTreeMap<String, Vec<String>>,
+    /// The upstreams the Router last applied for members whose refresh has not probed their new upstream yet, by
+    /// member ([`Plan::load_live`]). Live Router rebuilds keep proxying those members' sites there, so a new address
+    /// the Router cannot reach never replaces one it can. A full Router apply leaves them out.
+    applied: BTreeMap<String, String>,
     /// The Router's earlier LAN addresses while its own LAN change is unfinished ([`Plan::load_live`]): Route owners
     /// keep admitting them as `member_sources` until the cutover ends.
     router_obsolete: Vec<String>,
@@ -131,16 +135,22 @@ impl Plan {
             nodes,
             routes,
             obsolete: BTreeMap::new(),
+            applied: BTreeMap::new(),
             router_obsolete: Vec::new(),
             router_dns_lan: None,
         })
     }
 
     /// The Cluster as a live change of its active Router sees it: the Router keeps admitting the obsolete LAN
-    /// addresses of members whose refresh has not finished.
+    /// addresses of members whose refresh has not finished, and keeps their sites on the upstream it last applied.
     async fn load_live(id: i64) -> Result<Self, JobError> {
         let mut plan = Self::load(id).await?;
         plan.obsolete = clusters::obsolete_lan_sources(id)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .collect();
+        plan.applied = clusters::applied_lan_upstreams(id)
             .await
             .map_err(db_error)?
             .into_iter()
@@ -262,8 +272,18 @@ impl Plan {
         sources
     }
 
-    /// The Router's upstream for a member's sites, on the member's own HTTPS port: its LAN address, else its
-    /// WireGuard address. A Router without a LAN address reaches every member at its WireGuard address.
+    /// The upstream the Router proxies `owner`'s sites to: the one it last applied while the member's refresh has
+    /// not probed its new upstream yet, else [`Plan::upstream`].
+    fn proxied_upstream(&self, router: &Node, owner: &str) -> Result<String, JobError> {
+        match self.applied.get(owner) {
+            Some(applied) => Ok(applied.clone()),
+            None => self.upstream(router, owner),
+        }
+    }
+
+    /// The Router's upstream for a member's sites at its saved addresses, on the member's own HTTPS port: its LAN
+    /// address, else its WireGuard address. A Router without a LAN address reaches every member at its WireGuard
+    /// address.
     fn upstream(&self, router: &Node, owner: &str) -> Result<String, JobError> {
         let member = self.node(owner)?;
         let lan = member.lan_ip.as_deref().filter(|_| router.lan_ip.is_some());
@@ -313,7 +333,7 @@ impl Plan {
             .collect::<Vec<_>>();
         for (domain, owner) in &self.routes {
             if owner != &router.name {
-                let upstream = self.upstream(router, owner)?;
+                let upstream = self.proxied_upstream(router, owner)?;
                 proxies.push(Proxy {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
@@ -576,17 +596,37 @@ pub async fn probe_member_lan(
     Ok(probes.len())
 }
 
+/// The upstream the active Router proxies `member`'s sites to before a change of its addresses is saved, for
+/// [`clusters::record_lan_refresh`]: the one an unfinished refresh keeps, else the member's saved addresses. `None`
+/// when the member serves no private Route through the Router.
+pub async fn applied_upstream(id: i64, member: &str) -> Result<Option<String>, JobError> {
+    let plan = Plan::load_live(id).await?;
+    let Some(router) = plan.cluster.active_router() else {
+        return Ok(None);
+    };
+    if router == member || !plan.routes_on(member) {
+        return Ok(None);
+    }
+    Ok(plan.proxied_upstream(plan.node(router)?, member).ok())
+}
+
 /// Converges an active Router Cluster on a member's committed LAN or WireGuard address while the Cluster stays
 /// active. The caller holds the Cluster through [`RouteChanges`] and the member's record lists the change
 /// ([`clusters::record_lan_refresh`]).
 ///
 /// When the member's upstream is its WireGuard address (a Route owner without a LAN address), the VPN hub must first
-/// accept the peer at that address ([`vpn::accept_peers`]): the Router reaches the member through it. The Router then
-/// takes the new upstream and admits the new address as a source, still admitting every obsolete LAN address. When
-/// `pre_probed` is `None` (such as a retry or a WireGuard upstream change), the Router probes the member's sites over
-/// TLS first. Then the Cluster's private DNS answer is stored and published when the member joined or left its LAN
-/// members. Only then does the Router drop the member's obsolete addresses and the refresh end. The other members'
-/// sites keep their upstreams throughout. A failure leaves the change listed, so the same `node:update` retries it.
+/// accept the peer at that address ([`vpn::accept_peers`]): the Router reaches the member through it. Unless the
+/// caller already probed the new upstream before saving it (`pre_probed`), the Router then probes the member's sites
+/// there over TLS, before anything about the member changes in its configuration. Only a passed probe lets the
+/// Router take the new upstream and admit the new address as a source, still admitting every obsolete LAN address;
+/// the refresh records that upstream as applied. Then the Cluster's private DNS answer is stored and published when
+/// the member joined or left its LAN members. Only then does the Router drop the member's obsolete addresses and the
+/// refresh end. The other members' sites keep their upstreams throughout.
+///
+/// A failure leaves the change listed, so the same `node:update` retries it. A failed probe sends the Router nothing:
+/// it keeps proxying the member at its last applied upstream, and so does every live rebuild until a retry passes
+/// ([`Plan::load_live`]). For a WireGuard upstream, the hub has already moved the peer to its new address, so the old
+/// upstream may stop answering anyway.
 pub async fn refresh_member(
     state: &AppState,
     id: i64,
@@ -619,8 +659,8 @@ pub async fn refresh_member(
         } else {
             Value::Null
         };
-        let (staged, _) = plan.router_config(&router)?;
-        configure(state, id, &router_name, Some(staged)).await?;
+        // The Router must reach the new upstream before it proxies there: a failed probe leaves its configuration as
+        // it was.
         let probed = match pre_probed {
             Some(count) => count,
             None => {
@@ -631,6 +671,16 @@ pub async fn refresh_member(
                 probes.len()
             }
         };
+        plan.applied.remove(member);
+        let (staged, _) = plan.router_config(&router)?;
+        configure(state, id, &router_name, Some(staged)).await?;
+        let applied = plan
+            .routes_on(member)
+            .then(|| plan.upstream(&router, member))
+            .transpose()?;
+        clusters::applied_lan_refresh_upstream(member, applied.as_deref())
+            .await
+            .map_err(db_error)?;
         let answer = plan.uses_dns().then(|| plan.dns(&router)).transpose()?;
         let dns = match answer {
             Some(answer)
@@ -1932,6 +1982,7 @@ mod tests {
                 .map(|(domain, owner)| ((*domain).into(), (*owner).into()))
                 .collect(),
             obsolete: BTreeMap::new(),
+            applied: BTreeMap::new(),
             router_obsolete: Vec::new(),
             router_dns_lan: None,
         }

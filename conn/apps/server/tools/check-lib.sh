@@ -2,7 +2,9 @@
 # summary. Source it after setting `group`; it changes to apps/server.
 # CHECK_SUMMARY=<file> also writes one line per check (`ok <name>`, `FAIL <name>`,
 # `skip <name>`) to that file.
-# CONN_CHECK_TIMINGS_FILE=<file> also writes JSON lines with label, result and elapsed seconds.
+# CONN_CHECK_TIMINGS_FILE=<file> also writes JSON lines with label, result and elapsed seconds; a failed check
+# also has "failure": "check", or "setup" when its exit says the environment failed, not the code (setup_exit).
+# `finish` returns 0 when every check passed, 1 when a check failed and 2 when only setup failed.
 # The way out of the sealed cargo runner (tools/cargo-runner.mjs) is for hand runs only.
 if [ -n "${CONN_UNSEALED:-}" ]; then
   echo "${0##*/}: CONN_UNSEALED is set; checks never run unsealed. Unset it." >&2
@@ -63,6 +65,7 @@ cargo() {
 
 passed=()
 failed=()
+setup_failed=()
 skipped_tools=()
 summary="${CHECK_SUMMARY:-$scratch/summary}"
 : >"$summary"
@@ -86,7 +89,18 @@ record_timing() {
     esac
     label+="$char"
   done
-  printf '{"label":"%s","result":"%s","seconds":%s}\n' "$label" "$2" "$3" >>"$timings" || timings=""
+  if [ -n "${4:-}" ]; then
+    printf '{"label":"%s","result":"%s","seconds":%s,"failure":"%s"}\n' "$label" "$2" "$3" "$4" >>"$timings" || timings=""
+  else
+    printf '{"label":"%s","result":"%s","seconds":%s}\n' "$label" "$2" "$3" >>"$timings" || timings=""
+  fi
+}
+
+# setup_exit <status>: the check's environment failed, not its code. 124: it timed out; 126 and 127: a command could
+# not execute or was not found; 129, 130, 137 and 143: SIGHUP, SIGINT, SIGKILL or SIGTERM ended it from outside.
+# A crash (134 SIGABRT, 139 SIGSEGV, ...) stays a check failure.
+setup_exit() {
+  case "$1" in 124 | 126 | 127 | 129 | 130 | 137 | 143) return 0 ;; *) return 1 ;; esac
 }
 
 # run <group> <limit in s> <name> <command...>: runs when `group` is all, that group, or the
@@ -108,14 +122,22 @@ run() {
     printf '<== ok    %s (%ss)\n' "$name" "$elapsed"
     record_timing "$name" passed "$elapsed"
   else
-    failed+=("$name")
+    local failure=check
+    if setup_exit "$status"; then
+      failure=setup
+      setup_failed+=("$name")
+    else
+      failed+=("$name")
+    fi
     printf 'FAIL %s\n' "$name" >>"$summary"
     if [ "$status" -eq 124 ]; then
       printf '<== TIMEOUT %s (%ss, limit %ss)\n' "$name" "$elapsed" "$limit"
+    elif [ "$failure" = setup ]; then
+      printf '<== FAIL  %s (%ss, exit %s: setup)\n' "$name" "$elapsed" "$status"
     else
       printf '<== FAIL  %s (%ss)\n' "$name" "$elapsed"
     fi
-    record_timing "$name" failed "$elapsed"
+    record_timing "$name" failed "$elapsed" "$failure"
   fi
 }
 
@@ -132,7 +154,7 @@ has_sdk_host() {
 }
 
 # The canary goes last: it reads what every check above left. Then the summary; the exit
-# status says whether every check passed.
+# status is 1 when a check failed (a check failure wins), 2 when only setup failed and 0 when every check passed.
 finish() {
   touch "$canary/stop"
   wait "$canary_watch"
@@ -145,8 +167,11 @@ finish() {
   printf '\n== Summary\n'
   printf 'passed  %d\n' "${#passed[@]}"
   for name in "${failed[@]+"${failed[@]}"}"; do printf 'FAILED  %s\n' "$name"; done
+  for name in "${setup_failed[@]+"${setup_failed[@]}"}"; do printf 'FAILED  %s (setup)\n' "$name"; done
   for name in "${skipped_tools[@]+"${skipped_tools[@]}"}"; do
     printf 'skipped %s (see the reason above)\n' "$name"
   done
-  [ "${#failed[@]}" -eq 0 ]
+  [ "${#failed[@]}" -eq 0 ] || return 1
+  [ "${#setup_failed[@]}" -eq 0 ] || return 2
+  return 0
 }
