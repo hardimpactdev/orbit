@@ -452,6 +452,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),
         refresh_vpn: Some(|state| Box::pin(crate::vpn::refresh(state))),
+        refresh_vpn_peers: Some(|state| Box::pin(crate::vpn::refresh_peers(state))),
         settle_release: Some(|op, outcome| {
             Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))
         }),

@@ -178,9 +178,9 @@ async fn cluster_dns_direct_replaces_the_router_answer_and_restore_rolls_it_back
     let sent = s.bus.agent().unwrap().runs();
     let dns = &sent.last().unwrap().params["dns"];
     assert_eq!(dns["records"]["shop.example.com"], "10.44.0.5");
-    assert_eq!(
-        dns["overrides"]["router"]["shop.example.com"],
-        "192.168.6.5"
+    assert!(
+        dns["overrides"].as_object().is_none_or(|o| o.is_empty()),
+        "{dns}"
     );
     assert!(store::cluster_answers().await.unwrap().is_empty());
 
@@ -257,12 +257,8 @@ fn cluster_direct_answers_name_each_owner_and_override_imports() {
     let z = zone::build(&facts);
     assert_eq!(z.records["shop.example.com"].to_string(), "10.44.0.5");
     assert_eq!(z.suffixes["apps.example.com"].to_string(), "10.44.0.7");
-    assert_eq!(
-        z.overrides["router"]["shop.example.com"].to_string(),
-        "192.168.6.5"
-    );
-    // A wildcard owner without a LAN address gives LAN members its WireGuard answer.
-    assert!(!z.overrides["router"].contains_key("apps.example.com"));
+    // Cluster members get the owner's WireGuard address (10.44.x), not a LAN override.
+    assert!(z.overrides.is_empty(), "{:?}", z.overrides);
 }
 
 #[laravel::test(app = agent)]
@@ -380,11 +376,15 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
     .await
     .unwrap();
 
+    // Report nick on its LAN so presence gating includes nick in Linux members' lan_peers.
+    s.node_states
+        .record(macos_state("nick", &["192.168.6.50"]), Utc::now());
+
     let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
     let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
     assert_eq!(op["status"], "succeeded", "{op}");
 
-    // vpn:show exposes reciprocal lan_peers including the macOS member.
+    // vpn:show exposes reciprocal lan_peers including the present macOS member.
     let view = super::view(&s).await.unwrap();
     assert_eq!(
         view["lan_peers"]["shark"],
@@ -425,7 +425,7 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
 
     assert!(
         runs.iter().all(|r| r.node != "nick"),
-        "Hub must not push config to macOS members"
+        "Hub must not push config to agentless macOS members"
     );
 
     // Verify firewall.cluster_lan rules sent to shark: UDP 51820 from beast + nick, TCP 8480 & 8443 from Router beast.
@@ -490,8 +490,9 @@ fn cluster_lan_key(node: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let byte = match node {
         "vpn" => 1u8,
-        "a" => 10u8,
-        "b" => 11u8,
+        "a" | "beast" => 10u8,
+        "b" | "shark" => 11u8,
+        "nick" => 20u8,
         _ => 99u8,
     };
     STANDARD.encode([byte; 32])
@@ -709,4 +710,351 @@ async fn failed_cluster_lan_firewall_order_retries_on_unchanged_refresh(app: App
             .iter()
             .any(|r| r.kind == action::FIREWALL_CLUSTER_LAN)
     );
+}
+
+fn macos_state(node: &str, lan_addresses: &[&str]) -> orbit_proto::state::NodeState {
+    let mut state: orbit_proto::state::NodeState = serde_json::from_value(json!({
+        "node": node,
+        "observed_at": Utc::now().to_rfc3339(),
+        "roles": {},
+        "tools": {},
+        "settings": "",
+    }))
+    .unwrap();
+    state.lan_addresses = lan_addresses.iter().map(|ip| ip.parse().unwrap()).collect();
+    state
+}
+
+static FAIL_MACOS_LAN_PEERS_ON: std::sync::Mutex<Option<&'static str>> =
+    std::sync::Mutex::new(None);
+
+fn macos_lan_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new_with_node(|node, kind, params| match kind {
+            action::VPN_CONVERGE => Ok(json!({
+                "wireguard": {"public_key": cluster_lan_key("vpn")},
+                "dns": {"digest": crate::vpn::zone::expected_digest(kind, params).unwrap_or_default()}
+            })),
+            action::NODE_WIREGUARD_CONVERGE => Ok(json!({
+                "public_key": cluster_lan_key(node),
+                "key_created": false
+            })),
+            action::FIREWALL_CLUSTER_LAN => Ok(json!({"changed": true})),
+            action::NODE_WIREGUARD_LAN_PEERS => {
+                let mut fail = FAIL_MACOS_LAN_PEERS_ON.lock().unwrap();
+                if *fail == Some(node) {
+                    fail.take();
+                    return Err(orbit_proto::ActionError::coded(
+                        "action.unknown",
+                        "unknown action: node.wireguard_lan_peers",
+                    ));
+                }
+                Ok(json!({"changed": true}))
+            }
+            _ => Ok(json!({})),
+        });
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+async fn wait_for_vpn_converge_settled() {
+    for _ in 0..200 {
+        let busy = db::sql(
+            "SELECT 1 FROM operations WHERE kind = 'vpn.converge' AND status IN ('queued', 'running') LIMIT 1",
+        )
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap();
+        if busy.is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("queued vpn.converge did not settle");
+}
+
+async fn seed_linux_and_macos_lan_cluster(s: &crate::api::tests::TestState) -> i64 {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let key = |b: u8| STANDARD.encode([b; 32]);
+    let agent = s.bus.agent().unwrap();
+
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    node("beast", "10.44.0.10", Some("app-dev")).await;
+    node("shark", "10.44.0.11", Some("app-dev")).await;
+    // Managed online macOS cluster member (`agent = true`).
+    node("nick", "10.44.0.20", None).await;
+    db::node_settings::set_platform("nick", "macos")
+        .await
+        .unwrap();
+
+    for (name, byte, lan) in [
+        ("beast", 10u8, "192.168.6.20"),
+        ("shark", 11u8, "192.168.6.40"),
+        ("nick", 20u8, "192.168.6.50"),
+    ] {
+        db::node_settings::set_wireguard_key(name, &key(byte))
+            .await
+            .unwrap();
+        db::node_settings::set_lan_ip(name, Some(lan.parse().unwrap()))
+            .await
+            .unwrap();
+    }
+    for name in ["vpn", "beast", "shark", "nick"] {
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+    }
+    store::set_settings(
+        &store::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: Some("vpn.example.net:51820".into()),
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let cluster_id = clusters::insert(
+        &clusters::Fields {
+            name: "Dev".into(),
+            tld: Some("test".into()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    for member in ["beast", "shark", "nick"] {
+        clusters::add_member(cluster_id, member, Utc::now())
+            .await
+            .unwrap();
+    }
+    cluster_id
+}
+
+#[laravel::test(app = macos_lan_agent)]
+async fn macos_member_receives_lan_peers_and_listen_port_without_touching_hub_peer(
+    app: Application,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
+    let key = |b: u8| STANDARD.encode([b; 32]);
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let cluster_id = seed_linux_and_macos_lan_cluster(&s).await;
+
+    let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
+    let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let runs = agent.runs();
+    // macOS member never receives node.wireguard_converge (its hand-imported config owns the hub peer).
+    assert!(
+        !runs
+            .iter()
+            .any(|r| r.node == "nick" && r.kind == action::NODE_WIREGUARD_CONVERGE),
+        "Hub must not send node.wireguard_converge to macOS member"
+    );
+    // macOS member receives node.wireguard_lan_peers carrying only listen_port and lan_peers.
+    let nick_lan = runs
+        .iter()
+        .rfind(|r| r.node == "nick" && r.kind == action::NODE_WIREGUARD_LAN_PEERS)
+        .expect("nick received node.wireguard_lan_peers");
+    assert_eq!(
+        nick_lan.params,
+        json!({
+            "listen_port": 51820,
+            "lan_peers": [
+                {
+                    "name": "beast",
+                    "public_key": key(10),
+                    "endpoint": "192.168.6.20:51820",
+                    "allowed_ips": "10.44.0.10/32"
+                },
+                {
+                    "name": "shark",
+                    "public_key": key(11),
+                    "endpoint": "192.168.6.40:51820",
+                    "allowed_ips": "10.44.0.11/32"
+                }
+            ]
+        })
+    );
+    assert!(nick_lan.params.get("hub").is_none());
+    assert!(nick_lan.params.get("address").is_none());
+    assert!(nick_lan.params.get("dns").is_none());
+
+    // Removing nick from the Cluster pushes an empty lan_peers list without listen_port.
+    clusters::remove_member(cluster_id, "nick", Utc::now())
+        .await
+        .unwrap();
+    let before = agent.runs().len();
+    super::publish(&s, super::Push::Changed).await.unwrap();
+    let after_leave = agent.runs();
+    let nick_cleared = after_leave[before..]
+        .iter()
+        .find(|r| r.node == "nick" && r.kind == action::NODE_WIREGUARD_LAN_PEERS)
+        .expect("nick received empty node.wireguard_lan_peers after leaving Cluster");
+    assert_eq!(nick_cleared.params, json!({"lan_peers": []}));
+}
+
+#[laravel::test(app = macos_lan_agent)]
+async fn old_macos_agent_answering_action_unknown_is_retried_on_next_refresh(app: Application) {
+    let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let _cluster_id = seed_linux_and_macos_lan_cluster(&s).await;
+
+    // First converge: old macOS agent rejects node.wireguard_lan_peers with action.unknown.
+    *FAIL_MACOS_LAN_PEERS_ON.lock().unwrap() = Some("nick");
+    let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
+    let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(
+        op["result"]["macos_lan_peers"]["nick"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("node.wireguard_lan_peers")),
+        "{op}"
+    );
+    assert_eq!(
+        store::settings().await.unwrap().unwrap().peer_policy,
+        None,
+        "action.unknown on macOS must not advance peer_policy so refresh retries"
+    );
+
+    // Next unchanged refresh against an upgraded agent retries and stores peer_policy.
+    let before = agent.runs().len();
+    super::publish(&s, super::Push::Changed).await.unwrap();
+    let after_retry = agent.runs();
+    let retry = after_retry[before..]
+        .iter()
+        .find(|r| r.node == "nick" && r.kind == action::NODE_WIREGUARD_LAN_PEERS)
+        .expect("unchanged refresh must retry failed node.wireguard_lan_peers");
+    assert_eq!(retry.params["listen_port"], 51820);
+    assert_eq!(retry.params["lan_peers"].as_array().unwrap().len(), 2);
+    assert!(
+        store::settings()
+            .await
+            .unwrap()
+            .unwrap()
+            .peer_policy
+            .is_some()
+    );
+
+    // Once acknowledged, another unchanged refresh skips.
+    let before = agent.runs().len();
+    super::publish(&s, super::Push::Changed).await.unwrap();
+    assert!(
+        !agent.runs()[before..]
+            .iter()
+            .any(|r| r.kind == action::NODE_WIREGUARD_LAN_PEERS)
+    );
+}
+
+#[laravel::test(app = macos_lan_agent)]
+async fn macos_lan_presence_gates_linux_lan_peers_and_pushes_on_state_events(app: Application) {
+    let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let _cluster_id = seed_linux_and_macos_lan_cluster(&s).await;
+
+    // 1. Before nick reports lan_addresses, nick is excluded from Linux members' lan_peers.
+    let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
+    let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let view = super::view(&s).await.unwrap();
+    let shark_peers = view["lan_peers"]["shark"].as_array().unwrap();
+    assert_eq!(shark_peers.len(), 1, "{view}");
+    assert_eq!(shark_peers[0]["name"], "beast");
+    let shark_wg = agent
+        .runs()
+        .into_iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("shark converged");
+    assert_eq!(shark_wg.params["lan_peers"].as_array().unwrap().len(), 1);
+    assert_eq!(shark_wg.params["lan_peers"][0]["name"], "beast");
+
+    // 2. Reporting an off-LAN address (e.g. hotspot) keeps nick excluded and pushes nothing.
+    let before = agent.runs().len();
+    crate::presence::test_report(&s, macos_state("nick", &["172.20.10.2"]), Utc::now())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    wait_for_vpn_converge_settled().await;
+    assert!(
+        agent.runs()[before..].is_empty(),
+        "off-LAN address must not trigger a peer push"
+    );
+
+    // 3. Reporting nick's home lan_ip triggers an event-driven refresh that adds nick to Linux peers.
+    let before = agent.runs().len();
+    crate::presence::test_report(&s, macos_state("nick", &["192.168.6.50"]), Utc::now())
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if agent.runs()[before..]
+            .iter()
+            .any(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    wait_for_vpn_converge_settled().await;
+    let runs_after_home = agent.runs();
+    let shark_with_nick = runs_after_home[before..]
+        .iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("shark received updated lan_peers when nick reported its lan_ip");
+    let names: Vec<&str> = shark_with_nick.params["lan_peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["beast", "nick"]);
+
+    // 4. Leaving home (lan_addresses no longer includes lan_ip) pushes removal of nick from Linux peers.
+    let before = agent.runs().len();
+    crate::presence::test_report(&s, macos_state("nick", &["172.20.10.2"]), Utc::now())
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if agent.runs()[before..]
+            .iter()
+            .any(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    wait_for_vpn_converge_settled().await;
+    let runs_after_away = agent.runs();
+    let shark_without_nick = runs_after_away[before..]
+        .iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("shark received updated lan_peers when nick left its LAN");
+    let names: Vec<&str> = shark_without_nick.params["lan_peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["beast"]);
 }

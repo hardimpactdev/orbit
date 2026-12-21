@@ -1842,6 +1842,7 @@ mod tests {
                 dns_resolution: None,
                 instance_power: Default::default(),
                 vm_templates: Vec::new(),
+                lan_addresses: Vec::new(),
                 agent: None,
                 boot_id: None,
                 seq: 0,

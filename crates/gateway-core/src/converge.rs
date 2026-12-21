@@ -12,6 +12,7 @@
 //! `dev/converge-contract.md`.
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::Ipv4Addr;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
@@ -216,6 +217,19 @@ impl NodeStates {
             .get(node)
             .filter(|(_, at)| is_fresh(*at, now))
             .map(|(state, _)| state.as_ref().clone())
+    }
+
+    /// Whether `node`'s latest state bucket report lists `lan_ip` among its current LAN IPv4 addresses.
+    ///
+    /// Reads the latest KV bucket report regardless of age (converge receipts never overwrite it),
+    /// matching event-driven node state reporting.
+    #[must_use]
+    pub fn has_lan_address(&self, node: &str, lan_ip: Ipv4Addr) -> bool {
+        self.reported
+            .read()
+            .expect("node state read lock is not poisoned")
+            .get(node)
+            .is_some_and(|(state, _)| state.lan_addresses.contains(&lan_ip))
     }
 
     /// The node's state when it arrived less than [`STATE_FRESH_SECS`] before `now`.
@@ -1363,6 +1377,7 @@ mod tests {
             dns_resolution: None,
             instance_power: Default::default(),
             vm_templates: Vec::new(),
+            lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
             seq: 0,

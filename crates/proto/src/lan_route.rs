@@ -9,6 +9,33 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+/// One direct Cluster LAN WireGuard peer delivered to a Cluster member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanPeer {
+    /// Peer node name.
+    pub name: String,
+    /// Peer WireGuard public key (standard base64).
+    pub public_key: String,
+    /// Peer LAN UDP endpoint (`<lan_ip>:<listen_port>`).
+    pub endpoint: String,
+    /// Peer WireGuard host route (`<wireguard_ip>/32`).
+    pub allowed_ips: String,
+}
+
+/// Input parameters for [`crate::action::NODE_WIREGUARD_LAN_PEERS`], carrying only the Cluster LAN
+/// WireGuard peer set and optional listen port so macOS members keep their hand-imported hub peer
+/// untouched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardLanPeers {
+    /// Fixed WireGuard UDP listen port for Cluster members with a recorded `lan_ip`, omitted when
+    /// the node is not in a Cluster or has no `lan_ip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    /// Present same-Cluster peers reachable over the LAN; empty clears any previous LAN peers.
+    #[serde(default)]
+    pub lan_peers: Vec<LanPeer>,
+}
+
 /// The host route chosen by the OS routing table to reach a Cluster LAN peer's UDP endpoint
 /// (`RTM_GETROUTE` / `ip route get <lan_ip>` on Linux, routing-table lookup on macOS).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

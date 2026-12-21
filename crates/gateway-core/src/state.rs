@@ -588,6 +588,7 @@ pub struct Hooks {
     pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
     pub refresh_vpn: Option<RefreshVpn>,
+    pub refresh_vpn_peers: Option<RefreshVpn>,
     pub settle_release: Option<SettleRelease>,
     pub apply_websocket: Option<fn(AppState, String) -> operations::Job>,
     pub rebind_bridge: Option<RebindBridge>,

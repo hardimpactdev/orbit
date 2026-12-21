@@ -903,6 +903,7 @@ async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Applic
         }),
         instance_power: BTreeMap::new(),
         vm_templates: Vec::new(),
+        lan_addresses: Vec::new(),
         agent: None,
         boot_id: None,
         seq: 1,

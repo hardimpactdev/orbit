@@ -23,6 +23,7 @@ use chrono::Utc;
 use futures::future::join_all;
 use orbit_proto::action;
 use orbit_proto::firewall::{ClusterLanAllow, ClusterLanProtocol, ClusterLanRules};
+use orbit_proto::lan_route::{LanPeer, WireGuardLanPeers};
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::state::wireguard_peer_input_digest;
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     AppState,
+    converge::NodeStates,
     db::{self, Operation, vpn as store},
     locks::{Claim, Key, ResourceKind},
     operations::{self, JobError, JobResult, db_err},
@@ -107,14 +109,6 @@ struct HubInput {
     /// Only for a hub that is the `dns` holder and has not reported `dns.converge`: the older agent's DNS path.
     #[serde(skip_serializing_if = "Option::is_none")]
     dns: Option<zone::Zone>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct LanPeer {
-    name: String,
-    public_key: String,
-    endpoint: String,
-    allowed_ips: String,
 }
 
 #[derive(Serialize)]
@@ -291,6 +285,7 @@ async fn desired(
     settings: &store::Settings,
     hub_name: Option<&str>,
     serving: Option<zone::Serving>,
+    node_states: Option<&NodeStates>,
 ) -> db::Result<Desired> {
     let ZoneSnapshot {
         zone: dns,
@@ -321,7 +316,14 @@ async fn desired(
         .ok()
         .map(|hub| hub.subnet);
     let lan_listen_nodes = cluster_lan_listen_nodes(&nodes, &clusters, hub_name);
-    let lan_peers = cluster_lan_peers(&nodes, &clusters, hub_name, subnet, settings.listen_port);
+    let lan_peers = cluster_lan_peers(
+        &nodes,
+        &clusters,
+        hub_name,
+        subnet,
+        settings.listen_port,
+        node_states,
+    );
     let cluster_lan_allows = cluster_lan_allows(&nodes, &clusters, settings.listen_port);
     let peers = imported_peers
         .into_iter()
@@ -372,20 +374,25 @@ fn cluster_lan_listen_nodes(
     out
 }
 
-/// Reciprocal WireGuard LAN peers for every same-Cluster pair where both members have a valid private `lan_ip`, a
-/// WireGuard IP inside `subnet`, and a recorded public key (including macOS members). Excludes the VPN hub itself,
-/// which is already configured through `hub`.
+/// WireGuard LAN peers for every same-Cluster member with a valid private `lan_ip`, a WireGuard IP
+/// inside `subnet`, and a recorded public key. Excludes the VPN hub itself, which is already
+/// configured through `hub`.
+///
+/// Presence gating: a member appears in **other** members' `lan_peers` only while it is on its
+/// LAN — always for Linux members, and for macOS (non-Linux) members only while their latest
+/// reported `NodeState.lan_addresses` includes their recorded `lan_ip`.
 fn cluster_lan_peers(
     nodes: &[db::Node],
     clusters: &[db::clusters::Cluster],
     hub_name: Option<&str>,
     subnet: Option<ipnet::Ipv4Net>,
     listen_port: u16,
+    node_states: Option<&NodeStates>,
 ) -> BTreeMap<String, Vec<LanPeer>> {
     let by_name: BTreeMap<&str, &db::Node> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
     let mut out = BTreeMap::new();
     for cluster in clusters {
-        let mut eligible: Vec<(&str, Ipv4Addr, Ipv4Addr, &str)> = cluster
+        let mut eligible: Vec<(&str, Ipv4Addr, Ipv4Addr, &str, bool)> = cluster
             .nodes
             .iter()
             .filter_map(|name| {
@@ -399,25 +406,29 @@ fn cluster_lan_peers(
                     return None;
                 }
                 let key = node.wireguard_public_key.as_deref()?;
-                Some((node.name.as_str(), lan, wg, key))
+                let present_on_lan = node.platform == "linux"
+                    || node_states.is_some_and(|states| states.has_lan_address(&node.name, lan));
+                Some((node.name.as_str(), lan, wg, key, present_on_lan))
             })
             .collect();
-        eligible.sort_unstable_by_key(|(name, _, _, _)| *name);
+        eligible.sort_unstable_by_key(|(name, _, _, _, _)| *name);
         if eligible.len() < 2 {
             continue;
         }
-        for &(name, _, _, _) in &eligible {
+        for &(name, _, _, _, _) in &eligible {
             let peers: Vec<LanPeer> = eligible
                 .iter()
-                .filter(|&&(other, _, _, _)| other != name)
-                .map(|&(other, lan, wg, key)| LanPeer {
+                .filter(|&&(other, _, _, _, other_present)| other != name && other_present)
+                .map(|&(other, lan, wg, key, _)| LanPeer {
                     name: other.to_owned(),
                     public_key: key.to_owned(),
                     endpoint: format!("{lan}:{listen_port}"),
                     allowed_ips: format!("{wg}/32"),
                 })
                 .collect();
-            out.insert(name.to_owned(), peers);
+            if !peers.is_empty() {
+                out.insert(name.to_owned(), peers);
+            }
         }
     }
     out
@@ -553,7 +564,11 @@ fn peer_policy_with_domains(
     })
 }
 
-async fn peer_input(hub: &Hub, node: &db::Node) -> Result<Option<Value>, JobError> {
+async fn peer_input(
+    hub: &Hub,
+    node: &db::Node,
+    node_states: Option<&NodeStates>,
+) -> Result<Option<Value>, JobError> {
     let Some(address) = node
         .wireguard_ip
         .as_deref()
@@ -568,7 +583,7 @@ async fn peer_input(hub: &Hub, node: &db::Node) -> Result<Option<Value>, JobErro
         ));
     }
     let owner = dns_owner().await?;
-    let desired = desired(&hub.settings, Some(&hub.node.name), None)
+    let desired = desired(&hub.settings, Some(&hub.node.name), None, node_states)
         .await
         .map_err(db_err)?;
     let mut policy = peer_policy_with_domains(hub, &owner, desired.domains)?;
@@ -646,7 +661,7 @@ pub async fn bootstrap_peer_input(node: &str) -> Result<Option<Value>, JobError>
     {
         return Ok(None);
     }
-    let input = peer_input(&hub, &node).await?.ok_or_else(|| {
+    let input = peer_input(&hub, &node, None).await?.ok_or_else(|| {
         JobError::coded(
             "vpn.peer_address_invalid",
             "The Node needs an IPv4 address in the VPN peer network.",
@@ -695,7 +710,7 @@ pub async fn view(state: &AppState) -> db::Result<serde_json::Value> {
             .as_ref()
             .map(|h| h.node.name.as_str())
             .or(settings.hub_node.as_deref());
-        let desired = desired(&settings, name, serving).await?;
+        let desired = desired(&settings, name, serving, Some(&state.node_states)).await?;
         Ok(json!({
             "address": settings.address,
             "listen_port": settings.listen_port,
@@ -758,7 +773,13 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
         if push == Push::Changed && hub.settings.converged_at.is_none() {
             return Ok(None);
         }
-        let desired = desired(&hub.settings, Some(&hub.node.name), serving(state)).await?;
+        let desired = desired(
+            &hub.settings,
+            Some(&hub.node.name),
+            serving(state),
+            Some(&state.node_states),
+        )
+        .await?;
         Ok(Some((hub, desired)))
     })
     .await
@@ -1183,23 +1204,38 @@ pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> 
         return publish(state, Push::Repair).await;
     }
     let mut out = converge_peer(state, node, mode).await?;
-    let desired = desired(&hub.settings, Some(&hub.node.name), None)
-        .await
-        .map_err(db_err)?;
+    let desired = desired(
+        &hub.settings,
+        Some(&hub.node.name),
+        None,
+        Some(&state.node_states),
+    )
+    .await
+    .map_err(db_err)?;
     if let Some(record) = db::get_node(node).await.map_err(db_err)?
         && record.agent
-        && record.platform == "linux"
         && state.presence.is_online(node)
         && !db::node_removal::claimed(node).await.map_err(db_err)?
     {
-        let allows = desired
-            .cluster_lan_allows
-            .get(node)
-            .cloned()
-            .unwrap_or_default();
-        out["cluster_lan_firewall"] = send_cluster_lan_firewall(state, node, &allows)
-            .await
-            .unwrap_or_else(|e| json!({"error": e.message()}));
+        if record.platform == "linux" {
+            let allows = desired
+                .cluster_lan_allows
+                .get(node)
+                .cloned()
+                .unwrap_or_default();
+            out["cluster_lan_firewall"] = send_cluster_lan_firewall(state, node, &allows)
+                .await
+                .unwrap_or_else(|e| json!({"error": e.message()}));
+        } else if record.platform == "macos" && record.wireguard_ip.is_some() {
+            let listen_port = desired
+                .lan_listen_nodes
+                .contains(node)
+                .then_some(hub.settings.listen_port);
+            let lan_peers = desired.lan_peers.get(node).cloned().unwrap_or_default();
+            out["macos_lan_peers"] = send_macos_lan_peers(state, node, listen_port, &lan_peers)
+                .await
+                .unwrap_or_else(|e| json!({"error": e.message()}));
+        }
     }
     if out.get("skipped").is_none() {
         out["hub_update"] = publish(state, Push::Changed).await?;
@@ -1226,6 +1262,30 @@ async fn send_cluster_lan_firewall(
         state,
         node,
         action::FIREWALL_CLUSTER_LAN,
+        &step[..32],
+        input,
+    )
+    .await
+}
+
+async fn send_macos_lan_peers(
+    state: &AppState,
+    node: &str,
+    listen_port: Option<u16>,
+    lan_peers: &[LanPeer],
+) -> JobResult {
+    let input = params(WireGuardLanPeers {
+        listen_port,
+        lan_peers: lan_peers.to_vec(),
+    })?;
+    let step = format!(
+        "{:x}",
+        Sha256::digest(format!("{node}/lan-peers/{}", digest(&input)?))
+    );
+    operations::send_step(
+        state,
+        node,
+        action::NODE_WIREGUARD_LAN_PEERS,
         &step[..32],
         input,
     )
@@ -1309,7 +1369,7 @@ async fn converge_peer_inner(
     {
         return Ok((json!({"skipped": "vpn.peer_unmanaged"}), false));
     }
-    let Some(input) = peer_input(&hub, &n).await? else {
+    let Some(input) = peer_input(&hub, &n, Some(&state.node_states)).await? else {
         return Ok((json!({"skipped": "vpn.peer_address_missing"}), false));
     };
     let input_digest = wireguard_peer_input_digest(&input).map_err(|_| {
@@ -1393,9 +1453,14 @@ async fn publish_peer_policy(
     if push == Push::Changed && hub.settings.converged_at.is_none() {
         return Ok(json!({"skipped": "vpn.inactive"}));
     }
-    let desired = desired(&hub.settings, Some(&hub.node.name), None)
-        .await
-        .map_err(db_err)?;
+    let desired = desired(
+        &hub.settings,
+        Some(&hub.node.name),
+        None,
+        Some(&state.node_states),
+    )
+    .await
+    .map_err(db_err)?;
     let shared_policy = peer_policy_with_domains(&hub, &dns_owner().await?, desired.domains)?;
     let policy = digest(&json!({
         "policy": params(&shared_policy)?,
@@ -1472,7 +1537,47 @@ async fn publish_peer_policy(
                 .collect(),
         );
     }
-    if results.iter().all(Result::is_ok) && firewall_ok {
+    let macos_targets: Vec<(&str, Option<u16>, Vec<LanPeer>)> = nodes
+        .iter()
+        .filter(|n| {
+            n.agent
+                && n.platform == "macos"
+                && !state.is_serving_node(&n.name)
+                && state.presence.is_online(&n.name)
+                && hub.node.name != n.name
+                && n.wireguard_ip.is_some()
+                && !removing.contains(&n.name)
+        })
+        .map(|n| {
+            let listen_port = desired
+                .lan_listen_nodes
+                .contains(&n.name)
+                .then_some(hub.settings.listen_port);
+            let lan_peers = desired.lan_peers.get(&n.name).cloned().unwrap_or_default();
+            (n.name.as_str(), listen_port, lan_peers)
+        })
+        .collect();
+    let mut macos_lan_peers_ok = true;
+    if !macos_targets.is_empty() {
+        let macos_results = join_all(macos_targets.iter().map(|(node, listen_port, lan_peers)| {
+            send_macos_lan_peers(state, node, *listen_port, lan_peers)
+        }))
+        .await;
+        macos_lan_peers_ok = macos_results.iter().all(Result::is_ok);
+        out["macos_lan_peers"] = serde_json::Value::Object(
+            macos_targets
+                .into_iter()
+                .zip(macos_results)
+                .map(|((node, _, _), result)| {
+                    (
+                        node.to_owned(),
+                        result.unwrap_or_else(|e| json!({"error": e.message()})),
+                    )
+                })
+                .collect(),
+        );
+    }
+    if results.iter().all(Result::is_ok) && firewall_ok && macos_lan_peers_ok {
         store::set_peer_policy(&policy).await.map_err(db_err)?;
     }
     out["peers_converged"] = serde_json::Value::Object(

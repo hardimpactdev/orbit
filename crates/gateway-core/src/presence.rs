@@ -885,11 +885,19 @@ async fn record_state(
             .node_states
             .reported(&node.name, at)
             .is_some_and(|before| crate::converge::settings_applied(&before, node));
+    let lan_ip = (node.platform != "linux")
+        .then(|| node.lan_ip.as_deref().and_then(crate::lan::private_host))
+        .flatten();
+    let was_on_lan = lan_ip.is_some_and(|ip| state.node_states.has_lan_address(&node.name, ip));
+    let now_on_lan = lan_ip.is_some_and(|ip| observed.lan_addresses.contains(&ip));
     if state.node_states.record(observed, at) {
         node_updated(&node.name).await;
     }
     if applied && queue_events {
         retry_replicas(state, &node.name);
+    }
+    if queue_events && was_on_lan != now_on_lan {
+        refresh_cluster_lan_peers(state, &node.name);
     }
 }
 
@@ -912,6 +920,26 @@ fn retry_replicas(state: &AppState, node: &str) {
     if let Some(retry) = state.hooks.retry_replicas {
         retry(state.clone(), node.to_owned());
     }
+}
+
+/// Recomputes and pushes Cluster LAN WireGuard peers when a roaming member's LAN presence changes.
+fn refresh_cluster_lan_peers(state: &AppState, node: &str) {
+    let Some(refresh) = state.hooks.refresh_vpn_peers else {
+        return;
+    };
+    let state = state.clone();
+    let node = node.to_owned();
+    laravel::task::spawn(async move {
+        match db::clusters::list().await {
+            Ok(clusters) if clusters.iter().any(|c| c.nodes.iter().any(|m| m == &node)) => {
+                refresh(&state).await;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%node, %err, "check Cluster membership after LAN presence change");
+            }
+        }
+    });
 }
 
 /// Processes one raw `NodeState` KV put payload for `key` stored at `at`. Returns whether the put
@@ -1039,7 +1067,22 @@ impl Follower {
     /// wakes nothing.
     async fn node_state(&self, entry: Entry, queue_events: bool) {
         if entry.operation != Operation::Put {
+            let was_on_lan = if queue_events {
+                match db::get_node(&entry.key).await {
+                    Ok(Some(node)) if node.platform != "linux" => node
+                        .lan_ip
+                        .as_deref()
+                        .and_then(crate::lan::private_host)
+                        .is_some_and(|ip| self.state.node_states.has_lan_address(&node.name, ip)),
+                    _ => false,
+                }
+            } else {
+                false
+            };
             self.state.node_states.forget(&entry.key);
+            if was_on_lan {
+                refresh_cluster_lan_peers(&self.state, &entry.key);
+            }
             return;
         }
         let at = stored_at(&entry, Utc::now());
@@ -1390,6 +1433,7 @@ mod tests {
             firewall: None,
             instance_power: BTreeMap::new(),
             vm_templates: Vec::new(),
+            lan_addresses: Vec::new(),
             agent,
             boot_id,
             seq,

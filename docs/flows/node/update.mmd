@@ -63,7 +63,7 @@ sequenceDiagram
     %%> - while that refresh is unfinished, every live Router rebuild (Route publication, membership change, another member's refresh, the Router's own LAN change) proxies the member's private Routes to that recorded upstream, never to an address the Router has not reached yet
     %%> - a `lan_ip` change of the active Router records the Cluster's unfinished Router LAN change with the Router's earlier LAN addresses and the LAN address of the last acknowledged DNS answer, beside the address; the Router stays selected and active, so it is neither a Router change nor a `staging` or `activating` status
     %%> - so does a `wireguard_ip` change that moves the Router's upstream (a Route owner without a `lan_ip`), with no obsolete addresses: the Router admits the whole WireGuard network, and an unfinished refresh keeps its earlier LAN addresses and pending DNS
-    %%> - a `wireguard_ip` change queues the VPN peer, private DNS and firewall refreshes; private DNS identifies the member by its new address, so its LAN overrides follow it. Orbit does not configure the tunnel on such a node: the operator sets the address there
+    %%> - a `wireguard_ip` change queues the VPN peer, private DNS and firewall refreshes; private DNS identifies the member by its new requester address. Orbit does not configure the tunnel on such a node: the operator sets the address there
     %%> Skipped:
     %%> - when every value equals the stored one, nothing is written and the reply says `meta.skipped: node.unchanged`
     opt max_concurrent_vms raised
@@ -117,7 +117,7 @@ sequenceDiagram
       GW->>R: cluster.router_probe<br/>WireGuard and new LAN address on 443 · member upstreams
       %%> What it does:
       %%> - never probes the old address; member upstream probes accept only the Router's current sources
-      GW->>V: Store and publish the Cluster's private DNS answer<br/>new router_lan · LAN members
+      GW->>V: Store and publish the Cluster's private DNS answer<br/>Router WireGuard address · stored LAN metadata
       alt a step fails
         R--xGW: caddy.apply_failed · route.probe_failed · vpn.apply_failed
         GW--xC: 502 cluster.member_refresh_failed
@@ -156,7 +156,7 @@ sequenceDiagram
       %%> - only after the probe passed; the Cluster stays active and other members' sites keep their upstreams
       %%> - proxies the member's private Routes to the new upstream and admits the new LAN address as a source beside every earlier one; the refresh records the new upstream as the one the Router applied
       opt the member joined or left the LAN members
-        GW->>V: Publish the Cluster's private DNS answer<br/>per-member LAN overrides
+        GW->>V: Store and publish the Cluster's private DNS answer<br/>Router WireGuard address
       end
       alt a step fails
         R--xGW: route.probe_failed · vpn.apply_failed · unreachable

@@ -39,9 +39,9 @@ The first successful `vpn:converge` enables automatic pushes. After that, node e
 | `dns.records` | Exact name → IPv4. Lowercase, no final dot, at most 100,000. |
 | `dns.suffixes` | TLD → IPv4; answers the TLD and every name below it. Most specific wins. |
 | `dns.requesters` | WireGuard source address → node name. |
-| `dns.overrides` | Node name (must be a requester) → name or suffix → IPv4. The Cluster Router LAN answers. |
+| `dns.overrides` | Node name (must be a requester) → name or suffix → IPv4. Imported requester-specific answers. Cluster names answer with the Router's (or direct owner's) WireGuard address for every requester, including Cluster members; direct LAN WireGuard peers carry LAN traffic inside WireGuard. |
 
-Build the zone with Orbit's rules (`DevelopmentDnsConfigRenderer`, `ClusterRouterDnsSelection`, `docs/reference/private-dns.md`): Node TLDs of `app-dev` nodes and of `app-prod` nodes outside a Cluster; Cluster TLDs → Router WireGuard address; exact Route hosts; `gateway.orbit`, `metrics.orbit` (while metrics is active), `reverb.orbit`, `analytics.orbit`, contributed names; overrides for active Cluster members with a LAN address. Drop records a suffix already answers the same for everyone.
+Build the zone with Orbit's rules (`DevelopmentDnsConfigRenderer`, `ClusterRouterDnsSelection`, `docs/reference/private-dns.md`): Node TLDs of `app-dev` nodes and of `app-prod` nodes outside a Cluster; Cluster TLDs → Router WireGuard address (for members and non-members alike); exact Route hosts; `gateway.orbit`, `metrics.orbit` (while metrics is active), `reverb.orbit`, `analytics.orbit`, contributed names; imported requester overrides. Drop records a suffix already answers the same for everyone.
 
 Output:
 
@@ -74,7 +74,10 @@ This phase of `node.converge` repairs managed Linux peers after the hub has conv
 ```
 
 - `listen_port` (optional, 1 to 65535): set to the fleet's WireGuard listen port (the hub's `listen_port`) for Cluster members with a recorded `lan_ip`, so peers on the same LAN can address them. Omitted for nodes outside a Cluster or without a `lan_ip`. Linux Technicians bind the interface's listen port in place over netlink (keeping the hub peer and tunnel up; keepalives from the new source port let the hub follow the port) and persist `ListenPort = <port>` in `<interface>.conf` so boot keeps the port while peer configs remain distinct from hub configs (a hub config has `ListenPort` and only inbound peers without `Endpoint`).
-- `lan_peers` (optional, omitted when empty): same-Cluster peers where both this node and the peer have a recorded `lan_ip`, a WireGuard address in `hub.allowed_ips`, and a public key (including macOS members; never the VPN hub itself). Each entry carries `name`, `public_key`, `endpoint` (`<peer lan_ip>:<listen_port>`), and `allowed_ips` (`<peer wireguard_ip>/32`). Older Technicians ignore unknown fields; non-members (empty `lan_peers`, no `listen_port`) behave unchanged.
+- `lan_peers` (optional, omitted when empty): same-Cluster peers where both this node and the peer have a recorded `lan_ip`, a WireGuard address in `hub.allowed_ips`, and a public key (never the VPN hub itself), gated by LAN presence:
+  - **Linux members** always appear in other members' `lan_peers`.
+  - **macOS (non-Linux) members** appear in other members' `lan_peers` only while their latest reported `NodeState.lan_addresses` includes their recorded `lan_ip`. Until a Mac reports `lan_addresses` containing its `lan_ip`, it is treated as not present on its LAN. When a node-state KV watch event flips that presence, Hub recomputes and pushes `lan_peers` to the affected members (event-driven, no timers or scans).
+  Each entry carries `name`, `public_key`, `endpoint` (`<peer lan_ip>:<listen_port>`), and `allowed_ips` (`<peer wireguard_ip>/32`). Older Technicians ignore unknown fields; non-members (empty `lan_peers`, no `listen_port`) behave unchanged.
 - **Linux LAN peer path selection (event-driven, no periodic scans):** The hub peer, its endpoint, keepalive and `hub.allowed_ips` stay untouched: probe and settle diff only `lan_peers` and refuse to run when `<interface>.peer-input.json` no longer matches `<interface>.conf`'s single hub peer on the live device (such as after a hub switch). `<interface>.conf` omits `lan_peers` so boot brings up the hub tunnel cleanly without risking blackholed `/32` routes before reachability is checked. For each `lan_peer`:
   1. **Probe:** Add the peer without `AllowedIPs` (`endpoint = <peer lan_ip>:<listen_port>`, `PersistentKeepalive = 25`), which makes WireGuard send a handshake immediately without carrying traffic yet. Already-promoted peers whose endpoint still matches, whose latest handshake is fresh (`<= 180 s`), and whose OS endpoint route (`RTM_GETROUTE` output interface and preferred source) is unchanged keep their `/32` route untouched. Peers whose endpoint changed, whose endpoint route disappeared or moved, or whose handshake expired have their kernel session cleared and are re-added with empty `AllowedIPs` so traffic immediately falls back to the hub and WireGuard initiates a fresh handshake.
   2. **Settle (one-shot 10 s deadline):** After a single 10 s one-shot deadline, read the kernel device: if the peer has a fresh handshake and an active OS route to its LAN endpoint, promote it to `AllowedIPs = <peer wireguard_ip>/32` (winning over the hub's subnet route) and record its endpoint route; otherwise remove the peer completely so traffic keeps going through the hub.
@@ -86,6 +89,24 @@ This phase of `node.converge` repairs managed Linux peers after the hub has conv
 - Errors: `wireguard.input_invalid`, `wireguard.node_is_hub`, `wireguard.key_failed`, `wireguard.peer_dns_uplink_missing`, `wireguard.peer_endpoint_unresolved`, `wireguard.peer_config_failed`, `wireguard.peer_start_failed` (previous file back), `wireguard.peer_dns_apply_failed`, `wireguard.peer_key_mismatch`, `dns.private_unresolved`, `dns.private_not_on_link`, `dns.public_unresolved`, `dns.public_on_link`, `wireguard.busy`, `wireguard.interface_invalid`.
 
 Order for a new node: `node.wireguard_converge` (learn its key) → `vpn.converge` on the hub with the new peer. Order for a new hub: `vpn.converge` with the peers (learn the hub key) → `node.wireguard_converge` on every node.
+
+## `node.wireguard_lan_peers` (macOS Cluster members)
+
+Managed macOS nodes own their hub tunnel through their hand-imported WireGuard configuration, so Hub never sends them `node.wireguard_converge`. Instead, on the same events as `vpn::refresh` and `vpn::refresh_peers` (including macOS LAN presence changes from the node-state KV watch), Hub sends each online managed macOS node with a WireGuard address `node.wireguard_lan_peers` (`orbit_proto::lan_route::WireGuardLanPeers`), carrying only `listen_port` and `lan_peers`:
+
+```json
+{
+  "listen_port": 51820,
+  "lan_peers": [
+    {"name": "beast", "public_key": "<peer key>", "endpoint": "192.168.6.20:51820", "allowed_ips": "10.6.0.5/32"}
+  ]
+}
+```
+
+- `listen_port` (optional, omitted when not in a Cluster or without `lan_ip`): the fleet's fixed WireGuard listen port.
+- `lan_peers` (always present, `[]` when leaving a Cluster, clearing `lan_ip`, or when no peers are present on the LAN): same-Cluster present peers built with the same presence-gating rule as Linux.
+- **Hub peer untouched:** the order carries no `address`, `hub`, or `dns`; the hand-imported config keeps owning the hub peer.
+- **Rolling upgrades:** older macOS agents answer `action.unknown`. Hub records the per-node error in the peer-policy result without failing the operation and withholds recording `peer_policy`, so the next refresh retries until the agent is upgraded.
 
 ## Boot unit and the move off `wg-quick`
 
