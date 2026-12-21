@@ -104,7 +104,6 @@ pub(crate) fn operation(method: &Method, uri: &str) -> Option<&'static Operation
 /// Registers `/health`, the peer-authenticated API and MCP, and the GitHub App callbacks.
 pub fn routes(route: &mut Router) {
     crate::model_forwarder::routes(route);
-    crate::gateway_release::macos_signing::routes(route);
     let mut operations = Vec::new();
     let mut api = Api::new(route, &mut operations, "");
     api.get("gateway:health", "/health", async || {
@@ -114,9 +113,12 @@ pub fn routes(route: &mut Router) {
         })
     });
     api.http_only("gateway:health");
-    // The GitHub callbacks verify their own state or webhook signature.
-    route.prefix(PREFIX).group(|route| {
-        github::public_routes(&mut Api::new(route, &mut operations, PREFIX));
+    // These routes authenticate independently of the peer API. None accepts an Instance caller.
+    route.middleware(refuse_instance_caller).group(|route| {
+        crate::gateway_release::macos_signing::routes(route);
+        route.prefix(PREFIX).group(|route| {
+            github::public_routes(&mut Api::new(route, &mut operations, PREFIX));
+        });
     });
     // A grant's query string carries a short-lived credential. The download stays outside activity auditing.
     route
@@ -192,6 +194,16 @@ pub fn routes(route: &mut Router) {
         });
     // Each application registers the same routes. That includes all extensions, independent of their switches.
     register_catalogue(operations);
+}
+
+#[middleware]
+async fn refuse_instance_caller(request: Request, next: Next) -> laravel::http::Response {
+    use crate::access::instance_caller;
+
+    if request.headers().contains_key(instance_caller::HEADER) {
+        return laravel::http::Response::from_http(instance_caller::refused().into_response());
+    }
+    next.run(request).await
 }
 
 /// Narrows a call that names an Instance (`X-Orbit-Instance`) to that Instance, or refuses it

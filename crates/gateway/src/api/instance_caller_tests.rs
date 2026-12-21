@@ -394,6 +394,81 @@ async fn vouched_instance_on_another_node_is_refused(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn vouched_non_running_instance_is_refused(app: Application) {
+    use db::instances::{self, power, status};
+
+    let f = vouching_fleet(&app).await;
+    assert_eq!(
+        send(&app, Method::GET, T1, f.vouched(f.shop)).await.0,
+        StatusCode::OK
+    );
+    for (lifecycle, power) in [
+        (status::ACTIVE, power::ASLEEP),
+        (status::FAILED, power::AWAKE),
+        (status::CREATING, power::AWAKE),
+        (status::DESTROYING, power::AWAKE),
+    ] {
+        instances::set_status(f.shop, lifecycle, Utc::now())
+            .await
+            .unwrap();
+        instances::set_power(f.shop, power, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            cdb::get(f.shop)
+                .await
+                .unwrap()
+                .unwrap()
+                .environment_id
+                .as_deref(),
+            Some("env-inst")
+        );
+        refused(&send(&app, Method::GET, T1, f.vouched(f.shop)).await);
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn vouched_independently_authenticated_routes_refuse_instance_headers(app: Application) {
+    use crate::gateway_release::macos_signing::STATION_PROOF_ROUTE;
+
+    let f = vouching_fleet(&app).await;
+    for (method, uri, ordinary_error) in [
+        (
+            Method::GET,
+            "/api/v1/github/app/register",
+            "github.registration_invalid",
+        ),
+        (
+            Method::GET,
+            "/api/v1/github/app/callback",
+            "github.registration_invalid",
+        ),
+        (
+            Method::POST,
+            "/api/v1/github/webhook",
+            "github.webhook_unconfigured",
+        ),
+        (Method::POST, "/api/v1/ci/runner-lease", "ci.oidc_missing"),
+        (Method::POST, STATION_PROOF_ROUTE, "peer.identity_unknown"),
+    ] {
+        let unsigned = Call {
+            instance: Some(f.shop.to_string()),
+            ..Call::default()
+        };
+        for call in [unsigned, f.vouched(f.shop)] {
+            refused(&send(&app, method.clone(), uri, call).await);
+        }
+        // A request without the header from a non-fleet address still reaches each route's own checks.
+        let res = app
+            .request(method, uri)
+            .with_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+            .await;
+        let answer: Value = serde_json::from_slice(res.bytes()).unwrap();
+        assert_eq!(answer["error"]["code"], ordinary_error, "{uri}: {answer}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn vouched_non_annotation_route_is_refused(app: Application) {
     let f = vouching_fleet(&app).await;
     refused(&send(&app, Method::GET, "/api/v1/nodes", f.vouched(f.shop)).await);

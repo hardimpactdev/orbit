@@ -16,7 +16,10 @@
 use axum::http::{HeaderMap, StatusCode};
 
 use crate::api::{ApiError, ApiResult};
-use crate::db;
+use crate::db::{
+    self,
+    instances::{power, status},
+};
 
 /// The header that names the Instance a call is vouched for.
 pub const HEADER: &str = "x-orbit-instance";
@@ -137,7 +140,8 @@ pub async fn vouch(
     let Some(instance) = db::instances::get(instance_id).await? else {
         return Err(refused());
     };
-    if instance.node != node {
+    if instance.node != node || instance.status != status::ACTIVE || instance.power != power::AWAKE
+    {
         return Err(refused());
     }
     let environment_id = db::conn::get(instance_id)
