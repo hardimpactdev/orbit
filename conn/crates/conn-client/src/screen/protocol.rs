@@ -5,9 +5,9 @@
 pub use conn_ws::screen::{
     DecodedFrame, KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, MAX_SCREEN_FRAME_BYTES, MouseButton,
     PointerKind, SCREEN_LENGTH_PREFIX_BYTES, SCREEN_PROTOCOL_VERSION, ScreenClientMessage,
-    ScreenDisplayInfo, ScreenDisplayMode, ScreenFrameError, ScreenServerMessage, ScreenTag,
-    ScreenTccStatus, decode_uds_frame, encode_uds_frame, encode_uds_json, encode_ws_binary, mods,
-    parse_uds_length, split_tagged,
+    ScreenCodec, ScreenDisplayInfo, ScreenDisplayMode, ScreenFrameError, ScreenServerMessage,
+    ScreenTag, ScreenTccStatus, decode_uds_frame, encode_uds_frame, encode_uds_json,
+    encode_ws_binary, mods, parse_uds_length, split_tagged,
 };
 
 /// One message from `/api/screen/ws`, decoded.

@@ -1,9 +1,10 @@
 //! Video plumbing the Device panel's mobile streams and the Mac screen view share.
 //!
-//! - [`VideoToolboxDecoder`]: hardware H.264 decoding of 4-byte length-prefixed AVCC access
-//!   units into BGRA [`DecodedFrame`]s, through macOS VideoToolbox. The only `unsafe` FFI of
-//!   the Device surface lives here. Off macOS it is a stub that reports itself unsupported.
-//!   [`VideoToolboxDecoder::new_surface`] decodes into `420f` `IOSurface` [`SurfaceFrame`]s
+//! - [`VideoToolboxDecoder`]: hardware H.264 and HEVC decoding of 4-byte length-prefixed
+//!   AVCC/HVCC access units into BGRA [`DecodedFrame`]s, through macOS VideoToolbox. The only
+//!   `unsafe` FFI of the Device surface lives here. Off macOS it is a stub that reports itself
+//!   unsupported. [`VideoToolboxDecoder::new_surface`] and
+//!   [`VideoToolboxDecoder::new_hevc_surface`] decode into `420f` `IOSurface` [`SurfaceFrame`]s
 //!   instead, which GPUI's `Window::paint_surface` draws with no copy (the Mac screen view).
 //! - [`DecodedFrameSlot`] and [`SurfaceFrameSlot`]: the newest decoded frame, handed from a
 //!   decode thread to the UI; a newer frame replaces one the UI has not taken yet.

@@ -3,14 +3,15 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
-/// Minimal interface `VideoPipeline` needs from its encoder (real `H264Encoder` or test stub).
+/// Minimal interface `VideoPipeline` needs from its encoder (real `VideoEncoder` or test stub).
 protocol FrameEncoder: AnyObject {
+    var codec: VideoCodec { get }
     var usingHardwareAcceleration: Bool { get }
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, forceKeyFrame: Bool) -> OSStatus
     func invalidate()
 }
 
-extension H264Encoder: FrameEncoder {}
+extension VideoEncoder: FrameEncoder {}
 
 /// Where the pipeline's messages and frames go. Called on the pipeline's queue.
 protocol VideoSink: AnyObject {
@@ -99,7 +100,7 @@ struct StreamMetrics {
         guardDropped += 1
     }
 
-    mutating func flushSummary(nowNanos: UInt64, hardwareEncoder: Bool) -> String? {
+    mutating func flushSummary(nowNanos: UInt64, hardwareEncoder: Bool, codec: VideoCodec) -> String? {
         defer {
             framesOut = 0
             encodeMs.removeAll(keepingCapacity: true)
@@ -116,8 +117,8 @@ struct StreamMetrics {
         let p50 = Self.percentile(sorted, 0.50)
         let p95 = Self.percentile(sorted, 0.95)
         return String(
-            format: "stats: fps=%.1f encode_p50_ms=%.1f encode_p95_ms=%.1f dropped=%d keyframes=%d mbps=%.2f hw=%@",
-            fps, p50, p95, guardDropped, keyframesSent, mbps, hardwareEncoder ? "true" : "false"
+            format: "stats: codec=%@ fps=%.1f encode_p50_ms=%.1f encode_p95_ms=%.1f dropped=%d keyframes=%d mbps=%.2f hw=%@",
+            codec.rawValue, fps, p50, p95, guardDropped, keyframesSent, mbps, hardwareEncoder ? "true" : "false"
         )
     }
 
@@ -151,6 +152,15 @@ struct StreamMetrics {
 /// used up), the virtual display is released, so the Mac gets its own display back instead of
 /// mirroring one that nobody sees.
 final class VideoPipeline: @unchecked Sendable {
+    typealias EncoderFactory = (
+        VideoCodec,
+        Int,
+        Int,
+        Int,
+        @escaping (VideoEncoder.Output) -> Void
+    ) -> (encoder: FrameEncoder?, status: OSStatus)
+    typealias DisplayProvider = (CGDirectDisplayID) -> DisplayGeometry?
+
     static let minForcedKeyFrameGapNanos: UInt64 = 250_000_000
     static let maxCaptureRestarts = 3
     /// Runtime encode failures in a row after which video counts as failed for good.
@@ -160,9 +170,12 @@ final class VideoPipeline: @unchecked Sendable {
     /// Names this pipeline's session to the virtual display controller.
     let owner: Int
     weak var sink: VideoSink?
+    private let encoderFactory: EncoderFactory
+    private let displayProvider: DisplayProvider
 
     // Guarded by `queue`.
     private(set) var epoch: UInt64 = 0
+    private(set) var activeCodec: VideoCodec = .h264
     private var request = StreamRequest.default
     private var display: DisplayGeometry?
     /// The display in place: the main one, or the virtual one at its size.
@@ -203,9 +216,28 @@ final class VideoPipeline: @unchecked Sendable {
     private var keyFrameDeferred = false
     private var encodeFailures = 0
 
-    init(queue: DispatchQueue, owner: Int) {
+    init(
+        queue: DispatchQueue,
+        owner: Int,
+        encoderFactory: @escaping EncoderFactory = VideoPipeline.defaultEncoderFactory,
+        displayProvider: @escaping DisplayProvider = { DisplayGeometry.of($0) ?? DisplayGeometry.main() }
+    ) {
         self.queue = queue
         self.owner = owner
+        self.encoderFactory = encoderFactory
+        self.displayProvider = displayProvider
+    }
+
+    static func defaultEncoderFactory(
+        codec: VideoCodec,
+        width: Int,
+        height: Int,
+        fps: Int,
+        output: @escaping (VideoEncoder.Output) -> Void
+    ) -> (encoder: FrameEncoder?, status: OSStatus) {
+        let next = VideoEncoder(width: width, height: height, fps: fps, codec: codec, output: output)
+        let status = next.open()
+        return status == noErr ? (next, noErr) : (nil, status)
     }
 
     /// Sends the first `config` and starts capture when it is allowed. Without capture the
@@ -390,14 +422,15 @@ final class VideoPipeline: @unchecked Sendable {
             encodedWidth: UInt32(clamping: encodedWidth),
             encodedHeight: UInt32(clamping: encodedHeight),
             scale: display.scale,
-            mode: displayApplied.mode
+            mode: displayApplied.mode,
+            codec: activeCodec
         )
     }
 
     /// A new epoch and encoder at the requested size, or at `size` when the stream is stuck at
     /// another one.
     private func applyConfiguration(size forced: (width: Int, height: Int)? = nil) {
-        guard let display = DisplayGeometry.of(displayID) ?? DisplayGeometry.main() else {
+        guard let display = displayProvider(displayID) else {
             sink?.pipelineSend(.error(code: "no_display", message: "no display to capture"))
             return
         }
@@ -416,20 +449,35 @@ final class VideoPipeline: @unchecked Sendable {
         inFlightForcedKeyFrame = false
         encoder?.invalidate()
         encoder = nil
+        activeCodec = .h264
         var encoderFailed = false
         if captureAllowed {
-            let next = H264Encoder(width: size.width, height: size.height, fps: request.fps) { [weak self] output in
-                guard let self else { return }
-                self.queue.async { self.encoded(output, epoch: epochNow) }
+            var lastStatus: OSStatus = noErr
+            for candidate in request.codecCandidates {
+                let (next, status) = encoderFactory(candidate, size.width, size.height, request.fps) { [weak self] output in
+                    guard let self else { return }
+                    self.queue.async { self.encoded(output, epoch: epochNow) }
+                }
+                if status == noErr, let next {
+                    if candidate == .hevc && !next.usingHardwareAcceleration {
+                        connLog("HEVC encoder is software-only; falling back to H.264")
+                        next.invalidate()
+                        continue
+                    }
+                    encoder = next
+                    activeCodec = next.codec
+                    lastPTS = .invalid
+                    encodeFailures = 0
+                    break
+                }
+                lastStatus = status
+                if candidate == .hevc {
+                    connLog("could not create the HEVC encoder (OSStatus \(status)); falling back to H.264")
+                }
             }
-            let status = next.open()
-            if status == noErr {
-                encoder = next
-                lastPTS = .invalid
-                encodeFailures = 0
-            } else {
-                connLog("could not create the H.264 encoder (OSStatus \(status))")
-                sink?.pipelineSend(.error(code: "encoder_failed", message: "could not create the H.264 encoder (OSStatus \(status))"))
+            if encoder == nil {
+                connLog("could not create the H.264 encoder (OSStatus \(lastStatus))")
+                sink?.pipelineSend(.error(code: "encoder_failed", message: "could not create the H.264 encoder (OSStatus \(lastStatus))"))
                 encoderFailed = true
             }
         }
@@ -438,7 +486,8 @@ final class VideoPipeline: @unchecked Sendable {
         if let config = currentConfig {
             let hw = encoder.map { " hw=\($0.usingHardwareAcceleration)" } ?? ""
             connLog("epoch \(epochNow): \(displayApplied.mode.rawValue) display \(display.id) "
-                + "\(display.logicalWidth)x\(display.logicalHeight) pt, encoded \(encodedWidth)x\(encodedHeight) at \(request.fps) fps\(hw)")
+                + "\(display.logicalWidth)x\(display.logicalHeight) pt, encoded \(encodedWidth)x\(encodedHeight) "
+                + "at \(request.fps) fps codec=\(activeCodec.rawValue)\(hw)")
             sink?.pipelineSend(.config(config))
             // Input for this epoch maps to this display; during a change it waits for the next.
             acceptsInput = !displayBusy
@@ -620,7 +669,7 @@ final class VideoPipeline: @unchecked Sendable {
         }
     }
 
-    private func encoded(_ output: H264Encoder.Output, epoch frameEpoch: UInt64) {
+    private func encoded(_ output: VideoEncoder.Output, epoch frameEpoch: UInt64) {
         guard active, frameEpoch == epoch else { return }
         let wasForcedKeyFrame = inFlightForcedKeyFrame
         inFlightForcedKeyFrame = false
@@ -646,15 +695,17 @@ final class VideoPipeline: @unchecked Sendable {
         case let .frame(frame):
             let payloadBytes = max(0, frame.frame.count - ScreenProtocol.lengthPrefixBytes - 1)
             if frame.isKeyFrame {
-                guard let format = frame.format, let record = AvcConfig.record(from: format) else {
+                guard let format = frame.format,
+                      let record = DecoderConfig.record(for: activeCodec, from: format)
+                else {
                     noteEncodeFailure(nil)
                     forceKeyFrame = true
                     return
                 }
-                // Every IDR carries its avcC first: a client or relay that dropped the last one
-                // (backpressure, a late join, a decoder reset) can always decode a recovery IDR.
-                guard let avcFrame = Framing.frame(.avcConfig, payload: record) else { return }
-                sink?.pipelineSend(.avcConfig, frame: avcFrame)
+                // Every keyframe carries its decoder config record (avcC or hvcC) first: a client
+                // or relay that dropped the last one can always decode a recovery keyframe.
+                guard let configFrame = Framing.frame(.avcConfig, payload: record) else { return }
+                sink?.pipelineSend(.avcConfig, frame: configFrame)
                 awaitingKeyFrame = false
                 encodeFailures = 0
                 metrics.recordFrame(payloadBytes: payloadBytes, encodeNanos: frame.encodeNanos, isKeyFrame: true)
@@ -690,17 +741,24 @@ final class VideoPipeline: @unchecked Sendable {
         encodedHeight = height
         epoch = 1
         self.encoder = encoder
+        self.activeCodec = encoder.codec
         self.forceKeyFrame = forceKeyFrame
         self.awaitingKeyFrame = awaitingKeyFrame
         frameGuard.reset()
         inFlightForcedKeyFrame = false
     }
 
+    func applyConfigurationForTesting() {
+        active = true
+        captureAllowed = true
+        applyConfiguration()
+    }
+
     func deliverCapturedForTesting(_ pixelBuffer: CVPixelBuffer) {
         captured(pixelBuffer, generation: captureGeneration)
     }
 
-    func deliverEncodedForTesting(_ output: H264Encoder.Output, epoch frameEpoch: UInt64 = 1) {
+    func deliverEncodedForTesting(_ output: VideoEncoder.Output, epoch frameEpoch: UInt64 = 1) {
         encoded(output, epoch: frameEpoch)
     }
 
@@ -714,7 +772,8 @@ final class VideoPipeline: @unchecked Sendable {
             let now = DispatchTime.now().uptimeNanoseconds
             if let summary = self.metrics.flushSummary(
                 nowNanos: now,
-                hardwareEncoder: encoder.usingHardwareAcceleration
+                hardwareEncoder: encoder.usingHardwareAcceleration,
+                codec: encoder.codec
             ) {
                 connLog(summary)
             }
@@ -734,7 +793,7 @@ final class VideoPipeline: @unchecked Sendable {
     private func noteEncodeFailure(_ status: OSStatus?) {
         encodeFailures += 1
         if encodeFailures <= 3 {
-            let detail = status.map { "OSStatus \($0)" } ?? "no SPS and PPS in the IDR's format"
+            let detail = status.map { "OSStatus \($0)" } ?? "no parameter sets in the keyframe's format"
             connLog("encoding failed: \(detail)")
             sink?.pipelineSend(.error(code: "encode_failed", message: "encoding failed: \(detail)"))
         }
