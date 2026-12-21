@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::conn_relay::{Access, Instances, Session};
 
 pub mod host;
+pub mod orbit_instance;
 pub mod register;
 
 /// Runs the server's CLI in the guest with the given arguments and answers its standard output.

@@ -91,6 +91,7 @@
               "concepts/extensions",
               "concepts/upcloud",
               "concepts/ai-router",
+              "concepts/orbit-proxy",
               "concepts/vault",
               "concepts/documents",
               "concepts/conn",

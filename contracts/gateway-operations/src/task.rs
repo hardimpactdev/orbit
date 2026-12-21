@@ -116,3 +116,88 @@ pub enum TaskAction {
     /// Wake the sleeping task instance with task:wake, without starting or advancing the task.
     Wake,
 }
+
+/// One published revision of a top-level task, on `GET /api/v1/tasks/{task}` only: the first publication, a
+/// correction round or a conflict round that put a new commit on the task's pull request. Read from the Gateway's
+/// records only, so it never asks GitHub and never wakes the task instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskDeliveryRevision {
+    /// The revision's number, from 1 for the first published revision, oldest first.
+    pub revision: u32,
+    /// The published commit, lowercase hex.
+    pub commit: String,
+    /// When this revision was published (RFC 3339).
+    pub published_at: String,
+    /// Whether this is the latest published revision. Only the latest has a live pull request, queue, merge,
+    /// deployment, verification or preview.
+    pub current: bool,
+    /// Each delivery stage of this revision. Every stage is always present; one that does not apply says
+    /// `not_applicable`.
+    pub stages: DeliveryStages,
+}
+
+/// The delivery stages of one published revision. A merged pull request or a missing preview never implies a
+/// deployment or its verification: each has its own recorded state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
+pub struct DeliveryStages {
+    /// The latest review receipt for the commit: `passed` (approved), `failed` (changes requested), `blocked`, or
+    /// `not_applicable` when none was recorded.
+    pub review: DeliveryStage,
+    /// The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check
+    /// the Gateway ran on the delivered commit (`passed`, `failed`, or `pending` while unverified).
+    pub checks: DeliveryStage,
+    /// The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`.
+    pub preview: DeliveryStage,
+    /// The pull request: `active` while open, `passed` once merged, `failed` when closed unmerged or the task was
+    /// cancelled, and `superseded` for an earlier revision.
+    pub pr: DeliveryStage,
+    /// The merge queue: `pending`, `blocked` by a dequeue or an admission refusal, `passed` once merged, and
+    /// `not_applicable` when the Project has `auto_merge` off or the task was cancelled.
+    pub queue: DeliveryStage,
+    /// The merge: `pending` until merged, then `passed` with the merge commit as `detail`.
+    pub merge: DeliveryStage,
+    /// The deployment of the merge commit: `pending` until a deployment outcome is recorded (also when the Project
+    /// has no production Instance), `passed` when verified, `failed` when failed or rolled back. `not_applicable` for
+    /// an earlier revision, a cancelled task, or a merge recorded without its merge commit.
+    pub deployment: DeliveryStage,
+    /// The verification of the deployed release: `passed` only when a verified deployment settled, `failed` when it
+    /// failed or was rolled back, otherwise `pending`; `not_applicable` as for `deployment`.
+    pub verification: DeliveryStage,
+}
+
+/// One delivery stage of a published revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
+pub struct DeliveryStage {
+    /// The stage's state.
+    pub state: DeliveryStageState,
+    /// A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null.
+    pub detail: Option<String>,
+    /// A link for the stage, such as the pull request or the preview, otherwise null.
+    pub url: Option<String>,
+    /// When the stage reached its state (RFC 3339), when recorded, otherwise null.
+    pub at: Option<String>,
+}
+
+/// The state of a delivery stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
+pub enum DeliveryStageState {
+    /// The stage finished successfully.
+    Passed,
+    /// The stage is live now, such as an open pull request or a running preview.
+    Active,
+    /// The stage has not happened yet.
+    Pending,
+    /// The stage failed.
+    Failed,
+    /// The stage cannot go on until something changes.
+    Blocked,
+    /// A later revision replaced this one.
+    Superseded,
+    /// The stage does not apply to this revision.
+    NotApplicable,
+}

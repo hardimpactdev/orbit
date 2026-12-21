@@ -558,9 +558,8 @@ class ApiDrift(unittest.TestCase):
     """api-drift reads operations.txt's three kinds: generated, `contract` (defined in
     contracts/gateway-operations) and `unsupported`."""
 
-    def drift(self, listed, served, defined=("operation-show",), pin=True, inventory=None, test_pin=True):
+    def drift(self, listed, served, defined=("operation-show",), inventory=None):
         import contextlib
-        import hashlib
         import io
         import tempfile
         from unittest.mock import patch
@@ -571,10 +570,6 @@ class ApiDrift(unittest.TestCase):
             (root / "docs").mkdir()
             doc = json.dumps({"paths": {f"/{o}": {"get": {"operationId": o}} for o in served}}).encode()
             (root / "docs/openapi.json").write_bytes(doc)
-            digest = hashlib.sha256(doc).hexdigest() if pin else "0" * 64
-            (api / "openapi.source").write_text(f'document = "../../../../../docs/openapi.json"\nsha256 = "{digest}"\n')
-            (api / "tests").mkdir()
-            (api / "tests/openapi.sha256").write_text((hashlib.sha256(doc).hexdigest() if test_pin else "1" * 64) + "\n")
             (api / "operations.txt").write_text(listed)
             src = root / "contracts/gateway-operations/src"
             src.mkdir(parents=True)
@@ -623,19 +618,16 @@ class ApiDrift(unittest.TestCase):
                 code, out = self.drift(listed, served, defined)
                 self.assertEqual(code, 1, out)
                 self.assertIn(problem, out)
-        code, out = self.drift("a\n", ["a"], pin=False)
-        self.assertEqual(code, 1)
-        self.assertIn("pin is not the sha256", out)
-        self.assertIn("dev/regenerate-gateway-api-pins.sh", out)
 
-    def test_a_stale_generated_test_pin_fails(self):
-        # openapi.source is current, but the generated tests/openapi.sha256 still names an older document.
-        code, out = self.drift("a\n", ["a"], test_pin=False)
-        self.assertEqual(code, 1, out)
-        self.assertIn("tests/openapi.sha256 is not the sha256 of the document", out)
-        self.assertIn("dev/regenerate-gateway-api-pins.sh", out)
-        self.assertNotIn("conn-gateway-api's pin is not", out)
-        self.assertIn(f"tests/openapi.sha256 {'1' * 64}", out)
+    def test_no_whole_document_pin_is_read(self):
+        # Nothing pins docs/openapi.json's sha256: with no openapi.source or tests/openapi.sha256,
+        # operations Conn does not list come and go without a failure.
+        for served in (["a"], ["a", "unrelated"], ["a", "other", "unrelated"]):
+            with self.subTest(served=served):
+                code, out = self.drift("a\n", served)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("FAIL", out)
+                self.assertNotIn("pin", out)
 
     def test_the_real_list_keeps_the_historical_46(self):
         import io
@@ -645,13 +637,11 @@ class ApiDrift(unittest.TestCase):
             check.cmd_api_drift()
         self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
         self.assertIn("listed: 46", out.getvalue())
-        # Defined in contracts/gateway-operations; instance-resolve is called by Conn's web toolbar
-        # directly, not through conn-gateway-api, project-destination-resolve has no Conn caller
-        # yet (3H-2), and remote-control-token (PR #824) serves the Hub and guest's Remote Control
-        # verification, not Conn, so operations.txt lists none of them.
-        self.assertEqual(check.shared_operation_ids(),
-                         {"conn-environment-session", "operation-show", "instance-wake", "conn-me",
-                          "instance-resolve", "project-destination-resolve", "remote-control-token"})
+        # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/gateway-operations.
+        # That file also holds ids no Conn crate lists (instance-resolve, project-destination-resolve,
+        # remote-control-token, ...), so the check is a subset and a new Hub-only id changes nothing here.
+        self.assertLessEqual({"conn-environment-session", "operation-show", "instance-wake", "conn-me"},
+                             check.shared_operation_ids())
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
@@ -962,38 +952,28 @@ class SelectorOnRealGraphs(unittest.TestCase):
         for ws in surfaces.PRIMARY:
             self.assertIn(api, GRAPHS.packages[ws], ws)
         self.assertTrue({"conn/crates/conn-orbit", "conn/apps/server/crates/conn-server"} <= GRAPHS.normal[api])
-        # The generator's actual inputs: the files gen.rs opens, and the document openapi.source names.
+        # The generator's actual inputs: the files gen.rs opens, and the document its DOCUMENT names.
         generator = (ROOT / api / "src/bin/gen.rs").read_text()
         inputs = set(re.findall(r'read_text\(&root\.join\("([^"]+)"\)\)', generator))
-        self.assertEqual(inputs, {"openapi.source", "operations.txt"})
-        # What it writes is the library its users build plus the test-only OpenAPI digest pin.
+        self.assertEqual(inputs, {"operations.txt"})
+        # What it writes is the library its users build, and nothing else: no whole-document pin.
         outputs = set(re.findall(r'root\.join\("([^"]+)"\)', generator)) - inputs
-        self.assertEqual(outputs, {"src/ops.rs", "src/types.rs", "tests/openapi.sha256"})
-        named = re.search(r'^document = "([^"]+)"', (ROOT / api / "openapi.source").read_text(), re.M)[1]
+        self.assertEqual(outputs, {"src/ops.rs", "src/types.rs"})
+        named = re.search(r'^const DOCUMENT: &str = "([^"]+)";', generator, re.M)[1]
         self.assertEqual(os.path.normpath(f"{api}/{named}"), surfaces.GATEWAY_API_DOCUMENT)
         # Every file on disk in the crate (new, untracked sources included), the generator and its inputs.
         files = {str(path.relative_to(ROOT)) for path in (ROOT / api).rglob("*")
                  if path.is_file() and "target" not in path.relative_to(ROOT / api).parts}
         self.assertTrue({f"{api}/src/bin/gen.rs", f"{api}/src/held_session.rs", f"{api}/tests/held_session.rs",
-                         f"{api}/tests/openapi.sha256", *(f"{api}/{name}" for name in inputs)} <= files)
-        pin_files = set(surfaces.GATEWAY_API_PIN_FILES)
-        for path in sorted(files - pin_files):
+                         *(f"{api}/{name}" for name in inputs)} <= files)
+        self.assertFalse({f"{api}/openapi.source", f"{api}/tests/openapi.sha256"} & files)
+        for path in sorted(files):
             with self.subTest(path):
                 result = select(path)
                 self.assertEqual(heavy(result), users)
                 self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
                 self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
                 self.assertFalse(result.full or result.unknown)
-                self.assertEqual(result.orbit_paths, set())
-        # Pin-only files (openapi.source, tests/openapi.sha256) never alter compiled library code,
-        # so they select conn-checks (gateway_api) without fanning out to GPUI, iOS, or Server.
-        for path in sorted(pin_files):
-            with self.subTest(pin=path):
-                result = select(path)
-                self.assertEqual(heavy(result), {"conn-checks"})
-                self.assertTrue(result.gateway_api)
-                self.assertEqual(result.core, set())
-                self.assertFalse(result.server or result.gpui or result.ios or result.full or result.unknown)
                 self.assertEqual(result.orbit_paths, set())
         # So Orbit plans nothing and releases nothing for them (one planner run for all).
         orbit, _ = check.selection(sorted(files))
@@ -1035,7 +1015,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
         api = surfaces.GATEWAY_API
         files = [f"{api}/Cargo.toml", f"{api}/src/lib.rs", f"{api}/src/held_session.rs", f"{api}/src/ops.rs",
-                 f"{api}/src/types.rs", f"{api}/src/bin/gen.rs", f"{api}/operations.txt", f"{api}/openapi.source",
+                 f"{api}/src/types.rs", f"{api}/src/bin/gen.rs", f"{api}/operations.txt",
                  surfaces.GATEWAY_API_DOCUMENT]
         for name in ("conn-server-checks.yml", "conn-server-ci.yml"):
             for sparse in checkouts(name):
@@ -1760,7 +1740,7 @@ class LocalSteps(unittest.TestCase):
         self.assertEqual((step.cwd, step.argv), (".", ["contracts/check-gateway-api.sh"]))
 
     def test_mixed_api_change_selects_both_products(self):
-        steps, info = selected("docs/openapi.json", "conn/apps/server/crates/conn-gateway-api/openapi.source")
+        steps, info = selected("docs/openapi.json", "conn/apps/server/crates/conn-gateway-api/src/types.rs")
         groups = {g for g, _ in steps}
         self.assertTrue({"orbit-docs", "orbit-swamp", "api-contract", "orbit"} <= groups)
 
@@ -1798,8 +1778,7 @@ class TaskCheckProfile(unittest.TestCase):
     with a reason; every other step, and plan and run without the flag, are unchanged."""
 
     GATEWAY_API = "contracts/check-gateway-api.sh (served document to generated client, negatives)"
-    PIN_DIFF = ("docs/openapi.json", "conn/apps/server/crates/conn-gateway-api/openapi.source",
-                "conn/apps/server/crates/conn-gateway-api/tests/openapi.sha256", "crates/gateway/src/app.rs")
+    DOCUMENT_DIFF = ("docs/openapi.json", "crates/gateway/src/app.rs")
 
     def profiled(self, *paths):
         steps, _ = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
@@ -1809,12 +1788,12 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual({s.deferred for s in steps if s.deferred} - {check.DEFERRED_REASON}, set())
         return kept, deferred
 
-    def test_an_openapi_and_pin_diff_defers_the_gateway_api_script_only(self):
-        kept, deferred = self.profiled(*self.PIN_DIFF)
+    def test_an_openapi_diff_defers_the_gateway_api_script_only(self):
+        kept, deferred = self.profiled(*self.DOCUMENT_DIFF)
         self.assertEqual(deferred, {("api-contract", self.GATEWAY_API)})
         self.assertTrue({("api-contract", "operations against docs/openapi.json"),
                          ("orbit", "fmt"), ("orbit", "clippy"), ("orbit", "test")} <= kept, kept)
-        # A pin-only OpenAPI change selects no Conn Server check to defer.
+        # A document-only OpenAPI change selects no Conn Server check to defer.
         self.assertFalse(any(g == "conn-server" for g, _ in kept | deferred))
 
     def test_a_conn_server_diff_defers_flows_and_the_musl_build_and_keeps_rust(self):
@@ -1829,15 +1808,15 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertIn(("api-contract", "operations against docs/openapi.json"), kept)
 
     def test_plan_and_run_without_the_flag_are_unchanged(self):
-        for paths in (self.PIN_DIFF, ("conn/apps/server/src/main.rs",)):
+        for paths in (self.DOCUMENT_DIFF, ("conn/apps/server/src/main.rs",)):
             with self.subTest(paths=paths):
                 steps, info = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
                 self.assertFalse(any(s.deferred for s in steps))
                 self.assertNotIn("deferred", info)
-        out = self.cli("plan", "--paths", *self.PIN_DIFF)
+        out = self.cli("plan", "--paths", *self.DOCUMENT_DIFF)
         self.assertNotIn("deferred", out)
         self.assertIn(f"    [api-contract] {self.GATEWAY_API}", out)
-        out = self.cli("plan", "--task-check", "--paths", *self.PIN_DIFF)
+        out = self.cli("plan", "--task-check", "--paths", *self.DOCUMENT_DIFF)
         self.assertIn(f"SKIP ({check.DEFERRED_REASON})  [api-contract] {self.GATEWAY_API}", out)
         self.assertIn('"deferred": [', out)
 

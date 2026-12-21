@@ -203,7 +203,14 @@ fn admit_in(
     let seed = seed().map_err(|_| "the node key is unreadable".to_owned())?;
     let token = Zeroizing::new(placeholder(&seed, &identity(instance_id)));
     clones.register(instance_id);
-    Ok(Zeroizing::new(container_environment(BRIDGE, &token)))
+    let model = Zeroizing::new(container_environment(BRIDGE, &token));
+    // The guest's only door to the host's Orbit services, and so to Hub. It is no credential. Sized up front, so no
+    // copy of the placeholder is left in a freed buffer.
+    let services = format!("ORBIT_SERVICES_URL={}\n", base_url());
+    let mut env = Zeroizing::new(String::with_capacity(model.len() + services.len()));
+    env.push_str(&model);
+    env.push_str(&services);
+    Ok(env)
 }
 
 /// [`admit_in`] on the node's registry, reading the seed from the node's nkey file.
@@ -466,6 +473,15 @@ mod tests {
         assert!(env.contains(&format!("ANTHROPIC_AUTH_TOKEN={token}\n")));
         assert!(env.contains(&format!("ROUTER_TOKEN={token}\n")));
         assert!(env.contains("GROK_MODELS_BASE_URL=http://192.168.64.1:8319/v1\n"));
+    }
+
+    #[test]
+    fn guest_orbit_facts_model_env_names_the_orbit_services_door() {
+        let env = admit_in(&Clones::new(), 7, seed).unwrap();
+        assert!(env.ends_with("ORBIT_SERVICES_URL=http://192.168.64.1:8319\n"));
+        assert_eq!(env.matches("ORBIT_SERVICES_URL=").count(), 1);
+        // The Linux container environment is unchanged.
+        assert!(!container_environment(BRIDGE, "t").contains("ORBIT_SERVICES_URL"));
     }
 
     #[test]

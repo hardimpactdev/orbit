@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Exports the Gateway operations a panel may call through Conn's `api.send` Desktop
-// bridge from the published docs/openapi.json, with the document's sha256, as one TypeScript
-// module. The module is a slice of the document, not a translation: the operations' path items
-// and the components they reference, byte-for-byte as JSON values. TypeScript derives the types
-// from it (src/schema.ts).
+// bridge from the published docs/openapi.json as one TypeScript module. The module is a slice of
+// the document, not a translation: the operations' path items and the components they reference,
+// byte-for-byte as JSON values. TypeScript derives the types from it (src/schema.ts). Nothing pins
+// the whole document: an edit to an operation the slice does not hold leaves the export as it was.
 //
 //   node export.mjs                       # write gateway-bridge.export.ts
 //   node export.mjs --check               # fail when the file on disk is not the export
@@ -13,9 +13,8 @@
 // `"x-orbit-http-only": false` (absent, true or not a boolean all refuse), or whose answers carry
 // a secret-shaped field or set Cache-Control; a denied operation the same guard does not refuse
 // (the denial would rest on a name alone). Nothing is fetched.
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -39,13 +38,17 @@ const documentPath = flag("--document") ?? join(repo, "docs", "openapi.json");
 const outPath = flag("--out") ?? join(here, "gateway-bridge.export.ts");
 const check = args.includes("--check");
 
+/** `path` relative to the repository when inside it, else as given. */
+const shown = (path) => {
+  const inRepo = relative(repo, path);
+  return inRepo.startsWith("..") || isAbsolute(inRepo) ? path : inRepo;
+};
 const fail = (message) => {
   console.error(`export: ${message}`);
   process.exit(1);
 };
 
 const bytes = readFileSync(documentPath);
-const sha256 = createHash("sha256").update(bytes).digest("hex");
 const doc = JSON.parse(bytes.toString("utf8"));
 
 function find(operationId) {
@@ -140,8 +143,8 @@ const json = (value) => JSON.stringify(value, null, 2);
 const out = `// Exported from docs/openapi.json by contracts/typescript/export.mjs. Do not edit: run
 // \`node contracts/typescript/export.mjs\` after the document changes.
 
-/** The exported document and its sha256, as on disk when this file was written. */
-export const source = ${json({ document: "docs/openapi.json", sha256, openapi: doc.openapi, version: doc.info?.version ?? null })} as const;
+/** The exported document, as on disk when this file was written. */
+export const source = ${json({ document: "docs/openapi.json", openapi: doc.openapi, version: doc.info?.version ?? null })} as const;
 
 /** Operations a panel may and may not call through the \`api.send\` bridge. */
 export const scope = ${json({ origin: "https://gateway.orbit", eligible, denied })} as const;
@@ -155,14 +158,13 @@ if (check) {
   try {
     current = readFileSync(outPath, "utf8");
   } catch {
-    fail(`${relative(process.cwd(), outPath)} is missing`);
+    fail(`${shown(outPath)} is missing`);
   }
   if (current !== out) {
-    const pinned = /"sha256": "([0-9a-f]{64})"/.exec(current)?.[1] ?? "none";
-    fail(`${relative(process.cwd(), outPath)} is not the export of the document (pinned ${pinned}, document ${sha256})`);
+    fail(`${shown(outPath)} is not the export of ${shown(documentPath)}: an exported operation or a component it references changed`);
   }
-  console.log(`export: up to date with ${sha256}`);
+  console.log(`export: up to date with ${shown(documentPath)}`);
 } else {
   writeFileSync(outPath, out);
-  console.log(`export: wrote ${relative(process.cwd(), outPath)} from ${sha256}`);
+  console.log(`export: wrote ${shown(outPath)} from ${shown(documentPath)}`);
 }

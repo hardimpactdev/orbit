@@ -12,6 +12,7 @@
 //! `dev/converge-contract.md`.
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::Ipv4Addr;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
@@ -190,6 +191,19 @@ impl NodeStates {
             .map(|(state, _, _)| state.as_ref().clone())
     }
 
+    /// Whether `node`'s latest state bucket report lists `lan_ip` among its current LAN IPv4 addresses.
+    ///
+    /// Reads the latest KV bucket report regardless of age (converge receipts never overwrite it),
+    /// matching event-driven node state reporting.
+    #[must_use]
+    pub fn has_lan_address(&self, node: &str, lan_ip: Ipv4Addr) -> bool {
+        self.reported
+            .read()
+            .expect("node state read lock is not poisoned")
+            .get(node)
+            .is_some_and(|(state, _, _)| state.lan_addresses.contains(&lan_ip))
+    }
+
     /// The node's latest state (from the node state bucket or a newer converge/doctor receipt).
     pub fn latest(&self, node: &str) -> Option<NodeState> {
         self.reports
@@ -309,6 +323,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         bridge_address: Option<&'a str>,
         firewall: Option<FirewallState>,
         wireguard_peer: Option<&'a orbit_proto::state::WireGuardPeerState>,
+        lan_addresses: &'a [Ipv4Addr],
         wireguard: Option<(Option<serde_json::Value>, Option<Vec<HealthStatus>>)>,
         broker: Option<serde_json::Value>,
         dns_resolution: Option<serde_json::Value>,
@@ -344,6 +359,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         bridge_address,
         firewall,
         wireguard_peer,
+        lan_addresses,
         wireguard,
         broker,
         dns_resolution,
@@ -383,6 +399,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         bridge_address: bridge_address.as_deref(),
         firewall: *firewall,
         wireguard_peer: wireguard_peer.as_ref(),
+        lan_addresses,
         wireguard: wireguard.as_ref().map(wireguard_facts),
         broker: broker
             .as_ref()
@@ -1458,6 +1475,7 @@ mod tests {
             instance_power: Default::default(),
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
+            lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
             seq: 0,

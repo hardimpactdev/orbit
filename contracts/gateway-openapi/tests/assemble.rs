@@ -754,3 +754,53 @@ fn conn_me_names_its_wire_type() {
         );
     }
 }
+
+/// `delivery_revisions` is an owned slot of the task schema, derived from `TaskDeliveryRevision`, and optional: only
+/// the top-level task GET carries it.
+#[test]
+fn delivery_revisions_is_derived_and_optional() {
+    let doc = document();
+    let task = &doc["components"]["schemas"]["Task"];
+    let required = task["required"].as_array().expect("required");
+    assert!(!required.contains(&json!("delivery_revisions")));
+    let revisions = &task["properties"]["delivery_revisions"];
+    assert_eq!(revisions["type"], "array");
+    let stages = &revisions["items"]["properties"]["stages"];
+    assert_eq!(
+        stages["required"],
+        json!([
+            "review",
+            "checks",
+            "preview",
+            "pr",
+            "queue",
+            "merge",
+            "deployment",
+            "verification"
+        ])
+    );
+    assert_eq!(
+        stages["properties"]["deployment"]["properties"]["state"]["enum"],
+        json!([
+            "passed",
+            "active",
+            "pending",
+            "failed",
+            "blocked",
+            "superseded",
+            "not_applicable"
+        ])
+    );
+
+    let mut edited = document();
+    edited["components"]["schemas"]["Task"]["properties"]
+        .as_object_mut()
+        .expect("task properties")
+        .shift_remove("delivery_revisions");
+    let assembly = assemble_value(&edited).expect("assembles");
+    assert_eq!(
+        assembly.drift,
+        ["+/components/schemas/Task/properties/delivery_revisions".to_owned()]
+    );
+    assert!(assembly.to_bytes() == DOCUMENT, "the write restores it");
+}

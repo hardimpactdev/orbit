@@ -102,8 +102,9 @@ cases:
     timeout: 600
     covers: [main, cluster-lan, converge]
     summary: >-
-      Two non-hub Cluster members with lan_ip produce reciprocal LAN WireGuard peers in GET /api/v1/vpn,
-      and clearing lan_ip or leaving the Cluster removes them.
+      A Cluster with a Linux member and a macOS member excludes the macOS member from the Linux member's lan_peers
+      until the Mac reports lan_addresses, while the Mac still receives the present Linux member; Cluster DNS
+      answers the Router's WireGuard IP for members with no LAN override; clearing lan_ip or leaving removes peers.
     setup:
       - clone_vpn_enroll: {}
       - api:
@@ -154,7 +155,7 @@ cases:
       - api:
           method: POST
           path: clusters
-          body: {name: proof-vpn-lan-mesh}
+          body: {name: proof-vpn-lan-mesh, tld: proof-lan-test}
           save: {data.id: cluster}
           expect: {status: 201, request: none}
       - api:
@@ -165,6 +166,22 @@ cases:
           method: PUT
           path: "clusters/${cluster}/nodes/proof-lan-mac"
           expect: {status: 200, request: none}
+      - api:
+          method: PUT
+          path: "clusters/${cluster}/router/app-prod"
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: "clusters/${cluster}/activate"
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
     act:
       - api:
           method: GET
@@ -173,14 +190,17 @@ cases:
             status: 200
             request: none
             json:
-              - {path: data.lan_peers.app-prod.0.name, equals: proof-lan-mac}
-              - {path: data.lan_peers.app-prod.0.public_key, equals: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}
-              - {path: data.lan_peers.app-prod.0.endpoint, equals: "192.168.60.12:51820"}
-              - {path: data.lan_peers.app-prod.0.allowed_ips, equals: "10.232.2.214/32"}
+              # Presence gating: proof-lan-mac has not reported lan_addresses, so Linux app-prod excludes it.
+              - {path: data.lan_peers.app-prod, absent: true}
+              # The Mac member itself still receives the present Linux member.
+              - {path: data.lan_peers.proof-lan-mac, type: array, len: 1}
               - {path: data.lan_peers.proof-lan-mac.0.name, equals: app-prod}
               - {path: data.lan_peers.proof-lan-mac.0.public_key, equals: "${prod_key}"}
               - {path: data.lan_peers.proof-lan-mac.0.endpoint, equals: "192.168.60.11:51820"}
               - {path: data.lan_peers.proof-lan-mac.0.allowed_ips, equals: "${prod_wg}/32"}
+              # Cluster DNS answers the Router's WireGuard IP for members too, with no LAN overrides.
+              - {path: data.dns.suffixes.proof-lan-test, equals: "${prod_wg}"}
+              - {path: data.dns.overrides, equals: {}}
       - api:
           method: GET
           path: nodes/app-prod
@@ -189,15 +209,23 @@ cases:
             status: 200
             json:
               - {path: data.wireguard.status, equals: ok}
-              - path: data.wireguard.peers
-                contains:
-                  public_key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
-                  status: unknown
-                  reason: no_handshake
-                  last_handshake_at: null
-                  rx_bytes: null
-                  tx_bytes: null
-                  path: hub
+      - api:
+          method: POST
+          path: "clusters/${cluster}/deactivate"
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: "clusters/${cluster}/router"
+          body: {force: true}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
       - api:
           method: PATCH
           path: nodes/proof-lan-mac
@@ -223,7 +251,8 @@ cases:
             status: 200
             request: none
             json:
-              - {path: data.lan_peers.app-prod.0.endpoint, equals: "192.168.60.12:51820"}
+              - {path: data.lan_peers.app-prod, absent: true}
+              - {path: data.lan_peers.proof-lan-mac.0.endpoint, equals: "192.168.60.11:51820"}
       - api:
           method: DELETE
           path: "clusters/${cluster}/nodes/proof-lan-mac"

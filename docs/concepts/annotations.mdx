@@ -52,7 +52,7 @@ Once built, the door will forward these Hub routes and no others. This is planne
 
 ### Rollout
 
-Mac VMs will use the door first, because they have no other way to reach the Hub. Each guest's `~/.config/orbit/model.env` gains `ORBIT_SERVICES_URL=http://192.168.64.1:8319` and `ORBIT_INSTANCE_FILE`, and the guest gets `~/.config/orbit/instance` in the same format as a container's `/etc/orbit/instance`. This is planned.
+Mac VMs will use the door first, because they have no other way to reach the Hub. Each new guest already gets `~/.config/orbit/instance` in the same format as a container's `/etc/orbit/instance`, and its `~/.config/orbit/model.env` names `ORBIT_SERVICES_URL=http://192.168.64.1:8319` and the absolute path of that file as `ORBIT_INSTANCE_FILE`. An order from a Gateway that does not send the Instance's Project gets neither the file nor `ORBIT_INSTANCE_FILE`. Conn Server does not read `ORBIT_INSTANCE_FILE` yet, and the door forwards no Hub route yet. Both are planned.
 
 Linux containers call the Hub directly over their node's identity today. A later switch will move them to the same door. This is planned and follows the merge of the forwarder into the Orbit Proxy.
 

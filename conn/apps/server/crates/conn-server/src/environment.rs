@@ -37,6 +37,8 @@ pub use conn_support::inert;
 /// Orbit writes this root-owned file before an Instance's first boot, and rewrites it when it
 /// renames an Instance (`crate::reload` re-reads it).
 pub const ORBIT_INSTANCE_FILE: &str = "/etc/orbit/instance";
+/// Names another Orbit Instance file. A Mac VM guest has its facts in a home file.
+pub const ORBIT_INSTANCE_FILE_VAR: &str = "ORBIT_INSTANCE_FILE";
 const ORBIT_INSTANCE_FILE_MAX_BYTES: u64 = 64 * 1024;
 const MAX_SAFE_JS_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -110,7 +112,8 @@ impl Environment {
         fs::create_dir_all(state_dir)?;
         let environment_id = load_or_create_id(&state_dir.join("environment-id"))?;
         let label = label.filter(|l| !l.trim().is_empty());
-        let orbit_instance_file = PathBuf::from(ORBIT_INSTANCE_FILE);
+        let orbit_instance_file =
+            orbit_instance_file_from(std::env::var_os(ORBIT_INSTANCE_FILE_VAR));
         let auth = match app {
             Some(app) => AuthStore::open_with_app(state_dir.to_owned(), app)?,
             None => AuthStore::open(state_dir.join("auth.json"))?,
@@ -201,6 +204,14 @@ impl Environment {
         self.hostname_file = Some(file);
         self.reload();
     }
+}
+
+/// The Orbit Instance file: [`ORBIT_INSTANCE_FILE_VAR`] when it names one, else
+/// [`ORBIT_INSTANCE_FILE`]. [`Environment::reload`] and the reload watch read the same path.
+fn orbit_instance_file_from(from_env: Option<std::ffi::OsString>) -> PathBuf {
+    from_env
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| PathBuf::from(ORBIT_INSTANCE_FILE), PathBuf::from)
 }
 
 /// A descriptor that never changes, for states built without an [`Environment`].
@@ -549,6 +560,45 @@ mod orbit_instance_tests {
                 "url": "https://t3-1a2b3c4d.hauzer.test",
             })
         );
+    }
+
+    /// `ORBIT_INSTANCE_FILE` names the file, as a Mac VM guest's home file; empty or unset
+    /// keeps `/etc/orbit/instance`. Load and reload both read the named file.
+    #[test]
+    fn services_door_reads_instance_facts_from_the_env_file() {
+        let dir = std::env::temp_dir().join(format!("conn-env-file-{}", conn_support::uuid_v4()));
+        let home_file = dir.join("home/.config/orbit/instance");
+        fs::create_dir_all(home_file.parent().unwrap()).unwrap();
+        fs::write(&home_file, "ORBIT_PROJECT_ID=7\nORBIT_INSTANCE_ID=41\n").unwrap();
+
+        let named = orbit_instance_file_from(Some(home_file.clone().into_os_string()));
+        assert_eq!(named, home_file);
+        for unset in [None, Some(std::ffi::OsString::new())] {
+            assert_eq!(
+                orbit_instance_file_from(unset),
+                Path::new(ORBIT_INSTANCE_FILE)
+            );
+        }
+
+        let mut env = Environment::load(
+            &dir.join("state"),
+            Some("Guest".into()),
+            dir.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        if std::env::var_os(ORBIT_INSTANCE_FILE_VAR).is_none() {
+            assert_eq!(env.orbit_instance_file(), Path::new(ORBIT_INSTANCE_FILE));
+        }
+        env.set_orbit_instance_file(named);
+        assert_eq!(env.descriptor()["orbitInstance"]["projectId"], 7);
+        fs::write(&home_file, "ORBIT_PROJECT_ID=8\nORBIT_INSTANCE_ID=41\n").unwrap();
+        assert!(env.reload(), "a rewritten file reloads");
+        assert_eq!(env.descriptor()["orbitInstance"]["projectId"], 8);
+        fs::remove_file(&home_file).unwrap();
+        assert!(env.reload());
+        assert!(env.descriptor().get("orbitInstance").is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
