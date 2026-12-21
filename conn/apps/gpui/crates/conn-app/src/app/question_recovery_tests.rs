@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use conn_client::{Credential, ServerConfig};
 use conn_ws::{Exit, FromClient, FromServer, Request, encode_server_frame};
@@ -24,6 +24,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::ConnApp;
+use super::question_recovery::STREAM_ERROR_RETRY_DELAYS_FOR_TEST;
 use super::reconnect_tests::{OPEN, shell_snapshot, thread_snapshot};
 use crate::live::RT;
 use crate::ui_tests::mount_app_with_server;
@@ -218,6 +219,17 @@ fn mount_and_open(
     app
 }
 
+/// Real wall-clock budget for one wait. Every GPUI test shares the two-worker `RT`, so loopback
+/// round trips can stall for seconds under a full parallel run.
+const PUMP_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Bounded stream retry state of the open thread as `(attempts, task_pending, unhealthy)`.
+fn open_retry_state(app: &ConnApp) -> Option<(u8, bool, bool)> {
+    app.thread_env(OPEN)
+        .and_then(|env| app.stream_retry_state_for_test(env, OPEN))
+}
+
+/// Advances virtual time 25ms per step until `done` holds, with a real wall-clock deadline.
 fn pump_until(
     cx: &mut TestAppContext,
     app: &Entity<ConnApp>,
@@ -226,16 +238,111 @@ fn pump_until(
     seen: &mut Vec<SeenRequest>,
     server: &MockServer,
 ) {
-    for _ in 0..800 {
+    let deadline = Instant::now() + PUMP_DEADLINE;
+    loop {
         cx.executor().advance_clock(Duration::from_millis(25));
         cx.run_until_parked();
         seen.extend(server.seen.try_iter());
         if cx.read(|cx| done(app.read(cx), cx, seen)) {
             return;
         }
+        if Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("timed out waiting for {what}; seen requests: {seen:#?}");
+    pump_timeout(cx, app, what, seen);
+}
+
+/// Waits for real I/O and GPUI work until `done` holds without moving virtual time, so retry
+/// backoff timers only fire when a test steps them explicitly.
+fn pump_until_io(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    what: &str,
+    mut done: impl FnMut(&ConnApp, &gpui_kit::App, &[SeenRequest]) -> bool,
+    seen: &mut Vec<SeenRequest>,
+    server: &MockServer,
+) {
+    let deadline = Instant::now() + PUMP_DEADLINE;
+    loop {
+        cx.run_until_parked();
+        seen.extend(server.seen.try_iter());
+        if cx.read(|cx| done(app.read(cx), cx, seen)) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pump_timeout(cx, app, what, seen);
+}
+
+fn pump_timeout(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    what: &str,
+    seen: &[SeenRequest],
+) -> ! {
+    let retry = cx.read(|cx| open_retry_state(app.read(cx)));
+    panic!(
+        "timed out waiting for {what}; open thread retry state \
+         (attempts, task_pending, unhealthy): {retry:?}; seen requests: {seen:#?}"
+    );
+}
+
+/// Waits until subscribe attempt `attempt` has failed and its backoff retry is scheduled, then
+/// steps virtual time by exactly that retry's delay so the next attempt fires.
+fn step_failed_attempt(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    sub_calls: &AtomicUsize,
+    attempt: u8,
+    seen: &mut Vec<SeenRequest>,
+    server: &MockServer,
+) {
+    pump_until_io(
+        cx,
+        app,
+        &format!("subscribe attempt {attempt} fails and schedules its backoff retry"),
+        |app, _, _| {
+            sub_calls.load(Ordering::Acquire) == usize::from(attempt)
+                && open_retry_state(app) == Some((attempt, true, true))
+        },
+        seen,
+        server,
+    );
+    cx.executor()
+        .advance_clock(STREAM_ERROR_RETRY_DELAYS_FOR_TEST[usize::from(attempt - 1)]);
+    cx.run_until_parked();
+    seen.extend(server.seen.try_iter());
+}
+
+/// Steps a permanently failing open thread through every backoff retry and waits until the 4th
+/// attempt (1 initial + 3 retries) has failed and hit the retry bound.
+fn step_to_retry_bound(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    sub_calls: &AtomicUsize,
+    what: &str,
+    seen: &mut Vec<SeenRequest>,
+    server: &MockServer,
+) {
+    for attempt in 1..=3 {
+        step_failed_attempt(cx, app, sub_calls, attempt, seen, server);
+    }
+    pump_until_io(
+        cx,
+        app,
+        what,
+        |app, _, _| {
+            sub_calls.load(Ordering::Acquire) == 4
+                && open_retry_state(app) == Some((3, false, true))
+        },
+        seen,
+        server,
+    );
 }
 
 /// Failure (1): stale Skip returns OK with no delta -> card reconciles from authoritative
@@ -590,7 +697,8 @@ fn plain_fallback_stream_error_recovers_automatically_and_bounds_retries(cx: &mu
     let app = mount_and_open(cx, &server, &mut seen);
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
 
-    pump_until(
+    step_failed_attempt(cx, &app, &sub_calls, 1, &mut seen, &server);
+    pump_until_io(
         cx,
         &app,
         "plain fallback recovers automatically after stream error and shows Q2",
@@ -716,11 +824,11 @@ fn plain_fallback_stream_error_stops_at_retry_bound(cx: &mut TestAppContext) {
 
     let mut seen = Vec::new();
     let app = mount_and_open(cx, &server, &mut seen);
-    pump_until(
+    step_to_retry_bound(
         cx,
         &app,
+        &sub_calls,
         "bounded retries reach 4 total attempts (1 initial + 3 retries)",
-        |_, _, _| sub_calls.load(Ordering::Acquire) == 4,
         &mut seen,
         &server,
     );
@@ -841,11 +949,11 @@ fn snapshot_synchronized_then_immediate_error_stops_at_retry_bound(cx: &mut Test
 
     let mut seen = Vec::new();
     let app = mount_and_open(cx, &server, &mut seen);
-    pump_until(
+    step_to_retry_bound(
         cx,
         &app,
+        &sub_calls,
         "snapshot+synchronized then Exit::fail reaches 4 total attempts (1 initial + 3 retries)",
-        |_, _, _| sub_calls.load(Ordering::Acquire) == 4,
         &mut seen,
         &server,
     );
@@ -915,7 +1023,8 @@ fn plain_fallback_thread_stale_recovers_automatically_without_skipping_malformed
     let mut seen = Vec::new();
     let app = mount_and_open(cx, &server, &mut seen);
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
-    pump_until(
+    step_failed_attempt(cx, &app, &sub_calls, 1, &mut seen, &server);
+    pump_until_io(
         cx,
         &app,
         "plain fallback ThreadStale recovers automatically and reveals Q2",
@@ -972,11 +1081,11 @@ fn plain_fallback_persistent_thread_stale_stops_at_retry_bound(cx: &mut TestAppC
 
     let mut seen = Vec::new();
     let app = mount_and_open(cx, &server, &mut seen);
-    pump_until(
+    step_to_retry_bound(
         cx,
         &app,
+        &sub_calls,
         "persistent plain ThreadStale reaches 4 total attempts (1 initial + 3 retries)",
-        |_, _, _| sub_calls.load(Ordering::Acquire) == 4,
         &mut seen,
         &server,
     );
