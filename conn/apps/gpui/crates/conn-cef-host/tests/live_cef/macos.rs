@@ -4095,12 +4095,16 @@ fn favicons_reach_the_controller_only_for_unlocked_documents(session: &mut Sessi
     let url = format!("{origin}/favicon?icon");
     let (page, _) = session.create(&url);
     let id = page.id();
-    let (icon_url, len) = wait_event(&session.proxy, |event| match event {
-        HostToClient::Favicon { page: p, url, png } if *p == id => {
-            Some((url.clone(), png.as_bytes().len()))
-        }
-        _ => None,
-    });
+    let (icon_url, len) = wait_event_in(
+        &session.proxy,
+        "the unlocked /favicon document's icon",
+        |event| match event {
+            HostToClient::Favicon { page: p, url, png } if *p == id => {
+                Some((url.clone(), png.as_bytes().len()))
+            }
+            _ => None,
+        },
+    );
     assert_eq!(
         icon_url, url,
         "the icon names the document that declared it"
