@@ -1333,7 +1333,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         .filter(|run| {
             !matches!(
                 run.kind.as_str(),
-                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_CLUSTER_LAN
             )
         })
         .collect();
@@ -1687,7 +1687,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
         .filter(|run| {
             !matches!(
                 run.kind.as_str(),
-                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_CLUSTER_LAN
             )
         })
         .collect();
@@ -2473,21 +2473,21 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
     assert_eq!(
         kinds,
         [
-            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
         ],
         "{steps:?}"
     );
-    let staged = &steps[0].params["config"];
+    assert_eq!(
+        probe_targets(&steps[0]),
+        [("existing.prod", "192.168.6.21:443")]
+    );
+    let staged = &steps[1].params["config"];
     assert_eq!(upstream(staged, "existing.prod"), "192.168.6.21:443");
     assert_eq!(upstream(staged, "joining.prod"), "192.168.6.12:443");
     assert!(sources(staged).contains(&"192.168.6.11"), "{staged}");
     assert!(sources(staged).contains(&"192.168.6.21"), "{staged}");
-    assert_eq!(
-        probe_targets(&steps[1]),
-        [("existing.prod", "192.168.6.21:443")]
-    );
     let converged = &steps[2].params["config"];
     assert_eq!(converged["proxies"], staged["proxies"]);
     assert!(!sources(converged).contains(&"192.168.6.11"), "{converged}");
@@ -2519,24 +2519,24 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
     assert_eq!(
         kinds,
         [
-            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("vpn", action::VPN_CONVERGE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
         ],
         "{steps:?}"
     );
     assert_eq!(
-        upstream(&steps[0].params["config"], "existing.prod"),
+        probe_targets(&steps[0]),
+        [("existing.prod", "10.44.0.11:443")]
+    );
+    assert_eq!(
+        upstream(&steps[1].params["config"], "existing.prod"),
         "10.44.0.11:443"
     );
     assert_eq!(
-        upstream(&steps[0].params["config"], "joining.prod"),
+        upstream(&steps[1].params["config"], "joining.prod"),
         "192.168.6.12:443"
-    );
-    assert_eq!(
-        probe_targets(&steps[1]),
-        [("existing.prod", "10.44.0.11:443")]
     );
     let dns = &steps[2].params["dns"];
     assert!(dns["overrides"].get("existing").is_none(), "{dns}");
@@ -2564,8 +2564,8 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
     assert_eq!(
         kinds,
         [
-            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("vpn", action::VPN_CONVERGE),
         ],
         "{steps:?}"
@@ -2738,39 +2738,47 @@ async fn a_failed_live_lan_refresh_is_reported_and_the_same_request_retries_it(a
     two_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
 
-    // The new upstream fails its probe: the address stays saved, the Router keeps admitting the old source.
+    // The new upstream fails its pre-commit probe: refused with route.probe_failed, old lan_ip kept,
+    // Router Caddy untouched, and no pending refresh recorded.
+    let before = agent.runs().len();
     *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.41:443");
     let body = json!({"lan_ip": "192.168.6.41"});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
-    assert_eq!(
-        reply["error"]["code"], "cluster.member_refresh_failed",
-        "{reply}"
-    );
+    assert_eq!(reply["error"]["code"], "route.probe_failed", "{reply}");
     assert!(reply.get("meta").is_none(), "{reply}");
     let node = db::get_node("existing").await.unwrap().unwrap();
-    assert_eq!(node.lan_ip.as_deref(), Some("192.168.6.41"));
-    let pending = db::clusters::lan_refresh("existing")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(pending.obsolete, ["192.168.6.11"]);
-    let staged = last_config(&s, "router");
-    assert!(sources(&staged).contains(&"192.168.6.11"), "{staged}");
-    assert_eq!(upstream(&staged, "joining.prod"), "192.168.6.12:443");
+    assert_eq!(
+        node.lan_ip.as_deref(),
+        Some("192.168.6.11"),
+        "failed probe must keep the old lan_ip"
+    );
+    assert!(
+        db::clusters::lan_refresh("existing")
+            .await
+            .unwrap()
+            .is_none(),
+        "failed probe must record no pending refresh"
+    );
+    let steps = membership_steps(&s, before);
+    assert_eq!(steps.len(), 1, "only the pre-commit probe ran: {steps:?}");
+    assert_eq!(steps[0].kind, action::CLUSTER_ROUTER_PROBE);
+    assert_eq!(
+        upstream(&last_config(&s, "router"), "existing.prod"),
+        "192.168.6.11:443"
+    );
 
-    // The same request retries and converges.
+    // Once reachable, the same request passes its pre-commit probe, commits, and converges.
     let before = agent.runs().len();
     let (status, reply) = patch_node(&s, "existing", body).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["meta"]["skipped"], "node.unchanged");
     assert_eq!(
         reply["meta"]["cluster_refresh"]["removed_sources"],
         json!(["192.168.6.11"])
     );
     let steps = membership_steps(&s, before);
     assert_eq!(
-        probe_targets(&steps[1]),
+        probe_targets(&steps[0]),
         [("existing.prod", "192.168.6.41:443")]
     );
     let converged = last_config(&s, "router");
@@ -2843,17 +2851,16 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
         }
     };
 
-    // A failed refresh, then the old procedure: deactivate and activate. The reactivated Router converges on the new
-    // address and no longer admits the old one.
-    *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.41:443");
-    let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": "192.168.6.41"})).await;
+    // A failed post-commit refresh (DNS refuses after probe passed), then the old procedure: deactivate and activate.
+    // The reactivated Router converges on the new address and no longer admits the old one.
+    REFUSE_EXISTING_LAN_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": null})).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert!(sources(&last_config(&s, "router")).contains(&"192.168.6.11"));
     cycle().await;
     let config = last_config(&s, "router");
     assert!(!sources(&config).contains(&"192.168.6.11"), "{config}");
-    assert!(sources(&config).contains(&"192.168.6.41"), "{config}");
-    assert_eq!(upstream(&config, "existing.prod"), "192.168.6.41:443");
+    assert_eq!(upstream(&config, "existing.prod"), "10.44.0.11:443");
     assert!(
         db::clusters::lan_refresh("existing")
             .await
@@ -2861,9 +2868,11 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
             .is_none()
     );
 
-    // While a refresh is unfinished, a live Route publication keeps the old address admitted.
-    *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
-    let body = json!({"lan_ip": "192.168.6.51"});
+    // Restore LAN address, then fail a second post-commit refresh so a live Route publication keeps the old address.
+    let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": "192.168.6.41"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    REFUSE_EXISTING_LAN_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+    let body = json!({"lan_ip": null});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     private_route(&s, "joining", "second.prod").await;
@@ -2891,6 +2900,6 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
     activate(&s).await;
     let config = last_config(&s, "router");
     assert!(!sources(&config).contains(&"192.168.6.41"), "{config}");
-    assert!(sources(&config).contains(&"192.168.6.51"), "{config}");
+    assert_eq!(upstream(&config, "existing.prod"), "10.44.0.11:443");
     assert_eq!(upstream(&config, "second.prod"), "192.168.6.12:443");
 }

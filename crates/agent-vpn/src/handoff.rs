@@ -101,11 +101,13 @@ pub fn render_peer_switch(
         .to_string();
     let input = peer::Input {
         address,
+        listen_port: None,
         hub: peer::Hub {
             public_key: public_key.into(),
             endpoint: pinned,
             allowed_ips,
         },
+        lan_peers: Vec::new(),
         dns: None,
     };
     input.validate()?;

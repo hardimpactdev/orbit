@@ -95,3 +95,147 @@ cases:
             request: none
             json:
               - {path: data.hub, equals: app-dev}
+
+  - id: cluster-lan-peers-mesh
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 600
+    covers: [main, cluster-lan, converge]
+    summary: >-
+      Two non-hub Cluster members with lan_ip produce reciprocal LAN WireGuard peers in GET /api/v1/vpn,
+      and clearing lan_ip or leaving the Cluster removes them.
+    setup:
+      - clone_vpn_enroll: {}
+      - api:
+          method: PATCH
+          path: vpn
+          body:
+            address: "${app-dev.ip}/24"
+            listen_port: 51820
+            endpoint: null
+            domain: "${gateway.domain_suffix}"
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: vpn/converge
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: GET
+          path: nodes/app-prod
+          save:
+            data.wireguard_ip: prod_wg
+            data.wireguard_public_key: prod_key
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: proof-lan-mac
+            agent: false
+            platform: macos
+            wireguard_ip: "10.232.2.214"
+            wireguard_public_key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+          expect: {status: 201, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: "192.168.60.11"}
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: nodes/proof-lan-mac
+          body: {lan_ip: "192.168.60.12"}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-vpn-lan-mesh}
+          save: {data.id: cluster}
+          expect: {status: 201, request: none}
+      - api:
+          method: PUT
+          path: "clusters/${cluster}/nodes/app-prod"
+          expect: {status: 200, request: none}
+      - api:
+          method: PUT
+          path: "clusters/${cluster}/nodes/proof-lan-mac"
+          expect: {status: 200, request: none}
+    act:
+      - api:
+          method: GET
+          path: vpn
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.lan_peers.app-prod.0.name, equals: proof-lan-mac}
+              - {path: data.lan_peers.app-prod.0.public_key, equals: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}
+              - {path: data.lan_peers.app-prod.0.endpoint, equals: "192.168.60.12:51820"}
+              - {path: data.lan_peers.app-prod.0.allowed_ips, equals: "10.232.2.214/32"}
+              - {path: data.lan_peers.proof-lan-mac.0.name, equals: app-prod}
+              - {path: data.lan_peers.proof-lan-mac.0.public_key, equals: "${prod_key}"}
+              - {path: data.lan_peers.proof-lan-mac.0.endpoint, equals: "192.168.60.11:51820"}
+              - {path: data.lan_peers.proof-lan-mac.0.allowed_ips, equals: "${prod_wg}/32"}
+      - api:
+          method: PATCH
+          path: nodes/proof-lan-mac
+          body: {lan_ip: null}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: vpn
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.lan_peers, equals: {}}
+      - api:
+          method: PATCH
+          path: nodes/proof-lan-mac
+          body: {lan_ip: "192.168.60.12"}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: vpn
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.lan_peers.app-prod.0.endpoint, equals: "192.168.60.12:51820"}
+      - api:
+          method: DELETE
+          path: "clusters/${cluster}/nodes/proof-lan-mac"
+          body: {force: true}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: vpn
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.lan_peers, equals: {}}
+    expect:
+      - api:
+          method: DELETE
+          path: "clusters/${cluster}/nodes/app-prod"
+          body: {force: true}
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: "clusters/${cluster}"
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: null}
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: nodes/proof-lan-mac
+          body: {force: true, offline: true}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}

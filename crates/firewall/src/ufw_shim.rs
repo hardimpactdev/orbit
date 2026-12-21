@@ -1,8 +1,10 @@
-//! The only UFW integration. It adds or removes two static Instance bridge rules on shared hosts.
+//! The only UFW integration. Manages Orbit's coexistence rules (static Instance bridge rules and Cluster LAN allow
+//! rules) on shared hosts where an external active `ufw` owns host policy. Never touches rules Orbit did not create.
 
-use std::{io, time::Duration};
+use std::{collections::BTreeSet, io, net::Ipv4Addr, num::NonZeroU16, time::Duration};
 
 use orbit_command::{BoundedCommand, Error};
+use orbit_proto::firewall::{ClusterLanAllow, ClusterLanProtocol};
 
 use crate::policy;
 
@@ -63,6 +65,113 @@ pub fn ensure_bridge(bridge: &str) -> Result<bool, String> {
 /// Returns an error for an invalid interface or failed UFW command.
 pub fn remove_bridge(bridge: &str) -> Result<bool, String> {
     bridge_rules(UFW, bridge, Change::Remove).map_err(|err| err.to_string())
+}
+
+/// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, adding missing rules and deleting only stale
+/// rules tagged for `prefix`. Never touches rules Orbit did not create.
+///
+/// # Errors
+/// Returns an error for an invalid name prefix or failed UFW command.
+pub fn sync_cluster_lan(prefix: &str, allows: &[ClusterLanAllow]) -> Result<bool, String> {
+    sync_cluster_lan_with(UFW, prefix, allows).map_err(|err| err.to_string())
+}
+
+fn cluster_lan_comment(prefix: &str, allow: ClusterLanAllow) -> String {
+    format!(
+        "{prefix}-cluster-lan:{}:{}:{}",
+        allow.source,
+        allow.protocol.as_str(),
+        allow.port
+    )
+}
+
+fn parse_cluster_lan_comment(prefix: &str, line: &str) -> Option<ClusterLanAllow> {
+    let trimmed = line.trim_end();
+    let comment = trimmed.rsplit_once(" comment '")?.1.strip_suffix('\'')?;
+    let rest = comment.strip_prefix(&format!("{prefix}-cluster-lan:"))?;
+    let mut parts = rest.split(':');
+    let source: Ipv4Addr = parts.next()?.parse().ok()?;
+    let protocol = match parts.next()? {
+        "tcp" => ClusterLanProtocol::Tcp,
+        "udp" => ClusterLanProtocol::Udp,
+        _ => return None,
+    };
+    let port: NonZeroU16 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ClusterLanAllow {
+        source,
+        protocol,
+        port,
+    })
+}
+
+fn sync_cluster_lan_with(ufw: &str, prefix: &str, allows: &[ClusterLanAllow]) -> io::Result<bool> {
+    if !orbit_proto::is_name_prefix(prefix) {
+        return Err(io::Error::other(format!("invalid name prefix: {prefix}")));
+    }
+    let desired: BTreeSet<ClusterLanAllow> = allows
+        .iter()
+        .copied()
+        .filter(|allow| allow.source.is_private())
+        .collect();
+    if !desired.is_empty() && !status(ufw)? {
+        return Ok(false);
+    }
+    let Some(added) = run(ufw, &["show", "added"])? else {
+        return Ok(false);
+    };
+    let existing: BTreeSet<ClusterLanAllow> = added
+        .lines()
+        .filter_map(|line| parse_cluster_lan_comment(prefix, line))
+        .collect();
+    let mut changed = false;
+    for stale in existing.difference(&desired) {
+        let source = stale.source.to_string();
+        let port = stale.port.to_string();
+        let comment = cluster_lan_comment(prefix, *stale);
+        let args = [
+            "--force",
+            "delete",
+            "allow",
+            "in",
+            "proto",
+            stale.protocol.as_str(),
+            "from",
+            &source,
+            "to",
+            "any",
+            "port",
+            &port,
+            "comment",
+            &comment,
+        ];
+        run(ufw, &args)?.ok_or(io::ErrorKind::NotFound)?;
+        changed = true;
+    }
+    for rule in desired.difference(&existing) {
+        let source = rule.source.to_string();
+        let port = rule.port.to_string();
+        let comment = cluster_lan_comment(prefix, *rule);
+        let args = [
+            "allow",
+            "in",
+            "proto",
+            rule.protocol.as_str(),
+            "from",
+            &source,
+            "to",
+            "any",
+            "port",
+            &port,
+            "comment",
+            &comment,
+        ];
+        run(ufw, &args)?.ok_or(io::ErrorKind::NotFound)?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

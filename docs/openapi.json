@@ -780,6 +780,7 @@
                             "domain",
                             "hub",
                             "peers",
+                            "lan_peers",
                             "peer_dns_domains",
                             "dns",
                             "zone_digest",
@@ -836,6 +837,39 @@
                                   }
                                 },
                                 "additionalProperties": false
+                              }
+                            },
+                            "lan_peers": {
+                              "type": "object",
+                              "description": "Reciprocal WireGuard LAN peers per Cluster member where both members have a recorded lan_ip.",
+                              "additionalProperties": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "required": [
+                                    "name",
+                                    "public_key",
+                                    "endpoint",
+                                    "allowed_ips"
+                                  ],
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "public_key": {
+                                      "type": "string"
+                                    },
+                                    "endpoint": {
+                                      "type": "string",
+                                      "example": "192.168.6.30:51820"
+                                    },
+                                    "allowed_ips": {
+                                      "type": "string",
+                                      "example": "10.44.0.6/32"
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                }
                               }
                             },
                             "peer_dns_domains": {
@@ -980,6 +1014,7 @@
                             "domain",
                             "hub",
                             "peers",
+                            "lan_peers",
                             "peer_dns_domains",
                             "dns",
                             "zone_digest",
@@ -1036,6 +1071,39 @@
                                   }
                                 },
                                 "additionalProperties": false
+                              }
+                            },
+                            "lan_peers": {
+                              "type": "object",
+                              "description": "Reciprocal WireGuard LAN peers per Cluster member where both members have a recorded lan_ip.",
+                              "additionalProperties": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "required": [
+                                    "name",
+                                    "public_key",
+                                    "endpoint",
+                                    "allowed_ips"
+                                  ],
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "public_key": {
+                                      "type": "string"
+                                    },
+                                    "endpoint": {
+                                      "type": "string",
+                                      "example": "192.168.6.30:51820"
+                                    },
+                                    "allowed_ips": {
+                                      "type": "string",
+                                      "example": "10.44.0.6/32"
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                }
                               }
                             },
                             "peer_dns_domains": {
@@ -1739,7 +1807,7 @@
             "$ref": "#/components/responses/ValidationFailed"
           },
           "502": {
-            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish. Or the node could not resolve private names at its new `lan_ip` resolver, which was undone (`node.dns_server_override_unreachable`). Or the `lan_ip` is saved but its Cluster did not converge on it (`cluster.member_refresh_failed`); sending the same request again retries the refresh.",
+            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish. Or the node could not resolve private names at its new `lan_ip` resolver, which was undone (`node.dns_server_override_unreachable`). Or the active Cluster Router could not reach the member's private Routes at its candidate `lan_ip`, so the old `lan_ip` stays (`route.probe_failed`). Or the `lan_ip` is saved after the probe passed but its Cluster did not finish converging on it (`cluster.member_refresh_failed`); sending the same request again retries the refresh.",
             "content": {
               "application/json": {
                 "schema": {

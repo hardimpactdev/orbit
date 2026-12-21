@@ -182,3 +182,73 @@ fn failed_or_unrecognized_status_leaves_bridge_rules_untouched() {
     assert!(!dir.join("rules").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    let dir = temp_dir("cluster-lan");
+    let ufw = fake_ufw(&dir);
+    fs::write(
+        dir.join("rules"),
+        concat!(
+            "ufw allow 22/tcp comment 'host-ssh'\n",
+            "ufw allow in on orbitinst0 comment 'orbitinst0-in'\n",
+            "ufw allow in proto udp from 192.168.6.99 to any port 51820 comment 'other-cluster-lan:192.168.6.99:udp:51820'\n",
+        ),
+    )
+    .expect("seed");
+
+    let wg = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 40),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    };
+    let caddy = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 20),
+        protocol: ClusterLanProtocol::Tcp,
+        port: NonZeroU16::new(8443).unwrap(),
+    };
+    let public = ClusterLanAllow {
+        source: Ipv4Addr::new(203, 0, 113, 5),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    };
+
+    assert!(sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy, public]).unwrap());
+    let rules = fs::read_to_string(dir.join("rules")).unwrap();
+    assert!(rules.contains("ufw allow 22/tcp comment 'host-ssh'"));
+    assert!(rules.contains("ufw allow in on orbitinst0 comment 'orbitinst0-in'"));
+    assert!(rules.contains("comment 'other-cluster-lan:192.168.6.99:udp:51820'"));
+    assert!(rules.contains(
+        "ufw allow in proto udp from 192.168.6.40 to any port 51820 comment 'orbit-cluster-lan:192.168.6.40:udp:51820'"
+    ));
+    assert!(rules.contains(
+        "ufw allow in proto tcp from 192.168.6.20 to any port 8443 comment 'orbit-cluster-lan:192.168.6.20:tcp:8443'"
+    ));
+    assert!(!rules.contains("203.0.113.5"));
+
+    // Repeating is a no-op.
+    assert!(!sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy]).unwrap());
+
+    // Replacing removes only stale orbit-cluster-lan rules and keeps unrelated rules intact.
+    let wg_new = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 41),
+        ..wg
+    };
+    assert!(sync_cluster_lan_with(&ufw, "orbit", &[wg_new]).unwrap());
+    let rules = fs::read_to_string(dir.join("rules")).unwrap();
+    assert!(rules.contains("ufw allow 22/tcp comment 'host-ssh'"));
+    assert!(rules.contains("comment 'other-cluster-lan:192.168.6.99:udp:51820'"));
+    assert!(!rules.contains("192.168.6.40"));
+    assert!(!rules.contains("8443"));
+    assert!(rules.contains("192.168.6.41"));
+
+    // Clearing removes the remaining orbit-cluster-lan rule only.
+    assert!(sync_cluster_lan_with(&ufw, "orbit", &[]).unwrap());
+    let rules = fs::read_to_string(dir.join("rules")).unwrap();
+    assert!(!rules.contains("orbit-cluster-lan:"));
+    assert!(rules.contains("ufw allow 22/tcp comment 'host-ssh'"));
+    assert!(rules.contains("comment 'other-cluster-lan:192.168.6.99:udp:51820'"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

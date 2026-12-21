@@ -641,11 +641,8 @@ async fn update_node(
         wireguard: address.is_some(),
         caddy_ports: caddy_ports_changed,
     };
-    let live = check_cluster_change(
-        db::clusters::for_member(&current.name).await?.as_ref(),
-        &current.name,
-        change,
-    )?;
+    let member_cluster = db::clusters::for_member(&current.name).await?;
+    let live = check_cluster_change(member_cluster.as_ref(), &current.name, change)?;
     if live.is_some() {
         check_lan_fallback(&current, lan_ip).await?;
     }
@@ -670,6 +667,27 @@ async fn update_node(
             ),
         ));
     }
+    if let Some(Some(ip)) = lan_ip
+        && let Some(cluster) = &member_cluster
+        && db::clusters::lan_ip_holder(cluster.id, &current.name, &ip.to_string())
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::conflict(
+            "cluster.lan_ip_conflict",
+            "Another member of the Cluster has the same LAN address.",
+        ));
+    }
+    // Probe the candidate LAN address from the active Cluster Router BEFORE committing the change.
+    // On probe failure, refuse with the probe error and keep the previous address untouched.
+    let pre_probed = match (live, lan_ip) {
+        (Some(id), Some(candidate)) => Some(
+            crate::operations::clusters::probe_member_lan(state, id, &current.name, candidate)
+                .await
+                .map_err(probe_api_error)?,
+        ),
+        _ => None,
+    };
     if name.is_some() || address.is_some() || key.is_some() {
         if db::node_removal::claimed(&current.name).await? {
             return Err(ApiError::conflict(
@@ -815,9 +833,7 @@ async fn update_node(
             .roles
             .iter()
             .any(|r| r.role == "dns" && r.status == "active");
-    if key.is_some() || address.is_some() || name.is_some() || dns_lan_changed {
-        crate::vpn::refresh(state).await;
-    }
+    let cluster_lan_changed = member_cluster.is_some() && (lan_ip.is_some() || caddy_ports_changed);
     let resolver_converge = match resolver {
         Some((next, proof)) => {
             Some(converge_resolver(state, &current, &renamed, next, proof).await?)
@@ -828,7 +844,7 @@ async fn update_node(
     // recorded, and repeating the same request retries the refresh.
     let cluster_refresh = match (live, cluster_lock) {
         (Some(id), Some(_lock)) => Some(
-            crate::operations::clusters::refresh_member_lan(state, id, &renamed)
+            crate::operations::clusters::refresh_member_lan(state, id, &renamed, pre_probed)
                 .await
                 .map_err(|error| {
                     ApiError::new(
@@ -843,6 +859,17 @@ async fn update_node(
         ),
         _ => None,
     };
+    if lan_ip == Some(None) && member_cluster.is_some() {
+        crate::vpn::sync_cluster_lan_firewall_for(state, &renamed).await;
+    }
+    if key.is_some()
+        || address.is_some()
+        || name.is_some()
+        || dns_lan_changed
+        || cluster_lan_changed
+    {
+        crate::vpn::refresh(state).await;
+    }
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
     let runtimes = orbit_gateway_core::converge::runtimes_digest(&n).await?;
@@ -892,6 +919,26 @@ struct ClusterAddressChange {
 
 fn router_change_required(message: impl Into<String>) -> ApiError {
     ApiError::conflict("cluster.router_change_required", message)
+}
+
+fn probe_api_error(error: crate::operations::JobError) -> ApiError {
+    let code = match error.code() {
+        "route.probe_failed" => "route.probe_failed",
+        "route.target_invalid" => "route.target_invalid",
+        "cluster.router_change_required" => "cluster.router_change_required",
+        "cluster.router_node_invalid" => "cluster.router_node_invalid",
+        "pki.no_caddy" => "pki.no_caddy",
+        "node.unreachable" | "node.offline" => "node.unreachable",
+        _ => "route.probe_failed",
+    };
+    let status = match code {
+        "cluster.router_change_required"
+        | "cluster.router_node_invalid"
+        | "route.target_invalid"
+        | "node.unreachable" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(status, code, error.message().to_owned())
 }
 
 fn cluster_changed() -> ApiError {

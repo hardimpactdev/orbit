@@ -63,12 +63,18 @@ This phase of `node.converge` repairs managed Linux peers after the hub has conv
 ```json
 {
   "address": "10.6.0.5/24",
+  "listen_port": 51820,
   "hub": {"public_key": "<hub key>", "endpoint": "vpn.example.net:51820", "allowed_ips": "10.6.0.0/24"},
+  "lan_peers": [
+    {"name": "mini", "public_key": "<peer key>", "endpoint": "192.168.6.30:51820", "allowed_ips": "10.6.0.6/32"}
+  ],
   "dns": {"server": "10.6.0.1", "domains": ["orbit", "test"],
           "check": {"private": "gateway.orbit", "public": "example.com"}}
 }
 ```
 
+- `listen_port` (optional, 1 to 65535): set to the fleet's WireGuard listen port (the hub's `listen_port`) for Cluster members with a recorded `lan_ip`, so peers on the same LAN can address them. Omitted for nodes outside a Cluster or without a `lan_ip`.
+- `lan_peers` (optional, omitted when empty): same-Cluster peers where both this node and the peer have a recorded `lan_ip`, a WireGuard address in `hub.allowed_ips`, and a public key (including macOS members; never the VPN hub itself). Each entry carries `name`, `public_key`, `endpoint` (`<peer lan_ip>:<listen_port>`), and `allowed_ips` (`<peer wireguard_ip>/32`). Older Technicians ignore unknown fields; Technicians that understand `lan_peers` keep the hub peer and its `hub.allowed_ips` untouched and decide LAN reachability locally.
 - `dns` is the split DNS policy, rendered as `PeerDnsPolicy` does it: the VPN domain, `orbit`, every Cluster and Node TLD and every private Route domain outside them; lowercase, 1 to 512. `null` leaves the node's resolver alone and removes an earlier policy. `check` is optional: it needs public DNS on the node.
 - Output: `{"interface", "public_key", "key_created", "config_changed", "started", "key_changed", "address_changed", "peer_changed", "unit": {"name", "file_changed", "enabled", "legacy_disabled", "started"}, "legacy_apparmor_removed", "dns": {"server", "domains", "changed", "checked"} | null}`.
 - **Rekey.** `key_created: true` means the key file was missing: the node made a new pair and runs it. The Gateway records `public_key` as the node's key and sends `vpn.converge` to the hub. Until then the node's tunnel is down. This replaces `node:agent:rekey`.

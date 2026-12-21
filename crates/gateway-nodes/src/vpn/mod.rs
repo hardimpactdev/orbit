@@ -15,12 +15,15 @@
 mod address;
 pub use orbit_gateway_core::vpn_zone as zone;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU16;
 
 use chrono::Utc;
 use futures::future::join_all;
 use orbit_proto::action;
+use orbit_proto::firewall::{ClusterLanAllow, ClusterLanProtocol, ClusterLanRules};
+use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::state::wireguard_peer_input_digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -106,11 +109,23 @@ struct HubInput {
     dns: Option<zone::Zone>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LanPeer {
+    name: String,
+    public_key: String,
+    endpoint: String,
+    allowed_ips: String,
+}
+
 #[derive(Serialize)]
 struct PeerInput {
     address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listen_port: Option<u16>,
     #[serde(flatten)]
     policy: PeerPolicy,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lan_peers: Vec<LanPeer>,
 }
 
 #[derive(Serialize)]
@@ -168,6 +183,13 @@ struct Desired {
     peers: Vec<store::Peer>,
     zone: zone::Zone,
     domains: Vec<String>,
+    /// Non-hub Cluster members with a private `lan_ip`: each gets the fleet's fixed WireGuard listen port.
+    lan_listen_nodes: BTreeSet<String>,
+    /// Reciprocal LAN WireGuard peers per Cluster member where both nodes have a `lan_ip`.
+    lan_peers: BTreeMap<String, Vec<LanPeer>>,
+    /// Inbound LAN allow rules per Cluster member with a `lan_ip` (WireGuard UDP from cluster peers, Caddy TCP from
+    /// cluster Router).
+    cluster_lan_allows: BTreeMap<String, Vec<ClusterLanAllow>>,
 }
 
 /// The Gateway's serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`), independent of the VPN hub.
@@ -293,6 +315,14 @@ async fn desired(
         .map(|node| node.name.as_str())
         .collect();
     imported_peers.retain(|peer| !keyed_nodes.contains(peer.name.as_str()));
+    let subnet = settings
+        .address
+        .parse::<HubAddress>()
+        .ok()
+        .map(|hub| hub.subnet);
+    let lan_listen_nodes = cluster_lan_listen_nodes(&nodes, &clusters, hub_name);
+    let lan_peers = cluster_lan_peers(&nodes, &clusters, hub_name, subnet, settings.listen_port);
+    let cluster_lan_allows = cluster_lan_allows(&nodes, &clusters, settings.listen_port);
     let peers = imported_peers
         .into_iter()
         .chain(nodes.into_iter().filter_map(|n| {
@@ -310,7 +340,161 @@ async fn desired(
         peers,
         zone: dns,
         domains,
+        lan_listen_nodes,
+        lan_peers,
+        cluster_lan_allows,
     })
+}
+
+/// Non-hub Cluster members with a valid private `lan_ip`: each needs a fixed WireGuard listen port.
+fn cluster_lan_listen_nodes(
+    nodes: &[db::Node],
+    clusters: &[db::clusters::Cluster],
+    hub_name: Option<&str>,
+) -> BTreeSet<String> {
+    let by_name: BTreeMap<&str, &db::Node> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+    let mut out = BTreeSet::new();
+    for cluster in clusters {
+        for member in &cluster.nodes {
+            if hub_name == Some(member.as_str()) {
+                continue;
+            }
+            if by_name
+                .get(member.as_str())
+                .and_then(|n| n.lan_ip.as_deref())
+                .and_then(crate::lan::private_host)
+                .is_some()
+            {
+                out.insert(member.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Reciprocal WireGuard LAN peers for every same-Cluster pair where both members have a valid private `lan_ip`, a
+/// WireGuard IP inside `subnet`, and a recorded public key (including macOS members). Excludes the VPN hub itself,
+/// which is already configured through `hub`.
+fn cluster_lan_peers(
+    nodes: &[db::Node],
+    clusters: &[db::clusters::Cluster],
+    hub_name: Option<&str>,
+    subnet: Option<ipnet::Ipv4Net>,
+    listen_port: u16,
+) -> BTreeMap<String, Vec<LanPeer>> {
+    let by_name: BTreeMap<&str, &db::Node> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+    let mut out = BTreeMap::new();
+    for cluster in clusters {
+        let mut eligible: Vec<(&str, Ipv4Addr, Ipv4Addr, &str)> = cluster
+            .nodes
+            .iter()
+            .filter_map(|name| {
+                if hub_name == Some(name.as_str()) {
+                    return None;
+                }
+                let node = *by_name.get(name.as_str())?;
+                let lan = crate::lan::private_host(node.lan_ip.as_deref()?)?;
+                let wg: Ipv4Addr = node.wireguard_ip.as_deref()?.parse().ok()?;
+                if subnet.is_some_and(|net| !net.contains(&wg)) {
+                    return None;
+                }
+                let key = node.wireguard_public_key.as_deref()?;
+                Some((node.name.as_str(), lan, wg, key))
+            })
+            .collect();
+        eligible.sort_unstable_by_key(|(name, _, _, _)| *name);
+        if eligible.len() < 2 {
+            continue;
+        }
+        for &(name, _, _, _) in &eligible {
+            let peers: Vec<LanPeer> = eligible
+                .iter()
+                .filter(|&&(other, _, _, _)| other != name)
+                .map(|&(other, lan, wg, key)| LanPeer {
+                    name: other.to_owned(),
+                    public_key: key.to_owned(),
+                    endpoint: format!("{lan}:{listen_port}"),
+                    allowed_ips: format!("{wg}/32"),
+                })
+                .collect();
+            out.insert(name.to_owned(), peers);
+        }
+    }
+    out
+}
+
+/// Inbound LAN allow rules for each Cluster member with a private `lan_ip`:
+/// - UDP on `listen_port` from every other Cluster member's `lan_ip`;
+/// - TCP on the member's effective Caddy HTTP and HTTPS ports from the Cluster Router's `lan_ip`.
+fn cluster_lan_allows(
+    nodes: &[db::Node],
+    clusters: &[db::clusters::Cluster],
+    listen_port: u16,
+) -> BTreeMap<String, Vec<ClusterLanAllow>> {
+    let by_name: BTreeMap<&str, &db::Node> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+    let mut out = BTreeMap::new();
+    let wg_port = NonZeroU16::new(listen_port);
+    for cluster in clusters {
+        let members: Vec<(&db::Node, Ipv4Addr)> = cluster
+            .nodes
+            .iter()
+            .filter_map(|name| {
+                let node = *by_name.get(name.as_str())?;
+                let lan = crate::lan::private_host(node.lan_ip.as_deref()?)?;
+                Some((node, lan))
+            })
+            .collect();
+        let routers: Vec<(&str, Ipv4Addr)> = cluster
+            .router
+            .iter()
+            .chain(cluster.retiring_router.iter())
+            .filter_map(|name| {
+                let node = *by_name.get(name.as_str())?;
+                let lan = crate::lan::private_host(node.lan_ip.as_deref()?)?;
+                Some((name.as_str(), lan))
+            })
+            .collect();
+        for &(member, _) in &members {
+            let mut allows = BTreeSet::new();
+            if let Some(port) = wg_port {
+                for &(other, other_lan) in &members {
+                    if other.name != member.name {
+                        allows.insert(ClusterLanAllow {
+                            source: other_lan,
+                            protocol: ClusterLanProtocol::Udp,
+                            port,
+                        });
+                    }
+                }
+            }
+            let caddy_http = member
+                .settings
+                .caddy_http_port
+                .unwrap_or(DEFAULT_CADDY_HTTP_PORT);
+            let caddy_https = member
+                .settings
+                .caddy_https_port
+                .unwrap_or(DEFAULT_CADDY_HTTPS_PORT);
+            for &(router_name, router_lan) in &routers {
+                if router_name != member.name {
+                    for port in [caddy_http, caddy_https]
+                        .into_iter()
+                        .filter_map(NonZeroU16::new)
+                    {
+                        allows.insert(ClusterLanAllow {
+                            source: router_lan,
+                            protocol: ClusterLanProtocol::Tcp,
+                            port,
+                        });
+                    }
+                }
+            }
+            if !allows.is_empty() {
+                out.insert(member.name.clone(), allows.into_iter().collect());
+            }
+        }
+    }
+    out
 }
 
 /// The members of active Clusters, whose private Routes only a stored Cluster answer may publish.
@@ -332,7 +516,11 @@ async fn dns_owner() -> Result<store::DnsOwner, JobError> {
 
 /// The fleet's shared policy. Its resolver is the default one, the `dns` holder's WireGuard address; a node's override
 /// is applied in [`peer_input`] only.
-async fn peer_policy(hub: &Hub, owner: &store::DnsOwner) -> Result<PeerPolicy, JobError> {
+fn peer_policy_with_domains(
+    hub: &Hub,
+    owner: &store::DnsOwner,
+    domains: Vec<String>,
+) -> Result<PeerPolicy, JobError> {
     let Some(server) = owner
         .wireguard_ip
         .filter(|address| hub.address.subnet.contains(address))
@@ -351,11 +539,6 @@ async fn peer_policy(hub: &Hub, owner: &store::DnsOwner) -> Result<PeerPolicy, J
             "The hub has no recorded public key.",
         ));
     };
-    // The serving host only answers `gateway.orbit`, which the `orbit` routing domain always covers.
-    let domains = desired(&hub.settings, Some(&hub.node.name), None)
-        .await
-        .map_err(db_err)?
-        .domains;
     Ok(PeerPolicy {
         hub: PeerHub {
             public_key,
@@ -385,7 +568,10 @@ async fn peer_input(hub: &Hub, node: &db::Node) -> Result<Option<Value>, JobErro
         ));
     }
     let owner = dns_owner().await?;
-    let mut policy = peer_policy(hub, &owner).await?;
+    let desired = desired(&hub.settings, Some(&hub.node.name), None)
+        .await
+        .map_err(db_err)?;
+    let mut policy = peer_policy_with_domains(hub, &owner, desired.domains)?;
     if let Some(server) = resolver_override(node, &owner)? {
         policy.dns.check = (Some(server) != owner.wireguard_ip).then(|| PeerDnsCheck {
             private: zone::normalize(&format!("{}.{}", owner.node, hub.settings.domain)),
@@ -393,9 +579,20 @@ async fn peer_input(hub: &Hub, node: &db::Node) -> Result<Option<Value>, JobErro
         });
         policy.dns.server = server;
     }
+    let listen_port = desired
+        .lan_listen_nodes
+        .contains(&node.name)
+        .then_some(hub.settings.listen_port);
+    let lan_peers = desired
+        .lan_peers
+        .get(&node.name)
+        .cloned()
+        .unwrap_or_default();
     params(PeerInput {
         address: format!("{address}/{}", hub.address.subnet.prefix_len()),
+        listen_port,
         policy,
+        lan_peers,
     })
     .map(Some)
 }
@@ -506,6 +703,7 @@ pub async fn view(state: &AppState) -> db::Result<serde_json::Value> {
             "domain": settings.domain,
             "hub": name,
             "peers": desired.peers,
+            "lan_peers": desired.lan_peers,
             "peer_dns_domains": desired.domains,
             "dns": desired.zone,
             "zone_digest": settings.zone_digest,
@@ -984,6 +1182,14 @@ pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> 
         return publish(state, Push::Repair).await;
     }
     let mut out = converge_peer(state, node, mode).await?;
+    let desired = desired(&hub.settings, Some(&hub.node.name), None)
+        .await
+        .map_err(db_err)?;
+    if let Some(allows) = desired.cluster_lan_allows.get(node) {
+        out["cluster_lan_firewall"] = send_cluster_lan_firewall(state, node, allows)
+            .await
+            .unwrap_or_else(|e| json!({"error": e.message()}));
+    }
     if out.get("skipped").is_none() {
         out["hub_update"] = publish(state, Push::Changed).await?;
     } else if out["skipped"] == "vpn.unchanged" {
@@ -991,6 +1197,72 @@ pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> 
         out["hub_update"] = publish_hub(state, Push::Changed).await?;
     }
     Ok(out)
+}
+
+async fn send_cluster_lan_firewall(
+    state: &AppState,
+    node: &str,
+    allows: &[ClusterLanAllow],
+) -> JobResult {
+    let input = params(ClusterLanRules {
+        allows: allows.to_vec(),
+    })?;
+    let step = format!(
+        "{:x}",
+        Sha256::digest(format!("{node}/cluster-lan/{}", digest(&input)?))
+    );
+    operations::send_step(
+        state,
+        node,
+        action::FIREWALL_CLUSTER_LAN,
+        &step[..32],
+        input,
+    )
+    .await
+}
+
+/// Syncs `node`'s Cluster LAN allow rules directly (including clearing them to empty when the node leaves a Cluster
+/// or clears its `lan_ip`). Skips offline, non-Linux, or agentless nodes.
+pub async fn sync_cluster_lan_firewall_for(state: &AppState, node: &str) {
+    let result = async {
+        let Some(record) = db::get_node(node).await? else {
+            return Ok(());
+        };
+        if !record.agent
+            || record.platform != "linux"
+            || !state.presence.is_online(node)
+            || db::node_removal::claimed(node).await?
+        {
+            return Ok(());
+        }
+        let listen_port = match store::settings().await? {
+            Some(settings) => settings.listen_port,
+            None => state
+                .firewall_ports
+                .transport()
+                .wireguard
+                .map_or(crate::firewall::DEFAULT_WIREGUARD_PORT, NonZeroU16::get),
+        };
+        let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
+        let removing = store::removing_nodes().await?;
+        nodes.retain(|n| !removing.contains(&n.name));
+        let clusters = db::clusters::list().await?;
+        let allows = cluster_lan_allows(&nodes, &clusters, listen_port)
+            .remove(node)
+            .unwrap_or_default();
+        if let Err(error) = send_cluster_lan_firewall(state, node, &allows).await {
+            tracing::warn!(
+                %node,
+                error = %error.message(),
+                "could not sync Cluster LAN firewall rules"
+            );
+        }
+        Ok::<(), laravel::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::error!(%node, %error, "could not compute Cluster LAN firewall rules");
+    }
 }
 
 async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobResult {
@@ -1082,15 +1354,24 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
     let Some(hub) = hub().await.map_err(db_err)? else {
         return Ok(out);
     };
-    let policy = digest(&params(peer_policy(&hub, &dns_owner().await?).await?)?)?;
+    let desired = desired(&hub.settings, Some(&hub.node.name), None)
+        .await
+        .map_err(db_err)?;
+    let shared_policy = peer_policy_with_domains(&hub, &dns_owner().await?, desired.domains)?;
+    let policy = digest(&json!({
+        "policy": params(&shared_policy)?,
+        "lan_listen_nodes": desired.lan_listen_nodes,
+        "lan_peers": desired.lan_peers,
+        "cluster_lan_allows": desired.cluster_lan_allows,
+    }))?;
     if push != Push::Explicit && hub.settings.peer_policy.as_deref() == Some(&policy) {
         return Ok(out);
     }
 
-    let targets = db::list_nodes(None, usize::MAX >> 1)
+    let nodes = db::list_nodes(None, usize::MAX >> 1)
         .await
         .map_err(db_err)?;
-    let targets: Vec<_> = targets
+    let targets: Vec<_> = nodes
         .iter()
         .filter(|n| {
             n.agent
@@ -1109,6 +1390,34 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
     {
         // Include keys learned by the fan-out, including any saved on an earlier attempt.
         publish_hub(state, Push::Changed).await?;
+    }
+    let firewall_targets: Vec<(&str, Vec<ClusterLanAllow>)> = nodes
+        .iter()
+        .filter(|n| n.agent && n.platform == "linux" && state.presence.is_online(&n.name))
+        .filter_map(|n| {
+            let allows = desired.cluster_lan_allows.get(&n.name)?;
+            Some((n.name.as_str(), allows.clone()))
+        })
+        .collect();
+    if !firewall_targets.is_empty() {
+        let fw_results = join_all(
+            firewall_targets
+                .iter()
+                .map(|(node, allows)| send_cluster_lan_firewall(state, node, allows)),
+        )
+        .await;
+        out["cluster_lan_firewall"] = serde_json::Value::Object(
+            firewall_targets
+                .into_iter()
+                .zip(fw_results)
+                .map(|((node, _), result)| {
+                    (
+                        node.to_owned(),
+                        result.unwrap_or_else(|e| json!({"error": e.message()})),
+                    )
+                })
+                .collect(),
+        );
     }
     if results.iter().all(Result::is_ok) {
         store::set_peer_policy(&policy).await.map_err(db_err)?;

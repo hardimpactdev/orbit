@@ -264,3 +264,220 @@ fn cluster_direct_answers_name_each_owner_and_override_imports() {
     // A wildcard owner without a LAN address gives LAN members its WireGuard answer.
     assert!(!z.overrides["router"].contains_key("apps.example.com"));
 }
+
+#[laravel::test(app = agent)]
+async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluster_lan_firewall_rules(
+    app: Application,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let key = |b: u8| STANDARD.encode([b; 32]);
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    node("beast", "10.44.0.10", Some("app-dev")).await;
+    node("shark", "10.44.0.11", Some("app-dev")).await;
+    // macOS member with known WireGuard public key and lan_ip.
+    db::insert_node("nick", "nick", &[], Utc::now())
+        .await
+        .unwrap();
+    db::node_settings::set_platform("nick", "macos")
+        .await
+        .unwrap();
+    db::sql("UPDATE nodes SET agent = 0 WHERE name = 'nick'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    store::set_wireguard_ip("nick", Some("10.44.0.20".parse().unwrap()))
+        .await
+        .unwrap();
+    db::node_settings::set_wireguard_key("nick", &key(20))
+        .await
+        .unwrap();
+    // Node outside the cluster must get neither listen_port nor lan_peers.
+    node("solo", "10.44.0.30", Some("app-prod")).await;
+    db::node_settings::set_wireguard_key("solo", &key(30))
+        .await
+        .unwrap();
+
+    db::node_settings::set_wireguard_key("beast", &key(10))
+        .await
+        .unwrap();
+    db::node_settings::set_wireguard_key("shark", &key(11))
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip("beast", Some("192.168.6.20".parse().unwrap()))
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip("shark", Some("192.168.6.40".parse().unwrap()))
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip("nick", Some("192.168.6.50".parse().unwrap()))
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip("solo", Some("192.168.6.99".parse().unwrap()))
+        .await
+        .unwrap();
+    // Shark uses coexistence Caddy ports 8480/8443.
+    let mut shark_settings = db::get_node("shark").await.unwrap().unwrap().settings;
+    shark_settings.caddy_http_port = Some(8480);
+    shark_settings.caddy_https_port = Some(8443);
+    db::node_settings::set_settings("shark", &shark_settings)
+        .await
+        .unwrap();
+
+    for name in ["vpn", "beast", "shark", "solo"] {
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+    }
+
+    store::set_settings(
+        &store::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: Some("vpn.example.net:51820".into()),
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let cluster_id = clusters::insert(
+        &clusters::Fields {
+            name: "Dev".into(),
+            tld: Some("test".into()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    for member in ["beast", "shark", "nick"] {
+        clusters::add_member(cluster_id, member, Utc::now())
+            .await
+            .unwrap();
+    }
+    clusters::set_router(
+        cluster_id,
+        Some("beast"),
+        Some("active"),
+        None,
+        clusters::State::Active,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let (_, reply) = call(&s, axum::http::Method::POST, "/api/v1/vpn/converge", None).await;
+    let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    // vpn:show exposes reciprocal lan_peers including the macOS member.
+    let view = super::view(&s).await.unwrap();
+    assert_eq!(
+        view["lan_peers"]["shark"],
+        json!([
+            {
+                "name": "beast",
+                "public_key": key(10),
+                "endpoint": "192.168.6.20:51820",
+                "allowed_ips": "10.44.0.10/32"
+            },
+            {
+                "name": "nick",
+                "public_key": key(20),
+                "endpoint": "192.168.6.50:51820",
+                "allowed_ips": "10.44.0.20/32"
+            }
+        ])
+    );
+    assert_eq!(view["lan_peers"]["nick"].as_array().unwrap().len(), 2);
+    assert!(view["lan_peers"].get("solo").is_none());
+
+    // Verify exact node.wireguard_converge payloads sent to Linux nodes (and none to macOS).
+    let runs = agent.runs();
+    let shark_wg = runs
+        .iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("shark received node.wireguard_converge");
+    assert_eq!(shark_wg.params["listen_port"], 51820);
+    assert_eq!(shark_wg.params["hub"]["allowed_ips"], "10.44.0.0/24");
+    assert_eq!(shark_wg.params["lan_peers"], view["lan_peers"]["shark"]);
+
+    let solo_wg = runs
+        .iter()
+        .rfind(|r| r.node == "solo" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("solo received node.wireguard_converge");
+    assert!(solo_wg.params.get("listen_port").is_none());
+    assert!(solo_wg.params.get("lan_peers").is_none());
+
+    assert!(
+        runs.iter().all(|r| r.node != "nick"),
+        "Hub must not push config to macOS members"
+    );
+
+    // Verify firewall.cluster_lan rules sent to shark: UDP 51820 from beast + nick, TCP 8480 & 8443 from Router beast.
+    let shark_fw = runs
+        .iter()
+        .rfind(|r| r.node == "shark" && r.kind == action::FIREWALL_CLUSTER_LAN)
+        .expect("shark received firewall.cluster_lan");
+    assert_eq!(
+        shark_fw.params["allows"],
+        json!([
+            {"source": "192.168.6.20", "protocol": "tcp", "port": 8443},
+            {"source": "192.168.6.20", "protocol": "tcp", "port": 8480},
+            {"source": "192.168.6.20", "protocol": "udp", "port": 51820},
+            {"source": "192.168.6.50", "protocol": "udp", "port": 51820},
+        ])
+    );
+    // Router beast gets UDP 51820 from shark + nick, and no self Caddy TCP rule.
+    let beast_fw = runs
+        .iter()
+        .rfind(|r| r.node == "beast" && r.kind == action::FIREWALL_CLUSTER_LAN)
+        .expect("beast received firewall.cluster_lan");
+    assert_eq!(
+        beast_fw.params["allows"],
+        json!([
+            {"source": "192.168.6.40", "protocol": "udp", "port": 51820},
+            {"source": "192.168.6.50", "protocol": "udp", "port": 51820},
+        ])
+    );
+
+    // Clearing nick's lan_ip removes nick from shark's lan_peers and firewall rules.
+    db::node_settings::set_lan_ip("nick", None).await.unwrap();
+    let before = agent.runs().len();
+    super::publish(&s, super::Push::Changed).await.unwrap();
+    let after = &agent.runs()[before..];
+    let shark_wg_after = after
+        .iter()
+        .find(|r| r.node == "shark" && r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .expect("shark re-converged after nick cleared lan_ip");
+    assert_eq!(
+        shark_wg_after.params["lan_peers"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(shark_wg_after.params["lan_peers"][0]["name"], "beast");
+    let shark_fw_after = after
+        .iter()
+        .find(|r| r.node == "shark" && r.kind == action::FIREWALL_CLUSTER_LAN)
+        .expect("shark firewall updated after nick cleared lan_ip");
+    assert!(
+        !shark_fw_after.params["allows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["source"] == "192.168.6.50")
+    );
+}
