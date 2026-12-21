@@ -1146,6 +1146,13 @@ pub async fn converge_resolver(state: &AppState, node: &str) -> JobResult {
     Ok(out)
 }
 
+/// Sends the hub every peer at its current address and waits for its answer, unless it already holds exactly that
+/// input. A Cluster Router reaches a member at its WireGuard address only after this. Without a converged VPN there
+/// is no hub to tell. A failed or unanswered send is an error, and the caller's retry sends again.
+pub async fn accept_peers(state: &AppState) -> JobResult {
+    publish_hub(state, Push::Changed).await
+}
+
 /// Start or refresh the managed hub explicitly.
 pub async fn request(state: &AppState) -> db::Result<Option<Operation>> {
     let Some(hub) = hub().await? else {
