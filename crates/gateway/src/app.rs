@@ -1246,6 +1246,7 @@ mod tests {
             "DROP TABLE archived_annotation_tasks".to_owned(),
             "DROP TABLE annotation_changes".to_owned(),
             "DROP TABLE annotation_change_cursor".to_owned(),
+            "DROP TABLE annotation_deliveries".to_owned(),
             "DROP TABLE annotation_assets".to_owned(),
             "DROP TABLE annotation_requests".to_owned(),
             "DROP TABLE annotation_tombstones".to_owned(),
