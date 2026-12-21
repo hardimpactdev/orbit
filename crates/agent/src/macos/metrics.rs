@@ -559,6 +559,8 @@ mod tests {
 
     #[test]
     fn dispatch_rejects_bad_exporter_orders_before_touching_the_host() {
+        let wg = crate::macos::wireguard::WireGuardManager::new("");
+        let lan_peers_trigger = wg.tunnel_up_notify();
         let ctx = MacContext {
             node: "mac".into(),
             state_dir: String::new(),
@@ -575,6 +577,8 @@ mod tests {
                 std::path::Path::new(""),
                 crate::macos::scaleset::NativeRunnerConfig::default(),
             )),
+            wireguard: wg,
+            lan_peers_trigger,
         };
         for (kind, params) in [
             (action::METRICS_EXPORTER_CONVERGE, json!({})),
