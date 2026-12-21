@@ -155,6 +155,9 @@ pub struct ThreadActivity {
     /// When the thread last changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// RFC 3339 time of the last work progress reported by Conn, including delegated work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_work_progress_at: Option<String>,
     /// Whether Conn answered that the thread's delegated work is settled
     /// (`conn_thread_wait` with `untilDelegatedWorkSettled`). `None` when it was not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]

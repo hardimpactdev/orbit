@@ -48,9 +48,6 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 /// How often the observer reads the node again and republishes its state when nothing changed.
 pub const STATE_INTERVAL_SECS: u64 = 30;
 
-/// The Gateway trusts a state younger than this to skip work: two intervals and some slack.
-pub const STATE_FRESH_SECS: i64 = 75;
-
 /// What the agent observed on its node. Older reports may contain extra fields.
 ///
 /// Every serialized report also carries `known_roles`: the [`crate::ROLES`] of the `orbit-proto` the agent was built

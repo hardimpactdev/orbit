@@ -1,4 +1,4 @@
-//! Live output of a foreground Bash call, as `ClaudeTaskOutputTail.ts` reads it: the SDK holds
+//! Live output for foreground Bash calls follows `ClaudeTaskOutputTail.ts`. The SDK holds
 //! a command's stdout until its tool result, so the provider tails the file Claude Code writes
 //! for the `task_started` task (`<root>/<project>/<session>/tasks/<task>.output`) every 250 ms.
 //! The layout is Claude Code's own and can change; a tail that finds nothing gives no live
@@ -116,7 +116,48 @@ async fn pause(stopped: &mut watch::Receiver<bool>) -> bool {
     }
 }
 
+/// Check the whole path on every poll. Even a directory pointing back inside
+/// the root is not a Claude task directory if it is a symlink.
+fn open_output(root: &Path, file: &Path) -> Option<(std::fs::File, u64)> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    if !root.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let parent = file.parent()?;
+    let mut dir = root.to_owned();
+    for component in parent.strip_prefix(root).ok()?.components() {
+        dir.push(component);
+        if !dir.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+    }
+    if !parent
+        .canonicalize()
+        .ok()?
+        .starts_with(root.canonicalize().ok()?)
+    {
+        return None;
+    }
+    // Components may change after validation. Stat and read the same handle.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut fd = open(root, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    for component in file.strip_prefix(root).ok()?.components() {
+        fd = openat(&fd, component.as_os_str(), flags, Mode::empty()).ok()?;
+    }
+    let handle = std::fs::File::from(fd);
+    let metadata = handle.metadata().ok()?;
+    metadata.is_file().then_some((handle, metadata.len()))
+}
+
+fn output_size(root: &Path, file: &Path) -> Option<u64> {
+    open_output(root, file).map(|(_, size)| size)
+}
+
 fn locate(root: &Path, session: &str, task: &str) -> Option<PathBuf> {
+    if !root.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
     let projects = std::fs::read_dir(root).ok()?;
     projects.flatten().find_map(|project| {
         let candidate = project
@@ -124,14 +165,107 @@ fn locate(root: &Path, session: &str, task: &str) -> Option<PathBuf> {
             .join(session)
             .join("tasks")
             .join(format!("{task}.output"));
-        candidate.is_file().then_some(candidate)
+        output_size(root, &candidate).map(|_| candidate)
     })
+}
+
+/// Each live CLI owns at most one observer per active awaited roster entry (64).
+/// Leaving the roster, releasing the wait or dropping the CLI aborts the observer.
+#[derive(Default)]
+pub(crate) struct BackgroundOutputs {
+    session: String,
+    watches: std::collections::HashMap<String, GrowthWatch>,
+}
+
+struct GrowthWatch(JoinHandle<()>);
+
+impl Drop for GrowthWatch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl BackgroundOutputs {
+    pub(crate) fn sync<'a>(
+        &mut self,
+        root: &Path,
+        session: &str,
+        tasks: impl Iterator<Item = &'a str>,
+        events: &mpsc::Sender<ProviderEvent>,
+    ) {
+        if self.session != session {
+            self.watches.clear();
+            session.clone_into(&mut self.session);
+        }
+        if !plain_segment(session) {
+            return;
+        }
+        let tasks: Vec<_> = tasks.filter(|id| plain_segment(id)).collect();
+        self.watches.retain(|id, _| tasks.contains(&id.as_str()));
+        for task in tasks {
+            if !self.watches.contains_key(task) {
+                let watch = tokio::spawn(observe_growth(
+                    root.to_owned(),
+                    session.to_owned(),
+                    task.to_owned(),
+                    events.clone(),
+                ));
+                self.watches.insert(task.to_owned(), GrowthWatch(watch));
+            }
+        }
+    }
+}
+
+/// A command may stay silent for much longer than foreground discovery allows.
+/// Stat only, without replaying old bytes into the command output stream.
+async fn observe_growth(
+    root: PathBuf,
+    session: String,
+    task: String,
+    events: mpsc::Sender<ProviderEvent>,
+) {
+    let mut file = None;
+    let mut previous = None;
+    loop {
+        let path = file.take();
+        let root = root.clone();
+        let discovery = path.is_none().then(|| (session.clone(), task.clone()));
+        let Ok((path, size)) = tokio::task::spawn_blocking(move || {
+            let path = path.or_else(|| {
+                let (session, task) = discovery?;
+                locate(&root, &session, &task)
+            });
+            let size = path.as_ref().and_then(|path| output_size(&root, path));
+            (path, size)
+        })
+        .await
+        else {
+            return;
+        };
+        file = path;
+        if let Some(size) = size {
+            if previous.is_some_and(|last| size > last)
+                && events
+                    .send(ProviderEvent::BackgroundTaskProgress)
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            previous = Some(size);
+        } else {
+            // A file first created after observation began grew from zero. Never
+            // reset the offset on a transient stat failure or a missing file.
+            previous.get_or_insert(0);
+        }
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 /// Reads from `offset` (or the last [`MAX_READ_BYTES`]) to the end. Returns the start and the
 /// bytes; `None` when nothing new or the file is unreadable.
-fn read_from(file: &Path, offset: u64) -> Option<(u64, Vec<u8>)> {
-    let size = std::fs::metadata(file).ok()?.len();
+fn read_from(root: &Path, file: &Path, offset: u64) -> Option<(u64, Vec<u8>)> {
+    let (mut handle, size) = open_output(root, file)?;
     let offset = if size < offset { 0 } else { offset };
     if size <= offset {
         return (size < offset).then(|| (0, Vec::new()));
@@ -141,7 +275,6 @@ fn read_from(file: &Path, offset: u64) -> Option<(u64, Vec<u8>)> {
     } else {
         offset
     };
-    let mut handle = std::fs::File::open(file).ok()?;
     handle.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
     handle.take(size - start).read_to_end(&mut bytes).ok()?;
@@ -234,7 +367,8 @@ async fn run(
     let mut last = *stopped.borrow();
     loop {
         let path = file.clone();
-        let read = tokio::task::spawn_blocking(move || read_from(&path, offset))
+        let root = target.root.clone();
+        let read = tokio::task::spawn_blocking(move || read_from(&root, &path, offset))
             .await
             .ok()
             .flatten();
@@ -295,6 +429,37 @@ mod tests {
                 .is_some_and(|n| n.to_string_lossy().starts_with("claude-"))
         );
         assert!(!plain_segment("../x") && !plain_segment("a/b") && plain_segment("b1x-2_3"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_output_rejects_symlinks_at_discovery_and_after_discovery() {
+        use std::os::unix::fs::symlink;
+        let scratch = crate::live_tests::Scratch::new("tail-links");
+        let root = scratch.0.join("root");
+        let file = root.join("project/session/tasks/task.output");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "ok").unwrap();
+        let cached = locate(&root, "session", "task").unwrap();
+        assert_eq!(output_size(&root, &cached), Some(2));
+        for replaced in file.ancestors().take_while(|dir| *dir != scratch.0) {
+            let outside = scratch.0.join("outside");
+            std::fs::rename(replaced, &outside).unwrap();
+            symlink(&outside, replaced).unwrap();
+            assert!(locate(&root, "session", "task").is_none(), "{replaced:?}");
+            assert!(output_size(&root, &cached).is_none(), "{replaced:?}");
+            assert!(read_from(&root, &cached, 0).is_none(), "{replaced:?}");
+            std::fs::remove_file(replaced).unwrap();
+            std::fs::rename(outside, replaced).unwrap();
+        }
+        let real = root.join("project/session/real");
+        let tasks = file.parent().unwrap();
+        std::fs::rename(tasks, &real).unwrap();
+        symlink(real, tasks).unwrap();
+        assert!(
+            output_size(&root, &cached).is_none(),
+            "even an internal link is invalid"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

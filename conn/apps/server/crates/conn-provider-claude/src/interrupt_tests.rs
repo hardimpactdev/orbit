@@ -910,21 +910,36 @@ async fn replacing_a_query_settles_its_workflow_and_refuses_a_stale_stop() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn releasing_a_query_cancels_its_background_workflow() {
+async fn releasing_a_query_cancels_its_background_workflow_and_clears_its_roster() {
     use conn_provider::{RollbackTarget, RollbackThreadInput};
     if !node_available() {
         return;
     }
     let dir = Scratch::new("workflow-release");
-    let (helper, _) = fake_host(&dir.0, true);
+    let (helper, log) = fake_host(&dir.0, true);
+    std::fs::write(
+        log.with_extension("log.frames"),
+        serde_json::json!([
+            {"type":"system","subtype":"task_started","task_id":"wf1","tool_use_id":"run1",
+             "task_type":"local_workflow","workflow_name":"Review","description":"Review","prompt":"workflow()"},
+            {"type":"system","subtype":"task_started","task_id":"bg","task_type":"local_bash",
+             "tool_use_id":"tool","is_backgrounded":true},
+            {"type":"result","subtype":"success","is_error":false,"result":"started",
+             "duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{},"modelUsage":{}}
+        ]).to_string(),
+    ).unwrap();
     let (session, mut events) = session(&helper);
     let cwd = dir.cwd();
     let thread = new_thread(&session, "full-access", &cwd).await;
     session
-        .start_turn(turn(1, &thread, "workflow-background", "full-access", &cwd))
+        .start_turn(turn(1, &thread, "launch", "full-access", &cwd))
         .await
         .unwrap();
-    until(&mut events, is_terminal).await;
+    let seen = until(&mut events, is_terminal).await;
+    assert!(
+        seen.iter()
+            .any(|e| e["providerThread"]["pendingBackgroundTasks"][0]["taskId"] == "bg")
+    );
     session
         .rollback_thread(RollbackThreadInput {
             provider_thread: thread,
@@ -936,15 +951,122 @@ async fn releasing_a_query_cancels_its_background_workflow() {
         .await
         .unwrap();
     let mut settled = false;
+    let mut cleared = false;
     while let Ok(event) = events.try_recv() {
         let event = conn_contract::to_json(&event);
+        cleared |= event["providerThread"]["pendingBackgroundTasks"] == serde_json::json!([]);
         settled |= event["subagent"]["status"] == "cancelled";
     }
     assert!(
         settled,
         "release must settle its query's workflow before returning"
     );
+    assert!(cleared, "the released query must publish an empty roster");
     assert!(!session.has_pending_background_work());
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn awaited_bash_progress_outlives_the_turn_and_stops_at_notification() {
+    use conn_provider::AwaitBackgroundTasksInput;
+    use serde_json::json;
+
+    if !node_available() {
+        return;
+    }
+    let dir = Scratch::new("awaited-bash");
+    let (helper, log) = fake_host(&dir.0, true);
+    let cwd = dir.cwd();
+    let config = ClaudeConfig {
+        instance_env: vec![("CLAUDE_CODE_TMPDIR".to_owned(), cwd.clone())].into(),
+        ..no_home_config()
+    };
+    let (tx, mut events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+    let session = ClaudeSession::open(
+        "bash-session".into(),
+        "claudeAgent",
+        config,
+        helper.clone(),
+        tx,
+        vec![],
+        Default::default(),
+    );
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    let native = thread
+        .native_thread_ref
+        .as_ref()
+        .unwrap()
+        .native_id
+        .as_ref()
+        .unwrap();
+    let root =
+        crate::tail::output_root(json!({"CLAUDE_CODE_TMPDIR":cwd}).as_object().unwrap(), None);
+    let tasks = root.join("project").join(native).join("tasks");
+    std::fs::create_dir_all(&tasks).unwrap();
+    let path = tasks.join("bg.output");
+    std::fs::write(&path, "old").unwrap();
+    let frame = |value: serde_json::Value| {
+        std::fs::write(log.with_extension("log.frames"), json!([value,
+            {"type":"result","subtype":"success","is_error":false,"result":"done",
+             "duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0,"usage":{},"modelUsage":{}}
+        ]).to_string()).unwrap();
+    };
+    frame(
+        json!({"type":"system","subtype":"task_started","task_id":"bg",
+        "task_type":"local_bash","tool_use_id":"tool","is_backgrounded":true}),
+    );
+    session
+        .start_turn(turn(1, &thread, "launch", "full-access", &cwd))
+        .await
+        .unwrap();
+    until(&mut events, is_terminal).await;
+    session
+        .await_background_tasks(AwaitBackgroundTasksInput {
+            provider_thread: thread.clone(),
+            task_ids: vec!["bg".into()],
+            awaited: true,
+        })
+        .await
+        .unwrap();
+    until(&mut events, |e| {
+        e["providerThread"]["pendingBackgroundTasks"][0]["awaited"] == true
+    })
+    .await;
+    // The existing bytes and another turn with the same roster must be silent.
+    frame(json!({"type":"system","subtype":"background_tasks_changed",
+        "tasks":[{"task_id":"bg","task_type":"local_bash"}]}));
+    session
+        .start_turn(turn(2, &thread, "still waiting", "full-access", &cwd))
+        .await
+        .unwrap();
+    until(&mut events, is_terminal).await;
+    let progress = |e: &serde_json::Value| e["type"] == "background_task.progress";
+    assert!(
+        tokio::time::timeout(Duration::from_millis(550), until(&mut events, progress))
+            .await
+            .is_err()
+    );
+    std::fs::write(&path, "old and new").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), until(&mut events, progress))
+        .await
+        .unwrap();
+    frame(
+        json!({"type":"system","subtype":"task_notification","task_id":"bg",
+        "tool_use_id":"tool","status":"completed","summary":"done"}),
+    );
+    session
+        .start_turn(turn(3, &thread, "finish", "full-access", &cwd))
+        .await
+        .unwrap();
+    let seen = until(&mut events, is_terminal).await;
+    assert_eq!(seen.iter().filter(|e| progress(e)).count(), 1);
+    std::fs::write(&path, "old and new and late").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(550), until(&mut events, progress))
+            .await
+            .is_err()
+    );
     session.close().await;
     helper.stop_if_idle().await;
 }

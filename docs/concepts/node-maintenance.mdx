@@ -122,7 +122,7 @@ For example, the node below still runs release `6.8.0-85-generic`. It has alread
 
 ### When the result is unknown
 
-Treat a missing or `null` observation as unknown. The Gateway returns `kernel: null` for operator nodes, non-Linux nodes and agents that omit the observation. It also returns `null` if the state report is missing or at least 75 seconds old. Each field can also be `null`. For example, a container can report the host’s running release without an installed image package of its own.
+Treat a missing or `null` observation as unknown. The Gateway returns `kernel: null` for operator nodes, non-Linux nodes, agents that omit the observation, and nodes that have not reported state yet. While a managed Linux node is online, its last reported `kernel` stays current with no age cutoff. While it is offline, the Gateway keeps the last reported `kernel` and marks the node `possibly_outdated: true` with `agent.since`. Each field can also be `null`. For example, a container can report the host’s running release without an installed image package of its own.
 
 The agent compares package versions using the local Ubuntu security index. It checks signed generic images for Ubuntu 24.04 (`6.8.0`) and 26.04 (`7.0.0`). The agent can reuse a comparison for up to 15 minutes.
 

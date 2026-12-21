@@ -4526,3 +4526,158 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// After `node:remove`, the node's key in `KV_<prefix>_node_state` is purged so `get` returns
+/// nothing, and re-adding the node under the same name followed by Hub reseeding does not bring
+/// back the removed node's old `seal_key`.
+#[laravel::test(app = crate::app::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_node_remove_purges_state_key_and_readd_does_not_reseed_old_seal_key(
+    app: Application,
+) {
+    let server = crate::nats_auth::tests::Live::boot().await;
+    let base = state(&app).await;
+    let mut live = (*base).clone();
+    live.nats = server.gateway.clone();
+    live.presence = crate::presence::Presence::default();
+    live.node_states = crate::converge::NodeStates::default();
+
+    let (old_nats_key, _) = crate::nats_auth::issue_node_key();
+    db::insert_node("reused", "10.0.0.51", &[], Utc::now())
+        .await
+        .unwrap();
+    db::set_nats_key("reused", &old_nats_key).await.unwrap();
+
+    let store = crate::presence::bucket(&live.nats, &live.subject_prefix)
+        .await
+        .unwrap();
+    let old_seal_key = orbit_proto::seal::SealKey::generate().public();
+    let old_state_bytes = serde_json::to_vec(&json!({
+        "node": "reused",
+        "observed_at": Utc::now(),
+        "roles": {},
+        "tools": {},
+        "settings": "s",
+        "agent": {
+            "version": "0.1.0",
+            "started_at": Utc::now(),
+            "seal_key": old_seal_key,
+        },
+        "boot_id": uuid::Uuid::new_v4(),
+        "seq": 1,
+    }))
+    .unwrap();
+    let js = async_nats::jetstream::new(live.nats.clone());
+    orbit_proto::kv::put(
+        &js,
+        orbit_proto::kv::node_state_subject(&live.subject_prefix, "reused"),
+        old_state_bytes,
+    )
+    .await
+    .unwrap();
+    assert!(store.get("reused").await.unwrap().is_some());
+
+    // First seed confirms the KV entry carries the old seal key into SQLite.
+    crate::presence::start(&live).await.unwrap();
+    let seeded = db::get_node("reused").await.unwrap().unwrap();
+    assert_eq!(seeded.seal_key.as_deref(), Some(old_seal_key.as_str()));
+
+    // Remove the node; the node-state KV key must be purged.
+    orbit_gateway_nodes::operations::node_remove(live.clone(), "reused".into(), true)
+        .await
+        .unwrap();
+    assert!(
+        store.get("reused").await.unwrap().is_none(),
+        "node:remove must purge the node's KV_<prefix>_node_state key"
+    );
+
+    // Re-add the node under the same name with a fresh NATS key and reseed Hub before any new
+    // agent put arrives; the removed node's old seal key must never come back.
+    let (new_nats_key, _) = crate::nats_auth::issue_node_key();
+    db::insert_node("reused", "10.0.0.52", &[], Utc::now())
+        .await
+        .unwrap();
+    db::set_nats_key("reused", &new_nats_key).await.unwrap();
+
+    let mut restarted = live.clone();
+    restarted.presence = crate::presence::Presence::default();
+    restarted.node_states = crate::converge::NodeStates::default();
+    crate::presence::start(&restarted).await.unwrap();
+
+    let readded = db::get_node("reused").await.unwrap().unwrap();
+    assert_eq!(
+        readded.seal_key, None,
+        "reseeding Hub after re-adding a removed node must not restore the old seal key"
+    );
+    assert!(restarted.node_states.latest("reused").is_none());
+}
+
+/// Revoking an unjoined node after a failed `node.add` also purges any lingering key in
+/// `KV_<prefix>_node_state`.
+#[laravel::test(app = crate::app::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_unjoined_node_add_revoke_purges_state_key(app: Application) {
+    let server = crate::nats_auth::tests::Live::boot().await;
+    let base = state(&app).await;
+    let mut live = (*base).clone();
+    live.nats = server.gateway.clone();
+    live.presence = crate::presence::Presence::default();
+    live.node_states = crate::converge::NodeStates::default();
+
+    let (nats_key, _) = crate::nats_auth::issue_node_key();
+    db::insert_node("unjoined", "10.0.0.61", &[], Utc::now())
+        .await
+        .unwrap();
+    db::set_nats_key("unjoined", &nats_key).await.unwrap();
+
+    let store = crate::presence::bucket(&live.nats, &live.subject_prefix)
+        .await
+        .unwrap();
+    let stale_state_bytes = serde_json::to_vec(&json!({
+        "node": "unjoined",
+        "observed_at": Utc::now(),
+        "roles": {},
+        "tools": {},
+        "settings": "s",
+        "boot_id": uuid::Uuid::new_v4(),
+        "seq": 1,
+    }))
+    .unwrap();
+    let js = async_nats::jetstream::new(live.nats.clone());
+    orbit_proto::kv::put(
+        &js,
+        orbit_proto::kv::node_state_subject(&live.subject_prefix, "unjoined"),
+        stale_state_bytes,
+    )
+    .await
+    .unwrap();
+    assert!(store.get("unjoined").await.unwrap().is_some());
+
+    let target = crate::bootstrap::Target {
+        name: "unjoined".into(),
+        host: "10.0.0.61".into(),
+        ssh_port: 22,
+        ssh_user: "root".into(),
+        ssh_key: "default".into(),
+        login_user: "orbit".into(),
+        http_port: 80,
+        https_port: 443,
+        ssh_host_fingerprint: "SHA256:test".into(),
+        harden_ssh: false,
+        instance_proxy: None,
+        roles: Vec::new(),
+        settings: orbit_proto::RoleSettings::default(),
+    };
+    let res = orbit_gateway_nodes::operations::node_add(
+        live.clone(),
+        target,
+        Utc::now(),
+        Utc::now() + chrono::TimeDelta::seconds(5),
+    )
+    .await;
+    assert!(res.is_err(), "node_add without operation context must fail");
+    assert!(
+        store.get("unjoined").await.unwrap().is_none(),
+        "unjoined revoke must purge the node's KV_<prefix>_node_state key"
+    );
+}

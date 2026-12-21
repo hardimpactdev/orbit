@@ -2230,7 +2230,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation. A fresh report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
+        "description": "Starts a `node.converge` Operation. While the node is online, its latest state report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -30521,7 +30521,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the state is offline, the last check-in this Gateway saw, or null if it saw none. Null in every other state."
+            "description": "When the state is offline, when the node went offline (persisted across Hub restarts), or null if unknown. Null in every other state."
           }
         }
       },
@@ -31090,7 +31090,7 @@
         "properties": {
           "status": {
             "$ref": "#/components/schemas/HealthStatus",
-            "description": "`ok` when the query resolved, `failing` when a fresh probe got no address, else `unknown`."
+            "description": "`ok` when the query resolved, `failing` when the online node's latest probe got no address, else `unknown`."
           },
           "reason": {
             "oneOf": [
@@ -31249,10 +31249,10 @@
           },
           "verified": {
             "type": "boolean",
-            "description": "Whether fresh evidence shows the intended destination and nothing else. True exactly when `status` is `ok`."
+            "description": "Whether the online node's latest probe shows the intended destination and nothing else. True exactly when `status` is `ok`."
           }
         },
-        "description": "The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read from the private DNS probe; never claimed verified without fresh evidence of the intended destination alone."
+        "description": "The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read from the online node's latest private DNS probe; never claimed verified without live evidence of the intended destination alone."
       },
       "Node": {
         "type": "object",
@@ -31323,7 +31323,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether the OS reports that a reboot is required. Null without a fresh node report."
+            "description": "Whether the OS reports that a reboot is required. Null when the node has not reported state yet."
           },
           "name": {
             "type": "string",
@@ -31366,7 +31366,11 @@
           },
           "online": {
             "type": "boolean",
-            "description": "True when the node agent made a presence put within the last 15 seconds."
+            "description": "True while the node agent holds a live main NATS connection (or is inside its 10-second disconnect grace window)."
+          },
+          "possibly_outdated": {
+            "type": "boolean",
+            "description": "True while a managed node is offline; its last reported state (`reboot_required`, `kernel`, `time`, `dns`, `drift`) is kept and may be outdated since `agent.since`."
           },
           "last_seen": {
             "type": [
@@ -31374,7 +31378,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "UTC timestamp when the NATS server stored the node's last presence put this Gateway saw, or null when it saw none since it started."
+            "description": "UTC timestamp of the latest main NATS connection or state report this Gateway saw for the node, or null when it saw none since it started."
           },
           "version": {
             "type": [
@@ -31397,7 +31401,7 @@
               "offline",
               "agentless"
             ],
-            "description": "Operator nodes report agentless. Agent nodes with no check-in within the last 15 seconds report offline. Online nodes report drifted when an item differs from its desired state, unverified when an item cannot be checked and no drift is known, or healthy when all items match."
+            "description": "Operator nodes report agentless. Offline or unseen agent nodes report offline. Online nodes report drifted when an item differs from its desired state, unverified when an item cannot be checked and no drift is known, or healthy when all items match."
           },
           "drift": {
             "type": "object",

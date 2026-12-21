@@ -503,6 +503,7 @@ struct Live {
     held_since: Option<Instant>,
     /// Where Claude Code writes task output (`claudeTaskOutputRoot`), from the CLI's environment.
     task_output_root: std::path::PathBuf,
+    background_outputs: crate::tail::BackgroundOutputs,
     /// `workflowFilesRoot`: where this query's CLI writes workflow transcripts.
     workflow_files_root: std::path::PathBuf,
 }
@@ -636,7 +637,16 @@ impl Inner {
                             .insert(live.native_thread_id.clone(), app_thread.title.clone());
                     }
                     if let ProviderEvent::ProviderThreadUpdated { provider_thread } = &mut event {
-                        let state = self.lock();
+                        let mut state = self.lock();
+                        let State { live, mapper, .. } = &mut *state;
+                        if let (Some(live), Some(events)) = (live, &events) {
+                            live.background_outputs.sync(
+                                &live.task_output_root,
+                                &live.native_thread_id,
+                                mapper.awaited_bash(),
+                                events,
+                            );
+                        }
                         let budget = state.attachment_budget;
                         let same = state.attachment_thread == native_thread_id(provider_thread);
                         drop(state);
@@ -1420,7 +1430,15 @@ async fn drive(
             let retry_attempt =
                 matches!(&message, Inbound::System(msg) if msg.subtype == "api_retry");
             let init = matches!(&message, Inbound::System(msg) if msg.subtype == "init");
-            let outs = state.mapper.handle(message);
+            // The public roster may keep a completed task until Claude consumes
+            // its wake. Count the notification once, while the task is still live.
+            let completed = matches!(&message, Inbound::System(msg)
+                if msg.subtype == "task_notification" && state.mapper.awaited_bash()
+                    .any(|id| Some(id) == msg.task_id.as_deref()));
+            let mut outs = state.mapper.handle(message);
+            if completed {
+                outs.push(Out::Event(ProviderEvent::BackgroundTaskProgress));
+            }
             let fallback = if init {
                 state.take_auto_fallback()
             } else {
@@ -1608,6 +1626,7 @@ async fn idle_watch(inner: Arc<Inner>, generation: u64, timeout: Duration, max_h
 
 /// Closes a query and waits for its end, then stops the helper if nothing else uses it.
 async fn end_query(helper: &Helper, live: Live) {
+    drop(live.background_outputs);
     let Live {
         query, mut ended, ..
     } = live;
@@ -1625,6 +1644,7 @@ async fn end_query(helper: &Helper, live: Live) {
 /// stream ended, SIGKILL, up to 10 s for the exit, dispose), and `end` follows.
 async fn abort_query(helper: &Helper, live: Live) {
     live.stopping.store(true, Ordering::Relaxed);
+    drop(live.background_outputs);
     let Live {
         query, mut ended, ..
     } = live;
@@ -1703,6 +1723,12 @@ async fn on_end(
             };
             outs.extend(state.mapper.on_exit(expected, &detail));
             outs
+        } else if state.generation == generation && !state.mapper.turn_active() {
+            // Idle expiry and release take Live before closing the query. The
+            // roster still belongs to this process until a replacement starts.
+            state
+                .mapper
+                .on_exit(expected, "The idle Claude query ended.")
         } else {
             state.mapper.end_process_subagents(generation, expected)
         }
@@ -2824,6 +2850,7 @@ impl ClaudeSession {
                 last_activity: Instant::now(),
                 held_since: None,
                 task_output_root,
+                background_outputs: Default::default(),
                 workflow_files_root,
             });
             generation

@@ -9,7 +9,6 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use chrono::Utc;
 use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -143,8 +142,10 @@ async fn endpoint(
     }
     if instance_node == service.name {
         let address: Ipv4Addr = state
-            .node_states
-            .fresh(instance_node, Utc::now())
+            .presence
+            .is_online(instance_node)
+            .then(|| state.node_states.latest(instance_node))
+            .flatten()
             .and_then(|state| state.bridge_address?.parse().ok())
             .ok_or_else(|| {
                 ApiError::conflict(
@@ -379,6 +380,7 @@ async fn detach(
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
+    use chrono::Utc;
     use laravel::Application;
     use orbit_proto::action;
 
@@ -667,5 +669,87 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{dev_reply}");
         assert_eq!(dev_reply["data"]["address"], "10.44.0.3");
+    }
+
+    #[laravel::test(app = test_app)]
+    async fn same_node_service_uses_old_state_while_online_and_refuses_while_offline(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("apps", "10.44.0.70", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::set_role("apps", "app-dev", "active", now)
+            .await
+            .unwrap();
+        let agent = s.bus.agent().unwrap();
+        db::record_seal_key("apps", &agent.seal_key("apps"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("apps", "0.1.0", now)
+            .await
+            .unwrap();
+        let old_at = now - chrono::TimeDelta::minutes(10);
+        let bridge_state: orbit_proto::state::NodeState = serde_json::from_value(json!({
+            "node": "apps",
+            "observed_at": old_at,
+            "roles": {},
+            "tools": {},
+            "settings": "s",
+            "bridge_address": "10.253.4.1"
+        }))
+        .unwrap();
+        s.node_states.record(bridge_state, old_at);
+
+        let id = instance_on("apps", "shop", "laravel-app", db::instances::status::ACTIVE).await;
+        let process = processes::insert_process(
+            &processes::NewProcess {
+                node: "apps".into(),
+                instance_id: None,
+                project_process_id: None,
+                name: "local-svc".into(),
+                runtime: "docker".into(),
+                desired_state: "running".into(),
+                spec: json!({
+                    "image": format!("svc@sha256:{}", "c".repeat(64)),
+                    "ports": ["10.253.4.1:8080:80"]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .id;
+        db::sql("UPDATE processes SET status = 'active' WHERE id = ?1")
+            .unwrap()
+            .bind(process)
+            .statement()
+            .await
+            .unwrap();
+
+        let path = format!("/api/v1/instances/{id}/node-service-targets");
+        let body = json!({
+            "process_id": process,
+            "port": 8080,
+            "host_env_key": "SVC_HOST",
+            "port_env_key": "SVC_PORT",
+        });
+
+        // Online with a >75 s old report succeeds using the reported bridge address.
+        let (status, reply) = call(&s, Method::POST, &path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["data"]["address"], "10.253.4.1");
+
+        // Offline refuses with instance.host_unavailable even with the cached report.
+        crate::presence::test_seen("apps", "0.1.0", old_at)
+            .await
+            .unwrap();
+        let (status, reply) = call(&s, Method::POST, &path, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["error"]["code"], "instance.host_unavailable");
     }
 }
