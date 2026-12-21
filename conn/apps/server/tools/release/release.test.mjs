@@ -702,6 +702,58 @@ test("station: static ELF check accepts a static x86-64 executable and refuses t
   NodeAssert.match(R.staticElfProblems(Buffer.from("\x7fELF")).join(), /not an ELF/);
 });
 
+/** Writes `bytes` as an executable file in a fresh folder and returns its path. */
+function executable(bytes, name = "conn-server") {
+  const path = NodePath.join(tmp(), name);
+  NodeFS.writeFileSync(path, bytes);
+  NodeFS.chmodSync(path, 0o755);
+  return path;
+}
+
+test("release-tarball: the linux-x64 binary check refuses dynamic and non-ELF files; macos-arm64 skips it", () => {
+  NodeAssert.deepEqual(R.releaseBinaryProblems("linux-x64", executable(elf())), []);
+  const dynamic = executable(elf({ dynamic: true }));
+  NodeAssert.deepEqual(R.releaseBinaryProblems("linux-x64", dynamic), [`${dynamic}: dynamically linked: it names a program interpreter`]);
+  NodeAssert.match(R.releaseBinaryProblems("linux-x64", executable(elf({ machine: 183 }))).join(), /not x86-64/);
+  NodeAssert.match(R.releaseBinaryProblems("linux-x64", executable(MACHO)).join(), /not an ELF/);
+  NodeAssert.match(R.releaseBinaryProblems("linux-x64", NodePath.join(tmp(), "missing")).join(), /unreadable/);
+  // The Mac build is a Mach-O; the Linux check never reads it, nor a path that is not there.
+  NodeAssert.deepEqual(R.releaseBinaryProblems("macos-arm64", executable(MACHO)), []);
+  NodeAssert.deepEqual(R.releaseBinaryProblems("macos-arm64", NodePath.join(tmp(), "missing")), []);
+});
+
+// The real packager with `--binary`. Each run stops before `npm ci`: a refused binary at the ELF
+// check, an accepted one at the `--version` check (its version is not the workspace's), so no
+// run touches the network.
+const TARBALL = NodePath.join(here, "..", "release-tarball.mjs");
+const packager = (binary) => NodeChildProcess.spawnSync(process.execPath, [TARBALL, "--binary", binary, "--out", tmp()], {
+  encoding: "utf8",
+  env: { PATH: process.env.PATH, HOME: tmp() },
+});
+
+test("release-tarball.mjs: a dynamic or non-ELF --binary fails before it runs; a static one reaches --version", { skip: !runsHere && "needs Linux x86-64" }, () => {
+  const dynamic = executable(elf({ dynamic: true }));
+  const refused = packager(dynamic);
+  NodeAssert.equal(refused.status, 1, refused.stderr);
+  NodeAssert.match(refused.stderr, /not a static x86-64 Linux executable/);
+  NodeAssert.ok(refused.stderr.includes(`${dynamic}: dynamically linked: it names a program interpreter`), refused.stderr);
+  NodeAssert.doesNotMatch(refused.stderr, /--version printed/);
+
+  // A script that would leave a marker if it ran: the check refuses it unrun.
+  const dir = tmp();
+  const marker = NodePath.join(dir, "ran");
+  const script = executable(`#!/bin/sh\ntouch '${marker}'\necho conn-server 0.0.0\n`);
+  const unrun = packager(script);
+  NodeAssert.equal(unrun.status, 1, unrun.stderr);
+  NodeAssert.match(unrun.stderr, /not an ELF executable/);
+  NodeAssert.equal(NodeFS.existsSync(marker), false, "the packager ran a refused binary");
+
+  const accepted = packager(executable(elf({ version: "0.0.1" })));
+  NodeAssert.equal(accepted.status, 1, accepted.stderr);
+  NodeAssert.doesNotMatch(accepted.stderr, /not a static x86-64/);
+  NodeAssert.match(accepted.stderr, /--version printed "conn-server 0\.0\.1\\n", not version/);
+});
+
 test("station: check-station passes the real packager layout and binds the expected digest", () => {
   const { out, digest } = stationPair();
   const ok = checkStation(out, ["--sha256", digest]);

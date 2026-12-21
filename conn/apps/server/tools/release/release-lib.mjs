@@ -417,6 +417,23 @@ export function staticElfProblems(bytes) {
 }
 
 /**
+ * Problems of the `conn-server` that release-tarball.mjs is about to run and package for
+ * `platform`. linux-x64 must be a static x86-64 ELF (no program interpreter), so a glibc build
+ * never ships; other platforms have no check here. The file is read only for linux-x64. An empty
+ * list is a pass.
+ */
+export function releaseBinaryProblems(platform, path) {
+  if (platform !== "linux-x64") return [];
+  let bytes;
+  try {
+    bytes = NodeFS.readFileSync(path);
+  } catch (error) {
+    return [`${path}: unreadable: ${error.message}`];
+  }
+  return staticElfProblems(bytes).map((p) => `${path}: ${p}`);
+}
+
+/**
  * Problems of a staged or downloaded Station pair. `files` maps each name in the folder to its
  * bytes. It must hold exactly this commit's archive and sidecar. The sidecar must be exactly the
  * archive's line, and the archive must match `expectSha256` when one is given. Its layout must be
