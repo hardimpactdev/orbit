@@ -46,12 +46,16 @@ final class ConnVaultFixture: DiscoverySource, @unchecked Sendable {
     init(mode: FixtureMode, delayMs: Int) {
         self.mode = mode
         delay = .milliseconds(delayMs)
-        vault = XPCListener(targetQueue: nil, options: .none) { [unowned self] incoming in
-            incoming.accept { session in FixtureCall(session: session, fixture: self) }
+        // `stop()` cancels both listeners and then releases the fixture, but a session request
+        // already queued on a listener can still arrive afterwards. Capture weakly and refuse it.
+        vault = XPCListener(targetQueue: nil, options: .none) { [weak self] incoming in
+            guard let self else { return incoming.reject(reason: "Stopped") }
+            return incoming.accept { session in FixtureCall(session: session, fixture: self) }
         }
-        directory = XPCListener(targetQueue: nil, options: .none) { [unowned self] incoming in
-            incoming.accept(incomingMessageHandler: { (message: XPCReceivedMessage) -> (any Encodable)? in
-                guard message.expectsReply,
+        directory = XPCListener(targetQueue: nil, options: .none) { [weak self] incoming in
+            guard self != nil else { return incoming.reject(reason: "Stopped") }
+            return incoming.accept(incomingMessageHandler: { [weak self] (message: XPCReceivedMessage) -> (any Encodable)? in
+                guard let self, message.expectsReply,
                       let query = try? message.decode(as: ConnectedAppsDiscovery.self),
                       query.version == 1, query.endpoint == nil else { return nil }
                 self.stats.withLock { $0.discoveries += 1 }
