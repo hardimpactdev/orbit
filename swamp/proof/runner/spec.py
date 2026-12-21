@@ -101,8 +101,16 @@ Loader.add_implicit_resolver('tag:yaml.org,2002:bool', re.compile(r'^(?:true|fal
 
 def read_yaml(path):
     try:
-        data = yaml.load(Path(path).read_text(), Loader=Loader)
-    except (OSError, yaml.YAMLError) as error:
+        text = Path(path).read_text()
+    except OSError as error:
+        raise SpecError(f'{path}: {error}') from error
+    return _parse_yaml(path, text)
+
+
+def _parse_yaml(path, text):
+    try:
+        data = yaml.load(text, Loader=Loader)
+    except yaml.YAMLError as error:
         raise SpecError(f'{path}: {error}') from error
     if not isinstance(data, dict):
         raise SpecError(f'{path}: not a mapping')
@@ -423,16 +431,35 @@ def file_batches(cases_file, data, shared):
     return {**shared, **own}
 
 
+_BATCHES_CACHE = {}
+
+
+def _shared_batches(path):
+    try:
+        raw = Path(path).read_bytes()
+        key = (Path(path).resolve(), raw)
+    except OSError as error:
+        raise SpecError(f'{path}: {error}') from error
+    batches = _BATCHES_CACHE.get(key)
+    if batches is None:
+        batches = _parse_yaml(path, raw.decode()).get('batches')
+        if not isinstance(batches, dict) or not batches:
+            raise SpecError(f'{path}: no batches')
+        check_batches(path, batches)
+    return key, batches
+
+
 def load(cases_file, batches_file):
-    batches = read_yaml(batches_file).get('batches')
-    if not isinstance(batches, dict) or not batches:
-        raise SpecError(f'{batches_file}: no batches')
-    check_batches(batches_file, batches)
+    return load_with_raw(cases_file, batches_file)[0]
+
+
+def load_with_raw(cases_file, batches_file):
+    cache_key, shared = _shared_batches(batches_file)
     data = read_yaml(cases_file)
     unknown = set(data) - FILE_KEYS
     if unknown:
         raise SpecError(f'{cases_file}: unknown keys {sorted(unknown)}')
-    batches = file_batches(cases_file, data, batches)
+    batches = file_batches(cases_file, data, copy.deepcopy(shared))
     for name, definition in batches.items():
         expand_steps((definition or {}).get('setup') or [], 'setup', f'batch {name} setup', {}, {}, {})
     for key in ('command', 'chart', 'target', 'sources', 'cases'):
@@ -483,7 +510,12 @@ def load(cases_file, batches_file):
     if type(parallel) is not int or not 1 <= parallel <= 16:
         raise SpecError(f'{cases_file}: parallel is a whole number from 1 to 16')
     place(cases, data['target'], spread)
-    return Spec(data['command'], data['chart'], data['target'], list(data['sources']), data.get('baseline') or [], cases, batches, spread, parallel, waiting, pending_map, list(extra_commands))
+    loaded = Spec(data['command'], data['chart'], data['target'], list(data['sources']), data.get('baseline') or [], cases, batches, spread, parallel, waiting, pending_map, list(extra_commands))
+    if cache_key not in _BATCHES_CACHE:
+        # Keep only the current suite's file, after validation succeeds.
+        _BATCHES_CACHE.clear()
+        _BATCHES_CACHE[cache_key] = shared
+    return loaded, data
 
 
 def plan(spec):
