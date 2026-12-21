@@ -50,6 +50,14 @@ fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
                     r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2025-06-18","capabilities":{{}}}}}}"#,
                     message["id"]
                 ),
+                Some("tools/call") if message["params"]["name"] == "echo_tool_error" => {
+                    let auth = head.lines().find(|line| line.starts_with("authorization:"));
+                    serde_json::json!({"jsonrpc":"2.0","id":message["id"],"result":{
+                        "isError":true,
+                        "content":[{"type":"text","text":auth}],
+                        "structuredContent":{"error":{"message":auth,"failureCount":1}}
+                    }}).to_string()
+                }
                 Some("tools/call") if message["params"]["name"] == "echo_error" => {
                     let auth = head.lines().find(|line| line.starts_with("authorization:"));
                     serde_json::json!({"jsonrpc":"2.0","id":message["id"],"error":{
@@ -251,6 +259,33 @@ fn one_shot_prefers_the_thread_credential_and_ends_its_session() {
         assert!(seen[2].contains(r#""arguments":{"thread":"one"}"#));
         assert!(seen[3].starts_with("DELETE /mcp"));
     }
+}
+
+#[test]
+fn one_shot_redacts_a_credential_echoed_in_a_tool_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    serve(listener, Arc::default());
+    let secret = conn_support::uuid_v4();
+    let out = acp_command()
+        .args(["acp-mcp-call", "echo_tool_error", "{}"])
+        .env("T3_ACP_MCP_ENDPOINT", endpoint)
+        .env("CONN_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&secret));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let message = "authorization: Bearer <redacted>";
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "isError": true,
+            "content": [{"type":"text","text":message}],
+            "structuredContent": {"error":{"message":message,"failureCount":1}}
+        })
+    );
 }
 
 #[test]

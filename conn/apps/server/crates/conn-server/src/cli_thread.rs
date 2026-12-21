@@ -473,6 +473,23 @@ struct McpClient {
     next_id: u64,
 }
 
+fn redact_tool_error(value: &mut Value, token: &str) {
+    match value {
+        Value::String(text) => *text = text.replace(token, "<redacted>"),
+        Value::Array(items) => {
+            for item in items {
+                redact_tool_error(item, token);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                redact_tool_error(field, token);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Runs a single call with the current ACP thread's MCP session credential.
 pub fn acp_mcp_call(args: &[String]) -> i32 {
     let (Ok(endpoint), Some(authorization)) = (
@@ -521,6 +538,10 @@ pub fn acp_mcp_call(args: &[String]) -> i32 {
         .initialize("t3-code-acp-cli")
         .and_then(|()| client.request("tools/call", json!({"name":tool, "arguments":arguments})));
     client.terminate();
+    let Some(token) = client.authorization.split_ascii_whitespace().nth(1) else {
+        eprintln!("Invalid ACP authorization.");
+        return 2;
+    };
     match result {
         Ok(envelope) => {
             let mut result = envelope["result"].clone();
@@ -531,16 +552,16 @@ pub fn acp_mcp_call(args: &[String]) -> i32 {
                     part["type"] != "text" || part["text"].as_str() != Some(structured.as_str())
                 });
             }
+            // MCP tool failures arrive as successful JSON-RPC replies.
+            if result["isError"] == true {
+                redact_tool_error(&mut result, token);
+            }
             println!("{result}");
             0
         }
         Err(error) => {
             // JSON-RPC errors can echo the request's bearer token.
-            let token = client.authorization.split_ascii_whitespace().nth(1);
-            let error = match token {
-                Some(token) => error.replace(token, "<redacted>"),
-                None => "Invalid ACP authorization.".to_owned(),
-            };
+            let error = error.replace(token, "<redacted>");
             eprintln!("acp-mcp-call: {error}");
             1
         }
