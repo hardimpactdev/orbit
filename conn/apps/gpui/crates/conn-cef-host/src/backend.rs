@@ -37,9 +37,8 @@
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, CredentialField, CredentialSecret,
     CredentialTarget, Cursor, DialogId, DialogKind, DocumentId, EditCommand, FaviconPng,
-    HiddenMode, InputEvent, JsOutcome,
-    LoadEvent, LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode,
-    ProfileSelector, ScriptWorld, ToolbarResponse,
+    HiddenMode, InputEvent, JsOutcome, LoadEvent, LoadingState, MenuId, OpaqueBlob, PageId,
+    PagePolicy, PickerId, PickerMode, ProfileSelector, ScriptWorld, ToolbarResponse,
 };
 use thiserror::Error;
 

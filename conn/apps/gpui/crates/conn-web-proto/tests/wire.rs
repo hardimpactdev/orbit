@@ -13,11 +13,11 @@ use conn_web_proto::{
     CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
     MAX_CREDENTIAL_SELECTOR_BYTES, MAX_CREDENTIAL_VALUE_BYTES,
 };
-use conn_web_proto::{EditCommand, FaviconPng, MAX_FAVICON_PNG_BYTES};
 use conn_web_proto::{
     Cursor, DocumentBlob, HiddenMode, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE,
     PanelNetworkPolicy, ToolbarResponse,
 };
+use conn_web_proto::{EditCommand, FaviconPng, MAX_FAVICON_PNG_BYTES};
 
 #[test]
 fn preamble_encoding_is_frozen() {
@@ -618,10 +618,8 @@ fn v6_edit_commands_round_trip_and_encode_stably() {
         );
     }
     assert!(
-        decode::<ClientToHost>(
-            br#"{"type":"edit_command","page":4,"epoch":2,"command":"print"}"#
-        )
-        .is_err(),
+        decode::<ClientToHost>(br#"{"type":"edit_command","page":4,"epoch":2,"command":"print"}"#)
+            .is_err(),
         "an unknown command is refused"
     );
 }
@@ -630,7 +628,10 @@ fn v6_edit_commands_round_trip_and_encode_stably() {
 fn v6_favicons_are_bounded_on_both_ends() {
     assert_eq!(MAX_FAVICON_PNG_BYTES, 64 * 1024);
     assert!(FaviconPng::new(Vec::new()).is_none(), "0 bytes");
-    assert!(FaviconPng::new(vec![7; MAX_FAVICON_PNG_BYTES + 1]).is_none(), "64 KiB + 1");
+    assert!(
+        FaviconPng::new(vec![7; MAX_FAVICON_PNG_BYTES + 1]).is_none(),
+        "64 KiB + 1"
+    );
     let full = FaviconPng::new(vec![7; MAX_FAVICON_PNG_BYTES]).expect("64 KiB");
     let message = HostToClient::Favicon {
         page: PageId(9),
@@ -656,7 +657,10 @@ fn v6_favicons_are_bounded_on_both_ends() {
         let bytes = vec!["1"; len].join(",");
         format!(r#"{{"type":"favicon","page":9,"url":"https://a.test/","png":[{bytes}]}}"#)
     };
-    assert!(decode::<HostToClient>(wire(0).as_bytes()).is_err(), "decode refuses 0 bytes");
+    assert!(
+        decode::<HostToClient>(wire(0).as_bytes()).is_err(),
+        "decode refuses 0 bytes"
+    );
     assert!(
         decode::<HostToClient>(wire(MAX_FAVICON_PNG_BYTES).as_bytes()).is_ok(),
         "decode takes 64 KiB"

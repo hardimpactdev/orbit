@@ -25,9 +25,8 @@
 use crate::host_page::{
     self, BrowserMessage, CREDENTIAL_FILL_SOURCE, DEVTOOLS_BRIDGE_SOURCE, DEVTOOLS_MESSAGE_NAME,
     DOCUMENT_START_URL, EXECUTE_URL, EXTRA_ARM_PATH, EXTRA_DEVTOOLS_FRONTEND, EXTRA_INERT_CSP,
-    FillField,
-    FillOutcome, FillTarget, MESSAGE_NAME, RendererMessage, RendererOutcome, RendererSecret,
-    SEAL_GLOBAL,
+    FillField, FillOutcome, FillTarget, MESSAGE_NAME, RendererMessage, RendererOutcome,
+    RendererSecret, SEAL_GLOBAL,
 };
 use cef::*;
 use std::cell::RefCell;
@@ -341,10 +340,14 @@ fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
         .map(|initial| host_page::read_inert_csp(&arm).unwrap_or(initial));
     if context.enter() == 1 {
         if let Some(csp) = inert_csp.as_deref() {
-            let placed = eval(context, &host_page::inert_csp_source(csp), DOCUMENT_START_URL)
-                .ok()
-                .flatten()
-                .is_some_and(|value| value.is_bool() == 1 && value.bool_value() == 1);
+            let placed = eval(
+                context,
+                &host_page::inert_csp_source(csp),
+                DOCUMENT_START_URL,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.is_bool() == 1 && value.bool_value() == 1);
             if !placed {
                 // Without its policy the document runs nothing of the controller's.
                 context.exit();

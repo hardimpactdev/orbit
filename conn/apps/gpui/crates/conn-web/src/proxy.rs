@@ -35,10 +35,10 @@
 //!   [`PageHandle::credential_locked`] reads the lock from the cached snapshot; while it is set
 //!   the host refuses scripts, DevTools and most CDP (`ProxyError::Rejected(CredentialLocked)`).
 
+use crate::FrameSnapshot;
 use crate::ipc::{
     self, Connection, FrameRingReader, IpcError, PeerRequirement, ReadOutcome, RingGeometry,
 };
-use crate::FrameSnapshot;
 use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuReply, ControllerEpoch,
     CredentialField, CredentialSecret, CredentialTarget, Cursor, DialogId, DialogReply,
@@ -204,7 +204,9 @@ impl Inner {
     }
 }
 
-/// A connection to the persistent CEF host.
+/// A connection to the persistent CEF host. Clones share the connection; it closes when the
+/// last clone drops.
+#[derive(Clone)]
 pub struct HostProxy {
     inner: Arc<Inner>,
 }

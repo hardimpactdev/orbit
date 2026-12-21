@@ -2831,11 +2831,14 @@ Internal requirements count=1 size=180
             )),
             true,
         );
-        assert_eq!(AppChannel::for_exe_with(&official, false)?, AppChannel::Release);
+        assert_eq!(
+            AppChannel::for_exe_with(&official, false)?,
+            AppChannel::Release
+        );
         assert_eq!(
             runtime_identity_for_exe(&official, false)?,
             RuntimeIdentity::Official {
-                archive_sha256: sha.clone()
+                archive_sha256: sha
             }
         );
 
@@ -2851,7 +2854,10 @@ Internal requirements count=1 size=180
             ),
             false,
         );
-        assert_eq!(AppChannel::for_exe_with(&marker_free, false)?, AppChannel::Dev);
+        assert_eq!(
+            AppChannel::for_exe_with(&marker_free, false)?,
+            AppChannel::Dev
+        );
         let dev = write_app_bundle(
             tmp.path(),
             "ConnDev.app",
@@ -2867,8 +2873,14 @@ Internal requirements count=1 size=180
         assert_eq!(AppChannel::for_exe_with(&dev, false)?, AppChannel::Dev);
         let unbundled = tmp.path().join("conn-app");
         fs::write(&unbundled, b"bin")?;
-        assert_eq!(AppChannel::for_exe_with(&unbundled, false)?, AppChannel::Dev);
-        assert_eq!(runtime_identity_for_exe(&unbundled, false)?, RuntimeIdentity::Dev);
+        assert_eq!(
+            AppChannel::for_exe_with(&unbundled, false)?,
+            AppChannel::Dev
+        );
+        assert_eq!(
+            runtime_identity_for_exe(&unbundled, false)?,
+            RuntimeIdentity::Dev
+        );
         assert_eq!(AppChannel::Dev.hello_channel(), "dev");
         assert_eq!(AppChannel::Release.hello_channel(), "release");
 

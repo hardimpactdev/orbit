@@ -2109,9 +2109,17 @@ wrap_download_image_callback! {
             image: Option<&mut Image>,
         ) {
             if self.shared.favicon_navigation.load(Ordering::Acquire) != self.navigation {
+                trace("favicon dropped: the main frame navigated");
                 return;
             }
-            let Some(png) = image.and_then(|image| image.as_png(2.0, 1, None, None)) else {
+            let Some(image) = image else {
+                trace(&format!("favicon dropped: no image (HTTP {_http_status_code})"));
+                return;
+            };
+            // CEF refuses (returns no PNG) unless both size out-parameters are given.
+            let (mut width, mut height) = (0, 0);
+            let Some(png) = image.as_png(2.0, 1, Some(&mut width), Some(&mut height)) else {
+                trace("favicon dropped: no PNG");
                 return;
             };
             let mut bytes = vec![0_u8; png.size()];
@@ -2784,8 +2792,10 @@ wrap_display_handler! {
                 .into_iter()
                 .find(|url| url.starts_with("https://") || url.starts_with("data:image/"))
             else {
+                trace("favicon: no https or data: icon declared");
                 return;
             };
+            trace("favicon declared");
             // Bound to the document that declares it: its URL and the navigation it belongs to.
             let navigation = self.shared.favicon_navigation.load(Ordering::Acquire);
             let page = self

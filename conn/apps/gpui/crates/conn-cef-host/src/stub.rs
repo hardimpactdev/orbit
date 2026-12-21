@@ -41,8 +41,9 @@ use crate::backend::{
 };
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, Cursor, DialogId, DialogKind,
-    DocumentId, EditCommand, FaviconPng, HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadEvent, LoadingState,
-    MenuId, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode, ScriptWorld, ToolbarResponse,
+    DocumentId, EditCommand, FaviconPng, HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome,
+    LoadEvent, LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode,
+    ScriptWorld, ToolbarResponse,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

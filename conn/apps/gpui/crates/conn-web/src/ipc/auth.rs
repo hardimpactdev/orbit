@@ -61,6 +61,17 @@ pub enum PeerRequirement {
         /// The Apple Developer Team.
         team_id: String,
     },
+    /// [`PeerRequirement::DeveloperId`] and also exactly the signature whose code directory hash
+    /// is `cdhash` (hex; its first 40 digits, the truncated hash the requirement language
+    /// compares): a verified official CEF host binary and no other build of it.
+    DeveloperIdPinned {
+        /// The exact signing identifier.
+        identifier: String,
+        /// The Apple Developer Team.
+        team_id: String,
+        /// The verified code directory hash.
+        cdhash: String,
+    },
     /// Development only: any process of this user.
     #[cfg(not(conn_web_official_release))]
     SameUser,
@@ -98,25 +109,62 @@ impl PeerRequirement {
         }
     }
 
+    /// The Developer ID requirement for `identifier` signed by [`TEAM_ID`] with exactly the
+    /// code directory hash `cdhash`.
+    #[must_use]
+    pub fn developer_id_pinned(identifier: &str, cdhash: &str) -> Self {
+        Self::DeveloperIdPinned {
+            identifier: identifier.to_owned(),
+            team_id: TEAM_ID.to_owned(),
+            cdhash: cdhash.to_owned(),
+        }
+    }
+
     /// The code-signing requirement language text checked by `SecCodeCheckValidity`, if this
     /// requirement uses one.
     #[must_use]
     pub fn requirement_text(&self) -> Option<String> {
         match self {
+            Self::DeveloperIdPinned {
+                identifier,
+                team_id,
+                cdhash,
+            } => {
+                let hex: String = cdhash
+                    .chars()
+                    .filter(char::is_ascii_hexdigit)
+                    .take(40)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                // A hash too short to pin would pin nothing: such a requirement matches no code.
+                let pin = if hex.len() == 40 {
+                    format!(" and cdhash H\"{hex}\"")
+                } else {
+                    " and never".to_owned()
+                };
+                Self::developer_id_text(identifier, team_id).map(|mut text| {
+                    text.push_str(&pin);
+                    text
+                })
+            }
             Self::DeveloperId {
                 identifier,
                 team_id,
-            } => Some(format!(
-                "identifier \"{}\" and anchor apple generic \
-                 and certificate 1[field.{DEVELOPER_ID_CA_OID}] exists \
-                 and certificate leaf[field.{DEVELOPER_ID_APPLICATION_OID}] exists \
-                 and certificate leaf[subject.OU] = \"{}\"",
-                quote_free(identifier),
-                quote_free(team_id),
-            )),
+            } => Self::developer_id_text(identifier, team_id),
             #[cfg(not(conn_web_official_release))]
             Self::SameUser | Self::AdHocIdentifier { .. } => None,
         }
+    }
+
+    fn developer_id_text(identifier: &str, team_id: &str) -> Option<String> {
+        Some(format!(
+            "identifier \"{}\" and anchor apple generic \
+             and certificate 1[field.{DEVELOPER_ID_CA_OID}] exists \
+             and certificate leaf[field.{DEVELOPER_ID_APPLICATION_OID}] exists \
+             and certificate leaf[subject.OU] = \"{}\"",
+            quote_free(identifier),
+            quote_free(team_id),
+        ))
     }
 }
 
@@ -281,7 +329,8 @@ pub(crate) fn authenticate(
             }
             info.identifier
         }
-        PeerRequirement::DeveloperId { identifier, .. } => {
+        PeerRequirement::DeveloperId { identifier, .. }
+        | PeerRequirement::DeveloperIdPinned { identifier, .. } => {
             let code = guest_code(&token)?;
             let text = requirement
                 .requirement_text()
@@ -448,6 +497,27 @@ mod tests {
             commander.starts_with("identifier \"com.nckrtl.conn\" and"),
             "Commander requirement pins its exact identifier: {commander}"
         );
+    }
+
+    #[test]
+    fn a_pinned_requirement_adds_exactly_the_cdhash() {
+        let base = PeerRequirement::developer_id(CEF_HOST_SIGNING_ID)
+            .requirement_text()
+            .unwrap_or_default();
+        let full = "ABCDEF0123456789abcdef0123456789abcdef01ffffffffffffffffffffffff";
+        let pinned = PeerRequirement::developer_id_pinned(CEF_HOST_SIGNING_ID, full)
+            .requirement_text()
+            .unwrap_or_default();
+        assert_eq!(
+            pinned,
+            format!("{base} and cdhash H\"abcdef0123456789abcdef0123456789abcdef01\"")
+        );
+        for bad in ["", "abc", "\" or anchor apple"] {
+            let text = PeerRequirement::developer_id_pinned(CEF_HOST_SIGNING_ID, bad)
+                .requirement_text()
+                .unwrap_or_default();
+            assert_eq!(text, format!("{base} and never"), "{bad:?} pins nothing");
+        }
     }
 
     #[test]

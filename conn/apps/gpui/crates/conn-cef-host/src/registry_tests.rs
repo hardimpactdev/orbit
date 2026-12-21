@@ -3177,11 +3177,22 @@ fn edit_commands_need_control_and_a_lock_refuses_copy_and_cut() {
     let out = drain(&mut r);
     assert_eq!(
         rejections(&out, A),
-        [RejectReason::CredentialLocked, RejectReason::CredentialLocked]
+        [
+            RejectReason::CredentialLocked,
+            RejectReason::CredentialLocked
+        ]
     );
     assert_eq!(
         edit_commands(&mut r, page),
-        json!(["select_all", "copy", "undo", "select_all", "paste", "undo", "redo"]),
+        json!([
+            "select_all",
+            "copy",
+            "undo",
+            "select_all",
+            "paste",
+            "undo",
+            "redo"
+        ]),
         "copy and cut never reach a locked page"
     );
 
@@ -3224,8 +3235,15 @@ fn favicons_reach_clients_only_for_the_committed_unlocked_document() {
     emit_favicon(&mut r, page, doc, 0);
     emit_favicon(&mut r, page, doc, MAX_FAVICON_PNG_BYTES + 1);
     let out = drain(&mut r);
-    let want = vec![(LOGIN.to_owned(), 4), (LOGIN.to_owned(), MAX_FAVICON_PNG_BYTES)];
-    assert_eq!(favicons(&out, A), want, "0 B and 64 KiB + 1 never leave the backend");
+    let want = vec![
+        (LOGIN.to_owned(), 4),
+        (LOGIN.to_owned(), MAX_FAVICON_PNG_BYTES),
+    ];
+    assert_eq!(
+        favicons(&out, A),
+        want,
+        "0 B and 64 KiB + 1 never leave the backend"
+    );
     assert_eq!(favicons(&out, B), want, "observers see icons too");
 
     // Another document's icon, stale or not yet committed, is dropped.
@@ -3289,8 +3307,14 @@ fn an_unmounted_panel_mounts_once_one_way() {
         );
     }
     // A no-op is fine; None -> Some(valid) with the same bridge mounts it.
-    r.handle(A, set_policy(page, 1, unmounted(Some("http://127.0.0.1:40000/"))));
-    r.handle(A, set_policy(page, 1, panel("https://A.test:443/x", BRIDGE)));
+    r.handle(
+        A,
+        set_policy(page, 1, unmounted(Some("http://127.0.0.1:40000/"))),
+    );
+    r.handle(
+        A,
+        set_policy(page, 1, panel("https://A.test:443/x", BRIDGE)),
+    );
     assert!(rejections(&drain(&mut r), A).is_empty());
     assert_eq!(
         stub_state(&mut r, A, page, 1)["network"]["mounted_origin"],
@@ -3306,7 +3330,10 @@ fn an_unmounted_panel_mounts_once_one_way() {
         );
     }
     r.handle(A, set_policy(page, 1, panel("https://a.test", BRIDGE)));
-    assert!(rejections(&drain(&mut r), A).is_empty(), "the same mount again");
+    assert!(
+        rejections(&drain(&mut r), A).is_empty(),
+        "the same mount again"
+    );
     assert_eq!(
         stub_state(&mut r, A, page, 1)["network"]["mounted_origin"],
         "https://a.test"
@@ -3332,7 +3359,10 @@ fn pages_of_one_persistent_profile_hold_exactly_one_panel_policy() {
     }
     // Mounting one page alone would split the profile's policy.
     r.handle(A, set_policy(first, 1, panel("https://a.test", BRIDGE)));
-    assert_eq!(rejections(&drain(&mut r), A), [RejectReason::InvalidArgument]);
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        [RejectReason::InvalidArgument]
+    );
     // Once it is the only page, it may mount.
     r.handle(
         A,

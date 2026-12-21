@@ -26,7 +26,10 @@ fn refused(output: &Output, why: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{why}: {stderr}");
     assert!(!stdout.contains("READY"), "{why}: no READY ({stdout})");
-    assert!(!stdout.contains("DOWNLOADING"), "{why}: no download ({stdout})");
+    assert!(
+        !stdout.contains("DOWNLOADING"),
+        "{why}: no download ({stdout})"
+    );
 }
 
 #[test]

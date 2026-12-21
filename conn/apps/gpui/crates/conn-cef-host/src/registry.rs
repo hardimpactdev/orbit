@@ -120,12 +120,12 @@ use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
     ContextMenuEntry, ContextMenuReply, ContextMenuRequest, ControllerEpoch, CredentialField,
     CredentialSecret, CredentialTarget, Cursor, DialogId, DialogKind, DialogReply, DialogRequest,
-    DocumentBlob, DocumentCommitted, DocumentId, EditCommand, ExecuteJs, FillCredential, FillCredentialOutcome,
-    FrameGeometry, FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, InputEnvelope,
-    InputSeq, JsOutcome, LoadingState, MAX_CREDENTIAL_SELECTOR_BYTES, MAX_DOCUMENT_BLOB_BYTES,
-    MAX_FRAME_RATE, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId,
-    PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, RequestId, Role,
-    ScriptTokenTemplate,
+    DocumentBlob, DocumentCommitted, DocumentId, EditCommand, ExecuteJs, FillCredential,
+    FillCredentialOutcome, FrameGeometry, FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID,
+    InputEnvelope, InputSeq, JsOutcome, LoadingState, MAX_CREDENTIAL_SELECTOR_BYTES,
+    MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy,
+    PageSnapshot, PickerId, PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason,
+    RequestId, Role, ScriptTokenTemplate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;

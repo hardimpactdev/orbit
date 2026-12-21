@@ -10,8 +10,9 @@
 //! returns [`WebRuntimeState::NotInstalled`] / [`WebError::Unsupported`].
 //!
 //! Without `cef` the crate links no Chromium: it keeps the persistent CEF host's IPC ([`ipc`]),
-//! its client proxy ([`proxy`]), the shared wire and policy helpers, and the official build's
-//! path and signature checks (`verify_official_cef_host`, `AppChannel`).
+//! its client proxy ([`proxy`]) and launcher (`host_client::HostSession`), the shared wire and
+//! policy helpers, the pinned archive digest ([`PINNED_CEF_ARCHIVE_SHA256`]), and the official
+//! build's path, identity and signature checks (`verify_official_cef_host`, `AppChannel`).
 
 #[cfg(feature = "cef")]
 mod archive;
@@ -22,6 +23,8 @@ pub mod devtools;
 #[cfg(feature = "cef")]
 mod download;
 mod frame;
+#[cfg(target_os = "macos")]
+pub mod host_client;
 pub mod host_page;
 #[cfg(target_os = "macos")]
 pub mod ipc;

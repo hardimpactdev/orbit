@@ -418,7 +418,10 @@ mod tests {
                 assert!(!p.allows(kind, "http://127.0.0.1:5173/"));
                 assert!(!p.allows(kind, "https://panel.test/"));
                 assert!(!p.allows(kind, "data:text/html,x"));
-                assert!(!p.allows(kind, "http://127.0.0.1:40000/"), "the bridge is no document");
+                assert!(
+                    !p.allows(kind, "http://127.0.0.1:40000/"),
+                    "the bridge is no document"
+                );
             }
             for kind in [Subresource, Fetch] {
                 assert!(p.allows(kind, "data:image/png;base64,AA=="));
@@ -478,9 +481,6 @@ mod tests {
             !none.may_become(&rules("https://a.test", None).expect("a")),
             "the bridge cannot change on mount"
         );
-        assert!(
-            !none.may_become(&unmounted(None)),
-            "nor while unmounted"
-        );
+        assert!(!none.may_become(&unmounted(None)), "nor while unmounted");
     }
 }

@@ -723,29 +723,31 @@ pub fn is_inert_document_url(url: &str) -> bool {
 }
 
 /// The script that puts `csp` into the document as the head's first
-/// `<meta http-equiv="Content-Security-Policy">`, making the head when the document has none.
-/// It evaluates to `true` once the policy is in place.
+/// `<meta http-equiv="Content-Security-Policy">`. A document still being parsed has no head when
+/// its context is made; then a mutation observer adds the policy the moment the parser makes the
+/// head, in the same task, before any later script runs. It evaluates to `true` once the policy
+/// is in place or armed.
 #[must_use]
 pub fn inert_csp_source(csp: &str) -> String {
     let csp = serde_json::to_string(csp).unwrap_or_else(|_| "\"connect-src 'none'\"".to_owned());
     format!(
         r#"(() => {{
   const doc = document;
-  let root = doc.documentElement;
-  if (!root) {{
-    root = doc.createElement('html');
-    doc.appendChild(root);
-  }}
-  let head = doc.head;
-  if (!head) {{
-    head = doc.createElement('head');
-    root.insertBefore(head, root.firstChild);
-  }}
-  const meta = doc.createElement('meta');
-  meta.httpEquiv = 'Content-Security-Policy';
-  meta.content = {csp};
-  head.insertBefore(meta, head.firstChild);
-  return meta.isConnected && doc.head === head;
+  const place = () => {{
+    const head = doc.head;
+    if (!head) {{ return false; }}
+    const meta = doc.createElement('meta');
+    meta.httpEquiv = 'Content-Security-Policy';
+    meta.content = {csp};
+    head.insertBefore(meta, head.firstChild);
+    return true;
+  }};
+  if (place()) {{ return true; }}
+  const observer = new MutationObserver(() => {{
+    if (place()) {{ observer.disconnect(); }}
+  }});
+  observer.observe(doc, {{ childList: true, subtree: true }});
+  return true;
 }})()"#
     )
 }
@@ -805,6 +807,42 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn a_policy_pages_inert_documents_read_its_current_csp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let arm = dir.path().join("page-1.arm");
+        assert_eq!(read_inert_csp(&arm), None);
+        write_inert_csp(&arm, "connect-src 'none'; worker-src blob:").expect("write");
+        assert_eq!(
+            read_inert_csp(&arm).as_deref(),
+            Some("connect-src 'none'; worker-src blob:")
+        );
+        write_inert_csp(&arm, &csp_with_worker_src("connect-src https://a.test")).expect("write");
+        assert_eq!(
+            read_inert_csp(&arm).as_deref(),
+            Some("connect-src https://a.test; worker-src blob:"),
+            "a mount replaces it whole"
+        );
+        clear_inert_csp(&arm);
+        assert_eq!(read_inert_csp(&arm), None);
+        for (url, inert) in [
+            ("about:blank", true),
+            ("about:srcdoc", true),
+            ("about:blank#x", true),
+            ("about:version", false),
+            ("https://a.test/", false),
+            ("data:text/html,x", false),
+        ] {
+            assert_eq!(is_inert_document_url(url), inert, "{url}");
+        }
+        let source = inert_csp_source("connect-src 'none'\"</script>");
+        assert!(
+            source.contains(r#"meta.content = "connect-src 'none'\"</script>";"#),
+            "the policy is a JSON string literal: {source}"
+        );
+        assert!(source.contains("MutationObserver"), "armed for a head still to come");
     }
 
     #[test]

@@ -53,7 +53,9 @@ pub fn host_identity(
                 hello: Hello::new(archive_sha256.clone(), "release"),
                 // Official hosts authenticate Commander's Developer ID signature whatever the
                 // build marker says.
-                requirement: PeerRequirement::developer_id(PeerRole::Commander.signing_identifier()),
+                requirement: PeerRequirement::developer_id(
+                    PeerRole::Commander.signing_identifier(),
+                ),
             })
         }
         RuntimeIdentity::Dev => {
@@ -138,7 +140,10 @@ mod tests {
         let id = host_identity(&RuntimeIdentity::Dev, PINNED_CEF_ARCHIVE_SHA256, "dev")
             .expect("pinned dev");
         assert_eq!(id.hello, Hello::new(PINNED_CEF_ARCHIVE_SHA256, "dev"));
-        assert_eq!(id.requirement, PeerRequirement::for_role(PeerRole::Commander));
+        assert_eq!(
+            id.requirement,
+            PeerRequirement::for_role(PeerRole::Commander)
+        );
         for (archive, channel) in [
             (PINNED_CEF_ARCHIVE_SHA256, "release"),
             (PINNED_CEF_ARCHIVE_SHA256, "Dev"),
@@ -240,7 +245,10 @@ mod tests {
         let fake = Fake::new(false, &[0, 0, 5, 5, 3, 40, 101, 100, 100], Ok(()));
         let (result, out) = run(&fake, true);
         assert_eq!(result, Ok(()));
-        assert_eq!(out, "DOWNLOADING 0\nDOWNLOADING 5\nDOWNLOADING 40\nDOWNLOADING 100\n");
+        assert_eq!(
+            out,
+            "DOWNLOADING 0\nDOWNLOADING 5\nDOWNLOADING 40\nDOWNLOADING 100\n"
+        );
     }
 
     #[test]
