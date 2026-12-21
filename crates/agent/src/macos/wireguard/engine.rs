@@ -1,24 +1,28 @@
 //! The WireGuard data plane: one task moves packets between the tunnel device and UDP through a `boringtun`
 //! session per peer.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
+use chrono::{DateTime, Utc};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use super::super::lan_peers::{DesiredDynamicPeer, LiveLanPeer, LivePeerStats};
 use super::config::{Endpoint, WgConfig};
-use super::routes::RouteTable;
+use super::routes::{Cidr, RouteTable};
 use super::utun::TunDevice;
-use super::{Resolver, system_resolve};
+use super::{Resolver, SocketBinder, bind_udp, system_resolve};
 
 /// How often the engine runs each session's timers: handshakes, rekeys and keepalives.
 const TIMER_TICK: Duration = Duration::from_millis(250);
@@ -36,13 +40,55 @@ const RESOLVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Big enough for any IP packet plus WireGuard's overhead.
 const BUF_SIZE: usize = 65_536;
 
+/// Maximum 24-bit peer index supported by `boringtun` (`index << 8`).
+const MAX_PEER_IDX: u32 = 0x00FF_FFFF;
+
+/// Live snapshot of the running WireGuard engine, returned over [`EngineCommand::Snapshot`].
+#[derive(Debug, Clone)]
+pub(super) struct EngineSnapshot {
+    pub own_public_key: [u8; 32],
+    pub static_keys: BTreeSet<[u8; 32]>,
+    pub live_lan_peers: Vec<LiveLanPeer>,
+    pub all_peers: Vec<LivePeerStats>,
+}
+
+/// Control messages sent to a running [`Engine`] without touching the packet hot path.
+pub(super) enum EngineCommand {
+    /// Rebinds the tunnel's UDP socket to `port` (falling back to the `.conf`'s `ListenPort` or
+    /// ephemeral port when `None`), keeping all peer sessions intact and immediately sending a
+    /// keepalive to static peers so the hub learns the new source port.
+    RebindPort {
+        port: Option<u16>,
+        reply: std_mpsc::SyncSender<Result<u16, String>>,
+    },
+    /// Captures the current live peer table and handshake/traffic statistics.
+    Snapshot {
+        reply: std_mpsc::SyncSender<EngineSnapshot>,
+    },
+    /// Applies dynamic Cluster LAN peers without ever touching static `.conf` peers.
+    ApplyLanPeers {
+        desired: Vec<DesiredDynamicPeer>,
+        reset_keys: BTreeSet<[u8; 32]>,
+        reply: std_mpsc::SyncSender<bool>,
+    },
+}
+
 struct Peer {
     tunn: Tunn,
+    /// Stable 24-bit peer identifier encoded in `boringtun` session indices (`peer_idx << 8`).
+    peer_idx: u32,
     public_key: [u8; 32],
+    allowed_ips: Vec<Cidr>,
+    is_dynamic: bool,
     endpoint: Option<SocketAddr>,
     host: Option<(String, u16)>,
     last_resolve: Option<Instant>,
     resolving: bool,
+    last_handshake_at: Option<DateTime<Utc>>,
+    /// Monotonic time since `Engine::started_at` when this peer's current probe started.
+    probe_started_at: Duration,
+    /// Monotonic time since `Engine::started_at` when this peer last completed a handshake.
+    last_handshake_monotonic: Option<Duration>,
 }
 
 /// The data plane of one tunnel.
@@ -50,11 +96,17 @@ pub struct Engine {
     tun: TunDevice,
     udp: Udp,
     peers: Vec<Peer>,
+    next_peer_idx: u32,
     routes: RouteTable,
     static_private: StaticSecret,
     static_public: PublicKey,
     rate_limiter: Arc<RateLimiter>,
     resolve: Arc<Resolver>,
+    bind_socket: Arc<SocketBinder>,
+    started_at: Instant,
+    config_listen_port: Option<u16>,
+    bound_fixed_port: Option<u16>,
+    control: Option<mpsc::UnboundedReceiver<EngineCommand>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -81,17 +133,22 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(index, peer)| {
+                let peer_idx =
+                    u32::try_from(index).expect("a config holds far fewer than 2^24 peers");
                 let tunn = Tunn::new(
                     static_private.clone(),
                     PublicKey::from(peer.public_key),
                     peer.preshared_key.as_deref().copied(),
                     peer.persistent_keepalive,
-                    u32::try_from(index).expect("a config holds far fewer than 2^24 peers"),
+                    peer_idx,
                     Some(Arc::clone(&rate_limiter)),
                 );
                 Peer {
                     tunn,
+                    peer_idx,
                     public_key: peer.public_key,
+                    allowed_ips: peer.allowed_ips.clone(),
+                    is_dynamic: false,
                     endpoint: endpoints.get(index).copied().flatten(),
                     host: match &peer.endpoint {
                         Some(Endpoint::Host(host, port)) => Some((host.clone(), *port)),
@@ -99,10 +156,15 @@ impl Engine {
                     },
                     last_resolve: None,
                     resolving: false,
+                    last_handshake_at: None,
+                    probe_started_at: Duration::ZERO,
+                    last_handshake_monotonic: None,
                 }
             })
             .collect::<Vec<_>>();
-        let routes = RouteTable::new(cfg.peers.iter().map(|p| p.allowed_ips.as_slice()));
+        let next_peer_idx =
+            u32::try_from(peers.len()).expect("a config holds far fewer than 2^24 peers");
+        let routes = RouteTable::new(peers.iter().map(|p| p.allowed_ips.as_slice()));
         Self {
             tun,
             udp: Udp {
@@ -110,17 +172,38 @@ impl Engine {
                 socket: udp,
             },
             peers,
+            next_peer_idx,
             routes,
             static_private,
             static_public,
             rate_limiter,
             resolve: Arc::new(system_resolve),
+            bind_socket: Arc::new(bind_udp),
+            started_at: Instant::now(),
+            config_listen_port: cfg.interface.listen_port,
+            bound_fixed_port: cfg.interface.listen_port,
+            control: None,
         }
     }
 
     /// Resolves stale endpoint names with `resolve` instead of the system resolver.
     pub fn resolving_with(self, resolve: Arc<Resolver>) -> Self {
         Self { resolve, ..self }
+    }
+
+    /// Attaches a control channel for in-place UDP rebinding, live snapshots, and dynamic LAN peers.
+    pub(super) fn with_control(
+        self,
+        control: mpsc::UnboundedReceiver<EngineCommand>,
+        bound_fixed_port: Option<u16>,
+        bind_socket: Arc<SocketBinder>,
+    ) -> Self {
+        Self {
+            control: Some(control),
+            bound_fixed_port,
+            bind_socket,
+            ..self
+        }
     }
 
     /// Runs until `cancel` fires (`Ok`) or the tunnel device fails (`Err`).
@@ -131,8 +214,7 @@ impl Engine {
         let mut timers = tokio::time::interval(TIMER_TICK);
         timers.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut limiter_reset = tokio::time::interval(Duration::from_secs(1));
-        let (resolved_tx, mut resolved_rx) =
-            mpsc::unbounded_channel::<(usize, Option<SocketAddr>)>();
+        let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(u32, Option<SocketAddr>)>();
 
         loop {
             tokio::select! {
@@ -145,13 +227,22 @@ impl Engine {
                     Ok((n, from)) => self.inbound(&udp_buf[..n], canonical(from), &mut out).await,
                     Err(err) => tracing::debug!(%err, "WireGuard UDP receive failed"),
                 },
+                cmd = async {
+                    match self.control.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match cmd {
+                    Some(cmd) => self.handle_command(cmd, &mut out).await,
+                    None => self.control = None,
+                },
                 _ = timers.tick() => {
                     self.tick_timers(&mut out).await;
                     self.resolve_stale(&resolved_tx);
                 }
                 _ = limiter_reset.tick() => self.rate_limiter.reset_count(),
-                Some((index, addr)) = resolved_rx.recv() => {
-                    if let Some(peer) = self.peers.get_mut(index) {
+                Some((peer_idx, addr)) = resolved_rx.recv() => {
+                    if let Some(peer) = self.peers.iter_mut().find(|p| p.peer_idx == peer_idx) {
                         peer.resolving = false;
                         if let Some(addr) = addr {
                             peer.endpoint = Some(addr);
@@ -160,6 +251,238 @@ impl Engine {
                 }
             }
         }
+    }
+
+    fn alloc_peer_idx(&mut self) -> u32 {
+        loop {
+            let candidate = self.next_peer_idx;
+            self.next_peer_idx = if candidate >= MAX_PEER_IDX {
+                0
+            } else {
+                candidate + 1
+            };
+            if !self.peers.iter().any(|p| p.peer_idx == candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, cmd: EngineCommand, out: &mut [u8]) {
+        match cmd {
+            EngineCommand::RebindPort { port, reply } => {
+                let res = self.rebind_port(port, out).await;
+                let _ = reply.send(res);
+            }
+            EngineCommand::Snapshot { reply } => {
+                let _ = reply.send(self.snapshot());
+            }
+            EngineCommand::ApplyLanPeers {
+                desired,
+                reset_keys,
+                reply,
+            } => {
+                let changed = self.apply_lan_peers(&desired, &reset_keys, out).await;
+                let _ = reply.send(changed);
+            }
+        }
+    }
+
+    /// Rebinds the UDP socket in place when the desired fixed port changed, keeping every peer's
+    /// `Tunn` session intact and sending an immediate keepalive to static peers so the hub follows
+    /// the new source port without dropping the tunnel.
+    async fn rebind_port(&mut self, port: Option<u16>, out: &mut [u8]) -> Result<u16, String> {
+        let target_port = port.or(self.config_listen_port);
+        let current_port = self.udp.socket.local_addr().ok().map(|a| a.port());
+        if target_port == self.bound_fixed_port
+            && (target_port.is_none() || current_port == target_port)
+        {
+            return Ok(current_port.unwrap_or(0));
+        }
+        let std_sock = (self.bind_socket)(target_port)?;
+        let bound_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        let dual_stack = std_sock.local_addr().is_ok_and(|a| a.is_ipv6());
+        let tokio_sock =
+            UdpSocket::from_std(std_sock).map_err(|e| format!("WireGuard UDP socket: {e}"))?;
+        self.udp = Udp {
+            socket: tokio_sock,
+            dual_stack,
+        };
+        self.bound_fixed_port = target_port;
+
+        // Send an immediate encrypted keepalive from the new source port to static (hub) peers so
+        // the hub learns the new source port on the next packet without waiting 25 s.
+        for peer in &mut self.peers {
+            if peer.is_dynamic {
+                continue;
+            }
+            if let Some(endpoint) = peer.endpoint
+                && let TunnResult::WriteToNetwork(datagram) = peer.tunn.encapsulate(&[], out)
+            {
+                self.udp.send(datagram, endpoint).await;
+            }
+        }
+        Ok(bound_port)
+    }
+
+    fn snapshot(&self) -> EngineSnapshot {
+        let static_keys = self
+            .peers
+            .iter()
+            .filter(|p| !p.is_dynamic)
+            .map(|p| p.public_key)
+            .collect();
+        let mut live_lan_peers = Vec::new();
+        let mut all_peers = Vec::with_capacity(self.peers.len());
+        let now = Utc::now();
+        for peer in &self.peers {
+            let (age, tx_bytes, rx_bytes, _, _) = peer.tunn.stats();
+            let promoted_ip = if peer.is_dynamic {
+                peer.allowed_ips
+                    .first()
+                    .and_then(|c| match (c.addr, c.prefix) {
+                        (IpAddr::V4(v4), 32) => Some(v4),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            if peer.is_dynamic {
+                live_lan_peers.push(LiveLanPeer {
+                    public_key: peer.public_key,
+                    endpoint: peer.endpoint,
+                    promoted_ip,
+                    time_since_last_handshake: age,
+                    probe_started_at: peer.probe_started_at,
+                    last_handshake_monotonic: peer.last_handshake_monotonic,
+                });
+            }
+            let last_handshake_at = peer.last_handshake_at.or_else(|| {
+                age.and_then(|d| chrono::Duration::from_std(d).ok())
+                    .map(|d| now - d)
+            });
+            all_peers.push(LivePeerStats {
+                public_key_b64: base64::engine::general_purpose::STANDARD.encode(peer.public_key),
+                last_handshake_at,
+                rx_bytes: u64::try_from(rx_bytes).unwrap_or(u64::MAX),
+                tx_bytes: u64::try_from(tx_bytes).unwrap_or(u64::MAX),
+                promoted_ip,
+            });
+        }
+        EngineSnapshot {
+            own_public_key: *self.static_public.as_bytes(),
+            static_keys,
+            live_lan_peers,
+            all_peers,
+        }
+    }
+
+    async fn apply_lan_peers(
+        &mut self,
+        desired: &[DesiredDynamicPeer],
+        reset_keys: &BTreeSet<[u8; 32]>,
+        out: &mut [u8],
+    ) -> bool {
+        let before: Vec<([u8; 32], Option<SocketAddr>, Vec<Cidr>)> = self
+            .peers
+            .iter()
+            .filter(|p| p.is_dynamic)
+            .map(|p| (p.public_key, p.endpoint, p.allowed_ips.clone()))
+            .collect();
+
+        let desired_keys: BTreeSet<[u8; 32]> = desired.iter().map(|d| d.public_key).collect();
+        let static_keys: BTreeSet<[u8; 32]> = self
+            .peers
+            .iter()
+            .filter(|p| !p.is_dynamic)
+            .map(|p| p.public_key)
+            .collect();
+        let own_key = *self.static_public.as_bytes();
+
+        // Never remove or reset static (hub) peers.
+        self.peers.retain(|p| {
+            !p.is_dynamic
+                || (desired_keys.contains(&p.public_key) && !reset_keys.contains(&p.public_key))
+        });
+
+        let mut needs_probe: Vec<u32> = Vec::new();
+        for d in desired {
+            if static_keys.contains(&d.public_key) || d.public_key == own_key {
+                continue;
+            }
+            let new_allowed: Vec<Cidr> = d
+                .allowed_ip
+                .map(|ip| {
+                    vec![Cidr {
+                        addr: IpAddr::V4(ip),
+                        prefix: 32,
+                    }]
+                })
+                .unwrap_or_default();
+            if let Some(existing) = self
+                .peers
+                .iter_mut()
+                .find(|p| p.is_dynamic && p.public_key == d.public_key)
+            {
+                existing.endpoint = Some(d.endpoint);
+                existing.allowed_ips = new_allowed;
+                if existing.allowed_ips.is_empty()
+                    && existing.tunn.time_since_last_handshake().is_none()
+                {
+                    needs_probe.push(existing.peer_idx);
+                }
+            } else {
+                let peer_idx = self.alloc_peer_idx();
+                let tunn = Tunn::new(
+                    self.static_private.clone(),
+                    PublicKey::from(d.public_key),
+                    None,
+                    Some(d.keepalive),
+                    peer_idx,
+                    Some(Arc::clone(&self.rate_limiter)),
+                );
+                let probing = new_allowed.is_empty();
+                let probe_started_at = self.started_at.elapsed();
+                self.peers.push(Peer {
+                    tunn,
+                    peer_idx,
+                    public_key: d.public_key,
+                    allowed_ips: new_allowed,
+                    is_dynamic: true,
+                    endpoint: Some(d.endpoint),
+                    host: None,
+                    last_resolve: None,
+                    resolving: false,
+                    last_handshake_at: None,
+                    probe_started_at,
+                    last_handshake_monotonic: None,
+                });
+                if probing {
+                    needs_probe.push(peer_idx);
+                }
+            }
+        }
+
+        // Rebuild longest-prefix table: static peers first, dynamic `/32` peers after.
+        self.routes = RouteTable::new(self.peers.iter().map(|p| p.allowed_ips.as_slice()));
+
+        // Initiate a WireGuard handshake immediately for every probing peer (`boringtun`'s
+        // persistent keepalive timer alone would not fire until 25 s, past our 10 s settle window).
+        for peer_idx in needs_probe {
+            if let Some(peer) = self.peers.iter_mut().find(|p| p.peer_idx == peer_idx)
+                && let Some(endpoint) = peer.endpoint
+                && let TunnResult::WriteToNetwork(datagram) = peer.tunn.encapsulate(&[], out)
+            {
+                self.udp.send(datagram, endpoint).await;
+            }
+        }
+
+        let after: Vec<([u8; 32], Option<SocketAddr>, Vec<Cidr>)> = self
+            .peers
+            .iter()
+            .filter(|p| p.is_dynamic)
+            .map(|p| (p.public_key, p.endpoint, p.allowed_ips.clone()))
+            .collect();
+        !reset_keys.is_empty() || before != after
     }
 
     /// A packet from the device: pick the peer by destination, encrypt and send.
@@ -192,6 +515,7 @@ impl Engine {
             return;
         };
         let peer = &mut self.peers[index];
+        let prev_handshake = peer.tunn.time_since_last_handshake();
         let mut authenticated = false;
         match peer.tunn.decapsulate(Some(from.ip()), datagram, out) {
             TunnResult::Done => {
@@ -229,6 +553,13 @@ impl Engine {
                 deliver(&self.tun, &self.routes, index, packet, IpAddr::V6(src)).await;
             }
         }
+        let new_handshake = peer.tunn.time_since_last_handshake();
+        if let Some(age) = new_handshake
+            && prev_handshake.is_none_or(|prev| age < prev)
+        {
+            peer.last_handshake_at = Some(Utc::now());
+            peer.last_handshake_monotonic = Some(self.started_at.elapsed());
+        }
         // Roaming: an authenticated packet moves the peer's endpoint to where it came from.
         if authenticated && peer.endpoint != Some(from) {
             peer.endpoint = Some(from);
@@ -253,8 +584,8 @@ impl Engine {
     }
 
     fn index(&self, receiver_idx: u32) -> Option<usize> {
-        let index = usize::try_from(receiver_idx >> 8).ok()?;
-        (index < self.peers.len()).then_some(index)
+        let peer_idx = receiver_idx >> 8;
+        self.peers.iter().position(|p| p.peer_idx == peer_idx)
     }
 
     async fn tick_timers(&mut self, out: &mut [u8]) {
@@ -274,10 +605,10 @@ impl Engine {
 
     /// Resolves a DNS endpoint again when the peer has no address or its handshakes went stale, off the packet
     /// path.
-    fn resolve_stale(&mut self, tx: &mpsc::UnboundedSender<(usize, Option<SocketAddr>)>) {
+    fn resolve_stale(&mut self, tx: &mpsc::UnboundedSender<(u32, Option<SocketAddr>)>) {
         let now = Instant::now();
         let ipv6 = self.udp.dual_stack;
-        for (index, peer) in self.peers.iter_mut().enumerate() {
+        for peer in &mut self.peers {
             let Some((host, port)) = peer.host.clone() else {
                 continue;
             };
@@ -294,6 +625,7 @@ impl Engine {
             }
             peer.last_resolve = Some(now);
             peer.resolving = true;
+            let peer_idx = peer.peer_idx;
             let tx = tx.clone();
             let resolve = Arc::clone(&self.resolve);
             // A blocking thread: the engine's runtime shuts down without waiting for it, so a stalled lookup
@@ -302,7 +634,7 @@ impl Engine {
                 let addr = resolve(&host, port)
                     .ok()
                     .and_then(|addrs| pick_address(addrs, ipv6));
-                let _ = tx.send((index, addr));
+                let _ = tx.send((peer_idx, addr));
             });
         }
     }
@@ -368,8 +700,6 @@ pub fn pick_address(addrs: impl IntoIterator<Item = SocketAddr>, ipv6: bool) -> 
 
 #[cfg(test)]
 mod tests {
-    use base64::Engine as _;
-
     use super::super::config::parse_config;
     use super::super::config::tests::{KEY_A, KEY_B, KEY_C};
     use super::super::utun::ChannelTun;

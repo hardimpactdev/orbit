@@ -501,6 +501,19 @@ pub async fn intake(
 pub struct Filter {
     pub project_id: Option<i64>,
     pub status: Option<Status>,
+    /// Only the annotations filed for this Instance: set for an Instance caller.
+    pub instance_id: Option<i64>,
+}
+
+/// The Instance annotation `id` was filed for, live or removed, whoever owns it: `None` when no such annotation was
+/// ever kept, `Some(None)` when it has no Instance. Only narrows an Instance caller's view; never shown.
+pub async fn instance_of(id: i64) -> Result<Option<Option<i64>>> {
+    sql("SELECT instance_id FROM annotations WHERE id = ?1
+         UNION ALL SELECT instance_id FROM annotation_tombstones WHERE annotation_id = ?1
+         LIMIT 1")?
+    .bind(id)
+    .scalar()
+    .await
 }
 
 /// The annotations `owner` owns, by Project and number. Nothing another thread owns is read.
@@ -514,12 +527,14 @@ pub async fn list(
         columns!(),
         " FROM annotations WHERE owner_environment_id = ?1 AND owner_thread_id = ?2
           AND (?3 IS NULL OR project_id = ?3) AND (?4 IS NULL OR status = ?4)
+          AND (?5 IS NULL OR instance_id = ?5)
           ORDER BY project_id, number"
     ))?
     .bind(&owner.environment_id)
     .bind(&owner.thread_id)
     .bind(filter.project_id)
     .bind(filter.status.map(Status::as_str))
+    .bind(filter.instance_id)
     .select()
     .await?;
     let mut annotations = Vec::with_capacity(rows.len());
@@ -902,9 +917,10 @@ pub enum Removal {
 pub async fn remove(id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<Removal> {
     super::transaction(async |_| {
         let tombstoned = sql(
-            "INSERT INTO annotation_tombstones (annotation_id, project_id, number, capture_environment_id,
-                 capture_id, capture_fingerprint, owner_environment_id, owner_thread_id, removed_at)
-             SELECT id, project_id, number, capture_environment_id, capture_id, capture_fingerprint,
+            "INSERT INTO annotation_tombstones (annotation_id, project_id, instance_id, number,
+                 capture_environment_id, capture_id, capture_fingerprint, owner_environment_id, owner_thread_id,
+                 removed_at)
+             SELECT id, project_id, instance_id, number, capture_environment_id, capture_id, capture_fingerprint,
                  owner_environment_id, owner_thread_id, ?4
              FROM annotations WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3",
         )?
@@ -1199,14 +1215,19 @@ pub struct CursorScope<'a> {
 const CURSOR_MAX: usize = 64;
 
 fn scope_fingerprint(log: &ChangeLog, scope: &CursorScope<'_>) -> String {
-    let digest = sha256(&json!({
+    let mut fields = json!({
         "key": log.key,
         "owner_environment_id": scope.owner.environment_id,
         "owner_thread_id": scope.owner.thread_id,
         "project_id": scope.filter.project_id,
         "status": scope.filter.status.map(Status::as_str),
         "unreached": scope.unreached,
-    }));
+    });
+    // Only an Instance caller's scope names its Instance, so every other caller's cursor stays as it was.
+    if let Some(instance_id) = scope.filter.instance_id {
+        fields["instance_id"] = json!(instance_id);
+    }
+    let digest = sha256(&fields);
     digest[..16].to_owned()
 }
 
@@ -1664,7 +1685,8 @@ mod tests {
                 &moved.owner,
                 Filter {
                     project_id: Some(p),
-                    status: Some(Status::Todo)
+                    status: Some(Status::Todo),
+                    instance_id: None,
                 },
                 &NoTasks
             )
@@ -2121,10 +2143,20 @@ mod tests {
             filter: Filter {
                 project_id: Some(p),
                 status: None,
+                instance_id: None,
             },
             ..scope(&t1, &[])
         };
         assert_eq!(resume_from(&token, &log, &filtered), None);
+        // An Instance caller's scope is its own.
+        let narrowed = CursorScope {
+            filter: Filter {
+                instance_id: Some(7),
+                ..Filter::default()
+            },
+            ..scope(&t1, &[])
+        };
+        assert_eq!(resume_from(&token, &log, &narrowed), None);
         let ahead = format!("{}{}", log.head + 1, &token[token.find('-').unwrap()..]);
         for bad in [
             "",

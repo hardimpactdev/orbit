@@ -35,6 +35,35 @@ pub(crate) async fn attempt_exists(task: Option<i64>, attempt: i64) -> HostResul
     Ok(found.is_some())
 }
 
+/// The default owner of an annotation Instance `instance` files: the first implementer conversation of the active task
+/// the Instance runs, bound to that task and conversation. `None` when the Instance runs no active task or its
+/// implementer has not run a turn yet.
+pub(crate) async fn annotation_root_thread(
+    instance: i64,
+) -> HostResult<Option<orbit_extension::AnnotationRootThread>> {
+    use crate::database_error as db;
+    let Some(row) = sql("SELECT c.environment_id, c.conversation_id, t.id, c.id
+         FROM task_instances b
+         JOIN tasks t ON t.id = b.task_id
+         JOIN task_agents a ON a.task_id = t.id AND a.role = 'implementer'
+         JOIN task_agent_conversations c ON c.agent_id = a.id
+         WHERE b.instance_id = ?1 AND t.status IN ('running', 'reviewing', 'waiting_for_review')
+         ORDER BY c.id LIMIT 1")?
+    .bind(instance)
+    .select_one()
+    .await
+    .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(orbit_extension::AnnotationRootThread {
+        environment_id: row.try_get(0).map_err(db)?,
+        thread_id: row.try_get(1).map_err(db)?,
+        task_id: row.try_get(2).map_err(db)?,
+        attempt_id: row.try_get(3).map_err(db)?,
+    }))
+}
+
 /// Records that `agent` ran a turn in `conversation` on `environment`, with the selection the agent's thread launched
 /// with. A later turn in the same conversation keeps the first record. Called inside the turn's acceptance.
 pub(crate) async fn accept(agent: i64, environment: &str, conversation: &str) -> HostResult<()> {
@@ -413,4 +442,75 @@ fn add(sum: &mut Tokens, part: &Tokens) {
         .other_output_tokens
         .saturating_add(part.other_output_tokens);
     sum.turns = sum.turns.saturating_add(part.turns);
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::Application;
+
+    use super::annotation_root_thread;
+    use crate::store::sql;
+
+    async fn run(statement: &'static str) {
+        sql(statement).unwrap().statement().await.unwrap();
+    }
+
+    /// Task 10 runs on Instance 7: its reviewer spoke first (conversation 50), then its implementer twice (60, 61), and
+    /// a subtask's implementer (70). Task 20 ended on Instance 8 with an implementer conversation (80).
+    async fn fixture() {
+        run("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .await;
+        run("INSERT INTO tasks (id, project_id, parent_id, position, title, brief, status, created_at, updated_at)
+             VALUES (10, 1, NULL, NULL, 't', 'b', 'running', 't0', 't0'),
+                    (11, 1, 10, 1, 's', 'b', 'running', 't0', 't0'),
+                    (20, 1, NULL, NULL, 'u', 'b', 'completed', 't0', 't0')")
+        .await;
+        run("INSERT INTO task_instances (task_id, name, instance_id) VALUES (10, 'task-10', 7), (20, 'task-20', 8)")
+            .await;
+        run("INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+             VALUES (1, 10, 10, 'reviewer', 'task', 'claude', 'm', 'high', 'running', 't0'),
+                    (2, 10, 10, 'implementer', 'task', 'codex', 'm', 'high', 'running', 't0'),
+                    (3, 10, 11, 'implementer', 'subtask', 'codex', 'm', 'high', 'running', 't0'),
+                    (4, 20, 20, 'implementer', 'task', 'codex', 'm', 'high', 'done', 't0')")
+        .await;
+        run("INSERT INTO task_agent_conversations (id, agent_id, environment_id, conversation_id, provider, model)
+             VALUES (50, 1, 'env-7', 'review', 'claude', 'm'),
+                    (61, 2, 'env-7', 'correction', 'codex', 'm'),
+                    (60, 2, 'env-7', 'root', 'codex', 'm'),
+                    (70, 3, 'env-7', 'sub', 'codex', 'm'),
+                    (80, 4, 'env-8', 'ended', 'codex', 'm')")
+        .await;
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn annotation_root_thread_is_the_first_implementer_conversation(_app: Application) {
+        fixture().await;
+        let root = annotation_root_thread(7).await.unwrap().unwrap();
+        assert_eq!(
+            root,
+            orbit_extension::AnnotationRootThread {
+                environment_id: "env-7".into(),
+                thread_id: "root".into(),
+                task_id: 10,
+                attempt_id: 60,
+            }
+        );
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn annotation_root_thread_none_without_active_task(_app: Application) {
+        fixture().await;
+        assert_eq!(
+            annotation_root_thread(8).await.unwrap(),
+            None,
+            "an ended task"
+        );
+        assert_eq!(annotation_root_thread(9).await.unwrap(), None, "no task");
+        run("UPDATE tasks SET status = 'todo' WHERE id = 10").await;
+        assert_eq!(
+            annotation_root_thread(7).await.unwrap(),
+            None,
+            "not started"
+        );
+    }
 }

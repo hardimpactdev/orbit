@@ -9,7 +9,7 @@ use laravel::{
 use orbit_ai_forwarder::NODE_PROOF;
 use orbit_extension::{HostResult, Refusal};
 
-use crate::{AppState, db};
+use crate::AppState;
 
 pub(crate) fn routes(router: &mut laravel::routing::Router) {
     router.middleware(authenticate).group(|router| {
@@ -46,25 +46,13 @@ async fn authorize(state: &AppState, request: &Request) -> HostResult<()> {
     admit(&state.subject_prefix, &caller.node, proof).await
 }
 
-/// Admits a node whose registered key signed the forwarding proof: a Linux node with the active `app-dev` role,
-/// or a macOS task runner, which cannot hold the Linux-only `app-dev` role, so its platform admits it.
+/// Admits a node whose registered key signed the forwarding proof
+/// ([`crate::access::instance_caller::forwarder`], which Instance callers share).
 async fn admit(prefix: &str, name: &str, proof: &str) -> HostResult<()> {
-    let node = db::get_node(name)
-        .await
-        .map_err(|_| refused())?
-        .ok_or_else(refused)?;
-    let key = node.nats_key.as_deref().ok_or_else(refused)?;
-    if !orbit_ai_forwarder::verify_node_proof(key, prefix, name, proof) {
-        return Err(refused());
+    match crate::access::instance_caller::forwarder(prefix, name, proof).await {
+        Ok(true) => Ok(()),
+        _ => Err(refused()),
     }
-    if node.platform != "macos"
-        && !db::access::has_active_role(name, "app-dev")
-            .await
-            .map_err(|_| refused())?
-    {
-        return Err(refused());
-    }
-    Ok(())
 }
 
 fn refused() -> Refusal {

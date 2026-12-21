@@ -24,6 +24,7 @@ use uuid::Uuid;
 use super::ai_forwarder;
 use super::app_install;
 use super::app_sign;
+use super::lan_peers;
 use super::polar_release;
 use super::scaleset;
 use super::vmpal;
@@ -56,6 +57,10 @@ pub struct MacContext {
     pub(crate) links: Arc<vmpal::Links>,
     /// Host-wide native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
     pub(crate) scaleset: Arc<scaleset::NativeRunner>,
+    /// In-process WireGuard tunnel manager for the node's imported profile and dynamic Cluster LAN peers.
+    pub wireguard: WireGuardManager,
+    /// Notified after `node.wireguard_lan_peers` so the event-driven controller arms its one-shot settle deadline.
+    pub lan_peers_trigger: Arc<Notify>,
 }
 
 impl MacContext {
@@ -119,12 +124,70 @@ impl MacContext {
             bridge_address: None,
             firewall: None,
             wireguard_peer: None,
-            wireguard: None,
+            wireguard: self.wireguard.observe(),
             broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
             vm_observations: self.links.observations(),
             vm_templates,
+            lan_addresses: lan_peers::current_lan_addresses(),
+            agent: None,
+            boot_id: None,
+            seq: 0,
+        }
+    }
+
+    /// Refreshes only the fast in-process network fields (`observed_at`, `lan_addresses`,
+    /// `wireguard`) on a cached [`NodeState`] so network-change events publish over NATS KV
+    /// straight away without waiting on package-manager or VMPal scans.
+    pub fn refresh_network_state(&self, report: &mut NodeState) {
+        report.observed_at = Utc::now();
+        report.lan_addresses = lan_peers::current_lan_addresses();
+        report.wireguard = self.wireguard.observe();
+    }
+
+    /// Builds a minimal in-process [`NodeState`] (without spawning package-manager or VMPal scans)
+    /// for publishing an immediate `network_changed` event if it arrives before the first full
+    /// scan completes.
+    pub fn fast_baseline_node_state(&self) -> NodeState {
+        let mut tools = BTreeMap::new();
+        if let Some(version) = &self.runtime_version {
+            tools.insert(
+                agent_install::MANAGER.into(),
+                BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]),
+            );
+        }
+        NodeState {
+            apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
+            reboot_required: false,
+            kernel: None,
+            time: None,
+            dns: None,
+            node: self.node.clone(),
+            observed_at: Utc::now(),
+            roles: BTreeMap::new(),
+            tools,
+            tool_names: BTreeMap::new(),
+            tool_updates: BTreeMap::new(),
+            tool_updates_checked_at: None,
+            settings: String::new(),
+            reserved: BTreeMap::new(),
+            apt_repositories: BTreeMap::new(),
+            role_settings: None,
+            runtimes: None,
+            station: None,
+            station_observation: None,
+            pki: None,
+            bridge_address: None,
+            firewall: None,
+            wireguard_peer: None,
+            wireguard: None,
+            broker: None,
+            dns_resolution: None,
+            instance_power: BTreeMap::new(),
+            vm_observations: self.links.observations(),
+            vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
@@ -730,6 +793,33 @@ fn dispatch_order_with(
                 "stopping": true,
             }),
         ),
+        action::NODE_WIREGUARD_LAN_PEERS => {
+            match serde_json::from_value::<orbit_proto::lan_route::WireGuardLanPeers>(
+                params.clone(),
+            ) {
+                Ok(order) => match ctx.wireguard.apply_lan_peers_order(&order) {
+                    Ok(output) => {
+                        ctx.lan_peers_trigger.notify_one();
+                        ActionResult::success(run_id, output)
+                    }
+                    Err(err) => {
+                        // Peer withdrawals may have applied before a failed port rebind; wake the
+                        // controller so settle/state publication reflects the live tunnel state.
+                        if err.code() != "wireguard.input_invalid" {
+                            ctx.lan_peers_trigger.notify_one();
+                        }
+                        ActionResult::failure(run_id, err)
+                    }
+                },
+                Err(err) => ActionResult::failure(
+                    run_id,
+                    ActionError::coded(
+                        "wireguard.input_invalid",
+                        format!("invalid node.wireguard_lan_peers params: {err}"),
+                    ),
+                ),
+            }
+        }
         action::INSTANCE_CREATE => {
             let nkey = config::nats_key_path(&ctx.state_dir);
             let model = |instance_id| {
@@ -1535,9 +1625,11 @@ fn cleanup_and_stop(state_dir: &str) {
     if let Err(err) = metrics::teardown() {
         tracing::warn!(%err, "could not remove the node exporter job");
     }
-    if let Err(err) = WireGuardManager::new(state_dir).disconnect() {
+    let wg = WireGuardManager::new(state_dir);
+    if let Err(err) = wg.disconnect() {
         tracing::warn!(%err, "could not disconnect the active WireGuard tunnel");
     }
+    wg.clear_lan_peers_files();
     let _ = std::fs::remove_file(config::nats_key_path(state_dir));
     let _ = std::fs::remove_file(credentials::seal_key_path(state_dir));
     let _ = std::fs::remove_file(config::config_path(state_dir));
@@ -1565,6 +1657,8 @@ mod tests {
             Path::new(&state_dir),
             scaleset::NativeRunnerConfig::default(),
         ));
+        let wireguard = WireGuardManager::new(&state_dir);
+        let lan_peers_trigger = wireguard.tunnel_up_notify();
         MacContext {
             node: "mac".into(),
             sync,
@@ -1576,6 +1670,8 @@ mod tests {
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
             scaleset,
+            wireguard,
+            lan_peers_trigger,
         }
     }
 
@@ -2171,5 +2267,70 @@ mod tests {
             by_name["bun"].facts["packages"],
             json!([{"name": "typescript", "version": "5.7.0"}])
         );
+    }
+
+    #[test]
+    fn dispatches_wireguard_lan_peers_order_and_rejects_invalid_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().display().to_string();
+        let sync = Arc::new(MacSync::new(&state_dir));
+        let scaleset = Arc::new(scaleset::NativeRunner::new(
+            dir.path(),
+            scaleset::NativeRunnerConfig::default(),
+        ));
+        let wireguard = WireGuardManager::new(&state_dir);
+        let lan_peers_trigger = wireguard.tunnel_up_notify();
+        let ctx = MacContext {
+            node: "nick".into(),
+            state_dir,
+            primary_user: None,
+            started_at: Utc::now(),
+            sync,
+            runtime_version: None,
+            awaiting_fixed_path: false,
+            routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
+            links: Arc::new(vmpal::Links::unused()),
+            scaleset,
+            wireguard,
+            lan_peers_trigger,
+        };
+
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [10u8; 32]);
+        let res = dispatch_order(
+            &ctx,
+            action::NODE_WIREGUARD_LAN_PEERS,
+            &json!({
+                "listen_port": 51820,
+                "lan_peers": [{
+                    "name": "beast",
+                    "public_key": key,
+                    "endpoint": "192.168.6.20:51820",
+                    "allowed_ips": "10.44.0.10/32"
+                }]
+            }),
+        );
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.output["listen_port"], 51820);
+        assert_eq!(res.output["lan_peers"], 1);
+        assert_eq!(res.output["applied"], false);
+        assert_eq!(ctx.wireguard.load_lan_peers().lan_peers.len(), 1);
+
+        // Empty order clears persisted LAN peers.
+        let cleared = dispatch_order(
+            &ctx,
+            action::NODE_WIREGUARD_LAN_PEERS,
+            &json!({"lan_peers": []}),
+        );
+        assert!(cleared.ok, "{cleared:?}");
+        assert!(ctx.wireguard.load_lan_peers().lan_peers.is_empty());
+
+        // Invalid listen_port 0 is rejected with `wireguard.input_invalid`.
+        let bad = dispatch_order(
+            &ctx,
+            action::NODE_WIREGUARD_LAN_PEERS,
+            &json!({"listen_port": 0, "lan_peers": []}),
+        );
+        assert!(!bad.ok);
+        assert_eq!(bad.error_code.as_deref(), Some("wireguard.input_invalid"));
     }
 }

@@ -182,25 +182,51 @@ class RealTree(unittest.TestCase):
             self.assertTrue({"id", "method", "path", "client", "source", "problems"} <= set(r))
             self.assertRegex(r["source"], r"^(conn|apps|crates)/.+:\d+$")
 
+    def assert_every_allowlist_arm_in_source_is_a_call_record(self, arms):
+        """The arms parsed from conn-orbit's allowlist source, independently of callers.json, are exactly the sites
+        the `allowlist` call records claim: a row reclassified as a non-call (`transport`, `not-a-call`, ...) drops
+        its arm out of the calls and fails here instead of shrinking the count unseen."""
+        scanned = [s for s in callers.scan(ROOT, callers.load(ROOT)) if s["kind"] == "allowlist" and not s["test"]]
+        self.assertGreater(len(scanned), 0)
+        self.assertEqual([s["shape"] for s in scanned if s["method"] == "?"], [])
+        self.assertEqual([(o["client"], o["source"], o["status"]) for o in self.other if o["kind"] == "allowlist"], [])
+        self.assertEqual(sum(c["sites"] for c in arms), len(scanned))
+        in_source = {(f"{s['file']}:{s['line']}", s["method"]) for s in scanned}
+        self.assertEqual(sorted({(c["source"], c["method"]) for c in arms} - in_source), [])
+
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
+        """This tree's counts, held to how they partition its call records rather than to live totals, so a new
+        caller or Gateway operation changes no number here. `Counts` pins the bucketing on synthetic records."""
         counts = callers.counts(self.calls, self.other)
-        # 7D-9b removed the registration shell's POST /api/v1/conn/environments. 4D-2 adds the
-        # Hub-first agent link resolver's two allowlist arms and its three reads. 5A-5b adds
-        # conn-orbit's task:create call and its allowlist arm.
-        self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (51, 101, 0))
-        # 8D-1b Pt2: conn-orbit moves a Hub-backed pin (annotation:reassign) on its own POST arm; Station
-        # already calls the same id, so no served id is added.
-        # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
-        # 5A-5b: conn-orbit saves a Backlog draft, or saves and starts it (task:create).
-        # The Desktop tasks panel's task actions, history and insights reads left with the panel:
-        # Mission Control, outside this tree, holds the Tasks board now.
-        # 8D-1a Pt2c-i: Station routes the Orbit-managed checkout's annotations to the Hub (eight routes).
-        # 8D-1a Pt2c-ii: a managed draft's launch uploads each staged capture's screenshot.
-        self.assertEqual(counts["served_ids_called"], 67)
+        arms = [c for c in self.calls if c["kind"] == "allowlist"]
+        uses = [c for c in self.calls if c["kind"] != "allowlist"]
+        runs = [c for c in uses if c["status"] != "test-only"]
+        served = [c for c in runs if c["status"] == "supported"]
+        # The allowlist arms are permissions, kept apart from the use records; no use is test-only.
+        self.assertGreater(len(arms), 0)
+        self.assertEqual(counts["allowlist_arms"], len(arms))
+        self.assert_every_allowlist_arm_in_source_is_a_call_record(arms)
+        self.assertEqual(counts["use_records"], len(uses))
+        self.assertEqual(counts["use_records_test_only"], 0)
+        self.assertGreater(counts["use_records_in_shipped_code"], 0)
+        self.assertEqual(counts["use_records_in_shipped_code"], len(runs))
+        # Served ids, each counted once however many sites call it, split between Conn and Orbit's own clients.
+        called = {c["id"] for c in served}
+        by = counts["served_ids_called_by"]
+        self.assertGreater(counts["served_ids_called"], 0)
+        self.assertEqual(counts["served_ids_called"], len(called))
+        self.assertEqual(by["conn"], len({c["id"] for c in served if c["source"].startswith("conn/")}))
+        self.assertEqual(by["orbit"], len({c["id"] for c in served if not c["source"].startswith("conn/")}))
+        self.assertEqual(by["orbit_local"], len({c["id"] for c in served
+                                                 if not c["source"].startswith("conn/") and c["scope"] == "local"}))
+        self.assertTrue(all(by[k] > 0 for k in ("conn", "orbit", "orbit_local")), by)
+        self.assertLessEqual(by["orbit_local"], by["orbit"])
+        self.assertLessEqual(max(by["conn"], by["orbit"]), counts["served_ids_called"])
+        self.assertLessEqual(counts["served_ids_called"], by["conn"] + by["orbit"])
+        # Every allowlist arm names a served id that shipped code also calls: no id counts as called on an arm alone.
+        self.assertLessEqual({c["id"] for c in arms}, called)
         # 7D-9a: the Technicians register the host Conn Server (conn-environment-register) from Orbit.
         # 7D-9b: Conn's registration shell is gone, so only Orbit calls it.
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 62, "orbit": 5, "orbit_local": 2})
         registrations = sorted((c["source"].split(":")[0], c["method"], c["id"]) for c in self.calls
                                if c["id"] == "conn-environment-register")
         self.assertEqual(registrations, [(TECHNICIAN_REGISTER, "POST", "conn-environment-register")])
@@ -248,8 +274,55 @@ class RealTree(unittest.TestCase):
         self.assertNotIn("test-only", {s for s, _ in state.values()})
         self.assertEqual([o for o in self.other if o["kind"] == "classified"], [])
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
-        self.assertEqual(len(arms), 51)
+        self.assertGreater(len(arms), 0)
+        self.assertEqual(callers.counts(self.calls, self.other)["allowlist_arms"], len(arms))
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
+
+
+class Counts(unittest.TestCase):
+    """`callers.counts` on hand-made records: the exact bucketing the real tree's counts rely on."""
+
+    @staticmethod
+    def record(client, kind, method, path, status, id, source, scope=None):
+        return {"client": client, "kind": kind, "method": method, "path": path, "status": status, "id": id,
+                "source": source, "scope": scope}
+
+    def test_each_record_lands_in_exactly_its_buckets(self):
+        r = self.record
+        calls = [
+            # Conn: a served id called from two sites, and its allowlist arm, which is a permission, not a call.
+            r("conn-orbit", "gateway-request", "GET", "/api/v1/a", "supported", "op-a", "conn/crates/x.rs:1"),
+            r("conn-server", "literal", "GET", "/api/v1/a", "supported", "op-a", "conn/apps/y.rs:2"),
+            r("conn-orbit allowlist", "allowlist", "GET", "/api/v1/a", "supported", "op-a", "conn/crates/z.rs:3"),
+            r("conn-server", "literal", "POST", "/api/v1/b", "supported", "op-b", "conn/apps/y.rs:4"),
+            # Orbit: a Hub call on an id Conn also calls, and a nested fleet's local Gateway call.
+            r("orbit-cli", "literal", "POST", "/api/v1/b", "supported", "op-b", "crates/c.rs:5", "hub"),
+            r("orbit-cli", "literal", "GET", "/api/v1/c", "supported", "op-c", "crates/c.rs:6", "local"),
+            # Gaps: a deferred call with an id, a test-only use, and a call without an id.
+            r("conn-ios", "relative", "PUT", "/api/v1/d", "deferred", "op-d", "conn/apps/ios/d.swift:7"),
+            r("conn-server", "literal", "GET", "/api/v1/e", "test-only", "op-e", "conn/apps/y.rs:8"),
+            r("conn-server", "literal", "GET", "/api/v1/f", "repair", None, "conn/apps/y.rs:9"),
+        ]
+        other = [{"kind": "classified"}, {"kind": "classified"}]
+        counts = callers.counts(calls, other)
+        self.assertEqual(counts["call_records"], 9)
+        self.assertEqual(counts["by_status"], {"deferred": 1, "repair": 1, "supported": 6, "test-only": 1})
+        self.assertEqual(counts["allowlist_arms"], 1)
+        self.assertEqual(counts["use_records"], 8)
+        self.assertEqual(counts["use_records_in_shipped_code"], 7)
+        self.assertEqual(counts["use_records_test_only"], 1)
+        self.assertEqual(counts["served_ids_called"], 3)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 2, "orbit": 2, "orbit_local": 1})
+        self.assertEqual(counts["historical_gap_ids_called"], ["op-d", "op-e"])
+        self.assertEqual(counts["calls_without_id"], ["GET /api/v1/f"])
+        self.assertEqual(counts["use_records_by_client"],
+                         {"conn-ios": 1, "conn-orbit": 1, "conn-server": 4, "orbit-cli": 2})
+        self.assertEqual(counts["unsupported_calls"], [
+            "conn-ios PUT /api/v1/d (deferred) at conn/apps/ios/d.swift:7",
+            "conn-server GET /api/v1/e (test-only) at conn/apps/y.rs:8",
+            "conn-server GET /api/v1/f (repair) at conn/apps/y.rs:9",
+        ])
+        self.assertEqual(counts["classified_non_calls"], 2)
 
 
 class Matching(unittest.TestCase):

@@ -1736,6 +1736,34 @@ async fn until_provider_turn(f: &Fixture, thread_id: &str) {
     panic!("no provider turn ran on {thread_id}");
 }
 
+/// Waits until background task `task_id` shows on a provider thread's roster of the thread,
+/// marked `awaited` or not as asked, and returns its entry. The provider reports its roster
+/// as events (`provider_thread.updated`) that reach the projection after
+/// `conn_background_wait` or the turn's start answers, as in T3.
+async fn until_background_task(
+    f: &Fixture,
+    thread_id: &str,
+    task_id: &str,
+    awaited: bool,
+) -> Value {
+    for _ in 0..300 {
+        let projection = projection_of(f, thread_id).await;
+        let found = projection["providerThreads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["pendingBackgroundTasks"].as_array())
+            .flatten()
+            .find(|task| task["taskId"] == task_id && (task["awaited"] == true) == awaited)
+            .cloned();
+        if let Some(task) = found {
+            return task;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{task_id} (awaited: {awaited}) never showed on {thread_id}'s roster");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn thread_read_tracks_real_output_in_the_child_and_parent() {
     use conn_provider::ProviderEvent;
@@ -1749,11 +1777,7 @@ async fn thread_read_tracks_real_output_in_the_child_and_parent() {
         .await;
     let child = task["childThreadId"].as_str().unwrap();
     until_provider_turn(&f, child).await;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while projection_of(&f, child).await["providerThreads"][0]["pendingBackgroundTasks"][0]["taskId"] != "bg-1" {
-            tokio::task::yield_now().await;
-        }
-    }).await.unwrap();
+    until_background_task(&f, child, "bg-1", false).await;
     let events = last.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
     let projection = projection_of(&f, child).await;
     for (id, status) in [("done", "completed"), ("cmd", "running")] {
@@ -5975,19 +5999,7 @@ async fn a_follow_up_holds_for_the_command_it_awaits() {
     child_agent
         .ok("conn_background_wait", json!({"taskIds": ["bg-1"]}))
         .await;
-    let roster = &projection_of(&f, &child).await["providerThreads"];
-    let attributed = roster
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|t| {
-            t["pendingBackgroundTasks"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        })
-        .find(|task| task["taskId"] == "bg-1")
-        .unwrap();
+    let attributed = until_background_task(&f, &child, "bg-1", true).await;
     assert_eq!(attributed["runId"], sent["runId"], "{attributed}");
     operator
         .ok(
