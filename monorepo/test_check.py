@@ -637,13 +637,11 @@ class ApiDrift(unittest.TestCase):
             check.cmd_api_drift()
         self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
         self.assertIn("listed: 46", out.getvalue())
-        # Defined in contracts/gateway-operations; instance-resolve is called by Conn's web toolbar
-        # directly, not through conn-gateway-api, project-destination-resolve has no Conn caller
-        # yet (3H-2), and remote-control-token (PR #824) serves the Hub and guest's Remote Control
-        # verification, not Conn, so operations.txt lists none of them.
-        self.assertEqual(check.shared_operation_ids(),
-                         {"conn-environment-session", "operation-show", "instance-wake", "conn-me",
-                          "instance-resolve", "project-destination-resolve", "remote-control-token"})
+        # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/gateway-operations.
+        # That file also holds ids no Conn crate lists (instance-resolve, project-destination-resolve,
+        # remote-control-token, ...), so the check is a subset and a new Hub-only id changes nothing here.
+        self.assertLessEqual({"conn-environment-session", "operation-show", "instance-wake", "conn-me"},
+                             check.shared_operation_ids())
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
