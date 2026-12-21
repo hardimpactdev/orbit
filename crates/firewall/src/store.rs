@@ -118,11 +118,18 @@ impl<N: Netfilter> Firewall<N> {
     ///
     /// Admission codes from [`rules::admit`] and those of [`Firewall::converge`].
     /// `firewall.allow_unavailable` when an external firewall owns inbound access.
+    /// `firewall.protected_port` when a deny overlaps a `WireGuard` listen port in the host floor.
     pub fn ensure(&self, rule: FirewallRule) -> Result<Value, Failure> {
         if rule.action == Verdict::Allow && self.policy.mode == policy::PolicyMode::Coexist {
             return Err(Failure::new(
                 "firewall.allow_unavailable",
                 "the external firewall controls inbound access on this node",
+            ));
+        }
+        if rule.action == Verdict::Deny && self.policy.covers_wireguard_port(&rule.port) {
+            return Err(Failure::new(
+                "firewall.protected_port",
+                "a deny would overlap a WireGuard port in the node's firewall floor",
             ));
         }
         let stored = load(&self.dir)?.unwrap_or_default();

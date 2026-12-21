@@ -26,7 +26,7 @@ curl -s "$GATEWAY/api/v1/firewall-rules?node=beast&managed=true&live=true"
 
 <Accordion title="Changes from Orbit">
 - `firewall-rule:list` replaces `firewall:list`. Nodes are filtered by name with `node` instead of `node_id`.
-- `managed` lists the protected ports Orbit derives from Gateway configuration and node settings; on dedicated nodes the agent's default-drop nftables host floor admits them, and on shared hosts with an external active `ufw` the table runs in coexistence mode.
+- `managed` lists the protected ports Orbit derives from Gateway configuration, node settings, and the node's reported local WireGuard listen port; on dedicated nodes the agent's default-drop nftables host floor admits them, and on shared hosts with an external active `ufw` the table runs in coexistence mode.
 - `live` reads the node's nftables table instead of the last UFW report.
 </Accordion>
 

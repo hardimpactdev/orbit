@@ -483,3 +483,34 @@ fn existing_rules_with_embedded_ports_are_kept_without_the_ports() {
     assert!(recorded.get("ports").is_none());
     fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn deny_overlapping_wireguard_floor_is_refused_without_changing_table_or_file() {
+    let kernel = Kernel::default();
+    let mut pol = policy::HostPolicy::enforce();
+    pol.wireguard_ports = vec![51820, 34106];
+    let fw = enforce_firewall(&kernel, pol);
+    fw.sync().unwrap();
+    let replaces = kernel.replaces.get();
+
+    for (id, port, proto, source) in [
+        (1, "34106", "udp", "any"),
+        (2, "34106", "any", "10.0.0.1"),
+        (3, "34106", "tcp", "any"),
+        (4, "34000:35000", "any", "any"),
+        (5, "51820", "udp", "any"),
+    ] {
+        let err = fw
+            .ensure(rule(Verdict::Deny, id, port, proto, source))
+            .unwrap_err();
+        assert_eq!(err.code, "firewall.protected_port", "{port}/{proto}");
+    }
+    assert_eq!(kernel.replaces.get(), replaces);
+    assert!(!fw.dir.join(RULES_FILE).exists());
+
+    // A nearby non-overlapping port is still accepted.
+    fw.ensure(rule(Verdict::Deny, 6, "34107", "udp", "any"))
+        .unwrap();
+    assert_eq!(fw.list().unwrap().rules.len(), 1);
+    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
+}
