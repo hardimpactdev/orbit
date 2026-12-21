@@ -140,20 +140,18 @@ class SelectorTests(unittest.TestCase):
                                                  "conn-server-ci", "conn-ios"} | ({"tooling"} if light else set()))
                 self.assertFalse(result.full or result.unknown)
                 self.assertEqual(result.orbit_paths, set())
-        # Pin-only files (openapi.source, tests/openapi.sha256) never change compiled library code;
-        # they run the Gateway API contract check without fanning out to GPUI, iOS, or Server.
-        for pin_path in (f"{API}/openapi.source", f"{API}/tests/openapi.sha256"):
-            with self.subTest(pin_path):
-                result = self.select(pin_path)
-                self.assertTrue(result.gateway_api)
-                self.assertEqual(result.core, set())
-                self.assertFalse(result.server or result.gpui or result.ios or result.full or result.unknown)
-                self.assertEqual(result.jobs(), {"conn-checks"})
-                self.assertEqual(result.orbit_paths, set())
+        # The whole-document pins (openapi.source, tests/openapi.sha256) are gone, and so is their
+        # narrow route: a file by either name is a file of the crate and reaches its users.
+        for path in (f"{API}/openapi.source", f"{API}/tests/openapi.sha256"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
+                self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
 
     def test_the_generators_document_checks_gateway_api_without_client_fanout(self):
-        # docs/openapi.json pins the API contract (verified by conn-checks / api); when a real
-        # generated wire type changes, src/types.rs or src/ops.rs changes too and fans out to users.
+        # Nothing pins the whole document: a docs/openapi.json-only edit runs the API contract
+        # (conn-checks / api); when a consumed wire type changes, src/types.rs or src/ops.rs changes
+        # too and fans out to users.
         result = self.select("docs/openapi.json")
         self.assertTrue(result.gateway_api)
         self.assertEqual(result.core, set())

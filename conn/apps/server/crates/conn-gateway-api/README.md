@@ -2,11 +2,10 @@
 
 Typed Orbit Gateway operations for Conn, generated from the Gateway's OpenAPI document, or read
 with their Rust definitions in `contracts/gateway-operations` (`orbit-gateway-operations`). Plan:
-nckrtl/conn#227. The generator checks the pinned document. For a Gateway change, also [verify both products at the same revision](../../../../../monorepo/README.md#checks).
+nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorepo. For a Gateway change, also [verify both products at the same revision](../../../../../monorepo/README.md#checks).
 
 | File | What it is |
 | --- | --- |
-| `openapi.source` | The Gateway document: Orbit's `docs/openapi.json` in this monorepo (path relative to this crate), and its pinned sha256. |
 | `operations.txt` | The operations Conn calls, by `operationId`. Plain ids are generated. `contract` lines name the ones Conn reads with their Rust definitions; nothing is generated for them. `unsupported` lines keep the ones the document no longer serves, with the reason. |
 | `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document (12 generated, 4 Rust contract, 30 unsupported), and what Conn code really calls. |
 | `tests/release-2214.txt` | The 46 ids of release 2214 with the method and path each had then: a frozen regression fixture, never counted as coverage. `tests/pin.rs` checks that `operations.txt` decides each one, and `contracts/gateway_inventory.py` joins it as history. |
@@ -33,20 +32,22 @@ let target = op.path_and_query(); // "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e
 Run these commands in `conn/apps/server/`.
 
 ```sh
-cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen              # regenerate from the pin
-cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check   # CI: fail when src/ or the digest is stale
+cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen              # regenerate src/
+cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check   # CI: fail when src/ is stale
 cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check --document <file>   # check another copy
 ```
 
-The generator reads `docs/openapi.json` from this monorepo and never fetches. Orbit's Gateway
+The generator reads `docs/openapi.json` from this monorepo (`../../../../../docs/openapi.json` from
+this crate) and never fetches. Nothing pins the whole document's sha256: `--check` fails only when
+the generated `src/` or `operations.txt` disagrees with it, so an edit to an operation Conn does
+not use changes nothing here. Orbit's Gateway
 embeds the same file and serves it at `GET /api/v1/openapi.json` with `X-Orbit-OpenAPI-SHA256`.
 `contracts/check-gateway-api.sh` at the monorepo root exports that served body from the
-candidate Gateway, checks it equals the file and the pin, checks the generation from it, and
-proves an incompatible schema edit fails.
+candidate Gateway, checks it equals the file and its `X-Orbit-OpenAPI-SHA256` header, checks the
+generation from it, and proves an unrelated edit passes while an incompatible schema edit fails.
 
-To take a Gateway change: review the `docs/openapi.json` diff, set its sha256 in `openapi.source`,
-regenerate, and commit `openapi.source` and `src/`. `dev/regenerate-gateway-api-pins.sh` does
-this and repins the TypeScript export too ([Gateway API pins](../../../../../AGENTS.orbit.md#gateway-api-pins)). `--check` fails until then. The generator
+To take a Gateway change: review the `docs/openapi.json` diff, regenerate, and commit `src/`.
+`dev/regenerate-gateway-api-pins.sh` does this and regenerates the TypeScript export too ([Gateway API pins](../../../../../AGENTS.orbit.md#gateway-api-pins)). `--check` fails until then when a generated operation changed. The generator
 also fails when a listed operation is gone from the document (mark it `unsupported` with its
 reason), when an `unsupported` one is served again (list it as generated), and when a `contract`
 one is not served at the method and path of its Rust definition.

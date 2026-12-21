@@ -28,8 +28,8 @@ package does not close that path: only the desktop can (see the hand-back).
 ## Files
 
 - `export.mjs` slices the eligible operations' path items and the components they reference out
-  of `docs/openapi.json` as JSON values. It writes `gateway-bridge.export.ts` with the document's
-  sha256. It refuses an eligible operation that does not publish `"x-orbit-http-only": false`
+  of `docs/openapi.json` as JSON values. It writes `gateway-bridge.export.ts`, with no whole-document
+  sha256: an edit to an operation the export does not hold leaves it as it was. It refuses an eligible operation that does not publish `"x-orbit-http-only": false`
   (absent, `true` or not a boolean), or whose answers carry a secret-shaped field or set
   `Cache-Control`, and any eligible operation that is not a `GET`. A denied operation must fail
   the same guard.
@@ -59,12 +59,13 @@ node export.mjs                 # after docs/openapi.json changes
 
 `check.sh` runs these steps:
 
-1. Checks the export is current (digest and bytes) and exposes exactly `operation-show`. It lists
+1. Checks the export is current (bytes) and exposes exactly `operation-show`. It lists
    the other operations that publish `"x-orbit-http-only": false` (`instance-wake`, `conn-me`).
 2. Runs `tsc`.
 3. Runs the runtime tests.
-4. Runs seven negative checks on temp copies:
-   - A changed document fails the digest.
+4. Runs these checks on temp copies:
+   - An unrelated document edit (a new path, `instance-wake`'s summary) passes `--check`, and an
+     edit to `operation-show` (its summary, or its `Operation` answer schema) fails it.
    - Retyping `Operation.created_at` fails `tsc` exactly on the two document examples.
    - Adding an `access_token` makes `operation-show` ineligible.
    - Dropping `operation-show` fails the export.

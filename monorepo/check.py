@@ -768,20 +768,14 @@ def load_inventory_module():
 
 
 def cmd_api_drift(catalogue: Path | None = None) -> int:
-    """conn-gateway-api's operation list and pin against the document Orbit's Gateway serves.
+    """conn-gateway-api's operation list against the document Orbit's Gateway serves, docs/openapi.json.
 
-    Generated and `contract` ids must be served, `unsupported` ids must not be, and both pins
-    (openapi.source and the generated tests/openapi.sha256) must be the sha256 of docs/openapi.json.
-    A `contract <id>` is defined once in Rust in contracts/gateway-operations (the Gateway answers
+    Generated and `contract` ids must be served, and `unsupported` ids must not be. Nothing pins the
+    whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/gateway-operations (the Gateway answers
     from it and the exporter writes it into the document), so its definition must name that id. contracts/check-gateway-api.sh proves the same
     from the served bytes; the generator checks each contract's method and path."""
     api = ROOT / "conn/apps/server/crates/conn-gateway-api"
-    source = (api / "openapi.source").read_text()
-    document_rel = re.search(r'^document = "([^"]+)"', source, re.M)
-    document = (api / document_rel.group(1)).resolve() if document_rel else ROOT / "docs/openapi.json"
-    pinned = re.search(r'^sha256 = "([0-9a-f]{64})"', source, re.M)
-    test_pin_file = api / "tests/openapi.sha256"
-    test_pin = test_pin_file.read_text().strip() if test_pin_file.is_file() else ""
+    document = ROOT / "docs/openapi.json"
     raw = document.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     orbit = operation_ids(json.loads(raw))
@@ -803,8 +797,7 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
         else:
             generated.append(words[0])
     defined = shared_operation_ids()
-    print(f"document: {document.relative_to(ROOT)} sha256 {digest}; conn-gateway-api pin {pinned.group(1) if pinned else 'none'}"
-          f", tests/openapi.sha256 {test_pin or 'none'}")
+    print(f"document: {document.relative_to(ROOT)} sha256 {digest}")
     print(f"generated: {len(generated)}; contract ({SHARED_OPERATIONS}): {len(contract)}; "
           f"unsupported: {len(unsupported)}, of them still called by Conn (GAP): {len(gaps)}; "
           f"listed: {len(generated) + len(contract) + len(unsupported)}")
@@ -818,12 +811,6 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     problems += [f"contract but not served: {o}" for o in contract if o not in orbit]
     problems += [f"contract but not defined in {SHARED_OPERATIONS}: {o}" for o in contract if o not in defined]
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
-    if not pinned or pinned.group(1) != digest:
-        problems.append("conn-gateway-api's pin is not the sha256 of the document; from the repository root run "
-                        "dev/regenerate-gateway-api-pins.sh (AGENTS.orbit.md#gateway-api-pins)")
-    if test_pin != digest:
-        problems.append("conn-gateway-api's tests/openapi.sha256 is not the sha256 of the document; from the repository "
-                        "root run dev/regenerate-gateway-api-pins.sh (AGENTS.orbit.md#gateway-api-pins)")
     # The joined inventory of every Gateway operation (contracts/gateway_inventory.py): counts here, the full JSON from
     # its `report`. Without a catalogue it checks the document against the registering source; with the one the
     # Gateway's route export test wrote, against the real router too.
