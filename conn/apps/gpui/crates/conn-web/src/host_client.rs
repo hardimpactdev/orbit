@@ -368,9 +368,7 @@ fn read_stdout(stdout: ChildStdout, lines: mpsc::Sender<Out>) {
 fn prepare_socket_dir(dir: &Path) -> Result<(), WebError> {
     std::fs::create_dir_all(dir)?;
     let meta = std::fs::symlink_metadata(dir)?;
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if !meta.is_dir() || meta.uid() != euid {
+    if !meta.is_dir() || meta.uid() != ipc::own_euid() {
         return Err(WebError::InvalidArgument(format!(
             "{} is not a directory of this user",
             dir.display()

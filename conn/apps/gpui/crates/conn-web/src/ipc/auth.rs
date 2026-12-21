@@ -294,7 +294,7 @@ fn peer_uid(socket: BorrowedFd<'_>) -> Result<u32, PeerRejection> {
     Ok(uid)
 }
 
-fn own_euid() -> u32 {
+pub(crate) fn own_euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
