@@ -59,14 +59,14 @@ pub(crate) const ARCHIVES: &[Archive] = &[
         file: "cef_binary_156.0.26+g8ea0c73+chromium-156.0.8078.88_macosarm64_minimal.tar.bz2",
         bytes: 134_979_837,
         sha1: "ca4fafe7a9c52d9f28200bb8713971a9662b891c",
-        sha256: "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6",
+        sha256: crate::CEF_ARCHIVE_SHA256_MACOSARM64,
     },
     Archive {
         platform: "macosx64",
         file: "cef_binary_156.0.26+g8ea0c73+chromium-156.0.8078.88_macosx64_minimal.tar.bz2",
         bytes: 141_699_633,
         sha1: "f0f47aa3cdefa7eea54f2e8c6e73c68b4db125f3",
-        sha256: "28b343526664cacb8d855891ce112c62437684b4d9cbdc55fb5a6d7e5eac18fb",
+        sha256: crate::CEF_ARCHIVE_SHA256_MACOSX64,
     },
 ];
 

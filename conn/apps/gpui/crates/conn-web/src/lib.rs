@@ -36,7 +36,8 @@ mod official;
 #[cfg(target_os = "macos")]
 pub use official::{
     AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_CEF_HOST_BUNDLE_ID, OFFICIAL_HOST_BIN_NAME,
-    OFFICIAL_HOST_SIGNING_ID, OfficialCefHost, verify_official_cef_host,
+    OFFICIAL_HOST_SIGNING_ID, OfficialCefHost, RuntimeIdentity, current_runtime_identity,
+    verify_official_cef_host,
 };
 mod popup;
 mod profile;
@@ -75,6 +76,22 @@ use thiserror::Error;
 
 /// Pinned CEF build version supported by this crate.
 pub const CEF_VERSION: &str = "156.0.26+g8ea0c73+chromium-156.0.8078.88";
+
+/// SHA-256 of the pinned minimal CEF archive for macOS arm64.
+pub const CEF_ARCHIVE_SHA256_MACOSARM64: &str =
+    "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
+/// SHA-256 of the pinned minimal CEF archive for macOS x86-64.
+pub const CEF_ARCHIVE_SHA256_MACOSX64: &str =
+    "28b343526664cacb8d855891ce112c62437684b4d9cbdc55fb5a6d7e5eac18fb";
+
+/// SHA-256 of the pinned CEF archive this build runs (arm64 or x86-64), the digest development
+/// Commanders and hosts exchange in their `HELLO`. It needs no CEF: a host launcher built
+/// without the `cef` feature uses it as is.
+pub const PINNED_CEF_ARCHIVE_SHA256: &str = if cfg!(target_arch = "x86_64") {
+    CEF_ARCHIVE_SHA256_MACOSX64
+} else {
+    CEF_ARCHIVE_SHA256_MACOSARM64
+};
 
 /// Lifecycle state of the on-demand CEF runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]

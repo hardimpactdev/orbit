@@ -681,6 +681,37 @@ impl AppChannel {
         }
     }
 
+    /// The channel of the Commander executable at `exe`: [`AppChannel::Release`] for an official
+    /// bundle (its markers and pins verified), [`AppChannel::Dev`] for a development build (an
+    /// unbundled binary, a `.dev` bundle, or a marker-free `com.nckrtl.conn` bundle).
+    ///
+    /// # Errors
+    ///
+    /// [`WebError::Integrity`] when the bundle carries official markers that do not verify, or
+    /// this build is official and the bundle is not; there is no fallback to `Dev`.
+    pub fn for_exe(exe: &Path) -> Result<Self, WebError> {
+        Self::for_exe_with(exe, COMPILED_OFFICIAL_RELEASE)
+    }
+
+    /// [`AppChannel::for_exe`] with the build marker injected.
+    pub(crate) fn for_exe_with(exe: &Path, compiled_official: bool) -> Result<Self, WebError> {
+        match resolve_runtime_mode_for_exe(exe, compiled_official, ZipBounds::PRODUCTION) {
+            Ok(RuntimeMode::Official(_)) => Ok(Self::Release),
+            Ok(RuntimeMode::Dev) => Ok(Self::Dev),
+            Err(WebError::Integrity(message)) => Err(WebError::Integrity(message)),
+            Err(other) => Err(WebError::Integrity(other.to_string())),
+        }
+    }
+
+    /// The channel name both peers put in their `HELLO`: `release` or `dev`.
+    #[must_use]
+    pub const fn hello_channel(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Dev => "dev",
+        }
+    }
+
     /// The CEF root directory, reading the process environment.
     ///
     /// # Errors
@@ -767,6 +798,48 @@ impl AppChannel {
             Self::Dev => "com.nckrtl.conn.cef-host.dev",
         })
     }
+}
+
+/// What the running executable is, as the CEF host checks its own identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeIdentity {
+    /// An official bundle; its `HELLO` carries this verified `OrbitCefArchiveSha256` and the
+    /// `release` channel.
+    Official {
+        /// The bundle's verified pinned archive digest.
+        archive_sha256: String,
+    },
+    /// A development build; its `HELLO` carries [`crate::PINNED_CEF_ARCHIVE_SHA256`] and the
+    /// `dev` channel.
+    Dev,
+}
+
+/// The identity of the running executable.
+///
+/// # Errors
+///
+/// [`WebError::Integrity`] when its bundle carries official markers that do not verify (no
+/// fallback to `Dev`), or [`WebError::Runtime`] when the executable cannot be found.
+pub fn current_runtime_identity() -> Result<RuntimeIdentity, WebError> {
+    let exe = std::env::current_exe().map_err(|err| {
+        WebError::Runtime(format!("failed to resolve current executable path: {err}"))
+    })?;
+    runtime_identity_for_exe(&exe, COMPILED_OFFICIAL_RELEASE)
+}
+
+/// [`current_runtime_identity`] for `exe` with the build marker injected.
+pub(crate) fn runtime_identity_for_exe(
+    exe: &Path,
+    compiled_official: bool,
+) -> Result<RuntimeIdentity, WebError> {
+    Ok(
+        match resolve_runtime_mode_for_exe(exe, compiled_official, ZipBounds::PRODUCTION)? {
+            RuntimeMode::Official(config) => RuntimeIdentity::Official {
+                archive_sha256: config.archive_sha256,
+            },
+            RuntimeMode::Dev => RuntimeIdentity::Dev,
+        },
+    )
 }
 
 fn non_empty_env(env: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<OsString> {
@@ -1275,6 +1348,8 @@ pub struct OfficialCefHost {
     pub source_commit: String,
     /// SHA-256 code directory hash of the host bundle's signature.
     pub host_cdhash: String,
+    /// `OrbitCefArchiveSha256` shared by Commander and the host: the digest both put in `HELLO`.
+    pub archive_sha256: String,
 }
 
 /// Verifies the nested CEF host of the official Commander bundle that `commander_exe` runs from.
@@ -1414,6 +1489,7 @@ pub(crate) fn verify_nested_cef_host(
         renderer_exe,
         source_commit: host.source_commit,
         host_cdhash: host_signature.cdhash,
+        archive_sha256: host.archive_sha256,
     })
 }
 
@@ -2240,6 +2316,7 @@ Internal requirements count=1 size=180
                 renderer_exe: macos.join(OFFICIAL_RENDERER_BIN_NAME),
                 source_commit: TEST_SOURCE_COMMIT.to_owned(),
                 host_cdhash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                archive_sha256: HOST_SHA.to_owned(),
             },
             "verified nested host paths"
         );
@@ -2735,5 +2812,90 @@ Internal requirements count=1 size=180
             crate::archive::RUNTIME_BUNDLE_NAME,
             "runtime bundle name"
         );
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
+    fn app_channel_for_exe_follows_the_verified_bundle() -> Result<(), WebError> {
+        let tmp = tempfile::tempdir()?;
+        let sha = "c".repeat(64);
+        let official = write_app_bundle(
+            tmp.path(),
+            "Commander.app",
+            "conn-app",
+            Some(&official_info_plist(
+                OFFICIAL_BUNDLE_ID,
+                CEF_VERSION,
+                &sha,
+                150_000_000,
+            )),
+            true,
+        );
+        assert_eq!(AppChannel::for_exe_with(&official, false)?, AppChannel::Release);
+        assert_eq!(
+            runtime_identity_for_exe(&official, false)?,
+            RuntimeIdentity::Official {
+                archive_sha256: sha.clone()
+            }
+        );
+
+        let marker_free = write_app_bundle(
+            tmp.path(),
+            "LocalRelease.app",
+            "conn-app",
+            Some(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+</dict></plist>"#,
+            ),
+            false,
+        );
+        assert_eq!(AppChannel::for_exe_with(&marker_free, false)?, AppChannel::Dev);
+        let dev = write_app_bundle(
+            tmp.path(),
+            "ConnDev.app",
+            "conn-app",
+            Some(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn.dev</string>
+</dict></plist>"#,
+            ),
+            false,
+        );
+        assert_eq!(AppChannel::for_exe_with(&dev, false)?, AppChannel::Dev);
+        let unbundled = tmp.path().join("conn-app");
+        fs::write(&unbundled, b"bin")?;
+        assert_eq!(AppChannel::for_exe_with(&unbundled, false)?, AppChannel::Dev);
+        assert_eq!(runtime_identity_for_exe(&unbundled, false)?, RuntimeIdentity::Dev);
+        assert_eq!(AppChannel::Dev.hello_channel(), "dev");
+        assert_eq!(AppChannel::Release.hello_channel(), "release");
+
+        // Malformed official markers fail closed as Integrity, never Dev.
+        let malformed = write_app_bundle(
+            tmp.path(),
+            "CommitOnly.app",
+            "conn-app",
+            Some(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>OrbitSourceCommit</key><string>0123456789abcdef0123456789abcdef01234567</string>
+</dict></plist>"#,
+            ),
+            false,
+        );
+        assert!(matches!(
+            AppChannel::for_exe_with(&malformed, false),
+            Err(WebError::Integrity(_))
+        ));
+        assert!(runtime_identity_for_exe(&malformed, false).is_err());
+        // An official build outside an official bundle fails closed too.
+        assert!(matches!(
+            AppChannel::for_exe_with(&unbundled, true),
+            Err(WebError::Integrity(_))
+        ));
+        Ok(())
     }
 }
