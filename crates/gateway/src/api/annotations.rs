@@ -32,6 +32,13 @@
 //! environment need it too. Claim, completion, release, comment edit and reassignment also need the stored destination Project
 //! ([`access::allows_project`]), and a list leaves out the Projects the caller does not reach. A row another thread
 //! owns answers exactly as a row that does not exist: no count, error, replay or conflict names it.
+//!
+//! An Instance caller ([`InstanceCaller`], vouched for by its node) is narrowed to its Instance on top of those checks:
+//! every environment it names must be the Instance's own (any other answers `404` as a missing one does), what it files
+//! goes to the Instance's Project and Instance, with `target` kept as capture context only, and it reaches only the
+//! annotations filed for its Instance. It may leave out `capture.environment_id` (the Instance's environment) and the
+//! owner thread: the Instance's root task thread then owns the annotation, bound to its task and attempt
+//! (`409 annotations.owner_required` when the Instance runs no active task).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -58,7 +65,7 @@ use serde_json::{Map, Value, json};
 use super::{ApiError, ApiResult, data, idempotency};
 use crate::{
     AppState,
-    access::{self, Caller, EnvironmentAccess},
+    access::{self, Caller, EnvironmentAccess, instance_caller::InstanceCaller},
     db::{
         self,
         annotation_assets::{self as asset_db, Asset, Standing},
@@ -158,6 +165,19 @@ impl TaskAttempts {
     }
 }
 
+impl TaskAttempts {
+    /// The default owner of an annotation `instance` files, while Tasks is enabled and the Instance runs an active task.
+    async fn root_thread(
+        &self,
+        instance: i64,
+    ) -> ApiResult<Option<orbit_extension::AnnotationRootThread>> {
+        let Some(tasks) = self.tasks else {
+            return Ok(None);
+        };
+        Ok(tasks.annotation_root_thread(instance).await?)
+    }
+}
+
 impl Attempts for TaskAttempts {
     async fn exists(&self, task_id: Option<i64>, attempt_id: i64) -> db::Result<bool> {
         let Some(tasks) = self.tasks else {
@@ -231,10 +251,11 @@ fn binding(body: &Map<String, Value>, errors: &mut Vec<(&'static str, &'static s
     }
 }
 
-/// A validated intake request, before its target is resolved.
+/// A validated intake request, before its target is resolved. Only an Instance caller may leave out the owner and the
+/// capture's environment.
 struct CreateRequest {
-    owner: Owner,
-    capture_environment: String,
+    owner: Option<Owner>,
+    capture_environment: Option<String>,
     capture_id: String,
     comment: String,
     details: Map<String, Value>,
@@ -253,8 +274,10 @@ const CREATE_FIELDS: &[&str] = &[
 const CAPTURE_FIELDS: &[&str] = &["environment_id", "capture_id", "comment", "details"];
 
 /// Validates an intake body strictly. Every refusal names its field with a fixed rule and never repeats what was sent.
+/// A `vouched` (Instance) caller may leave out the owner thread and the capture's environment.
 fn create_request(
     body: &Map<String, Value>,
+    vouched: bool,
 ) -> Result<CreateRequest, Vec<(&'static str, &'static str)>> {
     let mut errors = Vec::new();
     if body
@@ -264,19 +287,27 @@ fn create_request(
         errors.push(("body", BODY_RULE));
     }
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
-    let owner = owner(
-        body.get("environment_id").and_then(Value::as_str),
-        body.get("thread_id").and_then(Value::as_str),
-        ("environment_id", "thread_id"),
-        &mut errors,
-    );
+    let absent = |value: Option<&Value>| value.is_none_or(Value::is_null);
+    let default_owner =
+        vouched && absent(body.get("environment_id")) && absent(body.get("thread_id"));
+    let owner = if default_owner {
+        None
+    } else {
+        owner(
+            body.get("environment_id").and_then(Value::as_str),
+            body.get("thread_id").and_then(Value::as_str),
+            ("environment_id", "thread_id"),
+            &mut errors,
+        )
+    };
     let capture = body.get("capture").and_then(Value::as_object);
     if capture.is_none_or(|c| c.keys().any(|key| !CAPTURE_FIELDS.contains(&key.as_str()))) {
         errors.push(("capture", CAPTURE_RULE));
     }
     let field = |name| capture.and_then(|c| c.get(name));
+    let default_capture_environment = vouched && absent(field("environment_id"));
     let capture_environment = text(field("environment_id")).filter(|v| valid_id(v));
-    if capture.is_some() && capture_environment.is_none() {
+    if capture.is_some() && capture_environment.is_none() && !default_capture_environment {
         errors.push(("capture.environment_id", ID_RULE));
     }
     let capture_id = text(field("capture_id")).filter(|v| valid_capture_id(v));
@@ -323,30 +354,22 @@ fn create_request(
         }
     };
     let binding = binding(body, &mut errors);
-    match (
-        owner,
-        capture_environment,
-        capture_id,
-        comment,
-        details,
-        target,
-    ) {
-        (
-            Some(owner),
-            Some(capture_environment),
-            Some(capture_id),
-            Some(comment),
-            Some(details),
-            Some(target),
-        ) if errors.is_empty() => Ok(CreateRequest {
-            owner,
-            capture_environment,
-            capture_id,
-            comment,
-            details,
-            target,
-            binding,
-        }),
+    match (capture_id, comment, details, target) {
+        (Some(capture_id), Some(comment), Some(details), Some(target))
+            if errors.is_empty()
+                && (owner.is_some() || default_owner)
+                && (capture_environment.is_some() || default_capture_environment) =>
+        {
+            Ok(CreateRequest {
+                owner,
+                capture_environment,
+                capture_id,
+                comment,
+                details,
+                target,
+                binding,
+            })
+        }
         _ => Err(errors),
     }
 }
@@ -359,14 +382,27 @@ fn object(body: Result<Json<Value>, JsonRejection>) -> ApiResult<Map<String, Val
     }
 }
 
-/// Refuses unless `caller` reaches `environment`. A missing environment is `404` for every caller.
-async fn require_environment(caller: &Caller, environment: &str) -> ApiResult<()> {
+/// The answer for an environment that does not exist, and for one an Instance caller does not own.
+fn missing_environment(environment: &str) -> ApiError {
+    ApiError::refusal(
+        &NOT_FOUND,
+        format!("Conn environment {environment} not found"),
+    )
+}
+
+/// Refuses unless `caller` reaches `environment`, and an Instance caller names its own Instance's environment. A missing
+/// environment, and another one an Instance caller names, is `404` for every caller.
+async fn require_environment(
+    caller: &Caller,
+    instance: Option<&InstanceCaller>,
+    environment: &str,
+) -> ApiResult<()> {
+    if instance.is_some_and(|instance| !instance.owns_environment(environment)) {
+        return Err(missing_environment(environment));
+    }
     match access::thread_filing_access(&caller.node, environment).await? {
         EnvironmentAccess::Allowed { .. } => Ok(()),
-        EnvironmentAccess::Missing => Err(ApiError::refusal(
-            &NOT_FOUND,
-            format!("Conn environment {environment} not found"),
-        )),
+        EnvironmentAccess::Missing => Err(missing_environment(environment)),
         EnvironmentAccess::Refused { serving } => Err(ApiError::refusal(
             &NODE_ACCESS_REQUIRED,
             "Node access is required.",
@@ -396,6 +432,34 @@ async fn require_project(state: &AppState, caller: &Caller, project_id: i64) -> 
 /// The same answer for an annotation that does not exist and one another thread owns.
 fn not_found(id: &str) -> ApiError {
     ApiError::refusal(&NOT_FOUND, format!("Annotation {id} not found."))
+}
+
+/// Refuses an Instance caller an annotation, live or removed, that was not filed for its Instance: `404`, as one that
+/// does not exist.
+async fn require_in_instance(
+    instance: Option<&InstanceCaller>,
+    raw: &str,
+    id: i64,
+) -> ApiResult<()> {
+    if let Some(instance) = instance
+        && adb::instance_of(id).await?.flatten() != Some(instance.instance_id)
+    {
+        return Err(not_found(raw));
+    }
+    Ok(())
+}
+
+/// The Instance caller a request was vouched for, if any.
+fn vouched(instance: Option<Extension<InstanceCaller>>) -> Option<InstanceCaller> {
+    instance.map(|Extension(instance)| instance)
+}
+
+/// The refusal for an Instance's intake without an owner while the Instance runs no active task.
+fn owner_required() -> ApiError {
+    ApiError::conflict(
+        "annotations.owner_required",
+        "The Instance runs no active task whose thread could own the annotation; name its owner thread.",
+    )
 }
 
 /// An annotation ID from the path. Anything but a positive integer names no annotation.
@@ -461,9 +525,11 @@ fn view(a: &Annotation, screenshot: Option<&Asset>) -> Value {
 async fn create(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Response> {
+    let instance = vouched(instance);
     let key = idempotency::select_idempotency_key(
         headers
             .get_all(idempotency::HEADER)
@@ -474,13 +540,54 @@ async fn create(
         caller: caller.idempotency_scope.clone(),
         key: key.to_owned(),
     });
-    let request = create_request(&object(body)?).map_err(ApiError::validation_errors)?;
+    let request =
+        create_request(&object(body)?, instance.is_some()).map_err(ApiError::validation_errors)?;
+    let instance = instance.as_ref();
     let intake = super::transaction(async || {
-        require_environment(&caller, &request.owner.environment_id).await?;
-        if request.capture_environment != request.owner.environment_id {
-            require_environment(&caller, &request.capture_environment).await?;
+        let attempts = TaskAttempts::current().await?;
+        let (owner, binding) = match (&request.owner, instance) {
+            (Some(owner), _) => (owner.clone(), request.binding),
+            (None, Some(instance)) => {
+                let root = attempts
+                    .root_thread(instance.instance_id)
+                    .await?
+                    .ok_or_else(owner_required)?;
+                let owner = Owner {
+                    environment_id: root.environment_id,
+                    thread_id: root.thread_id,
+                };
+                let binding = Binding {
+                    task_id: Some(root.task_id),
+                    attempt_id: Some(root.attempt_id),
+                };
+                (owner, binding)
+            }
+            (None, None) => return Err(ApiError::validation("environment_id", ID_RULE)),
+        };
+        let capture_environment = match (&request.capture_environment, instance) {
+            (Some(environment), _) => environment.clone(),
+            (None, Some(instance)) => instance.environment_id.clone().ok_or_else(|| {
+                ApiError::refusal(
+                    &NOT_FOUND,
+                    format!(
+                        "Instance {}'s Conn environment is not known yet.",
+                        instance.instance_id
+                    ),
+                )
+            })?,
+            (None, None) => {
+                return Err(ApiError::validation("capture.environment_id", ID_RULE));
+            }
+        };
+        require_environment(&caller, instance, &owner.environment_id).await?;
+        if capture_environment != owner.environment_id {
+            require_environment(&caller, instance, &capture_environment).await?;
         }
-        let (project_id, instance_id) =
+        // An Instance files for its own Project and Instance; its target is capture context only.
+        let (project_id, instance_id) = if let Some(instance) = instance {
+            require_project(&state, &caller, instance.project_id).await?;
+            (instance.project_id, Some(instance.instance_id))
+        } else {
             match resolver::resolve(&state, &caller, &request.target).await? {
                 Resolution::Resolved {
                     project_id,
@@ -493,27 +600,35 @@ async fn create(
                     )
                     .with_details(json!({"outcome": refused.outcome()})));
                 }
-            };
+            }
+        };
         let (context, value) = request.target.context();
         let mut payload = Map::new();
         payload.insert(context.to_owned(), Value::String(value));
         payload.insert("details".to_owned(), Value::Object(request.details.clone()));
         let new = NewAnnotation {
             capture: Capture {
-                environment_id: request.capture_environment.clone(),
+                environment_id: capture_environment,
                 capture_id: request.capture_id.clone(),
                 surface: request.target.surface().to_owned(),
                 comment: request.comment.clone(),
                 payload,
             },
             created_by: caller.node.clone(),
-            owner: request.owner.clone(),
+            owner,
             project_id,
             instance_id,
-            binding: request.binding,
+            binding,
         };
-        let attempts = TaskAttempts::current().await?;
-        let intake = adb::intake(&new, key.as_ref(), &attempts, Utc::now()).await?;
+        let intake = match adb::intake(&new, key.as_ref(), &attempts, Utc::now()).await? {
+            // An Instance caller replays only what was filed for its Instance.
+            Intake::Replayed(a)
+                if instance.is_some_and(|instance| a.instance_id != Some(instance.instance_id)) =>
+            {
+                Intake::Moved
+            }
+            intake => intake,
+        };
         // A new annotation has no screenshot yet; a replay shows the one it has now.
         let screenshot = match &intake {
             Intake::Replayed(a) => asset_db::get(a.id, &a.owner).await?,
@@ -573,8 +688,11 @@ const PROJECT_RULE: &str = "project_id must be a positive integer";
 async fn list(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let Ok(Query(query)) = query else {
         return Err(ApiError::validation(
             "query",
@@ -612,9 +730,13 @@ async fn list(
         Some(owner) if errors.is_empty() => owner,
         _ => return Err(ApiError::validation_errors(errors)),
     };
-    let filter = Filter { project_id, status };
+    let filter = Filter {
+        project_id,
+        status,
+        instance_id: instance.map(|instance| instance.instance_id),
+    };
     let page = super::transaction(async || {
-        require_environment(&caller, &owner.environment_id).await?;
+        require_environment(&caller, instance, &owner.environment_id).await?;
         if let Some(project_id) = project_id {
             require_project(&state, &caller, project_id).await?;
         }
@@ -708,6 +830,12 @@ async fn changes_since(
         if filter.project_id.is_some_and(|wanted| wanted != project) {
             continue;
         }
+        // An Instance caller never held, and is never told about, a row filed for another Instance.
+        if let Some(instance) = filter.instance_id
+            && adb::instance_of(id).await?.flatten() != Some(instance)
+        {
+            continue;
+        }
         let allowed = match reached.get(&project) {
             Some(allowed) => *allowed,
             None => access::allows_project(state, &caller.node, project).await?,
@@ -744,10 +872,12 @@ fn owner_fields(
     )
 }
 
-/// The owned annotation `id` with its Project reached, or the refusal. Another thread's row is `404`.
+/// The owned annotation `id` with its Project reached, or the refusal. Another thread's row, and for an Instance caller
+/// a row filed for another Instance, is `404`.
 async fn owned(
     state: &AppState,
     caller: &Caller,
+    instance: Option<&InstanceCaller>,
     raw: &str,
     id: i64,
     owner: &Owner,
@@ -756,6 +886,9 @@ async fn owned(
     let Some(annotation) = adb::get(id, owner, attempts).await? else {
         return Err(not_found(raw));
     };
+    if instance.is_some_and(|instance| annotation.instance_id != Some(instance.instance_id)) {
+        return Err(not_found(raw));
+    }
     require_project(state, caller, annotation.project_id).await?;
     Ok(annotation)
 }
@@ -765,9 +898,12 @@ const CLAIM_FIELDS: &[&str] = &["environment_id", "thread_id", "claimant_thread_
 async fn claim(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(raw): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let body = object(body)?;
     let mut errors = Vec::new();
     if body.keys().any(|key| !CLAIM_FIELDS.contains(&key.as_str())) {
@@ -793,9 +929,9 @@ async fn claim(
     };
     let id = annotation_id(&raw)?;
     let claimed = super::transaction(async || {
-        require_environment(&caller, &owner.environment_id).await?;
+        require_environment(&caller, instance, &owner.environment_id).await?;
         let attempts = TaskAttempts::current().await?;
-        owned(&state, &caller, &raw, id, &owner, &attempts).await?;
+        owned(&state, &caller, instance, &raw, id, &owner, &attempts).await?;
         match adb::claim(id, &owner, &claimant, &attempts, Utc::now()).await? {
             Transition::Done(a) => shown(&a).await,
             Transition::NotFound => Err(not_found(&raw)),
@@ -889,9 +1025,12 @@ const COMPLETE_FIELDS: &[&str] = &[
 async fn complete(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(raw): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let body = object(body)?;
     let mut errors = Vec::new();
     if body
@@ -915,9 +1054,9 @@ async fn complete(
         .as_deref()
         .map_or(ClaimCheck::Any, ClaimCheck::HeldBy);
     let completed = super::transaction(async || {
-        require_environment(&caller, &owner.environment_id).await?;
+        require_environment(&caller, instance, &owner.environment_id).await?;
         let attempts = TaskAttempts::current().await?;
-        owned(&state, &caller, &raw, id, &owner, &attempts).await?;
+        owned(&state, &caller, instance, &raw, id, &owner, &attempts).await?;
         let done =
             adb::complete(id, &owner, check, summary.as_deref(), &attempts, Utc::now()).await?;
         transitioned(&raw, done, "completed").await
@@ -937,9 +1076,12 @@ const RELEASE_FIELDS: &[&str] = &[
 async fn release(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(raw): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let body = object(body)?;
     let mut errors = Vec::new();
     if body
@@ -974,9 +1116,9 @@ async fn release(
         .as_deref()
         .map_or(ClaimCheck::Any, ClaimCheck::HeldBy);
     let released = super::transaction(async || {
-        require_environment(&caller, &owner.environment_id).await?;
+        require_environment(&caller, instance, &owner.environment_id).await?;
         let attempts = TaskAttempts::current().await?;
-        owned(&state, &caller, &raw, id, &owner, &attempts).await?;
+        owned(&state, &caller, instance, &raw, id, &owner, &attempts).await?;
         let release = Release {
             summary: summary.as_deref(),
             question,
@@ -1000,9 +1142,12 @@ const UPDATE_COMMENT_RULE: &str =
 async fn update(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(raw): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let body = object(body)?;
     let mut errors = Vec::new();
     if body
@@ -1042,9 +1187,9 @@ async fn update(
     };
     let id = annotation_id(&raw)?;
     let edited = super::transaction(async || {
-        require_environment(&caller, &owner.environment_id).await?;
+        require_environment(&caller, instance, &owner.environment_id).await?;
         let attempts = TaskAttempts::current().await?;
-        owned(&state, &caller, &raw, id, &owner, &attempts).await?;
+        owned(&state, &caller, instance, &raw, id, &owner, &attempts).await?;
         match adb::edit_comment(id, &owner, expected, &comment, &attempts, Utc::now()).await? {
             Edit::Edited(a) => shown(&a).await,
             Edit::NotFound => Err(not_found(&raw)),
@@ -1084,9 +1229,12 @@ const REASSIGN_FIELDS: &[&str] = &[
 async fn reassign(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(raw): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let body = object(body)?;
     let mut errors = Vec::new();
     if body
@@ -1137,12 +1285,12 @@ async fn reassign(
     };
     let id = annotation_id(&raw)?;
     let moved = super::transaction(async || {
-        require_environment(&caller, &from.environment_id).await?;
+        require_environment(&caller, instance, &from.environment_id).await?;
         if to.environment_id != from.environment_id {
-            require_environment(&caller, &to.environment_id).await?;
+            require_environment(&caller, instance, &to.environment_id).await?;
         }
         let attempts = TaskAttempts::current().await?;
-        owned(&state, &caller, &raw, id, &from, &attempts).await?;
+        owned(&state, &caller, instance, &raw, id, &from, &attempts).await?;
         match adb::reassign(id, &from, expected, &to, binding, &attempts, Utc::now()).await? {
             Reassign::Reassigned(a) => shown(&a).await,
             Reassign::NotFound => Err(not_found(&raw)),
@@ -1188,13 +1336,17 @@ fn owner_query(query: Result<Query<OwnerQuery>, QueryRejection>) -> ApiResult<Ow
 async fn delete(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(raw): Path<String>,
     query: Result<Query<OwnerQuery>, QueryRejection>,
 ) -> ApiResult {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let owner = owner_query(query)?;
     let id = annotation_id(&raw)?;
     let removed = super::transaction(async || {
-        require_environment(&caller, &owner.environment_id).await?;
+        require_environment(&caller, instance, &owner.environment_id).await?;
+        require_in_instance(instance, &raw, id).await?;
         match adb::remove(id, &owner, Utc::now()).await? {
             Removal::Removed => Ok(true),
             Removal::AlreadyRemoved => Ok(false),
@@ -1216,18 +1368,20 @@ async fn delete(
 async fn screenshot_access(
     state: &AppState,
     caller: &Caller,
+    instance: Option<&InstanceCaller>,
     raw: &str,
     id: i64,
     owner: &Owner,
 ) -> ApiResult<()> {
-    require_environment(caller, &owner.environment_id).await?;
+    require_environment(caller, instance, &owner.environment_id).await?;
+    require_in_instance(instance, raw, id).await?;
     match asset_db::standing(id, owner).await? {
         Standing::Owned => {}
         Standing::Archived => return Err(task_archived()),
         Standing::Removed => return Err(removed(raw)),
         Standing::NotFound => return Err(not_found(raw)),
     }
-    owned(state, caller, raw, id, owner, &NoTasks).await?;
+    owned(state, caller, instance, raw, id, owner, &NoTasks).await?;
     Ok(())
 }
 
@@ -1273,11 +1427,14 @@ const CONTENT_TYPE_RULE: &str = "Content-Type must be image/png, image/jpeg or i
 async fn upload_screenshot(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(raw): Path<String>,
     query: Result<Query<OwnerQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let owner = owner_query(query)?;
     let id = annotation_id(&raw)?;
     let declared = headers
@@ -1292,7 +1449,10 @@ async fn upload_screenshot(
             )
         })?;
     // Refused before a byte is stored; checked again where the screenshot is published.
-    super::transaction(async || screenshot_access(&state, &caller, &raw, id, &owner).await).await?;
+    super::transaction(async || {
+        screenshot_access(&state, &caller, instance, &raw, id, &owner).await
+    })
+    .await?;
     let staged = state
         .screenshots
         .ingest(declared, body.into_data_stream())
@@ -1301,7 +1461,8 @@ async fn upload_screenshot(
     // The annotation may have moved, or the caller lost its access, while the bytes streamed: checked again in the
     // transaction that publishes. A removed or missing annotation is the store's own answer.
     let still_allowed = async || -> ApiResult<()> {
-        require_environment(&caller, &owner.environment_id).await?;
+        require_environment(&caller, instance, &owner.environment_id).await?;
+        require_in_instance(instance, &raw, id).await?;
         if let Some(annotation) = adb::get(id, &owner, &NoTasks).await? {
             require_project(&state, &caller, annotation.project_id).await?;
         }
@@ -1345,13 +1506,16 @@ async fn upload_screenshot(
 async fn download_screenshot(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(raw): Path<String>,
     query: Result<Query<OwnerQuery>, QueryRejection>,
 ) -> ApiResult<Response> {
+    let instance = vouched(instance);
+    let instance = instance.as_ref();
     let owner = owner_query(query)?;
     let id = annotation_id(&raw)?;
     let fetched = super::transaction(async || {
-        screenshot_access(&state, &caller, &raw, id, &owner).await?;
+        screenshot_access(&state, &caller, instance, &raw, id, &owner).await?;
         Ok(state.screenshots.open(id, &owner).await?)
     })
     .await?;
@@ -1405,7 +1569,7 @@ mod tests {
 
     #[test]
     fn the_intake_body_is_strictly_typed() {
-        let parse = |body: serde_json::Value| create_request(body.as_object().unwrap());
+        let parse = |body: serde_json::Value| create_request(body.as_object().unwrap(), false);
         let base = json!({
             "environment_id": "env-a", "thread_id": "t-1",
             "capture": {"environment_id": "env-a", "capture_id": "cap-1", "comment": "Fix", "details": {"x": 1}},
@@ -1414,7 +1578,10 @@ mod tests {
         });
         let ok = parse(base.clone()).unwrap();
         assert_eq!(
-            (ok.owner.thread_id.as_str(), ok.capture_id.as_str()),
+            (
+                ok.owner.as_ref().unwrap().thread_id.as_str(),
+                ok.capture_id.as_str()
+            ),
             ("t-1", "cap-1")
         );
         assert_eq!(

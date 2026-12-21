@@ -21,6 +21,8 @@ use ipnet::IpNet;
 use crate::AppState;
 use crate::db::{self, access as adb};
 
+pub mod instance_caller;
+
 /// The node a request acts as, set by the admission middleware for every `/api/v1` handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {

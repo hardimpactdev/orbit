@@ -1728,6 +1728,8 @@ mod tests {
                 // A Gateway from before annotation screenshots.
                 "DROP TABLE annotation_assets",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_130000_annotation_assets'",
+                // A Gateway from before the Instance of annotation tombstones.
+                "DELETE FROM migrations WHERE migration = '2026_12_21_160000_annotation_tombstone_instances'",
                 // A Gateway from before canonical Hub annotations.
                 "DROP TABLE annotation_requests",
                 "DROP TABLE annotation_tombstones",
