@@ -14,7 +14,7 @@
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
 //!   `/resolve-conflicts` (`task:resolve-conflicts`) and `/wake` (`task:wake`).
 //! - MCP exposes the same routes and JSON.
-//! - Project settings: `task_orchestration` and `task_models`, shown by `project:show` and set with `project:update`.
+//! - Project settings: `task_orchestration`, `task_models`, `task_check`, `task_execution` and `task_runner`, shown by `project:show` and set with `project:update`.
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
@@ -216,6 +216,13 @@ impl Extension for Tasks {
         attempt_id: i64,
     ) -> BoxFuture<'_, HostResult<bool>> {
         Box::pin(conversations::attempt_exists(task_id, attempt_id))
+    }
+
+    fn annotation_root_thread(
+        &self,
+        instance_id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::AnnotationRootThread>>> {
+        Box::pin(conversations::annotation_root_thread(instance_id))
     }
 
     fn observe_conn<'a>(
@@ -444,6 +451,7 @@ impl Extension for Tasks {
             TaskOrchestration::NAME,
             roles::PROJECT_SETTING,
             check::SETTING,
+            runner::EXECUTION,
             runner::PROJECT_SETTING,
         ]
     }
@@ -451,6 +459,7 @@ impl Extension for Tasks {
     fn show_project_settings(&self, project: i64) -> BoxFuture<'_, HostResult<Map<String, Value>>> {
         Box::pin(async move {
             let current = store::orchestration(project).await?;
+            let placement = runner::project(project).await?;
             Ok(Map::from_iter([
                 (TaskOrchestration::NAME.to_owned(), current.view()),
                 (
@@ -462,8 +471,12 @@ impl Extension for Tasks {
                     json!(check::command(project).await?),
                 ),
                 (
+                    runner::EXECUTION.to_owned(),
+                    json!(placement.execution.map(model::Execution::as_str)),
+                ),
+                (
                     runner::PROJECT_SETTING.to_owned(),
-                    runner::view(runner::project(project).await?.as_ref()),
+                    runner::view(placement.runner.as_ref()),
                 ),
             ]))
         })
@@ -485,10 +498,7 @@ impl Extension for Tasks {
             if let Some(value) = changes.get(check::SETTING) {
                 check::set_command(project, value).await?;
             }
-            if let Some(value) = changes.get(runner::PROJECT_SETTING) {
-                runner::set_project(project, value).await?;
-            }
-            Ok(())
+            runner::set_project(project, &changes).await
         })
     }
 

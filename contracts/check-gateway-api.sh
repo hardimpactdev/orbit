@@ -10,7 +10,8 @@
 # 0. Export, offline, before any Gateway build: orbit-gateway-openapi (contracts/gateway-openapi)
 #    writes docs/openapi.json's derived slots from the Rust definitions in
 #    contracts/gateway-operations (conn-environment-session, operation-show, instance-wake,
-#    conn-me) and the component schemas registered alongside them. The contracts
+#    conn-me) and contracts/hub-operations (instance-resolve, project-destination-resolve,
+#    remote-control-token) and the component schemas registered alongside them. The contracts
 #    workspace's locked crates are fetched first (skipped with CARGO_NET_OFFLINE=true, when they
 #    must already be there); every exporter run is offline. The runs start from source: a base
 #    with every derived operation and derived schema replaced by a placeholder. Two separate runs

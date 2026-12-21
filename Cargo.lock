@@ -3648,8 +3648,8 @@ dependencies = [
  "laravel-rust",
  "orbit-ext-ai-router",
  "orbit-extension",
- "orbit-gateway-operations",
  "orbit-github-repository",
+ "orbit-hub-operations",
  "orbit-proto",
  "orbit-redact",
  "serde",
@@ -3788,6 +3788,7 @@ dependencies = [
  "orbit-gateway-tools",
  "orbit-gateway-websockets",
  "orbit-http",
+ "orbit-hub-operations",
  "orbit-incus",
  "orbit-proto",
  "orbit-redact",
@@ -3908,6 +3909,7 @@ dependencies = [
  "orbit-gateway-schedules",
  "orbit-gateway-test-support",
  "orbit-gateway-websockets",
+ "orbit-hub-operations",
  "orbit-proto",
  "orbit-redact",
  "serde",
@@ -3987,6 +3989,7 @@ dependencies = [
  "orbit-gateway-test-support",
  "orbit-github-pr",
  "orbit-http",
+ "orbit-hub-operations",
  "orbit-proto",
  "orbit-redact",
  "reqwest",
@@ -4177,6 +4180,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-hub-operations"
+version = "0.1.0"
+dependencies = [
+ "orbit-gateway-operations",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "orbit-incus"
 version = "0.1.0"
 dependencies = [
@@ -4219,7 +4232,7 @@ dependencies = [
  "futures",
  "jsonc-parser",
  "orbit-core-yaml",
- "orbit-gateway-operations",
+ "orbit-hub-operations",
  "semver",
  "serde",
  "serde_json",

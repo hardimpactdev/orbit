@@ -18,6 +18,7 @@
 #[cfg(feature = "cef")]
 mod archive;
 mod cdp;
+mod clock;
 #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 mod context_menu;
 pub mod devtools;
@@ -66,6 +67,8 @@ pub use cdp::{
     CdpEventListener, CdpEventSink, CdpHandle, CdpReply, CdpTransport, DialogChangeListener,
     FileChooserInfo, JsDialogInfo, RawCdpEventListener, RawCdpReply,
 };
+#[cfg(unix)]
+pub use clock::monotonic_clock_ms;
 pub use frame::{DEFAULT_FRAME_RATE, MAX_FRAME_RATE, frame_rate_for_refresh_interval};
 pub use load_error::{
     LoadError, LoadOutcome, LoadReport, LoadSignal, LoadStamp, PageFailure, PageLoadState,

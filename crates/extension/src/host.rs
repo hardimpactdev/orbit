@@ -57,6 +57,8 @@ pub struct NodeFacts {
     pub serves_routes: bool,
     /// Its active core roles.
     pub roles: Vec<String>,
+    /// Number of active or creating non-production `VMPal` clones on this Mac.
+    pub task_vm_count: usize,
     /// The most task VMs it runs at once, from its `max_concurrent_vms` setting (default `2`). Only a macOS node's cap
     /// is read.
     pub max_concurrent_vms: u8,

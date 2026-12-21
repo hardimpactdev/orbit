@@ -136,7 +136,7 @@ fn lock_shared(file: &File, cancel: Option<&AtomicBool>) -> Result<(), WebError>
             return Err(WebError::Runtime("the CEF host start was cancelled".into()));
         }
         if Instant::now() >= deadline {
-            return Err(WebError::Runtime(
+            return Err(contention(
                 "another Commander kept the CEF host staging lock".into(),
             ));
         }
@@ -583,7 +583,7 @@ fn replace(
     match flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) {
         Ok(()) => {}
         Err(err) if would_block(&err) => {
-            return Err(WebError::Runtime(format!(
+            return Err(contention(format!(
                 "a running CEF host still uses the staged copy in {}; it is not replaced",
                 stage_dir.display()
             )));
@@ -608,19 +608,87 @@ fn replace(
     Ok(())
 }
 
-/// Whether another open of `stage_dir`'s `staging.lock` could take it exclusively right now: a
-/// probe for tests and diagnostics that never blocks and releases what it takes.
+/// The start of every staging error that only means "someone else holds the staging lock right
+/// now" ([`is_contention`]).
+const CONTENTION_PREFIX: &str = "staging lock busy: ";
+
+fn contention(why: String) -> WebError {
+    WebError::Runtime(format!("{CONTENTION_PREFIX}{why}"))
+}
+
+/// Whether a staging error only means the staging lock is busy right now: a running host still
+/// uses the staged copy a launch would replace (`LOCK_EX | LOCK_NB` found it held), or a
+/// replacement kept the lock longer than a launch waits. Trying again later may succeed.
+#[must_use]
+pub fn is_contention(err: &WebError) -> bool {
+    matches!(err, WebError::Runtime(why) if why.starts_with(CONTENTION_PREFIX))
+}
+
+/// Opens an existing `staging.lock` in `stage_dir` read-only, without following a symlink or
+/// creating anything: `None` when the directory or the file does not exist.
+fn open_lock_read_only(stage_dir: &Path) -> Result<Option<File>, WebError> {
+    let path = stage_dir.join(STAGING_LOCK_FILE);
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => {
+            check_lock_file(&file, &path)?;
+            Ok(Some(file))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(WebError::Integrity(format!(
+            "cannot open {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Whether another open of `stage_dir`'s `staging.lock` could take it exclusively right now:
+/// read-only (nothing is created; a missing directory or lock file is free), never blocks, and
+/// releases at once whatever it takes.
 ///
 /// # Errors
 ///
-/// When the lock file cannot be opened.
+/// When the lock file exists but cannot be opened or is not this user's private single-link
+/// regular file.
 pub fn staging_lock_is_free(stage_dir: &Path) -> Result<bool, WebError> {
-    let file = open_lock(stage_dir)?;
+    let Some(file) = open_lock_read_only(stage_dir)? else {
+        return Ok(true);
+    };
     match flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) {
         Ok(()) => Ok(true),
         Err(err) if would_block(&err) => Ok(false),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Whether the development copy staged in `stage_dir` still matches the bundle `source`,
+/// checked read-only under `LOCK_SH` on an existing `staging.lock` (nothing is created, staged or
+/// pruned): the staging directory checks, then exactly the source's files with the same
+/// SHA-256 digests, single-linked, no symlink leaving the bundle and no official helpers
+/// ([`verify_dev_copy`]), which covers `Contents/MacOS/conn-cef-host` and `Contents/Info.plist`.
+/// `false` when nothing is staged or a replacement holds the lock exclusively.
+///
+/// # Errors
+///
+/// When the lock file exists but cannot be opened, or the lock cannot be probed.
+pub fn staged_bundle_matches_source(source: &Path, stage_dir: &Path) -> Result<bool, WebError> {
+    let Some(file) = open_lock_read_only(stage_dir)? else {
+        return Ok(false);
+    };
+    match flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) {
+        Ok(()) => {}
+        // A replacement is under way: whatever is there now is not settled.
+        Err(err) if would_block(&err) => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let matches = official::check_staging_dir(stage_dir).is_ok()
+        && verify_dev_copy(source, &stage_dir.join(OFFICIAL_CEF_HOST_APP_NAME)).is_ok();
+    // Dropping `file` releases the shared lock.
+    drop(file);
+    Ok(matches)
 }
 
 /// The shared staging lock a host adopted from `--staging-lock-fd`: held until it is dropped,

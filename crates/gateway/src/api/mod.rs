@@ -54,6 +54,8 @@ mod conn_thread_filings_tests;
 #[cfg(test)]
 mod idempotency_tests;
 #[cfg(test)]
+mod instance_caller_tests;
+#[cfg(test)]
 mod node_fifo_tests;
 #[cfg(test)]
 mod remote_control_tests;
@@ -102,7 +104,6 @@ pub(crate) fn operation(method: &Method, uri: &str) -> Option<&'static Operation
 /// Registers `/health`, the peer-authenticated API and MCP, and the GitHub App callbacks.
 pub fn routes(route: &mut Router) {
     crate::model_forwarder::routes(route);
-    crate::gateway_release::macos_signing::routes(route);
     let mut operations = Vec::new();
     let mut api = Api::new(route, &mut operations, "");
     api.get("gateway:health", "/health", async || {
@@ -112,14 +113,18 @@ pub fn routes(route: &mut Router) {
         })
     });
     api.http_only("gateway:health");
-    // The GitHub callbacks verify their own state or webhook signature.
-    route.prefix(PREFIX).group(|route| {
-        github::public_routes(&mut Api::new(route, &mut operations, PREFIX));
+    // These routes authenticate independently of the peer API. None accepts an Instance caller.
+    route.middleware(refuse_instance_caller).group(|route| {
+        crate::gateway_release::macos_signing::routes(route);
+        route.prefix(PREFIX).group(|route| {
+            github::public_routes(&mut Api::new(route, &mut operations, PREFIX));
+        });
     });
     // A grant's query string carries a short-lived credential. The download stays outside activity auditing.
     route
         .prefix(PREFIX)
         .middleware(identify_caller)
+        .middleware(vouch_instance_caller)
         .group(|route| {
             let api = &mut Api::new(route, &mut operations, PREFIX);
             api.get(
@@ -134,6 +139,7 @@ pub fn routes(route: &mut Router) {
         .prefix(PREFIX)
         .middleware(identify_caller)
         .middleware(audit::record_activity)
+        .middleware(vouch_instance_caller)
         .middleware(admit_caller)
         .middleware(idempotency::handle)
         .group(|route| {
@@ -175,6 +181,7 @@ pub fn routes(route: &mut Router) {
         });
     route
         .middleware(identify_caller)
+        .middleware(vouch_instance_caller)
         .middleware(admit_caller)
         // MCP dispatches the slow synchronous database reads in-process, so it needs their budget, not the default.
         .middleware(laravel::http::middleware::Timeout::after(
@@ -187,6 +194,57 @@ pub fn routes(route: &mut Router) {
         });
     // Each application registers the same routes. That includes all extensions, independent of their switches.
     register_catalogue(operations);
+}
+
+#[middleware]
+async fn refuse_instance_caller(request: Request, next: Next) -> laravel::http::Response {
+    use crate::access::instance_caller;
+
+    if request.headers().contains_key(instance_caller::HEADER) {
+        return laravel::http::Response::from_http(instance_caller::refused().into_response());
+    }
+    next.run(request).await
+}
+
+/// Narrows a call that names an Instance (`X-Orbit-Instance`) to that Instance, or refuses it
+/// ([`crate::access::instance_caller`]). The call keeps acting as its node; its idempotency keys are scoped to the
+/// Instance. A call without the header passes unchanged.
+#[middleware]
+async fn vouch_instance_caller(
+    state: Inject<AppState>,
+    mut request: Request,
+    next: Next,
+) -> laravel::http::Response {
+    use crate::access::{Caller, instance_caller};
+
+    if !request.headers().contains_key(instance_caller::HEADER) {
+        return next.run(request).await;
+    }
+    let operation = request
+        .current_route()
+        .and_then(|route| operation(request.method(), route.uri()))
+        .map(|op| op.name);
+    let node = request
+        .extension::<Caller>()
+        .map(|caller| caller.node.clone());
+    match instance_caller::vouch(
+        &state.subject_prefix,
+        node.as_deref(),
+        operation,
+        request.headers(),
+    )
+    .await
+    {
+        Ok(Some(instance)) => {
+            if let Some(caller) = request.extensions_mut().get_mut::<Caller>() {
+                caller.idempotency_scope = instance.idempotency_scope(&caller.idempotency_scope);
+            }
+            request.extensions_mut().insert(instance);
+            next.run(request).await
+        }
+        Ok(None) => next.run(request).await,
+        Err(err) => laravel::http::Response::from_http(err.into_response()),
+    }
 }
 
 #[middleware]

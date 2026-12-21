@@ -11,7 +11,7 @@ use axum::{
     response::Response,
 };
 use laravel::container::Inject;
-use orbit_gateway_operations::{InstanceResolution, instance_resolve};
+use orbit_hub_operations::{InstanceResolution, instance_resolve};
 
 use crate::{
     AppState,

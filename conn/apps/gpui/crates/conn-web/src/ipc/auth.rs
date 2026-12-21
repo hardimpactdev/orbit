@@ -25,6 +25,8 @@ pub const TEAM_ID: &str = crate::official::TRUSTED_TEAM_ID;
 pub const COMMANDER_SIGNING_ID: &str = crate::official::OFFICIAL_BUNDLE_ID;
 /// Signing identifier of the persistent CEF host executable.
 pub const CEF_HOST_SIGNING_ID: &str = "com.nckrtl.conn.cef-host";
+/// Signing identifier of the persistent web-panel service executable (`conn-panel-service`).
+pub const PANEL_SERVICE_SIGNING_ID: &str = "com.nckrtl.conn.panel-service";
 
 /// Developer ID CA intermediate marker (`1.2.840.113635.100.6.2.6`).
 const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
@@ -38,6 +40,9 @@ pub enum PeerRole {
     Commander,
     /// The persistent CEF host, Commander's server.
     CefHost,
+    /// The persistent web-panel service (`conn-panel-service`), Commander's server for panel
+    /// bridges.
+    PanelService,
 }
 
 impl PeerRole {
@@ -47,6 +52,7 @@ impl PeerRole {
         match self {
             Self::Commander => COMMANDER_SIGNING_ID,
             Self::CefHost => CEF_HOST_SIGNING_ID,
+            Self::PanelService => PANEL_SERVICE_SIGNING_ID,
         }
     }
 }
@@ -185,9 +191,11 @@ pub struct PeerIdentity {
     pub uid: u32,
     /// The peer's signing identifier, when its requirement looked at its signature.
     pub signing_identifier: Option<String>,
-    /// The code directory hash of the peer's running code (`kSecCodeInfoUnique`), when the
-    /// Security framework reported one. Compare it with [`executable_cdhash`] to tell whether the
-    /// peer runs exactly a given binary.
+    /// The code directory hash of the peer's code (`kSecCodeInfoUnique`), when the Security
+    /// framework reported one. Compare it with [`executable_cdhash`] to tell whether the peer
+    /// runs exactly a given binary. The framework reads it from the executable on disk, so after
+    /// a binary is replaced at the same path it names the new file;
+    /// [`super::Connection::peer_running_cdhash`] asks the kernel instead.
     pub cdhash: Option<Vec<u8>>,
 }
 
@@ -226,6 +234,7 @@ pub enum PeerRejection {
 
 /// The `audit_token_t` of a connected Unix socket's peer.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
 pub(crate) struct AuditToken([u32; 8]);
 
 impl fmt::Debug for AuditToken {
@@ -298,7 +307,9 @@ fn peer_uid(socket: BorrowedFd<'_>) -> Result<u32, PeerRejection> {
     Ok(uid)
 }
 
-pub(crate) fn own_euid() -> u32 {
+/// This process's effective user id.
+#[must_use]
+pub fn own_euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -395,6 +406,49 @@ pub fn executable_cdhash(path: &std::path::Path) -> Option<Vec<u8>> {
     }
     let code = CfOwned::new(code)?;
     signing_info(&code).ok()?.cdhash
+}
+
+/// `CS_OPS_CDHASH` from `<sys/codesign.h>`: the code directory hash the kernel validated pages
+/// against.
+const CS_OPS_CDHASH: libc::c_uint = 5;
+/// The length of a code directory hash (`CS_CDHASH_LEN`).
+const CDHASH_LEN: usize = 20;
+
+/// `csops_audittoken`, resolved at run time.
+type CsopsAuditToken = unsafe extern "C" fn(
+    libc::pid_t,
+    libc::c_uint,
+    *mut libc::c_void,
+    libc::size_t,
+    *const AuditToken,
+) -> libc::c_int;
+
+/// The code directory hash of the code the kernel runs in the process `token` names, asked of the
+/// kernel (`csops_audittoken`, `CS_OPS_CDHASH`) rather than read from the executable on disk: a
+/// file replaced after the process started does not change it. `None` when the process is gone
+/// (a token, not a pid, so a recycled pid cannot answer), unsigned, or the call is unavailable.
+pub(crate) fn running_cdhash(token: &AuditToken) -> Option<Vec<u8>> {
+    // SAFETY: `RTLD_DEFAULT` searches every loaded image; the name is NUL-terminated.
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"csops_audittoken".as_ptr()) };
+    if symbol.is_null() {
+        return None;
+    }
+    // SAFETY: `csops_audittoken` has this signature on every macOS that exports it.
+    let csops = unsafe { std::mem::transmute::<*mut libc::c_void, CsopsAuditToken>(symbol) };
+    let mut hash = [0u8; CDHASH_LEN];
+    // SAFETY: `hash` is writable for `CDHASH_LEN` bytes and `token` is a valid audit token
+    // (`#[repr(transparent)]` over `[u32; 8]`, the layout of `audit_token_t`); both outlive the
+    // call, which writes at most `usersize` bytes.
+    let rc = unsafe {
+        csops(
+            token.pid(),
+            CS_OPS_CDHASH,
+            hash.as_mut_ptr().cast(),
+            CDHASH_LEN,
+            std::ptr::from_ref(token),
+        )
+    };
+    (rc == 0 && hash.iter().any(|byte| *byte != 0)).then(|| hash.to_vec())
 }
 
 /// The signing identifier of this process, as a peer would see it.

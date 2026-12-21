@@ -36,7 +36,7 @@ use orbit_proto::nested_fleet::budget;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::published::{self, ARCH, BRANCH, Binary, Releases};
+use super::published::{self, ARCH, BRANCH, Binary, BinaryNames, Releases};
 use super::{Budget, Inside, RUNTIME_REFRESH, tool, unhealthy};
 
 /// The workspace the fleet's runtime is built from, and where `orbit-runtime-refresh` reads the binaries.
@@ -392,7 +392,7 @@ pub(super) fn ensure(
         }
         // The recorded binary, unchanged since its proof and still in target/release.
         if let Some((r, changed)) = &since_record
-            && !changed.iter().any(|c| c == binary.package())
+            && !binary.names().changed_in(changed)
         {
             let (built, digest) = r.built(binary);
             let held = target.as_ref().map(|(g, a)| match binary {
@@ -419,7 +419,7 @@ pub(super) fn ensure(
             chain.as_deref(),
         ) {
             Ok(from) => candidates.push((i, binary, from)),
-            Err(e) => notes.push(format!("{}: {e}", binary.package())),
+            Err(e) => notes.push(format!("{}: {e}", binary.names().executable)),
         }
     }
     if !candidates.is_empty()
@@ -431,7 +431,7 @@ pub(super) fn ensure(
             .collect();
         let results = releases.fetch_many(&requests);
         for ((i, binary, from), result) in candidates.into_iter().zip(results) {
-            match result.and_then(|f| install_check(sh, f, binary, &from, staging)) {
+            match result.and_then(|f| install_check(sh, f, binary.names(), &from, staging)) {
                 Ok(f) => {
                     sources[i] = Built::Published {
                         commit: from,
@@ -440,27 +440,26 @@ pub(super) fn ensure(
                     needs_build[i] = false;
                     fetched.push(binary);
                 }
-                Err(e) => notes.push(format!("{}: {e}", binary.package())),
+                Err(e) => notes.push(format!("{}: {e}", binary.names().executable)),
             }
         }
     }
     // The local build of whatever has no other source, before the published binaries go in beside it.
-    let packages: Vec<&str> = Binary::ALL
+    let builds: Vec<_> = Binary::ALL
         .iter()
         .zip(needs_build)
         .filter(|(_, needed)| *needed)
-        .map(|(b, _)| b.package())
+        .map(|(b, _)| b.names())
         .collect();
     tool(sh, RUNTIME_REFRESH, "runtime")?;
-    if !packages.is_empty() {
+    if !builds.is_empty() {
         let secs = budget.secs(sh, budget::BUILD, "build")?;
-        let args: String = packages.iter().map(|p| format!(" -p {p}")).collect();
-        let command = format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release{args}");
+        let command = build_command(&builds);
         sh.outer(secs, &["su", "-", "agent", "-c", &command])
             .map_err(|e| unhealthy("build", e))?;
     }
     for binary in &fetched {
-        install(sh, *binary).map_err(|e| unhealthy("runtime", e))?;
+        install(sh, binary.names()).map_err(|e| unhealthy("runtime", e))?;
     }
     let _ = sh.outer(30, &["rm", "-rf", "--", staging]);
     let (gateway_sha256, agent_sha256) = release_digests(sh).ok_or_else(|| {
@@ -478,6 +477,14 @@ pub(super) fn ensure(
         agent,
     };
     publish(sh, budget, pending_path, pending, notes, &origin.tools)
+}
+
+fn build_command(builds: &[BinaryNames]) -> String {
+    let args: String = builds
+        .iter()
+        .map(|b| format!(" -p {}", b.cargo_package))
+        .collect();
+    format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release{args}")
 }
 
 /// Records `pending`, updates `orbit-runtime-refresh` in the container, then hands `target/release` to it.
@@ -518,8 +525,8 @@ fn release_digests(sh: &mut impl Inside) -> Option<(String, String)> {
             &[
                 "sha256sum",
                 "--",
-                &format!("{RELEASE}/orbit-gateway"),
-                &format!("{RELEASE}/orbit-agent"),
+                &format!("{RELEASE}/{}", Binary::Gateway.names().executable),
+                &format!("{RELEASE}/{}", Binary::Agent.names().executable),
             ],
         )
         .ok()?;
@@ -602,6 +609,10 @@ pub(super) fn planner_command(base: &str) -> String {
 pub(super) fn plan(sh: &mut impl Inside, base: &str) -> Result<Vec<String>, String> {
     let base = commit_id(base)?;
     let out = as_agent(sh, 180, &planner_command(base))?;
+    runtime_releases(&out, &Binary::ALL.map(Binary::names))
+}
+
+fn runtime_releases(out: &str, binaries: &[BinaryNames]) -> Result<Vec<String>, String> {
     let line = out
         .lines()
         .find_map(|l| l.strip_prefix("releases="))
@@ -610,7 +621,7 @@ pub(super) fn plan(sh: &mut impl Inside, base: &str) -> Result<Vec<String>, Stri
         serde_json::from_str(line).map_err(|_| "the planner's releases are not a list")?;
     Ok(releases
         .into_iter()
-        .filter(|r| Binary::ALL.iter().any(|b| b.package() == r))
+        .filter(|r| binaries.iter().any(|b| b.release_token == r))
         .collect())
 }
 
@@ -663,7 +674,7 @@ fn candidate(
     }
     if from != commit {
         let changed = plan(sh, &from)?;
-        if changed.iter().any(|p| p == binary.package()) {
+        if binary.names().changed_in(&changed) {
             return Err(format!("its release inputs changed since {from}"));
         }
     }
@@ -671,7 +682,7 @@ fn candidate(
 }
 
 /// The staged file of `binary` from `from`, and its checked copy beside `target/release`.
-fn staged(staging: &str, binary: Binary, from: &str) -> String {
+fn staged(staging: &str, binary: BinaryNames, from: &str) -> String {
     format!("{staging}/{}", binary.asset(from))
 }
 
@@ -679,7 +690,7 @@ fn staged(staging: &str, binary: Binary, from: &str) -> String {
 fn install_check(
     sh: &mut impl Inside,
     fetched: published::Fetched,
-    binary: Binary,
+    binary: BinaryNames,
     from: &str,
     staging: &str,
 ) -> Result<published::Fetched, String> {
@@ -691,52 +702,62 @@ fn install_check(
 }
 
 /// In the container: the staged file's SHA-256 is the verified one, the Gateway names `from` as its build, and the
-/// agent tarball holds one regular file `orbit-agent`. The checked binary waits as `target/release/.<package>.published`.
+/// agent tarball holds one regular file `orbit-agent`. The checked binary waits as `target/release/.<executable>.published`.
 fn check_staged(
     sh: &mut impl Inside,
-    binary: Binary,
+    binary: BinaryNames,
     path: &str,
     sha256: &str,
     from: &str,
 ) -> Result<(), String> {
-    let script = match binary {
+    let script = match binary.role {
         Binary::Gateway => CHECK_GATEWAY,
         Binary::Agent => CHECK_AGENT,
     };
     sh.outer(
         120,
-        &["sh", "-c", script, "sh", path, sha256, from, RELEASE],
+        &[
+            "sh",
+            "-c",
+            script,
+            "sh",
+            path,
+            sha256,
+            from,
+            RELEASE,
+            binary.executable,
+        ],
     )
     .map(drop)
     .map_err(|e| format!("the staged build does not verify: {e}"))
 }
 
-/// `$1` staged file, `$2` SHA-256, `$3` commit, `$4` `target/release`.
+/// `$1` staged file, `$2` SHA-256, `$3` commit, `$4` `target/release`, `$5` executable name.
 pub(super) const CHECK_GATEWAY: &str = r#"set -eu
 [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "SHA-256 changed in the container" >&2; exit 1; }
 runuser -u agent -- mkdir -p "$4"
-new="$4/.orbit-gateway.published"
+new="$4/.$5.published"
 install -o agent -g "$(id -g agent)" -m 0755 "$1" "$new"
 version=$(runuser -u agent -- "$new" --version)
-[ "$version" = "orbit-gateway $3" ] || { echo "it names itself '$version'" >&2; rm -f "$new"; exit 1; }
+[ "$version" = "$5 $3" ] || { echo "it names itself '$version'" >&2; rm -f "$new"; exit 1; }
 "#;
 
 pub(super) const CHECK_AGENT: &str = r#"set -eu
 [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "SHA-256 changed in the container" >&2; exit 1; }
-[ "$(tar -tzf "$1")" = orbit-agent ] || { echo "the tarball holds more or other than orbit-agent" >&2; exit 1; }
-tar -tvzf "$1" | grep -q '^-' || { echo "orbit-agent in the tarball is not a regular file" >&2; exit 1; }
+[ "$(tar -tzf "$1")" = "$5" ] || { echo "the tarball holds more or other than $5" >&2; exit 1; }
+tar -tvzf "$1" | grep -q '^-' || { echo "$5 in the tarball is not a regular file" >&2; exit 1; }
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-tar -xzf "$1" -C "$out" --no-same-owner --no-same-permissions orbit-agent
-[ -f "$out/orbit-agent" ] && [ ! -L "$out/orbit-agent" ]
+tar -xzf "$1" -C "$out" --no-same-owner --no-same-permissions "$5"
+[ -f "$out/$5" ] && [ ! -L "$out/$5" ]
 runuser -u agent -- mkdir -p "$4"
-install -o agent -g "$(id -g agent)" -m 0755 "$out/orbit-agent" "$4/.orbit-agent.published"
+install -o agent -g "$(id -g agent)" -m 0755 "$out/$5" "$4/.$5.published"
 "#;
 
-/// Moves the checked binary over `target/release/<package>` in one rename, so a hard link Cargo keeps to its own
+/// Moves the checked binary over `target/release/<executable>` in one rename, so a hard link Cargo keeps to its own
 /// output is never written through.
-fn install(sh: &mut impl Inside, binary: Binary) -> Result<(), String> {
-    let name = binary.package();
+fn install(sh: &mut impl Inside, binary: BinaryNames) -> Result<(), String> {
+    let name = binary.executable;
     sh.outer(
         30,
         &[
@@ -822,6 +843,7 @@ mod tests {
     struct Container {
         pushed: Vec<String>,
         pushed_tools: Vec<String>,
+        checked: Vec<(String, String)>,
         installed: Vec<String>,
         builds: Vec<String>,
         /// The first-parent chain `git rev-list` lists; just [`COMMIT`] when empty.
@@ -880,11 +902,56 @@ mod tests {
                     return Err("exited with 1: FileNotFoundError: bundled-panels.txt".into());
                 }
                 ["su", .., cmd] if cmd.contains("cargo build") => self.builds.push(cmd.to_string()),
-                ["mv", .., dest] => self.installed.push(dest.to_string()),
+                [
+                    "sh",
+                    "-c",
+                    CHECK_GATEWAY | CHECK_AGENT,
+                    "sh",
+                    path,
+                    _,
+                    _,
+                    RELEASE,
+                    name,
+                ] => {
+                    self.checked.push((path.to_string(), name.to_string()));
+                }
+                ["mv", .., source, dest] => {
+                    let name = dest.strip_prefix(&format!("{RELEASE}/")).unwrap();
+                    assert_eq!(*source, format!("{RELEASE}/.{name}.published"));
+                    self.installed.push(dest.to_string());
+                }
                 _ => {}
             }
             Ok(String::new())
         }
+    }
+
+    #[test]
+    fn fleet_names_can_diverge_from_cargo_through_installation() {
+        let names = published::DIVERGENT;
+        assert_eq!(
+            build_command(&[names]),
+            format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p build-package")
+        );
+        let plan = r#"releases=["build-package","planner-token","installed-bin","published-file"]"#;
+        let changed = runtime_releases(plan, &[names]).unwrap();
+        assert_eq!(changed, ["planner-token"]);
+        assert!(names.changed_in(&changed));
+
+        let asset = format!("published-file-{COMMIT}-linux-x86_64");
+        let fetched = Fetched {
+            path: asset.clone().into(),
+            sha256: "b".repeat(64),
+        };
+        let mut sh = Container::default();
+        install_check(&mut sh, fetched, names, COMMIT, "/stage").unwrap();
+        install(&mut sh, names).unwrap();
+        assert_eq!(sh.pushed, [format!("/stage/{asset}")]);
+        assert_eq!(
+            sh.checked,
+            [(format!("/stage/{asset}"), "installed-bin".into())]
+        );
+        assert_eq!(sh.installed, [format!("{RELEASE}/installed-bin")]);
     }
 
     #[test]
@@ -920,7 +987,7 @@ mod tests {
                 sh.pushed,
                 successful
                     .iter()
-                    .map(|&b| staged("/stage", b, COMMIT))
+                    .map(|&b| staged("/stage", b.names(), COMMIT))
                     .collect::<Vec<_>>()
             );
             assert_eq!(sh.pushed_tools, [RUNTIME_REFRESH]);
@@ -928,7 +995,7 @@ mod tests {
                 sh.installed,
                 successful
                     .iter()
-                    .map(|b| format!("{RELEASE}/{}", b.package()))
+                    .map(|b| format!("{RELEASE}/{}", b.names().executable))
                     .collect::<Vec<_>>()
             );
             assert!(matches!(runtime.agent, Built::Published { .. }));
@@ -1018,7 +1085,10 @@ mod tests {
         .unwrap();
         assert_eq!(sh.planned, [OLD]);
         assert_eq!(releases.fetched, [(Binary::Gateway, COMMIT.to_owned())]);
-        assert_eq!(sh.pushed, [staged("/stage", Binary::Gateway, COMMIT)]);
+        assert_eq!(
+            sh.pushed,
+            [staged("/stage", Binary::Gateway.names(), COMMIT)]
+        );
         assert_eq!(sh.installed, [format!("{RELEASE}/orbit-gateway")]);
         assert!(matches!(&runtime.gateway, Built::Published { commit, .. } if commit == COMMIT));
         assert!(matches!(&runtime.agent, Built::Build { commit } if commit == COMMIT));

@@ -1407,4 +1407,84 @@ fn withdrawing_lan_route_demotes_promoted_peer_immediately_while_unrelated_route
     );
 }
 
+#[test]
+fn remote_initiated_handshake_before_probe_promotes_both_sides_and_keeps_hub_unchanged() {
+    let node_a = Fixture::new("orbit");
+    let node_b = Fixture::new("orbit");
+    let t0 = std::time::Duration::from_secs(1_800_000_000);
+    let key_a = public();
+    let key_b = other_public();
+
+    node_b.host.ensure_directory().unwrap();
+    fs::write(node_b.host.key(), format!("{OTHER_PRIVATE}\n")).unwrap();
+
+    let mut cfg_a = input(false);
+    cfg_a.address = "10.6.0.5/24".parse().unwrap();
+    cfg_a.listen_port = Some(51820);
+    cfg_a.lan_peers = vec![LanPeer {
+        name: "node-b".into(),
+        public_key: key_b.clone(),
+        endpoint: "192.168.6.20:51820".into(),
+        allowed_ips: "10.6.0.6/32".parse().unwrap(),
+    }];
+
+    let mut cfg_b = input(false);
+    cfg_b.address = "10.6.0.6/24".parse().unwrap();
+    cfg_b.listen_port = Some(51820);
+    cfg_b.lan_peers = vec![LanPeer {
+        name: "node-a".into(),
+        public_key: key_a.clone(),
+        endpoint: "192.168.6.10:51820".into(),
+        allowed_ips: "10.6.0.5/32".parse().unwrap(),
+    }];
+
+    converge_at(&node_a.host, &cfg_a, "da".into(), t0).unwrap();
+    converge_at(&node_b.host, &cfg_b, "db".into(), t0).unwrap();
+    node_a.kernel.set_traffic("orbit", HUB, Some(t0), 111, 222);
+    node_b.kernel.set_traffic("orbit", HUB, Some(t0), 333, 444);
+
+    // Remote side (`node_a`) initiates handshake before `node_b`'s probe runs.
+    let hs_at = t0 + std::time::Duration::from_secs(1);
+    node_a
+        .kernel
+        .set_traffic("orbit", &key_b, Some(hs_at), 0, 0);
+    node_b
+        .kernel
+        .set_traffic("orbit", &key_a, Some(hs_at), 0, 0);
+
+    assert_eq!(
+        probe_lan_peers_at(&node_b.host, t0 + std::time::Duration::from_secs(2)).unwrap(),
+        ProbeOutcome::NeedsSettle
+    );
+
+    let settle_at = t0 + LAN_PROBE_DEADLINE;
+    assert!(settle_lan_peers_at(&node_a.host, settle_at).unwrap());
+    assert!(settle_lan_peers_at(&node_b.host, settle_at).unwrap());
+
+    let dev_a = node_a.kernel.device("orbit").unwrap().unwrap();
+    let dev_b = node_b.kernel.device("orbit").unwrap().unwrap();
+    assert_eq!(
+        dev_a
+            .peer(&keys::decode_public(&key_b).unwrap())
+            .unwrap()
+            .allowed_ips,
+        vec!["10.6.0.6/32".parse().unwrap()]
+    );
+    assert_eq!(
+        dev_b
+            .peer(&keys::decode_public(&key_a).unwrap())
+            .unwrap()
+            .allowed_ips,
+        vec!["10.6.0.5/32".parse().unwrap()]
+    );
+
+    // Hub peer stats and allowed_ips remain completely untouched on both sides.
+    let hub_a = dev_a.peer(&keys::decode_public(HUB).unwrap()).unwrap();
+    let hub_b = dev_b.peer(&keys::decode_public(HUB).unwrap()).unwrap();
+    assert_eq!((hub_a.rx_bytes, hub_a.tx_bytes), (111, 222));
+    assert_eq!((hub_b.rx_bytes, hub_b.tx_bytes), (333, 444));
+    assert_eq!(hub_a.allowed_ips, vec!["10.6.0.0/24".parse().unwrap()]);
+    assert_eq!(hub_b.allowed_ips, vec!["10.6.0.0/24".parse().unwrap()]);
+}
+
 use std::os::unix::fs::PermissionsExt;

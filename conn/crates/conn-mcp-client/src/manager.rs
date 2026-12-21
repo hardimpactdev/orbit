@@ -81,8 +81,9 @@ struct Session {
 impl Session {
     async fn shutdown(&self) {
         self.rpc.emitter().retire();
-        self.rpc.transport.close().await;
+        // Waiters wake at once; the server's exit is bounded by the transport's close.
         self.rpc.fail_pending();
+        self.rpc.transport.close().await;
     }
 }
 
@@ -408,9 +409,8 @@ impl McpSessions {
             }
             sessions.drain().map(|(_, s)| s).collect()
         };
-        for session in sessions {
-            session.shutdown().await;
-        }
+        // In parallel: each close is bounded, so the whole teardown is bounded by one.
+        join_all(sessions.iter().map(|session| session.shutdown())).await;
     }
 
     /// The last stderr of a stdio session (up to 2,000 characters).
@@ -423,6 +423,30 @@ impl McpSessions {
             .clone();
         Some(tail)
     }
+}
+
+/// Runs every future to completion, concurrently, on the calling task.
+pub(crate) async fn join_all<F: Future<Output = ()>>(futures: impl IntoIterator<Item = F>) {
+    let mut futures: Vec<Option<std::pin::Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for slot in &mut futures {
+            if let Some(future) = slot {
+                if future.as_mut().poll(cx).is_ready() {
+                    *slot = None;
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
 }
 
 fn elapsed_ms(started: Instant) -> f64 {

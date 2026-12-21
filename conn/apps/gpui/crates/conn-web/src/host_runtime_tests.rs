@@ -145,25 +145,85 @@ fn picker(page: PageId, id: u64, mode: PickerMode) -> HostToClient {
 #[test]
 fn socket_paths_fit_sun_path() {
     let long = PathBuf::from(format!("/var/folders/{}", "x".repeat(120)));
+    let profile = std::env::temp_dir().join("conn-profile-that-does-not-exist/profile-dev");
     for channel in [AppChannel::Release, AppChannel::Dev] {
-        let dir = commander_socket_dir(channel, &std::env::temp_dir(), u32::MAX).expect("dir");
+        let dir =
+            commander_socket_dir(channel, &std::env::temp_dir(), &profile, u32::MAX).expect("dir");
         assert!(socket_path_fits(&dir), "{}", dir.display());
         assert!(
             dir.join(crate::ipc::SOCKET_FILE).as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
             "{}",
             dir.display()
         );
-        let fallback = commander_socket_dir(channel, &long, u32::MAX).expect("fallback");
+        let fallback = commander_socket_dir(channel, &long, &profile, u32::MAX).expect("fallback");
         assert!(fallback.starts_with("/tmp"), "{}", fallback.display());
         assert!(socket_path_fits(&fallback));
     }
-    let release = commander_socket_dir(AppChannel::Release, Path::new("/t"), 42).expect("r");
-    let dev = commander_socket_dir(AppChannel::Dev, Path::new("/t"), 42).expect("d");
+    let release =
+        commander_socket_dir(AppChannel::Release, Path::new("/t"), &profile, 42).expect("r");
+    let dev = commander_socket_dir(AppChannel::Dev, Path::new("/t"), &profile, 42).expect("d");
     assert_ne!(
         release, dev,
         "the development channel has its own namespace"
     );
+    assert_eq!(
+        release,
+        AppChannel::Release.socket_dir_in(Path::new("/t")),
+        "release: the channel's stable directory"
+    );
+    assert_eq!(
+        commander_socket_dir(AppChannel::Release, &long, &profile, 42).expect("r"),
+        PathBuf::from("/tmp/cch-42")
+    );
     assert!(dev.to_string_lossy().contains("dev"));
+}
+
+#[test]
+fn dev_socket_dirs_are_stable_per_profile_with_a_16_hex_tag_computed_before_creation() {
+    let root = tempfile::tempdir().expect("tempdir");
+    // Through a symlink and with `.`/`..`: the tag follows the real path, created or not.
+    let real = root.path().join("real");
+    std::fs::create_dir(&real).expect("mkdir");
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let unborn = real.join("cef/profile-dev");
+    let spelled = link.join("cef/./x/../profile-dev");
+    let tmp = Path::new("/t");
+    let before = commander_socket_dir(AppChannel::Dev, tmp, &unborn, 7).expect("before");
+    assert!(!unborn.exists(), "computing it created nothing");
+    let name = before
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .into_owned();
+    let tag = name
+        .strip_prefix("com.nckrtl.conn.cef-host.dev-")
+        .expect("the dev prefix");
+    assert_eq!(tag.len(), 16, "{name}");
+    assert!(
+        tag.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert_eq!(
+        commander_socket_dir(AppChannel::Dev, tmp, &spelled, 7).expect("spelled"),
+        before,
+        "every spelling of one profile shares the host"
+    );
+    std::fs::create_dir_all(&unborn).expect("create the profile");
+    assert_eq!(
+        commander_socket_dir(AppChannel::Dev, tmp, &unborn, 7).expect("after"),
+        before,
+        "creating the profile does not move the socket"
+    );
+    let other = commander_socket_dir(AppChannel::Dev, tmp, &real.join("other"), 7).expect("o");
+    assert_ne!(other, before, "another profile, another host");
+    let long = PathBuf::from(format!("/var/folders/{}", "x".repeat(120)));
+    let fallback = commander_socket_dir(AppChannel::Dev, &long, &unborn, 7).expect("fallback");
+    assert_eq!(fallback, PathBuf::from(format!("/tmp/cch-dev-7-{tag}")));
+    assert!(matches!(
+        commander_socket_dir(AppChannel::Dev, tmp, Path::new("relative"), 7),
+        Err(WebError::InvalidArgument(_))
+    ));
 }
 
 #[test]
@@ -514,7 +574,7 @@ fn a_stopped_session_fails_its_pages() {
         let _ = tx.send(reason);
     });
     view.resume_events();
-    fx.live.stop(CloseReason::Crashed);
+    fx.live.stop(CloseReason::Crashed, QuitMode::Detach);
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(1)),
         Ok(CloseReason::Crashed)
@@ -548,7 +608,7 @@ fn a_shutdown_during_a_start_cancels_it() {
 }
 
 #[test]
-fn commander_launch_turns_the_idle_exit_off() {
+fn commander_launch_keeps_the_hosts_idle_exit_and_a_stable_socket() {
     if std::env::var_os(crate::host_client::HOST_BIN_ENV).is_some() {
         // The override names another host; the sibling below would not be the one found.
         return;
@@ -562,14 +622,193 @@ fn commander_launch_turns_the_idle_exit_off() {
             .expect("chmod");
     }
     let (_command, options) = commander_launch(&commander).expect("launch");
-    assert_eq!(options.idle_exit_ms, Some(0), "no idle exit before #857");
+    assert_eq!(options.idle_exit_ms, None, "the host's idle exit is on");
     assert_eq!(options.disconnect_grace_ms, None, "the host's grace");
-    let args = options.timer_args();
+    assert!(options.timer_args().is_empty(), "the host's defaults");
+    let (_again, again) = commander_launch(&commander).expect("again");
     assert_eq!(
-        args,
-        ["--idle-exit-ms", "0"]
-            .map(std::ffi::OsString::from)
-            .to_vec(),
-        "the host is told so"
+        options.socket_dir, again.socket_dir,
+        "every launch of one profile finds the same socket"
     );
+    assert!(
+        !options
+            .socket_dir
+            .to_string_lossy()
+            .contains(&std::process::id().to_string())
+            || options.socket_dir.to_string_lossy().contains("cef-host"),
+        "no per-process socket: {}",
+        options.socket_dir.display()
+    );
+}
+
+/// A scripted host in this process: it accepts one client, answers its `HELLO`, then runs
+/// `script` on the connection. The client side is an attached [`HostSession`].
+fn scripted_session(
+    root: &Path,
+    script: impl FnOnce(&mut Connection) + Send + 'static,
+) -> (std::thread::JoinHandle<()>, HostSession) {
+    let dir = root.join("ns");
+    let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
+    let host = std::thread::spawn(move || {
+        let mut conn = server.accept().expect("accept");
+        conn.handshake(&hello()).expect("host handshake");
+        script(&mut conn);
+        drop(server);
+    });
+    let proxy = HostProxy::connect(&dir, &PeerRequirement::SameUser, &hello()).expect("connect");
+    let mut options = HostOptions::new(dir, root.join("profile"));
+    options.shutdown_grace = Duration::from_millis(300);
+    let session = HostSession::attached(proxy, &options);
+    assert!(session.is_attached());
+    (host, session)
+}
+
+/// Every message the client sends until it ends the connection.
+fn record_until_eof(conn: &mut Connection) -> Vec<ClientToHost> {
+    let mut seen = Vec::new();
+    while let Ok((message, _)) = conn.recv_message::<ClientToHost>() {
+        let shutdown = matches!(message, ClientToHost::ShutdownHost { .. });
+        seen.push(message);
+        if shutdown {
+            break;
+        }
+    }
+    seen
+}
+
+/// Starts `runtime` with a launch that waits until it is cancelled, then still hands back
+/// `session` (a start that finished just as the runtime quit), and quits with `mode`.
+fn race_quit(runtime: &'static HostRuntime, session: HostSession, mode: QuitMode) {
+    let (entered_tx, entered) = mpsc::channel();
+    let start = std::thread::spawn(move || {
+        runtime.start(Box::new(move |_progress, cancel: Arc<AtomicBool>| {
+            let _ = entered_tx.send(());
+            while !cancel.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(session)
+        }))
+    });
+    entered.recv().expect("start entered");
+    match mode {
+        QuitMode::Shutdown => runtime.shutdown(),
+        QuitMode::Detach => runtime.detach(),
+    }
+    assert!(matches!(
+        start.join().expect("start"),
+        Err(WebError::NotRunning)
+    ));
+    assert_eq!(runtime.quit_mode(), Some(mode));
+}
+
+#[test]
+fn a_shutdown_racing_a_finished_start_shuts_the_host_down() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (seen_tx, seen) = mpsc::channel();
+    let (host, session) = scripted_session(root.path(), move |conn| {
+        let _ = seen_tx.send(record_until_eof(conn));
+    });
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    race_quit(runtime, session, QuitMode::Shutdown);
+    let seen = seen.recv_timeout(Duration::from_secs(10)).expect("seen");
+    assert!(
+        matches!(seen.last(), Some(ClientToHost::ShutdownHost { .. })),
+        "an explicit quit asks the host to exit: {seen:?}"
+    );
+    host.join().expect("host");
+}
+
+#[test]
+fn a_detach_racing_a_finished_start_keeps_the_host() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (seen_tx, seen) = mpsc::channel();
+    let (host, session) = scripted_session(root.path(), move |conn| {
+        let _ = seen_tx.send(record_until_eof(conn));
+    });
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    race_quit(runtime, session, QuitMode::Detach);
+    let seen = seen.recv_timeout(Duration::from_secs(10)).expect("seen");
+    assert!(
+        seen.is_empty(),
+        "a detach sends nothing, the connection just ends: {seen:?}"
+    );
+    host.join().expect("host");
+    // A later shutdown is a no-op: the process already let go of its host.
+    runtime.shutdown();
+    assert_eq!(runtime.quit_mode(), Some(QuitMode::Detach));
+}
+
+#[test]
+fn detaching_a_running_session_sends_nothing_and_keeps_the_socket_dir() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (seen_tx, seen) = mpsc::channel();
+    let (host, session) = scripted_session(root.path(), move |conn| {
+        let _ = seen_tx.send(record_until_eof(conn));
+    });
+    let dir = session.socket_dir().to_path_buf();
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    runtime
+        .start(Box::new(move |_, _| Ok(session)))
+        .expect("start");
+    assert!(runtime.is_running());
+    runtime.detach();
+    assert!(!runtime.is_running());
+    let seen = seen.recv_timeout(Duration::from_secs(10)).expect("seen");
+    assert!(seen.is_empty(), "{seen:?}");
+    host.join().expect("host");
+    assert!(dir.is_dir(), "the socket directory stays");
+}
+
+#[test]
+fn a_clean_idle_exit_with_no_view_returns_to_idle_and_restarts_at_once() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (host, session) = scripted_session(root.path(), |conn| {
+        // The host's idle exit: `SHUTDOWN` (`host_exiting`), then it is gone.
+        conn.send_shutdown(conn_web_proto::ShutdownReason::HostExiting)
+            .expect("goodbye");
+        conn.shutdown();
+    });
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    let first = runtime
+        .start(Box::new(move |_, _| Ok(session)))
+        .expect("start");
+    host.join().expect("host");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime.is_running() {
+        assert!(Instant::now() < deadline, "the idle exit was never seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        runtime.state(),
+        WebRuntimeState::NotInstalled,
+        "idle, not failed"
+    );
+    // The next use starts again at once.
+    let again = tempfile::tempdir().expect("tempdir");
+    let (host, session) = scripted_session(again.path(), |conn| {
+        let _ = record_until_eof(conn);
+    });
+    let second = runtime
+        .start(Box::new(move |_, _| Ok(session)))
+        .expect("restart");
+    assert_eq!(second, first + 1);
+    runtime.shutdown();
+    host.join().expect("host");
+}
+
+#[test]
+fn a_host_that_drops_the_connection_is_a_failure() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (host, session) = scripted_session(root.path(), |conn| conn.shutdown());
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    runtime
+        .start(Box::new(move |_, _| Ok(session)))
+        .expect("start");
+    host.join().expect("host");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime.is_running() {
+        assert!(Instant::now() < deadline, "the loss was never seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(runtime.state(), WebRuntimeState::Failed(_)));
 }

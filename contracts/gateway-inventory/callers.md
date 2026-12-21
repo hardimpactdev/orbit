@@ -83,10 +83,10 @@ Adding an entry is a reviewed change. It never covers a prefix. The `check` summ
 
 ## State at this tree
 
-Of the 160 rows, 136 give 154 call records and 24 make no call. Ten of those 24 track the `api.send` capability in bridge code and panel manifests.
+Of the 161 rows, 137 give 155 call records and 24 make no call. Ten of those 24 track the `api.send` capability in bridge code and panel manifests.
 
 - **Allowlist arms (51)** describe calls that conn-orbit may send.
-- **Shipped uses (103)** reach 68 distinct served operation IDs. Conn reaches 63 and Orbit's own clients reach five. Two of those five (`gateway-status` and `node-show`) go to a nested fleet's local Gateway. There are 283 served IDs without an in-tree client.
+- **Shipped uses (104)** reach 68 distinct served operation IDs. Conn reaches 63 and Orbit's own clients reach five. Two of those five (`gateway-status` and `node-show`) go to a nested fleet's local Gateway. There are 283 served IDs without an in-tree client.
 
 ### Caller history
 

@@ -26,6 +26,10 @@ use super::types::{McpEventKind, McpHeader};
 const STDERR_TAIL_CHARS: usize = 2_000;
 /// How long a stdio server gets to exit after its stdin closes, and again after SIGTERM.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How long a stdio server gets to be collected after SIGKILL before the reaper takes it.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long a close waits for a writer to let go of stdin.
+const STDIN_RELEASE: Duration = Duration::from_millis(500);
 /// How long a failed connect waits for the last stderr of a server that exited.
 const STDERR_SETTLE: Duration = Duration::from_millis(250);
 
@@ -119,6 +123,9 @@ pub(crate) enum SpawnError {
 #[derive(Debug)]
 pub(crate) struct StdioTransport {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// Set once the transport closes: a writer blocked on a full pipe, or waiting for the stdin
+    /// lock, gives up at once instead of holding the close.
+    closing: tokio::sync::watch::Sender<bool>,
     child: tokio::sync::Mutex<Option<Child>>,
     pgid: Option<i32>,
     stopped: AtomicBool,
@@ -192,6 +199,7 @@ impl StdioTransport {
         });
         Ok(Self {
             stdin: tokio::sync::Mutex::new(stdin),
+            closing: tokio::sync::watch::Sender::new(false),
             child: tokio::sync::Mutex::new(Some(child)),
             pgid,
             stopped: AtomicBool::new(false),
@@ -202,17 +210,29 @@ impl StdioTransport {
     }
 
     async fn send(&self, message: &Value) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().await;
-        let Some(stdin) = stdin.as_mut() else {
+        let mut closing = self.closing.subscribe();
+        if *closing.borrow_and_update() {
             return Err("Not connected".into());
-        };
+        }
         let mut line = message.to_string();
         line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(write_error)?;
-        stdin.flush().await.map_err(write_error)
+        let write = async {
+            let mut stdin = self.stdin.lock().await;
+            let Some(stdin) = stdin.as_mut() else {
+                return Err("Not connected".to_owned());
+            };
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(write_error)?;
+            stdin.flush().await.map_err(write_error)
+        };
+        // A close cancels the write, which lets go of the stdin lock.
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err("Not connected".into()),
+            result = write => result,
+        }
     }
 
     /// Closes stdin, then SIGTERM and SIGKILL to the process group if the server lingers, and
@@ -221,7 +241,12 @@ impl StdioTransport {
     /// Exits are polled ([`conn_process::wait_polled`]), never awaited on SIGCHLD, which the
     /// embedded Chromium can disable. A server still alive after SIGKILL goes to the reaper.
     async fn close(&self) {
-        drop(self.stdin.lock().await.take());
+        self.closing.send_replace(true);
+        // Writers see `closing` and let go; one that does not within the bound keeps the pipe,
+        // which the signals below end all the same.
+        if let Ok(mut stdin) = tokio::time::timeout(STDIN_RELEASE, self.stdin.lock()).await {
+            drop(stdin.take());
+        }
         let child = self.child.lock().await.take();
         if let Some(mut child) = child
             && tokio::time::timeout(EXIT_GRACE, conn_process::wait_polled(&mut child))
@@ -234,7 +259,14 @@ impl StdioTransport {
                 .is_err()
             {
                 signal_group(self.pgid, GroupSignal::Kill);
-                conn_process::retire(child);
+                // The child itself too, should it have left its group.
+                let _ = child.start_kill();
+                if tokio::time::timeout(KILL_GRACE, conn_process::wait_polled(&mut child))
+                    .await
+                    .is_err()
+                {
+                    conn_process::retire(child);
+                }
             }
         }
         signal_group(self.pgid, GroupSignal::Terminate);

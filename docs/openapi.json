@@ -4157,6 +4157,18 @@
                     "additionalProperties": false,
                     "description": "Requires the Tasks extension. The Project's role defaults: omitted roles keep their value, null clears a role back to the built-in default, and null clears both. A task's own selection comes first."
                   },
+                  "task_execution": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "web_lab",
+                      "mac_runner",
+                      null
+                    ],
+                    "description": "Requires the Tasks extension. web_lab ignores a stored task_runner and rejects a non-null task_runner in the update or a task runner override. mac_runner requires a stored or supplied task_runner and refuses admission when unavailable. Omit to keep the declaration or send null to infer placement from runner settings. Provisioned tasks keep their Instances."
+                  },
                   "task_runner": {
                     "oneOf": [
                       {
@@ -4166,7 +4178,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Requires the Tasks extension. The macOS runner the Project's tasks start on, checked when it is set (`422 validation.failed`: an unknown node, a node that is not macOS, or a template that is not a plain name). null clears it, so tasks clone the Project's default on a Linux node again."
+                    "description": "Requires the Tasks extension. The macOS runner the Project's tasks start on, checked when it is set (`422 validation.failed`: an unknown node, a node that is not macOS, or a template that is not a plain name). null clears it unless task_execution requires mac_runner."
                   },
                   "mail": {
                     "$ref": "#/components/schemas/DevelopmentMail"
@@ -4987,6 +4999,9 @@
         "description": "Lists the annotations one owner thread holds, by Project and number, with an opaque `meta.cursor`. Sent back as `cursor` with the same owner and filters, it answers only what changed in the thread's view since that read (`meta.mode` `changes`): each annotation created, changed, claimed, released, completed, given a screenshot or reassigned to the thread, as it is now, in `data`, and the ID of each that left the view, removed, reassigned to another thread, deleted with its Project or out of the status filter, in `meta.removed`. The cursor follows a change sequence the Hub advances in each change's own transaction and keeps for 7 days. A cursor that is malformed, written for another owner, filter or Hub, ahead of the sequence, older than the retained changes, read before the caller's reach to one of the thread's Projects changed, or behind a change that left a Project the thread no longer holds and the caller no longer reaches, is never answered with changes: the whole list comes back with `meta.full_refresh_required` `true`, and the client replaces what it holds. The cursor is separate from the realtime replay sequence. Needs the owner environment's direct access edge. Only the named thread's rows are read: another thread's annotations are never counted or named. A row in a Project the caller no longer reaches is left out, and no change in it is answered; naming such a Project in `project_id` is refused. `attempt_id` is shown only while its Tasks conversation row exists and Tasks is enabled. HTTP only, never an MCP tool.",
         "parameters": [
           {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
+          {
             "name": "environment_id",
             "in": "query",
             "required": true,
@@ -5100,7 +5115,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5130,13 +5145,16 @@
         "tags": [
           "Annotations"
         ],
-        "description": "Accepts one capture for an owner thread and numbers it in its destination Project. The destination is never the client's choice: `target` is resolved again with the `annotation:resolve-target` rules and access checks, in the same transaction that allocates the Project's next number, inserts the annotation and stores the request key. A refused or failed intake writes nothing and uses no number. Needs the direct access edge to the owner environment and, when it differs, the capture's environment. Intake is idempotent on two levels: an optional `Idempotency-Key` (scoped to the calling node) replays the same request and refuses another request; the capture's own `(environment_id, capture_id)` replays the same capture under any key, refuses other content under the same ID, and is never accepted again after removal. A replay reads the annotation as it is now, through the owner thread's visibility: a capture another thread holds now answers `annotation.capture_moved` and names nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding. HTTP only, never an MCP tool. Activity keeps no input.",
+        "description": "Accepts one capture for an owner thread and numbers it in its destination Project. An Instance caller files in its own Project and Instance. The required `target` records capture context only. For other callers the Gateway resolves `target` with the `annotation:resolve-target` rules and access checks, in the same transaction that allocates the Project's next number, inserts the annotation and stores the request key. A refused or failed intake writes nothing and uses no number. Needs the direct access edge to the owner environment and, when it differs, the capture's environment. Intake is idempotent on two levels: an optional `Idempotency-Key` (scoped to the calling Node and, for Instance callers, the Instance) replays the same request and refuses another request; the capture's own `(environment_id, capture_id)` replays the same capture under any key, refuses other content under the same ID, and is never accepted again after removal. A replay reads the annotation as it is now, through the owner thread's visibility: a capture another thread holds now answers `annotation.capture_moved` and names nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding. HTTP only, never an MCP tool. Activity keeps no input.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Optional request key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`), scoped to the calling node. The same key with the same request replays the annotation (HTTP 200, `meta.replayed`); with another request it is refused (`409 annotation.idempotency_conflict`). It is kept with the annotation store, not as an Operation key.",
+            "description": "Optional request key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`), scoped to the calling Node and, for Instance callers, the Instance. The same key with the same request replays the annotation (HTTP 200, `meta.replayed`); with another request it is refused (`409 annotation.idempotency_conflict`). It is kept with the annotation store, not as an Operation key.",
             "schema": {
               "type": "string",
               "minLength": 1,
@@ -5204,7 +5222,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5214,7 +5232,7 @@
             }
           },
           "404": {
-            "description": "Not found (`not_found`): no Instance or host Node registers a named environment, whoever asks.",
+            "description": "The named environment is unknown (`not_found`). An Instance caller gets the same response if its Conn environment is unknown or it names another environment.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5224,7 +5242,7 @@
             }
           },
           "409": {
-            "description": "Conflict: the target does not resolve to a destination the caller may annotate (`annotation.target_unavailable`, with `details.outcome` `unresolved`, `ambiguous`, `stale` or `unauthorized` and nothing else); the request key was used for another request (`annotation.idempotency_conflict`); the capture ID was used for other content (`annotation.capture_conflict`); another thread holds the capture now (`annotation.capture_moved`); the capture was removed (`annotation.capture_removed`); or `task_id` names an archived task or subtask (`annotations.task_archived`). None names another thread's annotation.",
+            "description": "Conflict: the target does not resolve to a destination the caller may annotate (`annotation.target_unavailable`, with `details.outcome` `unresolved`, `ambiguous`, `stale` or `unauthorized` and nothing else); the request key was used for another request (`annotation.idempotency_conflict`); the capture ID was used for other content (`annotation.capture_conflict`); another thread holds the capture now (`annotation.capture_moved`); the capture was removed (`annotation.capture_removed`); or `task_id` names an archived task or subtask (`annotations.task_archived`). None names another thread's annotation. `annotations.owner_required` means an Instance caller omitted the owner and no active task supplies a root thread. Send both `environment_id` and `thread_id`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5277,7 +5295,8 @@
             }
           },
           "403": {
-            "$ref": "#/components/responses/Forbidden"
+            "$ref": "#/components/responses/Forbidden",
+            "description": "Unknown WireGuard peer (`peer.identity_unknown`), forbidden cross-origin browser request (`peer.origin_forbidden`), or missing node access grant (`node_access.required`, with `details.consumer_node` and `details.serving_node`). This operation refuses any request with `X-Orbit-Instance` (`instance_caller.refused`)."
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -5294,6 +5313,9 @@
         ],
         "description": "Removes the owner thread's annotation and keeps a tombstone of its capture in one transaction. Its number and ID are never used again, and the same capture is never accepted again (`annotation.capture_removed`). Repeating the removal answers `removed: false`. Needs the owner environment's direct access edge; the Project is not checked, so an owner that lost the Project can still remove its own annotation. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5357,7 +5379,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5389,6 +5411,9 @@
         ],
         "description": "Replaces the owner thread's annotation comment with `comment`, trimmed, only while the annotation is still at `expected_revision` and not `done`. Its capture, status, claim, number and summary are kept, and its revision grows. A committed edit advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5463,7 +5488,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5507,6 +5532,9 @@
         ],
         "description": "Claims the owner thread's `todo` annotation for `claimant_thread_id` (the owner thread when left out) in one statement: it becomes `in_progress` and its revision grows. A retry by the thread that holds the claim answers the annotation unchanged. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5574,7 +5602,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5618,6 +5646,9 @@
         ],
         "description": "Finishes the owner thread's `in_progress` annotation in one statement: it becomes `done`, its claim ends, `completed_at` is set, `question` clears and its revision grows. A non-blank `summary`, trimmed, replaces the summary; otherwise the annotation keeps its own. A `done` annotation answers unchanged, whoever asks and whatever `summary` is sent, so a retry is safe. A committed completion advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5693,7 +5724,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5737,6 +5768,9 @@
         ],
         "description": "Gives the owner thread's `in_progress` annotation back in one statement: it becomes `todo`, its claim ends and its revision grows. A non-blank `summary`, trimmed, replaces the summary; otherwise the annotation keeps its own. `question: true` marks the summary as a question to answer before the work goes on, and needs a non-blank `summary` (the question); the next claim clears the question and its summary. A `todo` annotation answers unchanged; a `done` one is a conflict. A committed release advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5820,7 +5854,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5864,6 +5898,9 @@
         ],
         "description": "Moves the owner thread's annotation to the thread `to` names, with a new display binding, only while it is still at `expected_revision`. Its capture source, creator, Project, Instance and number are kept. A claim on it ends in the same statement: `in_progress` goes back to `todo`. Needs the direct access edge to both the current and the new environment, and the annotation's Project. A stale revision moves nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5951,7 +5988,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5995,6 +6032,9 @@
         ],
         "description": "Answers the owner thread's annotation's screenshot as its bytes, so a consuming Station can keep a local copy; every other answer carries the screenshot's metadata only (`screenshot` on an annotation). Needs the owner environment's direct access edge and the annotation's Project; a removed annotation serves nothing. `ETag` is the quoted SHA-256 of the bytes. Hub backups hold the database, not screenshot files: a screenshot whose file is gone, such as after a database-only restore, answers `404 annotation_asset.unavailable` and its metadata stays as it is. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -6070,7 +6110,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6112,6 +6152,9 @@
         ],
         "description": "Streams the owner thread's annotation's one screenshot into the Hub's screenshot store, a directory beside the Gateway database (`<data_dir>/annotation-assets/`), never the expiring transfer object store. The body is the image itself, at most 8 MiB (8,388,608 bytes), read as it arrives and never buffered whole: the Gateway's 2 MiB request limit does not apply. `Content-Type` declares `image/png`, `image/jpeg` or `image/webp`; the Gateway reads the format and the dimensions from the image's own header (PNG `IHDR`, JPEG `SOFn`, WebP `VP8 `/`VP8L`/`VP8X`), refuses a declared type the bytes do not match, and refuses an image that ends before its trailer (PNG `IEND`, JPEG `EOI`, WebP `RIFF` length). A refused or cut upload leaves no file. The same access as reading the annotation is checked before the first byte is stored and again, with the annotation's ownership and removal, in the transaction that publishes it. An annotation holds one screenshot and it is never replaced: the same bytes again (the same SHA-256) answer the stored screenshot with `meta.replayed` and store nothing, so a retry needs no `Idempotency-Key` (a valid one is accepted and not stored); other bytes are `409 annotation_asset.conflict`. Once the annotation's task or subtask is archived (`task:archive`), its screenshot is gone and every upload, even of the same bytes, is `409 annotations.task_archived`. Hub backups hold the screenshot's metadata, not its file. HTTP only, never an MCP tool. Activity keeps no input.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -6232,7 +6275,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -23744,7 +23787,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. A new task's brief is version 1 with no verdict, so a task created in todo is refused `409 tasks.brief_review_required`: create it in backlog, approve it with task:brief-review, then move it to todo. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`. Save and start (`start: true`, which needs a `submission_id`) saves the draft and records its requested start (`start_requested_at`) in the same transaction; the task stays in backlog with no `ready_at`, and nothing starts it until its brief is approved and it moves to todo. Save and Save and start of one `submission_id` are the same task: switching between them, or retrying either, answers it without a duplicate, and a start once requested stays requested.",
+        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. When creating a task in todo, Orbit checks runner admission before brief approval. A new task's brief is version 1 with no verdict, so after runner admission it is refused `409 tasks.brief_review_required`: create it in backlog, approve it with task:brief-review, then move it to todo. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`. Save and start (`start: true`, which needs a `submission_id`) saves the draft and records its requested start (`start_requested_at`) in the same transaction; the task stays in backlog with no `ready_at`, and nothing starts it until its brief is approved and it moves to todo. Save and Save and start of one `submission_id` are the same task: switching between them, or retrying either, answers it without a duplicate, and a start once requested stays requested.",
         "requestBody": {
           "required": true,
           "content": {
@@ -23840,7 +23883,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "A macOS runner for this task, checked when it is set (`422 validation.failed`). Omit or send null to use the Project's `task_runner`."
+                    "description": "A macOS runner for this task, checked when it is set (`422 validation.failed`). web_lab rejects an override. Omit or send null to inherit Project placement."
                   },
                   "mode": {
                     "type": [
@@ -24010,6 +24053,16 @@
           },
           "422": {
             "description": "Invalid task fields or readiness requirements, or a `repo` that is not the Project's repository (`tasks.repository_mismatch`). Field errors use `validation_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Creating a task in todo on a Project that declares `mac_runner` fails with `node.unavailable` when the selected Mac node is offline. This check precedes `409 tasks.brief_review_required`. No task is created.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26124,7 +26177,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Changes the task's own macOS runner in backlog or todo (`409 tasks.runner_locked` after that). null clears it so the Project's `task_runner` applies."
+                    "description": "Changes the task's own macOS runner in backlog or todo (`409 tasks.runner_locked` after that). web_lab rejects an override. null restores Project placement."
                   },
                   "mode": {
                     "type": "string",
@@ -26231,6 +26284,16 @@
           },
           "422": {
             "description": "Invalid task fields or readiness requirements. Field errors use `validation_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Moving a task to todo on a Project that declares `mac_runner` fails with `node.unavailable` when the selected Mac node is offline. The task stays in backlog.",
             "content": {
               "application/json": {
                 "schema": {
@@ -27183,11 +27246,29 @@
     "/api/v1/nodes/whoami/enroll": {
       "post": {
         "operationId": "node-self-enroll",
-        "summary": "Self-enroll the calling macOS peer as a managed node",
+        "summary": "Self-enroll the calling Linux or macOS peer as a managed node",
         "tags": [
           "Nodes"
         ],
-        "description": "Enables the Orbit agent on the calling macOS WireGuard peer and issues a fresh per-node NATS nkey seed (returned once). With a ready Metrics stack, the first agent check-in enrolls the node in host mode if it has no existing exporter selection.",
+        "description": "Enables Technician (`orbit-agent`) on the calling Linux or macOS WireGuard peer in place and issues a fresh per-node NATS nkey seed (returned once). The existing node record keeps its WireGuard address and public key, roles, access grants, Conn environments, held sessions, and metrics exporters. Does not SSH, run `node.setup`, or start an Operation. iPhone and iPad peers (`ipados`) are refused. A node whose agent has already connected needs `reenroll: true` from a caller with Gateway authority. With a ready Metrics stack, the first agent check-in on a macOS node enrolls host mode if it has no existing exporter selection.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "reenroll": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Issue a new NATS key for a node whose agent has already connected. Requires Gateway authority. The previous key then stops working."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "The enrolled node identity and its new NATS credentials, shown only here.",
@@ -27243,7 +27324,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "Another node Operation holds this node (`operation.target_busy`).",
+            "description": "The node's agent has already connected (`node.already_enrolled`) and the body is not `reenroll: true`, or another node Operation holds this node (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -29583,6 +29664,17 @@
         "required": true,
         "schema": {
           "type": "integer"
+        }
+      },
+      "OrbitInstance": {
+        "name": "X-Orbit-Instance",
+        "in": "header",
+        "required": false,
+        "description": "Send once with a single node proof in `X-Orbit-Model-Forwarder`, signed by the calling WireGuard Node. Use a positive decimal Instance ID without a sign or leading zeros. The Instance must be active and awake on that Node. The Node's access checks still apply. The caller can name only the Instance's own Conn environment and access only annotations filed for that Instance. Other environments and individual annotations outside that Instance return 404.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1
         }
       },
       "IdempotencyKey": {
@@ -32071,6 +32163,18 @@
               }
             ],
             "description": "Present on project:show and project:update while the Tasks extension is enabled."
+          },
+          "task_execution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "web_lab",
+              "mac_runner",
+              null
+            ],
+            "description": "The Project's declared task placement while Tasks is enabled. null means a task uses its own runner, then the Project's runner, otherwise Linux."
           },
           "task_runner": {
             "oneOf": [
@@ -37389,7 +37493,7 @@
                 "type": "null"
               }
             ],
-            "description": "The macOS runner the task starts on: the task's own, else its Project's `task_runner`; null starts a Linux Instance as before."
+            "description": "The provisioned macOS runner or the runner selected by Project policy before provisioning. null means no Mac runner is selected and does not guarantee admission."
           },
           "mode": {
             "type": "string",
@@ -40562,21 +40666,25 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "environment_id",
-          "thread_id",
           "capture",
           "target"
         ],
-        "description": "One capture for an owner thread. The destination comes from `target` alone, resolved by the Gateway; a Project or Instance ID is never sent.",
+        "description": "Only Instance callers may omit the owner pair (`environment_id` and `thread_id`) or independently omit `capture.environment_id`. For these fields, null counts as omitted. Without an explicit owner, the Instance's active task supplies its root thread as owner and its task and attempt IDs replace any supplied binding. If no root thread is available, the Gateway returns `409 annotations.owner_required`.",
         "properties": {
           "environment_id": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "minLength": 1,
             "maxLength": 256,
             "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node."
           },
           "thread_id": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "minLength": 1,
             "maxLength": 256,
             "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed."
@@ -40585,17 +40693,19 @@
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "environment_id",
               "capture_id",
               "comment"
             ],
             "description": "What the client captured. Never changed after intake.",
             "properties": {
               "environment_id": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "minLength": 1,
                 "maxLength": 256,
-                "description": "The Conn environment the capture came from. The caller needs its direct access edge too when it is not the owner environment."
+                "description": "The capture's Conn environment. Defaults to the Instance's own environment for Instance callers. Other callers must supply it and have direct access to it."
               },
               "capture_id": {
                 "type": "string",
@@ -40636,7 +40746,33 @@
             "minimum": 1,
             "description": "The display binding's Task attempt (a Tasks conversation row). Needs `task_id`."
           }
-        }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "environment_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "environment_id",
+              "thread_id"
+            ]
+          },
+          {
+            "properties": {
+              "environment_id": {
+                "type": "null"
+              },
+              "thread_id": {
+                "type": "null"
+              }
+            }
+          }
+        ]
       },
       "Annotation": {
         "type": "object",

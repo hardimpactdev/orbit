@@ -37,7 +37,8 @@
 
 use crate::FrameSnapshot;
 use crate::ipc::{
-    self, Connection, FrameRingReader, IpcError, PeerRequirement, ReadOutcome, RingGeometry,
+    self, Connection, FrameRingReader, IpcError, PeerIdentity, PeerRequirement, ReadOutcome,
+    RingGeometry, ShutdownHandle,
 };
 use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuReply, ControllerEpoch,
@@ -145,6 +146,11 @@ impl ProxyClosed {
 
 struct Inner {
     sender: Mutex<Connection>,
+    /// An independent handle on the socket: [`HostProxy::disconnect`] closes it without the
+    /// sender's lock, so it works while another clone is blocked writing.
+    closer: ShutdownHandle,
+    /// Who the host is, as authentication found it.
+    peer: PeerIdentity,
     state: Arc<Mutex<State>>,
     events: Mutex<Receiver<HostToClient>>,
     next_request: AtomicU64,
@@ -154,7 +160,7 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         // Ends the receive thread; the host detaches whatever this client still held.
-        lock(&self.sender).shutdown();
+        self.closer.shutdown();
     }
 }
 
@@ -244,6 +250,8 @@ impl HostProxy {
     /// [`ProxyError::Ipc`] when the connection cannot be duplicated for the receive thread.
     pub fn from_connection(conn: Connection) -> Result<Self, ProxyError> {
         let receiver = conn.try_clone()?;
+        let closer = conn.shutdown_handle()?;
+        let peer = conn.peer().clone();
         let state = Arc::new(Mutex::new(State::default()));
         let (events_tx, events_rx) = mpsc::channel();
         let thread_state = Arc::clone(&state);
@@ -254,6 +262,8 @@ impl HostProxy {
         Ok(Self {
             inner: Arc::new(Inner {
                 sender: Mutex::new(conn),
+                closer,
+                peer,
                 state,
                 events: Mutex::new(events_rx),
                 next_request: AtomicU64::new(1),
@@ -369,6 +379,22 @@ impl HostProxy {
                 .unwrap_or(ProxyClosed::Disconnected)
                 .error()),
         }
+    }
+
+    /// Closes the connection to the host from any thread, without waiting for anything: the
+    /// socket is shut down both ways through an independent handle, never through the sender's
+    /// lock, so a clone blocked writing fails at once instead of holding it up. The receive
+    /// thread ends, pending requests fail, and the host detaches this client's pages (it keeps
+    /// them for its disconnect grace). Nothing is sent. Idempotent.
+    pub fn disconnect(&self) {
+        self.inner.closer.shutdown();
+    }
+
+    /// The host as authentication found it: its process id at connect time, and its code
+    /// directory hash when the Security framework reported one.
+    #[must_use]
+    pub fn peer(&self) -> &PeerIdentity {
+        &self.inner.peer
     }
 
     /// Why the connection closed, once it has.

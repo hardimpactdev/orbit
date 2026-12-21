@@ -6,26 +6,12 @@
 
 use schemars::SchemaGenerator;
 
-use crate::{
-    BrokerHealth, ConnMe, DnsObservation, DnsResolutionHealth, ErrorBody, HeldSession,
-    InstanceResolution, KernelObservation, OperationRecord, PrivateRouteHealth, ProjectDestination,
-    RemoteControlToken, TimeObservation, WireGuardHealth, wire::Data,
-};
+use crate::{ConnMe, ErrorBody, HeldSession, OperationRecord, wire::Data};
 
-/// Register the operations' answer schemas and the shared Node observation components.
+/// Register the operations' answer schemas. `orbit-hub-operations` registers the Hub's after these.
 pub fn register(generator: &mut SchemaGenerator) {
     generator.subschema_for::<HeldSession>();
     generator.subschema_for::<Data<OperationRecord>>();
     generator.subschema_for::<ErrorBody>();
     generator.subschema_for::<ConnMe>();
-    generator.subschema_for::<InstanceResolution>();
-    generator.subschema_for::<ProjectDestination>();
-    generator.subschema_for::<RemoteControlToken>();
-    generator.subschema_for::<KernelObservation>();
-    generator.subschema_for::<TimeObservation>();
-    generator.subschema_for::<DnsObservation>();
-    generator.subschema_for::<WireGuardHealth>();
-    generator.subschema_for::<BrokerHealth>();
-    generator.subschema_for::<DnsResolutionHealth>();
-    generator.subschema_for::<PrivateRouteHealth>();
 }

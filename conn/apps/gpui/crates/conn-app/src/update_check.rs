@@ -265,6 +265,10 @@ impl RunningBundle {
 /// `on_app_quit` hooks flush state) and then launches the updated bundle at `install_path` via
 /// `/usr/bin/open`.
 #[cfg(target_os = "macos")]
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests stub the relaunch in app::session")
+)]
 pub(crate) fn spawn_relaunch_after_exit(
     install_path: &Path,
     current_pid: u32,
@@ -301,6 +305,10 @@ pub(crate) fn spawn_relaunch_after_exit(
 }
 
 #[cfg(not(target_os = "macos"))]
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests stub the relaunch in app::session")
+)]
 pub(crate) fn spawn_relaunch_after_exit(
     _install_path: &Path,
     _current_pid: u32,

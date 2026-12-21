@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import plan
 import surfaces
 from surfaces import Graphs, everything, select
 
@@ -45,9 +46,9 @@ LAYOUT = {
 PANELS = ["apps/gpui/panels/pull-request", "apps/gpui/panels/api"]
 
 
-def documents(root):
+def documents(root, layout=None):
     out = {}
-    for key, packages in LAYOUT.items():
+    for key, packages in (layout or LAYOUT).items():
         ids = {folder: f"path+file://{root}/{folder}#{name}" for folder, (name, _, _) in packages.items()}
         rows = [{"id": ids[f], "name": n, "source": None, "manifest_path": f"{root}/{f}/Cargo.toml"}
                 for f, (n, _, _) in packages.items()]
@@ -57,6 +58,22 @@ def documents(root):
         out[key] = {"packages": rows, "workspace_members": [ids[f] for f, (_, m, _) in packages.items() if m],
                     "resolve": {"nodes": nodes}}
     return out
+
+
+def orbit_workspace(root, packages):
+    """A plan.py Workspace of `packages` (name -> (folder, [normal dependency names])) under `root`."""
+    rows, nodes = [], []
+    root.mkdir(parents=True)
+    (root / "Cargo.toml").write_text('[workspace]\nresolver = "3"\n')
+    (root / "Cargo.lock").write_text('version = 4\npackage = []\n')
+    for name, (folder, deps) in packages.items():
+        manifest = root / folder / "Cargo.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(f'[package]\nname = "{name}"\n')
+        rows.append({"id": name, "name": name, "version": "0.1.0", "dependencies": [],
+                     "manifest_path": str(manifest), "targets": [{"doctest": False}]})
+        nodes.append({"id": name, "deps": [{"pkg": dep, "dep_kinds": [{"kind": None}]} for dep in deps]})
+    return plan.Workspace(root, {"packages": rows, "workspace_members": list(packages), "resolve": {"nodes": nodes}})
 
 
 class SelectorTests(unittest.TestCase):
@@ -238,6 +255,53 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.full or result.unknown)
         # Only a crate's own top-level PROVENANCE.md is prose; a nested one is still the crate's.
         self.assertTrue(self.select("contracts/gateway-openapi/src/PROVENANCE.md").gateway_api)
+
+    def test_hub_only_contract_edits_build_no_conn_client(self):
+        """contracts/hub-operations is Orbit's alone: no Conn workspace resolves it (check_boundaries.py).
+        An edit there writes the document's derived slots, so it runs the contracts job, the Gateway API
+        contract, the TypeScript check and the static inventory, and Orbit's users of the crate, never GPUI,
+        conn-core, the Conn Server or iOS. The shared crate it splits from still reaches them all."""
+        shared = "contracts/gateway-operations"
+        layout = {key: dict(packages) for key, packages in LAYOUT.items()}
+        for key in ("conn-core", "conn-desktop", "conn-server", "conn-gateway-api"):
+            name, member, deps = layout[key][API]
+            layout[key][API] = (name, member, [*deps, (shared, None)])
+            layout[key][shared] = ("orbit-gateway-operations", False, [])
+        graphs = Graphs(documents(self.root, layout), self.root)
+        workspace = orbit_workspace(self.root / "orbit", {
+            "orbit-gateway-operations": (shared, []),
+            "orbit-hub-operations": ("contracts/hub-operations", ["orbit-gateway-operations"]),
+            "orbit-proto": ("crates/proto", ["orbit-hub-operations"]),
+            "orbit-ext-tasks": ("crates/ext-tasks", ["orbit-hub-operations", "orbit-proto"]),
+            "orbit-gateway": ("crates/gateway", ["orbit-hub-operations", "orbit-ext-tasks", "orbit-proto"]),
+            "orbit-agent": ("crates/agent", ["orbit-proto"]),
+            "orbit-dns": ("crates/dns", []),
+        })
+        for path in ("contracts/hub-operations/src/task.rs", "contracts/hub-operations/src/remote_control_token.rs"):
+            with self.subTest(path):
+                result = select({path}, self.root, graphs)
+                self.assertTrue(result.contracts and result.gateway_api and result.typescript)
+                self.assertTrue(result.gateway_inventory)
+                self.assertFalse(result.gpui or result.core or result.server or result.server_packages
+                                 or result.server_release or result.ios or result.ios_rust)
+                jobs = result.jobs()
+                self.assertEqual(jobs, {"conn-checks", "tooling"})
+                for heavy in ("conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci"):
+                    self.assertNotIn(heavy, jobs)
+                conn = result.conn_jobs()
+                self.assertTrue(conn["conn_contracts"] and conn["conn_gateway_api"] and conn["conn_typescript"])
+                self.assertFalse(result.full or result.unknown)
+                self.assertEqual(result.orbit_paths, {path})
+                orbit = plan.plan(workspace, None, result.orbit_paths)
+                self.assertLessEqual({"orbit-hub-operations", "orbit-proto", "orbit-ext-tasks", "orbit-gateway",
+                                      "orbit-agent"}, set(orbit.packages))
+                self.assertNotIn("orbit-gateway-operations", orbit.packages)
+                self.assertNotIn("orbit-dns", orbit.packages)
+        # The crate Conn shares still reaches conn-orbit, the Desktop, the Server and iOS.
+        result = select({f"{shared}/src/conn_me.rs"}, self.root, graphs)
+        self.assertTrue(result.gpui and result.server and result.ios)
+        self.assertLessEqual({"conn-orbit", "conn-ffi"}, result.core)
+        self.assertLessEqual({"conn-gpui", "conn-ios", "conn-server-checks"}, result.jobs())
 
     def test_a_contract_crate_include_runs_the_contracts_job(self):
         # A test include runs the contracts job only; a library include also reaches the users.

@@ -592,3 +592,92 @@ fn an_adopted_lock_must_be_the_staged_one_and_is_close_on_exec() {
         "released on drop"
     );
 }
+
+#[test]
+fn the_free_probe_is_read_only_and_a_missing_lock_is_free() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let stage = stage_dir(tmp.path());
+    assert!(
+        staging_lock_is_free(&stage).expect("missing dir"),
+        "nothing there is free"
+    );
+    assert!(!stage.exists(), "the probe created nothing");
+    fs::create_dir_all(&stage).expect("dir");
+    mode(&stage, 0o700);
+    assert!(staging_lock_is_free(&stage).expect("missing file"));
+    assert!(
+        !stage.join(STAGING_LOCK_FILE).exists(),
+        "no lock file was created (no `O_CREAT`)"
+    );
+    // A held lock is seen; a symlink in its place is refused, never followed.
+    let held = open_lock(&stage).expect("open");
+    flock(held.as_raw_fd(), libc::LOCK_SH).expect("share");
+    assert!(!staging_lock_is_free(&stage).expect("held"));
+    drop(held);
+    assert!(staging_lock_is_free(&stage).expect("released"));
+    fs::remove_file(stage.join(STAGING_LOCK_FILE)).expect("rm");
+    std::os::unix::fs::symlink(tmp.path().join("elsewhere"), stage.join(STAGING_LOCK_FILE))
+        .expect("symlink");
+    assert!(
+        staging_lock_is_free(&stage).is_err(),
+        "a symlink is refused"
+    );
+    assert!(!tmp.path().join("elsewhere").exists(), "and never followed");
+}
+
+#[test]
+fn the_staged_copy_is_compared_with_its_source_read_only() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let source = dev_source(tmp.path());
+    let stage = stage_dir(tmp.path());
+    assert!(
+        !staged_bundle_matches_source(&source, &stage).expect("nothing staged"),
+        "nothing staged matches nothing"
+    );
+    assert!(!stage.exists(), "and nothing was created");
+    let staged = stage_host_bundle(&source, &stage, &StageCheck::Dev, None).expect("stage");
+    assert!(staged_bundle_matches_source(&source, &stage).expect("fresh"));
+    // Shared with a running host's lock: the check still reads.
+    assert!(staged_bundle_matches_source(&source, &stage).expect("shared"));
+    drop(staged);
+    let before = stage_entries(&stage);
+    // The source moves on: its plist, or its executable.
+    fs::write(source.join("Contents/Info.plist"), b"<plist>newer</plist>").expect("plist");
+    assert!(!staged_bundle_matches_source(&source, &stage).expect("stale plist"));
+    fs::write(source.join("Contents/Info.plist"), b"<plist>dev</plist>").expect("plist");
+    assert!(staged_bundle_matches_source(&source, &stage).expect("back"));
+    let exe = source.join("Contents/MacOS").join(OFFICIAL_HOST_BIN_NAME);
+    fs::write(&exe, b"#!/bin/sh\nexit 1\n").expect("exe");
+    assert!(!staged_bundle_matches_source(&source, &stage).expect("stale exe"));
+    assert_eq!(stage_entries(&stage), before, "nothing staged or pruned");
+    // A replacement under way (`LOCK_EX`) is not settled.
+    let exclusive = open_lock(&stage).expect("open");
+    flock(exclusive.as_raw_fd(), libc::LOCK_EX).expect("exclusive");
+    fs::write(&exe, b"#!/bin/sh\nexit 0\n").expect("exe");
+    assert!(!staged_bundle_matches_source(&source, &stage).expect("exclusive"));
+    drop(exclusive);
+    assert!(staged_bundle_matches_source(&source, &stage).expect("settled"));
+    // A hardlinked staged file is not a match.
+    let staged_exe = stage
+        .join(OFFICIAL_CEF_HOST_APP_NAME)
+        .join("Contents/MacOS")
+        .join(OFFICIAL_HOST_BIN_NAME);
+    fs::hard_link(&staged_exe, tmp.path().join("extra-link")).expect("hardlink");
+    assert!(!staged_bundle_matches_source(&source, &stage).expect("hardlinked"));
+}
+
+#[test]
+fn a_busy_staging_lock_is_contention_and_other_failures_are_not() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let source = dev_source(tmp.path());
+    let stage = stage_dir(tmp.path());
+    let first = stage_host_bundle(&source, &stage, &StageCheck::Dev, None).expect("stage");
+    fs::write(source.join("Contents/Info.plist"), b"<plist>newer</plist>").expect("plist");
+    let err = stage_host_bundle(&source, &stage, &StageCheck::Dev, None).expect_err("busy");
+    assert!(is_contention(&err), "{err}");
+    drop(first);
+    assert!(!is_contention(&WebError::Runtime("other".into())));
+    assert!(!is_contention(&WebError::Integrity(
+        "staging lock busy: x".into()
+    )));
+}

@@ -1,6 +1,6 @@
 # Provenance
 
-`orbit-gateway-operations` is written here. It copies no other crate's code.
+`orbit-gateway-operations` is written here. It copies no other crate's code. The Hub's own operations and the Node observations moved to `orbit-hub-operations` (see its `PROVENANCE.md`), which builds on this crate's primitives.
 
 - Contract source: `docs/openapi.json` at `e8b28986` (sha256 `5b43ef58…`), which holds the migrated operations, their answers and the published descriptions. The shared fixture `contracts/conn-session.json` holds the answers.
 - Producers checked against this definition, at the same revision:
@@ -17,10 +17,6 @@
   - `crates/gateway-core/src/access.rs` `scope`: `instances/{instance}/...` is admitted by a grant to the Instance's node (`Access::ServingNodeGrant`); `conn/me` is `Scope::Collection`, Gateway authority or a grant to any node (`Access::AnyNodeGrant`).
   - `crates/ext-conn/src/profiles.rs` `caller_view` and `summary`: `{"data": {"name", "profile"}}`, `profile` an object with `id`, `name`, `settings_version` and `updated_at`, or `null` before the node binds. The shared fixture `contracts/conn-me.json` holds both answers. `PUT /conn/me/profile` answers the same body; its document slot stays hand-written.
   - `crates/gateway/src/api/extensions.rs` `RequireEnabledExtension`: `409 extension.disabled` while the `conn` extension is off.
-- `KernelObservation` is the Linux kernel observation in `orbit_proto::state::NodeState`. The Gateway uses it in `Node`, `node.updated` and `NodeMaintenanceReceipt`. The exporter derives only this shared component for those records.
-- `TimeObservation` and `DnsObservation` are the read-only Linux time synchronization and public DNS upstream observations in `orbit_proto::state::NodeState`. The Gateway uses them in `Node` (including `doctor`) and `node.updated`, and `ext-upcloud` reads them to validate explicit `udp_returns` coverage.
-- `WireGuardHealth` and `BrokerHealth` (with `WireGuardPeerHealth`, `HealthStatus`, `HealthReason`, `WireGuardInterfaceState` and `BrokerConnectionState`) are the Hub's reading of the agent's `wireguard` and `broker` observations in `orbit_proto::state::NodeState`. The Gateway writes them in `Node` (including `doctor`) and `node.updated`. `HealthStatus` and `HealthReason` are the shared freshness and `unknown` vocabulary for every observed Node health signal.
-- `DnsResolutionHealth` (with `DnsProbeHealth`, `DnsResolverSource` and `DnsProbeOutcome`) and `PrivateRouteHealth` are the Hub's reading of the agent's `dns_resolution` probes in `orbit_proto::state::NodeState`, and of the private probe's `gateway.orbit` answer against the private zone's answer (`crates/gateway-core/src/vpn_zone.rs` `gateway_answer`). The Gateway writes them in `Node` (including `doctor`) and `node.updated`, with the same `HealthStatus` and `HealthReason` vocabulary.
 - Not documented: `500 internal`, which any database failure answers (`impl From<laravel::Error> for ApiError`). The document documents a 500 only where the code is stable.
 
 ## Dependencies

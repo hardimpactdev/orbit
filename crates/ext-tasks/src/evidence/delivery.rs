@@ -12,7 +12,7 @@
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{Host, HostResult};
-use orbit_gateway_operations::task::{
+use orbit_hub_operations::task::{
     DeliveryStage, DeliveryStageState as State, DeliveryStages, TaskDeliveryRevision,
 };
 

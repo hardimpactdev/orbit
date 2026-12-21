@@ -1,0 +1,33 @@
+[package]
+name = "orbit-hub-operations"
+description = "The Hub's own Orbit Gateway HTTP operations and Node observation wire types, defined once on orbit-gateway-operations' primitives."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+# Definitions and wire types the Hub and its agents read, and no Conn client: Conn depends on
+# `orbit-gateway-operations` only, so an edit here builds no Conn crate. The OpenAPI document comes
+# from `orbit-gateway-openapi`, which only the exporter builds.
+[dependencies]
+orbit-gateway-operations = { path = "../gateway-operations" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The wire types' JSON Schemas, for the exporter only. Pinned exactly, like
+# `orbit-gateway-operations`: its output is the published document's bytes.
+schemars = { version = "=1.0.4", optional = true, default-features = false, features = ["derive", "std"] }
+
+[features]
+schema = ["dep:schemars", "orbit-gateway-operations/schema"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

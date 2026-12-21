@@ -364,6 +364,9 @@ pub(crate) struct ConnApp {
     last_deactivated_at: Option<std::time::Instant>,
     /// Debounced persistence of `session_state.json`.
     session_saves: session::SessionSaves,
+    /// How quitting leaves the browser host: shut down on an explicit quit (the default), left
+    /// running for the next Commander on an update restart or a completed handover.
+    host_quit_mode: crate::runtime_warmup::HostQuitMode,
     /// Saved `selected_thread_id` waiting to be restored once the live shell synchronizes.
     pending_restore_thread_id: Option<String>,
     /// Saved right-panel open/tab state waiting to be applied if `thread-panels.json` has no entry
@@ -1183,6 +1186,7 @@ impl ConnApp {
             _window_bounds_sub: window_bounds_sub,
             last_deactivated_at: None,
             session_saves,
+            host_quit_mode: crate::runtime_warmup::HostQuitMode::Shutdown,
             pending_restore_thread_id,
             pending_restore_right_panel,
             user_selected_thread: false,
@@ -1295,9 +1299,10 @@ impl ConnApp {
             app.cancel_handover_on_quit();
             app.preview_host.close_all();
             crate::panels::annotator_surfaces::shutdown();
-            // After the pages: a start still under way is cancelled and its child reaped, and a
-            // running host is asked to exit and reaped, so no host outlives Commander.
-            crate::runtime_warmup::shutdown();
+            // After the pages. An explicit quit cancels a start under way (its child reaped) and
+            // asks a running host to exit, so no host outlives Commander; an update restart or a
+            // completed handover detaches instead, so the next Commander reattaches to it.
+            app.host_quit_mode.apply();
             app.quit_saves(cx)
         })
         .detach();

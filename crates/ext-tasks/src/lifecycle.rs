@@ -342,15 +342,15 @@ pub(crate) async fn serves_web(host: &dyn Host, project: i64) -> HostResult<bool
 
 /// Queues the start of top-level task `task` as it enters `todo`, in the caller's transaction, so no one has to press
 /// `task:start`. A move no wait fixes is refused: an interactive task with neither a macOS runner nor a web-serving
-/// Project, or a runner on an unknown or non-macOS node or in a Project without a `default_branch`. An offline runner
-/// node is no refusal here. The start begins once the transaction commits, as a resumed start: full slots, a full Linux
+/// Project, or a runner on an unknown or non-macOS node or in a Project without a `default_branch`. Only an undeclared
+/// Project can enter todo with an offline runner. The start begins once the transaction commits, as a resumed start: full slots, a full Linux
 /// fleet or a refreshing default make it wait, and any other failure flags `start_failed`.
 pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
     let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
         .await
         .map_err(crate::database_error)?
         .into();
-    check_startable(&*host, task).await?;
+    admit_start(&*host, task, StartAdmission::Todo).await?;
     // Only an approved brief version enters the start queue; a later edit makes a version the start does not run.
     brief_review::require(task.id).await?;
     queue_start(task.id).await?;
@@ -375,12 +375,30 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
     .map_err(crate::database_error)
 }
 
-/// Refuses a task no wait can start (see [`enter_todo`]); an offline runner node is no refusal.
-async fn check_startable(host: &dyn Host, task: &Row) -> HostResult<()> {
-    if let Target::Mac(runner) = target(host, task).await? {
+pub(crate) enum StartAdmission {
+    Todo,
+    Start,
+    Recovery,
+}
+
+/// Undeclared Projects may queue an offline Mac. Recovery keeps existing queued work retryable.
+pub(crate) async fn admit_start(
+    host: &dyn Host,
+    task: &Row,
+    admission: StartAdmission,
+) -> HostResult<()> {
+    let project = runner::project(task.project_id).await?;
+    if let Target::Mac(runner) = project_target(host, task, &project).await? {
+        let may_wait = match admission {
+            StartAdmission::Todo => project.execution.is_none(),
+            StartAdmission::Start => false,
+            StartAdmission::Recovery => true,
+        };
         match runner::admit(host, &runner, task.project_id).await {
-            Err(refusal) if refusal.code == runner::NODE_UNAVAILABLE => {}
-            admitted => admitted?,
+            Err(refusal) if may_wait && refusal.code == runner::NODE_UNAVAILABLE => {}
+            admitted => {
+                admitted?;
+            }
         }
     }
     Ok(())
@@ -439,7 +457,7 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
             if !brief_review::state(task).await?.approved() {
                 continue;
             }
-            match check_startable(host, &row).await {
+            match admit_start(host, &row, StartAdmission::Recovery).await {
                 Ok(()) => queue_start(task).await?,
                 Err(refusal) if refusal.status < 500 => {
                     if let Some(binding) = store::task_instance(task).await? {
@@ -464,8 +482,16 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
 
 /// The task's target before it has an Instance.
 pub(crate) async fn target(host: &dyn Host, task: &Row) -> HostResult<Target> {
+    project_target(host, task, &runner::project(task.project_id).await?).await
+}
+
+async fn project_target(
+    host: &dyn Host,
+    task: &Row,
+    project: &runner::Project,
+) -> HostResult<Target> {
     let interactive = task.mode.is_interactive();
-    if let Some(runner) = runner::effective(task).await? {
+    if let Some(runner) = project.resolve(task.runner.as_ref())? {
         return Ok(Target::Mac(runner));
     }
     if interactive && !serves_web(host, task.project_id).await? {
@@ -496,10 +522,8 @@ pub(crate) async fn start(
         start.policy(&crate::roles::required_models(id, task.project_id).await?)?;
     }
     // A task that already has its Instance no longer needs its runner node to take a new one.
-    if instance.is_none()
-        && let Target::Mac(runner) = target(&*host, &task).await?
-    {
-        runner::admit(&*host, &runner, task.project_id).await?;
+    if instance.is_none() {
+        admit_start(&*host, &task, StartAdmission::Start).await?;
     }
     // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows, and
     // starts with its own policy, not one a failed automatic attempt kept.
@@ -991,7 +1015,7 @@ async fn start_retry(
     Ok(match target {
         Target::Mac(runner) => {
             let transient = match runner::admit(host, &runner, task.project_id).await {
-                Ok(()) => error.code == runner::NODE_UNAVAILABLE || error.status >= 500,
+                Ok(_) => error.code == runner::NODE_UNAVAILABLE || error.status >= 500,
                 Err(refusal) => refusal.code == runner::NODE_UNAVAILABLE,
             };
             transient.then_some(StartRetry {
@@ -1130,22 +1154,11 @@ async fn provision(
         Owner::Claimed(attempt) => Some(attempt.clone()),
         Owner::Unclaimed | Owner::Released => None,
     };
-    let (task, binding, target, attempt) = tasks::transaction(async {
+    let (task, binding, target, attempt, freed) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id)).await?;
-        // A task that already has its Instance keeps it, whatever its runner configuration says now.
-        let target = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
-            target(&**host, &task).await?
-        } else {
-            match runner::effective(&task).await? {
-                Some(runner) => Target::Mac(runner),
-                None => Target::Linux {
-                    interactive: task.mode.is_interactive(),
-                },
-            }
-        };
-        let (binding, attempt) = if let Some(binding) = binding {
+        let (mut binding, attempt) = if let Some(binding) = binding {
             // The attempt claimed the reservation before it began; a newer one may have taken it since.
             let attempt = match claimed {
                 Some(attempt) if store::fence(id, &attempt).await? => attempt,
@@ -1154,6 +1167,9 @@ async fn provision(
             };
             (binding, attempt)
         } else {
+            if claimed.is_some() {
+                return Err(superseded());
+            }
             let name = instance_name(id);
             store::reserve_instance(id, &name).await?;
             // A reservation made now is new: no earlier attempt's owner can match it.
@@ -1170,12 +1186,60 @@ async fn provision(
             };
             (binding, attempt)
         };
-        if requested && binding.instance_id.is_none() {
+        // A task that already has its Instance keeps it, whatever its runner configuration says now.
+        let target = if binding.instance_id.is_none() {
+            target(&**host, &task).await
+        } else {
+            Ok(
+                match crate::workflow::store::provisioned_runner(task.id).await? {
+                    Some(runner) => Target::Mac(runner),
+                    None => Target::Linux {
+                        interactive: task.mode.is_interactive(),
+                    },
+                },
+            )
+        };
+        // A terminal refusal invalidates even a dependency wait that never chose a host.
+        // A valid new target only needs to give back a Mac placement it no longer uses.
+        let obsolete = match &target {
+            Err(error) => error.status < 500,
+            Ok(target) => binding
+                .host
+                .as_deref()
+                .is_some_and(|node| target.runner().is_none_or(|runner| runner.node != node)),
+        };
+        let mut freed = None;
+        if binding.instance_id.is_none() && obsolete {
+            // Under the attempt fence, only an unused name can be released or moved.
+            if host
+                .instance_named(task.project_id, &binding.name)
+                .await?
+                .is_some()
+            {
+                return Err(reserved_mismatch(&binding.name));
+            }
+            freed = binding.host.take();
+            if target.is_err() {
+                store::release_reservation(id).await?;
+            } else {
+                store::clear_vm_placement(id).await?;
+                binding.slot_held = false;
+                binding.waiting = None;
+            }
+            tasks::publish(tasks::UPDATED, id).await?;
+        } else if let Err(error) = target {
+            return Err(error);
+        }
+        if requested && binding.instance_id.is_none() && target.is_ok() {
             store::request_start(id, Utc::now()).await?;
         }
-        Ok((task, binding, target, attempt))
+        Ok((task, binding, target, attempt, freed))
     })
     .await?;
+    if let Some(node) = freed {
+        queue::wake(host, &node).await;
+    }
+    let target = target.inspect_err(|_| *owner = Owner::Released)?;
     let project = task.project_id;
     *owner = Owner::Claimed(attempt.clone());
     let runner = target.runner().cloned();
@@ -1238,13 +1302,20 @@ async fn provision(
         )
         .await;
     }
-    let name = binding.name;
-    // A macOS runner holds one of its host's VM slots from here until its VM is gone, or waits in the host's queue.
-    if let Some(runner) = &runner
-        && let Some(waiting) = admit_slot(&**host, id, &attempt, &runner.node, &start).await?
-    {
-        return Ok(Provisioned::Waiting(waiting));
+    if let Some(runner) = &runner {
+        match admit_slot(&**host, &task, &binding, &attempt, runner, &start).await? {
+            SlotAdmission::Admitted => {}
+            SlotAdmission::Waiting(waiting) => return Ok(Provisioned::Waiting(waiting)),
+            SlotAdmission::Released(refusal) => {
+                *owner = Owner::Released;
+                if let Some(node) = &binding.host {
+                    queue::wake(host, node).await;
+                }
+                return Err(refusal);
+            }
+        }
     }
+    let name = binding.name;
     // Preserve strict FIFO order when other Linux task starts are already queued: a requested or
     // resumed start (such as one a task entering `todo` queued) enqueues behind existing waiters
     // and wakes the single drain worker immediately. The drain pass tries older
@@ -2007,23 +2078,46 @@ pub(crate) async fn preview(
     }))
 }
 
-/// Takes a slot of the macOS host for the start, or queues it in FIFO order and answers its wait.
+enum SlotAdmission {
+    Admitted,
+    Waiting(WaitingView),
+    /// Return the refusal after committing the release of the unused reservation.
+    Released(Refusal),
+}
+
+/// Recheck the runner in the slot transaction. A dependency or queue wait may have
+/// outlived the node, and only a valid host can admit a VM or queue it for capacity.
 async fn admit_slot(
     host: &dyn Host,
-    id: i64,
+    task: &Row,
+    binding: &store::TaskInstance,
     attempt: &store::Attempt,
-    node: &str,
+    runner: &runner::Runner,
     start: &Start,
-) -> HostResult<Option<WaitingView>> {
+) -> HostResult<SlotAdmission> {
+    let id = task.id;
+    let node = &runner.node;
     let stored = start.stored_text();
     fenced(id, attempt, async {
-        let cap = host
-            .node(node)
-            .await?
-            .map_or(0, |facts| facts.max_concurrent_vms);
+        let cap = match runner::admit(host, runner, task.project_id).await {
+            Ok(cap) => cap,
+            Err(refusal) if refusal.status < 500 || refusal.code == runner::NODE_UNAVAILABLE => {
+                if host
+                    .instance_named(task.project_id, &binding.name)
+                    .await?
+                    .is_some()
+                {
+                    return Err(refusal);
+                }
+                store::release_reservation(id).await?;
+                tasks::publish(tasks::UPDATED, id).await?;
+                return Ok(SlotAdmission::Released(refusal));
+            }
+            Err(error) => return Err(error),
+        };
         let now = Utc::now();
         match store::admit(id, node, cap, now).await? {
-            Admission::Slot => Ok(None),
+            Admission::Slot => Ok(SlotAdmission::Admitted),
             Admission::Queued { position } => {
                 let message = vm_limit_message(node, cap, position);
                 store::wait(
@@ -2035,7 +2129,7 @@ async fn admit_slot(
                 )
                 .await?;
                 tasks::publish(tasks::UPDATED, id).await?;
-                Ok(Some(WaitingView {
+                Ok(SlotAdmission::Waiting(WaitingView {
                     code: INSTANCE_VM_LIMIT_REACHED,
                     message,
                 }))

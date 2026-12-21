@@ -37,10 +37,7 @@ fn both_are_published_operations() {
             "conn-environment-session",
             "operation-show",
             "instance-wake",
-            "conn-me",
-            "instance-resolve",
-            "project-destination-resolve",
-            "remote-control-token"
+            "conn-me"
         ]
     );
     assert_eq!(

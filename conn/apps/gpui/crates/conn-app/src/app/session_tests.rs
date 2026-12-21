@@ -1054,3 +1054,99 @@ fn a_handover_to_a_thread_not_listed_yet_still_replaces_the_live_draft(cx: &mut 
     go_take_over(cx, window, &app, &go);
     assert_eq!(draft_text(cx, &app), "final draft");
 }
+
+/// An update restart leaves the browser host running for the updated Commander; every other
+/// quit shuts it down.
+#[gpui_kit::test]
+fn host_quit_mode_is_shutdown_by_default_and_detach_for_an_update_restart(cx: &mut TestAppContext) {
+    use crate::runtime_warmup::HostQuitMode;
+    let session_dir = tempfile::tempdir().expect("tempdir");
+    let (window, app) = mount_with_session(
+        cx,
+        SessionState::default(),
+        Some(session_dir.path().join("session_state.json")),
+    );
+    cx.update(|cx| {
+        assert_eq!(
+            app.read(cx).host_quit_mode(),
+            HostQuitMode::Shutdown,
+            "an explicit quit (Cmd+Q, the Quit menu, the last window) shuts the host down"
+        );
+        app.update(cx, |app, cx| {
+            app.set_available_update_for_test(
+                Some(AvailableUpdate {
+                    install_path: PathBuf::from("/Applications/Commander.app"),
+                    new_commit: "c".repeat(40),
+                    new_short_version: None,
+                    new_bundle_version: None,
+                }),
+                cx,
+            );
+        });
+    });
+    super::session::RELAUNCH_SUCCEEDS.with(|ok| ok.set(true));
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.restart_for_update(window, cx));
+    })
+    .expect("window");
+    cx.update(|cx| {
+        assert_eq!(
+            app.read(cx).host_quit_mode(),
+            HostQuitMode::Detach,
+            "the updated Commander reattaches to the host"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn host_quit_mode_returns_to_shutdown_when_the_update_relaunch_fails(cx: &mut TestAppContext) {
+    use crate::runtime_warmup::HostQuitMode;
+    let session_dir = tempfile::tempdir().expect("tempdir");
+    let (window, app) = mount_with_session(
+        cx,
+        SessionState::default(),
+        Some(session_dir.path().join("session_state.json")),
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_available_update_for_test(
+                Some(AvailableUpdate {
+                    install_path: PathBuf::from("/Applications/Commander.app"),
+                    new_commit: "d".repeat(40),
+                    new_short_version: None,
+                    new_bundle_version: None,
+                }),
+                cx,
+            );
+        });
+    });
+    super::session::RELAUNCH_SUCCEEDS.with(|ok| ok.set(false));
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.restart_for_update(window, cx));
+    })
+    .expect("window");
+    super::session::RELAUNCH_SUCCEEDS.with(|ok| ok.set(true));
+    cx.update(|cx| {
+        assert_eq!(
+            app.read(cx).host_quit_mode(),
+            HostQuitMode::Shutdown,
+            "no relaunch: a later quit is an explicit one"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn host_quit_mode_follows_how_a_handover_ends(cx: &mut TestAppContext) {
+    use crate::runtime_warmup::HostQuitMode;
+    let (_window, app) = mount_with_session(cx, SessionState::default(), None);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            // A completed handover: the new copy reattaches.
+            app.quit_with_host(HostQuitMode::Detach, cx);
+            assert_eq!(app.host_quit_mode(), HostQuitMode::Detach);
+            // A cancelled or refused one: this copy quits explicitly.
+            app.quit_with_host(HostQuitMode::Shutdown, cx);
+            assert_eq!(app.host_quit_mode(), HostQuitMode::Shutdown);
+        });
+    });
+}

@@ -18,6 +18,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::time::{Duration, Instant};
 
 /// `POSIX_SPAWN_SETSID` from `<spawn.h>` (not in `libc`).
 const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
@@ -115,23 +116,31 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 
 /// One more descriptor the child inherits, announced to it as `<flag> <number>`.
 #[derive(Debug)]
-pub(crate) struct InheritFd<'a> {
+pub struct InheritFd<'a> {
     /// The descriptor.
-    pub(crate) fd: BorrowedFd<'a>,
+    pub fd: BorrowedFd<'a>,
     /// The argument naming it.
-    pub(crate) flag: &'a str,
+    pub flag: &'a str,
 }
 
 /// A spawned child and its output pipes.
 #[derive(Debug)]
-pub(crate) struct Spawned {
-    pub(crate) child: SpawnedChild,
-    pub(crate) stdout: File,
-    pub(crate) stderr: File,
+pub struct Spawned {
+    /// The child, which this process reaps.
+    pub child: SpawnedChild,
+    /// The read end of the child's `stdout` pipe (close-on-exec).
+    pub stdout: File,
+    /// The read end of the child's `stderr` pipe (close-on-exec).
+    pub stderr: File,
 }
 
 /// Spawns `exe` with `args` detached (see the module docs).
-pub(crate) fn spawn_detached(
+///
+/// # Errors
+///
+/// An argument or path holding a NUL byte, or the error of the pipe, `posix_spawn` setup or
+/// `posix_spawn` itself; nothing is left open or running then.
+pub fn spawn_detached(
     exe: &Path,
     args: &[OsString],
     inherit: Option<InheritFd<'_>>,
@@ -257,16 +266,18 @@ pub(crate) fn spawn_detached(
     })
 }
 
-/// A child process this process spawned and reaps.
+/// A child process this process spawned and reaps. Dropping it neither waits nor kills: hand a
+/// child that may still run to [`SpawnedChild::reap_eventually`] instead.
 #[derive(Debug)]
-pub(crate) struct SpawnedChild {
+pub struct SpawnedChild {
     pid: libc::pid_t,
     status: Option<ExitStatus>,
 }
 
 impl SpawnedChild {
     /// The process id.
-    pub(crate) fn id(&self) -> u32 {
+    #[must_use]
+    pub fn id(&self) -> u32 {
         self.pid.unsigned_abs()
     }
 
@@ -294,14 +305,58 @@ impl SpawnedChild {
     }
 
     /// The exit status if the child has exited (and is reaped now), else `None`.
-    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    ///
+    /// # Errors
+    ///
+    /// The error from `waitpid`.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.wait_with(libc::WNOHANG)
     }
 
     /// Waits for the child to exit and reaps it.
-    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
+    ///
+    /// # Errors
+    ///
+    /// The error from `waitpid`.
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.wait_with(0)?
             .ok_or_else(|| io::Error::other("waitpid returned without a status"))
+    }
+
+    /// Waits at most `timeout` for the child to exit on its own and reaps it; `None` when it
+    /// still runs then. It polls with `WNOHANG`, so it never blocks past the timeout.
+    ///
+    /// # Errors
+    ///
+    /// The error from `waitpid`.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        let mut pause = Duration::from_millis(1);
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(Some(status));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(20));
+        }
+    }
+
+    /// Gives the child `grace` to exit on its own ([`SpawnedChild::wait_timeout`]), then sends
+    /// `SIGKILL` and reaps it. Returns its exit status, and whether it had to be killed.
+    ///
+    /// # Errors
+    ///
+    /// The error from `waitpid` or `kill`.
+    pub fn wait_or_kill(&mut self, grace: Duration) -> io::Result<(ExitStatus, Exit)> {
+        if let Some(status) = self.wait_timeout(grace)? {
+            return Ok((status, Exit::Natural));
+        }
+        self.kill()?;
+        Ok((self.wait()?, Exit::Killed))
     }
 
     /// Hands the child to a thread of its own that waits for it to exit and reaps it, so a
@@ -310,24 +365,74 @@ impl SpawnedChild {
     ///
     /// # Errors
     ///
-    /// The error from starting the thread; the child is then left unreaped.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the host launcher hands over replaced hosts with it in the next step (3b-ii)"
+    /// When the thread cannot start, the error and the child itself, still unreaped and owned
+    /// by the caller (see [`SpawnedChild::reap_eventually`]).
+    pub fn reap_in_background(
+        self,
+    ) -> Result<std::thread::JoinHandle<io::Result<ExitStatus>>, (io::Error, Self)> {
+        Self::reap_in_background_with(self, |name, child| {
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+            let theirs = std::sync::Arc::clone(&slot);
+            match std::thread::Builder::new().name(name).spawn(move || {
+                let child = theirs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                child.map_or_else(
+                    || Err(io::Error::other("the child was taken back")),
+                    |mut child| child.wait(),
+                )
+            }) {
+                Ok(handle) => Ok(handle),
+                // The closure never ran: the child is still in the slot.
+                Err(err) => {
+                    let child = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    match child {
+                        Some(child) => Err((err, child)),
+                        None => Err((err, Self::reaped_placeholder())),
+                    }
+                }
+            }
+        })
+    }
+
+    /// [`SpawnedChild::reap_in_background`] with the thread start injected (tests make it fail).
+    fn reap_in_background_with(
+        self,
+        start: impl FnOnce(
+            String,
+            Self,
         )
-    )]
-    pub(crate) fn reap_in_background(
-        mut self,
-    ) -> io::Result<std::thread::JoinHandle<io::Result<ExitStatus>>> {
-        std::thread::Builder::new()
-            .name(format!("conn-web-reap-{}", self.pid))
-            .spawn(move || self.wait())
+            -> Result<std::thread::JoinHandle<io::Result<ExitStatus>>, (io::Error, Self)>,
+    ) -> Result<std::thread::JoinHandle<io::Result<ExitStatus>>, (io::Error, Self)> {
+        let name = format!("conn-web-reap-{}", self.pid);
+        start(name, self)
+    }
+
+    /// A child that is already reaped, standing in where none is left to hand back.
+    fn reaped_placeholder() -> Self {
+        Self {
+            pid: 0,
+            status: Some(ExitStatus::from_raw(0)),
+        }
+    }
+
+    /// Reaps the child in the background, or, when no thread can start, keeps it in a
+    /// process-wide list that every later call reaps with `WNOHANG` first, so the child is never
+    /// lost unreaped nor waited for here.
+    pub fn reap_eventually(self) {
+        reap_eventually_with(self, Self::reap_in_background);
     }
 
     /// Sends `SIGKILL`, unless the child is already reaped (its pid may be reused).
-    pub(crate) fn kill(&mut self) -> io::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// The error from `kill`.
+    pub fn kill(&mut self) -> io::Result<()> {
         if self.status.is_some() {
             return Ok(());
         }
@@ -337,6 +442,51 @@ impl SpawnedChild {
         }
         Ok(())
     }
+}
+
+/// How a child ended under [`SpawnedChild::wait_or_kill`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// It exited on its own within the grace.
+    Natural,
+    /// It was still running and got `SIGKILL`.
+    Killed,
+}
+
+/// Children whose reaper thread could not start, reaped with `WNOHANG` at every later
+/// [`SpawnedChild::reap_eventually`].
+static UNREAPED: std::sync::Mutex<Vec<SpawnedChild>> = std::sync::Mutex::new(Vec::new());
+
+fn reap_eventually_with(
+    child: SpawnedChild,
+    start: impl FnOnce(
+        SpawnedChild,
+    ) -> Result<
+        std::thread::JoinHandle<io::Result<ExitStatus>>,
+        (io::Error, SpawnedChild),
+    >,
+) {
+    let mut unreaped = UNREAPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    unreaped.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+    if child.status.is_some() {
+        return;
+    }
+    if let Err((_, child)) = start(child)
+        && child.status.is_none()
+    {
+        unreaped.push(child);
+    }
+}
+
+/// How many children still wait in the fallback list, for tests.
+#[cfg(test)]
+pub(crate) fn unreaped_count() -> usize {
+    UNREAPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
 }
 
 /// The session id of process `pid`, if it exists.
@@ -384,7 +534,6 @@ pub(crate) fn raw_fd_flags(fd: libc::c_int) -> libc::c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     /// Whether `pid` names any process, a zombie included.
     fn exists(pid: u32) -> bool {
@@ -408,6 +557,7 @@ mod tests {
         let pid = quick.id();
         let status = quick
             .reap_in_background()
+            .map_err(|(err, _)| err)
             .expect("reaper")
             .join()
             .expect("reaper thread")
@@ -418,9 +568,63 @@ mod tests {
         // One that outlives its handle: nobody joins the reaper, which still reaps it.
         let slow = sh("sleep 0.2");
         let pid = slow.id();
-        drop(slow.reap_in_background().expect("reaper"));
+        drop(
+            slow.reap_in_background()
+                .map_err(|(err, _)| err)
+                .expect("reaper"),
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while exists(pid) {
+            assert!(Instant::now() < deadline, "{pid} was never reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn wait_timeout_is_bounded_and_wait_or_kill_kills_a_child_that_stays() {
+        let mut quick = sh("exit 5");
+        let status = quick
+            .wait_timeout(Duration::from_secs(10))
+            .expect("wait")
+            .expect("it exited");
+        assert_eq!(status.code(), Some(5), "its own status");
+
+        let mut slow = sh("sleep 30");
+        let started = Instant::now();
+        assert!(
+            slow.wait_timeout(Duration::from_millis(100))
+                .expect("wait")
+                .is_none(),
+            "still running"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded");
+        let pid = slow.id();
+        let (status, how) = slow.wait_or_kill(Duration::from_millis(50)).expect("kill");
+        assert_eq!(how, Exit::Killed, "it had to be killed");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "by SIGKILL");
+        assert!(!exists(pid), "and reaped");
+    }
+
+    #[test]
+    fn a_reaper_that_cannot_start_keeps_the_child_and_a_later_call_reaps_it() {
+        let child = sh("exit 4");
+        let pid = child.id();
+        let failed =
+            child.reap_in_background_with(|_, child| Err((io::Error::other("no threads"), child)));
+        let (_, child) = failed.expect_err("the thread start failed");
+        assert_eq!(child.id(), pid, "the same child comes back, still owned");
+        // The fallback keeps it rather than dropping it unreaped.
+        reap_eventually_with(child, |child| Err((io::Error::other("no threads"), child)));
+        assert!(unreaped_count() >= 1, "kept for later");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // Any later call reaps what has exited.
+            reap_eventually_with(SpawnedChild::reaped_placeholder(), |child| {
+                Err((io::Error::other("unused"), child))
+            });
+            if !exists(pid) {
+                break;
+            }
             assert!(Instant::now() < deadline, "{pid} was never reaped");
             std::thread::sleep(Duration::from_millis(20));
         }

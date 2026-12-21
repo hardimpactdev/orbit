@@ -13,7 +13,9 @@ It reads `cargo metadata --locked` for each workspace, so a stale lockfile fails
    carries the schema tooling;
 5. any workspace crate that takes a non-dev (`[dependencies]` or `[build-dependencies]`) dependency
    on a shipped Orbit binary crate (`orbit-gateway`, `orbit-agent`, `orbit-dns`): binaries stay
-   decoupled so release-selection graphs stay narrow, and shared code lives in a library crate.
+   decoupled so release-selection graphs stay narrow, and shared code lives in a library crate;
+6. a Conn workspace that resolves an Orbit-only contract crate (`orbit-hub-operations`), even
+   through another crate: a Hub-only contract change then builds and tests no Conn crate.
 
 Usage: python3 contracts/check_boundaries.py [--offline] [--root DIR]
 Exit status 0 when the boundary holds, 1 with one line per violation otherwise.
@@ -43,7 +45,9 @@ RETIRED_SOURCES = {
 # Contract crates only the contracts workspace builds: the exporter that writes docs/openapi.json.
 EXPORT_ONLY = {"orbit-gateway-openapi"}
 # Contract features only the exporter enables: product graphs resolve these crates without them.
-EXPORT_FEATURES = {"orbit-gateway-operations": {"schema"}}
+EXPORT_FEATURES = {"orbit-gateway-operations": {"schema"}, "orbit-hub-operations": {"schema"}}
+# Contract crates only Orbit and the contracts workspace resolve: no Conn workspace may reach them.
+ORBIT_ONLY = {"orbit-hub-operations"}
 # Independent Orbit release binaries: no workspace crate may depend on them in normal or build deps.
 SHIPPED_BINARIES = {"orbit-gateway", "orbit-agent", "orbit-dns"}
 
@@ -100,6 +104,11 @@ def violations(root: Path, manifest: str, data: dict) -> list[str]:
                     f"{where}: non-dev dependency on shipped binary crate `{dependency['name']}` is forbidden; "
                     f"extract shared code into a library crate"
                 )
+    if project_of(root, root / manifest) == "conn":
+        for package in data["packages"]:
+            if package["name"] in ORBIT_ONLY:
+                found.append(f"{manifest}: resolves {package['name']}, which is Orbit's only; Conn shares "
+                             f"orbit-gateway-operations")
     if project_of(root, root / manifest) != "contracts":
         # Resolved features, so one enabled through another path dependency is refused too.
         names = {package.get("id"): package["name"] for package in data["packages"]}

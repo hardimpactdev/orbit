@@ -1,0 +1,88 @@
+---
+title: "node:self-enroll"
+sidebarTitle: "node:self-enroll"
+openapi: "/openapi.json POST /api/v1/nodes/whoami/enroll"
+description: "Adopt orbit-agent on the calling Linux or macOS WireGuard peer in place, without deleting the node."
+---
+
+Call this from the node itself. Orbit identifies the caller by its WireGuard address, issues a one-time NATS nkey seed, and marks the existing node record as running Technician (`orbit-agent`). Use this to adopt Technician on an agentless Linux node the Gateway cannot reach over SSH. Do not delete the node and re-add it: that would drop its WireGuard peer, access grants, Conn environments, held sessions, and exporters.
+
+Fresh Linux machines that the Gateway can bootstrap over SSH still use [`node:add`](/api/node/add). The Gateway's own serving host can adopt Technician either here or with [`node:add`](/api/node/add). iPhone and iPad peers (`platform: ipados`) stay operator devices.
+
+```bash
+curl -sS -X POST "https://gateway.orbit/api/v1/nodes/whoami/enroll"
+```
+
+The request must originate at the node's WireGuard address. The answer holds `credentials.nats_seed` once.
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity (`Scope::Peer`). A node access grant is not required. HTTP only: the answer carries a secret, so this is not an MCP tool.
+- **Idempotency**: Starts no Operation. A node whose `nats_key` is empty, or whose agent has never checked in, may call this again to recover a seed lost during setup. After the agent has connected, a new key needs `{"reenroll": true}` from a caller with Gateway authority (`409` `node.already_enrolled` otherwise; `403` `node_access.required` without Gateway authority).
+- **Platform**: `linux` and `macos` are admitted. Any other platform, including `ipados`, returns `422` (`validation.failed`).
+- **What stays on the node record**: name, `host`, `wireguard_ip`, WireGuard public key, `lan_ip`, roles, `node_access` grants, `conn_node_environments` (including `is_primary_agent`), held sessions, and `metrics_exporters`. Orbit does not SSH, does not run `node.setup`, and does not change WireGuard or VPN peers.
+- **What changes**: `agent` becomes `true`, a fresh public `nats_key` is stored, `seal_key` is cleared so the next presence put binds the running agent's seal, and the core `orbit-agent` Tool row is inserted if missing.
+- **After you install the seed**: start `orbit-agent` with `ORBIT_NODE`, `ORBIT_NATS_URL`, `ORBIT_SUBJECT_PREFIX`, and `ORBIT_NATS_CREDENTIALS` pointing at the seed file (root, mode `0600`). The first presence put marks the node online. Host Conn session issue (`conn.host_session_issue`) then works for clients that hold a grant to this node.
+
+## Adopt Technician on an existing agentless Linux node
+
+On the node, as root, once the Linux `orbit-agent` binary matching the fleet's promoted release is at `/opt/orbit-agent/current/bin/orbit-agent`. The enroll request must originate at this node's WireGuard address (not from the Gateway).
+
+```bash
+umask 077
+install -d -m 0755 /etc/orbit /opt/orbit-agent/current/bin
+resp=$(curl -sS -X POST "https://gateway.orbit/api/v1/nodes/whoami/enroll")
+printf '%s\n' "$resp" | jq -e '.credentials.nats_seed' >/dev/null
+printf '%s\n' "$resp" | jq -r '.credentials.nats_seed' > /etc/orbit/nats.nkey
+chmod 0600 /etc/orbit/nats.nkey
+nats_url=$(printf '%s\n' "$resp" | jq -r '.data.nats_url')
+node=$(printf '%s\n' "$resp" | jq -r '.data.node')
+prefix=$(printf '%s\n' "$resp" | jq -r '.data.subject_prefix')
+cat > /etc/orbit/agent.env <<EOF
+ORBIT_NATS_URL=${nats_url}
+ORBIT_NODE=${node}
+ORBIT_SUBJECT_PREFIX=${prefix}
+ORBIT_NATS_CREDENTIALS=/etc/orbit/nats.nkey
+ORBIT_NAME_PREFIX=orbit
+ORBIT_AGENT_UNIT=orbit-agent.service
+EOF
+chmod 0600 /etc/orbit/agent.env
+cat > /etc/systemd/system/orbit-agent.service <<'EOF'
+# Managed by Orbit (node:self-enroll).
+[Unit]
+Description=Orbit node agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=/etc/orbit/agent.env
+ExecStart=/opt/orbit-agent/current/bin/orbit-agent
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now orbit-agent.service
+```
+
+Leave WireGuard, `conn-server`, and user workloads running. Do not run `node:add`, `node.setup`, or `DELETE /api/v1/nodes/{node}`. The first presence put marks the node online.
+
+## Flow
+
+<div className="flow-at" data-chart="node/self-enroll"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden` | Unknown WireGuard peer or forbidden cross-origin browser request. |
+| `403` | `node_access.required` | `reenroll: true` without Gateway authority. |
+| `409` | `node.already_enrolled` | The node's agent has connected. A new key needs `reenroll: true` from a caller with Gateway authority. |
+| `409` | `operation.target_busy` | Another node lifecycle, role, or converge Operation already holds this node. |
+| `422` | `validation.failed` | Malformed body, or the node's platform is not `linux` or `macos`. |
+| `500` | `internal` | Internal database error. |
