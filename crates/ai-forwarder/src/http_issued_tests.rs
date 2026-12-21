@@ -208,6 +208,7 @@ impl Bridge {
     async fn start(hub: Arc<Hub>, guards: Guards) -> Self {
         let origin = relay().await;
         let (snapshot, current) = watch::channel(Some(Snapshot {
+            hub_credentials: true,
             origin: Some(origin),
             guards,
         }));
@@ -401,6 +402,7 @@ async fn a_guarded_container_without_its_policy_is_refused_and_an_unrestricted_o
     // list, even when its task guard answers as if it had none.
     let origin = bridge.snapshot.borrow().as_ref().unwrap().origin;
     bridge.snapshot.send_replace(Some(Snapshot {
+        hub_credentials: true,
         origin,
         guards: Guards {
             revision: 2,

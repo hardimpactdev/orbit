@@ -475,6 +475,7 @@ impl Host for Fake {
                 wireguard_address: None,
                 serves_routes: false,
                 roles: vec!["app-dev".into()],
+                task_vm_count: 0,
                 max_concurrent_vms: 2,
                 task_instances: Some(true),
                 task_slots,

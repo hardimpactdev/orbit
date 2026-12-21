@@ -96,6 +96,9 @@ impl Guards {
 /// Bootstrap reply. The relay origin and policy contain no upstream credential.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// The Hub serves Instance credential requests for this node.
+    #[serde(default)]
+    pub hub_credentials: bool,
     /// The Gateway's private HTTP origin. None until the Gateway has a serving address.
     pub origin: Option<std::net::SocketAddr>,
     /// Current policy for the requesting node.

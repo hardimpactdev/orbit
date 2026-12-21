@@ -8,13 +8,17 @@
 //!   feature Instance without a guard is untagged and keeps every model;
 //! - production Instances and other nodes' Instances get no credential.
 //!
-//! The Gateway reaches the extension only through its registration, so these tests never name it. They need a
+//! The offline tests call the authenticated request handler with the Gateway host. The live tests need a
 //! `nats-server`: run them with `ORBIT_TEST_NATS_SERVER` set and `--ignored`.
 
 use chrono::Utc;
 use laravel::{Application, crypt::Encrypted, model::FillValue};
 use nkeys::KeyPair;
-use orbit_ai_forwarder::{CredentialClient, CredentialDecision, InstanceCredential};
+use orbit_ai_forwarder::{
+    CredentialClient, CredentialDecision, CredentialRequest, InstanceCredential,
+};
+use orbit_extension::Host;
+use orbit_gateway_core::testing::CredentialFixture;
 
 use crate::{db, nats_auth::tests::Live};
 
@@ -298,4 +302,143 @@ async fn live_nats_ai_router_credentials_tag_guarded_containers_and_allow_unguar
         );
     })
     .await;
+}
+
+async fn mac_instance(node: &str) -> i64 {
+    db::insert_node(node, "10.44.0.20", &[], Utc::now())
+        .await
+        .unwrap();
+    db::node_settings::set_platform(node, "macos")
+        .await
+        .unwrap();
+    let id = orbit_gateway_test_support::instance_on(node, node, "laravel-app", "active").await;
+    db::instances::restrict_guest(id).await.unwrap();
+    id
+}
+
+async fn ask(host: &dyn Host, node: &str, request: CredentialRequest) -> CredentialDecision {
+    let fixture = laravel::resolve::<CredentialFixture>().await.unwrap();
+    (fixture.answer)(host, node, &serde_json::to_vec(&request).unwrap()).await
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn mac_credential_api_fetch_offline(app: Application) {
+    let host = app.resolve::<dyn Host>().await;
+    let id = mac_instance(NODE).await;
+    let fetch =
+        async |node: &str| ask(&*host, node, CredentialRequest::Fetch { instance_id: id }).await;
+    assert_eq!(host.node(NODE).await.unwrap().unwrap().task_vm_count, 0);
+    assert_eq!(fetch(NODE).await, CredentialDecision::InstanceDenied);
+    db::instances::set_vm_template(id, "mac-base")
+        .await
+        .unwrap();
+    assert_eq!(host.node(NODE).await.unwrap().unwrap().task_vm_count, 1);
+    let first = fetch(NODE).await;
+    assert_eq!(fetch(NODE).await, first);
+
+    let other = mac_instance("another-mac").await;
+    db::instances::set_vm_template(other, "mac-base")
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch("another-mac").await,
+        CredentialDecision::InstanceDenied
+    );
+    let CredentialDecision::Issued {
+        credential,
+        instance_id,
+        guarded: true,
+    } = first
+    else {
+        panic!("expected a guarded VM credential")
+    };
+    assert_eq!(instance_id, id);
+    assert_eq!(credential.instance_id(), Some(id));
+    let verify = async |node: &str| {
+        ask(
+            &*host,
+            node,
+            CredentialRequest::Verify {
+                credential: credential.clone(),
+            },
+        )
+        .await
+    };
+    assert_eq!(
+        verify("another-mac").await,
+        CredentialDecision::InstanceDenied
+    );
+    let sibling_id = sibling(id, "task-two").await;
+    db::instances::set_vm_template(sibling_id, "mac-base")
+        .await
+        .unwrap();
+    exec("UPDATE instances SET kind = 'production' WHERE id = ?1", id).await;
+    assert_eq!(verify(NODE).await, CredentialDecision::InstanceDenied);
+    assert_eq!(fetch(NODE).await, CredentialDecision::InstanceDenied);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn mac_credential_api_verify_offline(app: Application) {
+    let host = app.resolve::<dyn Host>().await;
+    let id = mac_instance(NODE).await;
+    db::instances::set_vm_template(id, "mac-base")
+        .await
+        .unwrap();
+    let fetch = async || {
+        let CredentialDecision::Issued { credential, .. } =
+            ask(&*host, NODE, CredentialRequest::Fetch { instance_id: id }).await
+        else {
+            panic!("expected a VM credential")
+        };
+        credential
+    };
+    let verify = async |credential: &InstanceCredential| {
+        ask(
+            &*host,
+            NODE,
+            CredentialRequest::Verify {
+                credential: credential.clone(),
+            },
+        )
+        .await
+    };
+    let first = fetch().await;
+    let verified = CredentialDecision::Verified {
+        instance_id: id,
+        guarded: true,
+    };
+    assert_eq!(verify(&first).await, verified);
+    let fixture = app.resolve::<CredentialFixture>().await;
+    (fixture.reissue)(&*host, id).await.unwrap();
+    assert_eq!(verify(&first).await, CredentialDecision::Unknown);
+    let current = fetch().await;
+    assert_eq!(verify(&current).await, verified);
+    teardown(id).await;
+    assert_eq!(verify(&current).await, CredentialDecision::Revoked);
+    exec("DELETE FROM instances WHERE id = ?1", id).await;
+    assert_eq!(verify(&current).await, CredentialDecision::InstanceDenied);
+    assert_eq!(host.node(NODE).await.unwrap().unwrap().task_vm_count, 0);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn mac_credential_api_unavailable_offline(app: Application) {
+    let host = app.resolve::<dyn Host>().await;
+    let id = mac_instance(NODE).await;
+    db::instances::set_vm_template(id, "mac-base")
+        .await
+        .unwrap();
+    let fetch = async || ask(&*host, NODE, CredentialRequest::Fetch { instance_id: id }).await;
+    let CredentialDecision::Issued { credential, .. } = fetch().await else {
+        panic!("expected a VM credential")
+    };
+    db::sql("DROP TABLE ai_router_instance_credentials")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(fetch().await, CredentialDecision::Unavailable);
+    assert_eq!(
+        ask(&*host, NODE, CredentialRequest::Verify { credential }).await,
+        CredentialDecision::Unavailable
+    );
 }

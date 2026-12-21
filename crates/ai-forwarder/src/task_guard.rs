@@ -206,8 +206,7 @@ pub enum CredentialDecision {
     Unavailable,
 }
 
-/// A Linux node's connection to the Hub's per-Instance credential responder. A macOS node keeps its seed placeholders
-/// and never uses it.
+/// A node's connection to the Hub's per-Instance credential responder.
 #[derive(Debug, Clone)]
 pub struct CredentialClient {
     client: async_nats::Client,

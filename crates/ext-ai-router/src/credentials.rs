@@ -138,8 +138,8 @@ impl InstanceCredentials {
 
     /// Proves that the Instance holds its own active credential before a task agent's turn reaches models: the Hub's
     /// record carries a non-empty credential that is bound to this Instance and matches its digest, is not revoked,
-    /// and is tagged with the guard the Instance must pass. Only Instances on Linux app-dev nodes hold Hub-issued
-    /// credentials; with the AI Router off or unconfigured, or on any other node (a macOS runner keeps its seed
+    /// and is tagged with the guard the Instance must pass. Turn preflight applies to Linux app-dev agents that provision
+    /// Hub credentials. With the AI Router off or unconfigured, or on any other node (a macOS runner keeps its seed
     /// placeholders), nothing is required. It never issues, reissues or reveals a credential.
     ///
     /// # Errors
@@ -162,7 +162,7 @@ impl InstanceCredentials {
         let Some(node) = host.node(&instance.node).await? else {
             return Err(mismatch(id));
         };
-        if !crate::forwarding::receives_credentials(&node) {
+        if !crate::forwarding::linux_app_dev(&node) {
             return Ok(());
         }
         if !serves(&instance, &node.name) {
@@ -387,6 +387,40 @@ fn unavailable() -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task_vm() -> InstanceFacts {
+        InstanceFacts {
+            id: 42,
+            project_id: 1,
+            node: "mac".into(),
+            name: "task".into(),
+            branch: None,
+            domain: None,
+            production: false,
+            restricted: true,
+            status: "active".into(),
+            power: "awake".into(),
+            busy: false,
+            starting_commit: None,
+            vm_template: Some("mac-base".into()),
+        }
+    }
+
+    #[test]
+    fn mac_credential_production_instance_refused() {
+        let mut vm = task_vm();
+        assert!(serves(&vm, "mac"));
+        assert!(!serves(&vm, "other"));
+        vm.production = true;
+        assert!(!serves(&vm, "mac"));
+    }
+
+    #[test]
+    fn mac_credential_revoked_after_destroy() {
+        let mut vm = task_vm();
+        vm.status = "destroying".into();
+        assert!(!serves(&vm, "mac"));
+    }
 
     #[test]
     fn generated_credentials_are_random_orbit_placeholders_for_their_instance() {
