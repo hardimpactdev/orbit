@@ -3,20 +3,28 @@
 //! is separate from the converge evidence of [`super::peer::observe`]: a stale handshake never marks a node out of
 //! sync.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::host::Host;
-use super::kernel::DeviceState;
+use orbit_proto::state::WireGuardPeerPath;
 
-/// One peer's handshake and traffic.
+use super::host::Host;
+use super::kernel::{DeviceState, IpNet};
+use super::peer;
+
+/// One peer's handshake, traffic, and (for Cluster LAN peers) active transport path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerTraffic {
     /// Base64 public key.
     pub public_key: String,
-    /// Since the Unix epoch; `None` before the first handshake.
+    /// Since the Unix epoch; `None` before the first handshake (or when a LAN peer was removed to
+    /// use the hub path).
     pub last_handshake: Option<Duration>,
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
+    pub rx_bytes: Option<u64>,
+    pub tx_bytes: Option<u64>,
+    /// Active path for a configured Cluster LAN peer (`lan` when `/32` is installed on the device,
+    /// `hub` otherwise); `None` for non-LAN peers such as the hub peer or peers on the VPN hub.
+    pub path: Option<WireGuardPeerPath>,
 }
 
 /// The interface's state.
@@ -41,10 +49,62 @@ pub(super) fn traffic(device: &DeviceState) -> Vec<PeerTraffic> {
         .map(|peer| PeerTraffic {
             public_key: super::keys::encode(&peer.public_key),
             last_handshake: peer.last_handshake,
-            rx_bytes: peer.rx_bytes,
-            tx_bytes: peer.tx_bytes,
+            rx_bytes: Some(peer.rx_bytes),
+            tx_bytes: Some(peer.tx_bytes),
+            path: None,
         })
         .collect();
+    peers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+    peers
+}
+
+/// Combines kernel peer traffic with the saved Cluster LAN peer list so every configured LAN peer
+/// is reported with `path: "lan" | "hub"` even when removed from the kernel device to route via the
+/// hub.
+fn traffic_with_lan_paths(host: &Host, device: &DeviceState) -> Vec<PeerTraffic> {
+    let lan_peers: BTreeMap<String, IpNet> = peer::read_saved(host, device)
+        .map(|(_, input)| {
+            input
+                .lan_peers
+                .into_iter()
+                .map(|lan| (lan.public_key, IpNet::from(lan.allowed_ips)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut peers: Vec<PeerTraffic> = device
+        .peers
+        .iter()
+        .map(|peer| {
+            let public_key = super::keys::encode(&peer.public_key);
+            let path = lan_peers.get(&public_key).map(|expected| {
+                if peer.allowed_ips.contains(expected) {
+                    WireGuardPeerPath::Lan
+                } else {
+                    WireGuardPeerPath::Hub
+                }
+            });
+            PeerTraffic {
+                public_key,
+                last_handshake: peer.last_handshake,
+                rx_bytes: Some(peer.rx_bytes),
+                tx_bytes: Some(peer.tx_bytes),
+                path,
+            }
+        })
+        .collect();
+
+    for lan_key in lan_peers.keys() {
+        if !peers.iter().any(|peer| &peer.public_key == lan_key) {
+            peers.push(PeerTraffic {
+                public_key: lan_key.clone(),
+                last_handshake: None,
+                rx_bytes: None,
+                tx_bytes: None,
+                path: Some(WireGuardPeerPath::Hub),
+            });
+        }
+    }
     peers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
     peers
 }
@@ -63,7 +123,7 @@ pub fn tunnel(host: &Host) -> std::io::Result<Tunnel> {
     Ok(match host.kernel.device(&host.interface)? {
         Some(device) => Tunnel::Up {
             listen_port: device.listen_port,
-            peers: traffic(&device),
+            peers: traffic_with_lan_paths(host, &device),
         },
         None => Tunnel::Missing,
     })
@@ -123,14 +183,16 @@ mod tests {
                 PeerTraffic {
                     public_key: key('E'),
                     last_handshake: None,
-                    rx_bytes: 0,
-                    tx_bytes: 0,
+                    rx_bytes: Some(0),
+                    tx_bytes: Some(0),
+                    path: None,
                 },
                 PeerTraffic {
                     public_key: key('F'),
                     last_handshake: Some(Duration::from_secs(1_800_000_000)),
-                    rx_bytes: 7,
-                    tx_bytes: 9,
+                    rx_bytes: Some(7),
+                    tx_bytes: Some(9),
+                    path: None,
                 },
             ]
         );

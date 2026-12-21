@@ -56,7 +56,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub use host::Host;
-pub use peer::Input as PeerInput;
+pub use netlink::RouteMonitor;
+pub use peer::{Input as PeerInput, LAN_PROBE_DEADLINE, ProbeOutcome};
 use zone::Zone;
 
 /// The WireGuard peers, transport ports and, from a Hub that publishes DNS through the hub, the private DNS zone for
@@ -156,7 +157,28 @@ pub fn converge_peer(host: &Host, input: &PeerInput, params: &Value) -> Result<V
     let digest = wireguard_peer_input_digest(params)
         .map_err(|_| "wireguard.input_invalid: could not hash the peer input")?;
     let out = locked(host, || peer::converge(host, input, digest))?;
-    activated(host, out, "wireguard.peer_start_failed")
+    let out = activated(host, out, "wireguard.peer_start_failed")?;
+    // If `wireguard-up` ran on first activation, it applied only the persisted hub config; re-add
+    // the probing LAN peers so the caller's one-shot settle deadline sees their handshakes.
+    if out["unit"]["started"].as_bool() == Some(true)
+        && !input.lan_peers.is_empty()
+        && let Err(error) = locked(host, || peer::probe_lan_peers_at(host, peer::unix_now()))
+    {
+        tracing::warn!(%error, "could not re-apply LAN WireGuard peer probes after boot unit activation");
+    }
+    Ok(out)
+}
+
+/// Phase 1 of Cluster LAN peer path selection: adds non-promoted or expired LAN peers with empty
+/// `AllowedIPs` and `PersistentKeepalive = 25` under the WireGuard lock.
+pub fn probe_lan_peers(host: &Host) -> Result<ProbeOutcome, String> {
+    locked(host, || peer::probe_lan_peers_at(host, peer::unix_now()))
+}
+
+/// Phase 2 of Cluster LAN peer path selection: promotes LAN peers with a fresh handshake to `/32`
+/// and removes LAN peers without one under the WireGuard lock. Answers whether any peer changed.
+pub fn settle_lan_peers(host: &Host) -> Result<bool, String> {
+    locked(host, || peer::settle_lan_peers_at(host, peer::unix_now()))
 }
 
 /// Reads the peer input currently applied on this node's `interface`, for the agent installed under `prefix`.

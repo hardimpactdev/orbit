@@ -25,7 +25,7 @@ pub fn up(host: &Host) -> Result<Value, String> {
             host.config().display()
         )
     })?;
-    if stored.listen_port.is_some() && host.fence().exists() {
+    if stored.is_hub() && host.fence().exists() {
         return Err(super::hub::FENCED.into());
     }
     let private_key = host::private_key(host).map_err(String::from)?;

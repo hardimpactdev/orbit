@@ -186,8 +186,9 @@ fn wireguard(
                                 )
                             })
                             .map(timestamp),
-                        rx_bytes: Some(peer.rx_bytes),
-                        tx_bytes: Some(peer.tx_bytes),
+                        rx_bytes: peer.rx_bytes,
+                        tx_bytes: peer.tx_bytes,
+                        path: peer.path,
                     })
                     .collect(),
             ),
@@ -1131,8 +1132,9 @@ mod tests {
         orbit_agent_vpn::health::PeerTraffic {
             public_key: key.into(),
             last_handshake: handshake.map(Duration::from_secs),
-            rx_bytes: rx,
-            tx_bytes: tx,
+            rx_bytes: Some(rx),
+            tx_bytes: Some(tx),
+            path: None,
         }
     }
 
@@ -1161,8 +1163,44 @@ mod tests {
             Some("2026-12-18T00:00:00Z")
         );
         assert_eq!((peers[0].rx_bytes, peers[0].tx_bytes), (Some(10), Some(20)));
+        assert_eq!(peers[0].path, None);
         // No handshake yet is reported as missing, not as a failure.
         assert_eq!(peers[1].last_handshake_at, None);
+
+        // Cluster LAN peer paths pass through into WireGuardPeerObservation.
+        let lan = wireguard(
+            "orbit",
+            Ok(Tunnel::Up {
+                listen_port: 51820,
+                peers: vec![
+                    orbit_agent_vpn::health::PeerTraffic {
+                        public_key: "LAN".into(),
+                        last_handshake: Some(Duration::from_secs(1_797_552_000)),
+                        rx_bytes: Some(5),
+                        tx_bytes: Some(6),
+                        path: Some(orbit_proto::state::WireGuardPeerPath::Lan),
+                    },
+                    orbit_agent_vpn::health::PeerTraffic {
+                        public_key: "HUB_FALLBACK".into(),
+                        last_handshake: None,
+                        rx_bytes: None,
+                        tx_bytes: None,
+                        path: Some(orbit_proto::state::WireGuardPeerPath::Hub),
+                    },
+                ],
+            }),
+            now,
+        );
+        let lan_peers = lan.peers.unwrap();
+        assert_eq!(
+            lan_peers[0].path,
+            Some(orbit_proto::state::WireGuardPeerPath::Lan)
+        );
+        assert_eq!(
+            lan_peers[1].path,
+            Some(orbit_proto::state::WireGuardPeerPath::Hub)
+        );
+        assert_eq!((lan_peers[1].rx_bytes, lan_peers[1].tx_bytes), (None, None));
 
         let down = wireguard("orbit", Ok(Tunnel::Down), now);
         assert_eq!(down.interface_state, Some(WireGuardInterfaceState::Down));

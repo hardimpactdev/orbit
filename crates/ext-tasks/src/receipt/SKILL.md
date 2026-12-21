@@ -11,7 +11,7 @@ one JSON object in a here-document:
 
 ```sh
 ~/.orbit/orbit-receipt <handoff-id> <<'EOF'
-{"check_results": [{"command": "cargo test", "status": "passed"}], "verification_summary": "..."}
+{"check_results": [{"command": "cargo test --lib parser", "status": "passed"}], "verification_summary": "..."}
 EOF
 ```
 
@@ -35,6 +35,11 @@ Implementers include `check_results` as a list of objects with `command` and
 `status` (`passed`, `failed`, or `skipped`), and `verification_summary` with
 what they verified. `candidate_commit` is the full commit SHA; leave it out
 to use the checkout's `HEAD`.
+
+If the Project has a `task_check`, run targeted checks for your changes and
+deliverables. Do not run the full `task_check` yourself. Report your local
+checks in `check_results`. Orbit shows them as `reported_checks` and records
+its own authoritative handoff result separately in `checks`.
 
 Reviewers include `verdict` (`approved`, `changes_requested`, or `blocked`)
 and `commit`, the full reviewed SHA; leave `commit` out to use the checkout's
