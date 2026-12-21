@@ -805,8 +805,10 @@ fn dispatch_order_with(
                     Err(err) => {
                         // Peer withdrawals may have applied before a failed port rebind; wake the
                         // controller so settle/state publication reflects the live tunnel state.
-                        ctx.lan_peers_trigger.notify_one();
-                        ActionResult::failure(run_id, ActionError::from(err))
+                        if err.code() != "wireguard.input_invalid" {
+                            ctx.lan_peers_trigger.notify_one();
+                        }
+                        ActionResult::failure(run_id, err)
                     }
                 },
                 Err(err) => ActionResult::failure(

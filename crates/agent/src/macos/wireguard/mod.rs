@@ -21,6 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use orbit_proto::ActionError;
 use orbit_proto::lan_route::{EndpointRoute, WireGuardLanPeers};
 use orbit_proto::state::WireGuardObservation;
 use serde::{Deserialize, Serialize};
@@ -425,13 +426,13 @@ impl WireGuardManager {
     /// (including withdrawals and empty lists) FIRST, persists the applied peer list without
     /// recording an unapplied port transition, and then rebinds `listen_port` in place on the
     /// running tunnel (keeping the hub session intact).
-    pub fn apply_lan_peers_order(&self, order: &WireGuardLanPeers) -> Result<Value, String> {
+    pub fn apply_lan_peers_order(&self, order: &WireGuardLanPeers) -> Result<Value, ActionError> {
         let desired = validate_order(order)?;
         let _op = self.lock_lan_op();
         let previous = self.load_lan_peers();
         let Some(handle) = self.current_handle() else {
             self.save_lan_peers(order)
-                .map_err(|err| format!("wireguard.lan_peers_save_failed: {err}"))?;
+                .map_err(|err| ActionError::coded("wireguard.lan_peers_save_failed", err))?;
             return Ok(json!({
                 "listen_port": order.listen_port,
                 "lan_peers": desired.len(),

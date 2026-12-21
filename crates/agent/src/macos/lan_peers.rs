@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use orbit_proto::ActionError;
 use orbit_proto::lan_route::{
     EndpointRoute, LanPeer, PromotedRouteAction, WireGuardLanPeers, decide_promoted_peer_route,
 };
@@ -198,10 +199,11 @@ fn valid_peer_name(name: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns `wireguard.input_invalid: ...` if `listen_port` is `Some(0)` or any peer has an invalid
-/// name, public key, duplicate public key, endpoint, or `/32` IPv4 `allowed_ips`.
-pub fn validate_order(order: &WireGuardLanPeers) -> Result<Vec<ValidatedLanPeer>, String> {
-    let invalid = |what: &str| Err(format!("wireguard.input_invalid: {what}"));
+/// Returns `ActionError` with code `wireguard.input_invalid` if `listen_port` is `Some(0)` or any
+/// peer has an invalid name, public key, duplicate public key, endpoint, or `/32` IPv4
+/// `allowed_ips`.
+pub fn validate_order(order: &WireGuardLanPeers) -> Result<Vec<ValidatedLanPeer>, ActionError> {
+    let invalid = |what: &str| Err(ActionError::coded("wireguard.input_invalid", what));
     if order.listen_port == Some(0) {
         return invalid("listen_port");
     }
@@ -432,7 +434,8 @@ pub fn plan_lan_peers(input: &PlanInput<'_>, phase: LanPhase) -> MacLanPlan {
 ///
 /// # Errors
 ///
-/// Returns `wireguard.lan_peers_save_failed` or `wireguard.lan_peers_apply_failed`.
+/// Returns `ActionError` with code `wireguard.lan_peers_save_failed` or
+/// `wireguard.lan_peers_apply_failed`.
 pub fn apply_order_to_running_tunnel<FP, FS, FR>(
     previous: &WireGuardLanPeers,
     order: &WireGuardLanPeers,
@@ -440,22 +443,24 @@ pub fn apply_order_to_running_tunnel<FP, FS, FR>(
     apply_peers: FP,
     mut save: FS,
     rebind_port: FR,
-) -> Result<serde_json::Value, String>
+) -> Result<serde_json::Value, ActionError>
 where
     FP: FnOnce() -> Result<ProbeOutcome, String>,
     FS: FnMut(&WireGuardLanPeers) -> Result<(), String>,
     FR: FnOnce(Option<u16>) -> Result<u16, String>,
 {
-    let outcome = apply_peers()?;
+    let outcome =
+        apply_peers().map_err(|err| ActionError::coded("wireguard.lan_peers_apply_failed", err))?;
     let with_previous_port = WireGuardLanPeers {
         listen_port: previous.listen_port,
         lan_peers: order.lan_peers.clone(),
     };
-    save(&with_previous_port).map_err(|err| format!("wireguard.lan_peers_save_failed: {err}"))?;
+    save(&with_previous_port)
+        .map_err(|err| ActionError::coded("wireguard.lan_peers_save_failed", err))?;
     let bound_port = rebind_port(order.listen_port)
-        .map_err(|err| format!("wireguard.lan_peers_apply_failed: {err}"))?;
+        .map_err(|err| ActionError::coded("wireguard.lan_peers_apply_failed", err))?;
     if order.listen_port != previous.listen_port {
-        save(order).map_err(|err| format!("wireguard.lan_peers_save_failed: {err}"))?;
+        save(order).map_err(|err| ActionError::coded("wireguard.lan_peers_save_failed", err))?;
     }
     Ok(serde_json::json!({
         "listen_port": bound_port,
@@ -1618,14 +1623,13 @@ mod tests {
                 .is_empty()
         );
 
-        // Port 0 rejected.
-        assert!(
-            validate_order(&WireGuardLanPeers {
-                listen_port: Some(0),
-                lan_peers: Vec::new(),
-            })
-            .is_err()
-        );
+        // Port 0 rejected with `wireguard.input_invalid`.
+        let port_zero_err = validate_order(&WireGuardLanPeers {
+            listen_port: Some(0),
+            lan_peers: Vec::new(),
+        })
+        .unwrap_err();
+        assert_eq!(port_zero_err.code(), "wireguard.input_invalid");
 
         // Duplicate public key rejected.
         let dup_key = WireGuardLanPeers {
@@ -1635,7 +1639,10 @@ mod tests {
                 lan_peer("sabre", 10, "192.168.6.30:51820", "10.44.0.11/32"),
             ],
         };
-        assert!(validate_order(&dup_key).is_err());
+        assert_eq!(
+            validate_order(&dup_key).unwrap_err().code(),
+            "wireguard.input_invalid"
+        );
 
         // Duplicate /32 IP rejected.
         let dup_ip = WireGuardLanPeers {
@@ -1645,30 +1652,41 @@ mod tests {
                 lan_peer("sabre", 11, "192.168.6.30:51820", "10.44.0.10/32"),
             ],
         };
-        assert!(validate_order(&dup_ip).is_err());
+        assert_eq!(
+            validate_order(&dup_ip).unwrap_err().code(),
+            "wireguard.input_invalid"
+        );
 
         // Non-/32 prefix rejected.
         let non_host = WireGuardLanPeers {
             listen_port: Some(51820),
             lan_peers: vec![lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.0/24")],
         };
-        assert!(validate_order(&non_host).is_err());
+        assert_eq!(
+            validate_order(&non_host).unwrap_err().code(),
+            "wireguard.input_invalid"
+        );
 
         // Bad endpoint port 0 or bad key rejected.
         let bad_ep = WireGuardLanPeers {
             listen_port: Some(51820),
             lan_peers: vec![lan_peer("beast", 10, "192.168.6.20:0", "10.44.0.10/32")],
         };
-        assert!(validate_order(&bad_ep).is_err());
+        assert_eq!(
+            validate_order(&bad_ep).unwrap_err().code(),
+            "wireguard.input_invalid"
+        );
 
         let mut bad_key = lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32");
         bad_key.public_key = "not-a-key".into();
-        assert!(
+        assert_eq!(
             validate_order(&WireGuardLanPeers {
                 listen_port: Some(51820),
                 lan_peers: vec![bad_key],
             })
-            .is_err()
+            .unwrap_err()
+            .code(),
+            "wireguard.input_invalid"
         );
     }
 
@@ -2070,7 +2088,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(err.contains("wireguard.lan_peers_apply_failed"), "{err}");
+        assert_eq!(err.code(), "wireguard.lan_peers_apply_failed", "{err}");
         assert!(peers_applied.get());
         assert_eq!(saved.len(), 1);
         assert!(saved[0].lan_peers.is_empty(), "empty peer list persisted");

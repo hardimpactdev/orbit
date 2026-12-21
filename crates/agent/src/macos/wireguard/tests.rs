@@ -1046,7 +1046,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
     let err = wg
         .apply_lan_peers_order(&WireGuardLanPeers::default())
         .unwrap_err();
-    assert!(err.contains("wireguard.lan_peers_apply_failed"), "{err}");
+    assert_eq!(err.code(), "wireguard.lan_peers_apply_failed", "{err}");
 
     // Dynamic peer and its `/32` route are gone despite the rebind failure.
     assert!(
