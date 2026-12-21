@@ -420,26 +420,89 @@ mod tests {
     }
 
     #[test]
-    fn transient_swap_uses_the_previous_binary_and_the_persisted_plan() {
+    fn pre_rollback_plan_still_launches_the_previous_gateway_for_swap_and_recovery() {
+        let legacy = include_str!("fixtures/pre-rollback-plan.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.json");
+        std::fs::write(&path, legacy).unwrap();
+        let plan: Plan = install::read_json(&path).unwrap().unwrap();
+        plan.validate().unwrap();
+        assert!(!plan.rollback);
+        install::write_json(&path, &plan).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            legacy
+                .trim_end()
+                .replace(r#""database":"#, r#""rollback":false,"database":"#)
+        );
+
+        for (recovery, suffix) in [(false, ""), (true, "-recover")] {
+            let command = plan.command(recovery);
+            let command = command.as_std();
+            assert_eq!(command.get_program(), "systemd-run");
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert_eq!(
+                args,
+                [
+                    format!(
+                        "--unit=orbit-gateway-release-83f207a4-482a-4162-b6d9-25033ba02b30{suffix}"
+                    )
+                    .as_str(),
+                    "--quiet",
+                    "--no-ask-password",
+                    "--collect",
+                    "--wait",
+                    "--property=Type=exec",
+                    "--property=RuntimeMaxSec=450",
+                    "--",
+                    "/opt/orbit-gateway/aaaaaaaaaaaa/bin/orbit-gateway",
+                    "release-swap",
+                    "/opt/orbit-gateway/.releases/83f207a4-482a-4162-b6d9-25033ba02b30/plan.json",
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_corrupt_and_invalid_plans_before_creating_the_lock() {
         let root = tempfile::tempdir().unwrap();
         let plan = plan(root.path());
-        plan.validate().unwrap();
-        let command = plan.command(false);
-        let command = command.as_std();
-        assert_eq!(command.get_program(), "systemd-run");
-        let args: Vec<_> = command.get_args().collect();
-        assert!(args.contains(&std::ffi::OsStr::new("--wait")));
-        assert!(args.contains(&std::ffi::OsStr::new("--property=Type=exec")));
-        assert!(args.contains(&std::ffi::OsStr::new(&format!(
-            "--unit=orbit-gateway-release-{}",
-            plan.operation
-        ))));
-        assert_eq!(
-            args[args.len() - 3],
-            install::binary(root.path(), &plan.previous)
-        );
-        assert_eq!(args[args.len() - 2], ARG);
-        assert_eq!(args[args.len() - 1], plan_path(root.path(), plan.operation));
+        let path = plan_path(root.path(), plan.operation);
+        let reject = async || {
+            let before = std::fs::read(&path).unwrap();
+            let error = worker(&path).await.unwrap_err();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            // Only .releases/<operation>/plan.json may exist, even for a dangling flip.
+            assert_eq!(
+                std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+                1
+            );
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+            error
+        };
+
+        std::fs::write(&path, b"{").unwrap();
+        assert!(reject().await.is::<serde_json::Error>());
+        for invalid in [
+            Plan {
+                previous: "bad".into(),
+                ..plan.clone()
+            },
+            Plan {
+                target: plan.previous.clone(),
+                ..plan.clone()
+            },
+            Plan {
+                database: "relative.db".into(),
+                ..plan
+            },
+        ] {
+            install::write_json(&path, &invalid).unwrap();
+            assert_eq!(reject().await.to_string(), "invalid Gateway swap plan");
+        }
     }
 
     #[derive(Default)]
@@ -609,6 +672,54 @@ mod tests {
                 format!("flip:{}", plan.previous),
                 format!("probe:{}", plan.previous),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_swap_replays_the_recorded_recovery_without_relaunching() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        let journal = root
+            .path()
+            .join(".releases")
+            .join(plan.operation.to_string());
+        install::write_json(&journal.join("started.json"), &true).unwrap();
+        let mut host = Fake::default();
+        let recovered = continue_swap(&plan, async |plan| {
+            let interrupted = install::read_json::<bool>(&plan.started_path())?.is_some();
+            let result = switch(plan, &mut host, interrupted).await;
+            install::write_json(&journal.join("result.json"), &result)?;
+            anyhow::bail!("unit exited after recording recovery")
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            host.events,
+            [
+                format!("flip:{}", plan.previous),
+                format!("probe:{}", plan.previous)
+            ]
+        );
+        assert_eq!(recovered.outcome, Outcome::SwitchedBack);
+        assert_eq!(
+            recovered.error_code.as_deref(),
+            Some("gateway.release_switched_back")
+        );
+        assert_eq!(recovered.snapshot.as_ref(), Some(&plan.snapshot));
+        assert!(
+            recovered
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("the release swap was interrupted")
+        );
+
+        let replay = continue_swap(&plan, async |_| panic!("recovery already completed"))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&replay).unwrap(),
+            serde_json::to_vec(&recovered).unwrap()
         );
     }
 
