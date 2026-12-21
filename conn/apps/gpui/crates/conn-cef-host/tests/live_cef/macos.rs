@@ -25,6 +25,9 @@ use conn_web_proto::{
     PointerPhase, PopupPolicy, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate,
     ScriptWorld,
 };
+use conn_web_proto::{
+    CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -142,6 +145,18 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     (
         "a_document_blob_is_recovered_on_reattach_and_cleared_by_a_commit",
         a_document_blob_is_recovered_on_reattach_and_cleared_by_a_commit,
+    ),
+    (
+        "a_credential_lock_seals_the_document_and_refuses_exposure",
+        a_credential_lock_seals_the_document_and_refuses_exposure,
+    ),
+    (
+        "credential_fills_release_only_before_exposure_and_never_overlap",
+        credential_fills_release_only_before_exposure_and_never_overlap,
+    ),
+    (
+        "credential_fills_find_their_field_and_the_lock_follows_the_document",
+        credential_fills_find_their_field_and_the_lock_follows_the_document,
     ),
     // Last: it covers every scenario before it.
     (
@@ -689,6 +704,10 @@ fn respond(mut stream: TcpStream) {
     if path == "/slow" {
         std::thread::sleep(Duration::from_secs(5));
     }
+    if path.starts_with("/cred/") {
+        respond_credential(stream, &path, &head, &host);
+        return;
+    }
     if path == "/download" {
         // An attachment named by the query (`name=<file>`).
         let name = query
@@ -757,6 +776,109 @@ fn respond(mut stream: TcpStream) {
     let _ = write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// The synthetic login fixture. `/cred/login` builds its form from its query:
+///
+/// - always a `#user` (`autocomplete=username`) and, unless `shadow`, a `#pw`
+///   (`current-password`) in `<form id=f method=post action=/cred/submit>` with a submit button;
+/// - `shadow`: `#pw` lives in an open shadow root instead; `two`: a second, focused `#pw2`
+///   (`new-password`); `otp`: an `#otp` text input (`one-time-code`);
+/// - `mutate=type` / `mutate=detach`: `#pw`'s focus handler turns it into a text input / removes
+///   it (kept as `window.__gone`);
+/// - `alert`: a credential change alerts the value; `debug`: a timer ticks every 30 ms;
+///   `spa`: a credential change pushes a history entry; `hang=<ms>`: the page hangs after `ms`.
+///
+/// Every input records its `input` and `change` events in `window.__events`, logs the value to
+/// the console, and keeps what it saw in `sessionStorage.cred` (the value, the fill mark, the
+/// lock flag), so a later same-origin document can read it.
+/// `/cred/sandboxed` is the login page under `Content-Security-Policy: sandbox`: an opaque
+/// security origin at an `http` URL. `/cred/submit` takes the form's POST.
+const CREDENTIAL_PAGE: &str = r#"<!doctype html><html><head><title>login</title></head>
+<body style="margin:0"><form id="f" method="post" action="/cred/submit"></form><script>
+const q = new URLSearchParams(location.search);
+const form = document.getElementById('f');
+window.__events = [];
+const add = (id, type, hint, parent) => {
+  const input = document.createElement('input');
+  input.id = id; input.name = id; input.type = type; input.autocomplete = hint;
+  input.style.cssText = 'display:block;width:240px;height:24px;margin:4px';
+  const record = (e) => {
+    window.__events.push(e.type + ':' + id + ':' + (e.inputType || ''));
+    console.log('console-saw:' + input.value);
+    if (id === 'user') { return; }
+    const d = Object.getOwnPropertyDescriptor(window, '__t3codeCredentialLocked');
+    sessionStorage.setItem('cred', JSON.stringify({
+      id, value: input.value, mark: input[Symbol.for('t3code.credentialFilled')] === true,
+      locked: !!d && d.value === true && d.writable === false && d.configurable === false,
+      events: window.__events.slice(),
+    }));
+    if (e.type === 'change' && q.has('alert')) { setTimeout(() => alert('alert-saw:' + input.value), 50); }
+    if (e.type === 'change' && q.has('spa')) { setTimeout(() => history.pushState({}, '', '/cred/login?spa=done'), 50); }
+  };
+  input.addEventListener('input', record);
+  input.addEventListener('change', record);
+  (parent || form).appendChild(input);
+  return input;
+};
+add('user', 'text', 'username');
+let pw = null;
+if (q.has('shadow')) {
+  const holder = document.createElement('div');
+  form.appendChild(holder);
+  pw = add('pw', 'password', 'current-password', holder.attachShadow({ mode: 'open' }));
+} else {
+  pw = add('pw', 'password', 'current-password');
+}
+if (q.has('two')) { add('pw2', 'password', 'new-password').focus(); }
+if (q.has('otp')) { add('otp', 'text', 'one-time-code'); }
+if (q.get('mutate') === 'type') { pw.addEventListener('focus', () => { pw.type = 'text'; }); }
+if (q.get('mutate') === 'detach') { pw.addEventListener('focus', () => { window.__gone = pw; pw.remove(); }); }
+if (q.has('debug')) { setInterval(() => { window.__tick = (window.__tick || 0) + 1; }, 30); }
+if (q.has('hang')) { setTimeout(() => { for (;;) {} }, Number(q.get('hang'))); }
+const submit = document.createElement('button');
+submit.type = 'submit'; submit.textContent = 'Sign in';
+form.appendChild(submit);
+</script></body></html>"#;
+
+fn respond_credential(mut stream: TcpStream, path: &str, head: &str, host: &str) {
+    let mut extra = String::new();
+    let body = match path {
+        "/cred/login" => CREDENTIAL_PAGE.to_owned(),
+        "/cred/sandboxed" => {
+            extra.push_str("Content-Security-Policy: sandbox allow-scripts allow-forms\r\n");
+            CREDENTIAL_PAGE.to_owned()
+        }
+        "/cred/submit" => {
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0)
+                .min(64 * 1024);
+            let mut posted = vec![0u8; length];
+            let _ = stream.read_exact(&mut posted);
+            SERVED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!(
+                    "{host} /cred/submit#posted-{}",
+                    String::from_utf8_lossy(&posted).contains("pw=")
+                ));
+            "<!doctype html><title>welcome</title><body>welcome</body>".to_owned()
+        }
+        _ => "<!doctype html><title>check</title><body>check</body>".to_owned(),
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra}\
          Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -2959,4 +3081,793 @@ fn a_document_blob_is_recovered_on_reattach_and_cleared_by_a_commit(session: &mu
     );
     drop((page, observer, controller));
     again.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Credential lock and atomic FillCredential
+// ---------------------------------------------------------------------------------------------
+
+/// The credential every fill writes: non-ASCII, astral and long enough to find anywhere.
+const SECRET: &str = "s3cr\u{e9}t-\u{1F511}-ZQXJ-pw";
+/// Text that appears only where the secret leaked.
+const SECRET_NEEDLE: &str = "ZQXJ";
+
+fn fill(
+    page: &PageHandle,
+    document: DocumentId,
+    origin: &str,
+    field: CredentialField,
+    target: CredentialTarget,
+    lock: bool,
+) -> FillCredentialOutcome {
+    page.fill_credential(
+        document,
+        origin,
+        field,
+        target,
+        CredentialSecret::new(SECRET),
+        lock,
+    )
+    .expect("fill_credential")
+}
+
+fn auto(prefer_focused: bool) -> CredentialTarget {
+    CredentialTarget::Auto { prefer_focused }
+}
+
+fn css(selector: &str) -> CredentialTarget {
+    CredentialTarget::Selector(selector.to_owned())
+}
+
+fn locked(page: &PageHandle) -> bool {
+    page.credential_locked()
+}
+
+/// Waits until the cached snapshot shows the lock lifted: the host sends `DocumentCommitted`
+/// before the snapshot that follows it.
+fn wait_unlocked(page: &PageHandle, label: &str) {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while locked(page) {
+        assert!(Instant::now() < deadline, "{label}: still locked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Every event that arrives within `window`, as their `Debug` text too.
+fn collect(proxy: &HostProxy, window: Duration) -> Vec<HostToClient> {
+    let deadline = Instant::now() + window;
+    let mut events = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return events;
+        }
+        match proxy.next_event(left) {
+            Ok(event) => events.push(event),
+            Err(ProxyError::Timeout) => return events,
+            Err(err) => panic!("host connection failed: {err}"),
+        }
+    }
+}
+
+/// Like [`wait_event`], but keeps every event it skips in `log`.
+fn wait_logged<T>(
+    proxy: &HostProxy,
+    log: &mut Vec<HostToClient>,
+    mut pick: impl FnMut(&HostToClient) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match proxy.next_event(left) {
+            Ok(event) => {
+                let found = pick(&event);
+                log.push(event);
+                if let Some(found) = found {
+                    return found;
+                }
+            }
+            Err(ProxyError::Timeout) => panic!("no matching host event in {EVENT_TIMEOUT:?}"),
+            Err(err) => panic!("host connection failed: {err}"),
+        }
+    }
+}
+
+fn assert_no_secret(events: &[HostToClient], label: &str) {
+    let shown = format!("{events:?}");
+    assert!(
+        !shown.contains(SECRET_NEEDLE) && !shown.contains("s3cr"),
+        "{label}: the credential leaked: {shown}"
+    );
+}
+
+fn refused_locked<T: std::fmt::Debug>(result: Result<T, ProxyError>, label: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(ProxyError::Rejected(RejectReason::CredentialLocked))
+        ),
+        "{label}: {result:?}"
+    );
+}
+
+/// Waits for a `Rejected` of `page` for `reason`, keeping what it skips.
+fn wait_rejected(
+    proxy: &HostProxy,
+    log: &mut Vec<HostToClient>,
+    page: PageId,
+    reason: RejectReason,
+) {
+    wait_logged(proxy, log, |event| match event {
+        HostToClient::Rejected {
+            page: Some(p),
+            reason: r,
+            ..
+        } if *p == page && *r == reason => Some(()),
+        _ => None,
+    });
+}
+
+/// (25) A locking fill seals its document before the credential leaves the host and then
+/// refuses every way out: scripts in both worlds, CDP (screenshots and hooks included), DevTools,
+/// Inspect, executable or non-normalized URLs through `Navigate` and `Page.navigate`, and
+/// cross-page CDP from another page. A DevTools companion open before the lock is closed with
+/// its sessions; the page's console, its dialog text and its pre-enabled `Network`, `Runtime` and
+/// `Log` capture reveal nothing, even across the form's POST and the next document. Trusted input
+/// keeps working (it submits the form), and the new top-level document is unlocked.
+fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (other, other_doc) = session.create(&format!("{}/plain?neighbour", session.site_b));
+    let url = format!("{origin}/cred/login?alert=1");
+    let (mut page, document) = session.create(&url);
+    let id = page.id();
+    page.cdp_subscribe(["Network", "Runtime", "Page", "Log", "Debugger"])
+        .expect("subscribe");
+    for method in [
+        "Network.enable",
+        "Runtime.enable",
+        "Log.enable",
+        "Debugger.enable",
+    ] {
+        let enabled = page.cdp(method, json!({})).expect(method);
+        assert!(
+            matches!(enabled, conn_web_proto::CdpOutcome::Ok { .. }),
+            "{method}: {enabled:?}"
+        );
+    }
+    page.open_devtools(None).expect("open DevTools");
+    let companion = session.devtools_attached(id);
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut log = Vec::new();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(false),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the password fills and locks the document"
+    );
+    assert!(locked(&page), "the snapshot says locked");
+    wait_logged(&session.proxy, &mut log, |event| match event {
+        HostToClient::PageClosed { page: p, .. } if *p == companion => Some(()),
+        _ => None,
+    });
+    assert!(
+        page.snapshot()
+            .is_some_and(|s| !s.devtools_open && s.devtools.is_none()),
+        "the DevTools companion closed with the lock"
+    );
+
+    // Scripts, CDP, hooks, screenshots, DevTools and Inspect.
+    refused_locked(
+        page.execute_js(document, &origin, main_world(), "pw.value", JS_TIMEOUT_MS),
+        "main world",
+    );
+    refused_locked(
+        page.execute_js(document, &origin, isolated("probe"), "1", JS_TIMEOUT_MS),
+        "isolated world",
+    );
+    for method in [
+        "Runtime.evaluate",
+        "Page.captureScreenshot",
+        "DOM.getDocument",
+        "Network.enable",
+        "Debugger.enable",
+        "ConnHost.state",
+        "ConnHost.resumeScriptDispatch",
+    ] {
+        refused_locked(page.cdp(method, json!({"expression": "1"})), method);
+    }
+    assert!(
+        matches!(
+            page.cdp("Page.getLayoutMetrics", json!({})),
+            Ok(conn_web_proto::CdpOutcome::Ok { .. }),
+        ),
+        "the layout metrics still answer while locked"
+    );
+    page.open_devtools(None).expect("send");
+    wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
+    page.open_devtools(Some((20.0, 20.0))).expect("send");
+    wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
+
+    // (1) Executable and malformed URLs, both ways.
+    for bad in [
+        "javascript:alert(document.getElementById('pw').value)",
+        "data:text/html,<script>opener</script>",
+        "blob:http://127.0.0.1/x",
+        "file:///etc/hosts",
+        "devtools://devtools/bundled/devtools_app.html",
+        "java\tscript:1",
+        "HTTP://127.0.0.1/",
+    ] {
+        page.navigate(bad).expect("send");
+        wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
+        refused_locked(
+            page.cdp("Page.navigate", json!({ "url": bad })),
+            "Page.navigate",
+        );
+    }
+    refused_locked(
+        page.cdp(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/plain"), "frameId": "x" }),
+        ),
+        "subframe Page.navigate",
+    );
+
+    // (2) Another page's CDP stays on its own target.
+    for (method, params) in [
+        ("Target.getTargets", json!({})),
+        (
+            "Target.attachToTarget",
+            json!({ "targetId": "any", "flatten": true }),
+        ),
+        ("Target.setAutoAttach", json!({ "autoAttach": true })),
+        ("Browser.getVersion", json!({})),
+    ] {
+        let result = other.cdp(method, params);
+        assert!(
+            matches!(
+                result,
+                Err(ProxyError::Rejected(RejectReason::InvalidArgument))
+            ),
+            "{method}: {result:?}"
+        );
+    }
+    assert_eq!(
+        value(&other, other_doc, &session.site_b, &main_world(), "1 + 1"),
+        json!(2),
+        "the other page is not locked"
+    );
+
+    // (6) The page's alert of the value reaches the controller without its text.
+    let dialog = wait_logged(&session.proxy, &mut log, |event| match event {
+        HostToClient::Dialog(dialog) if dialog.page == id => Some(dialog.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        dialog.kind,
+        DialogKind::Alert {
+            message: String::new()
+        },
+        "the alert reaches the controller without its text"
+    );
+    page.reply_dialog(dialog.id, true, None).expect("dismiss");
+    log.extend(collect(&session.proxy, Duration::from_millis(400)));
+    assert!(locked(&page), "the dialog leaves the lock in place");
+
+    // Trusted input still works: Enter submits the form.
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    for (phase, text) in [
+        (conn_web_proto::KeyPhase::Down, Some("\r".to_owned())),
+        (conn_web_proto::KeyPhase::Char, Some("\r".to_owned())),
+        (conn_web_proto::KeyPhase::Up, None),
+    ] {
+        page.input(InputEvent::Key {
+            phase,
+            key_code: 13,
+            text,
+            modifiers: Modifiers::default(),
+        })
+        .expect("key");
+    }
+    let submitted = format!("{origin}/cred/submit");
+    let next = wait_logged(&session.proxy, &mut log, |event| match event {
+        HostToClient::DocumentCommitted(commit) if commit.page == id && commit.url == submitted => {
+            Some(commit.document)
+        }
+        _ => None,
+    });
+    wait_served("127.0.0.1", "/cred/submit#posted-true");
+    log.extend(collect(&session.proxy, Duration::from_millis(300)));
+    wait_unlocked(&page, "a new top-level document is unlocked");
+
+    // The capture that was on before the lock is off for good: re-enabling it after the
+    // navigation recovers nothing of the POST.
+    for method in ["Network.enable", "Runtime.enable"] {
+        assert!(
+            matches!(
+                page.cdp(method, json!({})),
+                Ok(conn_web_proto::CdpOutcome::Ok { .. }),
+            ),
+            "capture can be enabled again on the next document"
+        );
+    }
+    log.extend(collect(&session.proxy, Duration::from_millis(500)));
+    let console = log
+        .iter()
+        .filter(|e| matches!(e, HostToClient::Console { page: p, .. } if *p == id))
+        .count();
+    assert_eq!(console, 0, "no console line of the locked document");
+    let post = log.iter().any(|e| {
+        matches!(e, HostToClient::CdpEvent { page: p, params, .. }
+            if *p == id && params.to_string().contains("/cred/submit"))
+    });
+    assert!(!post, "no network event of the credential's POST");
+    assert_no_secret(&log, "events");
+
+    // The page itself saw the fill exactly as a user's typing.
+    let saw = value(
+        &page,
+        next,
+        &origin,
+        &main_world(),
+        "JSON.parse(sessionStorage.getItem('cred'))",
+    );
+    assert_eq!(saw["value"], json!(SECRET), "Unicode survives the fill");
+    assert_eq!(saw["mark"], json!(true), "the input carries the fill mark");
+    assert_eq!(saw["locked"], json!(true), "the page's lock flag is fixed");
+    assert_eq!(
+        saw["events"],
+        json!(["input:pw:insertText", "change:pw:"]),
+        "the page saw the same events as typing"
+    );
+    let seal = hook(&page, "ConnHost.credentialLock");
+    assert_eq!(seal["last_seal"]["sealed"], json!(true), "{seal}");
+    assert!(
+        seal["last_seal"]["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.len() >= 13),
+        "{seal}"
+    );
+    page.evict().expect("evict");
+    other.evict().expect("evict");
+}
+
+/// (26) Fills never overlap (`Busy`); one that fails before the credential is written (no
+/// field, a focus handler that changes or removes the input, an opaque security origin behind a
+/// web URL) releases the provisional lock and leaves nothing behind; refused values never reach
+/// the page; and a lock survives a takeover, its new controller inheriting the refusals.
+fn credential_fills_release_only_before_exposure_and_never_overlap(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/cred/login?busy"));
+    let id = page.id();
+    let epoch = page.epoch().expect("controller");
+    let (first, second) = (session.request_id(), session.request_id());
+    for req_id in [first, second] {
+        session
+            .proxy
+            .send(&ClientToHost::FillCredential(FillCredential {
+                req_id,
+                page: id,
+                epoch,
+                document,
+                expected_origin: origin.clone(),
+                field: CredentialField::Password,
+                target: css("#pw"),
+                value: CredentialSecret::new(SECRET),
+                lock_document: true,
+            }))
+            .expect("send fill");
+    }
+    let mut outcomes = std::collections::BTreeMap::new();
+    let mut log = Vec::new();
+    while outcomes.len() < 2 {
+        wait_logged(&session.proxy, &mut log, |event| match event {
+            HostToClient::FillCredentialResult {
+                req_id,
+                page: p,
+                outcome,
+            } if *p == id => {
+                outcomes.insert(req_id.0, *outcome);
+                Some(())
+            }
+            _ => None,
+        });
+    }
+    assert_eq!(
+        outcomes.values().copied().collect::<Vec<_>>(),
+        vec![
+            FillCredentialOutcome::Filled { locked: true },
+            FillCredentialOutcome::Busy
+        ],
+        "one fill ran, the overlapping one was busy"
+    );
+    assert!(locked(&page), "the first fill locked the document");
+
+    // A takeover keeps the lock; the new controller is refused too.
+    let proxy2 = connect(&session.dir);
+    let taken = proxy2.attach(id, Role::Controller).expect("take control");
+    assert!(taken.credential_locked(), "the lock outlives its epoch");
+    refused_locked(
+        taken.execute_js(document, &origin, main_world(), "1", JS_TIMEOUT_MS),
+        "new controller",
+    );
+    taken.evict().expect("evict");
+    drop(page);
+    drop(proxy2);
+
+    // Released before exposure: nothing written, nothing locked.
+    for (query, target, want, probe) in [
+        (
+            "missing",
+            css("#nowhere"),
+            FillCredentialOutcome::FieldNotFound,
+            "document.getElementById('pw').value",
+        ),
+        (
+            "user-as-password",
+            css("#user"),
+            FillCredentialOutcome::IncompatibleField,
+            "document.getElementById('user').value",
+        ),
+        (
+            "mutate=type",
+            css("#pw"),
+            FillCredentialOutcome::IncompatibleField,
+            "document.getElementById('pw').type + ':' + document.getElementById('pw').value",
+        ),
+        (
+            "mutate=detach",
+            css("#pw"),
+            FillCredentialOutcome::FieldNotFound,
+            "window.__gone.isConnected + ':' + window.__gone.value",
+        ),
+    ] {
+        let (page, document) = session.create(&format!("{origin}/cred/login?{query}"));
+        assert_eq!(
+            fill(
+                &page,
+                document,
+                &origin,
+                CredentialField::Password,
+                target,
+                true
+            ),
+            want,
+            "{query}"
+        );
+        assert!(!locked(&page), "{query}: released");
+        let seen = value(&page, document, &origin, &main_world(), probe);
+        assert!(!seen.to_string().contains(SECRET_NEEDLE), "{query}: {seen}");
+        assert_eq!(
+            value(
+                &page,
+                document,
+                &origin,
+                &main_world(),
+                "[typeof window.__t3codeCredentialLocked, window.__events.length]"
+            ),
+            json!(["undefined", 0]),
+            "{query}: no lock flag and no event"
+        );
+        if query == "mutate=type" {
+            assert_eq!(seen, json!("text:"), "the handler's change was caught");
+        }
+        page.evict().expect("evict");
+    }
+
+    // (5) An opaque security origin behind a web URL.
+    let (page, document) = session.create(&format!("{origin}/cred/sandboxed"));
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "window.origin"),
+        json!("null"),
+        "the sandboxed document's security origin is opaque"
+    );
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::OriginMismatch,
+        "an opaque security origin refuses the fill"
+    );
+    assert!(
+        !locked(&page),
+        "a refused origin releases the provisional lock"
+    );
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "document.getElementById('pw').value"
+        ),
+        json!(""),
+        "nothing was written into the sandboxed document"
+    );
+    page.evict().expect("evict");
+
+    // (8) Refused values and selectors never reach the page.
+    let (page, document) = session.create(&format!("{origin}/cred/login?refused"));
+    let invalid = FillCredentialOutcome::Rejected {
+        reason: RejectReason::InvalidArgument,
+    };
+    for (value_text, target) in [
+        ("a\0b".to_owned(), css("#pw")),
+        (
+            "x".repeat(conn_web_proto::MAX_CREDENTIAL_VALUE_BYTES + 1),
+            css("#pw"),
+        ),
+        (String::new(), css("#pw")),
+        ("ok".to_owned(), css(&"i".repeat(1025))),
+    ] {
+        let outcome = page
+            .fill_credential(
+                document,
+                &origin,
+                CredentialField::Password,
+                target,
+                CredentialSecret::new(value_text),
+                true,
+            )
+            .expect("fill");
+        assert_eq!(
+            outcome, invalid,
+            "a refused value or selector never reaches the page"
+        );
+    }
+    assert!(!locked(&page), "a refused fill locks nothing");
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "window.__events.length"
+        ),
+        json!(0),
+        "no input or change event fired"
+    );
+    page.evict().expect("evict");
+}
+
+/// (27) Targeting and the lock's life: a user name never locks; `Auto` finds the one password
+/// input in an open shadow root, refuses two equal candidates unless one is focused, and picks
+/// the one-time-code input by its hint. A fill resumes a paused debugger before writing; the
+/// lock survives an SPA route change and a failed load and ends with the next document. A
+/// renderer that stops answering times the fill out and keeps the lock.
+fn credential_fills_find_their_field_and_the_lock_follows_the_document(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let read = |page: &PageHandle, document, source: &str| {
+        value(page, document, &origin, &main_world(), source)
+    };
+
+    // A user name: no lock, no mark, the same events as typing.
+    let (page, document) = session.create(&format!("{origin}/cred/login?username"));
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Username,
+            auto(false),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: false },
+        "a user name fills without locking"
+    );
+    assert!(!locked(&page), "a user name never locks");
+    assert_eq!(
+        read(
+            &page,
+            document,
+            "const u = document.getElementById('user'); \
+             [u.value, u[Symbol.for('t3code.credentialFilled')] === true, \
+              typeof window.__t3codeCredentialLocked, window.__events, \
+              document.activeElement === u]"
+        ),
+        json!([
+            SECRET,
+            false,
+            "undefined",
+            ["input:user:insertText", "change:user:"],
+            true
+        ]),
+        "the user name holds the value, unmarked, with typing events and focus"
+    );
+    page.evict().expect("evict");
+
+    // Two equal password inputs: only the focused one, and only when asked.
+    let (page, document) = session.create(&format!("{origin}/cred/login?two"));
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(false),
+            false
+        ),
+        FillCredentialOutcome::FieldNotFound,
+        "two equal candidates are refused without focus"
+    );
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(true),
+            false
+        ),
+        FillCredentialOutcome::Filled { locked: false },
+        "the focused candidate is filled when asked"
+    );
+    assert_eq!(
+        read(
+            &page,
+            document,
+            "[document.getElementById('pw').value, document.getElementById('pw2').value]"
+        ),
+        json!(["", SECRET]),
+        "only the focused input holds the value"
+    );
+    page.evict().expect("evict");
+
+    // A one-time code by its hint.
+    let (page, document) = session.create(&format!("{origin}/cred/login?otp"));
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Otp,
+            auto(false),
+            false
+        ),
+        FillCredentialOutcome::Filled { locked: false },
+        "the one-time-code input is found by its hint"
+    );
+    assert_eq!(
+        read(&page, document, "document.getElementById('otp').value"),
+        json!(SECRET),
+        "the one-time code holds the value"
+    );
+    page.evict().expect("evict");
+
+    // (7) A paused debugger, an open shadow root, SPA and failed loads.
+    let (page, document) = session.create(&format!("{origin}/cred/login?shadow&debug&spa"));
+    let id = page.id();
+    page.cdp_subscribe(["Debugger"]).expect("subscribe");
+    page.cdp("Debugger.enable", json!({})).expect("enable");
+    page.cdp("Debugger.pause", json!({})).expect("pause");
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::CdpEvent {
+            page: p, method, ..
+        } if *p == id && method == "Debugger.paused" => Some(()),
+        _ => None,
+    });
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(false),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the shadow-root password fills through a paused debugger"
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(locked(&page), "an SPA route change keeps the lock");
+    let failing = "http://127.0.0.1:9/";
+    page.navigate(failing).expect("navigate");
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::Load(LoadEvent::Error {
+            page: p,
+            main_frame: true,
+            ..
+        }) if *p == id => Some(()),
+        _ => None,
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(locked(&page), "a failed load keeps the lock");
+    let next = session.navigate(&page, &format!("{origin}/cred/check"));
+    wait_unlocked(&page, "the next document ends it");
+    let saw = read(&page, next, "JSON.parse(sessionStorage.getItem('cred'))");
+    assert_eq!(
+        saw["id"],
+        json!("pw"),
+        "the page's record is of the password input"
+    );
+    assert_eq!(saw["value"], json!(SECRET), "written in the shadow root");
+    assert_eq!(
+        saw["locked"],
+        json!(true),
+        "the page saw its lock flag fixed"
+    );
+    let seal = hook(&page, "ConnHost.credentialLock");
+    let resumed = seal["last_seal"]["steps"].as_array().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|s| s["method"] == "Debugger.resume" && s["ok"] == json!(true))
+    });
+    assert!(resumed, "the paused debugger was resumed: {seal}");
+    page.evict().expect("evict");
+
+    // A running debugger: its resume fails harmlessly and the seal still holds.
+    let (page, document) = session.create(&format!("{origin}/cred/login?running"));
+    page.cdp("Debugger.enable", json!({})).expect("enable");
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "a running debugger does not stop the fill"
+    );
+    session.navigate(&page, &format!("{origin}/cred/check?running"));
+    wait_unlocked(&page, "running debugger");
+    let seal = hook(&page, "ConnHost.credentialLock");
+    assert_eq!(seal["last_seal"]["sealed"], json!(true), "{seal}");
+    let resume_failed = seal["last_seal"]["steps"].as_array().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|s| s["method"] == "Debugger.resume" && s["ok"] == json!(false))
+    });
+    assert!(resume_failed, "a running debugger refuses resume: {seal}");
+    page.evict().expect("evict");
+
+    // (8) A renderer that stops answering: the fill times out and the lock stays.
+    let origin_b = session.site_b.clone();
+    let (page, document) = session.create(&format!("{origin_b}/cred/login?hang=1500"));
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin_b,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the fill before the hang locks the document"
+    );
+    std::thread::sleep(Duration::from_millis(2000));
+    let started = Instant::now();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin_b,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::TimedOut,
+        "a renderer that stops answering times the fill out"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the timeout answers near its bound"
+    );
+    assert!(locked(&page), "a dropped answer keeps the lock");
+    page.evict().expect("evict");
 }
