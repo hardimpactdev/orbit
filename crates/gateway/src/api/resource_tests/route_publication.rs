@@ -633,6 +633,7 @@ async fn create_and_update_refuse_reserved_hostnames_wildcards_and_single_labels
     for reserved in [
         "gateway.orbit",
         "Gateway.Orbit",
+        "hub.orbit",
         "metrics.orbit",
         "reverb.orbit",
         "analytics.orbit",
@@ -682,6 +683,7 @@ async fn create_and_update_refuse_reserved_hostnames_wildcards_and_single_labels
     let uri = format!("/api/v1/routes/{id}");
     for reserved in [
         "gateway.orbit",
+        "hub.orbit",
         "metrics.orbit",
         "reverb.orbit",
         "analytics.orbit",

@@ -1,6 +1,6 @@
 use crate::api::{ApiError, ApiResult};
 
-const RESERVED_PLATFORM_LABELS: [&str; 2] = ["gateway", "reverb"];
+const RESERVED_PLATFORM_LABELS: [&str; 3] = ["gateway", "hub", "reverb"];
 
 /// A single lowercase DNS label: 1 to 63 ASCII lowercase letters, digits or inner hyphens.
 pub fn valid_dns_label(label: &str) -> bool {
@@ -29,8 +29,7 @@ pub fn normalize_domain(domain: &str) -> Option<String> {
     (labels >= 2).then_some(d)
 }
 
-/// Whether a normalized domain is a reserved platform hostname (`gateway.`, `metrics.`, `reverb.`,
-/// or `analytics.` under `suffix` or `.orbit`), matching Orbit's `ReservedPrivateHostname`.
+/// Whether a normalized domain is reserved by the platform or an extension under `suffix` or `.orbit`.
 pub fn is_reserved_domain(domain: &str, suffix: &str) -> bool {
     let reserved = |s: &str| {
         domain
@@ -84,4 +83,29 @@ pub fn serves_routes(node: &crate::db::Node) -> bool {
     node.roles
         .iter()
         .any(|role| role.status == "active" && CADDY_ROLES.contains(&role.role.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_reserved_domain, normalize_domain};
+
+    #[test]
+    fn hub_is_reserved_directly_under_the_configured_suffix_and_orbit() {
+        for domain in ["hub.orbit", "HUB.dev.test", "gateway.dev.test"] {
+            let normalized = normalize_domain(domain).unwrap();
+            assert!(is_reserved_domain(&normalized, "dev.test"), "{domain}");
+        }
+    }
+
+    #[test]
+    fn hub_reservation_requires_an_exact_label() {
+        for domain in [
+            "hubcap.orbit",
+            "my-hub.orbit",
+            "github.orbit",
+            "sub.hub.orbit",
+        ] {
+            assert!(!is_reserved_domain(domain, "orbit"), "{domain}");
+        }
+    }
 }
