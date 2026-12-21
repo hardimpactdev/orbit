@@ -240,8 +240,8 @@ const INSTANCE_SNAPSHOT: &str = "SELECT json_object(
     'project', COALESCE((SELECT slug FROM projects WHERE id = i.project_id), ''),
     'node', i.node, 'worker_node', i.worker_node, 'name', i.name, 'status', i.status, 'branch', i.branch, 'domain', i.domain,
     'url', CASE WHEN i.domain IS NOT NULL THEN 'https://' || i.domain ELSE NULL END,
-    'container', i.container, 'kind', i.kind, 'power', i.power, 'starting_commit', i.starting_commit,
-    'created_at', i.created_at, 'updated_at', i.updated_at)
+    'container', i.container, 'kind', i.kind, 'power', i.power, 'ip', i.ip, 'remote_control', i.remote_control,
+    'starting_commit', i.starting_commit, 'created_at', i.created_at, 'updated_at', i.updated_at)
     FROM instances i WHERE i.id = ?1";
 
 const ROUTE_SNAPSHOT: &str = "SELECT json_object(
@@ -546,6 +546,10 @@ struct StoredInstance {
     container: Option<String>,
     kind: String,
     power: String,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    remote_control: Option<String>,
     starting_commit: Option<String>,
     created_at: String,
     updated_at: String,
@@ -776,6 +780,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "container": i.container,
                 "kind": i.kind,
                 "power": i.power,
+                "ip": i.ip,
+                "remote_control": i.remote_control,
                 "starting_commit": i.starting_commit,
                 "created_at": parse_ts(&i.created_at)?,
                 "updated_at": parse_ts(&i.updated_at)?,

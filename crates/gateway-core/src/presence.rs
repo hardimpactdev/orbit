@@ -952,7 +952,7 @@ async fn apply_node_state_bytes(
     if let Some(agent) = observed.agent.clone() {
         apply_agent_state(state, &node_record, agent, at, queue_events).await;
     }
-    if !observed.instance_power.is_empty() {
+    if !observed.instance_power.is_empty() || !observed.vm_observations.is_empty() {
         let state = state.clone();
         let report = observed.clone();
         // An observed wake can wait for Conn revocations. Do not block the presence watch.
@@ -1389,6 +1389,7 @@ mod tests {
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
+            vm_observations: Default::default(),
             vm_templates: Vec::new(),
             agent,
             boot_id,

@@ -52,6 +52,8 @@ pub struct MacContext {
     pub awaiting_fixed_path: bool,
     /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
     pub(crate) routes: Arc<vmpal::Routes>,
+    /// The clones' state links: whether each VM runs, its address and its Remote Control status.
+    pub(crate) links: Arc<vmpal::Links>,
     /// Host-wide native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
     pub(crate) scaleset: Arc<scaleset::NativeRunner>,
 }
@@ -121,6 +123,7 @@ impl MacContext {
             broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
+            vm_observations: self.links.observations(),
             vm_templates,
             agent: None,
             boot_id: None,
@@ -735,12 +738,12 @@ fn dispatch_order_with(
                 })
             };
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
-                vmpal::create(uid, state_dir, &ctx.routes, &model, params)
+                vmpal::create(uid, state_dir, &ctx.routes, &ctx.links, &model, params)
             })
         }
         action::INSTANCE_DESTROY => {
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
-                vmpal::destroy(uid, state_dir, &ctx.routes, params)
+                vmpal::destroy(uid, state_dir, &ctx.routes, &ctx.links, params)
             })
         }
         action::CONN_SESSION_ISSUE => match conn_session_issue(ctx, params) {
@@ -1076,15 +1079,16 @@ pub async fn revalidate_conn_routes(ctx: &Arc<MacContext>) {
     }
 }
 
-/// Publishes the private Conn routes of the clones this Mac's records trust, and closes routes whose clone is gone.
-/// Runs at startup and then on every tick, so a route whose guest or tunnel is not up yet opens once it is.
+/// Publishes the private Conn routes of the clones this Mac's records trust, closes routes whose clone is gone, and
+/// listens for the state link of every clone. Runs at startup and then on every tick, so a route whose guest or tunnel
+/// is not up yet opens once it is, and a link listener a failed list at startup missed opens on a later tick.
 pub async fn reconcile_conn_routes(ctx: &Arc<MacContext>) {
     revalidate_conn_routes(ctx).await;
     let ctx = Arc::clone(ctx);
     let outcome = tokio::task::spawn_blocking(move || {
         let run_as =
             vmpal_run_as(ctx.primary_user.as_deref()).map_err(|e| e.message().to_owned())?;
-        vmpal::recover_routes(run_as, Path::new(&ctx.state_dir), &ctx.routes)
+        vmpal::recover_routes(run_as, Path::new(&ctx.state_dir), &ctx.routes, &ctx.links)
     })
     .await;
     match outcome {
@@ -1565,6 +1569,7 @@ mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
+            links: Arc::new(vmpal::Links::unused()),
             scaleset,
         }
     }

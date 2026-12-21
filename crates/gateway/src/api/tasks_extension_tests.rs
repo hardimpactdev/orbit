@@ -6002,6 +6002,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
+            vm_observations: Default::default(),
             vm_templates: Vec::new(),
             agent: None,
             boot_id: None,

@@ -50,11 +50,17 @@ fi
 /usr/bin/git rev-parse HEAD
 "#;
 
-struct Destroy<'a>(u64, std::path::PathBuf, &'a Routes);
+struct Destroy<'a>(u64, std::path::PathBuf, &'a Routes, &'a super::Links);
 
 impl Drop for Destroy<'_> {
     fn drop(&mut self) {
-        let _ = destroy(None, &self.1, self.2, &json!({"instance_id": self.0}));
+        let _ = destroy(
+            None,
+            &self.1,
+            self.2,
+            self.3,
+            &json!({"instance_id": self.0}),
+        );
     }
 }
 
@@ -143,10 +149,12 @@ fn verify_check_merge_base_and_export_in_a_real_clone() {
     let instance_id = 9_100_000_000 + u64::from(std::process::id());
     let state = tempfile::tempdir().expect("state dir");
     let (routes, listen) = smoke_routes();
+    let links = super::Links::in_dir(&state.path().join("vm-link"));
     create(
         None,
         state.path(),
         &routes,
+        &links,
         &smoke_model,
         &json!({
             "instance_id": instance_id,
@@ -155,7 +163,7 @@ fn verify_check_merge_base_and_export_in_a_real_clone() {
         }),
     )
     .expect("create the clone");
-    let _destroy = Destroy(instance_id, state.path().to_path_buf(), &routes);
+    let _destroy = Destroy(instance_id, state.path().to_path_buf(), &routes, &links);
     let host = SystemHost::new(None);
     let guest = GuestVm::new(&host, instance_id);
 

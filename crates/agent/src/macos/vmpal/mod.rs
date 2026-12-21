@@ -25,6 +25,7 @@ mod export;
 mod git;
 mod guest;
 mod lifecycle;
+mod link;
 mod names;
 mod parse;
 mod ports;
@@ -55,6 +56,9 @@ use git::Origin;
 use guest::{HostSource, VmGuest};
 use lifecycle::Services;
 pub(crate) use lifecycle::{Host, ModelFiles};
+pub(crate) use link::Links;
+#[cfg(target_os = "macos")]
+pub(crate) use link::dir as link_dir;
 use ports::{MIN_PORT, Ports, Reservation};
 use route::Key;
 pub(crate) use route::Routes;
@@ -108,11 +112,14 @@ fn done(elapsed: Duration) -> Value {
 /// the server answers through it. The clone's forward port, the endpoint and the server's environment id are then reserved, so the relay
 /// can reach the server and a restart can publish it again. An order with `remote_control.port` holds a second endpoint
 /// on the same address at that port the same way, forwarding to the guest's Remote Control, and it is reserved with the
-/// first. A failed create leaves no VM, no route and no reservation.
+/// first. Before the clone is configured the Instance's state link socket listens ([`link`]), owned by `run_as`, and
+/// `Configure` forwards the guest's vsock port into it. A failed create leaves no VM, no route, no link socket and no
+/// reservation.
 pub(crate) fn create(
     run_as: Option<u32>,
     state_dir: &Path,
     routes: &Routes,
+    links: &Links,
     model: &dyn Fn(u64) -> Result<ModelFiles, String>,
     params: &Value,
 ) -> Result<Value, ActionError> {
@@ -131,11 +138,13 @@ pub(crate) fn create(
         environment: &environment,
         origin: &origin,
         owner: run_as,
+        vm_link: None,
     };
     let mut receipt = reserving(
         &SystemHost::new(run_as),
         &Ports::new(state_dir),
         routes,
+        links,
         &services,
         params,
     )?;
@@ -186,11 +195,13 @@ fn template_host(run_as: Option<u32>, cancel: Arc<AtomicBool>) -> SystemHost {
 
 /// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
 /// connections close, then the clone goes, and with it the reservation and the mark. A destroy that fails keeps both,
-/// so no reconciliation or restart publishes the clone again and the destroy can be retried.
+/// so no reconciliation or restart publishes the clone again and the destroy can be retried. The state link's listener,
+/// its links and its socket close with the route.
 pub(crate) fn destroy(
     run_as: Option<u32>,
     state_dir: &Path,
     routes: &Routes,
+    links: &Links,
     params: &Value,
 ) -> Result<Value, ActionError> {
     let wait = Instant::now();
@@ -200,6 +211,7 @@ pub(crate) fn destroy(
         &SystemHost::new(run_as),
         &Ports::new(state_dir),
         routes,
+        links,
         &git::MirrorOrigin::new(state_dir),
         params,
     )?;
@@ -218,7 +230,9 @@ pub(crate) fn revalidate_routes(routes: &Routes) -> Vec<u64> {
 /// evidence first (even when VMPal's list cannot be read), every clone VMPal lists that holds a full reservation and is
 /// not tearing down gets its route once its tunnel is verified and its Conn Server names the recorded environment
 /// inside the guest and through the forward, and a route whose clone or reservation is gone, or whose teardown began,
-/// closes. It never removes a clone or a reservation. Answers the Instances whose routes still wait.
+/// closes. It never removes a clone or a reservation. Every listed clone that is not tearing down also listens for its
+/// state link again, owned by `run_as`, and the link sockets of clones that are gone are removed ([`Links::recover`]).
+/// Answers the Instances whose routes still wait.
 ///
 /// # Errors
 /// VMPal's list cannot be read; invalidated live routes have already been closed, and no recovery runs then.
@@ -226,9 +240,26 @@ pub(crate) fn recover_routes(
     run_as: Option<u32>,
     state_dir: &Path,
     routes: &Routes,
+    links: &Links,
 ) -> Result<Vec<u64>, String> {
     let _exclusive = exclusive();
-    recovering(&SystemHost::new(run_as), &Ports::new(state_dir), routes)
+    let host = SystemHost::new(run_as);
+    let ports = Ports::new(state_dir);
+    // Recheck live routes before consulting VMPal so failed inventory never keeps an invalid route open.
+    routes.revalidate();
+    let clones = lifecycle::clone_instances(&host)?;
+    linking(&clones, &ports, links, run_as);
+    recovering_listed(&host, &ports, routes, clones)
+}
+
+/// Listens for the state link of every clone in `clones` that is not tearing down, and removes the other sockets.
+fn linking(clones: &[u64], ports: &Ports, links: &Links, owner: Option<u32>) {
+    let live: Vec<u64> = clones
+        .iter()
+        .copied()
+        .filter(|instance| !ports.tearing_down(*instance))
+        .collect();
+    links.recover(&live, owner);
 }
 
 /// The Conn relay's `conn.session_revoke` for the clone of the order's Instance, through its forward.
@@ -243,15 +274,17 @@ fn reserving(
     host: &dyn Host,
     ports: &Ports,
     routes: &Routes,
+    links: &Links,
     services: &Services<'_>,
     params: &Value,
 ) -> Result<Value, ActionError> {
     let Some(instance) = params["instance_id"].as_u64() else {
         return lifecycle::create(host, services, params);
     };
-    // Nothing of an earlier attempt outlives a failed create: no route, no reservation.
+    // Nothing of an earlier attempt outlives a failed create: no route, no link socket, no reservation.
     let abandon = |error: ActionError| -> ActionError {
         routes.close(instance);
+        links.close(instance);
         match ports.release(instance) {
             Ok(()) => error,
             Err(cleanup) => ActionError::from_parts(
@@ -277,9 +310,23 @@ fn reserving(
         Ok(held) => held,
         Err(error) => return Err(abandon(error)),
     };
+    let socket = match links.listen(instance, services.owner) {
+        Ok(socket) => socket,
+        Err(error) => {
+            return Err(abandon(ActionError::from_parts(
+                format!("cannot listen for the VM state link: {error}"),
+                None,
+                Some("network".into()),
+            )));
+        }
+    };
     let held = hold.elapsed();
+    let services = Services {
+        vm_link: Some(&socket),
+        ..*services
+    };
     // The create checks that the forward answers the id the clone's server names inside the guest.
-    let mut created = lifecycle::create(host, services, params).map_err(abandon)?;
+    let mut created = lifecycle::create(host, &services, params).map_err(abandon)?;
     let environment = created["conn"]["environment_id"]
         .as_str()
         .unwrap_or_default()
@@ -388,6 +435,7 @@ fn releasing(
     host: &dyn Host,
     ports: &Ports,
     routes: &Routes,
+    links: &Links,
     origin: &dyn Origin,
     params: &Value,
 ) -> Result<Value, ActionError> {
@@ -403,6 +451,7 @@ fn releasing(
             )
         })?;
         routes.close(instance);
+        links.close(instance);
     }
     let teardown = teardown.elapsed();
     let mut removed = lifecycle::destroy(host, origin, params)?;
@@ -415,10 +464,21 @@ fn releasing(
     Ok(removed)
 }
 
+#[cfg(test)]
 fn recovering(host: &dyn Host, ports: &Ports, routes: &Routes) -> Result<Vec<u64>, String> {
     // Recheck live routes before consulting VMPal so failed inventory never keeps an invalid route open.
     routes.revalidate();
     let clones = lifecycle::clone_instances(host)?;
+    recovering_listed(host, ports, routes, clones)
+}
+
+/// [`recover_routes`] once VMPal listed `clones`.
+fn recovering_listed(
+    host: &dyn Host,
+    ports: &Ports,
+    routes: &Routes,
+    clones: Vec<u64>,
+) -> Result<Vec<u64>, String> {
     for instance in routes.instances() {
         // An Instance's routes open and close together: one left without the other is closed and recovered whole.
         let complete = ports.reservation(instance).is_some_and(|reservation| {
@@ -559,6 +619,61 @@ mod tests {
 
     const HELD: &str = "34b47148-e42d-4eb9-ba80-136a207be51f";
 
+    /// Link sockets in a folder of their own, served by a runtime of their own.
+    struct TestLinks {
+        links: Links,
+        _dir: tempfile::TempDir,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl std::ops::Deref for TestLinks {
+        type Target = Links;
+
+        fn deref(&self) -> &Links {
+            &self.links
+        }
+    }
+
+    fn test_links() -> TestLinks {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        TestLinks {
+            links: Links::new(
+                dir.path().to_path_buf(),
+                runtime.handle().clone(),
+                Arc::new(tokio::sync::Notify::new()),
+            ),
+            _dir: dir,
+            _runtime: runtime,
+        }
+    }
+
+    #[test]
+    fn route_recovery_listens_for_every_listed_clone_that_is_not_tearing_down() {
+        let state = tempfile::tempdir().unwrap();
+        let ports = Ports::new(state.path());
+        let links = test_links();
+        // A socket an earlier process left for a clone that is gone.
+        std::fs::create_dir_all(links.socket(9).parent().unwrap()).unwrap();
+        std::fs::write(links.socket(9), b"").unwrap();
+        ports.begin_teardown(8).unwrap();
+        linking(&[7, 8], &ports, &links, None);
+        assert!(links.socket(7).exists());
+        assert!(
+            !links.socket(8).exists(),
+            "a clone tearing down gets no link"
+        );
+        assert!(!links.socket(9).exists());
+        // Recovery again keeps the listener it opened.
+        linking(&[7], &ports, &links, None);
+        assert!(links.socket(7).exists());
+        std::os::unix::net::UnixStream::connect(links.socket(7)).unwrap();
+    }
+
     #[test]
     fn phases_match_linux_receipts_to_the_nearest_tenth() {
         assert_eq!(
@@ -589,6 +704,7 @@ mod tests {
         /// Probed in the middle of a create, after the clone booted: whether the private endpoint reached nothing then.
         probe: std::cell::Cell<Option<SocketAddrV4>>,
         refused_during: std::cell::RefCell<Vec<bool>>,
+        links: TestLinks,
         _state: tempfile::TempDir,
     }
 
@@ -601,6 +717,7 @@ mod tests {
                 routes: routes_for(listen),
                 probe: std::cell::Cell::new(None),
                 refused_during: std::cell::RefCell::default(),
+                links: test_links(),
                 _state: state,
             }
         }
@@ -621,8 +738,16 @@ mod tests {
                 environment: &environment,
                 origin: &origin,
                 owner: None,
+                vm_link: None,
             };
-            reserving(&self.host, &self.ports, &self.routes, &services, params)
+            reserving(
+                &self.host,
+                &self.ports,
+                &self.routes,
+                &self.links,
+                &services,
+                params,
+            )
         }
 
         fn destroy(&self, instance: u64) -> Result<Value, ActionError> {
@@ -630,6 +755,7 @@ mod tests {
                 &self.host,
                 &self.ports,
                 &self.routes,
+                &self.links,
                 &FakeOrigin::default(),
                 &json!({"instance_id": instance}),
             )
@@ -680,6 +806,22 @@ mod tests {
         );
         // The relay's own path is unchanged: VMPal's loopback forward.
         assert_eq!(mac.ports.get(7), Some(port));
+        // The guest's state link is forwarded into the Instance's socket, which listens before the clone is configured.
+        let socket = mac.links.socket(7);
+        assert!(socket.exists());
+        let configure = mac
+            .host
+            .runs
+            .borrow()
+            .iter()
+            .find(|run| matches!(run, VmpalCommand::Configure { .. }))
+            .unwrap()
+            .args();
+        assert!(configure.windows(2).any(|w| w
+            == [
+                "--vsock-forward",
+                &format!("5780:{}:to-mac", socket.display())
+            ]));
         // A remote caller with the held session opens the thread at the advertised address and streams both ways.
         assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
         let mut stream = open_stream(at, HELD);
@@ -692,6 +834,7 @@ mod tests {
         }
         assert!(ended(&mut stream), "teardown ends retained connections");
         assert!(refused(at), "teardown removes the listener");
+        assert!(!socket.exists(), "teardown removes the link socket");
         assert_eq!(mac.ports.get(7), None);
         assert!(!mac.host.has_vm("orbit-task-7"));
 
@@ -991,6 +1134,7 @@ mod tests {
         let error = mac.create(&order(listen, port)).unwrap_err();
         assert_eq!(error.phase(), Some("start"));
         assert!(refused(at), "the route opened for the create is closed");
+        assert!(!mac.links.socket(7).exists(), "no link socket outlives it");
         assert_eq!(mac.ports.get(7), None);
         assert!(!mac.host.has_vm("orbit-task-7"));
     }
@@ -1390,9 +1534,18 @@ mod tests {
             environment: &environment,
             origin: &origin,
             owner: None,
+            vm_link: None,
         };
 
-        let err = reserving(&host, &ports, &routes, &services, &order(listen, port)).unwrap_err();
+        let err = reserving(
+            &host,
+            &ports,
+            &routes,
+            &test_links(),
+            &services,
+            &order(listen, port),
+        )
+        .unwrap_err();
         assert!(err.message().contains("conn.listen_unavailable"), "{err:?}");
         assert!(
             !host.has_vm("orbit-task-7"),
@@ -1410,8 +1563,17 @@ mod tests {
             environment: &environment,
             origin: &origin,
             owner: None,
+            vm_link: None,
         };
-        reserving(&host, &ports, &routes, &services, &order(listen, port)).unwrap();
+        reserving(
+            &host,
+            &ports,
+            &routes,
+            &test_links(),
+            &services,
+            &order(listen, port),
+        )
+        .unwrap();
         assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
         routes.close(7);
     }
@@ -1453,8 +1615,17 @@ mod tests {
             environment: &environment,
             origin: &origin,
             owner: None,
+            vm_link: None,
         };
-        reserving(&host, &ports, &routes, &services, &order(listen, port)).unwrap();
+        reserving(
+            &host,
+            &ports,
+            &routes,
+            &test_links(),
+            &services,
+            &order(listen, port),
+        )
+        .unwrap();
         // A stale reservation for a nonexistent clone must never create or revive a guest/route.
         let stale_port = unbound_port(listen);
         ports

@@ -26,6 +26,12 @@ pub mod status {
     pub const DESTROYING: &str = "destroying";
 }
 
+/// Whether a macOS VM's Remote Control accepts viewers, as its state link reports it.
+pub mod remote_control {
+    pub const READY: &str = "ready";
+    pub const NOT_READY: &str = "not_ready";
+}
+
 /// Whether a development Instance's container runs or sleeps.
 pub mod power {
     pub const AWAKE: &str = "awake";
@@ -88,6 +94,11 @@ pub struct Instance {
     pub php_version: Option<String>,
     /// The Instance's Bun minor override; `None` takes its Project's.
     pub bun_version: Option<String>,
+    /// A macOS VM's IPv4 address, as its state link last reported it; `None` until a link reported one.
+    pub ip: Option<String>,
+    /// Whether a macOS VM's Remote Control accepts viewers ([`remote_control`]), as its state link last reported it;
+    /// `None` for an Instance whose link never opened.
+    pub remote_control: Option<String>,
 }
 
 /// Automatic deployment policy for production and development default Instances. The deployment history
@@ -170,7 +181,7 @@ macro_rules! columns {
          source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
          release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
          auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power, ", never_sleep!(), ", \
-         php_version, bun_version, worker_node, ", effective_metrics!())
+         php_version, bun_version, worker_node, ", effective_metrics!(), ", ip, remote_control")
     };
 }
 
@@ -221,6 +232,8 @@ fn row(r: &Row) -> Result<Instance> {
         bun_version: r.try_get(30)?,
         worker_node: r.try_get(31)?,
         metrics: r.try_get::<i64>(32)? != 0,
+        ip: r.try_get(33)?,
+        remote_control: r.try_get(34)?,
     })
 }
 
@@ -940,6 +953,61 @@ pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<
             crate::extensions::linux_task_capacity_changed().await?;
         }
         realtime::updated(Record::Instance(id)).await
+    })
+    .await
+}
+
+/// What the Gateway holds of an active Instance that a node's VM observation may change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmState {
+    pub id: i64,
+    pub power: String,
+    pub ip: Option<String>,
+    pub remote_control: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// The active Instances on `node`, with their power, VM address and Remote Control status.
+pub async fn vm_states(node: &str) -> Result<Vec<VmState>> {
+    sql("SELECT id, power, ip, remote_control, updated_at FROM instances WHERE node = ?1 AND status = 'active'")?
+        .bind(node)
+        .select()
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(VmState {
+                id: r.try_get(0)?,
+                power: r.try_get(1)?,
+                ip: r.try_get(2)?,
+                remote_control: r.try_get(3)?,
+                updated_at: time(r, 4)?,
+            })
+        })
+        .collect()
+}
+
+/// Records an active Instance's VM address and Remote Control status and announces the change. False when the
+/// Instance is no longer active or already holds both.
+pub async fn set_vm_observation(
+    id: i64,
+    ip: Option<&str>,
+    remote_control: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    crate::db::transaction(async |_| {
+        let changed = sql("UPDATE instances SET ip = ?2, remote_control = ?3, updated_at = ?4
+                 WHERE id = ?1 AND status = 'active' AND (ip IS NOT ?2 OR remote_control IS NOT ?3)")?
+        .bind(id)
+        .bind(ip)
+        .bind(remote_control)
+        .bind(ts(now))
+        .update()
+        .await?
+            > 0;
+        if changed {
+            realtime::updated_observed(Record::Instance(id)).await?;
+        }
+        Ok(changed)
     })
     .await
 }

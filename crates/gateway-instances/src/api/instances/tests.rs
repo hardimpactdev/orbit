@@ -2178,6 +2178,7 @@ fn applied_report(
         broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
+        vm_observations: Default::default(),
         vm_templates: Vec::new(),
         agent: None,
         boot_id: None,
@@ -3315,3 +3316,45 @@ async fn instance_list_and_show_expose_is_task_and_purpose(app: Application) {
 }
 
 mod replication;
+
+#[laravel::test(app = crate::app::testing)]
+async fn show_and_list_expose_the_vm_observations_ip_and_remote_control(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    let linked = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let never = instance_on("dev", "blog", "laravel-app", status::ACTIVE).await;
+    idb::set_vm_observation(linked, Some("192.168.64.5"), "ready", Utc::now())
+        .await
+        .unwrap();
+
+    let (st, body) = call(&s, Method::GET, &format!("{I}/{linked}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["ip"], "192.168.64.5");
+    assert_eq!(body["data"]["remote_control"], "ready");
+    // An Instance whose link never opened shows neither.
+    let (st, body) = call(&s, Method::GET, &format!("{I}/{never}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["ip"], Value::Null);
+    assert_eq!(body["data"]["remote_control"], Value::Null);
+
+    let (st, list) = call(&s, Method::GET, &format!("{I}?node=dev"), None).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let item = |id: i64| {
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(item(linked)["ip"], "192.168.64.5");
+    assert_eq!(item(linked)["remote_control"], "ready");
+    assert_eq!(item(never)["ip"], Value::Null);
+    assert!(
+        item(never)
+            .as_object()
+            .unwrap()
+            .contains_key("remote_control")
+    );
+}

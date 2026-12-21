@@ -59,6 +59,7 @@ pub mod station;
 pub mod storage;
 pub mod tool_pins;
 pub mod version;
+pub mod vm_link;
 pub mod websocket_apps;
 
 pub use health_check::{DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS};

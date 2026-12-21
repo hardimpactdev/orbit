@@ -32836,6 +32836,8 @@
           "kind",
           "candidate_instance_id",
           "release",
+          "ip",
+          "remote_control",
           "never_sleep",
           "metrics",
           "created_at",
@@ -33048,7 +33050,26 @@
               "awake",
               "asleep"
             ],
-            "description": "Whether the development Instance's container runs (`awake`) or sleeps after `instance:sleep` (`asleep`). A wake, a visit to its Route or a transfer makes it `awake`."
+            "description": "Whether the development Instance's container runs (`awake`) or sleeps after `instance:sleep` (`asleep`). A wake, a visit to its Route or a transfer makes it `awake`. A macOS VM follows its state link: an open link makes it `awake`, a closed one `asleep`; a VM whose link never opened keeps its power."
+          },
+          "ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A macOS VM's IPv4 address, as its state link last reported it. Null for a Linux Instance, before the VM's link reported an address and after it stopped."
+          },
+          "remote_control": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ready",
+              "not_ready",
+              null
+            ],
+            "description": "Whether a macOS VM's Remote Control accepts viewers, as its state link last reported it: `ready`, or `not_ready` while it starts or once the VM stopped. Null for an Instance whose link never opened: a Linux Instance, or a clone created before the link."
           },
           "deployment_branch": {
             "type": [
