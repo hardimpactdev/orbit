@@ -1681,6 +1681,7 @@ version = "0.1.0"
 dependencies = [
  "conn-client",
  "conn-contract",
+ "conn-web-proto",
  "futures",
  "reqwest",
  "serde",
