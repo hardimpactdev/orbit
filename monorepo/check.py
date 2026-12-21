@@ -13,7 +13,8 @@
 
 With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
 `run` exits 0 when every check passed, 1 when an executed check failed and 2 on a setup, infrastructure or
-usage failure; a check failure wins when both occur. `--report` is written in every case, early failures included.
+usage failure, a step's setup exit included (step_failure_class); a check failure wins when both occur.
+`--report` is written in every case, early failures included.
 
 Each product keeps its own workspaces, toolchains and commands. The selection comes from
 tools/ci-plan, the planner CI uses, so a local plan and CI's plan never disagree; this file turns
@@ -33,6 +34,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -412,15 +414,38 @@ def missing_tool(s: Step, argv: list[str] | None = None) -> str:
 
 # The exit-code contract of `run` (and of monorepo/task-check.sh, which forwards it):
 #   0  every check passed;
-#   1  a check failed: a step ran and its program exited non-zero;
+#   1  a check failed: a step ran and its program exited non-zero, other than with a setup exit;
 #   2  setup, infrastructure or usage: a missing tool, a lockfile the run changed, no executed step, an
-#      empty or unreadable range, a planning error, a step that could not start, or an unwritable report.
+#      empty or unreadable range, a planning error, a step that could not start, or an unwritable report;
+#      also a step whose exit says its environment failed, not its code (step_failure_class).
 # When both classes occur, a check failure wins (exit 1): no setup fix makes a failed check pass, and the report
 # still lists every setup failure.
 EXIT_PASSED, EXIT_CHECK, EXIT_SETUP = 0, 1, 2
 STATUS = {EXIT_PASSED: "passed", EXIT_CHECK: "check_failure", EXIT_SETUP: "setup_failure"}
 # The agent keeps the first 64 summaries (crates/proto/src/instance_check.rs).
 REPORT_STEPS = 64
+
+
+# Signals something outside the step sends (a closed terminal, Ctrl-C, the OOM killer, a timeout or a stopped
+# runner), as a negative status or as a shell's 128 + signal. A crash (SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE)
+# stays a check failure: the code under test raised it.
+EXTERNAL_SIGNALS = frozenset({signal.SIGHUP, signal.SIGINT, signal.SIGKILL, signal.SIGTERM})
+# 124: GNU timeout ended the program; 126: the program cannot execute; 127: the command was not found.
+SETUP_EXITS = frozenset({124, 126, 127})
+# dev/cargo.sh refuses before cargo starts: 11 when free disk stays below its floor, 2 when the target folder is
+# on a tmpfs /tmp. Cargo itself exits 101 (or 1) on a failed build or test.
+CARGO_GUARD_EXITS = frozenset({2, 11})
+
+
+def step_failure_class(argv: list[str], rc: int) -> str:
+    """The class of a step that ran and exited `rc` != 0: "setup" when the environment failed, else "check"."""
+    if rc < 0:
+        return "setup" if -rc in EXTERNAL_SIGNALS else "check"
+    if rc in SETUP_EXITS or rc - 128 in EXTERNAL_SIGNALS:
+        return "setup"
+    if argv and (argv[0] == "dev/cargo.sh" or argv[0].endswith("/dev/cargo.sh")) and rc in CARGO_GUARD_EXITS:
+        return "setup"
+    return "check"
 
 
 def conn_timings(path: Path, rc: int) -> list[dict]:
@@ -556,8 +581,10 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
                                          message=f"cannot start {argv[0]}: {error.strerror or error}"))
             continue
         secs = round(time.monotonic() - start, 1)
-        print(f"{'PASS' if rc == 0 else 'FAIL'}  {name} in {secs}s (exit {rc})", flush=True)
-        results.append({**base, "result": "passed" if rc == 0 else "failed", "failure": None if rc == 0 else "check",
+        failure = None if rc == 0 else step_failure_class(argv, rc)
+        verdict = {None: "PASS", "check": "FAIL", "setup": "FAIL (setup)"}[failure]
+        print(f"{verdict}  {name} in {secs}s (exit {rc})", flush=True)
+        results.append({**base, "result": "passed" if rc == 0 else "failed", "failure": failure,
                         "seconds": secs, "exit_code": rc})
         if substeps:
             results[-1]["substeps"] = substeps

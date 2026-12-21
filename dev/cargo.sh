@@ -12,7 +12,11 @@
 #   - Refuses CARGO_TARGET_DIR inside a tmpfs /tmp (prevents RAM/swap exhaustion).
 #   - Maps builds inside ~/orbit-builds/<task> to ~/cargo-target/<task> when CARGO_TARGET_DIR is unset.
 #   - Enables sccache (if installed), CARGO_INCREMENTAL=0, and line-tables-only debuginfo for faster dev/test links.
-#   - Runs dev/fanout/fanout-prune.sh --quiet before starting and refuses if free disk < 20 GiB.
+#   - Runs dev/fanout/fanout-prune.sh --quiet before starting and refuses (exit 11) if free disk < 20 GiB. Below that
+#     floor it first reclaims disposable, git-ignored build caches inside the repository (MIG_CARGO_WORKSPACE_ROOT,
+#     default this checkout): target/gateway-negative, target/conn-gateway-api, target/conn-root, the release folders
+#     (kept for a release build) and the debug/incremental folders (unused under CARGO_INCREMENTAL=0), stopping at
+#     the floor. MIG_CARGO_WORKSPACE_PRUNE=0 turns this off.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -116,6 +120,148 @@ if [ "$(uname -s)" = "Linux" ] && [ -x "$here/fanout/fanout-prune.sh" ]; then
   "$here/fanout/fanout-prune.sh" --quiet || true
 fi
 
+disk_avail_gb() {
+  python3 -I -c 'import os, sys; st = os.statvfs(sys.argv[1]); print(int(st.f_bavail * st.f_frsize // (1024 ** 3)))' "$1" 2>/dev/null || echo ""
+}
+
+# Below the disk floor, delete the repository's disposable Cargo build caches, most disposable first, until the floor
+# is met again: fanout-prune.sh only looks outside the checkout. Arguments: the folder to measure, the floor in GiB and
+# this run's cargo arguments. Best effort; it never fails the run.
+reclaim_workspace_caches() {
+  local check_path=$1 floor=$2 release_build=0 prev="" arg
+  shift 2
+  local repo_root="${MIG_CARGO_WORKSPACE_ROOT:-$(cd "$here/.." && pwd)}"
+  # Target folders this build names: they are never pruned. Arguments after the first `--` belong to the program.
+  local -a target_dirs=()
+  [ -n "${CARGO_TARGET_DIR:-}" ] && target_dirs+=("$CARGO_TARGET_DIR")
+  [ -n "${CARGO_BUILD_TARGET_DIR:-}" ] && target_dirs+=("$CARGO_BUILD_TARGET_DIR")
+  # `cargo bench` builds with the bench profile, which writes into release/.
+  [ "${1:-}" = bench ] && release_build=1
+  for arg in "$@"; do
+    [ "$arg" = "--" ] && break
+    case "$prev" in
+      --target-dir) target_dirs+=("$arg") ;;
+      --profile) case "$arg" in release | release-*) release_build=1 ;; esac ;;
+    esac
+    case "$arg" in
+      -r | --release | --profile=release | --profile=release-*) release_build=1 ;;
+      --target-dir=*) target_dirs+=("${arg#--target-dir=}") ;;
+    esac
+    prev=$arg
+  done
+  python3 -I - "$repo_root" "$check_path" "$floor" "$release_build" "$PWD" \
+    ${target_dirs[@]+"${target_dirs[@]}"} <<'PY' || true
+import os
+import shutil
+import subprocess
+import sys
+
+root, check_path, floor, release_build, cwd, *targets = sys.argv[1:]
+floor = int(floor)
+TARGETS = ("target", "conn/apps/server/target", "conn/target", "contracts/target")
+candidates = ["target/gateway-negative", "target/conn-gateway-api", "target/conn-root"]
+if release_build != "1":
+    candidates += [t + "/release" for t in TARGETS]
+candidates += [t + "/debug/incremental" for t in TARGETS]
+
+
+def avail_gb():
+    try:
+        st = os.statvfs(check_path)
+    except OSError:
+        return None
+    return st.f_bavail * st.f_frsize // 1024 ** 3
+
+
+def within(child, parent):
+    """`child` is `parent` or below it (both real paths)."""
+    return child == parent or child.startswith(parent.rstrip("/") + "/")
+
+
+def live_paths():
+    """Real paths of every readable process's cwd and open files, as fanout-prune.sh's safety rule reads them."""
+    paths = set()
+    for pid in os.listdir("/proc") if os.path.isdir("/proc") else ():
+        if not pid.isdigit():
+            continue
+        try:
+            paths.add(os.path.realpath(os.readlink(f"/proc/{pid}/cwd")))
+        except OSError:
+            pass
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith("/"):
+                paths.add(os.path.realpath(target))
+    return paths
+
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def git_disposable(real_root, rel):
+    """Git ignores `rel` and tracks nothing under it. Any doubt (no git, not a repository) keeps it."""
+    try:
+        tracked = subprocess.run(["git", "-C", real_root, "ls-files", "-z", "--", rel],
+                                 capture_output=True, env=GIT_ENV, timeout=60)
+        if tracked.returncode != 0 or tracked.stdout:
+            return False
+        ignored = subprocess.run(["git", "-C", real_root, "check-ignore", "-q", "--", rel],
+                                 capture_output=True, env=GIT_ENV, timeout=60)
+        return ignored.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+real_root = os.path.realpath(root)
+real_cwd = os.path.realpath(cwd)
+real_targets = [os.path.realpath(t) for t in targets if t]
+try:
+    check_dev = os.stat(check_path).st_dev
+except OSError:
+    sys.exit(0)
+live = None
+pruned = []
+for rel in candidates:
+    free = avail_gb()
+    if free is None or free >= floor:
+        break
+    path = os.path.join(real_root, rel)
+    try:
+        # No symlink anywhere on the way: the path must already be its own real path, strictly inside the root.
+        if os.path.islink(path) or not os.path.isdir(path) or os.path.realpath(path) != path:
+            continue
+        if not path.startswith(real_root.rstrip("/") + "/"):
+            continue
+        # Never the folder this build runs in or a folder above it, nor a target folder this build names.
+        if within(real_cwd, path) or any(within(t, path) or within(path, t) for t in real_targets):
+            continue
+        # Deleting on another filesystem frees nothing where the build writes.
+        if os.stat(path).st_dev != check_dev:
+            continue
+        if not git_disposable(real_root, rel):
+            continue
+        if live is None:
+            live = live_paths()
+        if any(within(p, path) for p in live):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        continue
+    pruned.append(rel if not os.path.lexists(path) else rel + " (partly)")
+if pruned:
+    free = avail_gb()
+    print(f"dev/cargo.sh: below the {floor}G disk floor, pruned disposable build caches in {real_root}: "
+          f"{', '.join(pruned)}; now {'?' if free is None else free}G free on {check_path}", file=sys.stderr)
+PY
+}
+
 # Refuse starting a build if the target filesystem is critically low on disk space.
 disk_floor_gb="${MIG_CARGO_MIN_DISK_GB:-20}"
 if [ "$disk_floor_gb" -gt 0 ] 2>/dev/null && command -v python3 >/dev/null 2>&1; then
@@ -123,7 +269,11 @@ if [ "$disk_floor_gb" -gt 0 ] 2>/dev/null && command -v python3 >/dev/null 2>&1;
   while [ ! -e "$check_path" ] && [ "$check_path" != "/" ]; do
     check_path=$(dirname "$check_path")
   done
-  avail_gb=$(python3 -I -c 'import os, sys; st = os.statvfs(sys.argv[1]); print(int(st.f_bavail * st.f_frsize // (1024 ** 3)))' "$check_path" 2>/dev/null || echo "")
+  avail_gb=$(disk_avail_gb "$check_path")
+  if [ -n "$avail_gb" ] && [ "$avail_gb" -lt "$disk_floor_gb" ] && [ "${MIG_CARGO_WORKSPACE_PRUNE:-1}" != 0 ]; then
+    reclaim_workspace_caches "$check_path" "$disk_floor_gb" "$@"
+    avail_gb=$(disk_avail_gb "$check_path")
+  fi
   if [ -n "$avail_gb" ] && [ "$avail_gb" -lt "$disk_floor_gb" ]; then
     echo "dev/cargo.sh: refusing build — only ${avail_gb}G free on $check_path (floor ${disk_floor_gb}G); run dev/fanout/fanout-prune.sh" >&2
     exit 11
