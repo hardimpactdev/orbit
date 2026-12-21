@@ -25,6 +25,7 @@ pub async fn node_add(
 ) -> JobResult {
     let name = target.name.clone();
     let roles = target.roles.clone();
+    let is_serving = state.is_serving_node(&name);
     let mut joined = false;
     let res = add_node(&state, target, started, check_in_deadline, &mut joined).await;
     if res.is_ok() {
@@ -37,14 +38,24 @@ pub async fn node_add(
             if joined || db::node_seal_key(&name).await?.flatten().is_some() {
                 return Ok(false);
             }
-            db::revoke_unjoined_node(&name).await
+            if is_serving {
+                db::revoke_unjoined_serving_node(&name).await
+            } else {
+                db::revoke_unjoined_node(&name).await
+            }
         })
         .await
         .map_err(db_err)?;
         if revoked {
             state.presence.forget(&name);
             state.node_states.forget(&name);
-            crate::vpn::refresh(&state).await;
+            if is_serving {
+                if let Err(error) = crate::nats_auth::disconnect_node(&state, &name).await {
+                    tracing::warn!(%name, %error, "disconnecting the serving host's NATS connections after unjoined failure failed");
+                }
+            } else {
+                crate::vpn::refresh(&state).await;
+            }
         }
     }
     res
@@ -89,10 +100,12 @@ async fn add_node(
         }
         None => bootstrap_node(state, &target, operation).await?,
     };
+    let is_serving = state.is_serving_node(&name);
     if !*joined {
         // A restart can leave the step committed before the hub has authorized the peer.
-        if node.wireguard_public_key.is_some()
-            || bootstrap.result["output"]["wireguard_public_key"].is_string()
+        if !is_serving
+            && (node.wireguard_public_key.is_some()
+                || bootstrap.result["output"]["wireguard_public_key"].is_string())
         {
             crate::vpn::publish_hub_changed(state).await?;
         }
@@ -105,6 +118,10 @@ async fn add_node(
         })
         .await?;
         *joined = true;
+    }
+    if !node.agent {
+        db::activate_adopted_agent(&name).await.map_err(db_err)?;
+        node.agent = true;
     }
     let heartbeat = Utc::now();
     let setup = match saved_setup {
@@ -137,10 +154,14 @@ async fn add_node(
     }) {
         apply_role(state, &name, role, dispatch).await?;
     }
-    db::transaction(async |_| crate::vpn::adopt_peer(&name).await)
-        .await
-        .map_err(db_err)?;
-    let vpn = crate::vpn::converge_node(state, &name, crate::vpn::PeerConverge::Full).await?;
+    let vpn = if is_serving {
+        json!({"skipped": "vpn.peer_unmanaged"})
+    } else {
+        db::transaction(async |_| crate::vpn::adopt_peer(&name).await)
+            .await
+            .map_err(db_err)?;
+        crate::vpn::converge_node(state, &name, crate::vpn::PeerConverge::Full).await?
+    };
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
     Ok(json!({
         "version": node.version,
@@ -195,7 +216,11 @@ async fn bootstrap_node(
     target: &Target,
     operation: Uuid,
 ) -> Result<db::OperationStep, crate::operations::JobError> {
-    let wireguard_peer = crate::vpn::bootstrap_peer_input(&target.name).await?;
+    let wireguard_peer = if state.is_serving_node(&target.name) {
+        None
+    } else {
+        crate::vpn::bootstrap_peer_input(&target.name).await?
+    };
     let resolved_agent = match state.hooks.resolve_bootstrap_agent {
         Some(resolve) => resolve(state).await.map_err(|error| {
             JobError::coded(
@@ -244,7 +269,9 @@ async fn bootstrap_node(
     };
     crate::db::transaction(async |_| {
         db::set_nats_key(&target.name, &nats_key).await?;
-        if let Some(key) = done.result["output"]["wireguard_public_key"].as_str() {
+        if !state.is_serving_node(&target.name)
+            && let Some(key) = done.result["output"]["wireguard_public_key"].as_str()
+        {
             crate::vpn::record_bootstrap_key(&target.name, key).await?;
         }
         db::put_operation_step(operation, BOOTSTRAP_STEP, &done.result, done.done_at).await
@@ -788,6 +815,51 @@ async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), 
             "The Node does not answer. Remove it with offline and force.",
         )),
     }
+}
+
+/// `node.agent_remove`: contacts Technician on the serving host with `node.remove`
+/// (`remove_firewall: true`) so it stops itself, removes its unit/env/nkey/state and deletes its
+/// `inet <prefix>_firewall` table, then returns the serving host's record to agentless while
+/// keeping its WireGuard key/IP, roles, and access grants intact.
+pub async fn node_agent_remove(state: AppState, node: String) -> JobResult {
+    if !state.is_serving_node(&node) {
+        return Err(JobError::coded(
+            "node.not_serving_host",
+            "Only the Gateway's serving host can return to agentless; use node:remove for other Nodes.",
+        ));
+    }
+    let Some(record) = load_node(&node).await? else {
+        return Err(format!("node {node} not found").into());
+    };
+    if !record.agent || record.platform != "linux" {
+        return Err(JobError::coded(
+            "node.executor_unavailable",
+            "This Node runs no agent to remove.",
+        ));
+    }
+    match online(&state, &node).await? {
+        Some(true) => {}
+        _ => {
+            return Err(JobError::coded(
+                "node.unreachable",
+                "The Node does not answer.",
+            ));
+        }
+    }
+    let agent = send_action(
+        &state,
+        &node,
+        action::NODE_REMOVE,
+        json!({"remove_firewall": true}),
+    )
+    .await?;
+    db::return_node_to_agentless(&node).await.map_err(db_err)?;
+    state.presence.forget(&node);
+    state.node_states.forget(&node);
+    if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
+        tracing::warn!(%node, %error, "disconnecting the serving host's NATS connections after agent removal failed");
+    }
+    Ok(json!({ "agent": agent }))
 }
 
 /// `node.pool_expand`: expands an Incus-managed file-backed Btrfs pool online on `node`, then

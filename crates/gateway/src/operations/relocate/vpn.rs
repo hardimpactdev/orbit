@@ -440,7 +440,7 @@ async fn new_plan(a: &Admission<'_>, check: Check) -> ApiResult<Plan> {
         if node.name == source.name || node.name == target.name || removing.contains(&node.name) {
             continue;
         }
-        if !node.agent || node.platform != "linux" {
+        if !node.agent || node.platform != "linux" || a.state.is_serving_node(&node.name) {
             // The hub serves every keyed Node as a peer (`vpn::desired`), also an operator device such as a Mac or a
             // Conn device. Orbit runs no Technician there, so it cannot restage its config, as with imported peers.
             if node.wireguard_public_key.is_some() && node.wireguard_ip.is_some() {

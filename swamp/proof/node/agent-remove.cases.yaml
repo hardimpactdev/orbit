@@ -1,0 +1,133 @@
+# Swamp proof cases for `node:agent:remove` (returning the Gateway's serving host to agentless).
+command: node:agent:remove
+chart: node/agent-remove
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-node-not-found
+    batch: standing-fixture
+    covers: [refused, not-found]
+    summary: DELETE /api/v1/nodes/{name}/agent for an unknown node returns 404 not_found and starts no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: nodes/no-such-node/agent
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: non-serving-node-refused
+    batch: standing-fixture
+    covers: [refused, conflict]
+    summary: DELETE /api/v1/nodes/app-dev/agent refuses a non-serving node with 409 node.not_serving_host and starts no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: nodes/app-dev/agent
+          expect: {status: 409, code: node.not_serving_host, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: agentless-serving-host-refused
+    batch: standing-fixture
+    covers: [refused, conflict]
+    summary: DELETE /api/v1/nodes/gateway/agent refuses an agentless serving host with 409 node.executor_unavailable and starts no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: nodes/gateway/agent
+          expect: {status: 409, code: node.executor_unavailable, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: gateway-authority-required
+    batch: standing-fixture
+    covers: [refused, auth]
+    summary: DELETE /api/v1/nodes/gateway/agent from app-prod without Gateway authority returns 403 node_access.required and starts no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: nodes/gateway/agent
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: remove-serving-host-agent
+    batch: fresh-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 300
+    summary: Adopts Technician onto the serving host, then removes it with DELETE /api/v1/nodes/gateway/agent, returning the record to agentless and cleaning up agent state and the orbit_firewall table.
+    setup:
+      - node_sh:
+          on: gateway
+          cmd: "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'"
+          save_stdout: fp
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: gateway
+            host: "${gateway.ip}"
+            wireguard_ip: "${gateway.ip}"
+            ssh_host_fingerprint: "${fp}"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.add}
+              - {path: data.input.harden_ssh, equals: false}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.vpn.skipped, equals: vpn.peer_unmanaged}
+    act:
+      - api:
+          method: DELETE
+          path: nodes/gateway/agent
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.agent_remove}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.agent.remove_firewall, equals: true}
+    expect:
+      - api:
+          method: GET
+          path: nodes/gateway
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: gateway}
+              - {path: data.agent.state, equals: agentless}
+              - {path: data.online, equals: false}
+              - {path: data.nats_key, is_null: true}
+              - {path: data.seal_key, is_null: true}
+              - {path: data.wireguard_ip, equals: "${gateway.ip}"}
+      - node_sh:
+          on: gateway
+          cmd: |-
+            for i in $(seq 1 30); do
+              if ! systemctl is-active --quiet orbit-agent.service \
+                 && [ ! -e /etc/systemd/system/orbit-agent.service ] \
+                 && [ ! -e /etc/orbit/agent.env ] \
+                 && [ ! -e /etc/orbit/nats.nkey ] \
+                 && [ ! -e /var/lib/orbit/agent ]; then
+                break
+              fi
+              sleep 0.5
+            done
+            ! systemctl is-active --quiet orbit-agent.service &&
+            test ! -e /etc/systemd/system/orbit-agent.service &&
+            test ! -e /etc/orbit/agent.env &&
+            test ! -e /etc/orbit/nats.nkey &&
+            test ! -e /var/lib/orbit/agent &&
+            test -f /etc/orbit/gateway.env &&
+            test -f /var/lib/orbit/gateway.db &&
+            (! command -v nft >/dev/null 2>&1 || ! nft list table inet orbit_firewall >/dev/null 2>&1)

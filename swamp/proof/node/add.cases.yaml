@@ -150,3 +150,54 @@ cases:
               - {path: data.online, equals: true}
               - {path: data.nats_key, not_null: true}
               - {path: data.seal_key, not_null: true}
+
+  - id: adopt-serving-host-in-place
+    batch: fresh-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 300
+    summary: POST /api/v1/nodes for the serving host adopts its existing agentless record in place with harden_ssh defaulting to false and WireGuard untouched.
+    setup:
+      - node_sh:
+          on: gateway
+          cmd: "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'"
+          save_stdout: fp
+    act:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: gateway
+            host: "${gateway.ip}"
+            wireguard_ip: "${gateway.ip}"
+            ssh_host_fingerprint: "${fp}"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.add}
+              - {path: data.input.harden_ssh, equals: false}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.vpn.skipped, equals: vpn.peer_unmanaged}
+    expect:
+      - api:
+          method: GET
+          path: nodes/gateway
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: gateway}
+              - {path: data.agent.state, equals: online}
+              - {path: data.online, equals: true}
+              - {path: data.nats_key, not_null: true}
+              - {path: data.seal_key, not_null: true}
+              - {path: data.wireguard_ip, equals: "${gateway.ip}"}
+      - node_sh:
+          on: gateway
+          cmd: >-
+            systemctl is-active --quiet orbit-agent.service &&
+            test ! -e /etc/ssh/sshd_config.d/01-orbit.conf &&
+            test -f /etc/orbit/gateway.env
+

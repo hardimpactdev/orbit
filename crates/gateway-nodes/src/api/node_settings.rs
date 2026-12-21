@@ -1040,6 +1040,7 @@ async fn check_resolver(
     }
     if !node.agent
         || node.platform != "linux"
+        || state.is_serving_node(&node.name)
         || node
             .roles
             .iter()
