@@ -22,6 +22,7 @@
 
 mod codec;
 mod preamble;
+mod relay;
 mod session;
 
 pub use codec::{
@@ -29,11 +30,17 @@ pub use codec::{
     MAX_MESSAGE_BYTES, Message, Reassembler, decode_preamble, encode_preamble,
 };
 pub use preamble::{Hello, HelloReply, Preamble, ShutdownReason, negotiate};
+pub use relay::{
+    ApiHeader, ApiResponse, BodyEncoding, ForwardKind, ForwardOutcome, ForwardedRequestId,
+    HostPanelAction, MAX_PROMPT_BYTES, NO_CONNECTION_ERROR, OrbitTasksStatus, PullRequestCodeFile,
+    PullRequestCodeTarget, PullRequestDiffInput, ReviewDiffChangeType, SseEvent, SseEventName,
+    is_conn_rpc_allowed, is_http_or_https_url, validate_host_action,
+};
 pub use session::{
-    BridgeSessionId, CloseReason, RequestId, ServiceToShell, SessionCapabilities, SessionConfig,
-    SessionSnapshot, ShellToService,
+    BridgeSessionId, CloseReason, ErrorCode, RequestId, RequestsScopeConfig, ServiceToShell,
+    SessionCapabilities, SessionConfig, SessionSnapshot, ShellToService,
 };
 
 /// Version of the control-message schema. Bump it with every change to a wire type, and update
 /// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
-pub const PANEL_SERVICE_PROTOCOL_VERSION: u32 = 1;
+pub const PANEL_SERVICE_PROTOCOL_VERSION: u32 = 2;

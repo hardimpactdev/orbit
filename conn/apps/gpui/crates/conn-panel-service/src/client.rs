@@ -625,7 +625,9 @@ impl PanelServiceClient {
         loop {
             let frame = self.connection()?.recv_raw_frame_limited(limit)?;
             if let Some(message) = self.reassembler.push(&frame)? {
-                return Ok(message.decode()?);
+                let mut decoded: ServiceToShell = message.decode()?;
+                decoded.put_body(message.body);
+                return Ok(decoded);
             }
         }
     }

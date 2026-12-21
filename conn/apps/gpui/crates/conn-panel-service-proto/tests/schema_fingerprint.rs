@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 /// Versioned wire modules: they change only together with `PANEL_SERVICE_PROTOCOL_VERSION`.
 const VERSIONED_SOURCES: &[(&str, &str)] = &[
     ("codec.rs", include_str!("../src/codec.rs")),
+    ("relay.rs", include_str!("../src/relay.rs")),
     ("session.rs", include_str!("../src/session.rs")),
 ];
 
@@ -24,8 +25,8 @@ const NON_WIRE_SOURCES: &[&str] = &["lib.rs"];
 
 /// `(PANEL_SERVICE_PROTOCOL_VERSION, fingerprint of VERSIONED_SOURCES)`.
 const PINNED_SCHEMA: (u32, &str) = (
-    1,
-    "6935b49f88b84db2a72f32715f1565004f923a7b0c9718179d28744f13c6893a",
+    2,
+    "c1b6b9cc5a5a0c0534815b63c987201ea14499e14ff110751a13ae537a63783e",
 );
 
 /// Fingerprint of FROZEN_SOURCES. Never update it.

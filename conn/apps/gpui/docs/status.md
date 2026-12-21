@@ -4,6 +4,16 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## The panel service relays (Panel Service 2a-ii), 21 December 2026
+
+`conn-panel-service` now serves the bridge relays itself, so in-flight page work survives a Commander restart. Nothing is wired into Commander yet (2c); MCP and the Nodes relay (2b) still answer `501`.
+
+- **Protocol version 2** (`conn-panel-service-proto`). The frozen preamble is unchanged, so a v2 client replaces a v1 service. New: `SessionConfig` fields for the event snapshot (`upstream_connected`, `orbit_tasks_status`) and the saved-requests store (`observe_api_responses`, `requests_store_trusted`, `requests_store_root`, `requests_origin`, `requests_scope`); `AttachSession { config }`; `UpdateRequestsScope`, `BeginRequestsClose` / `RequestsCloseBegun { used }`, `PushSseEvent`, `BroadcastSseEvent { upstream_key }`, `ForwardRequest` / `ForwardReply`, `ApiResponseObserved` (its response body travels raw beside the metadata), and `Error { code }` with `ErrorCode::RequestsScopeAmbiguous`. The `/conn/*` validators (`is_conn_rpc_allowed`, `validate_host_action`, typed `PullRequestDiffInput` and `PullRequestCodeTarget`) and the HTTP envelopes of every `ForwardOutcome` match `web_host_bridge.rs`.
+- **`/api/send`** relays through `ApiClient::without_redirects_guarded` after the shared `bridge_guard` screen; the page always gets its answer, and the shell sees `ApiResponseObserved` only when the session, its owner, context, registration and page origin are unchanged.
+- **`/api/requests`** reaches `api-requests.json` (the API Client) or `panel-requests/<id>.json`, remote panels included. Every store operation runs on a per-store worker on the blocking pool, and the runtime shuts down with a bound, so another process holding the store lock never blocks the event streams, forwarded calls, `ShutdownService` or replacement. A held project id is never re-keyed under another environment (`RequestsScopeAmbiguous`).
+- **`/conn/events`** streams outlive their shell; `AttachSession` sends a recovery snapshot and revocations end streams.
+- **Forwarding**: a FIFO grace queue per detached session (`--rpc-grace-ms`, `--rpc-grace-capacity`), re-checked on attach (`403`, `409 context_changed`); an in-flight table per shell (`--max-in-flight`, `--rpc-reply-timeout-ms`); a request is never sent twice (`503 shell_detached_in_flight`, `504 shell_reply_timeout`).
+
 ## The persistent web-panel service: protocol, daemon, client and static bridge (Panel Service 2a-i), 21 December 2026
 
 Web panels' loopback bridges can now live in a daemon of their own, `conn-panel-service`, so a Commander restart no longer tears down a panel's `127.0.0.1` port and bearer token. Nothing is wired into Commander yet (2c); `conn-panel-browser` still serves every panel. The relays (`/api/send`, `/api/requests`, `/conn/*`) arrive in 2a-ii and MCP and Nodes in 2b; until then they answer `501`.

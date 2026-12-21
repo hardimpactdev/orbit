@@ -3,6 +3,8 @@
 //! ```text
 //! conn-panel-service --channel release|dev [--socket-dir <dir>]
 //!                    [--disconnect-grace-ms <ms>] [--idle-exit-ms <ms>]
+//!                    [--rpc-grace-ms <ms>] [--rpc-grace-capacity <n>]
+//!                    [--rpc-reply-timeout-ms <ms>] [--max-in-flight <n>]
 //! ```
 //!
 //! - `--channel` must be this build's channel: a release build refuses `dev` and a development
@@ -17,9 +19,15 @@
 //!   `--idle-exit-ms` (default 60000) with no session; `0` turns either timer off. A session no
 //!   shell attached for `--disconnect-grace-ms` (default 20000) is closed.
 //!
+//! - A forwarded `/conn/*` request waits up to `--rpc-grace-ms` (default 1500) for a shell to
+//!   attach its session, at most `--rpc-grace-capacity` (default 32) per session; the active
+//!   shell holds at most `--max-in-flight` (default 64) unanswered and must answer each within
+//!   `--rpc-reply-timeout-ms` (default 30000).
+//!
 //! Development builds also take test hooks: `--test-protocol-version <n>` speaks another
-//! protocol version, and `--test-exit-already-running-once <marker>` exits 75 at once, consuming
-//! the marker file, when it exists.
+//! protocol version, `--test-exit-already-running-once <marker>` exits 75 at once, consuming
+//! the marker file, when it exists, and `--test-hub-url <url>` with `--test-hub-address <ip>`
+//! (repeatable) replace the Orbit Hub `/api/send` screens with a fixed one that never resolves.
 
 #![forbid(unsafe_code)]
 
@@ -42,14 +50,18 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use conn_orbit::panels::bridge_guard::HubIdentity;
     use conn_panel_service::channel::{self, check_build_channel, parse_channel};
     use conn_panel_service::daemon::{self, DaemonConfig};
+    use conn_panel_service::relay::RelayLimits;
     use conn_panel_service::{EXIT_ALREADY_RUNNING, EXIT_FAILURE, READY_LINE};
     use conn_web::AppChannel;
     use conn_web::host_process;
     use conn_web::ipc::{HostLock, IpcError, PeerRequirement, PeerRole};
     use std::io::Write as _;
+    use std::net::IpAddr;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// Why the service stops before it serves, and the exit status that says so.
@@ -88,6 +100,9 @@ mod macos {
         let mut idle_exit = Some(daemon::DEFAULT_IDLE_EXIT);
         let mut protocol_version = None;
         let mut exit_once = None;
+        let mut relay = RelayLimits::default();
+        let mut hub_urls: Vec<String> = Vec::new();
+        let mut hub_addresses: Vec<IpAddr> = Vec::new();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -111,12 +126,34 @@ mod macos {
                 "--test-exit-already-running-once" => {
                     exit_once = Some(PathBuf::from(value()?));
                 }
+                "--rpc-grace-ms" => relay.grace = Duration::from_millis(number(&flag, &value()?)?),
+                "--rpc-grace-capacity" => {
+                    relay.grace_capacity = usize::try_from(number(&flag, &value()?)?)
+                        .map_err(|_| format!("{flag} is too large"))?;
+                }
+                "--rpc-reply-timeout-ms" => {
+                    relay.reply_timeout = Duration::from_millis(number(&flag, &value()?)?);
+                }
+                "--max-in-flight" => {
+                    relay.max_in_flight = usize::try_from(number(&flag, &value()?)?)
+                        .map_err(|_| format!("{flag} is too large"))?;
+                }
+                "--test-hub-url" => hub_urls.push(value()?),
+                "--test-hub-address" => hub_addresses.push(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--test-hub-address needs an IP address".to_owned())?,
+                ),
                 other => return Err(format!("unknown argument {other}").into()),
             }
         }
         let channel = channel.ok_or("--channel is required: `release` or `dev`")?;
         check_build_channel(channel).map_err(|err| err.to_string())?;
-        if (protocol_version.is_some() || exit_once.is_some()) && channel != AppChannel::Dev {
+        let test_hooks = protocol_version.is_some()
+            || exit_once.is_some()
+            || !hub_urls.is_empty()
+            || !hub_addresses.is_empty();
+        if test_hooks && channel != AppChannel::Dev {
             return Err("test hooks exist only in development builds".into());
         }
         let socket_dir = match socket_dir {
@@ -149,6 +186,11 @@ mod macos {
         let mut config = DaemonConfig::new(channel, PeerRequirement::for_role(PeerRole::Commander));
         config.disconnect_grace = disconnect_grace;
         config.idle_exit = idle_exit;
+        config.relay_limits = relay;
+        if !hub_urls.is_empty() || !hub_addresses.is_empty() {
+            let urls: Vec<&str> = hub_urls.iter().map(String::as_str).collect();
+            config.hub = Arc::new(HubIdentity::fixed(&urls, &hub_addresses));
+        }
         config.terminate_requested = host_process::sigterm_received;
         if let Some(version) = protocol_version {
             config.protocol_version = version;
@@ -167,6 +209,13 @@ mod macos {
         let reason = result.map_err(|err| err.to_string())?;
         eprintln!("conn-panel-service: exiting ({reason:?})");
         Ok(())
+    }
+
+    /// A flag's whole-number value.
+    fn number(flag: &str, value: &str) -> Result<u64, String> {
+        value
+            .parse()
+            .map_err(|_| format!("{flag} needs a whole number"))
     }
 
     /// A timer flag's value in milliseconds; `0` turns the timer off.

@@ -180,6 +180,11 @@ impl<S> ServiceState<S> {
             .is_some_and(|idle| now.saturating_duration_since(since) >= idle)
     }
 
+    /// Every session, for an update of each.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut SessionEntry<S>> {
+        self.sessions.values_mut()
+    }
+
     /// How many sessions there are.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -220,6 +225,13 @@ mod tests {
                 capabilities: SessionCapabilities::default(),
                 context_key: None,
                 upstream_key: None,
+                upstream_connected: false,
+                orbit_tasks_status: Default::default(),
+                observe_api_responses: false,
+                requests_store_trusted: false,
+                requests_store_root: None,
+                requests_origin: None,
+                requests_scope: None,
             },
         }
     }

@@ -32,6 +32,11 @@ const SERVICE: &str = env!("CARGO_BIN_EXE_conn-panel-service");
 const ROLE_ENV: &str = "CONN_PANEL_SERVICE_TEST_ROLE";
 const DIR_ENV: &str = "CONN_PANEL_SERVICE_TEST_DIR";
 const ROOT_ENV: &str = "CONN_PANEL_SERVICE_TEST_ROOT";
+/// A session configuration (JSON) for the shell role, in place of the default one.
+const CONFIG_ENV: &str = "CONN_PANEL_SERVICE_TEST_CONFIG";
+
+#[path = "relays.rs"]
+mod relays;
 
 /// Every service pid seen, checked gone at the end.
 static SERVICES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -84,6 +89,38 @@ const SCENARIOS: &[(&str, fn())] = &[
     (
         "a_service_whose_directory_was_removed_still_exits",
         a_service_whose_directory_was_removed_still_exits,
+    ),
+    (
+        "a_v1_service_is_replaced_by_a_v2_client",
+        relays::a_v1_service_is_replaced_by_a_v2_client,
+    ),
+    (
+        "api_send_survives_a_killed_shell_and_observations_follow_their_owner",
+        relays::api_send_survives_a_killed_shell_and_observations_follow_their_owner,
+    ),
+    (
+        "api_send_screens_the_hub_and_never_follows_redirects",
+        relays::api_send_screens_the_hub_and_never_follows_redirects,
+    ),
+    (
+        "saved_requests_scopes_sessions_and_close_waits",
+        relays::saved_requests_scopes_sessions_and_close_waits,
+    ),
+    (
+        "a_held_store_lock_blocks_only_its_store_and_never_the_exit",
+        relays::a_held_store_lock_blocks_only_its_store_and_never_the_exit,
+    ),
+    (
+        "event_streams_survive_a_killed_shell_and_recover_on_attach",
+        relays::event_streams_survive_a_killed_shell_and_recover_on_attach,
+    ),
+    (
+        "the_grace_queue_rechecks_and_bounds_waiting_requests",
+        relays::the_grace_queue_rechecks_and_bounds_waiting_requests,
+    ),
+    (
+        "forwarded_requests_are_never_replayed",
+        relays::forwarded_requests_are_never_replayed,
     ),
 ];
 
@@ -163,6 +200,13 @@ fn config(root: Option<&Path>) -> SessionConfig {
         capabilities: SessionCapabilities { api_send: true },
         context_key: None,
         upstream_key: None,
+        upstream_connected: false,
+        orbit_tasks_status: Default::default(),
+        observe_api_responses: false,
+        requests_store_trusted: false,
+        requests_store_root: None,
+        requests_origin: None,
+        requests_scope: None,
     }
 }
 
@@ -188,6 +232,7 @@ fn attach(client: &mut PanelServiceClient, session_id: BridgeSessionId) -> Sessi
         .send(&ShellToService::AttachSession {
             request_id: RequestId(8),
             session_id,
+            config: None,
         })
         .expect("send attach");
     match client.recv(within(5)).expect("attached") {
@@ -294,9 +339,16 @@ fn run_direct(args: &[OsString]) -> (ExitStatus, String) {
 fn shell_role() {
     let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("dir"));
     let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("root"));
-    let mut client =
-        PanelServiceClient::connect_or_start(&options(&dir), within(20)).expect("connect");
-    let session = create(&mut client, config(Some(&root)));
+    let mut options = options(&dir);
+    if let Ok(extra) = std::env::var("CONN_PANEL_SERVICE_TEST_ARGS") {
+        options.extra_args = extra.split(' ').map(OsString::from).collect();
+    }
+    let mut client = PanelServiceClient::connect_or_start(&options, within(20)).expect("connect");
+    let config = match std::env::var(CONFIG_ENV) {
+        Ok(json) => serde_json::from_str(&json).expect("config"),
+        Err(_) => config(Some(&root)),
+    };
+    let session = create(&mut client, config);
     println!(
         "{} {}",
         client.service_pid(),
@@ -402,6 +454,7 @@ fn a_new_shell_supersedes_and_fences_the_old_one() {
         .send(&ShellToService::AttachSession {
             request_id: RequestId(9),
             session_id: BridgeSessionId(999),
+            config: None,
         })
         .expect("send");
     assert!(
@@ -473,6 +526,7 @@ fn a_stalled_shell_is_evicted_and_the_service_keeps_serving() {
             .send(&ShellToService::AttachSession {
                 request_id: RequestId(1),
                 session_id: BridgeSessionId(424_242),
+                config: None,
             })
             .is_err()
         {

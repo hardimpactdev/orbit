@@ -12,12 +12,19 @@
 //! - Every other route needs `Authorization: Bearer <token>` (compared in constant time) and the
 //!   origin rule: no `Origin` (a native caller holding the token) or exactly the mounted origin.
 //!   A loopback origin CORS admits is still refused here unless it is the mounted origin.
-//! - `GET /health` answers `{"ok":true,"panel":"api"}`. The relays (`/api/send`,
-//!   `/api/requests`, `/conn/*`, `/mcp`, `/api/desktop-nodes/*`) answer `501` until they move
-//!   here from `conn-panel-browser`.
+//! - `GET /health` answers `{"ok":true,"panel":"api"}`. `POST /api/send`, `GET`/`POST
+//!   /api/requests`, `GET /conn/events` and the forwarded `POST /conn/rpc`,
+//!   `/conn/pull-requests/diff` and `/conn/host-action` are served by `routes`; `/mcp` and
+//!   `/api/desktop-nodes/*` answer `501` until they move here from `conn-panel-browser`.
+//! - A route that uses the body reads it whole (at most [`MAX_BODY_BYTES`], `413` past it); any
+//!   other body is drained before the answer.
 
+use crate::relay::RelayShared;
+use crate::requests::{Access, Ambiguous, store_path};
+use crate::routes::{self, ForwardRoute};
+use crate::sse::SseHub;
 use crate::static_files::{self, StaticError, StaticRoot};
-use conn_panel_service_proto::SessionConfig;
+use conn_panel_service_proto::{BridgeSessionId, SessionConfig};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
@@ -42,7 +49,7 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections one session serves at once; more wait for a slot.
 const MAX_CONNECTIONS: usize = 128;
-const JSON: &str = "application/json; charset=utf-8";
+pub(crate) const JSON: &str = "application/json; charset=utf-8";
 
 /// The bridge's limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +123,19 @@ pub fn validate_config(config: &SessionConfig) -> Result<(), ConfigError> {
     {
         return invalid("the mounted origin must be a bare http(s) origin");
     }
+    if let Some(origin) = &config.requests_origin
+        && !is_bare_origin(origin)
+    {
+        return invalid("the requests origin must be a bare http(s) origin");
+    }
+    if let Some(root) = &config.requests_store_root
+        && (!root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir)))
+    {
+        return invalid("the requests store root must be an absolute path");
+    }
     Ok(())
 }
 
@@ -134,18 +154,21 @@ fn is_bare_origin(origin: &str) -> bool {
 }
 
 /// What a session serves, resolved from its configuration.
-#[derive(Clone, Debug)]
-struct Served {
-    panel_id: String,
+#[derive(Debug)]
+pub(crate) struct Served {
+    /// The configuration, as the shell last set it.
+    pub(crate) config: SessionConfig,
     /// The one origin the authenticated routes serve.
-    mounted_origin: String,
+    pub(crate) mounted_origin: String,
     /// Origins CORS admits beyond loopback.
     cors_allowed: HashSet<String>,
     static_root: Option<StaticRoot>,
+    /// The saved-requests store and the one page origin `/api/requests` serves.
+    pub(crate) requests: Option<(Access, String)>,
 }
 
 impl Served {
-    fn new(config: &SessionConfig, port: u16) -> Self {
+    fn new(config: &SessionConfig, port: u16, previous: Option<&Served>) -> Self {
         let own = format!("http://127.0.0.1:{port}");
         let static_root = match (&config.static_root, &config.entry_rel_path) {
             (Some(root), Some(entry)) if !config.is_remote => Some(StaticRoot {
@@ -154,20 +177,53 @@ impl Served {
             }),
             _ => None,
         };
+        // The same store keeps its scope and its `used` mark across updates.
+        let requests = store_path(config).map(|path| {
+            let access = previous
+                .and_then(|served| served.requests.as_ref())
+                .filter(|(access, _)| access.path == path)
+                .map_or_else(|| Access::new(path), |(access, _)| access.clone());
+            let origin = config
+                .requests_origin
+                .clone()
+                .unwrap_or_else(|| own.clone());
+            (access, origin)
+        });
         Self {
-            panel_id: config.panel_id.clone(),
+            config: config.clone(),
             mounted_origin: config.mounted_origin.clone().unwrap_or(own),
             cors_allowed: config.mounted_origin.iter().cloned().collect(),
             static_root,
+            requests,
         }
+    }
+
+    /// Whether a page at `origin` is still admitted to the event streams.
+    pub(crate) fn admits_events(&self, origin: Option<&str>) -> bool {
+        self.config.capabilities.api_send && origin_served(origin, &self.mounted_origin)
+    }
+}
+
+/// One session's state its bridge and the core share.
+pub(crate) struct SessionShared {
+    pub(crate) session_id: BridgeSessionId,
+    port: u16,
+    token: Arc<str>,
+    served: RwLock<Arc<Served>>,
+    pub(crate) sse: SseHub,
+    pub(crate) relay: Arc<RelayShared>,
+}
+
+impl SessionShared {
+    /// What the session serves now.
+    pub(crate) fn served(&self) -> Arc<Served> {
+        Arc::clone(&self.served.read().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
 /// A running bridge. Dropping it stops the bridge and every connection it serves.
 pub struct BridgeServer {
-    port: u16,
-    token: Arc<str>,
-    served: Arc<RwLock<Served>>,
+    shared: Arc<SessionShared>,
     task: JoinHandle<()>,
 }
 
@@ -175,7 +231,8 @@ impl fmt::Debug for BridgeServer {
     // The bearer token never reaches a log.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BridgeServer")
-            .field("port", &self.port)
+            .field("session_id", &self.shared.session_id)
+            .field("port", &self.shared.port)
             .field("token", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -188,41 +245,100 @@ impl BridgeServer {
     /// # Errors
     ///
     /// The error from reading the token's random bytes or binding.
-    pub async fn start(config: &SessionConfig, limits: HttpLimits) -> io::Result<Self> {
+    pub(crate) async fn start(
+        config: &SessionConfig,
+        limits: HttpLimits,
+        session_id: BridgeSessionId,
+        relay: Arc<RelayShared>,
+    ) -> io::Result<Self> {
         let token: Arc<str> = random_token_hex()?.into();
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let port = listener.local_addr()?.port();
-        let served = Arc::new(RwLock::new(Served::new(config, port)));
-        let task = tokio::spawn(serve(
-            listener,
-            Arc::clone(&served),
-            Arc::clone(&token),
-            limits,
-        ));
-        Ok(Self {
+        let served = Served::new(config, port, None);
+        if let Some((access, _)) = &served.requests {
+            access.apply(config.requests_scope.as_ref(), &relay.stores);
+        }
+        let shared = Arc::new(SessionShared {
+            session_id,
             port,
             token,
-            served,
-            task,
-        })
+            served: RwLock::new(Arc::new(served)),
+            sse: SseHub::default(),
+            relay,
+        });
+        let task = tokio::spawn(serve(listener, Arc::clone(&shared), limits));
+        Ok(Self { shared, task })
     }
 
     /// The bridge's port on `127.0.0.1`.
     #[must_use]
     pub fn port(&self) -> u16 {
-        self.port
+        self.shared.port
     }
 
     /// The bearer token, 64 lowercase hex digits.
     #[must_use]
     pub fn bearer_token(&self) -> &str {
-        &self.token
+        &self.shared.token
     }
 
-    /// Serves `config` from the next request on, keeping the port and token.
+    pub(crate) fn shared(&self) -> &SessionShared {
+        &self.shared
+    }
+
+    /// Whether `config` may replace the current one: a project id the session holds is never
+    /// re-keyed under another environment.
+    ///
+    /// # Errors
+    ///
+    /// [`Ambiguous`] when it would be.
+    pub fn check_update(&self, config: &SessionConfig) -> Result<(), Ambiguous> {
+        let served = self.shared.served();
+        match (&served.requests, store_path(config)) {
+            (Some((access, _)), Some(path)) if access.path == path => {
+                access.check(config.requests_scope.as_ref())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Serves `config` from the next request on, keeping the port and token (check it with
+    /// [`BridgeServer::check_update`] first). Event streams whose page it no longer admits end.
     pub fn update(&self, config: &SessionConfig) {
-        let served = Served::new(config, self.port);
-        *self.served.write().unwrap_or_else(PoisonError::into_inner) = served;
+        let mut slot = self
+            .shared
+            .served
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let served = Served::new(config, self.shared.port, Some(&slot));
+        let scope_changed = slot.config.requests_scope != config.requests_scope
+            || match (&slot.requests, &served.requests) {
+                (Some((old, _)), Some((new, _))) => !Arc::ptr_eq(&old.scope, &new.scope),
+                _ => true,
+            };
+        if scope_changed && let Some((access, _)) = &served.requests {
+            access.apply(config.requests_scope.as_ref(), &self.shared.relay.stores);
+        }
+        let served = Arc::new(served);
+        *slot = Arc::clone(&served);
+        drop(slot);
+        self.shared
+            .sse
+            .retain(|origin| served.admits_events(origin));
+    }
+
+    /// Whether the page has read or written its saved requests; if so, registers the bounded
+    /// wait other pages on the store keep for its last save.
+    pub(crate) fn begin_requests_close(&self) -> bool {
+        let served = self.shared.served();
+        let Some((access, _)) = served.requests.as_ref().filter(|(access, _)| access.used()) else {
+            return false;
+        };
+        self.shared
+            .relay
+            .stores
+            .begin_close(&access.path, self.shared.session_id);
+        true
     }
 }
 
@@ -230,6 +346,8 @@ impl Drop for BridgeServer {
     fn drop(&mut self) {
         // The connection tasks live in the accept task's `JoinSet`, which aborts them as it drops.
         self.task.abort();
+        self.shared.sse.retain(|_| false);
+        self.shared.relay.stores.end_close(self.shared.session_id);
     }
 }
 
@@ -251,12 +369,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn serve(
-    listener: TcpListener,
-    served: Arc<RwLock<Served>>,
-    token: Arc<str>,
-    limits: HttpLimits,
-) {
+async fn serve(listener: TcpListener, shared: Arc<SessionShared>, limits: HttpLimits) {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
@@ -272,11 +385,10 @@ async fn serve(
                 continue;
             }
         };
-        let served = Arc::clone(&served);
-        let token = Arc::clone(&token);
+        let shared = Arc::clone(&shared);
         connections.spawn(async move {
             let _slot = slot;
-            handle_connection(stream, &served, &token, limits).await;
+            handle_connection(stream, &shared, limits).await;
         });
     }
 }
@@ -291,7 +403,7 @@ struct Head {
     authorization: Option<String>,
     content_length: usize,
     /// Body bytes that arrived with the head.
-    body_prefix: usize,
+    body_prefix: Vec<u8>,
 }
 
 /// Why a head was not read.
@@ -378,8 +490,31 @@ async fn read_head(stream: &mut TcpStream, max_head: usize) -> Result<Head, Head
         origin,
         authorization,
         content_length: content_length.unwrap_or(0),
-        body_prefix: buf.len() - end,
+        body_prefix: buf.split_off(end),
     })
+}
+
+/// Reads the whole body within `timeout` from now; `None` when it did not arrive in time or
+/// the client left.
+async fn read_body(stream: &mut TcpStream, head: &Head, timeout: Duration) -> Option<Vec<u8>> {
+    let mut body = head.body_prefix.clone();
+    body.truncate(head.content_length);
+    let read = async {
+        let mut chunk = vec![0_u8; 64 * 1024];
+        while body.len() < head.content_length {
+            let want = (head.content_length - body.len()).min(chunk.len());
+            match stream.read(&mut chunk[..want]).await {
+                Ok(0) | Err(_) => return false,
+                Ok(read) => body.extend_from_slice(&chunk[..read]),
+            }
+        }
+        true
+    };
+    if tokio::time::timeout(timeout, read).await.unwrap_or(false) {
+        Some(body)
+    } else {
+        None
+    }
 }
 
 /// Reads and discards what is left of the body, within `timeout` from now. `false` when it did
@@ -408,14 +543,25 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Error",
     }
 }
 
-fn response(status: u16, content_type: Option<&str>, cors: &str, body: &[u8]) -> Vec<u8> {
+pub(crate) fn response(
+    status: u16,
+    content_type: Option<&str>,
+    cors: &str,
+    body: &[u8],
+) -> Vec<u8> {
     let content_type =
         content_type.map_or_else(String::new, |ct| format!("Content-Type: {ct}\r\n"));
     let head = format!(
@@ -430,7 +576,7 @@ fn response(status: u16, content_type: Option<&str>, cors: &str, body: &[u8]) ->
     out
 }
 
-fn json_error(status: u16, cors: &str, message: &str) -> Vec<u8> {
+pub(crate) fn json_error(status: u16, cors: &str, message: &str) -> Vec<u8> {
     let body = serde_json::to_vec(&serde_json::json!({ "error": message }))
         .unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
     response(status, Some(JSON), cors, &body)
@@ -474,26 +620,52 @@ fn cors_headers(origin: Option<&str>, extra: &HashSet<String>) -> String {
 
 /// The bridge's origin rule: no `Origin`, or exactly the mounted origin. `Origin: null`, other
 /// ports, other hosts and other loopback origins are refused.
-fn origin_served(origin: Option<&str>, mounted_origin: &str) -> bool {
+pub(crate) fn origin_served(origin: Option<&str>, mounted_origin: &str) -> bool {
     origin.is_none_or(|origin| origin == mounted_origin)
 }
 
-/// Routes the later slices serve; `501` until then.
-fn is_unimplemented(path: &str) -> bool {
-    path == "/api/send"
-        || path == "/api/requests"
-        || path == "/mcp"
-        || path == "/conn"
-        || path.starts_with("/conn/")
-        || path.starts_with("/api/desktop-nodes/")
+/// An authenticated route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Health,
+    ApiSend,
+    Requests {
+        get: bool,
+    },
+    Events,
+    Forward(ForwardRoute),
+    /// Served by a later slice: `501`.
+    Unimplemented,
+    NotFound,
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
-    served: &RwLock<Served>,
-    token: &str,
-    limits: HttpLimits,
-) {
+impl Route {
+    fn of(method: &str, path: &str) -> Self {
+        match (method, path) {
+            ("GET", "/health") => Self::Health,
+            ("POST", "/api/send") => Self::ApiSend,
+            ("GET", "/api/requests") => Self::Requests { get: true },
+            ("POST", "/api/requests") => Self::Requests { get: false },
+            ("GET", "/conn/events") => Self::Events,
+            ("POST", "/conn/rpc") => Self::Forward(ForwardRoute::Rpc),
+            ("POST", "/conn/pull-requests/diff") => Self::Forward(ForwardRoute::PullRequestDiff),
+            ("POST", "/conn/host-action") => Self::Forward(ForwardRoute::HostAction),
+            (_, "/mcp") => Self::Unimplemented,
+            (_, path) if path.starts_with("/api/desktop-nodes/") => Self::Unimplemented,
+            _ => Self::NotFound,
+        }
+    }
+
+    /// Whether the route reads the body.
+    fn reads_body(self) -> bool {
+        matches!(
+            self,
+            Self::ApiSend | Self::Requests { get: false } | Self::Forward(_)
+        )
+    }
+}
+
+async fn handle_connection(mut stream: TcpStream, shared: &SessionShared, limits: HttpLimits) {
     let head = match tokio::time::timeout(
         limits.read_timeout,
         read_head(&mut stream, limits.max_head_bytes),
@@ -509,13 +681,11 @@ async fn handle_connection(
     };
     let response = match head {
         Err(status) => json_error(status, "", reason(status)),
-        Ok(head) => {
-            let served = served
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            respond(&mut stream, &head, &served, token, limits).await
-        }
+        Ok(head) => match respond(&mut stream, &head, shared, limits).await {
+            Some(response) => response,
+            // An event stream: answered and closed already.
+            None => return,
+        },
     };
     let _ = tokio::time::timeout(limits.write_timeout, async {
         let _ = stream.write_all(&response).await;
@@ -527,55 +697,77 @@ async fn handle_connection(
 async fn respond(
     stream: &mut TcpStream,
     head: &Head,
-    served: &Served,
-    token: &str,
+    shared: &SessionShared,
     limits: HttpLimits,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
+    let served = shared.served();
     let origin = head.origin.as_deref();
     let cors = cors_headers(origin, &served.cors_allowed);
-    // Read the rest of any body first, so closing never resets a client still writing, and a
-    // body that stalls gets `408` like a head.
     if head.content_length > MAX_BODY_BYTES {
-        return json_error(413, &cors, "Request payload too large");
-    }
-    let left = head.content_length.saturating_sub(head.body_prefix);
-    if left > 0 && !drain_body(stream, left, limits.read_timeout).await {
-        return json_error(408, &cors, "Request Timeout");
-    }
-
-    if head.method == "OPTIONS" {
-        return match origin {
-            Some(origin) if !is_allowed_origin(origin, &served.cors_allowed) => {
-                json_error(403, "", "Origin not allowed")
-            }
-            _ => response(204, None, &cors, &[]),
-        };
-    }
-    if head.method == "GET" && head.path.starts_with("/panels/") {
-        return serve_static(&head.path, &cors, served).await;
+        return Some(json_error(413, &cors, "Request payload too large"));
     }
     let authorized = head
         .authorization
         .as_deref()
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), token.as_bytes()));
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), shared.token.as_bytes()));
+    let route = Route::of(&head.method, &head.path);
+    let admitted = authorized
+        && origin_served(origin, &served.mounted_origin)
+        && head.method != "OPTIONS"
+        && !(head.method == "GET" && head.path.starts_with("/panels/"));
+    // Read the body a route uses; drain any other, so closing never resets a client still
+    // writing, and a body that stalls gets `408` like a head.
+    let body = if admitted && route.reads_body() {
+        match read_body(stream, head, limits.read_timeout).await {
+            Some(body) => body,
+            None => return Some(json_error(408, &cors, "Request Timeout")),
+        }
+    } else {
+        let left = head.content_length.saturating_sub(head.body_prefix.len());
+        if left > 0 && !drain_body(stream, left, limits.read_timeout).await {
+            return Some(json_error(408, &cors, "Request Timeout"));
+        }
+        Vec::new()
+    };
+
+    if head.method == "OPTIONS" {
+        return Some(match origin {
+            Some(origin) if !is_allowed_origin(origin, &served.cors_allowed) => {
+                json_error(403, "", "Origin not allowed")
+            }
+            _ => response(204, None, &cors, &[]),
+        });
+    }
+    if head.method == "GET" && head.path.starts_with("/panels/") {
+        return Some(serve_static(&head.path, &cors, &served).await);
+    }
     if !authorized {
-        return json_error(401, &cors, "Unauthorized");
+        return Some(json_error(401, &cors, "Unauthorized"));
     }
     if !origin_served(origin, &served.mounted_origin) {
-        return json_error(403, &cors, "Origin not allowed");
+        return Some(json_error(403, &cors, "Origin not allowed"));
     }
-    match (head.method.as_str(), head.path.as_str()) {
-        ("GET", "/health") => {
+    let request = routes::Request {
+        shared,
+        served: &served,
+        origin,
+        cors: &cors,
+    };
+    Some(match route {
+        Route::Health => {
             let body = serde_json::to_vec(&serde_json::json!({ "ok": true, "panel": "api" }))
                 .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
             response(200, Some(JSON), &cors, &body)
         }
-        (_, path) if is_unimplemented(path) => {
-            json_error(501, &cors, "Not implemented by this panel service yet")
-        }
-        _ => json_error(404, &cors, "Not found"),
-    }
+        Route::ApiSend => routes::api_send(&request, &body).await,
+        Route::Requests { get } => routes::requests(&request, get, &body).await,
+        // `None` once the stream was served and closed.
+        Route::Events => return routes::events(stream, &request).await,
+        Route::Forward(kind) => routes::forward(&request, kind, &body).await,
+        Route::Unimplemented => json_error(501, &cors, "Not implemented by this panel service yet"),
+        Route::NotFound => json_error(404, &cors, "Not found"),
+    })
 }
 
 async fn serve_static(path: &str, cors: &str, served: &Served) -> Vec<u8> {
@@ -584,7 +776,7 @@ async fn serve_static(path: &str, cors: &str, served: &Served) -> Vec<u8> {
     let Some(root) = served
         .static_root
         .as_ref()
-        .filter(|_| !panel_id.is_empty() && panel_id == served.panel_id)
+        .filter(|_| !panel_id.is_empty() && panel_id == served.config.panel_id)
     else {
         return json_error(404, cors, "Unknown panel add-on");
     };
