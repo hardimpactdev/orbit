@@ -12,7 +12,9 @@
 #   scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
 #   scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
 #
-# Default mode signs the assembled bundle locally (`--timestamp=none`, no hardened runtime):
+# Default mode signs the assembled bundle locally (`--timestamp=none`, no hardened runtime), inside
+# out: the nested `Contents/Helpers/Commander CEF Host.app` (a development `conn-cef-host`, which is
+# its own CEF helper) before Commander's binaries and the outer bundle. It makes
 # `Commander.app` for `release` and `Commander Dev.app` for `debug`, so release and dev bundles
 # never share a path. Release bundles declare the `orbit` and `conn` URL schemes, debug bundles
 # `orbit-dev` and `conn-dev`; `conn` stays declared so older links keep opening. With
@@ -33,12 +35,17 @@
 #     `OrbitCefArchiveSha256` (string), and `OrbitCefArchiveBytes` (integer) in `Info.plist`
 #     (never a user-supplied URL; partial pin arguments are refused; omitting all three produces
 #     a bootstrap readiness-only bundle that is never signable for production distribution);
-#   - builds and requires all four approved helpers (`conn-browser-panel`, `conn-database-helper`,
-#     and both flat CEF helper executables `conn-cef-helper` and `conn-cef-renderer` staged
-#     byte-identically from `-p conn-web --bin conn-cef-helper`);
+#   - builds and requires Commander's two helpers (`conn-browser-panel`, `conn-database-helper`)
+#     and the persistent CEF host, assembled as the nested
+#     `Contents/Helpers/Commander CEF Host.app` (`com.nckrtl.conn.cef-host`, `LSUIElement`, the same
+#     `OrbitSourceCommit` and `OrbitCef*` pins, no URL schemes) holding `conn-cef-host` and the
+#     CEF helpers `conn-cef-helper` and `conn-cef-renderer`, staged byte-identically from
+#     `-p conn-web --features cef --bin conn-cef-helper`; Commander's own `Contents/MacOS` holds
+#     exactly `conn-app`, `conn-browser-panel` and `conn-database-helper`, and links no CEF;
 #   - never runs `codesign` or `security` and guarantees no `Contents/_CodeSignature`;
 #   - normalizes Unix modes (`0755` dirs and approved executables, `0644` all other files) and
-#     rejects symlinks, AppleDouble/resource-fork entries, and disallowed nested bundles/dylibs;
+#     rejects symlinks, AppleDouble/resource-fork entries, any nested bundle but the CEF host, and
+#     dylibs;
 #   - writes `<out>/Commander.app` (default `target/release/unsigned`) and/or packages a clean
 #     resource-fork-free ZIP at `--zip <archive.zip>` via
 #     `ditto -c -k --keepParent --norsrc --noextattr --noacl`.
@@ -305,6 +312,46 @@ PLIST
   plutil -convert xml1 "$app_dir/Contents/Info.plist"
 }
 
+HOST_APP_NAME="Commander CEF Host.app"
+
+# Writes the nested CEF host's Info.plist into <host_app>: an agent app (no Dock icon, no URL
+# schemes) running `conn-cef-host`, carrying Commander's own version, `OrbitSourceCommit` and
+# `OrbitCef*` pins in unsigned release mode.
+write_host_info_plist() {
+  local host_dir="$1"
+  local host_id="$2"
+  local short_version="0.1.0"
+  local commit_entry=""
+  local cef_entries=""
+  if [[ "$UNSIGNED" == "1" ]]; then
+    short_version="$RELEASE_VERSION"
+    commit_entry="  <key>OrbitSourceCommit</key><string>${RELEASE_COMMIT}</string>"$'\n'
+    if [[ "$CEF_PIN_PRESENT" == "1" ]]; then
+      cef_entries="  <key>OrbitCefVersion</key><string>${CEF_VERSION}</string>"$'\n'
+      cef_entries+="  <key>OrbitCefArchiveSha256</key><string>${CEF_ARCHIVE_SHA256}</string>"$'\n'
+      cef_entries+="  <key>OrbitCefArchiveBytes</key><integer>${CEF_ARCHIVE_BYTES}</integer>"$'\n'
+    fi
+  fi
+  cat > "$host_dir/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>conn-cef-host</string>
+  <key>CFBundleIdentifier</key><string>${host_id}</string>
+  <key>CFBundleDisplayName</key><string>Commander CEF Host</string>
+  <key>CFBundleName</key><string>Commander CEF Host</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${short_version}</string>
+${commit_entry}${cef_entries}  <key>LSMinimumSystemVersion</key><string>27.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+  plutil -convert xml1 "$host_dir/Contents/Info.plist"
+}
+
 if [[ "$UNSIGNED" == "1" ]]; then
   STAGE_WORK="$(mktemp -d)"
   TMP_ZIP=""
@@ -330,9 +377,18 @@ if [[ "$UNSIGNED" == "1" ]]; then
     exit 1
   }
 
+  # The persistent CEF host and its helper, both official builds. Commander links no CEF.
+  CEF_HOST_BUILD=(
+    cargo build --locked --release
+    -p conn-cef-host --bin conn-cef-host
+  )
+  (cd "$ROOT" && CONN_WEB_OFFICIAL_RELEASE=1 "${CEF_HOST_BUILD[@]}") || {
+    echo "failed to build release CEF host (conn-cef-host): ${CEF_HOST_BUILD[*]}" >&2
+    exit 1
+  }
   CEF_HELPER_BUILD=(
     cargo build --locked --release
-    -p conn-web --bin conn-cef-helper
+    -p conn-web --features cef --bin conn-cef-helper
   )
   (cd "$ROOT" && CONN_WEB_OFFICIAL_RELEASE=1 "${CEF_HELPER_BUILD[@]}") || {
     echo "failed to build release CEF helper (conn-cef-helper): ${CEF_HELPER_BUILD[*]}" >&2
@@ -347,21 +403,29 @@ if [[ "$UNSIGNED" == "1" ]]; then
     echo "missing conn-database-helper (release) after building it" >&2
     exit 1
   }
+  CEF_HOST_BIN="$(find_helper_bin conn-cef-host "$ROOT")" || {
+    echo "missing conn-cef-host (release) after building it" >&2
+    exit 1
+  }
   CEF_HELPER_BIN="$(find_helper_bin conn-cef-helper "$ROOT")" || {
     echo "missing conn-cef-helper (release) after building it" >&2
     exit 1
   }
 
   STAGE_APP="$STAGE_WORK/$BUNDLE_NAME"
-  mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
+  STAGE_HOST="$STAGE_APP/Contents/Helpers/$HOST_APP_NAME"
+  mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources" "$STAGE_HOST/Contents/MacOS"
   cp "$BIN" "$STAGE_APP/Contents/MacOS/conn-app"
   cp "$BROWSER_PANEL_BIN" "$STAGE_APP/Contents/MacOS/conn-browser-panel"
   cp "$DATABASE_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-database-helper"
-  cp "$CEF_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-cef-helper"
-  cp "$CEF_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-cef-renderer"
-  cmp -s "$STAGE_APP/Contents/MacOS/conn-cef-helper" "$STAGE_APP/Contents/MacOS/conn-cef-renderer" \
+  cp "$CEF_HOST_BIN" "$STAGE_HOST/Contents/MacOS/conn-cef-host"
+  cp "$CEF_HELPER_BIN" "$STAGE_HOST/Contents/MacOS/conn-cef-helper"
+  cp "$CEF_HELPER_BIN" "$STAGE_HOST/Contents/MacOS/conn-cef-renderer"
+  cmp -s "$STAGE_HOST/Contents/MacOS/conn-cef-helper" "$STAGE_HOST/Contents/MacOS/conn-cef-renderer" \
     || die "conn-cef-helper and conn-cef-renderer bytes must be identical pre-sign"
   cp "$ROOT/icons/Conn.icns" "$STAGE_APP/Contents/Resources/Conn.icns"
+  # The host's plist first: Commander's is the last one written.
+  write_host_info_plist "$STAGE_HOST" "com.nckrtl.conn.cef-host"
   write_info_plist "$STAGE_APP"
 
   # Enforce macos.app_sign bundle containment and policy invariants before packaging.
@@ -373,29 +437,37 @@ if [[ "$UNSIGNED" == "1" ]]; then
   [[ -z "$bad_special" ]] || die "unsigned release bundle contains non-regular entry: $bad_special"
   bad_appledouble="$(find "$STAGE_APP" \( -name '__MACOSX' -o -name '._*' -o -name '.DS_Store' \) -print -quit)"
   [[ -z "$bad_appledouble" ]] || die "unsigned release bundle contains disallowed metadata entry: $bad_appledouble"
+  # The one nested bundle allowed is the CEF host, exactly at Contents/Helpers.
   bad_nested="$(find "$STAGE_APP/Contents" -type d \( \
     -iname '*.app' -o -iname '*.xpc' -o -iname '*.framework' -o -iname '*.appex' \
     -o -iname '*.plugin' -o -iname '*.kext' -o -iname '*.qlgenerator' -o -iname '*.mdimporter' \
-    \) -print -quit)"
+    \) ! -path "$STAGE_HOST" -print -quit)"
   [[ -z "$bad_nested" ]] || die "unsigned release bundle contains disallowed nested bundle: $bad_nested"
+  helpers_entries="$(find "$STAGE_APP/Contents/Helpers" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' '|')"
+  [[ "$helpers_entries" == "$HOST_APP_NAME|" ]] \
+    || die "unexpected Contents/Helpers entries: $helpers_entries"
+  host_entries="$(find "$STAGE_HOST/Contents/MacOS" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')"
+  [[ "$host_entries" == "conn-cef-helper conn-cef-host conn-cef-renderer " ]] \
+    || die "unexpected $HOST_APP_NAME Contents/MacOS entries: $host_entries"
   bad_bundle_outside_res="$(find "$STAGE_APP/Contents" -type d -iname '*.bundle' ! -path "$STAGE_APP/Contents/Resources/*" -print -quit)"
   [[ -z "$bad_bundle_outside_res" ]] || die "unsigned release bundle contains .bundle outside Contents/Resources: $bad_bundle_outside_res"
   bad_shlib="$(find "$STAGE_APP" -type f \( -iname '*.dylib' -o -iname '*.so' \) -print -quit)"
   [[ -z "$bad_shlib" ]] || die "unsigned release bundle contains disallowed shared library: $bad_shlib"
   macos_entries="$(find "$STAGE_APP/Contents/MacOS" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')"
-  [[ "$macos_entries" == "conn-app conn-browser-panel conn-cef-helper conn-cef-renderer conn-database-helper " ]] \
+  [[ "$macos_entries" == "conn-app conn-browser-panel conn-database-helper " ]] \
     || die "unexpected Contents/MacOS entries: $macos_entries"
 
-  # Normalize Unix permissions for macos.app_sign: 0755 dirs and the 5 approved executables only;
+  # Normalize Unix permissions for macos.app_sign: 0755 dirs and the 6 approved executables only;
   # every other regular file is 0644 (world-readable, non-writable by group/other, non-executable).
   find "$STAGE_APP" -type d -exec chmod 755 {} +
   find "$STAGE_APP" -type f -exec chmod 644 {} +
   chmod 755 \
     "$STAGE_APP/Contents/MacOS/conn-app" \
     "$STAGE_APP/Contents/MacOS/conn-browser-panel" \
-    "$STAGE_APP/Contents/MacOS/conn-cef-helper" \
-    "$STAGE_APP/Contents/MacOS/conn-cef-renderer" \
-    "$STAGE_APP/Contents/MacOS/conn-database-helper"
+    "$STAGE_APP/Contents/MacOS/conn-database-helper" \
+    "$STAGE_HOST/Contents/MacOS/conn-cef-host" \
+    "$STAGE_HOST/Contents/MacOS/conn-cef-helper" \
+    "$STAGE_HOST/Contents/MacOS/conn-cef-renderer"
 
   if [[ -z "$OUT_DIR" && -z "$ZIP_OUT" ]]; then
     OUT_DIR="$TARGET_DIR/release/unsigned"
@@ -460,6 +532,19 @@ if [[ -z "$BROWSER_PANEL_BIN" ]]; then
   printf '  %s\n' "${BROWSER_PANEL_CANDIDATES[@]}" >&2
   exit 1
 fi
+# The persistent CEF host (a development build: it is its own CEF helper). Commander links no CEF.
+CEF_HOST_BUILD=(cargo build -p conn-cef-host --bin conn-cef-host)
+if [[ "$PROFILE" == "release" ]]; then
+  CEF_HOST_BUILD+=(--release)
+fi
+(cd "$ROOT" && "${CEF_HOST_BUILD[@]}") || {
+  echo "failed to build conn-cef-host ($PROFILE): ${CEF_HOST_BUILD[*]}" >&2
+  exit 1
+}
+CEF_HOST_BIN="$(find_helper_bin conn-cef-host "$ROOT")" || {
+  echo "missing conn-cef-host ($PROFILE) after building it" >&2
+  exit 1
+}
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/conn-app"
 HELPER_BIN=""
@@ -480,6 +565,13 @@ mkdir -p "$APP/Contents/Resources"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/Conn.icns"
 # Web panels load from Orbit, not the bundle: drop a panel tree an earlier build left here.
 rm -rf "$APP/Contents/Resources/panels"
+# Flat CEF helpers of an earlier, embedded-CEF build go: the host carries its own.
+rm -f "$APP/Contents/MacOS/conn-cef-helper" "$APP/Contents/MacOS/conn-cef-renderer"
+HOST_APP="$APP/Contents/Helpers/$HOST_APP_NAME"
+rm -rf "$APP/Contents/Helpers"
+mkdir -p "$HOST_APP/Contents/MacOS"
+cp "$CEF_HOST_BIN" "$HOST_APP/Contents/MacOS/conn-cef-host"
+write_host_info_plist "$HOST_APP" "${BUNDLE_ID}.cef-host"
 write_info_plist "$APP"
 
 pick_signing_identity() {
@@ -498,8 +590,11 @@ pick_signing_identity() {
 }
 
 IDENTITY="$(pick_signing_identity)"
-# Sign without hardened runtime in debug so CEF's on-demand framework dlopen works cleanly,
-# while still satisfying Vault's team + bundle-identifier code requirement.
+# Sign without hardened runtime so the host's on-demand CEF framework dlopen works cleanly, while
+# still satisfying Vault's team + bundle-identifier code requirement. Inside out: the nested CEF
+# host first, then Commander's binaries, then the outer bundle.
+codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.cef-host" --timestamp=none "$HOST_APP/Contents/MacOS/conn-cef-host"
+codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.cef-host" --timestamp=none "$HOST_APP"
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP/Contents/MacOS/conn-app"
 if [[ -x "$APP/Contents/MacOS/conn-database-helper" ]]; then
   codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.database-helper" --timestamp=none "$APP/Contents/MacOS/conn-database-helper"
