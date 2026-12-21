@@ -7,15 +7,59 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: linux-peer-self-enroll-refused
+  - id: linux-enrolled-peer-self-enroll-refused
     batch: standing-fixture
-    covers: [refused, validation]
-    summary: POST /api/v1/nodes/whoami/enroll from a Linux node is refused with 422 validation.failed and no Operation.
+    covers: [refused, already-enrolled]
+    summary: POST /api/v1/nodes/whoami/enroll from an enrolled Linux node is refused with 409 node.already_enrolled and no Operation.
     act:
       - api:
           method: POST
           path: nodes/whoami/enroll
           as: app-prod
-          expect: {status: 422, code: validation.failed, request: none}
+          expect: {status: 409, code: node.already_enrolled, request: none}
     expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: linux-agentless-self-enroll-in-place
+    batch: fresh-fleet
+    exclusive: true
+    covers: [main, admitted, linux]
+    summary: POST /api/v1/nodes/whoami/enroll from the agentless Linux serving host issues a NATS seed, sets agent=true, and keeps the WireGuard address.
+    act:
+      - api:
+          method: GET
+          path: nodes/gateway
+          save:
+            data.wireguard_ip: wg
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.agent.state, equals: agentless}
+              - {path: data.nats_key, is_null: true}
+      - api:
+          method: POST
+          path: nodes/whoami/enroll
+          as: gateway
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.node, equals: gateway}
+              - {path: data.platform, equals: linux}
+              - {path: data.agent, equals: true}
+              - {path: credentials.nats_seed, type: string, min_len: 10}
+    expect:
+      - api:
+          method: GET
+          path: nodes/gateway
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: gateway}
+              - {path: data.agent.state, equals: not_seen}
+              - {path: data.online, equals: false}
+              - {path: data.wireguard_ip, equals: "${wg}"}
+              - {path: data.nats_key, not_null: true}
       - unchanged: {since: act, what: [operations]}

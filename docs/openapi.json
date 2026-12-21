@@ -27214,11 +27214,29 @@
     "/api/v1/nodes/whoami/enroll": {
       "post": {
         "operationId": "node-self-enroll",
-        "summary": "Self-enroll the calling macOS peer as a managed node",
+        "summary": "Self-enroll the calling Linux or macOS peer as a managed node",
         "tags": [
           "Nodes"
         ],
-        "description": "Enables the Orbit agent on the calling macOS WireGuard peer and issues a fresh per-node NATS nkey seed (returned once). With a ready Metrics stack, the first agent check-in enrolls the node in host mode if it has no existing exporter selection.",
+        "description": "Enables Technician (`orbit-agent`) on the calling Linux or macOS WireGuard peer in place and issues a fresh per-node NATS nkey seed (returned once). The existing node record keeps its WireGuard address and public key, roles, access grants, Conn environments, held sessions, and metrics exporters. Does not SSH, run `node.setup`, or start an Operation. iPhone and iPad peers (`ipados`) are refused. A node whose agent has already connected needs `reenroll: true` from a caller with Gateway authority. With a ready Metrics stack, the first agent check-in on a macOS node enrolls host mode if it has no existing exporter selection.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "reenroll": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Issue a new NATS key for a node whose agent has already connected. Requires Gateway authority. The previous key then stops working."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "The enrolled node identity and its new NATS credentials, shown only here.",
@@ -27274,7 +27292,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "Another node Operation holds this node (`operation.target_busy`).",
+            "description": "The node's agent has already connected (`node.already_enrolled`) and the body is not `reenroll: true`, or another node Operation holds this node (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {

@@ -871,6 +871,20 @@ async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller
     })))
 }
 
+/// Linux and macOS peers may self-enroll. iPhone and iPad peers stay operator devices.
+fn check_self_enroll_platform(node: &db::Node) -> ApiResult<()> {
+    match node.platform.as_str() {
+        "linux" | "macos" => Ok(()),
+        other => Err(ApiError::validation(
+            "platform",
+            format!(
+                "Self-enrollment is only supported for Linux and macOS nodes; node {} runs {other}.",
+                node.name
+            ),
+        )),
+    }
+}
+
 /// Refuses a new key for a node whose agent has connected with the key it holds, unless the request asks for
 /// re-enrollment by name and its caller has Gateway authority.
 ///
@@ -899,9 +913,10 @@ async fn check_self_enrollment(
     super::require_access(state, caller, &access::Scope::Gateway).await
 }
 
-/// Self-enrolls the calling macOS WireGuard peer as a managed Orbit node, issuing a fresh
-/// per-node NATS nkey seed (returned once) and enabling its agent on the Gateway. The optional body
-/// `{"reenroll": true}` asks for a new key on an enrolled node ([`check_self_enrollment`]).
+/// Self-enrolls the calling Linux or macOS WireGuard peer as a managed Orbit node, issuing a fresh
+/// per-node NATS nkey seed (returned once) and enabling Technician on the existing record in place.
+/// The optional body `{"reenroll": true}` asks for a new key on an enrolled node
+/// ([`check_self_enrollment`]). iPhone and iPad peers (`ipados`) stay operator devices.
 async fn self_enroll(
     state: Inject<AppState>,
     caller: Option<Extension<access::Caller>>,
@@ -914,15 +929,7 @@ async fn self_enroll(
     let (updated, nats_seed, rotated_key) = super::transaction(async || {
         ensure_no_running_node_operation(&node_name).await?;
         let current = find_node(&node_name).await?;
-        if current.platform != "macos" {
-            return Err(ApiError::validation(
-                "platform",
-                format!(
-                    "Self-enrollment is only supported for macOS nodes; node {} runs {}.",
-                    current.name, current.platform
-                ),
-            ));
-        }
+        check_self_enroll_platform(&current)?;
         check_self_enrollment(&state, &caller, &current, reenroll).await?;
         let rotated_key = current.nats_key.is_some();
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
@@ -1792,12 +1799,13 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn whoami_and_self_enroll_work_for_macos_peers(app: Application) {
+    async fn whoami_and_self_enroll_work_for_linux_and_macos_peers(app: Application) {
         use orbit_gateway_test_support::GatewayRequests as _;
         use std::net::Ipv4Addr;
 
         let mac_ip = Ipv4Addr::new(10, 44, 0, 42);
         let linux_ip = Ipv4Addr::new(10, 44, 0, 43);
+        let phone_ip = Ipv4Addr::new(10, 44, 0, 44);
         crate::db::access::insert_operator_node(
             "nicks-mac",
             &mac_ip.to_string(),
@@ -1810,6 +1818,14 @@ mod tests {
             "linux-op",
             &linux_ip.to_string(),
             "linux",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        crate::db::access::insert_operator_node(
+            "polar",
+            &phone_ip.to_string(),
+            "ipados",
             chrono::Utc::now(),
         )
         .await
@@ -1832,28 +1848,181 @@ mod tests {
         // An env-only Hub tells peers the agent URL it always did.
         assert_eq!(who_json["data"]["nats_url"], "nats://127.0.0.1:4222");
 
-        // Linux peer is refused self-enrollment (Linux nodes enroll via node:add).
-        app.post("/api/v1/nodes/whoami/enroll")
-            .with_ip(linux_ip)
-            .await
-            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        // iPhone/iPad peers stay operator devices.
+        let refused = app
+            .post("/api/v1/nodes/whoami/enroll")
+            .with_ip(phone_ip)
+            .await;
+        refused.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        let refused: serde_json::Value = refused.json();
+        assert_eq!(refused["error"]["code"], "validation.failed");
+        assert!(
+            crate::db::get_node("polar")
+                .await
+                .unwrap()
+                .unwrap()
+                .nats_key
+                .is_none()
+        );
 
-        // macOS peer self-enrolls, receives a one-time NATS user seed, and flips agent=true.
+        // Linux and macOS peers self-enroll, receive a one-time NATS user seed, and flip agent=true.
+        for (name, ip) in [("linux-op", linux_ip), ("nicks-mac", mac_ip)] {
+            let enrolled = app.post("/api/v1/nodes/whoami/enroll").with_ip(ip).await;
+            enrolled.assert_ok();
+            let enrolled_json: serde_json::Value = enrolled.json();
+            assert_eq!(enrolled_json["data"]["node"], name);
+            assert_eq!(enrolled_json["data"]["agent"], true);
+            assert_eq!(enrolled_json["data"]["nats_url"], "nats://127.0.0.1:4222");
+            let seed = enrolled_json["credentials"]["nats_seed"].as_str().unwrap();
+            assert!(seed.starts_with("SU"), "{name}");
+            let stored = crate::db::get_node(name).await.unwrap().unwrap();
+            assert!(stored.agent, "{name}");
+            assert!(stored.nats_key.is_some(), "{name}");
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn linux_agentless_self_enroll_adopts_technician_in_place(app: Application) {
+        use orbit_gateway_test_support::{GatewayRequests as _, SERVING_NODE};
+        use std::net::Ipv4Addr;
+
+        let now = chrono::Utc::now();
+        let agent_ip = Ipv4Addr::new(10, 44, 0, 17);
+        let polar_ip = Ipv4Addr::new(10, 44, 0, 8);
+        crate::db::access::insert_operator_node("agent", &agent_ip.to_string(), "linux", now)
+            .await
+            .unwrap();
+        crate::db::access::insert_operator_node("polar", &polar_ip.to_string(), "ipados", now)
+            .await
+            .unwrap();
+        crate::db::node_settings::set_wireguard_key(
+            "agent",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+        .await
+        .unwrap();
+        crate::db::node_settings::set_lan_ip("agent", Some(Ipv4Addr::new(10, 0, 0, 9)))
+            .await
+            .unwrap();
+        crate::db::set_role("agent", "app-dev", "active", now)
+            .await
+            .unwrap();
+        crate::db::access::add_grant("polar", "agent", now)
+            .await
+            .unwrap();
+        crate::db::access::add_grant("agent", SERVING_NODE, now)
+            .await
+            .unwrap();
+        crate::db::conn::upsert_node_env(
+            "agent",
+            "env-agent",
+            "agent",
+            "http://10.44.0.17:3000",
+            "admin-session",
+            None,
+            Some(true),
+            now,
+        )
+        .await
+        .unwrap();
+        let session_id = crate::db::conn::insert_node_issuing(
+            "agent",
+            "polar",
+            "polar-on-agent",
+            "orbit-held-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            now,
+        )
+        .await
+        .unwrap();
+        crate::db::conn::set_node_held(session_id, "sess-1", "held-token", now)
+            .await
+            .unwrap();
+
+        // node:add still refuses this existing agentless Linux record: it is not the serving host
+        // and can_reenroll requires agent=true with no WireGuard key.
+        let add = app
+            .post("/api/v1/nodes")
+            .json(json!({
+                "name": "agent",
+                "host": "10.0.0.9",
+                "wireguard_ip": "10.44.0.17",
+                "ssh_host_fingerprint": FP,
+            }))
+            .await;
+        add.assert_status(StatusCode::CONFLICT);
+        let add: serde_json::Value = add.json();
+        assert_eq!(add["error"]["code"], "node.exists");
+
         let enrolled = app
             .post("/api/v1/nodes/whoami/enroll")
-            .with_ip(mac_ip)
+            .with_ip(agent_ip)
             .await;
         enrolled.assert_ok();
-        let enrolled_json: serde_json::Value = enrolled.json();
-        assert_eq!(enrolled_json["data"]["node"], "nicks-mac");
-        assert_eq!(enrolled_json["data"]["agent"], true);
-        assert_eq!(enrolled_json["data"]["nats_url"], "nats://127.0.0.1:4222");
-        let seed = enrolled_json["credentials"]["nats_seed"].as_str().unwrap();
-        assert!(seed.starts_with("SU"));
+        let enrolled: serde_json::Value = enrolled.json();
+        assert_eq!(enrolled["data"]["node"], "agent");
+        assert_eq!(enrolled["data"]["ip"], "10.44.0.17");
+        assert_eq!(enrolled["data"]["platform"], "linux");
+        assert_eq!(enrolled["data"]["agent"], true);
+        assert!(
+            enrolled["credentials"]["nats_seed"]
+                .as_str()
+                .unwrap()
+                .starts_with("SU")
+        );
 
-        let stored = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
+        let stored = crate::db::get_node("agent").await.unwrap().unwrap();
         assert!(stored.agent);
         assert!(stored.nats_key.is_some());
+        assert_eq!(stored.host, "10.44.0.17");
+        assert_eq!(stored.wireguard_ip.as_deref(), Some("10.44.0.17"));
+        assert_eq!(
+            stored.wireguard_public_key.as_deref(),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        );
+        assert_eq!(stored.lan_ip.as_deref(), Some("10.0.0.9"));
+        assert!(
+            stored
+                .roles
+                .iter()
+                .any(|r| r.role == "app-dev" && r.status == "active"),
+            "roles stay: {:?}",
+            stored.roles
+        );
+        let (can_access, accessible_by) = crate::db::access::grants_of("agent").await.unwrap();
+        assert_eq!(can_access, vec![SERVING_NODE]);
+        assert_eq!(accessible_by, vec!["polar"]);
+        let env = crate::db::conn::node_env("agent").await.unwrap().unwrap();
+        assert_eq!(env.environment_id, "env-agent");
+        assert!(env.is_primary_agent);
+        let sessions = crate::db::conn::all_node_sessions_for_serving("agent")
+            .await
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].consumer, "polar");
+        assert_eq!(sessions[0].status, "held");
+        assert_eq!(sessions[0].session_id.as_deref(), Some("sess-1"));
+        let tool = crate::db::tools::find("agent", "agent", "orbit-agent")
+            .await
+            .unwrap();
+        assert!(tool.is_some());
+        assert!(
+            crate::db::list_operations(&crate::db::OperationFilter::default(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        crate::db::record_version("agent", "1.0.0").await.unwrap();
+        let refused = app
+            .post("/api/v1/nodes/whoami/enroll")
+            .with_ip(agent_ip)
+            .await;
+        refused.assert_status(StatusCode::CONFLICT);
+        let refused: serde_json::Value = refused.json();
+        assert_eq!(refused["error"]["code"], "node.already_enrolled");
+        assert!(refused.get("credentials").is_none());
+        let env = crate::db::conn::node_env("agent").await.unwrap().unwrap();
+        assert!(env.is_primary_agent, "a refused re-enroll keeps Conn state");
     }
 
     fn stored_broker_app() -> Application {
