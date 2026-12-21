@@ -584,7 +584,29 @@ impl<N: Copy> HostFirewall<'_, N> {
         }
     }
 
+    fn local_wireguard_port(&self) -> Option<NonZeroU16> {
+        match wireguard_listen_port(&self.wg_config) {
+            Ok(port) => port,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the local WireGuard ListenPort");
+                None
+            }
+        }
+    }
+
     fn firewall(&self, mode: PolicyMode, ports: Option<TransportPorts>) -> Firewall<N> {
+        let local_wg = (mode == PolicyMode::Enforce)
+            .then(|| self.local_wireguard_port())
+            .flatten();
+        self.firewall_with_wireguard(mode, ports, local_wg)
+    }
+
+    fn firewall_with_wireguard(
+        &self,
+        mode: PolicyMode,
+        ports: Option<TransportPorts>,
+        local_wg: Option<NonZeroU16>,
+    ) -> Firewall<N> {
         let ports = ports.unwrap_or_else(|| TransportPorts::bootstrap(self.roles.agent_nats_port));
         let mut policy = host_policy_for(
             self.roles,
@@ -607,10 +629,7 @@ impl<N: Copy> HostFirewall<'_, N> {
                 Err(error) => tracing::warn!(%error, "cannot read the LAN peer policy"),
             }
             // The Gateway supplies the fleet port; the node's WireGuard config owns its local listener.
-            match wireguard_listen_port(&self.wg_config) {
-                Ok(port) => policy.wireguard_ports.extend(port.map(NonZeroU16::get)),
-                Err(error) => tracing::warn!(%error, "cannot read the local WireGuard ListenPort"),
-            }
+            policy.wireguard_ports.extend(local_wg.map(NonZeroU16::get));
         }
         Firewall {
             netfilter: self.netfilter,
@@ -881,7 +900,11 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             return Ok(None);
         };
         let observed = check_mode(probe);
-        let in_sync = match self.firewall(config.mode, config.transport_ports).list() {
+        let wireguard_listen_port = self.local_wireguard_port();
+        let in_sync = match self
+            .firewall_with_wireguard(config.mode, config.transport_ports, wireguard_listen_port)
+            .list()
+        {
             Ok(report) => Some(report.in_sync),
             Err(error) => {
                 tracing::warn!(%error, "cannot read firewall table");
@@ -893,6 +916,7 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             detected_mode: observed,
             transport_ports: config.transport_ports,
             in_sync,
+            wireguard_listen_port,
         }))
     }
 
@@ -2561,5 +2585,27 @@ Port invalid
         // Failing ufw probe without firewall.json and without --mode fails clearly.
         let err = ro_host.render(None, failing_probe).unwrap_err();
         assert!(err.contains("cannot determine firewall mode"), "{err}");
+    }
+
+    #[test]
+    fn observe_reports_local_wireguard_listen_port_in_enforce_and_coexist_modes() {
+        for mode in [PolicyMode::Enforce, PolicyMode::Coexist] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(&dir);
+            let kernel = TestKernel::default();
+            let host = kernel.host(&settings);
+            host.restore(|| Ok(mode)).unwrap();
+
+            let state = host.observe(|| Ok(mode)).unwrap().unwrap();
+            assert_eq!(state.wireguard_listen_port, None, "{mode:?}");
+
+            fs::write(&host.wg_config, "[Interface]\nListenPort = 34106\n[Peer]\n").unwrap();
+            let state = host.observe(|| Ok(mode)).unwrap().unwrap();
+            assert_eq!(
+                state.wireguard_listen_port,
+                NonZeroU16::new(34106),
+                "{mode:?}"
+            );
+        }
     }
 }

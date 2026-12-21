@@ -264,12 +264,21 @@ pub fn connect(dir: &Path, requirement: &PeerRequirement) -> Result<Connection, 
 }
 
 /// One received message.
-#[derive(Debug)]
 pub struct Received {
     /// The payload.
     pub payload: Vec<u8>,
     /// The descriptor that came with it, if any.
     pub fd: Option<OwnedFd>,
+}
+
+impl std::fmt::Debug for Received {
+    // A payload may carry credentials or document secrets: only its length is shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Received")
+            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .field("fd", &self.fd)
+            .finish()
+    }
 }
 
 /// An authenticated connection. Use one thread to send and one to receive (see

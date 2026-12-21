@@ -235,7 +235,14 @@ impl Shared {
     /// Holds a host page's dialog and reports it to the host.
     fn hold_host_dialog(&self, kind: conn_web_proto::DialogKind, callback: &JsdialogCallback) {
         let id = next_host_ui_id();
-        trace(&format!("host dialog #{id} held: {kind:?}"));
+        // The kind only: a dialog's text is the page's and may hold a credential.
+        let label = match &kind {
+            conn_web_proto::DialogKind::Alert { .. } => "alert",
+            conn_web_proto::DialogKind::Confirm { .. } => "confirm",
+            conn_web_proto::DialogKind::Prompt { .. } => "prompt",
+            conn_web_proto::DialogKind::BeforeUnload { .. } => "beforeunload",
+        };
+        trace(&format!("host dialog #{id} held: {label}"));
         if let Ok(mut dialogs) = self.host_dialogs.lock() {
             dialogs.insert(id, SendJsDialogCallback(callback.clone()));
         }
@@ -998,6 +1005,15 @@ impl MacBrowserView {
         self.hidden_mode.get()
     }
 
+    pub(crate) fn windowless_frame_rate(&self) -> i32 {
+        if self.closed.get() {
+            return 0;
+        }
+        self.browser
+            .host()
+            .map_or(0, |host| host.windowless_frame_rate())
+    }
+
     pub(crate) fn is_audio_muted(&self) -> bool {
         !self.closed.get()
             && self
@@ -1191,7 +1207,9 @@ impl MacBrowserView {
         let Some(args) = process_message.argument_list() else {
             return false;
         };
-        args.set_string(0, Some(&CefString::from(json.as_str())));
+        if args.set_string(0, Some(&CefString::from(json.as_str()))) != 1 {
+            return false;
+        }
         frame.send_process_message(ProcessId::RENDERER, Some(&mut process_message));
         true
     }

@@ -804,12 +804,152 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
         .iter()
         .map(|m| m["name"].as_str().unwrap())
         .collect();
-    assert_eq!(managed, ["ssh", "wireguard", "nats", "gateway-api"]);
+    assert_eq!(
+        managed,
+        ["ssh", "wireguard", "http", "https", "nats", "gateway-api"]
+    );
     assert_eq!(res["data"][0]["agent"]["state"], "not_seen");
     assert_eq!(res["data"][0]["live"]["possibly_outdated"], true);
     assert_eq!(res["data"][0]["live"]["error_code"], "node.offline");
     let (status, _) = list(&state, "?node=zz").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Application) {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU16;
+
+    let state = state(&app).await;
+    node("gw", &["gateway"]).await;
+    node("plain", &[]).await;
+
+    // Both a node with the `gateway` role and the serving host (even with no roles) protect HTTP/HTTPS.
+    for target in ["gw", crate::api::tests::SERVING_NODE] {
+        let (status, res) = list(&state, &format!("?node={target}&managed=true")).await;
+        assert_eq!(status, StatusCode::OK, "{target}: {res}");
+        let entries = res["data"][0]["managed"].as_array().unwrap();
+        for (name, port) in [("http", "80"), ("https", "443"), ("gateway-api", "8080")] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e["name"] == name && e["port"] == port && e["protocol"] == "tcp"),
+                "{target}: missing {name} {port} in {entries:?}"
+            );
+        }
+        for body in [
+            json!({"action": "deny", "port": "443", "protocol": "tcp", "source": "any"}),
+            json!({"action": "deny", "port": "80", "protocol": "tcp", "source": "any"}),
+            json!({"action": "deny", "port": "443", "protocol": "any", "source": "10.0.0.1"}),
+            json!({"action": "deny", "port": "443", "protocol": "udp", "source": "192.0.2.1"}),
+            json!({"action": "deny", "port": "1:1000", "protocol": "any"}),
+            json!({"action": "deny", "port": "400:500", "protocol": "tcp", "source": "10.0.0.0/8"}),
+        ] {
+            let (status, res) = create(&state, target, body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{target} {body}: {res}"
+            );
+            assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+        }
+    }
+
+    // An ordinary node without `gateway` or web roles can still deny 443 and 80.
+    for body in [
+        json!({"action": "deny", "port": "443", "protocol": "tcp"}),
+        json!({"action": "deny", "port": "80", "protocol": "any"}),
+    ] {
+        let (status, res) = create(&state, "plain", body.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}: {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    }
+
+    // A local WireGuard ListenPort reported in NodeState is listed in `managed` and refuses denies
+    // on both the serving host and ordinary nodes.
+    let report_wg = |node_name: &str, port: u16| orbit_proto::state::NodeState {
+        apt_auto_upgrades_disabled: None,
+        fleet_root_ca_sha256: None,
+        reboot_required: false,
+        kernel: None,
+        time: None,
+        dns: None,
+        wireguard_peer: None,
+        wireguard: None,
+        broker: None,
+        dns_resolution: None,
+        node: node_name.to_owned(),
+        observed_at: Utc::now(),
+        roles: BTreeMap::new(),
+        tools: BTreeMap::new(),
+        tool_names: BTreeMap::new(),
+        tool_updates: BTreeMap::new(),
+        tool_updates_checked_at: None,
+        settings: "s".into(),
+        reserved: BTreeMap::new(),
+        apt_repositories: BTreeMap::new(),
+        role_settings: None,
+        pki: None,
+        runtimes: None,
+        station: None,
+        station_observation: None,
+        bridge_address: None,
+        firewall: Some(orbit_proto::firewall::FirewallState {
+            mode: orbit_proto::firewall::PolicyMode::Enforce,
+            detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
+            transport_ports: Some(state.firewall_ports.transport()),
+            in_sync: Some(true),
+            wireguard_listen_port: NonZeroU16::new(port),
+        }),
+        instance_power: BTreeMap::new(),
+        vm_templates: Vec::new(),
+        agent: None,
+        boot_id: None,
+        seq: 1,
+    };
+    state.node_states.record(
+        report_wg(crate::api::tests::SERVING_NODE, 34106),
+        Utc::now(),
+    );
+    state
+        .node_states
+        .record(report_wg("plain", 34106), Utc::now());
+
+    for target in [crate::api::tests::SERVING_NODE, "plain"] {
+        let (status, res) = list(&state, &format!("?node={target}&managed=true")).await;
+        assert_eq!(status, StatusCode::OK, "{target}: {res}");
+        let entries = res["data"][0]["managed"].as_array().unwrap();
+        let wg: Vec<&str> = entries
+            .iter()
+            .filter(|e| e["name"] == "wireguard" && e["protocol"] == "udp")
+            .map(|e| e["port"].as_str().unwrap())
+            .collect();
+        assert_eq!(wg, ["51820", "34106"], "{target}: {entries:?}");
+
+        for body in [
+            json!({"action": "deny", "port": "34106", "protocol": "udp", "source": "any"}),
+            json!({"action": "deny", "port": "34106", "protocol": "any", "source": "10.0.0.1"}),
+            json!({"action": "deny", "port": "34000:35000", "protocol": "any"}),
+        ] {
+            let (status, res) = create(&state, target, body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{target} {body}: {res}"
+            );
+            assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+        }
+    }
+
+    // A non-overlapping port beside the local WireGuard ListenPort is still admitted.
+    let (status, res) = create(
+        &state,
+        "plain",
+        json!({"action": "deny", "port": "34107", "protocol": "udp"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
 }
 
 #[laravel::test(app = crate::app::testing)]

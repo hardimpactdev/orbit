@@ -41,35 +41,65 @@
 //!   (`DOM.getNodeForLocation`), and once the frontend's DOM and Overlay agents are enabled hands
 //!   it `Overlay.inspectNodeRequested` on the page's root session, which reveals the node in
 //!   Elements. Automation's CDP events skip the frontend's child sessions.
+//! - **Network policies.** A rule policy ([`RuleNetworkPolicy`]) is evaluated as an ordered rule
+//!   list and its rules may be replaced for the view's life. A panel policy is
+//!   [`PanelRules`]: the host's own derivation from the panel's two origins, including its
+//!   Content-Security-Policy and its redirect rule. The view adds `worker-src blob:` and blanks
+//!   scriptable XML documents for either.
+//! - **History.** The host runs Chromium without its back/forward cache, so going back or
+//!   forward commits a new document with a new [`DocumentId`] instead of restoring one whose
+//!   secrets were wiped and whose bindings the registry has retired.
+//! - **Visibility.** `SetVisible` applies its [`HiddenMode`] before the visibility, so a hidden
+//!   page switches mode in place; a page shown after hiding with `KeepRunning` paints at its own
+//!   frame rate again (`SetFrameRate` while hidden takes effect then).
+//! - **Page signals.** The cursor is polled each pump and reported on change, independently of
+//!   the page-state generation; toolbar responses, main-frame load start and end, and every
+//!   frame's load failure (`ERR_ABORTED` and subframes included) are reported as they happen.
 //! - **Menus.** A right-click menu is held in the view and reported as
 //!   [`BackendEvent::ContextMenuOpened`]; the registry's one answer runs or cancels it. Inspect is
 //!   never run engine-side.
 //!
+//! - **Credential lock.** [`PageBackend::begin_credential_lock`] closes the page's CDP event gate
+//!   (only `Page.domContentEventFired` and `Page.loadEventFired` pass, and every event is tagged
+//!   with the gate's generation, so nothing from before a lock change is reported after it),
+//!   drops the page's queued and in-flight `ExecuteJs` (held, pending and isolated-world steps)
+//!   and its Inspect, and sends the seal ([`SEAL_COMMANDS`]) on the page's session without
+//!   waiting. Each reply is collected from the pump; the page is sealed only when every command
+//!   that must succeed did, within [`SEAL_TIMEOUT`]. A `FillCredential` then goes to the renderer
+//!   bound to `(ticket, page, document nonce)`; an answer for anything else is dropped, and none
+//!   in time is `TimedOut`.
+//!
 //! With test hooks on (`--test-hooks`), a private `ConnHost` CDP domain pauses and resumes
 //! script dispatch after the registry accepted a request, so the live suite can land a
-//! navigation in between, reports the backend's per-page state, and reports the native windows
+//! navigation in between, reports the backend's per-page state (visibility, hidden mode, audio
+//! and Chromium's current frame rate included), and reports the native windows
 //! the process created or showed (`ConnHost.nativeWindows`), and reports a page's DevTools bridge
-//! and its last Inspect (`ConnHost.devtools`).
+//! and its last Inspect (`ConnHost.devtools`), and reports the page's CDP gate and its last seal
+//! (`ConnHost.credentialLock`). A credential-locked page refuses every hook.
 
-use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
+use crate::backend::{
+    ArmedScript, BackendError, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
+};
+use crate::panel::PanelRules;
 use conn_web::devtools::{self as web_devtools, BridgeOutcome, DevToolsBridge, Teardown};
 use conn_web::host_page::{
-    self, ArmedDocument, BrowserMessage, ConsoleSeverity, HostSignal, RendererMessage,
-    RendererOutcome,
+    self, ArmedDocument, BrowserMessage, ConsoleSeverity, FillField, FillOutcome, FillTarget,
+    HostSignal, RendererMessage, RendererOutcome, RendererSecret,
 };
 use conn_web::{
-    BrowserProfile, BrowserView, KeyEvent, KeyEventKind, ProfileStatus, Rect, RequestKind,
-    RequestPolicy, StartOptions, WebRuntime, WebRuntimeState,
+    BrowserProfile, BrowserView, CursorKind, KeyEvent, KeyEventKind, ProfileStatus, Rect,
+    RequestKind, RequestPolicy, StartOptions, WebRuntime, WebRuntimeState,
 };
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DocumentId, INSPECT_COMMAND_ID, InputEvent,
-    JsOutcome, KeyPhase, LoadingState, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy,
-    PickerId, PointerPhase, PopupPolicy, ProfileSelector, ScriptWorld, Verdict,
+    CdpOutcome, CloseReason, ConsoleLevel, CredentialField, CredentialTarget, DialogId, DocumentId,
+    HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome, KeyPhase, LoadEvent, LoadingState,
+    MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PickerId, PointerPhase, PopupPolicy,
+    ProfileSelector, RuleNetworkPolicy, ScriptWorld, Verdict,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -85,6 +115,74 @@ const HOOK_DOMAIN: &str = "ConnHost.";
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many of the frontend's requests `ConnHost.devtools` reports.
 const HOOK_RECORDS: usize = 400;
+/// How long the credential-lock seal may take before it counts as failed.
+const SEAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The credential-lock seal, in order: `(method, params, must succeed)`. A command that may fail
+/// fails harmlessly when its agent is off (`Debugger.resume` of a running debugger, the `Overlay`
+/// commands of a page nobody inspected); each one that must succeed ends a debugging or capture
+/// channel, and its success is the confirmation.
+pub const SEAL_COMMANDS: &[(&str, &str, bool)] = &[
+    (
+        "Debugger.setBreakpointsActive",
+        r#"{"active":false}"#,
+        false,
+    ),
+    ("Debugger.resume", "{}", false),
+    ("Debugger.disable", "{}", true),
+    (
+        "Overlay.setInspectMode",
+        r#"{"mode":"none","highlightConfig":{}}"#,
+        false,
+    ),
+    ("Overlay.hideHighlight", "{}", false),
+    ("Overlay.disable", "{}", false),
+    ("DOMDebugger.removeXHRBreakpoint", r#"{"url":""}"#, false),
+    ("Runtime.disable", "{}", true),
+    ("Log.disable", "{}", true),
+    ("Network.disable", "{}", true),
+    ("Fetch.disable", "{}", true),
+    ("Page.stopScreencast", "{}", false),
+    (
+        "Target.setAutoAttach",
+        r#"{"autoAttach":false,"waitForDebuggerOnStart":false,"flatten":true}"#,
+        false,
+    ),
+];
+
+/// CDP events a gated page still reports.
+const GATED_EVENTS: &[&str] = &["Page.domContentEventFired", "Page.loadEventFired"];
+
+/// A page's CDP event gate: closed while its document is credential-locked. Every event is tagged
+/// with the generation it was seen in, and dropped if the gate changed before it is reported.
+#[derive(Debug, Default)]
+struct CdpGate {
+    closed: AtomicBool,
+    generation: AtomicU64,
+}
+
+impl CdpGate {
+    fn set(&self, closed: bool) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.closed.store(closed, Ordering::Release);
+    }
+}
+
+/// One credential-lock seal in progress.
+struct SealRun {
+    page: PageId,
+    deadline: Instant,
+    waiting: usize,
+    failed: bool,
+    log: Vec<Value>,
+}
+
+/// A credential fill waiting for its renderer.
+struct PendingFill {
+    page: PageId,
+    nonce: String,
+    deadline: Instant,
+}
 
 /// How the backend starts.
 #[derive(Clone, Debug)]
@@ -99,9 +197,24 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A page's network policy, replaceable for the view's life (`SetPolicy`).
+/// A page's network policy. A rule policy is replaceable for the view's life (`SetPolicy`); a
+/// panel policy is fixed.
 #[derive(Debug)]
-struct HostNetworkPolicy(RwLock<NetworkPolicy>);
+enum HostNetworkPolicy {
+    Rules(RwLock<RuleNetworkPolicy>),
+    Panel(PanelRules),
+}
+
+impl HostNetworkPolicy {
+    /// The view policy of `policy`, checked by the registry; `None` for a panel policy whose
+    /// origins are not valid.
+    fn new(policy: &NetworkPolicy) -> Option<Self> {
+        Some(match policy {
+            NetworkPolicy::Rules(rules) => Self::Rules(RwLock::new(rules.clone())),
+            NetworkPolicy::Panel(panel) => Self::Panel(PanelRules::new(panel)?),
+        })
+    }
+}
 
 fn proto_kind(kind: RequestKind) -> conn_web_proto::RequestKind {
     match kind {
@@ -118,7 +231,7 @@ fn proto_kind(kind: RequestKind) -> conn_web_proto::RequestKind {
 /// kind match decides, else the default.
 #[must_use]
 pub fn network_verdict(
-    policy: &NetworkPolicy,
+    policy: &RuleNetworkPolicy,
     kind: conn_web_proto::RequestKind,
     url: &str,
 ) -> Verdict {
@@ -132,16 +245,31 @@ pub fn network_verdict(
 
 impl RequestPolicy for HostNetworkPolicy {
     fn allows(&self, kind: RequestKind, url: &str) -> bool {
-        let policy = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        network_verdict(&policy, proto_kind(kind), url) == Verdict::Allow
+        match self {
+            Self::Rules(policy) => {
+                let policy = policy.read().unwrap_or_else(PoisonError::into_inner);
+                network_verdict(&policy, proto_kind(kind), url) == Verdict::Allow
+            }
+            Self::Panel(panel) => panel.allows(kind, url),
+        }
+    }
+
+    fn allows_redirect(&self, kind: RequestKind, to: &str) -> bool {
+        match self {
+            Self::Rules(_) => self.allows(kind, to),
+            Self::Panel(panel) => panel.allows_redirect(kind, to),
+        }
     }
 
     fn content_security_policy(&self) -> Option<String> {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .content_security_policy
-            .clone()
+        match self {
+            Self::Rules(policy) => policy
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .content_security_policy
+                .clone(),
+            Self::Panel(panel) => Some(panel.content_security_policy()),
+        }
     }
 }
 
@@ -166,6 +294,7 @@ struct PendingJs {
 enum Dispatch {
     Main {
         page: PageId,
+        ticket: Ticket,
         message: BrowserMessage,
     },
     Isolated {
@@ -195,8 +324,13 @@ enum Arrival {
     IsolatedThrew(Ticket, String),
     /// The isolated script did not run: the seal refused it, or the world could not be made.
     IsolatedRefused(Ticket),
-    CdpEvent(PageId, String, Value),
+    /// A CDP event, with the gate generation it was seen in.
+    CdpEvent(PageId, u64, String, Value),
+    /// One seal command's answer.
+    Seal(Ticket, &'static str, Result<(), String>),
     NewTab(PageId, String),
+    /// A page event reported as it is.
+    Event(BackendEvent),
     /// `Page.getLayoutMetrics` for the Inspect run `.1` of page `.0`.
     InspectMetrics(PageId, u64, Result<Value, String>),
     /// `DOM.getNodeForLocation` for the Inspect run `.1` of page `.0`.
@@ -239,6 +373,10 @@ struct CefPage {
     painted: u64,
     blob_len: Option<usize>,
     visible: bool,
+    /// The cursor last reported.
+    cursor: CursorKind,
+    /// The page's CDP event gate.
+    gate: Arc<CdpGate>,
 }
 
 /// The Chromium backend. Not `Send`: it lives on the main thread with CEF.
@@ -267,6 +405,12 @@ pub struct CefBackend {
     /// What automation's own CDP keeps on each page's session, which a closing frontend's
     /// teardown must leave in place.
     automation: BTreeMap<PageId, Teardown>,
+    /// Credential-lock seals in progress.
+    seals: HashMap<Ticket, SealRun>,
+    /// Credential fills waiting for their renderer.
+    fills: HashMap<Ticket, PendingFill>,
+    /// Each page's last seal, for the test hooks.
+    last_seal: BTreeMap<PageId, Value>,
 }
 
 impl std::fmt::Debug for CefBackend {
@@ -504,6 +648,9 @@ impl CefBackend {
             last_inspect: BTreeMap::new(),
             retired: BTreeMap::new(),
             automation: BTreeMap::new(),
+            seals: HashMap::new(),
+            fills: HashMap::new(),
+            last_seal: BTreeMap::new(),
         })
     }
 
@@ -529,14 +676,17 @@ impl CefBackend {
 
     fn send_dispatch(&mut self, dispatch: Dispatch) {
         match dispatch {
-            Dispatch::Main { page, message } => {
+            Dispatch::Main {
+                page,
+                ticket,
+                message,
+            } => {
                 let sent = self
                     .pages
                     .get(&page)
                     .is_some_and(|p| p.view.send_host_message(&message));
-                let BrowserMessage::Execute { ticket, .. } = message;
                 if !sent {
-                    self.finish_js(Ticket(ticket), JsOutcome::DocumentChanged { current: None });
+                    self.finish_js(ticket, JsOutcome::DocumentChanged { current: None });
                 }
             }
             Dispatch::Isolated {
@@ -614,6 +764,16 @@ impl CefBackend {
                 }
             }
             "ConnHost.devtools" => self.devtools_hook(page),
+            "ConnHost.credentialLock" => CdpOutcome::Ok {
+                result: json!({
+                    "gated": self
+                        .pages
+                        .get(&page)
+                        .map(|p| p.gate.closed.load(Ordering::Acquire)),
+                    "last_seal": self.last_seal.get(&page),
+                    "fills": self.fills.values().filter(|f| f.page == page).count(),
+                }),
+            },
             "ConnHost.state" => match self.pages.get(&page) {
                 Some(p) => CdpOutcome::Ok {
                     result: json!({
@@ -623,6 +783,11 @@ impl CefBackend {
                         "pending": self.pending.len(),
                         "documents": p.documents.len(),
                         "renderer_pid": p.latest.as_ref().map(|b| b.pid),
+                        "hidden": p.view.is_hidden(),
+                        "keeps_running_hidden":
+                            p.view.hidden_mode() == conn_web::HiddenMode::KeepRunning,
+                        "audio_muted": p.view.is_audio_muted(),
+                        "frame_rate": p.view.windowless_frame_rate(),
                     }),
                 },
                 None => CdpOutcome::Error {
@@ -684,17 +849,27 @@ impl CefBackend {
                 };
                 self.finish_js(ticket, outcome);
             }
-            Arrival::CdpEvent(page, method, params) => {
-                self.events.push(BackendEvent::CdpEvent {
-                    page,
-                    method,
-                    params,
+            Arrival::CdpEvent(page, generation, method, params) => {
+                // Seen before the gate last changed: never reported after.
+                let current = self.pages.get(&page).is_some_and(|p| {
+                    p.gate.generation.load(Ordering::Acquire) == generation
+                        && (!p.gate.closed.load(Ordering::Acquire)
+                            || GATED_EVENTS.contains(&method.as_str()))
                 });
+                if current {
+                    self.events.push(BackendEvent::CdpEvent {
+                        page,
+                        method,
+                        params,
+                    });
+                }
             }
+            Arrival::Seal(ticket, method, outcome) => self.seal_step(ticket, method, outcome),
             Arrival::NewTab(page, url) => {
                 self.events
                     .push(BackendEvent::NewTabRequested { page, url });
             }
+            Arrival::Event(event) => self.events.push(event),
             Arrival::InspectMetrics(page, generation, metrics) => {
                 self.inspect_metrics(page, generation, metrics);
             }
@@ -919,6 +1094,25 @@ impl CefBackend {
                 };
                 self.finish_js(Ticket(ticket), outcome);
             }
+            HostSignal::Renderer(RendererMessage::FillResult {
+                ticket,
+                nonce,
+                outcome,
+            }) => {
+                // Only the answer of the fill sent to this page's document.
+                let ticket = Ticket(ticket);
+                if self
+                    .fills
+                    .get(&ticket)
+                    .is_some_and(|fill| fill.page == page && fill.nonce == nonce)
+                {
+                    self.fills.remove(&ticket);
+                    self.events.push(BackendEvent::FillCompleted {
+                        ticket,
+                        report: fill_report(outcome),
+                    });
+                }
+            }
             HostSignal::RendererGone => {
                 if let Some(p) = self.pages.get_mut(&page) {
                     for binding in p.documents.values_mut().chain(p.latest.iter_mut()) {
@@ -983,9 +1177,18 @@ impl CefBackend {
         }
     }
 
-    /// Title and loading changes the view reports.
+    /// Title, loading and cursor changes the view reports.
     fn page_state(&mut self) {
         for (&page, p) in &mut self.pages {
+            // A cursor change bumps no page-state generation: compare it on every pump.
+            let cursor = p.view.cursor();
+            if cursor != p.cursor {
+                p.cursor = cursor;
+                self.events.push(BackendEvent::CursorChanged {
+                    page,
+                    cursor: cursor.into(),
+                });
+            }
             let generation = p.view.page_state_generation();
             if generation == p.state_generation {
                 continue;
@@ -1021,14 +1224,112 @@ impl CefBackend {
             .collect();
         for ticket in expired {
             self.held.retain(|dispatch| match dispatch {
-                Dispatch::Main {
-                    message: BrowserMessage::Execute { ticket: t, .. },
-                    ..
-                } => *t != ticket.0,
-                Dispatch::Isolated { ticket: t, .. } => *t != ticket,
+                Dispatch::Main { ticket: t, .. } | Dispatch::Isolated { ticket: t, .. } => {
+                    *t != ticket
+                }
             });
             self.finish_js(ticket, JsOutcome::Timeout);
         }
+        let late: Vec<Ticket> = self
+            .fills
+            .iter()
+            .filter(|(_, fill)| fill.deadline <= now)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in late {
+            self.fills.remove(&ticket);
+            self.events.push(BackendEvent::FillCompleted {
+                ticket,
+                report: FillReport::TimedOut,
+            });
+        }
+        let overdue: Vec<Ticket> = self
+            .seals
+            .iter()
+            .filter(|(_, run)| run.deadline <= now)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in overdue {
+            if let Some(mut run) = self.seals.remove(&ticket) {
+                run.failed = true;
+                run.log.push(json!({ "timeout": true }));
+                self.finish_seal(ticket, run);
+            }
+        }
+    }
+
+    fn finish_seal(&mut self, ticket: Ticket, run: SealRun) {
+        let sealed = !run.failed;
+        self.last_seal.insert(
+            run.page,
+            json!({ "ticket": ticket.0, "sealed": sealed, "steps": run.log }),
+        );
+        self.events.push(BackendEvent::CredentialLockReady {
+            page: run.page,
+            ticket,
+            sealed,
+        });
+    }
+
+    fn seal_step(&mut self, ticket: Ticket, method: &str, outcome: Result<(), String>) {
+        let Some(run) = self.seals.get_mut(&ticket) else {
+            return;
+        };
+        let must = SEAL_COMMANDS
+            .iter()
+            .any(|(m, _, must)| *m == method && *must);
+        if outcome.is_err() && must {
+            run.failed = true;
+        }
+        run.log.push(json!({
+            "method": method,
+            "ok": outcome.is_ok(),
+            "required": must,
+        }));
+        run.waiting = run.waiting.saturating_sub(1);
+        if run.waiting == 0
+            && let Some(run) = self.seals.remove(&ticket)
+        {
+            self.finish_seal(ticket, run);
+        }
+    }
+}
+
+impl CefBackend {
+    /// Reports `view`'s toolbar responses and load milestones as page `page`'s events.
+    fn watch_page(&self, page: PageId, view: &BrowserView) {
+        let push = {
+            let arrivals = Arc::clone(&self.arrivals);
+            move |event: BackendEvent| lock(&arrivals).push(Arrival::Event(event))
+        };
+        {
+            let push = push.clone();
+            view.on_toolbar_response(move |response| {
+                push(BackendEvent::ToolbarResponse(response.into_wire(page)));
+            });
+        }
+        {
+            let push = push.clone();
+            view.on_load_start(move |url| {
+                push(BackendEvent::Load(LoadEvent::Start {
+                    page,
+                    url: url.to_owned(),
+                }));
+            });
+        }
+        {
+            let push = push.clone();
+            view.on_load_end(move |url, status| {
+                push(BackendEvent::Load(LoadEvent::End {
+                    page,
+                    url: url.to_owned(),
+                    status,
+                }));
+            });
+        }
+        view.on_load_error(move |error, main_frame| {
+            push(BackendEvent::Load(error.to_wire(page, main_frame)));
+        });
     }
 }
 
@@ -1057,11 +1358,12 @@ impl PageBackend for CefBackend {
                 Err(err) => return Err(BackendError(format!("open profile: {err}"))),
             }
         }
-        let network = spec
-            .policy
-            .network
-            .clone()
-            .map(|policy| Arc::new(HostNetworkPolicy(RwLock::new(policy))));
+        let network = match &spec.policy.network {
+            None => None,
+            Some(policy) => Some(Arc::new(HostNetworkPolicy::new(policy).ok_or_else(
+                || BackendError("the panel's network policy is not valid".into()),
+            )?)),
+        };
         let scale = spec.scale_milli as f32 / 1000.0;
         let bounds = Rect {
             x: 0.0,
@@ -1096,17 +1398,31 @@ impl PageBackend for CefBackend {
                 }
             });
         }
+        self.watch_page(page, &view);
+        let gate = Arc::new(CdpGate::default());
         if let Some(cdp) = view.cdp() {
             let arrivals = Arc::clone(&self.arrivals);
+            let gate = Arc::clone(&gate);
             let _listener = cdp.add_raw_event_listener(Arc::new(move |envelope: &Value| {
                 // Events of the DevTools frontend's child sessions are the frontend's alone.
                 if envelope.get("sessionId").is_some() {
                     return;
                 }
-                if let Some(method) = envelope.get("method").and_then(Value::as_str) {
-                    let params = envelope.get("params").cloned().unwrap_or(Value::Null);
-                    lock(&arrivals).push(Arrival::CdpEvent(page, method.to_owned(), params));
+                let Some(method) = envelope.get("method").and_then(Value::as_str) else {
+                    return;
+                };
+                // Read the generation first: a gate that changes after it drops the event.
+                let generation = gate.generation.load(Ordering::Acquire);
+                if gate.closed.load(Ordering::Acquire) && !GATED_EVENTS.contains(&method) {
+                    return;
                 }
+                let params = envelope.get("params").cloned().unwrap_or(Value::Null);
+                lock(&arrivals).push(Arrival::CdpEvent(
+                    page,
+                    generation,
+                    method.to_owned(),
+                    params,
+                ));
             }));
         }
         self.pages.insert(
@@ -1128,6 +1444,8 @@ impl PageBackend for CefBackend {
                 painted: 0,
                 blob_len: None,
                 visible: true,
+                cursor: CursorKind::Default,
+                gate,
             },
         );
         Ok(())
@@ -1178,6 +1496,9 @@ impl PageBackend for CefBackend {
         }
         self.held.retain(|dispatch| dispatch.page() != page);
         self.paused.remove(&page);
+        self.fills.retain(|_, fill| fill.page != page);
+        self.seals.retain(|_, run| run.page != page);
+        self.last_seal.remove(&page);
     }
 
     fn navigate(&mut self, page: PageId, url: &str) -> Result<(), BackendError> {
@@ -1197,15 +1518,19 @@ impl PageBackend for CefBackend {
 
     fn set_policy(&mut self, page: PageId, policy: &PagePolicy) -> Result<(), BackendError> {
         let p = self.page(page)?;
-        match (&p.network, &policy.network) {
-            (Some(current), Some(next)) => {
-                *current.0.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+        match (p.network.as_deref(), &policy.network) {
+            (Some(HostNetworkPolicy::Rules(current)), Some(NetworkPolicy::Rules(next))) => {
+                *current.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
             }
+            (Some(HostNetworkPolicy::Panel(current)), Some(NetworkPolicy::Panel(next)))
+                if PanelRules::new(next).as_ref() == Some(current) => {}
             (None, None) => {}
-            // Chromium fixes a view's request hooks when it is made.
+            // Chromium fixes a view's request hooks when it is made (the registry refuses these
+            // first).
             _ => {
                 return Err(BackendError(
-                    "a page cannot gain or lose its network policy".into(),
+                    "a page keeps the network policy mode and panel origins it was made with"
+                        .into(),
                 ));
             }
         }
@@ -1320,13 +1645,38 @@ impl PageBackend for CefBackend {
         Ok(())
     }
 
-    fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError> {
+    fn set_visible(
+        &mut self,
+        page: PageId,
+        visible: bool,
+        mode: HiddenMode,
+    ) -> Result<(), BackendError> {
         let p = self
             .pages
             .get_mut(&page)
             .ok_or_else(|| BackendError(format!("no page {}", page.0)))?;
+        // The mode first: a hidden view shows under its old mode and hides again under the new.
+        p.view.set_hidden_mode(mode.into());
         p.view.set_hidden(!visible);
         p.visible = visible;
+        Ok(())
+    }
+
+    fn set_frame_rate(&mut self, page: PageId, frames_per_second: u32) -> Result<(), BackendError> {
+        let rate = i32::try_from(frames_per_second).unwrap_or(conn_web::MAX_FRAME_RATE);
+        // A view hidden with `KeepRunning` keeps the rate for when it is shown.
+        self.page(page)?.view.set_frame_rate(rate);
+        Ok(())
+    }
+
+    fn set_navigation_origin(
+        &mut self,
+        page: PageId,
+        origin: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.page(page)?
+            .view
+            .set_navigation_origin(origin.map(str::to_owned));
         Ok(())
     }
 
@@ -1383,6 +1733,8 @@ impl PageBackend for CefBackend {
                 painted: 0,
                 blob_len: None,
                 visible: true,
+                cursor: CursorKind::Default,
+                gate: Arc::new(CdpGate::default()),
             },
         );
         Ok(())
@@ -1462,6 +1814,7 @@ impl PageBackend for CefBackend {
         let dispatch = match world {
             ScriptWorld::Main => Dispatch::Main {
                 page,
+                ticket,
                 message: BrowserMessage::Execute {
                     ticket: ticket.0,
                     nonce: binding.nonce.clone(),
@@ -1662,6 +2015,137 @@ impl PageBackend for CefBackend {
         self.drive_inspects();
         std::mem::take(&mut self.events)
     }
+
+    fn begin_credential_lock(&mut self, page: PageId, _document: DocumentId, ticket: Ticket) {
+        let Some(p) = self.pages.get(&page) else {
+            self.events.push(BackendEvent::CredentialLockReady {
+                page,
+                ticket,
+                sealed: false,
+            });
+            return;
+        };
+        p.gate.set(true);
+        let cdp = p.view.cdp();
+        // Nothing queued for the page may run after this: the registry already refused it.
+        let dropped: Vec<Ticket> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.page == page)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for dropped in dropped {
+            self.pending.remove(&dropped);
+            self.isolated.remove(&dropped);
+        }
+        self.isolated.retain(|_, run| run.page != page);
+        self.held.retain(|dispatch| dispatch.page() != page);
+        self.inspects.remove(&page);
+        self.automation.remove(&page);
+        let Some(cdp) = cdp else {
+            self.last_seal.insert(
+                page,
+                json!({ "ticket": ticket.0, "sealed": false, "steps": [] }),
+            );
+            self.events.push(BackendEvent::CredentialLockReady {
+                page,
+                ticket,
+                sealed: false,
+            });
+            return;
+        };
+        self.seals.insert(
+            ticket,
+            SealRun {
+                page,
+                deadline: Instant::now() + SEAL_TIMEOUT,
+                waiting: SEAL_COMMANDS.len(),
+                failed: false,
+                log: Vec::new(),
+            },
+        );
+        for &(method, params, _) in SEAL_COMMANDS {
+            let params = serde_json::from_str(params).unwrap_or_else(|_| json!({}));
+            let arrivals = Arc::clone(&self.arrivals);
+            cdp.send(
+                method,
+                params,
+                Box::new(move |reply| {
+                    lock(&arrivals).push(Arrival::Seal(ticket, method, reply.map(|_| ())));
+                }),
+            );
+        }
+    }
+
+    fn end_credential_lock(&mut self, page: PageId) {
+        if let Some(p) = self.pages.get(&page) {
+            p.gate.set(false);
+        }
+    }
+
+    fn fill_credential(
+        &mut self,
+        ticket: Ticket,
+        spec: FillSpec<'_>,
+        timeout: Duration,
+    ) -> Option<FillReport> {
+        let binding = self
+            .pages
+            .get(&spec.page)
+            .and_then(|p| p.documents.get(&spec.document))
+            .filter(|binding| !binding.released)
+            .cloned();
+        let Some(binding) = binding else {
+            return Some(FillReport::DocumentChanged);
+        };
+        let message = BrowserMessage::FillCredential {
+            ticket: ticket.0,
+            nonce: binding.nonce.clone(),
+            origin: spec.origin.to_owned(),
+            field: match spec.field {
+                CredentialField::Username => FillField::Username,
+                CredentialField::Password => FillField::Password,
+                CredentialField::Otp => FillField::Otp,
+            },
+            target: match spec.target {
+                CredentialTarget::Selector(css) => FillTarget::Selector { css: css.clone() },
+                CredentialTarget::Auto { prefer_focused } => FillTarget::Auto {
+                    prefer_focused: *prefer_focused,
+                },
+            },
+            value: RendererSecret::new(spec.value.expose()),
+            lock: spec.lock,
+        };
+        // Never held for the test hooks' pause: a fill goes now or not at all.
+        let sent = self
+            .pages
+            .get(&spec.page)
+            .is_some_and(|p| p.view.send_host_message(&message));
+        if !sent {
+            // Nothing reached the renderer, but the host cannot prove why: fail closed.
+            return Some(FillReport::InsertFailed);
+        }
+        self.fills.insert(
+            ticket,
+            PendingFill {
+                page: spec.page,
+                nonce: binding.nonce,
+                deadline: Instant::now() + timeout,
+            },
+        );
+        None
+    }
+}
+
+fn fill_report(outcome: FillOutcome) -> FillReport {
+    match outcome {
+        FillOutcome::Filled => FillReport::Filled,
+        FillOutcome::DocumentChanged => FillReport::DocumentChanged,
+        FillOutcome::OriginMismatch => FillReport::OriginMismatch,
+        FillOutcome::FieldNotFound => FillReport::FieldNotFound,
+        FillOutcome::IncompatibleField => FillReport::IncompatibleField,
+        FillOutcome::InsertFailed => FillReport::InsertFailed,
+    }
 }
 
 /// Copies a `src_w`×`src_h` BGRA frame into a `dst_w`×`dst_h` buffer, top-left aligned; what the
@@ -1686,11 +2170,11 @@ pub fn copy_frame(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8], dst_w: u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conn_web_proto::NetworkRule;
+    use conn_web_proto::{NetworkRule, PanelNetworkPolicy};
 
     #[test]
     fn network_rules_match_exact_origins_and_kinds_in_order() {
-        let policy = NetworkPolicy {
+        let policy = RuleNetworkPolicy {
             rules: vec![
                 NetworkRule {
                     origin: "https://a.test".into(),
@@ -1723,6 +2207,31 @@ mod tests {
         assert_eq!(
             network_verdict(&policy, nav, "https://b.test/"),
             Verdict::Block
+        );
+    }
+
+    #[test]
+    fn panel_policies_are_the_hosts_derivation() {
+        let panel = HostNetworkPolicy::new(&NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: "http://127.0.0.1:5173/".into(),
+            bridge_origin: None,
+        }))
+        .expect("valid panel");
+        assert!(panel.allows(RequestKind::Navigation, "http://127.0.0.1:5173/x"));
+        assert!(!panel.allows(RequestKind::Popup, "http://127.0.0.1:5173/x"));
+        assert!(!panel.allows_redirect(RequestKind::Navigation, "about:blank"));
+        assert!(panel.allows(RequestKind::Navigation, "about:blank"));
+        assert_eq!(
+            panel.content_security_policy().as_deref(),
+            Some("connect-src http://127.0.0.1:5173 ws://127.0.0.1:5173 data: blob:")
+        );
+        assert!(
+            HostNetworkPolicy::new(&NetworkPolicy::Panel(PanelNetworkPolicy {
+                mounted_origin: "http://panel.test".into(),
+                bridge_origin: None,
+            }))
+            .is_none(),
+            "plain http off loopback"
         );
     }
 

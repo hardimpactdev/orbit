@@ -126,6 +126,297 @@ pub struct ArmedScript {
     pub origins: Vec<String>,
 }
 
+/// A credential on its way to the renderer. Its `Debug` output never shows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RendererSecret(String);
+
+impl RendererSecret {
+    /// Wraps `value`.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The credential. The renderer hands it to V8 only as a string value, never as source.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RendererSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Which credential [`BrowserMessage::FillCredential`] writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillField {
+    /// A user name: `text`, `email` or `tel` inputs.
+    Username,
+    /// A password: `password` inputs only.
+    Password,
+    /// A one-time code: `text`, `tel`, `number` or `password` inputs.
+    Otp,
+}
+
+impl FillField {
+    /// The name the renderer's fill function takes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Username => "username",
+            Self::Password => "password",
+            Self::Otp => "otp",
+        }
+    }
+}
+
+/// Which input [`BrowserMessage::FillCredential`] writes into.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FillTarget {
+    /// The main document's first match of a CSS selector.
+    Selector {
+        /// The selector.
+        css: String,
+    },
+    /// The one qualifying input of the main document and its open shadow roots.
+    Auto {
+        /// The focused input wins when it qualifies.
+        prefer_focused: bool,
+    },
+}
+
+/// What the renderer's fill reports. Never a script exception.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillOutcome {
+    /// Written and read back.
+    Filled,
+    /// The live document is not the one named; nothing was written.
+    DocumentChanged,
+    /// The URL or security origin is not the one named; nothing was written.
+    OriginMismatch,
+    /// No input matched; nothing was written.
+    FieldNotFound,
+    /// The input cannot take the field; nothing was written.
+    IncompatibleField,
+    /// Writing failed part way, or the document lock could not be set.
+    InsertFailed,
+}
+
+impl FillOutcome {
+    /// The outcome the renderer's fill function reported as `code`.
+    #[must_use]
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "filled" => Self::Filled,
+            "origin_mismatch" => Self::OriginMismatch,
+            "field_not_found" => Self::FieldNotFound,
+            "incompatible_field" => Self::IncompatibleField,
+            _ => Self::InsertFailed,
+        }
+    }
+
+    /// Whether nothing reached the page: the fill failed before the credential was written.
+    #[must_use]
+    pub fn before_exposure(self) -> bool {
+        matches!(
+            self,
+            Self::DocumentChanged
+                | Self::OriginMismatch
+                | Self::FieldNotFound
+                | Self::IncompatibleField
+        )
+    }
+}
+
+/// Compiled in each host document's main world when its context is created, before any page or
+/// document-start script: captures the native DOM accessors the fill needs and returns the fill
+/// function, which uses nothing else. Page scripts that run later cannot replace what it calls,
+/// and never see the function or its arguments. It takes `(value, field, selector, preferFocused,
+/// lock, expectedOrigin)`, with `selector` `null` for automatic targeting, and returns one of
+/// `filled`, `origin_mismatch`, `field_not_found`, `incompatible_field` or `insert_failed`; it
+/// never throws. It avoids iterators, spreads and prototype lookups on objects it did not make.
+pub const CREDENTIAL_FILL_SOURCE: &str = r"(() => {
+  'use strict';
+  const apply = Reflect.apply;
+  const gopd = Object.getOwnPropertyDescriptor;
+  const defineProperty = Object.defineProperty;
+  const create = Object.create;
+  const hasOwn = Object.hasOwn;
+  const accessor = (target, key, which) => {
+    const d = target ? gopd(target, key) : undefined;
+    return d ? d[which] : undefined;
+  };
+  const win = globalThis;
+  const doc = document;
+  const originGet = accessor(win, 'origin', 'get') || accessor(Window.prototype, 'origin', 'get');
+  const querySelector = Document.prototype.querySelector;
+  const allInDocument = Document.prototype.querySelectorAll;
+  const allInFragment = DocumentFragment.prototype.querySelectorAll;
+  const listLength = accessor(NodeList.prototype, 'length', 'get');
+  const listItem = NodeList.prototype.item;
+  const activeInDocument = accessor(Document.prototype, 'activeElement', 'get');
+  const activeInShadow = accessor(ShadowRoot.prototype, 'activeElement', 'get');
+  const shadowRootGet = accessor(Element.prototype, 'shadowRoot', 'get');
+  const isConnectedGet = accessor(Node.prototype, 'isConnected', 'get');
+  const ownerDocumentGet = accessor(Node.prototype, 'ownerDocument', 'get');
+  const typeGet = accessor(HTMLInputElement.prototype, 'type', 'get');
+  const disabledGet = accessor(HTMLInputElement.prototype, 'disabled', 'get');
+  const readOnlyGet = accessor(HTMLInputElement.prototype, 'readOnly', 'get');
+  const autocompleteGet = accessor(HTMLInputElement.prototype, 'autocomplete', 'get');
+  const valueGet = accessor(HTMLInputElement.prototype, 'value', 'get');
+  const valueSet = accessor(HTMLInputElement.prototype, 'value', 'set');
+  const clientRects = Element.prototype.getClientRects;
+  const rectsLength = accessor(DOMRectList.prototype, 'length', 'get');
+  const rectsItem = DOMRectList.prototype.item;
+  const rectWidth = accessor(DOMRectReadOnly.prototype, 'width', 'get');
+  const rectHeight = accessor(DOMRectReadOnly.prototype, 'height', 'get');
+  const computedStyle = win.getComputedStyle;
+  const propertyValue = CSSStyleDeclaration.prototype.getPropertyValue;
+  const focus = HTMLElement.prototype.focus;
+  const select = HTMLInputElement.prototype.select;
+  const dispatch = EventTarget.prototype.dispatchEvent;
+  const InputEventOf = InputEvent;
+  const EventOf = Event;
+  const filledMark = Symbol.for('t3code.credentialFilled');
+  const LOCK = '__t3codeCredentialLocked';
+  const MAX_SHADOW_ROOTS = 64;
+
+  const isInput = (el) => {
+    if (el === null || typeof el !== 'object') { return false; }
+    try { apply(typeGet, el, []); return true; } catch (_) { return false; }
+  };
+  const fits = (type, field) => {
+    if (field === 'password') { return type === 'password'; }
+    if (field === 'username') { return type === 'text' || type === 'email' || type === 'tel'; }
+    return type === 'text' || type === 'tel' || type === 'number' || type === 'password';
+  };
+  const hinted = (el, field) => {
+    const hint = apply(autocompleteGet, el, []);
+    if (field === 'username') { return hint === 'username' || hint === 'email'; }
+    if (field === 'password') { return hint === 'current-password' || hint === 'new-password'; }
+    return hint === 'one-time-code';
+  };
+  const visible = (el) => {
+    const rects = apply(clientRects, el, []);
+    if (apply(rectsLength, rects, []) < 1) { return false; }
+    const rect = apply(rectsItem, rects, [0]);
+    if (!(apply(rectWidth, rect, []) > 0 && apply(rectHeight, rect, []) > 0)) { return false; }
+    const style = apply(computedStyle, win, [el]);
+    return apply(propertyValue, style, ['visibility']) === 'visible'
+      && apply(propertyValue, style, ['display']) !== 'none';
+  };
+  // null when `el` can take `field`, else the outcome code.
+  const check = (el, field) => {
+    if (!isInput(el)) { return 'incompatible_field'; }
+    if (apply(isConnectedGet, el, []) !== true) { return 'field_not_found'; }
+    if (apply(ownerDocumentGet, el, []) !== doc) { return 'field_not_found'; }
+    if (!fits(apply(typeGet, el, []), field)) { return 'incompatible_field'; }
+    if (apply(disabledGet, el, []) || apply(readOnlyGet, el, [])) { return 'incompatible_field'; }
+    if (!visible(el)) { return 'incompatible_field'; }
+    return null;
+  };
+  const focused = () => {
+    let active = apply(activeInDocument, doc, []);
+    for (let depth = 0; depth < MAX_SHADOW_ROOTS && active; depth += 1) {
+      const root = apply(shadowRootGet, active, []);
+      if (!root) { break; }
+      const inner = apply(activeInShadow, root, []);
+      if (!inner) { break; }
+      active = inner;
+    }
+    return active;
+  };
+  const automatic = (field, preferFocused) => {
+    if (preferFocused) {
+      const active = focused();
+      if (isInput(active) && check(active, field) === null) { return active; }
+    }
+    const roots = [doc];
+    const found = [];
+    for (let r = 0; r < roots.length; r += 1) {
+      const root = roots[r];
+      const all = apply(root === doc ? allInDocument : allInFragment, root, ['*']);
+      const count = apply(listLength, all, []);
+      for (let i = 0; i < count; i += 1) {
+        const el = apply(listItem, all, [i]);
+        const shadow = apply(shadowRootGet, el, []);
+        if (shadow && roots.length <= MAX_SHADOW_ROOTS) { roots[roots.length] = shadow; }
+        if (isInput(el) && check(el, field) === null) { found[found.length] = el; }
+      }
+    }
+    if (found.length === 1) { return found[0]; }
+    let pick = null;
+    let picks = 0;
+    for (let i = 0; i < found.length; i += 1) {
+      if (hinted(found[i], field)) { pick = found[i]; picks += 1; }
+    }
+    return picks === 1 ? pick : null;
+  };
+  const lockDocument = () => {
+    const desc = create(null);
+    desc.value = true;
+    desc.writable = false;
+    desc.configurable = false;
+    desc.enumerable = false;
+    try { defineProperty(win, LOCK, desc); } catch (_) {}
+    // Own fields only: a page may have put `value` or `writable` getters on Object.prototype.
+    const now = gopd(win, LOCK);
+    return !!now && hasOwn(now, 'value') && hasOwn(now, 'writable')
+      && now.value === true && now.writable === false && now.configurable === false;
+  };
+
+  return function fill(value, field, selector, preferFocused, lock, expectedOrigin) {
+    try {
+      let origin;
+      try { origin = apply(originGet, win, []); } catch (_) { return 'origin_mismatch'; }
+      if (typeof origin !== 'string' || origin === 'null' || origin !== expectedOrigin) {
+        return 'origin_mismatch';
+      }
+      let el;
+      if (selector === null) {
+        el = automatic(field, preferFocused);
+        if (el === null) { return 'field_not_found'; }
+      } else {
+        try { el = apply(querySelector, doc, [selector]); } catch (_) { return 'field_not_found'; }
+        if (el === null) { return 'field_not_found'; }
+      }
+      const first = check(el, field);
+      if (first !== null) { return first; }
+      apply(focus, el, []);
+      apply(select, el, []);
+      // Focus handlers are page code: everything they could have changed is checked again.
+      const again = check(el, field);
+      if (again !== null) { return again; }
+      if (lock && !lockDocument()) { return 'insert_failed'; }
+      apply(valueSet, el, [value]);
+      if (apply(valueGet, el, []) !== value) { return 'insert_failed'; }
+      if (field !== 'username') {
+        const mark = create(null);
+        mark.value = true;
+        mark.configurable = true;
+        defineProperty(el, filledMark, mark);
+      }
+      const inputInit = create(null);
+      inputInit.bubbles = true;
+      inputInit.inputType = 'insertText';
+      const changeInit = create(null);
+      changeInit.bubbles = true;
+      apply(dispatch, el, [new InputEventOf('input', inputInit)]);
+      apply(dispatch, el, [new EventOf('change', changeInit)]);
+      return 'filled';
+    } catch (_) {
+      return 'insert_failed';
+    }
+  };
+})()";
+
 /// What the browser process asks a host renderer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -140,6 +431,24 @@ pub enum BrowserMessage {
         origin: String,
         /// The script; its completion value is the result.
         source: String,
+    },
+    /// Writes one credential into the document bound as `nonce`, in one task of the renderer
+    /// (see `mac/renderer.rs`).
+    FillCredential {
+        /// Correlates the answer.
+        ticket: u64,
+        /// The context nonce the request was accepted for.
+        nonce: String,
+        /// The origin that document's URL and security origin must both have.
+        origin: String,
+        /// Which credential.
+        field: FillField,
+        /// Which input.
+        target: FillTarget,
+        /// The credential.
+        value: RendererSecret,
+        /// Make `window.__t3codeCredentialLocked` a fixed `true` before writing.
+        lock: bool,
     },
 }
 
@@ -175,6 +484,15 @@ pub enum RendererMessage {
         ticket: u64,
         /// What happened.
         outcome: RendererOutcome,
+    },
+    /// The answer to [`BrowserMessage::FillCredential`].
+    FillResult {
+        /// The request's ticket.
+        ticket: u64,
+        /// The nonce of the document it ran against.
+        nonce: String,
+        /// What happened.
+        outcome: FillOutcome,
     },
 }
 
@@ -490,6 +808,65 @@ mod tests {
         assert!(DEVTOOLS_BRIDGE_SOURCE.contains("'sendMessageToBackend'"));
         assert!(DEVTOOLS_BRIDGE_SOURCE.contains("configurable: false"));
         assert!(DEVTOOLS_BRIDGE_SOURCE.contains("'InspectorFrontendHost'"));
+    }
+
+    #[test]
+    fn a_fill_never_shows_its_credential() {
+        let message = BrowserMessage::FillCredential {
+            ticket: 1,
+            nonce: "n".into(),
+            origin: "https://a.test".into(),
+            field: FillField::Password,
+            target: FillTarget::Auto {
+                prefer_focused: true,
+            },
+            value: RendererSecret::new("s3cr\u{e9}t"),
+            lock: true,
+        };
+        let debug = format!("{message:?}");
+        assert!(
+            !debug.contains("s3cr") && debug.contains("[REDACTED]"),
+            "{debug}"
+        );
+        let json = serde_json::to_string(&message).expect("encode");
+        assert_eq!(
+            serde_json::from_str::<BrowserMessage>(&json).expect("decode"),
+            message
+        );
+    }
+
+    #[test]
+    fn the_fill_source_never_spreads_iterates_or_takes_the_value_as_source() {
+        let source = CREDENTIAL_FILL_SOURCE;
+        assert!(source.starts_with("(() => {") && source.ends_with("})()"));
+        assert!(!source.contains("..."), "no spread or rest");
+        assert!(!source.contains(" of "), "no for-of");
+        assert!(
+            !source.contains(".push("),
+            "no page-replaceable Array methods"
+        );
+        assert!(source.contains("'__t3codeCredentialLocked'"));
+        assert!(source.contains("Symbol.for('t3code.credentialFilled')"));
+        for code in [
+            "filled",
+            "origin_mismatch",
+            "field_not_found",
+            "incompatible_field",
+            "insert_failed",
+        ] {
+            assert!(source.contains(&format!("'{code}'")), "{code}");
+            assert_ne!(FillOutcome::from_code(code), FillOutcome::DocumentChanged);
+        }
+    }
+
+    #[test]
+    fn fill_codes_map_and_classify() {
+        assert_eq!(FillOutcome::from_code("filled"), FillOutcome::Filled);
+        assert_eq!(FillOutcome::from_code("weird"), FillOutcome::InsertFailed);
+        assert!(FillOutcome::FieldNotFound.before_exposure());
+        assert!(FillOutcome::OriginMismatch.before_exposure());
+        assert!(!FillOutcome::InsertFailed.before_exposure());
+        assert!(!FillOutcome::Filled.before_exposure());
     }
 
     #[test]

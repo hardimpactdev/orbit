@@ -24,11 +24,21 @@
 //! - **Menus.** A right-click menu is held by the backend ([`BackendEvent::ContextMenuOpened`])
 //!   until the registry answers it exactly once ([`PageBackend::answer_context_menu`]); the
 //!   backend never runs Inspect from a menu itself.
+//! - **Credential lock.** Before a locking `FillCredential` reaches the renderer, the registry
+//!   asks the backend to seal the page ([`PageBackend::begin_credential_lock`]): end every
+//!   debugging and capture channel the page's CDP session holds and drop every script or CDP
+//!   step still queued for it, confirmed asynchronously with
+//!   [`BackendEvent::CredentialLockReady`]. Only then does it send
+//!   [`PageBackend::fill_credential`]. The backend also stops reporting the page's CDP events
+//!   (but for `Page.domContentEventFired` and `Page.loadEventFired`) until
+//!   [`PageBackend::end_credential_lock`], and never reports one from before a lock change after
+//!   it.
 
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, DialogId, DialogKind, DocumentId,
-    InputEvent, JsOutcome, LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PickerId,
-    PickerMode, ProfileSelector, ScriptWorld,
+    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, CredentialField, CredentialSecret,
+    CredentialTarget, Cursor, DialogId, DialogKind, DocumentId, HiddenMode, InputEvent, JsOutcome,
+    LoadEvent, LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode,
+    ProfileSelector, ScriptWorld, ToolbarResponse,
 };
 use thiserror::Error;
 
@@ -54,6 +64,59 @@ pub struct ArmedScript {
     pub origins: Vec<String>,
     /// Whether it runs in subframes too.
     pub all_frames: bool,
+}
+
+/// What a renderer reported for one credential fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillReport {
+    /// Written and read back.
+    Filled,
+    /// The document is not the one named; nothing was written.
+    DocumentChanged,
+    /// The URL or security origin is not the one named; nothing was written.
+    OriginMismatch,
+    /// No input matched; nothing was written.
+    FieldNotFound,
+    /// The input cannot take the field; nothing was written.
+    IncompatibleField,
+    /// Writing failed part way, or the document lock could not be set.
+    InsertFailed,
+    /// No answer in time.
+    TimedOut,
+}
+
+impl FillReport {
+    /// Whether the fill failed before the credential left the host: only then may a provisional
+    /// lock be released.
+    #[must_use]
+    pub fn before_exposure(self) -> bool {
+        matches!(
+            self,
+            Self::DocumentChanged
+                | Self::OriginMismatch
+                | Self::FieldNotFound
+                | Self::IncompatibleField
+        )
+    }
+}
+
+/// One credential fill, as the registry accepted it.
+#[derive(Clone, Copy, Debug)]
+pub struct FillSpec<'a> {
+    /// The page.
+    pub page: PageId,
+    /// The document the registry checked.
+    pub document: DocumentId,
+    /// Its origin (an `http` or `https` origin).
+    pub origin: &'a str,
+    /// Which credential.
+    pub field: CredentialField,
+    /// Which input.
+    pub target: &'a CredentialTarget,
+    /// The credential. Never log it.
+    pub value: &'a CredentialSecret,
+    /// Make the page's `__t3codeCredentialLocked` a fixed `true` before writing.
+    pub lock: bool,
 }
 
 /// Everything a backend needs to create a page.
@@ -187,6 +250,17 @@ pub enum BackendEvent {
         /// The URL.
         url: String,
     },
+    /// The cursor the page asks for changed. The backend reports changes only.
+    CursorChanged {
+        /// The page.
+        page: PageId,
+        /// The new cursor.
+        cursor: Cursor,
+    },
+    /// A document or fetch/XHR response that may carry Laravel Toolbar data.
+    ToolbarResponse(ToolbarResponse),
+    /// A load milestone (main-frame start and end, any frame's failure).
+    Load(LoadEvent),
     /// The page's renderer died; the registry closes the page.
     Crashed {
         /// The page.
@@ -205,6 +279,23 @@ pub enum BackendEvent {
         ticket: Ticket,
         /// Its outcome.
         outcome: CdpOutcome,
+    },
+    /// The page's teardown for the credential lock `ticket` finished: `sealed` when every
+    /// debugging and capture channel is confirmed off, `false` on any error or timeout.
+    CredentialLockReady {
+        /// The page.
+        page: PageId,
+        /// The fill that asked for the lock.
+        ticket: Ticket,
+        /// Whether the page is sealed.
+        sealed: bool,
+    },
+    /// A credential fill finished.
+    FillCompleted {
+        /// The request's ticket.
+        ticket: Ticket,
+        /// What the renderer reported.
+        report: FillReport,
     },
 }
 
@@ -261,12 +352,39 @@ pub trait PageBackend {
         scale_milli: u32,
     ) -> Result<(), BackendError>;
 
-    /// Shows or hides the page.
+    /// Sets what hiding does to the page, then shows or hides it, so a page that is already hidden
+    /// switches mode. A page shown again after hiding with [`HiddenMode::KeepRunning`] paints at
+    /// its own frame rate again.
     ///
     /// # Errors
     ///
     /// The engine's refusal.
-    fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError>;
+    fn set_visible(
+        &mut self,
+        page: PageId,
+        visible: bool,
+        mode: HiddenMode,
+    ) -> Result<(), BackendError>;
+
+    /// Sets the most frames per second the page paints, already checked to be in
+    /// `1..=MAX_FRAME_RATE`.
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal.
+    fn set_frame_rate(&mut self, page: PageId, frames_per_second: u32) -> Result<(), BackendError>;
+
+    /// Holds the main frame's navigations and redirects to `origin` (a normalized serialized
+    /// origin), or lifts the hold.
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal.
+    fn set_navigation_origin(
+        &mut self,
+        page: PageId,
+        origin: Option<&str>,
+    ) -> Result<(), BackendError>;
 
     /// Creates `devtools`, the DevTools companion page of `parent`: an offscreen frontend linked
     /// to `parent` in process, with a frame of `width`×`height` device pixels. Never a native
@@ -372,4 +490,28 @@ pub trait PageBackend {
 
     /// Drains what the pages did since the last call.
     fn poll_events(&mut self) -> Vec<BackendEvent>;
+
+    /// Seals `page` for the credential lock that `ticket` asked for on `document`: drops every
+    /// `ExecuteJs` and CDP step still queued or in flight for the page (the registry has already
+    /// answered them), stops reporting its CDP events but for the two load events, and ends its
+    /// debugging and capture state (paused debugger, breakpoints, inspect mode, `Runtime`,
+    /// `Network`, `Fetch`, screencast, child sessions). It never blocks: the outcome arrives as
+    /// [`BackendEvent::CredentialLockReady`], `sealed: false` on any failure or timeout.
+    fn begin_credential_lock(&mut self, page: PageId, document: DocumentId, ticket: Ticket);
+
+    /// Lifts the CDP event gate of [`Self::begin_credential_lock`]: the lock was released before
+    /// exposure or a new document committed. Events from before this call are never reported.
+    fn end_credential_lock(&mut self, page: PageId);
+
+    /// Writes one credential in the renderer of `spec.document`, all in one renderer task. The
+    /// backend must refuse to write anywhere but in that document at `spec.origin` (by URL and by
+    /// security origin). `None` defers the answer to [`BackendEvent::FillCompleted`] with
+    /// `ticket`, which the backend must send within `timeout` ([`FillReport::TimedOut`]) unless
+    /// the page closes first.
+    fn fill_credential(
+        &mut self,
+        ticket: Ticket,
+        spec: FillSpec<'_>,
+        timeout: std::time::Duration,
+    ) -> Option<FillReport>;
 }
