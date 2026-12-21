@@ -22,6 +22,11 @@ const STREAM_ERROR_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(3),
 ];
 
+/// Backoff delays before each bounded stream retry, readable by tests that step virtual time
+/// one retry at a time.
+#[cfg(test)]
+pub(super) const STREAM_ERROR_RETRY_DELAYS_FOR_TEST: [Duration; 3] = STREAM_ERROR_RETRY_DELAYS;
+
 /// How long a recovered stream must stay healthy after `Synchronized` before its retry counter
 /// resets without a reconnect or forget. Prevents repeated open-then-fail attempts from resetting
 /// the retry budget on every `Snapshot`/`Synchronized`.
@@ -59,6 +64,22 @@ pub(super) struct QuestionRecovery {
     next_ticket: u64,
     /// Bounded error-recovery retries for open thread streams keyed by `(owning_env, thread_id)`.
     stream_retries: HashMap<(String, String), StreamErrorRetry>,
+}
+
+#[cfg(test)]
+impl ConnApp {
+    /// Reads the bounded stream retry state for `(env, thread_id)` as
+    /// `(attempts, task_pending, unhealthy)`, or `None` when no retry is tracked.
+    pub(super) fn stream_retry_state_for_test(
+        &self,
+        env: &str,
+        thread_id: &str,
+    ) -> Option<(u8, bool, bool)> {
+        self.question_recovery
+            .stream_retries
+            .get(&(env.to_owned(), thread_id.to_owned()))
+            .map(|retry| (retry.attempts, retry._task.is_some(), retry.unhealthy))
+    }
 }
 
 impl ConnApp {

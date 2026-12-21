@@ -1408,9 +1408,10 @@ where
             continue;
         }
 
-        let observed = gateway
-            .node_states
-            .fresh(&node.name, current_time(fixed_now));
+        let online = gateway.presence.is_online(&node.name);
+        let observed = online
+            .then(|| gateway.node_states.latest(&node.name))
+            .flatten();
         let station = station_rollout(&target_digest, observed.as_ref());
         report.states.insert(node.name.clone(), station);
         match station {
@@ -1433,8 +1434,8 @@ where
                 merge_retry(&mut report.retry_after, OBSERVE_RETRY_DELAY);
                 continue;
             }
-            // A fresh report that cannot show the Station gives a converge nothing to compare;
-            // without a fresh report the converge below refreshes it, as before.
+            // A live report that cannot show the Station gives a converge nothing to compare;
+            // without one the converge below refreshes it, as before.
             StationRollout::Unknown if observed.is_some() => {
                 report.skipped_unknown.push(node.name);
                 merge_retry(&mut report.retry_after, OBSERVE_RETRY_DELAY);
@@ -1446,7 +1447,7 @@ where
             | StationRollout::Failed => {}
         }
 
-        if !gateway.presence.is_online(&node.name) {
+        if !online {
             report.skipped_offline.push(node.name);
             continue;
         }
@@ -2479,6 +2480,7 @@ mod tests {
         let nodes = [
             "dev-current",
             "dev-legacy",
+            "dev-quiet",
             "dev-deferred",
             "dev-probe",
             "dev-unavailable",
@@ -2486,19 +2488,23 @@ mod tests {
             "dev-outdated",
             "dev-mismatched",
             "dev-failed",
-            "dev-stale",
+            "dev-offline",
         ];
         for node in nodes {
-            insert_node_with_roles(node, "linux", &[("app-dev", "active")]).await;
+            // Mark the four converge-needing nodes pending so rollout_pass classifies their state
+            // without admitting converge operations in this classification pass.
+            let status = if matches!(
+                node,
+                "dev-missing" | "dev-outdated" | "dev-mismatched" | "dev-failed"
+            ) {
+                "pending"
+            } else {
+                "active"
+            };
+            insert_node_with_roles(node, "linux", &[("app-dev", status)]).await;
         }
-        // Only the nodes Hub must not converge are online, so no converge is admitted.
-        for node in [
-            "dev-current",
-            "dev-legacy",
-            "dev-deferred",
-            "dev-probe",
-            "dev-unavailable",
-        ] {
+        // Every node except dev-offline is online.
+        for node in nodes.into_iter().filter(|n| *n != "dev-offline") {
             crate::presence::test_seen(node, "0.1.0", now)
                 .await
                 .unwrap();
@@ -2515,6 +2521,14 @@ mod tests {
         );
         // An older Technician: no observation, judged by its verified digest alone.
         record_node_state(&state, "dev-legacy", Some(target.clone()), now);
+        // An online quiet node whose last report is >75 s old still counts as current.
+        record_node_observation(
+            &state,
+            "dev-quiet",
+            Some(target.clone()),
+            current(&[]),
+            now - TimeDelta::minutes(10),
+        );
         // Mixed: the host digest matches, one Instance is current and another still busy.
         record_node_observation(
             &state,
@@ -2575,13 +2589,13 @@ mod tests {
             current(&[(4, InstanceStationState::Failed, &release)]),
             now,
         );
-        // A matching digest reported too long ago proves nothing.
+        // An offline node's cached matching digest is not trusted as live: Unknown + skipped_offline.
         record_node_observation(
             &state,
-            "dev-stale",
+            "dev-offline",
             Some(target.clone()),
             current(&[]),
-            now - TimeDelta::seconds(orbit_proto::state::STATE_FRESH_SECS + 1),
+            now,
         );
 
         let backoff = Mutex::new(RolloutBackoff::default());
@@ -2591,6 +2605,7 @@ mod tests {
         let expected = BTreeMap::from([
             ("dev-current".to_owned(), R::Current),
             ("dev-legacy".to_owned(), R::Current),
+            ("dev-quiet".to_owned(), R::Current),
             ("dev-deferred".to_owned(), R::Deferred),
             ("dev-probe".to_owned(), R::Deferred),
             ("dev-unavailable".to_owned(), R::Unknown),
@@ -2598,36 +2613,40 @@ mod tests {
             ("dev-outdated".to_owned(), R::Outdated),
             ("dev-mismatched".to_owned(), R::Outdated),
             ("dev-failed".to_owned(), R::Failed),
-            ("dev-stale".to_owned(), R::Unknown),
+            ("dev-offline".to_owned(), R::Unknown),
         ]);
         assert_eq!(r1.states, expected);
         // Nodes are visited in name order.
-        assert_eq!(r1.skipped_converged, vec!["dev-current", "dev-legacy"]);
+        assert_eq!(
+            r1.skipped_converged,
+            vec!["dev-current", "dev-legacy", "dev-quiet"]
+        );
         assert_eq!(r1.deferred, vec!["dev-deferred", "dev-probe"]);
         assert_eq!(r1.skipped_unknown, vec!["dev-unavailable"]);
-        // Missing, outdated, failed and stale nodes still want a converge; they are offline here.
         assert_eq!(
-            r1.skipped_offline,
+            r1.skipped_busy,
             vec![
                 "dev-failed",
                 "dev-mismatched",
                 "dev-missing",
-                "dev-outdated",
-                "dev-stale"
+                "dev-outdated"
             ]
         );
-        assert_eq!(r1.retry_after, Some(OBSERVE_RETRY_DELAY));
+        assert_eq!(r1.skipped_offline, vec!["dev-offline"]);
+        assert_eq!(r1.retry_after, Some(BUSY_RETRY_DELAY));
         assert!(!r1.complete());
 
-        // Only deferred Instances remain: the host digest matches everywhere, yet the rollout is
-        // not complete until each deferred Conn Server restarts.
+        // Bring dev-offline online and settle every non-deferred node.
+        crate::presence::test_seen("dev-offline", "0.1.0", now)
+            .await
+            .unwrap();
         for node in [
             "dev-unavailable",
             "dev-missing",
             "dev-outdated",
             "dev-mismatched",
             "dev-failed",
-            "dev-stale",
+            "dev-offline",
         ] {
             record_node_state(&state, node, Some(target.clone()), now);
         }

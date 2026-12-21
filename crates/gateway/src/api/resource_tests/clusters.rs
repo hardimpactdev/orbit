@@ -3176,11 +3176,16 @@ async fn the_router_follows_a_route_owners_new_wireguard_address_after_the_hub_a
                     .any(|p| p["name"] == "joining" && p["address"] == "10.44.0.22")
         })
         .expect("the hub accepted the new address");
+    let probed = steps
+        .iter()
+        .position(|run| run.node == "router" && run.kind == action::CLUSTER_ROUTER_PROBE)
+        .expect("the Router probed the new upstream");
     let configured = steps
         .iter()
         .position(|run| run.node == "router" && run.kind == action::CLUSTER_CADDY_CONFIGURE)
         .expect("the Router took the new upstream");
-    assert!(accepted < configured, "{steps:?}");
+    // Hub, then probe, then configure: the Router proxies only to an upstream it reached.
+    assert!(accepted < probed && probed < configured, "{steps:?}");
     let router_steps: Vec<_> = steps
         .iter()
         .filter(|run| run.kind != action::VPN_CONVERGE)
@@ -3195,12 +3200,12 @@ async fn the_router_follows_a_route_owners_new_wireguard_address_after_the_hub_a
             .map(|run| run.kind.as_str())
             .collect::<Vec<_>>(),
         [
-            action::CLUSTER_CADDY_CONFIGURE,
-            action::CLUSTER_ROUTER_PROBE
+            action::CLUSTER_ROUTER_PROBE,
+            action::CLUSTER_CADDY_CONFIGURE
         ],
     );
     assert_eq!(
-        probe_targets(router_steps[1]),
+        probe_targets(router_steps[0]),
         [("joining.prod", "10.44.0.22:443")]
     );
     // Only the moved owner's upstream changed: the other owner's site and the Router's sources stay.
@@ -3447,6 +3452,284 @@ async fn a_revocation_failure_saves_nothing_and_a_refresh_failure_retries_withou
     );
     assert!(
         db::clusters::lan_refresh("joining")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The Router configurations sent to `router` since `before`.
+fn router_configs(steps: &[crate::bus::fake::Run]) -> Vec<&Value> {
+    steps
+        .iter()
+        .filter(|run| {
+            run.node == "router" && run.kind == orbit_proto::action::CLUSTER_CADDY_CONFIGURE
+        })
+        .map(|run| &run.params["config"])
+        .collect()
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_failed_upstream_probe_keeps_the_previous_upstream_through_live_rebuilds(
+    app: Application,
+) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    wireguard_owner_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let initial = last_config(&s, "router");
+
+    // The hub accepts the new WireGuard address, but the Router cannot reach the new upstream: the probe runs before
+    // any configure, so the Router is sent nothing and both owners keep their upstreams.
+    *REFUSE_UPSTREAM.lock().unwrap() = Some("10.44.0.25:443");
+    let body = json!({"wireguard_ip": "10.44.0.25"});
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "joining", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(
+        reply["error"]["code"], "cluster.member_refresh_failed",
+        "{reply}"
+    );
+    let steps = membership_steps(&s, before);
+    let router_steps: Vec<_> = steps
+        .iter()
+        .filter(|run| run.node == "router")
+        .map(|run| run.kind.as_str())
+        .collect();
+    assert_eq!(router_steps, [action::CLUSTER_ROUTER_PROBE], "{steps:?}");
+    let probe = steps
+        .iter()
+        .find(|run| run.kind == action::CLUSTER_ROUTER_PROBE)
+        .unwrap();
+    assert_eq!(probe_targets(probe), [("joining.prod", "10.44.0.25:443")]);
+    assert_eq!(last_config(&s, "router"), initial);
+    let pending = db::clusters::lan_refresh("joining").await.unwrap().unwrap();
+    assert_eq!(pending.applied_upstream.as_deref(), Some("10.44.0.12:443"));
+    assert_eq!(
+        db::get_node("joining")
+            .await
+            .unwrap()
+            .unwrap()
+            .wireguard_ip
+            .as_deref(),
+        Some("10.44.0.25")
+    );
+
+    // An unrelated Route publication rebuilds the Router: the failed member keeps its previous upstream.
+    let before = agent.runs().len();
+    private_route(&s, "existing", "second.prod").await;
+    let configs = router_configs(&agent.runs()[before..])
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(!configs.is_empty());
+    for config in &configs {
+        assert_eq!(
+            upstream(config, "joining.prod"),
+            "10.44.0.12:443",
+            "{config}"
+        );
+        assert_eq!(
+            upstream(config, "existing.prod"),
+            "192.168.6.11:443",
+            "{config}"
+        );
+    }
+    assert_eq!(
+        upstream(&last_config(&s, "router"), "second.prod"),
+        "192.168.6.11:443"
+    );
+
+    // Another member's refresh rebuilds the Router too: it moves only its own upstream.
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": "192.168.6.21"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let steps = membership_steps(&s, before);
+    for config in router_configs(&steps) {
+        assert_eq!(
+            upstream(config, "joining.prod"),
+            "10.44.0.12:443",
+            "{config}"
+        );
+        assert_eq!(
+            upstream(config, "existing.prod"),
+            "192.168.6.21:443",
+            "{config}"
+        );
+    }
+    assert!(
+        db::clusters::lan_refresh("joining")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Once the new upstream is reachable, the same request probes it, then configures it, and converges.
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "joining", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let steps = membership_steps(&s, before);
+    let router_steps: Vec<_> = steps.iter().filter(|run| run.node == "router").collect();
+    assert_eq!(
+        router_steps
+            .iter()
+            .map(|run| run.kind.as_str())
+            .collect::<Vec<_>>(),
+        [
+            action::CLUSTER_ROUTER_PROBE,
+            action::CLUSTER_CADDY_CONFIGURE
+        ],
+        "{steps:?}"
+    );
+    assert_eq!(
+        probe_targets(router_steps[0]),
+        [("joining.prod", "10.44.0.25:443")]
+    );
+    let config = last_config(&s, "router");
+    assert_eq!(upstream(&config, "joining.prod"), "10.44.0.25:443");
+    assert_eq!(upstream(&config, "existing.prod"), "192.168.6.21:443");
+    assert_eq!(upstream(&config, "second.prod"), "192.168.6.21:443");
+    assert!(
+        db::clusters::lan_refresh("joining")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_lan_retry_probes_before_it_configures_the_router(app: Application) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+
+    // The new address passes its pre-commit probe and is saved, but the Router refuses its configuration: the
+    // refresh stays pending with the upstream the Router last applied.
+    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
+    let body = json!({"lan_ip": "192.168.6.51"});
+    let (status, reply) = patch_node(&s, "existing", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(
+        reply["error"]["code"], "cluster.member_refresh_failed",
+        "{reply}"
+    );
+    let pending = db::clusters::lan_refresh("existing")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending.applied_upstream.as_deref(),
+        Some("192.168.6.11:443")
+    );
+    assert_eq!(pending.obsolete, ["192.168.6.11"]);
+
+    // The member's firewall now refuses the Router at the new address: the retry probes first and sends the Router
+    // no configure, so it keeps proxying the member at the address it last applied.
+    *REFUSE_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "existing", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(
+        reply["error"]["code"], "cluster.member_refresh_failed",
+        "{reply}"
+    );
+    let steps = membership_steps(&s, before);
+    assert_eq!(
+        steps
+            .iter()
+            .map(|run| (run.node.as_str(), run.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [("router", action::CLUSTER_ROUTER_PROBE)],
+        "{steps:?}"
+    );
+    assert_eq!(
+        probe_targets(&steps[0]),
+        [("existing.prod", "192.168.6.51:443")]
+    );
+    let pending = db::clusters::lan_refresh("existing")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending.applied_upstream.as_deref(),
+        Some("192.168.6.11:443")
+    );
+    assert_eq!(
+        db::get_node("existing")
+            .await
+            .unwrap()
+            .unwrap()
+            .lan_ip
+            .as_deref(),
+        Some("192.168.6.51")
+    );
+
+    // A Route publication and another member's refresh keep the previous upstream and still admit the old source.
+    private_route(&s, "joining", "second.prod").await;
+    let config = last_config(&s, "router");
+    assert_eq!(
+        upstream(&config, "existing.prod"),
+        "192.168.6.11:443",
+        "{config}"
+    );
+    assert_eq!(
+        upstream(&config, "joining.prod"),
+        "192.168.6.12:443",
+        "{config}"
+    );
+    assert_eq!(
+        upstream(&config, "second.prod"),
+        "192.168.6.12:443",
+        "{config}"
+    );
+    assert!(sources(&config).contains(&"192.168.6.11"), "{config}");
+    let (status, reply) = patch_node(&s, "joining", json!({"lan_ip": "192.168.6.32"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let config = last_config(&s, "router");
+    assert_eq!(
+        upstream(&config, "existing.prod"),
+        "192.168.6.11:443",
+        "{config}"
+    );
+    assert_eq!(
+        upstream(&config, "joining.prod"),
+        "192.168.6.32:443",
+        "{config}"
+    );
+
+    // Reachable again: the retry probes, configures, records the new upstream as applied, and converges.
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "existing", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["meta"]["cluster_refresh"]["probed"], 1);
+    let steps = membership_steps(&s, before);
+    assert_eq!(
+        steps
+            .iter()
+            .map(|run| (run.node.as_str(), run.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("router", action::CLUSTER_ROUTER_PROBE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
+        ],
+        "{steps:?}"
+    );
+    assert_eq!(
+        probe_targets(&steps[0]),
+        [("existing.prod", "192.168.6.51:443")]
+    );
+    let config = last_config(&s, "router");
+    assert_eq!(upstream(&config, "existing.prod"), "192.168.6.51:443");
+    assert_eq!(upstream(&config, "joining.prod"), "192.168.6.32:443");
+    assert!(!sources(&config).contains(&"192.168.6.11"), "{config}");
+    assert!(
+        db::clusters::lan_refresh("existing")
             .await
             .unwrap()
             .is_none()

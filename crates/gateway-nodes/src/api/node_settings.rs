@@ -705,6 +705,22 @@ async fn update_node(
         }
         _ => None,
     };
+    // The upstream the Router proxies the member's sites to before this change: an unfinished refresh keeps it for
+    // live Router rebuilds until the Router has probed the new one.
+    let applied_upstream = match live {
+        Some(id) if !router_change => {
+            crate::operations::clusters::applied_upstream(id, &current.name)
+                .await
+                .map_err(|error| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "cluster.store_failed",
+                        error.message().to_owned(),
+                    )
+                })?
+        }
+        _ => None,
+    };
     if name.is_some() || address.is_some() || key.is_some() {
         if db::node_removal::claimed(&current.name).await? {
             return Err(ApiError::conflict(
@@ -856,6 +872,7 @@ async fn update_node(
                 &current.name,
                 previous.as_deref(),
                 next.as_deref(),
+                applied_upstream.as_deref(),
                 chrono::Utc::now(),
             )
             .await?;

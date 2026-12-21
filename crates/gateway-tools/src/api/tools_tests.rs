@@ -23,7 +23,7 @@ async fn node(name: &str) {
     db::insert_node(name, "h", &[], Utc::now()).await.unwrap();
 }
 
-/// The node reports `tools` (manager → package → version).
+/// The node reports `tools` (manager → package → version) while online.
 fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
     let mut map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (manager, package, version) in tools {
@@ -32,6 +32,10 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             .insert(package.to_string(), version.to_string());
     }
     map.entry("apt".into()).or_default();
+    let now = Utc::now();
+    state
+        .presence
+        .test_put(crate::presence::test_beat(name), now);
     state.node_states.record(
         NodeState {
             apt_auto_upgrades_disabled: None,
@@ -51,7 +55,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             boot_id: None,
             seq: 0,
             node: name.into(),
-            observed_at: Utc::now(),
+            observed_at: now,
             roles: BTreeMap::new(),
             tools: map,
             tool_names: BTreeMap::new(),
@@ -79,7 +83,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             .map(|(p, c)| (p.to_owned(), c.to_owned()))
             .into(),
         },
-        Utc::now(),
+        now,
     );
 }
 
@@ -1108,10 +1112,35 @@ async fn adopt_records_ownership_from_the_newest_report(app: Application) {
     assert_eq!(tool["outcome"], "applied");
     assert_eq!(tool["owned"], true);
     assert_eq!(tool["installed_version"], "1.7");
-    assert_eq!(answer["data"]["agent"]["online"], false);
-    let (_, again) = post(&state, "/api/v1/tools/adopt", body).await;
+    assert_eq!(answer["data"]["agent"]["online"], true);
+    let (_, again) = post(&state, "/api/v1/tools/adopt", body.clone()).await;
     assert_eq!(again["data"]["tool"]["outcome"], "unchanged");
     assert_eq!(again["data"]["tool"]["id"], tool["id"]);
+
+    // An older (>75 s) state report still allows adoption while the node is online.
+    let quiet_at = Utc::now() - chrono::TimeDelta::minutes(10);
+    let mut old_report = state.node_states.latest("n1").unwrap();
+    old_report.observed_at = quiet_at;
+    state.node_states.record(old_report, quiet_at);
+    let (status, quiet_adopt) = post(&state, "/api/v1/tools/adopt", body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{quiet_adopt}");
+    assert_eq!(quiet_adopt["data"]["tool"]["outcome"], "unchanged");
+
+    // Once the node is offline, adopt refuses with tool.not_observed while reserved checks still apply.
+    state
+        .presence
+        .test_put(crate::presence::test_beat("n1"), quiet_at);
+    let (status, offline_adopt) = post(&state, "/api/v1/tools/adopt", body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{offline_adopt}");
+    assert_eq!(offline_adopt["error"]["code"], "tool.not_observed");
+    let (status, offline_reserved) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "n1", "manager": "apt", "package": "caddy"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{offline_reserved}");
+    assert_eq!(offline_reserved["error"]["code"], "tool.package_role_owned");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1962,8 +1991,32 @@ async fn remove_refuses_unsettled_removals_with_orbits_code(app: Application) {
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["error"]["code"], "tool.removal_unsettled");
 
-    // Once a post-timeout report confirms the package is absent, retry relinquishes ownership and runs.
+    // Once a post-timeout report confirms the package is absent, retry relinquishes ownership and runs —
+    // even if that report is older than 75 s while online — but refuses while offline.
     report(&state, "n1", &[]);
+    let old_post_timeout = failed_at + chrono::TimeDelta::seconds(1);
+    let mut old_absent = state.node_states.latest("n1").unwrap();
+    old_absent.observed_at = old_post_timeout;
+    state
+        .node_states
+        .record(old_absent, now - chrono::TimeDelta::minutes(10));
+    state.presence.test_put(
+        crate::presence::test_beat("n1"),
+        now - chrono::TimeDelta::minutes(10),
+    );
+    let (status, offline_retry) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", timed_out.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{offline_retry}");
+    assert_eq!(offline_retry["error"]["code"], "tool.removal_unsettled");
+
+    state
+        .presence
+        .test_put(crate::presence::test_beat("n1"), Utc::now());
     let (status, answer) = call(
         &state,
         Method::DELETE,
@@ -2045,7 +2098,7 @@ async fn repository_adoption_requires_observed_source_and_key(app: Application) 
     assert_eq!(body["error"]["code"], "tool.repository_adoption_mismatch");
 
     let sources = "Types: deb\nURIs: https://cli.github.com/packages\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/orbit-github-cli.gpg\n";
-    let mut observed = state.node_states.fresh("n1", Utc::now()).unwrap();
+    let mut observed = state.node_states.latest("n1").unwrap();
     for (digest, key, expected) in [
         ("wrong-source".to_owned(), FINGERPRINT, StatusCode::CONFLICT),
         (

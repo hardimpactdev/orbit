@@ -40,22 +40,24 @@ sequenceDiagram
   else Node found
     Note over G: Read the same record as node:show
     %%> - No live probe or Operation. Missing kernel, time, or DNS evidence does not fail the read or mark the node unhealthy.
-    alt Fresh managed Linux report
-      Note over G: Include reported kernel, time, and dns if available
-    else Report missing or at least 75 seconds old
+    alt Managed Linux node with a state report
+      Note over G: Include reported kernel, time, dns, and reboot_required
+      %%> - While the node is online, its last state stays current with no age cutoff (`possibly_outdated: false`).
+      %%> - While the node is offline, keep the last reported values and set `possibly_outdated: true` with `agent.since`.
+    else No state report yet
       Note over G: Return null for kernel, time, dns, and reboot_required
     else Other platform or operator node
       Note over G: Return null for kernel, time, and dns
     end
-    alt Online agent with a fresh network or DNS probe observation
+    alt Online agent with a reported network or DNS probe observation
       Note over G: Read status ok or failing from each observation
-      %%> - Failing only when measured: expired handshakes, a disconnected or still-connecting broker, a DNS probe that got no address, or a private route that resolved to another destination. A broker target other than the configured one shows in target_matches only.
+      %%> - Failing only when measured on an online node: expired handshakes, a disconnected or still-connecting broker, a DNS probe that got no address, or a private route that resolved to another destination. A broker target other than the configured one shows in target_matches only.
       %%> - Each signal reads on its own, so a broker outage, a private DNS outage and a public DNS outage stay apart.
       Note over G: Compare the private answer for gateway.orbit<br/>with the destination the private zone intends
-      %%> - private_route.verified is true only when a fresh private probe answered exactly the intended address.
-    else Agentless, heartbeat expired, no fresh report, not reported, or no usable evidence
+      %%> - private_route.verified is true only when the online node's latest private probe answered exactly the intended address.
+    else Agentless, offline, no report yet, not reported, or no usable evidence
       Note over G: Read status unknown with its reason
       %%> - Unknown never counts as failure, and an unknown route is never verified. No signal changes health or drift, or starts a repair.
     end
-    G-->>C: 200 Node<br/>health · drift · kernel · time · dns · wireguard · broker · dns_resolution · private_route · reboot_required
+    G-->>C: 200 Node<br/>health · possibly_outdated · drift · kernel · time · dns · wireguard · broker · dns_resolution · private_route · reboot_required
   end

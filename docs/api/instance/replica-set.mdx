@@ -33,7 +33,7 @@ curl -X POST -H 'Content-Type: application/json' \
   -d '{}' https://gateway.example/api/v1/nodes/dev-2/converge
 ```
 
-Wait for [convergence](/api/node/converge) and a fresh report of the applied settings. Until then, nested admission can return `409 instance.nested_fleet_unavailable`. Send `null` and converge again to clear the cap.
+Wait for [convergence](/api/node/converge) and a state report showing the applied settings while the node is online. Until then, nested admission can return `409 instance.nested_fleet_unavailable`. Send `null` and converge again to clear the cap.
 
 The destination uses the smaller of the Project's `nested_fleet.memory` (default `12GiB`) and its applied cap for replica admission and each writable nested copy. With no cap it uses the Project request. The limit must be below total host RAM. Unknown RAM, insufficient RAM or insufficient pool space fails admission with `instance.replica_capacity`. A copy from a ready replica checks RAM again. A retry keeps a tighter existing limit. A running copy above the limit must stop before retry. The default, seed and running Instances keep their settings.
 

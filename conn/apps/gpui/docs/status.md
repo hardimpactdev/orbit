@@ -4,6 +4,47 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Commander stages its CEF host outside its bundle and launches it detached (CEF Host 3a), 21 December 2026
+
+`HostSession` used to start `conn-cef-host` with `Command::spawn()` straight from `Commander.app/Contents/Helpers/Commander CEF Host.app`. Once `Commander.app` was replaced, that host could no longer spawn new Chromium renderers. The host also ran as part of Commander's session and responsibility. Hosts still live and die with their `HostSession` (persistence is CEF Host 3b, #851).
+
+- **Staged location** (`official.rs`). `AppChannel::staged_host_dir()` is `<release CEF root>/host-staged` for Release (the passwd home, no override) and `<dev CEF root>/host-staged-dev` for Dev (`CONN_GPUI_CEF_DIR` and `HOME` apply). `resolve_runtime_mode_for_exe` (with an injectable `staged_root`) accepts `com.nckrtl.conn.cef-host` at exactly two paths: nested in `<outer>.app/Contents/Helpers`, or `<release CEF root>/host-staged/Commander CEF Host.app`. Arbitrary copies are refused. Two separate checks cover a copy:
+  - A candidate at any path (`verify_cef_host_candidate`) needs real directories, exactly the three executables (`nlink == 1`), a single-link `Info.plist` with Commander's `OrbitSourceCommit`/`OrbitCef*`, and independent signature and entitlement checks of `conn-cef-host`, `conn-cef-helper` and `conn-cef-renderer`. It must also match Commander's pinned host code directory hash and archive digest exactly.
+  - The final path (`verify_staged_official_cef_host`) also needs the staging directory checks and the strict runtime-path allowlist. Nothing is ever re-signed.
+- **Staging** (`host_staging.rs`).
+  - **Directory checks** (Release and Dev, including a custom `CONN_GPUI_CEF_DIR`). The staging directory must be this user's private (`mode & 0o077 == 0`) real directory; a wrong one is refused, not repaired. Its ancestors must be this user's real directories with no group or other write bit, up to a root-owned one: existing `0o755` installs pass, while symlinked, writable or foreign ancestors fail.
+  - **Lock.** `staging.lock` is opened with `O_CREAT | O_NOFOLLOW` (`0o600`, this user, single link).
+  - **Reuse.** A launch takes `LOCK_SH` and reuses a staged copy that still matches. For Release that means full final-path verification plus `host_cdhash`/`archive_sha256`. For Dev it means exactly the source's files with the same SHA-256 digests, single-linked, no escaping symlinks and no official helpers.
+  - **Replace.** A replacement needs `LOCK_EX | LOCK_NB` and fails cleanly, touching and pruning nothing, while any host holds the lock. Under the exclusive lock it:
+    1. prunes stale `.stage-*` directories;
+    2. clones with `clonefile(CLONE_NOFOLLOW)`, copying into new single-link files only on `EXDEV` (never hardlinks);
+    3. verifies the candidate;
+    4. swaps it in with `rename` or `renamex_np(RENAME_SWAP)`, so the final path is never missing;
+    5. drops back to `LOCK_SH` and verifies the final path again.
+  - **Scope.** An official `Commander.app` and a bundled development Commander (whose host holds only `Info.plist` and `conn-cef-host`) are staged. An unbundled development host (`CONN_CEF_HOST_BIN`, a sibling binary) runs where it is.
+  - **Wiring.** `commander_launch` sets `HostOptions::stage_dir`, and `prepare_after_launch` stays read-only.
+- **Detached spawn** (`spawn.rs`, `host_client.rs`). The host is `posix_spawn`ed with:
+  - `POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT`, default `SIGPIPE` and an empty signal mask;
+  - Commander's own `_NSGetEnviron()` environment;
+  - `responsibility_spawnattrs_setdisclaim(attr, 1)` through `dlsym`, failing closed;
+  - `stdin` from `/dev/null`, `stdout`/`stderr` pipes, and when staged one inherited `staging.lock` descriptor passed as `--staging-lock-fd`.
+
+  `SpawnedChild` (`waitpid`, `WNOHANG`, `SIGKILL`, `EINTR`-safe) replaces `std::process::Child`. The cancel flag is checked again after staging, right before the spawn. Commander drops its own lock descriptor right after the spawn: because `flock` binds to the shared open file description, `LOCK_SH` stays held with no gap even if Commander dies before `READY`. `conn-cef-host` adopts the descriptor through `conn_web::host_staging::AdoptedStagingLock`. It must be the `staging.lock` beside its own bundle (same device and inode) and still hold the lock. The host marks it close-on-exec so Chromium processes never inherit it, and keeps it until after `backend.shutdown()`. `conn-cef-host` still has no `unsafe`.
+- **Proof** (`studio-vm`).
+  - `conn-web --no-default-features` and `--features cef` unit tests cover:
+    - clone, reuse and swap with stale `.stage-*` pruning, and `RENAME_SWAP` inode exchange;
+    - `LOCK_SH`/`LOCK_EX` contention, and a pre-`READY` parent-death case: the parent drops its descriptor right after `posix_spawn`, and the replacement fails without mutating or pruning until the child exits;
+    - `EXDEV` copies at `nlink == 1`, refusal of escaping and absolute symlinks and of official helpers in a Dev host, and private staging and ancestor checks for both directory names;
+    - Release candidate versus final-path verification: helper and renderer signatures and entitlements, tampering, hardlinks, source commit and archive pins, and refusal of arbitrary paths;
+    - the detached spawn (`getsid == pid`, responsibility disclaimed, inherited `HOME`/`CONN_GPUI_CEF_DIR`, exactly fds 0, 1, 2 and the lock), lock adoption (close-on-exec, adopted once, wrong file or unlocked descriptor refused) and a cancel after staging that spawns nothing.
+  - Clippy `-D warnings`, the zero-CEF `conn-app`/`conn-web` graphs, the official-release check and `conn-app`/`conn-panel-browser` builds pass.
+  - `CONN_REQUIRE_CEF_HOST_LIVE=1` passes all 36 live scenarios. The new `a_staged_host_spawns_renderers_after_commander_is_deleted` stages a development `Commander CEF Host.app` from a temporary `Commander.app` into `host-staged-dev` and starts it through `HostSession`. It then checks that:
+    - the live host's `proc_pidpath` is in the staged copy and `getsid == pid`;
+    - the host itself holds the staging lock;
+    - a script runs on site A; after `Commander.app` is renamed and deleted, a cross-site load of site B runs scripts in a new live renderer process (development renderers run from the host's helper bundle in the CEF cache);
+    - there are 0 native windows, and the lock is released when the host exits.
+  - Not yet proven: the official signed bundle staged end to end. Release staging is unit-tested with injected verifiers only.
+
 ## Commander drives its web pages in `conn-cef-host` and links no CEF (CEF Host 2c-iii), 21 December 2026
 
 `conn-web` now defaults to `default = []`; only `conn-cef-host` (and `-p conn-web --features cef --bin conn-cef-helper`) enable `cef`. `conn-app` on `aarch64-apple-darwin` pulls no `cef`/`cef-dll-sys` (normal and build edges), and `main.rs` no longer registers the early malloc zone or dispatches CEF subprocesses.

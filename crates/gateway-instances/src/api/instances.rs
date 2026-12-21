@@ -860,9 +860,9 @@ async fn source_default(
     ready_default(state, p, node, name).await
 }
 
-/// A nested Instance's node: its settings name `nested_fleet`, and its newest fresh report shows them applied (the
-/// settings digest it reports is the Gateway's, and its app-dev role applied the steps those settings plan), so the
-/// node's nested project is there.
+/// A nested Instance's node: its settings name `nested_fleet`, it is online, and its latest report
+/// shows them applied (the settings digest it reports is the Gateway's, and its app-dev role
+/// applied the steps those settings plan), so the node's nested project is there.
 fn nested_ready(state: &AppState, node: &db::Node) -> ApiResult<()> {
     let unavailable = |why: &str| {
         ApiError::conflict(
@@ -876,10 +876,13 @@ fn nested_ready(state: &AppState, node: &db::Node) -> ApiResult<()> {
     if !node.settings.hosts_nested_fleet() {
         return Err(unavailable("its nested_fleet setting is off"));
     }
+    if !state.presence.is_online(&node.name) {
+        return Err(unavailable("it is offline"));
+    }
     let report = state
         .node_states
-        .fresh(&node.name, Utc::now())
-        .ok_or_else(|| unavailable("it has no fresh state report"))?;
+        .latest(&node.name)
+        .ok_or_else(|| unavailable("it has no state report"))?;
     if orbit_gateway_core::converge::settings_applied(&report, node) {
         Ok(())
     } else {

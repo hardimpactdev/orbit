@@ -4,8 +4,7 @@
 //! `background_tasks_changed`, published on `providerThread.pendingBackgroundTasks` with a
 //! `provider_thread.updated` (`emitRosterUpdate`).
 //!
-//! Not here (see the crate README): awaited tasks (`awaitBackgroundTasks`), owed wake tasks,
-//! the scheduled wakeup entry, and background subagents in the roster.
+//! Only active tasks have output to observe. Published rosters can also contain owed wakes.
 
 use std::collections::VecDeque;
 
@@ -508,6 +507,14 @@ fn pending_task(
 }
 
 impl<E: Env> Mapper<E> {
+    /// Exclude finished tasks held for a wake, even if they still publish an await mark.
+    pub(crate) fn awaited_bash(&self) -> impl Iterator<Item = &str> {
+        self.roster.tasks.iter().filter_map(|task| {
+            let id = task["taskId"].as_str()?;
+            self.roster.awaited.iter().any(|a| a == id).then_some(id)
+        })
+    }
+
     /// `applyBackgroundTaskRosterMessage` for one system frame. Returns whether the frame was
     /// a roster frame (`background_tasks_changed` is nothing else).
     pub(super) fn apply_roster(&mut self, msg: &SystemMsg, out: &mut Vec<Out>) -> bool {

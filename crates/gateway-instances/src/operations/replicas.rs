@@ -94,6 +94,8 @@ async fn load(
     if row.operation != generation {
         return Err(stale());
     }
+    require_online(state, destination).await?;
+    require_online(state, &i.node).await?;
     let plan = current(state, &i, &row)
         .await
         .map_err(|e| JobError::coded(e.code, e.message))?;

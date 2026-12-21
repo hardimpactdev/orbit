@@ -420,6 +420,8 @@ async fn read_activity(mcp: &RequestBuilder, thread: &str) -> Option<ThreadActiv
         item_count: u64,
         #[serde(default)]
         updated_at: Option<String>,
+        #[serde(default, rename = "lastWorkProgressAt")]
+        last_work_progress_at: Option<String>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -451,6 +453,7 @@ async fn read_activity(mcp: &RequestBuilder, thread: &str) -> Option<ThreadActiv
         run_count: read.thread.run_count,
         item_count: read.thread.item_count,
         updated_at: read.thread.updated_at,
+        last_work_progress_at: read.thread.last_work_progress_at,
         work_settled: wait.map(|wait| !wait.timed_out),
     })
 }

@@ -6,6 +6,13 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+`conn_thread_read` includes `thread.lastWorkProgressAt` after Conn observes work. The
+engine checkpoints the latest UTC time per thread, including output from running commands
+and work from children that hold completion. Older databases start without this field.
+A read, a wait or a repeated roster does not advance it. Claude watches file sizes for
+awaited Bash tasks across turns and clears its roster when the CLI exits. Offline tests
+cover these paths with the engine, MCP and a stub Claude host.
+
 The [release verifier](../tools/release/README.md#isolated-rehearsal) checks retained
 `__LINKEDIT.vmsize` against each original arm64 signature allocation. Linux fixtures cover
 the rounding difference and tampering. Real Apple signing still needs a hardware check.

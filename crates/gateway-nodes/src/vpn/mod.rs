@@ -1319,9 +1319,10 @@ async fn converge_peer_inner(
         )
     })?;
     if mode == PeerConverge::IfChanged
+        && state.presence.is_online(node)
         && state
             .node_states
-            .fresh(node, Utc::now())
+            .latest(node)
             .and_then(|state| state.wireguard_peer)
             .is_some_and(|applied| {
                 applied.input_digest == input_digest

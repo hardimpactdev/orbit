@@ -360,7 +360,7 @@ pub struct BrokerHealth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DnsProbeHealth {
-    /// `ok` when the query resolved, `failing` when a fresh probe got no address, else `unknown`.
+    /// `ok` when the query resolved, `failing` when the online node's latest probe got no address, else `unknown`.
     pub status: HealthStatus,
     /// Why the probe is not `ok`; null when it is.
     pub reason: Option<HealthReason>,
@@ -391,7 +391,7 @@ pub struct DnsResolutionHealth {
 }
 
 /// The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read
-/// from the private DNS probe; never claimed verified without fresh evidence of the intended destination alone.
+/// from the online node's latest private DNS probe; never claimed verified without live evidence of the intended destination alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PrivateRouteHealth {
@@ -410,7 +410,7 @@ pub struct PrivateRouteHealth {
     pub observed: Option<Vec<String>>,
     /// The IPv4 address the Hub's private zone answers for the name, or null when it has none.
     pub intended: Option<String>,
-    /// Whether fresh evidence shows the intended destination and nothing else. True exactly when `status` is `ok`.
+    /// Whether the online node's latest probe shows the intended destination and nothing else. True exactly when `status` is `ok`.
     pub verified: bool,
 }
 

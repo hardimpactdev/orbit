@@ -676,7 +676,6 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
         | "annotation.invalidated" => serde_json::from_str(snapshot).ok(),
         "node.created" | "node.updated" => {
             let n: StoredNode = serde_json::from_str(snapshot).ok()?;
-            let now = Utc::now();
             let created_at = parse_ts(&n.created_at)?;
             let offline_since = parse_opt_ts(n.offline_since.as_deref());
             let liveness = state.presence.liveness_with_offline_since(
@@ -720,16 +719,13 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 offline_since,
             };
             let newest = state.node_states.newest(&n.name);
-            let fresh = newest
-                .as_ref()
-                .filter(|(_, at)| converge::is_fresh(*at, now));
             let items = converge::items(
                 &converge::desired(&db_node, &[], None),
-                fresh.map(|(s, _)| s),
+                newest.as_ref().map(|(s, _)| s),
                 None,
             );
             let health = converge::health(liveness, &items);
-            let reported = state.node_states.reported(&n.name, now);
+            let reported = state.node_states.reported(&n.name);
             // `ORBIT_SERVING_ADDRESS` comes with every serving host, so the zone's `gateway.orbit` answer needs no
             // read here; only a serving host without one falls back to its own VPN address.
             let intended = crate::vpn_zone::gateway_answer(
@@ -746,11 +742,12 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "host": n.host,
                 "roles": roles,
                 "online": liveness.is_online(),
+                "possibly_outdated": liveness.is_offline(),
                 "health": health,
-                "reboot_required": fresh.map(|(report, _)| report.reboot_required),
-                "kernel": fresh.and_then(|(report, _)| converge::kernel_observation(&db_node, report)),
-                "time": fresh.and_then(|(report, _)| converge::time_observation(&db_node, report)),
-                "dns": fresh.and_then(|(report, _)| converge::dns_observation(&db_node, report)),
+                "reboot_required": newest.as_ref().map(|(report, _)| report.reboot_required),
+                "kernel": newest.as_ref().and_then(|(report, _)| converge::kernel_observation(&db_node, report)),
+                "time": newest.as_ref().and_then(|(report, _)| converge::time_observation(&db_node, report)),
+                "dns": newest.as_ref().and_then(|(report, _)| converge::dns_observation(&db_node, report)),
                 "wireguard": converge::wireguard_health(&db_node, liveness, reported.as_ref()),
                 "broker": converge::broker_health(&db_node, liveness, reported.as_ref(), state.broker.agent_url()),
                 "dns_resolution": converge::dns_resolution_health(&db_node, liveness, reported.as_ref()),
