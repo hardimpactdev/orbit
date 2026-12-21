@@ -11,6 +11,5 @@ pub struct PairingLink {
     pub label: Option<String>,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
-    pub t3: bool,
     pub session_ttl_ms: Option<i64>,
 }

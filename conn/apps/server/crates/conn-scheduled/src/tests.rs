@@ -2329,7 +2329,7 @@ async fn a_symlinked_project_saves_and_runs_the_strategy_of_the_folder_git_sees(
     );
 }
 
-/// Legacy `scheduled-tasks.json` (including T3 carry-over via `write_t3_import`) imports once
+/// Legacy `scheduled-tasks.json` imports once
 /// into `app.sqlite` with `webhook_secret` encrypted at rest, and deleted tasks never resurrect
 /// on restart even while the legacy file remains on disk.
 #[tokio::test(start_paused = true)]
@@ -2362,18 +2362,17 @@ async fn legacy_json_imports_once_encrypts_secrets_and_never_resurrects_deletes(
         "lastRunError": null,
         "runCount": 0,
     });
-    let count = super::write_t3_import(
-        &env.dir,
-        vec![(
-            carried,
-            Some(super::webhook::Credentials {
-                token: "legacy-token-123".into(),
-                secret: Some("legacy-signing-secret".into()),
-            }),
-        )],
-    )
-    .expect("write_t3_import");
-    assert_eq!(count, 1);
+    let legacy = json!({
+        "version": 1,
+        "tasks": [carried],
+        "webhooks": {
+            "scheduled-task:carried-hook": {
+                "token": "legacy-token-123",
+                "secret": "legacy-signing-secret"
+            }
+        }
+    });
+    std::fs::write(env.dir.join(super::FILE_NAME), legacy.to_string()).unwrap();
 
     let service = env.start(Fake::default(), "UTC", false).await;
     let listed = tasks(&service).await;
@@ -2485,20 +2484,17 @@ async fn key_rotation_with_app_previous_keys_loads_signed_webhook_and_timer() {
         "createdBy": "user",
         "creationSource": "web",
     });
-    super::write_t3_import(
-        &dir,
-        vec![
-            (
-                hook_task,
-                Some(super::webhook::Credentials {
-                    token: "rot-token-123".into(),
-                    secret: Some("rot-signing-secret".into()),
-                }),
-            ),
-            (timer_task, None),
-        ],
-    )
-    .expect("seed legacy json");
+    let legacy = json!({
+        "version": 1,
+        "tasks": [hook_task, timer_task],
+        "webhooks": {
+            "scheduled-task:rot-hook": {
+                "token": "rot-token-123",
+                "secret": "rot-signing-secret"
+            }
+        }
+    });
+    std::fs::write(dir.join(super::FILE_NAME), legacy.to_string()).unwrap();
 
     let app_v1 = AppHandle::boot_with_keys(&dir, Some(key_v1.clone()), None, None)
         .await

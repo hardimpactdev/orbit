@@ -83,8 +83,7 @@ pub(super) fn index_message(
 }
 
 /// The index row of the keyed message `id`: its readable text, folded. Every message write
-/// goes through here; the upgrade and the T3 import fold the same way
-/// ([`refold_message_search`]).
+/// goes through here and upgrades apply the same fold ([`refold_message_search`]).
 fn write_search_entry(conn: &Connection, id: i64, text: &str) -> StoreResult<()> {
     let readable = readable_search_text(text);
     conn.execute("DELETE FROM message_search WHERE rowid = ?1", [id])

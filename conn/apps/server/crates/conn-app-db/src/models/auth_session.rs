@@ -20,5 +20,4 @@ pub struct AuthSession {
     pub last_connected_at_ms: Option<i64>,
     pub runtime_mode_ceiling: Option<String>,
     pub peer_link: bool,
-    pub t3_signed: bool,
 }

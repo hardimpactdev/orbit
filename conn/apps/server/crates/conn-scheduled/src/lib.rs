@@ -75,7 +75,7 @@ const MAX_SLEEP: Duration = Duration::from_secs(10 * 60);
 const STALLED_RETRY: Duration = Duration::from_secs(5);
 /// `RUN_OUTCOME_WAIT_MS`: how long a run's outcome is followed after its message went out.
 pub const RUN_OUTCOME_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
-/// Legacy JSON file name (also written by `t3_carry` before `ScheduledTasks::start`).
+/// Legacy JSON file name.
 const FILE_NAME: &str = "scheduled-tasks.json";
 /// Legacy #596 marker key in `legacy_imports` preventing re-import after user deletions.
 /// Retained for #596 upgrade compatibility; NOT sufficient on its own to unlink the legacy file
@@ -380,7 +380,7 @@ struct LegacyJsonLoaded {
     rejected_count: usize,
 }
 
-/// Loads a legacy `scheduled-tasks.json` file (including one written by `t3_carry`).
+/// Loads a legacy `scheduled-tasks.json` file.
 ///
 /// Rejects malformed top-level JSON, wrong-type `tasks` / `webhooks` fields, and tracks any
 /// undecodable task, over-cap task, or malformed webhook credential in `rejected_count` so
@@ -475,45 +475,6 @@ fn load_legacy_json(path: &Path) -> Result<LegacyJsonLoaded, String> {
         credentials,
         rejected_count,
     })
-}
-
-/// Writes `scheduled-tasks.json` in `state_dir` from a T3 server's tasks, once, before the
-/// store opens. Each task is T3's `ScheduledTask` as its row decodes (`decodeRow`), with the
-/// webhook token and secret of its row; a task that does not decode is skipped, as T3 skips
-/// it. Returns how many tasks were written.
-pub fn write_t3_import(
-    state_dir: &Path,
-    rows: Vec<(Value, Option<webhook::Credentials>)>,
-) -> Result<usize, String> {
-    let mut tasks = Vec::new();
-    let mut hooks = serde_json::Map::new();
-    for (row, credentials) in rows {
-        let task = match from_json::<ScheduledTask>(row) {
-            Ok(task) => task,
-            Err(error) => {
-                eprintln!("scheduled tasks: skipped a T3 task that does not decode: {error}");
-                continue;
-            }
-        };
-        if tasks.len() >= MAX_TASKS {
-            eprintln!("scheduled tasks: over {MAX_TASKS}; dropped {}", task.id);
-            continue;
-        }
-        if let Some(credentials) = credentials
-            && matches!(task.schedule, ScheduledTaskSchedule::Webhook(_))
-        {
-            hooks.insert(
-                task.id.to_string(),
-                serde_json::to_value(credentials).map_err(|e| e.to_string())?,
-            );
-        }
-        tasks.push(task);
-    }
-    let count = tasks.len();
-    let body = json!({"version": 1, "tasks": tasks, "webhooks": hooks}).to_string();
-    conn_support::fs::write_private(&state_dir.join(FILE_NAME), body.as_bytes())
-        .map_err(|e| e.to_string())?;
-    Ok(count)
 }
 
 fn enum_to_str<T: serde::Serialize>(value: &T) -> String {

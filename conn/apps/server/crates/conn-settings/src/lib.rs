@@ -128,7 +128,7 @@ pub struct SettingsStore {
     state: Mutex<Loaded>,
     /// Serializes saves, which reload, write and publish.
     writer: Mutex<()>,
-    /// The last load failed in a way that may pass (a read, the provider history): the next
+    /// A temporary read failure means the next
     /// admission reloads first ([`Self::reload_if_failed`]).
     retry: std::sync::atomic::AtomicBool,
     /// Loads [`Self::reload_if_failed`] ran.
@@ -2504,48 +2504,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// `serverSettings.test.ts`, "enables previously used optional providers while migrating
-    /// legacy settings": T3's history in `statev2.sqlite` turns on a driver that ran, unless
-    /// the legacy map turns it off.
-    #[test]
-    fn the_legacy_migration_turns_on_providers_t3_ran() {
-        let history = |dir: &Path| {
-            let db = rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap();
-            db.execute_batch(
-                "CREATE TABLE projection_thread_sessions (provider_name TEXT, provider_instance_id TEXT);
-                 CREATE TABLE provider_session_runtime (provider_name TEXT, provider_instance_id TEXT);
-                 INSERT INTO projection_thread_sessions VALUES ('grok', NULL);
-                 INSERT INTO provider_session_runtime VALUES ('opencode', 'opencode');",
-            )
-            .unwrap();
-        };
-        let dir = temp_state();
-        history(&dir);
-        let path = dir.join("settings.json");
-        fs::write(
-            &path,
-            json!({ "providers": { "opencode": { "enabled": false } } }).to_string(),
-        )
-        .unwrap();
-        for _ in 0..2 {
-            let raw = SettingsStore::open(path.clone()).raw();
-            assert!(provider_instance_enabled(&raw, None, "grok"));
-            assert!(
-                !provider_instance_enabled(&raw, None, "opencode"),
-                "explicitly off"
-            );
-            assert!(
-                !provider_instance_enabled(&raw, None, "cursor"),
-                "never ran"
-            );
-            assert_eq!(
-                on_disk(&dir)["providerInstances"]["grok"],
-                json!({ "driver": "grok", "enabled": true, "config": {} })
-            );
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
     /// `serverSettings.test.ts`, "moves customized legacy provider settings": T3's
     /// `providers` map becomes provider instances at load, and an explicit instance wins.
     #[test]
@@ -2633,81 +2591,6 @@ mod tests {
         assert!(on_but_p.continues(Some("q")));
     }
 
-    /// `serverSettings.ts` (`read-provider-history`): a history that cannot be read fails
-    /// the load instead of migrating without it. The opt-out still holds and the file stays
-    /// for the next load, which migrates once the history reads.
-    #[test]
-    fn an_unreadable_provider_history_keeps_the_legacy_file() {
-        let dir = temp_state();
-        let path = dir.join("settings.json");
-        let legacy = json!({ "providers": { "claudeAgent": { "enabled": false } } }).to_string();
-        fs::write(&path, &legacy).unwrap();
-        // A T3 database whose history tables cannot be read.
-        rusqlite::Connection::open(dir.join("statev2.sqlite"))
-            .unwrap()
-            .execute_batch("CREATE TABLE other (x)")
-            .unwrap();
-        let store = SettingsStore::open(path.clone());
-        assert!(!provider_instance_enabled(
-            &store.raw(),
-            None,
-            "claudeAgent"
-        ));
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            legacy,
-            "kept for a retry"
-        );
-        rusqlite::Connection::open(dir.join("statev2.sqlite"))
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE projection_thread_sessions (provider_name TEXT, provider_instance_id TEXT);
-                 CREATE TABLE provider_session_runtime (provider_name TEXT, provider_instance_id TEXT);",
-            )
-            .unwrap();
-        let store = SettingsStore::open(path);
-        assert!(!provider_instance_enabled(
-            &store.raw(),
-            None,
-            "claudeAgent"
-        ));
-        assert!(on_disk(&dir).get("providers").is_none(), "migrated");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Only a missing T3 database means no history: one that cannot even be opened (here a
-    /// folder in its place) fails the load like an unreadable one, and the file stays.
-    #[test]
-    fn an_inaccessible_provider_history_keeps_the_legacy_file() {
-        let dir = temp_state();
-        let path = dir.join("settings.json");
-        let legacy = json!({ "providers": { "claudeAgent": { "enabled": false } } }).to_string();
-        fs::write(&path, &legacy).unwrap();
-        fs::create_dir(dir.join("statev2.sqlite")).unwrap();
-        let store = SettingsStore::open(path.clone());
-        assert!(!provider_instance_enabled(
-            &store.raw(),
-            None,
-            "claudeAgent"
-        ));
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            legacy,
-            "kept for a retry"
-        );
-        assert!(store.needs_reload());
-        fs::remove_dir(dir.join("statev2.sqlite")).unwrap();
-        store.reload_if_failed();
-        assert!(!store.needs_reload());
-        assert!(!provider_instance_enabled(
-            &store.raw(),
-            None,
-            "claudeAgent"
-        ));
-        assert!(on_disk(&dir).get("providers").is_none(), "migrated");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
     /// A saved whole number written as a float is one to T3; one past the safe range is
     /// refused and the file stays as it was.
     #[test]
@@ -2731,48 +2614,16 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A link to a missing T3 database is not "no database": the load fails and the legacy
-    /// file stays. The history is read once for that load.
-    #[cfg(unix)]
-    #[test]
-    fn a_dangling_history_link_keeps_the_legacy_file() {
-        let dir = temp_state();
-        let path = dir.join("settings.json");
-        let legacy = json!({ "providers": { "claudeAgent": { "enabled": false } } }).to_string();
-        fs::write(&path, &legacy).unwrap();
-        std::os::unix::fs::symlink("gone.sqlite", dir.join("statev2.sqlite")).unwrap();
-        file::HISTORY_READS.with(|reads| reads.set(0));
-        let store = SettingsStore::open(path.clone());
-        assert_eq!(
-            file::HISTORY_READS.with(std::cell::Cell::get),
-            1,
-            "read once"
-        );
-        assert!(!provider_instance_enabled(
-            &store.raw(),
-            None,
-            "claudeAgent"
-        ));
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            legacy,
-            "kept for a retry"
-        );
-        assert!(store.needs_reload());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
     /// Retries that queue behind one writer load once between them.
     #[test]
     fn concurrent_retries_load_once() {
         use std::sync::Arc;
         let dir = temp_state();
         let path = dir.join("settings.json");
-        fs::write(&path, json!({ "providers": {} }).to_string()).unwrap();
-        fs::create_dir(dir.join("statev2.sqlite")).unwrap();
-        let store = Arc::new(SettingsStore::open(path));
+        fs::create_dir(&path).unwrap();
+        let store = Arc::new(SettingsStore::open(path.clone()));
         assert!(store.needs_reload());
-        fs::remove_dir(dir.join("statev2.sqlite")).unwrap();
+        fs::remove_dir(&path).unwrap();
         let writer = conn_support::lock(&store.writer);
         let retries: Vec<_> = (0..2)
             .map(|_| {

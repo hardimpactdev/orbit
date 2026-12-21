@@ -828,19 +828,14 @@ async fn cancelling_a_write_discards_reads_started_while_it_was_in_flight() {
 }
 
 #[tokio::test]
-async fn review_guide_reads_t3_storage_keeps_stale_head_and_survives_restart() {
+async fn review_guide_ignores_t3_and_reads_conn_fallback_across_restarts() {
     let dir = TestDir::new();
     let fixture: Value =
         serde_json::from_str(include_str!("guide-fixture.json")).expect("T3 guide recording");
     assert_eq!(
-        guides::load(
-            vec![dir.0.join("statev2.sqlite")],
-            "github.com".into(),
-            "a/b".into(),
-            7
-        )
-        .await
-        .expect("absent database"),
+        guides::load(dir.0.clone(), "github.com".into(), "a/b".into(), 7)
+            .await
+            .expect("absent database"),
         Value::Null,
         "fresh servers have no stored guide"
     );
@@ -848,12 +843,19 @@ async fn review_guide_reads_t3_storage_keeps_stale_head_and_survives_restart() {
         !dir.0.join("statev2.sqlite").exists(),
         "reading does not create T3's database"
     );
-    let database =
-        rusqlite::Connection::open(dir.0.join("statev2.sqlite")).expect("guide database");
-    database
-        .execute_batch(text(&fixture, "schema"))
-        .expect("T3 table");
-    database.execute("INSERT INTO pull_request_review_guides (host,repository,number,guide_json) VALUES ('github.com','a/b',7,?1)",[text(&fixture,"stored")]).expect("T3 stored row");
+    let seed = |name: &str, number: u32| {
+        let db = rusqlite::Connection::open(dir.0.join(name)).unwrap();
+        db.execute_batch(text(&fixture, "schema")).unwrap();
+        db.execute(
+            "INSERT INTO pull_request_review_guides (host,repository,number,guide_json)
+             VALUES ('github.com','a/b',?1,?2)",
+            rusqlite::params![number, text(&fixture, "stored")],
+        )
+        .unwrap();
+        db
+    };
+    seed("statev2.sqlite", 8);
+    let database = seed(guides::OWN_FILE, 7);
     let (base, task, _) = api().await;
     for _ in 0..2 {
         let mut panel = panel(shell(&dir.0), &dir, &base);
@@ -889,7 +891,7 @@ async fn review_guide_reads_t3_storage_keeps_stale_head_and_survives_restart() {
                 .await
                 .expect("missing guide")["guide"],
             Value::Null,
-            "absence is null"
+            "a guide present only in T3 storage is absent"
         );
         let mut wrong = reference();
         wrong["projectId"] = json!("missing");

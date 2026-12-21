@@ -17215,7 +17215,6 @@ async fn work_after_a_failed_worktree_setup_waits() {
     dispatch(&engine, create("t1", "create")).await;
     dispatch(&engine, message("t1", "a", "fail")).await;
     let mut failed = run_to_end(&engine, "t1", "run:t1:1").await["runs"][0].clone();
-    // As T3 records it, and as `t3_import` copies it.
     failed["workspacePreparation"] = json!({"type": "worktree"});
     engine
         .inner()

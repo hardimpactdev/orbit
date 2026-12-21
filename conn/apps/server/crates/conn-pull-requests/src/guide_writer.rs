@@ -787,15 +787,11 @@ impl Panel {
         let client = self.client(&project, "generateReviewGuide").await?;
         let lookup = Lookup::new(&project.repository, key.number)
             .map_err(|error| super::host_error(&error, "detail"))?;
-        let paths = vec![
-            state_dir.join(guides::OWN_FILE),
-            state_dir.join("statev2.sqlite"),
-        ];
         let (detail, stored) = tokio::join!(
             self.fresh_detail(&client, &lookup),
             guides::load_with_app(
                 self.laravel_app.as_ref(),
-                paths,
+                state_dir.to_owned(),
                 key.host.clone(),
                 key.repository.clone(),
                 u32::try_from(key.number).unwrap_or(0)
