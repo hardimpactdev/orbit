@@ -48,11 +48,13 @@ impl FilesPanel {
         &mut self,
         annotations: Vec<AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
+        moves: conn_annotations::AnnotationMoves,
         project_ready: bool,
         cx: &mut Context<'_, Self>,
     ) {
         let was_annotating = self.annotations.annotating;
-        self.annotations.sync(annotations, claimers, project_ready);
+        self.annotations
+            .sync(annotations, claimers, moves, project_ready);
         if was_annotating && !self.annotations.annotating {
             self.diagram_pin.anchor = None;
             self.run_diagram_script(&mermaid::annotating_script(false), cx);
@@ -390,6 +392,30 @@ impl FilesPanel {
                 Rc::new(move |id, change, _, cx| {
                     entity.update(cx, |_this, cx| {
                         cx.emit(AnnotationAction::ChangeClaim { id, change });
+                        cx.notify();
+                    });
+                })
+            },
+            on_set_moving: {
+                let entity = entity.clone();
+                Rc::new(move |moving, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.annotations.moving = moving;
+                        cx.notify();
+                    });
+                })
+            },
+            on_reassign: {
+                let entity = entity.clone();
+                Rc::new(move |id, expected_revision, to, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.annotations.moving = None;
+                        cx.emit(AnnotationAction::Reassign {
+                            id,
+                            expected_revision,
+                            to_environment_id: to.environment_id,
+                            to_thread_id: to.thread_id,
+                        });
                         cx.notify();
                     });
                 })

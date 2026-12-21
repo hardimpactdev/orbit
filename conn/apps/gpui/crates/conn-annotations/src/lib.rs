@@ -54,6 +54,120 @@ pub enum AnnotationAction {
     /// Claim annotation `id` for the thread that owns the panel, or release or complete it
     /// (`annotations.claim`, `.release`, `.complete`).
     ChangeClaim { id: String, change: ClaimChange },
+    /// Move Orbit-managed annotation `id` to another live thread of the same Orbit Project
+    /// (`annotation:reassign` on the Hub), fenced on `expected_revision`. `to_environment_id` is
+    /// the id the destination's Conn Server reports for itself, never an Orbit target id.
+    Reassign {
+        id: String,
+        expected_revision: i64,
+        to_environment_id: String,
+        to_thread_id: String,
+    },
+}
+
+/// One live thread an Orbit-managed pin can move to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveDestination {
+    /// The id the destination's Conn Server reports for itself (`ServerConfigState`).
+    pub environment_id: String,
+    pub thread_id: String,
+    pub title: String,
+    /// The machine it runs on, when it is not the shown thread's.
+    pub environment_label: Option<String>,
+}
+
+/// Whether the shown pins can move, and where to. The default moves nothing and shows no
+/// **Move to…** control: an unmanaged (local SQLite) project's pins never reach the Hub.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnnotationMoves {
+    /// The live thread whose Orbit-managed pins are shown. Only its own pins move.
+    pub owner_thread: Option<String>,
+    /// Live threads of the same Orbit Project on environments with a known server-reported
+    /// id, the shown thread excluded.
+    pub destinations: Vec<MoveDestination>,
+    /// Why no pin here can move although the project is Orbit-managed (a new-thread draft, an
+    /// environment whose own id is unknown). Shown as the disabled control's tooltip.
+    pub unavailable: Option<String>,
+}
+
+/// What a pin's **Move to…** control does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveAvailability {
+    /// No control: the pin is not Orbit-managed.
+    Hidden,
+    /// A disabled control with this tooltip.
+    Disabled(String),
+    /// The pin moves, fenced on this revision.
+    Ready(i64),
+}
+
+/// A Hub annotation id as Station shows it: plain decimal digits, from 1.
+#[must_use]
+pub fn hub_annotation_id(id: &str) -> Option<i64> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || id.starts_with('0') {
+        return None;
+    }
+    id.parse::<i64>().ok().filter(|n| *n > 0)
+}
+
+/// The largest integer an `f64` holds exactly (`Number.MAX_SAFE_INTEGER`).
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// A record's revision as `expected_revision`: a finite whole number from 1, exact in an `f64`.
+#[must_use]
+pub fn hub_revision(revision: f64) -> Option<i64> {
+    if !revision.is_finite()
+        || revision.fract() != 0.0
+        || !(1.0..=MAX_SAFE_INTEGER).contains(&revision)
+    {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a whole number from 1 to 2^53 - 1 converts exactly"
+    )]
+    Some(revision as i64)
+}
+
+impl AnnotationMoves {
+    /// Moves are unavailable for `reason` on a managed project.
+    #[must_use]
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            unavailable: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// What `record`'s **Move to…** control does. Only the owner thread's own pins move, and
+    /// only with a Hub id and a whole revision: the project being managed decides first, so a
+    /// numeric id or revision alone never makes a pin movable.
+    #[must_use]
+    pub fn availability(&self, record: &AnnotationRecord) -> MoveAvailability {
+        if let Some(reason) = &self.unavailable {
+            return MoveAvailability::Disabled(reason.clone());
+        }
+        let Some(owner) = self.owner_thread.as_deref() else {
+            return MoveAvailability::Hidden;
+        };
+        if record.source_draft_id.is_some() || record.source_thread_id.as_deref() != Some(owner) {
+            return MoveAvailability::Disabled("Only this thread's own pins can move.".to_owned());
+        }
+        if hub_annotation_id(&record.id).is_none() {
+            return MoveAvailability::Disabled("This pin is not saved in Orbit.".to_owned());
+        }
+        let Some(revision) = hub_revision(record.revision.0) else {
+            return MoveAvailability::Disabled(
+                "This pin's revision is unknown; wait for it to sync.".to_owned(),
+            );
+        };
+        if self.destinations.is_empty() {
+            return MoveAvailability::Disabled(
+                "No other thread of this Orbit project to move it to.".to_owned(),
+            );
+        }
+        MoveAvailability::Ready(revision)
+    }
 }
 
 /// Tells the panel that made a pin how `annotations.create` went: the saved record, or the
@@ -166,6 +280,10 @@ pub struct AnnotationUiState {
     pub saving: bool,
     /// Why the server did not save the pending pin. The pin and its comment stay.
     pub save_error: Option<String>,
+    /// Where the shown pins can move ([`AnnotationAction::Reassign`]).
+    pub moves: AnnotationMoves,
+    /// The pin whose **Move to…** list is open.
+    pub moving: Option<String>,
     next_seq: u64,
     _input_sub: Subscription,
 }
@@ -217,6 +335,8 @@ impl AnnotationUiState {
             dictation_error: None,
             saving: false,
             save_error: None,
+            moves: AnnotationMoves::default(),
+            moving: None,
             next_seq: 1,
             _input_sub: input_sub,
         }
@@ -226,11 +346,22 @@ impl AnnotationUiState {
         &mut self,
         annotations: Vec<AnnotationRecord>,
         claimers: ClaimerTitles,
+        moves: AnnotationMoves,
         project_ready: bool,
     ) {
         self.annotations = annotations;
         self.claimers = claimers;
+        self.moves = moves;
         self.project_ready = project_ready;
+        let still_movable = self.moving.as_deref().is_some_and(|id| {
+            self.annotations.iter().any(|record| {
+                record.id == id
+                    && matches!(self.moves.availability(record), MoveAvailability::Ready(_))
+            })
+        });
+        if !still_movable {
+            self.moving = None;
+        }
         if !project_ready {
             self.annotating = false;
             self.pending_pin = None;
@@ -268,6 +399,7 @@ impl AnnotationUiState {
         self.queue_open = !self.queue_open;
         if !self.queue_open {
             self.confirming_remove = false;
+            self.moving = None;
         }
     }
 
@@ -513,6 +645,10 @@ pub struct QueuePopoverCallbacks {
     /// Claim, Release or Complete on one annotation's row.
     pub on_change_claim: Rc<dyn Fn(String, ClaimChange, &mut Window, &mut gpui_kit::App)>,
     pub on_set_confirming_remove: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)>,
+    /// Opens (`Some(id)`) or closes the **Move to…** list of one pin.
+    pub on_set_moving: Rc<dyn Fn(Option<String>, &mut Window, &mut gpui_kit::App)>,
+    /// Moves pin `id` at its revision to a destination thread.
+    pub on_reassign: Rc<dyn Fn(String, i64, MoveDestination, &mut Window, &mut gpui_kit::App)>,
     pub on_close: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
 }
 
@@ -712,6 +848,130 @@ fn claim_button(
             .child(label)
             .into_any_element(),
     }
+}
+
+/// A pin's **Move to…** control: an arrow that opens its destination list, or the same arrow
+/// disabled with the reason as its tooltip.
+fn move_button(
+    id: &str,
+    number: i64,
+    availability: &MoveAvailability,
+    open: bool,
+    tokens: &Tokens,
+    callbacks: &QueuePopoverCallbacks,
+) -> Option<AnyElement> {
+    let hover_bg = to_hsla(tokens.shell_highlight);
+    let muted = to_hsla(tokens.muted_foreground);
+    let button = div()
+        .id(SharedString::from(format!("ann-move-{id}")))
+        .test_support()
+        .a11y_button(
+            SharedString::from(format!("annotations.item.{number}.move")),
+            format!("Move annotation #{number} to another thread"),
+        )
+        .flex_shrink_0()
+        .size(px(20.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(superhero_icon("superhero/arrow-right.svg", 11.0, muted));
+    match availability {
+        MoveAvailability::Hidden => None,
+        MoveAvailability::Disabled(reason) => Some(
+            button
+                .opacity(0.4)
+                .conn_fast_tooltip(reason.clone(), tokens)
+                .into_any_element(),
+        ),
+        MoveAvailability::Ready(_) => {
+            let on_set_moving = callbacks.on_set_moving.clone();
+            let id = id.to_owned();
+            Some(
+                button
+                    .cursor_pointer()
+                    .when(open, |el| el.bg(hover_bg))
+                    .hover(move |s| s.bg(hover_bg))
+                    .conn_fast_tooltip("Move to…", tokens)
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_set_moving((!open).then(|| id.clone()), window, cx);
+                    })
+                    .into_any_element(),
+            )
+        }
+    }
+}
+
+/// The open **Move to…** list of pin `id`: one row per destination thread.
+fn move_list(
+    id: &str,
+    number: i64,
+    revision: i64,
+    destinations: &[MoveDestination],
+    tokens: &Tokens,
+    callbacks: &QueuePopoverCallbacks,
+) -> AnyElement {
+    let fg = to_hsla(tokens.popover_foreground);
+    let muted = to_hsla(tokens.muted_foreground);
+    let hover_bg = to_hsla(tokens.shell_highlight);
+    let mut list = v_flex()
+        .id(SharedString::from(format!("ann-move-list-{id}")))
+        .test_support()
+        .a11y_group(
+            SharedString::from(format!("annotations.item.{number}.move-list")),
+            format!("Move annotation #{number} to"),
+        )
+        .pl(px(NUMBER_BADGE_PX + 8.0 + POPOVER_ROW_PAD_X_PX))
+        .pr(px(POPOVER_ROW_PAD_X_PX))
+        .pb(px(4.0))
+        .gap(px(1.0))
+        .child(
+            div()
+                .text_size(px(SM_TEXT_PX))
+                .line_height(px(SM_LINE_HEIGHT_PX))
+                .text_color(muted)
+                .child("Move to…"),
+        );
+    for destination in destinations {
+        let on_reassign = callbacks.on_reassign.clone();
+        let pin = id.to_owned();
+        let target = destination.clone();
+        let label = match &destination.environment_label {
+            Some(machine) => format!("{} · {machine}", destination.title),
+            None => destination.title.clone(),
+        };
+        list = list.child(
+            div()
+                .id(SharedString::from(format!(
+                    "ann-move-{id}-to-{}-{}",
+                    destination.environment_id, destination.thread_id
+                )))
+                .test_support()
+                .a11y_button(
+                    SharedString::from(format!(
+                        "annotations.item.{number}.move.{}",
+                        destination.thread_id
+                    )),
+                    format!("Move annotation #{number} to {label}"),
+                )
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .text_size(px(SM_TEXT_PX))
+                .line_height(px(SM_LINE_HEIGHT_PX))
+                .text_color(fg)
+                .truncate()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_reassign(pin.clone(), revision, target.clone(), window, cx);
+                })
+                .child(label),
+        );
+    }
+    list.into_any_element()
 }
 
 /// Renders the Conn-styled floating Annotation Queue popover (`AnnotationQueuePopover.tsx`),
@@ -1064,6 +1324,28 @@ pub fn render_queue_popover(
                     .child(superhero_icon("superhero/close.svg", 11.0, muted))
             });
 
+            let availability = state.moves.availability(record);
+            let move_open = state.moving.as_deref() == Some(record.id.as_str());
+            let move_control = move_button(
+                &record.id,
+                number,
+                &availability,
+                move_open,
+                tokens,
+                &callbacks,
+            );
+            let move_targets = match availability {
+                MoveAvailability::Ready(revision) if move_open => Some(move_list(
+                    &record.id,
+                    number,
+                    revision,
+                    &state.moves.destinations,
+                    tokens,
+                    &callbacks,
+                )),
+                _ => None,
+            };
+
             let changes = claim_changes(record);
             let claim_controls = (!changes.is_empty()).then(|| {
                 h_flex().flex_shrink_0().gap(px(2.0)).children(
@@ -1135,9 +1417,10 @@ pub fn render_queue_popover(
                         }),
                 )
                 .children(claim_controls)
+                .children(move_control)
                 .children(remove);
 
-            list = list.child(row);
+            list = list.child(row).children(move_targets);
         }
         card = card.child(list);
     }
@@ -1686,7 +1969,49 @@ pub fn render_pin_composer(
 
 #[cfg(test)]
 mod tests {
-    use super::pin_label;
+    use super::{hub_annotation_id, hub_revision, pin_label};
+
+    #[test]
+    fn only_a_plain_decimal_id_from_1_is_a_hub_id() {
+        assert_eq!(hub_annotation_id("42"), Some(42));
+        assert_eq!(hub_annotation_id("9223372036854775807"), Some(i64::MAX));
+        for id in [
+            "",
+            "0",
+            "042",
+            "-1",
+            "+1",
+            "4 2",
+            "1e3",
+            "browser-ann-1-2",
+            "9223372036854775808",
+            "４２",
+        ] {
+            assert_eq!(hub_annotation_id(id), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_whole_positive_safe_revision_is_expected() {
+        assert_eq!(hub_revision(1.0), Some(1));
+        assert_eq!(hub_revision(7.0), Some(7));
+        assert_eq!(
+            hub_revision(9_007_199_254_740_991.0),
+            Some(9_007_199_254_740_991)
+        );
+        for revision in [
+            0.0,
+            -1.0,
+            1.5,
+            0.999,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            9_007_199_254_740_992.0,
+        ] {
+            assert_eq!(hub_revision(revision), None, "{revision}");
+        }
+    }
 
     #[test]
     fn a_pin_label_names_the_thread_working_on_it() {

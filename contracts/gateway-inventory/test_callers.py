@@ -186,9 +186,10 @@ class RealTree(unittest.TestCase):
         counts = callers.counts(self.calls, self.other)
         # 7D-9b removed the registration shell's POST /api/v1/conn/environments. 4D-2 adds the
         # Hub-first agent link resolver's two allowlist arms and its three reads. 5A-5b adds
-        # conn-orbit's task:create call and its allowlist arm.
+        # conn-orbit's task:create call and its allowlist arm. 8D-1b Pt2 adds conn-orbit's
+        # annotation:reassign call (the Mac popover's Move to…) and its allowlist arm.
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (50, 100, 0))
+                          counts["use_records_test_only"]), (51, 101, 0))
         # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
         # 5A-5b: conn-orbit saves a Backlog draft, or saves and starts it (task:create).
         # The Desktop tasks panel's task actions, history and insights reads left with the panel:
@@ -218,6 +219,10 @@ class RealTree(unittest.TestCase):
         self.assertEqual(sorted({c["kind"] for c in self.calls if c["client"] == "conn-server orbit_link"
                                  and c["path"].startswith("/api/v1/annotations")}), ["literal", "relative"])
         self.assertNotIn("annotation-resolve-target", {c["id"] for c in self.calls})
+        # 8D-1b Pt2: conn-orbit moves an Orbit-managed pin itself (annotation:reassign), on its own arm.
+        reassign = sorted((c["client"], c["kind"]) for c in self.calls if c["id"] == "annotation-reassign"
+                          and c["client"].startswith("conn-orbit"))
+        self.assertEqual(reassign, [("conn-orbit", "gateway-request"), ("conn-orbit allowlist", "allowlist")])
 
     def test_the_known_gaps_and_their_states(self):
         state = {(c["method"], c["path"]): (c["status"], c["id"]) for c in self.calls
@@ -241,7 +246,7 @@ class RealTree(unittest.TestCase):
         self.assertNotIn("test-only", {s for s, _ in state.values()})
         self.assertEqual([o for o in self.other if o["kind"] == "classified"], [])
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
-        self.assertEqual(len(arms), 50)
+        self.assertEqual(len(arms), 51)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
 
 

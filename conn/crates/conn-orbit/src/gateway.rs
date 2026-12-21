@@ -31,6 +31,9 @@ pub const QUERY_NOT_ALLOWED: &str = "That Gateway query is not allowed.";
 pub const TIMED_OUT: &str = "The Orbit Gateway did not answer in time.";
 /// The message for a `task:create` call without a JSON object body.
 pub const TASK_CREATE_BODY_REQUIRED: &str = "A task-create request needs a JSON object body.";
+/// What [`checked_url_with_base`] says when `annotation:reassign` carries no JSON object.
+pub const ANNOTATION_REASSIGN_BODY_REQUIRED: &str =
+    "An annotation-reassign request needs a JSON object body.";
 
 /// The HTTP methods the Gateway client may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -485,6 +488,11 @@ pub fn checked_url_with_base(base: &Url, request: &GatewayRequest) -> Result<Url
             TASK_CREATE_BODY_REQUIRED.to_owned(),
         ));
     }
+    if is_annotation_reassign(request) && !is_json_object(request.body.as_deref()) {
+        return Err(GatewayError::InvalidRequest(
+            ANNOTATION_REASSIGN_BODY_REQUIRED.to_owned(),
+        ));
+    }
     let url = if request.root {
         resolve_root_url_with_base(base, request)
     } else {
@@ -496,6 +504,17 @@ pub fn checked_url_with_base(base: &Url, request: &GatewayRequest) -> Result<Url
 /// `task:create`, `POST /api/v1/tasks`: the only task write below `/api/v1` ([`is_root_call`]).
 fn is_task_create(request: &GatewayRequest) -> bool {
     request.root && request.method == GatewayMethod::Post && request.path == "/tasks"
+}
+
+/// `annotation:reassign`, `POST /api/v1/annotations/{id}/reassign`: the only annotation write
+/// below `/api/v1` ([`is_root_call`]). Its body must be one JSON object.
+fn is_annotation_reassign(request: &GatewayRequest) -> bool {
+    request.root
+        && request.method == GatewayMethod::Post
+        && matches!(
+            segments(&request.path).as_deref(),
+            Some(["annotations", _, "reassign"])
+        )
 }
 
 /// A body that is one JSON object. `task:create` reads its members; the Hub checks them.
@@ -685,6 +704,10 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Delete, Some(["github", "oauth"]))
         | (Put | Delete, Some(["github", "personal-auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"])) => is_orbit_id(id),
+        // `annotation:reassign`, the Mac popover's Move to… in `annotations.rs`. Its body must be
+        // a JSON object, checked by `checked_url_with_base`; no other annotation write goes out
+        // this way.
+        (Post, Some(["annotations", id, "reassign"])) => is_orbit_id(id),
         // Hub's passive task-agent reads, `task:agent:list` and `task:history`, for the Hub-first
         // agent link resolver in `agent_links.rs`. Neither wakes an Instance or opens a Station.
         (Get, Some(["tasks", id, "agents" | "history"])) => is_orbit_id(id),
@@ -1106,6 +1129,63 @@ mod tests {
                 "{request:?}"
             );
         }
+    }
+
+    #[test]
+    fn admits_annotation_reassign_only_for_an_orbit_id_with_a_json_object_body() {
+        let reassign = |path: &str| GatewayRequest::post(path).at_root();
+        let url =
+            checked_url(&reassign("/annotations/42/reassign").with_body("{}")).expect("allowed");
+        assert_eq!(
+            url.as_str(),
+            "https://gateway.orbit/api/v1/annotations/42/reassign"
+        );
+        let refused = Err(GatewayError::InvalidRequest(
+            ANNOTATION_REASSIGN_BODY_REQUIRED.to_owned(),
+        ));
+        assert_eq!(checked_url(&reassign("/annotations/42/reassign")), refused);
+        for body in ["", "null", "[]", "\"x\"", "7", "{"] {
+            assert_eq!(
+                checked_url(&reassign("/annotations/42/reassign").with_body(body)),
+                refused,
+                "{body:?}"
+            );
+        }
+        for path in [
+            "/annotations/0/reassign",
+            "/annotations/042/reassign",
+            "/annotations/abc/reassign",
+            "/annotations/-1/reassign",
+            "/annotations/99999999999999999999/reassign",
+            "/annotations/42",
+            "/annotations/42/claim",
+            "/annotations/42/reassign/x",
+            "/annotations",
+        ] {
+            assert_eq!(
+                checked_url(&reassign(path).with_body("{}")),
+                Err(GatewayError::PathNotAllowed),
+                "{path}"
+            );
+        }
+        for denied in [
+            GatewayRequest::get("/annotations/42/reassign").at_root(),
+            GatewayRequest::put("/annotations/42/reassign").at_root(),
+            GatewayRequest::post("/annotations/42/reassign"),
+        ] {
+            assert_eq!(
+                checked_url(&denied.with_body("{}")),
+                Err(GatewayError::PathNotAllowed)
+            );
+        }
+        assert_eq!(
+            checked_url(
+                &reassign("/annotations/42/reassign")
+                    .with_body("{}")
+                    .with_query("x", "1")
+            ),
+            Err(GatewayError::QueryNotAllowed)
+        );
     }
 
     #[test]

@@ -92,7 +92,7 @@ fn mount_browser(
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |p, cx| {
-            p.set_annotations(records, claimers(), project_ready, cx);
+            p.set_annotations(records, claimers(), Default::default(), project_ready, cx);
         });
     });
     render_frames(cx, window);
@@ -310,4 +310,178 @@ fn the_shortcut_is_cmd_or_ctrl_shift_a_without_option() {
     assert!(!is_annotation_toggle_shortcut(&key("cmd-a")));
     assert!(!is_annotation_toggle_shortcut(&key("shift-a")));
     assert!(!is_annotation_toggle_shortcut(&key("cmd-shift-b")));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Move to… (8D-1b Pt2): an Orbit-managed pin moves to another thread of the same Orbit Project.
+// ---------------------------------------------------------------------------------------------
+
+mod move_to {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::panels::annotations::{AnnotationAction, AnnotationMoves, MoveDestination};
+
+    const OWNER: &str = "thread-selected";
+
+    /// A waiting pin of `owner` with Hub id `id` at `revision`.
+    fn owned(id: &str, number: i64, revision: f64) -> AnnotationRecord {
+        AnnotationRecord {
+            source_thread_id: Some(OWNER.to_owned()),
+            revision: JsNumber(revision),
+            ..record(id, number, AnnotationStatus::Todo, false)
+        }
+    }
+
+    fn pins() -> Vec<AnnotationRecord> {
+        let mut drafted = record("43", 4, AnnotationStatus::Todo, false);
+        drafted.source_draft_id = Some("draft-1".to_owned());
+        vec![
+            owned("41", 1, 3.0),
+            owned("42", 2, 1.5),
+            owned("browser-ann-1-2", 3, 1.0),
+            drafted,
+        ]
+    }
+
+    fn destination() -> MoveDestination {
+        MoveDestination {
+            environment_id: "env-b-server".to_owned(),
+            thread_id: "thread-b1".to_owned(),
+            title: "B thread".to_owned(),
+            environment_label: Some("task-b".to_owned()),
+        }
+    }
+
+    fn managed() -> AnnotationMoves {
+        AnnotationMoves {
+            owner_thread: Some(OWNER.to_owned()),
+            destinations: vec![destination()],
+            unavailable: None,
+        }
+    }
+
+    /// A Browser tab showing `records` with `moves`, its popover open, and the actions it emits.
+    fn mount(
+        cx: &mut TestAppContext,
+        records: Vec<AnnotationRecord>,
+        moves: AnnotationMoves,
+    ) -> (AnyWindowHandle, Page, Rc<RefCell<Vec<AnnotationAction>>>) {
+        let (window, app) = mount_two_thread_app(cx);
+        let (_, page) = open_thread_browser(cx, window, &app, OWNER);
+        let emitted: Rc<RefCell<Vec<AnnotationAction>>> = Rc::default();
+        let sink = emitted.clone();
+        cx.update(|cx| {
+            let panel = app.read(cx).right_panel_for_test().clone();
+            panel.update(cx, |p, cx| {
+                p.set_annotations(records, claimers(), moves, true, cx);
+            });
+            let browser = page.upgrade().expect("the browser is alive");
+            cx.subscribe(&browser, move |_, event: &AnnotationAction, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        render_frames(cx, window);
+        open_popover(cx, window, &page);
+        (window, page, emitted)
+    }
+
+    fn click_id(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) {
+        let _ = cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(gpui_kit::SharedString::from(id.to_owned()), cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn shown(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> bool {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(gpui_kit::SharedString::from(id.to_owned()))
+                .is_some()
+        })
+        .expect("mounted window")
+    }
+
+    #[gpui_kit::test]
+    fn a_managed_pin_moves_to_a_listed_thread_at_its_revision(cx: &mut TestAppContext) {
+        let (window, page, emitted) = mount(cx, pins(), managed());
+        assert!(shown(cx, window, "ann-move-41"));
+        assert!(!shown(cx, window, "ann-move-list-41"), "closed until asked");
+
+        click_id(cx, window, "ann-move-41");
+        assert_eq!(
+            state(cx, &page, |a| a.moving.clone()),
+            Some("41".to_owned())
+        );
+        assert!(shown(cx, window, "ann-move-list-41"));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Move annotation #1 to B thread · task-b")
+                    .is_some()
+            );
+        })
+        .expect("mounted window");
+
+        click_id(cx, window, "ann-move-41-to-env-b-server-thread-b1");
+        let actions = emitted.borrow().clone();
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [AnnotationAction::Reassign { id, expected_revision: 3, to_environment_id, to_thread_id }]
+                    if id == "41" && to_environment_id == "env-b-server" && to_thread_id == "thread-b1"
+            ),
+            "{actions:?}"
+        );
+        assert_eq!(
+            state(cx, &page, |a| a.moving.clone()),
+            None,
+            "the list closes"
+        );
+    }
+
+    /// A fractional revision, a local id and a draft's pin show the control disabled: it opens
+    /// no list and emits nothing.
+    #[gpui_kit::test]
+    fn pins_that_cannot_move_show_a_disabled_control(cx: &mut TestAppContext) {
+        let (window, page, emitted) = mount(cx, pins(), managed());
+        for id in ["42", "browser-ann-1-2", "43"] {
+            let control = format!("ann-move-{id}");
+            assert!(shown(cx, window, &control), "{control}");
+            click_id(cx, window, &control);
+            assert_eq!(state(cx, &page, |a| a.moving.clone()), None, "{control}");
+            assert!(!shown(cx, window, &format!("ann-move-list-{id}")));
+        }
+        assert!(emitted.borrow().is_empty());
+    }
+
+    /// An unmanaged project's pins offer no move, even with a numeric id and a revision from 1.
+    #[gpui_kit::test]
+    fn an_unmanaged_projects_pins_offer_no_move(cx: &mut TestAppContext) {
+        let (window, _page, emitted) = mount(cx, pins(), AnnotationMoves::default());
+        for id in ["41", "42", "browser-ann-1-2", "43"] {
+            assert!(!shown(cx, window, &format!("ann-move-{id}")), "{id}");
+        }
+        assert!(emitted.borrow().is_empty());
+    }
+
+    /// A managed project whose environment id is unknown (or a draft) disables every move.
+    #[gpui_kit::test]
+    fn an_unknown_environment_disables_every_move(cx: &mut TestAppContext) {
+        let (window, page, emitted) = mount(
+            cx,
+            pins(),
+            AnnotationMoves::unavailable("This environment has not reported its id yet."),
+        );
+        assert!(shown(cx, window, "ann-move-41"));
+        click_id(cx, window, "ann-move-41");
+        assert_eq!(state(cx, &page, |a| a.moving.clone()), None);
+        assert!(emitted.borrow().is_empty());
+    }
 }

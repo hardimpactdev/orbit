@@ -666,7 +666,7 @@ fn a_closed_panels_browser_gets_no_annotation_sync(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |p, cx| {
-            p.set_annotations(Vec::new(), Default::default(), true, cx)
+            p.set_annotations(Vec::new(), Default::default(), Default::default(), true, cx)
         });
     });
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
@@ -680,7 +680,13 @@ fn a_closed_panels_browser_gets_no_annotation_sync(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |p, cx| {
-            p.set_annotations(Vec::new(), Default::default(), false, cx)
+            p.set_annotations(
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+                false,
+                cx,
+            )
         });
     });
     assert_eq!(revision(cx), before, "nor while its panel stays closed");
@@ -720,7 +726,13 @@ fn hidden_browsers_get_no_bridge_or_annotation_sync(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let panel = app.read(cx).right_panel_for_test().clone();
             panel.update(cx, |p, cx| {
-                p.set_annotations(Vec::new(), Default::default(), project_ready, cx)
+                p.set_annotations(
+                    Vec::new(),
+                    Default::default(),
+                    Default::default(),
+                    project_ready,
+                    cx,
+                )
             });
         });
     };

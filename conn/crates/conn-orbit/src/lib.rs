@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_links;
+pub mod annotations;
 pub mod board;
 pub mod client;
 pub mod detail;
@@ -52,6 +53,10 @@ pub use agent_links::{
     AgentLinkDisposition, AgentLinkError, AgentLinkErrorKind, AgentLinkHistory,
     AgentLinkHistoryReason, AgentLinkHistoryState, AgentLinkResolver, AgentLinkResult,
     AgentLinkRevocation, AgentLinkRevocationReason, AgentLinkTarget, LiveAgentLink,
+};
+pub use annotations::{
+    AnnotationOwner, AnnotationReassign, AnnotationReassignError, OrbitAnnotationsClient,
+    ReassignedAnnotation,
 };
 pub use client::{
     OrbitErrorReason, OrbitTasksClient, TasksError, TasksErrorReason, TasksInvalidation,

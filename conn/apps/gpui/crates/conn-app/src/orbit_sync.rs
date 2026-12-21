@@ -273,6 +273,15 @@ impl HubProjectSync {
         ))
     }
 
+    /// The Gateway of the current Hub identity, for a Hub write such as `annotation:reassign`.
+    /// `None` when no Gateway can be built.
+    pub(crate) fn gateway(&mut self) -> Option<Arc<dyn conn_desktop::orbit::GatewayTransport>> {
+        if self.transport.is_none() {
+            self.reader()?;
+        }
+        Some(Arc::clone(&self.transport.as_ref()?.0))
+    }
+
     /// The generation answers are read under: bumped by every new Hub identity.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
