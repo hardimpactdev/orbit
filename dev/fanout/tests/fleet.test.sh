@@ -772,10 +772,17 @@ trap 'rm -rf "$tmp"' EXIT
 export RT_TEST="$tmp/runtime" PATH="$tmp:$PATH"
 mkdir -p "$RT_TEST/cache" "$tmp/release"
 sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$tmp/release|" \
+    -e "s|^GW_ENV=.*|GW_ENV=$tmp/etc/orbit/gateway.env|" \
+    -e "s|^NATS_CONF=.*|NATS_CONF=$tmp/etc/nats/nats.conf|" \
+    -e "s|^NATS_AUTH=.*|NATS_AUTH=$tmp/etc/nats/nats-auth.conf|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
     -e "s|/proc/\$pid/exe|$tmp/running/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
 mkdir "$tmp/running"
-printf '#!/bin/sh\nexit 0\n' >"$tmp/chown"
+cat >"$tmp/chown" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>"$RT_TEST/chown.log"
+exit 0
+SH
 cat >"$tmp/incus" <<'SH'
 #!/bin/sh
 [ "$1" = config ] && exit 0
@@ -788,13 +795,19 @@ case "$1" in
   is-enabled) [ "$3" != "$disabled" ] ;;
   is-active) [ "$3" != "$inactive" ] ;;
   show) echo 123 ;;
-  restart) echo "$2" >>"$RT_TEST/restarts"; cp "$RT_TEST/current/bin/$2" "$RT_TEST/../running/$2" ;;
+  restart)
+    echo "$2" >>"$RT_TEST/restarts"
+    echo "restart $2" >>"$RT_TEST/events"
+    cp "$RT_TEST/current/bin/$2" "$RT_TEST/../running/$2"
+    ;;
   *) exit 1 ;;
 esac
 SH
 chmod +x "$tmp"/{chown,incus,systemctl}
 refresh() {
     : >"$RT_TEST/restarts"
+    : >"$RT_TEST/events"
+    : >"$RT_TEST/chown.log"
     TEST_COMMIT="$RANDOM" inactive="${2:-}" disabled="${3:-}" bash "$tmp/refresh"
     diff -u <(printf '%s' "$1") "$RT_TEST/restarts"
 }
@@ -815,3 +828,166 @@ for unit in nats-server orbit-gateway; do
     echo stale >"$tmp/running/$unit"
     refresh "$unit"$'\n'
 done
+
+# Broker config rendering, validation, atomic replacement, and restart ordering in orbit-runtime-refresh.
+mkdir -p "$tmp/etc/orbit" "$tmp/etc/nats"
+cat >"$tmp/etc/orbit/gateway.env" <<ENV
+ORBIT_NATS_SEED=base64:dGVzdHNlZWQ=
+ORBIT_REALTIME_URL=wss://10.232.2.11:8443
+ORBIT_NATS_WS_PEM=$tmp/etc/nats/ws.pem
+ENV
+printf 'pem-v1\n' >"$tmp/etc/nats/ws.pem"
+chmod 0640 "$tmp/etc/nats/ws.pem"
+cat >"$tmp/etc/nats/nats.conf" <<'CONF'
+listen: 0.0.0.0:4222
+jetstream {
+  store_dir: "/var/lib/nats"
+}
+include nats-auth.conf
+CONF
+printf 'old-auth wss://10.232.2.11:8443\n' >"$tmp/etc/nats/nats-auth.conf"
+chmod 0640 "$tmp/etc/nats/nats-auth.conf"
+
+# Fake nats-server supporting `-t -c <temp/nats.conf>`.
+cat >"$nats" <<'NATS'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "-t" ] && [ "${2:-}" = "-c" ]; then
+  cfg=$3
+  dir=$(dirname "$cfg")
+  grep -q '^include "nats-auth\.conf"$' "$cfg" || { echo "missing rewritten include" >&2; exit 1; }
+  [ -f "$dir/nats-auth.conf" ] || { echo "missing candidate auth" >&2; exit 1; }
+  echo "validate" >>"$RT_TEST/events"
+  cp "$dir/nats-auth.conf" "$RT_TEST/validated-auth"
+  cp "$RT_TEST/../etc/nats/nats-auth.conf" "$RT_TEST/live-during-validate"
+  if grep -q "INVALID_CONFIG" "$dir/nats-auth.conf"; then
+    echo "syntax error in candidate" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 0
+NATS
+chmod +x "$nats"
+
+write_gateway_stub() {
+    local body=$1 tag=$2
+    cat >"$tmp/release/orbit-gateway" <<GW
+#!/bin/sh
+# build=$tag
+if [ "\${1:-}" = "nats-config" ]; then
+  [ -n "\${ORBIT_NATS_SEED:-}" ] || { echo "ORBIT_NATS_SEED unset" >&2; exit 1; }
+  if [ "\${RENDER_FAIL:-0}" = 1 ]; then
+    echo "simulated render failure" >&2
+    exit 1
+  fi
+  if [ "\${RENEW_PEM:-0}" = 1 ]; then
+    printf 'pem-v2\n' >"\$ORBIT_NATS_WS_PEM"
+  fi
+  printf '%s %s\n' "$body" "\$ORBIT_REALTIME_URL"
+  exit 0
+fi
+exit 0
+GW
+    chmod +x "$tmp/release/orbit-gateway"
+}
+
+# 1. Unchanged config: file is NOT rewritten (same inode), nats-server is NOT validated or restarted for config.
+write_gateway_stub "old-auth" "v1"
+before_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
+refresh $'nats-server\norbit-gateway\n'
+# First run restarted nats-server because we replaced the nats binary with the validator stub;
+# live auth must still be untouched (same inode) and no validation ran.
+[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
+[ ! -e "$RT_TEST/validated-auth" ]
+# Second run with only orbit-gateway binary changing and still identical config: only orbit-gateway restarts.
+write_gateway_stub "old-auth" "v2"
+refresh $'orbit-gateway\n'
+[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
+diff -u <(printf 'restart orbit-gateway\n') "$RT_TEST/events"
+
+# 2. Changed config: validated against temp config before touching live file, replaced atomically keeping owner/mode,
+#    and nats-server restarts BEFORE orbit-gateway even though nats-server binary did not change.
+want_owner=$(stat -c '%u:%g' "$tmp/etc/nats/nats-auth.conf")
+write_gateway_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v3"
+refresh $'nats-server\norbit-gateway\n'
+after_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
+[ "$after_ino" != "$before_ino" ]
+[ "$(stat -c '%a' "$tmp/etc/nats/nats-auth.conf")" = "640" ]
+grep -q "^$want_owner .*\\.nats-auth\\.conf\\." "$RT_TEST/chown.log"
+diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$tmp/etc/nats/nats-auth.conf"
+diff -u <(printf 'old-auth wss://10.232.2.11:8443\n') "$RT_TEST/live-during-validate"
+diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$RT_TEST/validated-auth"
+diff -u <(printf 'validate\nrestart nats-server\nrestart orbit-gateway\n') "$RT_TEST/events"
+
+# 3. Renewed PEM with identical auth text: validates and restarts nats-server without rewriting nats-auth.conf.
+pem_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
+: >"$RT_TEST/restarts"
+: >"$RT_TEST/events"
+TEST_COMMIT="$RANDOM" RENEW_PEM=1 bash "$tmp/refresh"
+[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$pem_ino" ]
+diff -u <(printf 'nats-server\n') "$RT_TEST/restarts"
+diff -u <(printf 'validate\nrestart nats-server\n') "$RT_TEST/events"
+
+# 4. Validation failure: fails clearly, leaves live file untouched, restarts neither unit.
+good_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
+write_gateway_stub "INVALID_CONFIG" "v4"
+: >"$RT_TEST/restarts"
+: >"$RT_TEST/events"
+if TEST_COMMIT="$RANDOM" bash "$tmp/refresh" 2>"$RT_TEST/err"; then
+    echo "FAIL: invalid config must fail refresh" >&2
+    exit 1
+fi
+grep -q "failed validation" "$RT_TEST/err"
+[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
+diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$tmp/etc/nats/nats-auth.conf"
+[ ! -s "$RT_TEST/restarts" ]
+
+# 5. Render failure: fails clearly, leaves live file untouched, restarts neither unit.
+write_gateway_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v5"
+: >"$RT_TEST/restarts"
+: >"$RT_TEST/events"
+if TEST_COMMIT="$RANDOM" RENDER_FAIL=1 bash "$tmp/refresh" 2>"$RT_TEST/err"; then
+    echo "FAIL: render failure must fail refresh" >&2
+    exit 1
+fi
+grep -q "failed to render NATS broker config" "$RT_TEST/err"
+[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
+[ ! -s "$RT_TEST/restarts" ]
+
+# 6. Binary without nats-config subcommand (old runtime): render skipped, file untouched, only gateway restarts.
+cat >"$tmp/release/orbit-gateway" <<'OLDGW'
+#!/bin/sh
+# legacy runtime without subcommand
+exit 0
+OLDGW
+chmod +x "$tmp/release/orbit-gateway"
+refresh $'orbit-gateway\n'
+[ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
+diff -u <(printf 'restart orbit-gateway\n') "$RT_TEST/events"
+
+# 7. fanout-common.sh runtime_install pushes tooling BEFORE invoking orbit-runtime-refresh.
+mkdir -p "$tmp/fanout"
+: >"$tmp/fanout/fanout-slots.sh"
+install_calls=$(
+    fn=$(sed -n '/^runtime_install() {/,/^}$/p' "$HERE/fanout-common.sh")
+    [ -n "$fn" ] || { echo "runtime_install not found" >&2; exit 1; }
+    NO_BUILD=0 DRY_RUN=0 FANOUT_HERE="$tmp/fanout" FANOUT_HOST=beast WORKSPACE=/srv/workspace
+    RUNTIME_REFRESH=/usr/local/sbin/orbit-runtime-refresh
+    say() { :; }
+    die() { echo "die $*" >&2; exit 1; }
+    runtime_stale_reason() { echo "stale"; }
+    rust_toolchain_ensure() { :; }
+    mig_slot_acquire_guarded() { :; }
+    mig_slot_release() { :; }
+    as_agent() { :; }
+    gateway_env_ensure() { echo "gateway_env_ensure $1"; }
+    gateway_proxy_ensure() { echo "gateway_proxy_ensure $1"; }
+    tooling_push() { echo "tooling_push $1"; }
+    cx() { echo "cx $*"; }
+    gateway_db_ready() { echo "gateway_db_ready $1"; }
+    nats_auth_ensure() { echo "nats_auth_ensure $1"; }
+    eval "$fn"
+    runtime_install orbit-base
+)
+diff -u <(printf 'gateway_env_ensure orbit-base\ngateway_proxy_ensure orbit-base\ntooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\ngateway_db_ready orbit-base\nnats_auth_ensure orbit-base\n') <(printf '%s\n' "$install_calls")

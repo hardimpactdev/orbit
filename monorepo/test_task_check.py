@@ -4,6 +4,8 @@ account's tool folders and Homebrew ahead of the system). Both launchers' shell 
 sources, so a change there runs here. Scratch repositories hold a copy of the script and a stub check.py that
 records its arguments and environment; HOME holds stub cargo, rustup and node."""
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -92,6 +94,122 @@ class LiveNatsPlanTests(unittest.TestCase):
     def test_missing_server_keeps_live_step_skipped(self):
         live = self.orbit_steps("orbit-gateway", server="")["live NATS tests"]
         self.assertEqual(live.needs, "nats-server (ORBIT_TEST_NATS_SERVER)")
+
+
+def conn_server_steps(packages):
+    orbit = check.ci_plan.Plan([], [], [], False, False)
+    sel = check.surfaces.Selection(server=True, server_packages=packages)
+    with patch.object(check, "selection", return_value=(orbit, sel)):
+        steps, _ = check.plan([])
+    return [s for s in steps if s.group == "conn-server"]
+
+
+class ConnServerPlanTests(unittest.TestCase):
+    def test_only_rust_uses_the_planners_server_packages(self):
+        for packages, expected in [
+            ({"conn-mcp"}, "conn-mcp"),
+            ({"conn-server", "conn-mcp"}, "conn-mcp conn-server"),
+            (set(), "--workspace"),
+            ({"", "conn-mcp"}, "--workspace"),
+        ]:
+            with self.subTest(packages=packages):
+                rust, flows = conn_server_steps(packages)
+                self.assertEqual(rust.argv, ["tools/check.sh", "--group", "rust"])
+                self.assertEqual(rust.env["CONN_SERVER_PACKAGES"], expected)
+                self.assertEqual(rust.env["CARGO_INCREMENTAL"], "0")
+                self.assertEqual(flows.argv, ["tools/check.sh", "--group", "flows"])
+                self.assertNotIn("CONN_SERVER_PACKAGES", flows.env)
+
+
+class ConnTimingTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        script = self.root / "tools/check.sh"
+        script.parent.mkdir()
+        script.write_text("""#!/bin/sh
+set -eu
+echo "$CONN_CHECK_TIMINGS_FILE" > path
+echo "${CONN_SERVER_PACKAGES:-}" > packages
+if [ -f fixture ]; then cp fixture "$CONN_CHECK_TIMINGS_FILE"; fi
+exit "$STATUS"
+""")
+        script.chmod(0o755)
+
+    @staticmethod
+    def line(label, result="passed", seconds=0):
+        return json.dumps({"label": label, "result": result, "seconds": seconds}) + "\n"
+
+    def test_timing_label_round_trips_as_one_json_line(self):
+        # Run the serializer alone, without starting the canary or invoking rustc.
+        library = (ROOT / "conn/apps/server/tools/check-lib.sh").read_text()
+        serializer = re.search(r"^record_timing\(\) \{.*?^\}", library, re.M | re.S).group()
+        label = 'check "a\\b" café ' + "".join(map(chr, range(1, 32))) + "\x7f"
+        path = self.root / "timings.jsonl"
+        subprocess.run(["bash", "-eu", "-c", serializer + '\ntimings=$1\nrecord_timing "$2" passed 7',
+                        "bash", str(path), label], check=True)
+        line, = path.read_text().splitlines()
+        self.assertEqual(json.loads(line), {"label": label, "result": "passed", "seconds": 7})
+
+    def run_report(self, data, status=0, extra=(), *, step=None):
+        if data is not None:
+            (self.root / "fixture").write_text(data)
+        if step is None:
+            step = check.Step("conn-server", "tools/check.sh --group rust", str(self.root),
+                              ["tools/check.sh", "--group", "rust"])
+        step.cwd = str(self.root)
+        step.env["STATUS"] = str(status)
+        report = self.root / "report.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = check.run_steps([step, *extra], str(report), strict=True, task_check=True)
+        document = json.loads(report.read_text())
+        self.assertEqual(code, document["exit_code"])
+        self.assertFalse(Path((self.root / "path").read_text().strip()).exists())
+        return document
+
+    def test_scoped_rust_step_keeps_packages_when_collecting_timings(self):
+        rust, _ = conn_server_steps({"conn-mcp"})
+        document = self.run_report(self.line("cargo test", seconds=7) + self.line("canary"), step=rust)
+        self.assertEqual((self.root / "packages").read_text().strip(), "conn-mcp")
+        self.assertEqual([(s["step"], s["seconds"]) for s in document["steps"]], [("cargo test", 7), ("canary", 0)])
+
+    def test_report_expands_checks_in_order_and_keeps_skips(self):
+        document = self.run_report(self.line("cargo test", seconds=21) + self.line("cargo deny", "skipped")
+                                   + self.line("canary", seconds=1))
+        self.assertEqual(document["status"], "passed")
+        self.assertEqual(document["steps"], [
+            {"group": "conn-server", "step": name, "result": result, "failure": None, "seconds": seconds}
+            for name, result, seconds in [("cargo test", "passed", 21), ("cargo deny", "skipped", 0),
+                                          ("canary", "passed", 1)]])
+
+    def test_multiple_failed_checks_count_as_one_failed_command(self):
+        document = self.run_report(self.line("cargo clippy", "failed", 6) + self.line("cargo test", "failed", 9)
+                                   + self.line("canary"), status=1)
+        self.assertEqual((document["status"], document["failures"]), ("check_failure", {"check": 1, "setup": 0}))
+        self.assertEqual([(s["result"], s["failure"]) for s in document["steps"]],
+                         [("failed", "check"), ("failed", "check"), ("passed", None)])
+
+    def test_missing_malformed_incomplete_or_contradictory_timings_keep_outer_step(self):
+        end = self.line("canary")
+        for data, status in [(None, 0), ("", 1), (self.line("fmt"), 0), ("{bad json\n" + end, 0),
+                             ("{}\n" + end, 1), (self.line("test", seconds=True) + end, 0),
+                             (self.line("test", seconds=-1) + end, 0), (self.line("test", "ok") + end, 0),
+                             (self.line("test", "failed") + end, 0), (end, 1)]:
+            with self.subTest(data=data, status=status):
+                document = self.run_report(data, status)
+                self.assertEqual(document["exit_code"], status)
+                outer, = document["steps"]
+                self.assertEqual((outer["step"], outer["exit_code"]), ("tools/check.sh --group rust", status))
+                self.assertIn("seconds", outer)
+
+    def test_receipt_cap_does_not_hide_failures_from_totals_or_verdict(self):
+        lines = "".join(self.line(f"check {i}") for i in range(64))
+        missing = check.Step("other", "lint", ".", ["missing"], needs="missing")
+        document = self.run_report(lines + self.line("canary", "failed"), status=1, extra=[missing])
+        self.assertEqual([s["step"] for s in document["steps"]], [f"check {i}" for i in range(64)])
+        self.assertEqual(document["failures"], {"check": 1, "setup": 1})
+        self.assertEqual(document["exit_code"], 1)
 
 
 class TaskCheckTests(unittest.TestCase):

@@ -1,0 +1,786 @@
+//! Revisions of an interactive task after `task:finish`, against the wake tests' fake Host. An interactive task never
+//! has subtasks: `task:request-changes`, late annotation corrections, trusted GitHub feedback and red CI each run a
+//! round on the task itself, recorded in `task_feedback_fixups` with no subtask and completed by its approval, which
+//! publishes to the same pull request. While the task is still edited, none of them act. A late annotation batch held
+//! mid-Finish waits through a rejection and goes once the pull request opens. A Linux interactive task's end removes
+//! its copy, gives its annotator reservation back and ends its preview, unless unsaved work holds the end.
+
+use orbit_extension::task_pull_requests::TaskPullRequests as _;
+
+use super::*;
+use crate::annotation::{self, Arrival, Route, Stage};
+use crate::{correction, reservation};
+
+const NEW: &str = "1111111111111111111111111111111111111111";
+const NEWER: &str = "2222222222222222222222222222222222222222";
+const NOTE: &str = "PROOF-ANNOTATION-B: the header overlaps the logo.";
+
+/// The open pull request 7 on `head`, as GitHub answers it.
+async fn live(head: &str) {
+    let queue = laravel::container::resolve::<MergeQueue>().await.unwrap();
+    *queue.live.lock().unwrap() = Some(orbit_extension::task_merge::LivePullRequest {
+        number: 7,
+        head: commit(head),
+        head_branch: NAME.into(),
+        base: commit(BASE),
+        base_branch: "main".into(),
+        base_tip: commit(BASE),
+        open: true,
+        draft: false,
+        mergeable: Some(true),
+        queued: false,
+    });
+}
+
+async fn publication(task: i64, head: &str) {
+    tasks_store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (task_id) DO UPDATE SET pull_request = excluded.pull_request",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(
+        json!({"number": 7, "url": "https://github.com/acme/shop/pull/7", "commit": head})
+            .to_string(),
+    )
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    live(head).await;
+}
+
+fn finished(turns: u32) -> InteractiveWorkflow {
+    InteractiveWorkflow {
+        turns,
+        last_request: None,
+        last_run_id: None,
+        finished_commit: Some(commit(HEAD)),
+        recovered_request_id: None,
+    }
+}
+
+/// An interactive Linux task the user finished: its candidate `HEAD` was checked, approved and published on pull
+/// request 7, and it waits for review.
+async fn interactive_published() -> Row {
+    let group = interactive_started().await;
+    super::park_tests::approved(&group).await;
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.interactive = Some(finished(1));
+    workflow.review_approval_id = Some("approval-1".into());
+    store::save(group.id, &workflow).await.unwrap();
+    publication(group.id, HEAD).await;
+    tasks::find(group.id).await.unwrap()
+}
+
+fn review(verdict: &str, head: &str) -> Review {
+    let receipt = if verdict == "approved" {
+        json!({
+            "verdict": verdict,
+            "commit": head,
+            "blocking_findings": [],
+            "title": "Edit the page",
+            "body": "Describe what changed.",
+        })
+    } else {
+        json!({
+            "verdict": verdict,
+            "commit": head,
+            "blocking_findings": [{"category": "regression", "description": "The header still overlaps."}],
+        })
+    };
+    serde_json::from_value(receipt).unwrap()
+}
+
+/// The round's reviewer returns `verdict` on `head`, with its receipt, as an observed review turn applies it.
+async fn reviewed(task: i64, verdict: &str, head: &str) {
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let reviewer = store::agent_for(
+        task,
+        task,
+        Role::Reviewer,
+        Role::Reviewer.scope(workflow.orchestration),
+    )
+    .await
+    .unwrap();
+    let receipt = review(verdict, head);
+    let run = format!("run-{verdict}-{head}");
+    store::handoff(task, task, reviewer, &run, Receipt::Review(&receipt))
+        .await
+        .unwrap();
+    apply_review(task, &mut workflow, review(verdict, head))
+        .await
+        .unwrap();
+    store::save(task, &workflow).await.unwrap();
+}
+
+/// Settles every Operation the fake Host still runs.
+async fn settle(fake: &Fake) {
+    for _ in 0..400 {
+        let running: Vec<Uuid> = fake
+            .operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.job.is_some())
+            .map(|run| run.facts.id)
+            .collect();
+        if running.is_empty() {
+            return;
+        }
+        for id in running {
+            fake.settle(id).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Each `task_feedback_fixups` row of `task`: its source, whether it names a subtask, and whether it is completed.
+async fn fixups(task: i64) -> Vec<(String, bool, bool)> {
+    tasks_store::sql(
+        "SELECT source, subtask_id IS NOT NULL, completed_at IS NOT NULL FROM task_feedback_fixups
+         WHERE task_id = ?1 ORDER BY rowid",
+    )
+    .unwrap()
+    .bind(task)
+    .select()
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        (
+            row.try_get(0).unwrap(),
+            row.try_get(1).unwrap(),
+            row.try_get(2).unwrap(),
+        )
+    })
+    .collect()
+}
+
+/// Each correction round of `task`: its candidate and whether its approval was recorded.
+async fn corrections(task: i64) -> Vec<(Option<String>, bool)> {
+    tasks_store::sql(
+        "SELECT candidate_commit, approved_at IS NOT NULL FROM task_corrections WHERE task_id = ?1 ORDER BY round",
+    )
+    .unwrap()
+    .bind(task)
+    .select()
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()))
+    .collect()
+}
+
+async fn no_subtasks(task: i64) {
+    assert!(tasks_store::subtasks(task).await.unwrap().is_empty());
+}
+
+fn turns(fake: &Fake) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|call| **call == "task_turn")
+        .count()
+}
+
+/// The round runs on the task itself after `base`, for `source`, still delivered as a finished interactive task.
+async fn top_level_round(task: i64, source: &str, base: &str) -> Workflow {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(workflow.work, task);
+    assert_eq!(workflow.feedback_source.as_deref(), Some(source));
+    assert_eq!(workflow.feedback_base, Some(commit(base)));
+    assert_eq!(
+        workflow
+            .interactive
+            .as_ref()
+            .and_then(|state| state.finished_commit.clone()),
+        Some(commit(HEAD))
+    );
+    assert!(matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent {
+            candidate: None,
+            ..
+        })
+    ));
+    workflow
+}
+
+/// Publishes the approval as automatic scheduling does and waits until pull request 7 carries `head`.
+async fn republished(fake: &Arc<Fake>, task: i64, head: &str) {
+    live(head).await;
+    publish::schedule(fake.host(), task);
+    for _ in 0..400 {
+        if publish::pull_request(task)
+            .await
+            .unwrap()
+            .is_some_and(|pull| pull.commit == commit(head))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let pull = publish::pull_request(task).await.unwrap().unwrap();
+    assert_eq!((pull.number, pull.commit), (7, commit(head)));
+}
+
+fn request(head: &str, feedback: &str) -> correction::Input {
+    correction::Input {
+        head_sha: commit(head),
+        feedback: feedback.into(),
+        request_id: Uuid::new_v4(),
+    }
+}
+
+#[laravel::test(app = app)]
+async fn interactive_request_changes_is_refused_while_the_task_is_edited(_app: Application) {
+    let group = interactive_idle().await;
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    let fake = fake("awake").await;
+    let refused = correction::request(fake.host(), group.id, request(HEAD, "Make it blue."))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.not_correctable");
+    no_subtasks(group.id).await;
+    assert_eq!(fixups(group.id).await, Vec::<(String, bool, bool)>::new());
+    assert_eq!(
+        corrections(group.id).await,
+        Vec::<(Option<String>, bool)>::new()
+    );
+    assert!(matches!(
+        store::workflow(group.id).await.unwrap().unwrap().step,
+        Step::InteractiveIdle { .. }
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn interactive_request_changes_on_the_open_pull_request_runs_on_the_task_and_republishes_it(
+    _app: Application,
+) {
+    let group = interactive_published().await;
+    let fake = fake("awake").await;
+    correction::request(
+        fake.host(),
+        group.id,
+        request(HEAD, "Make the button blue."),
+    )
+    .await
+    .unwrap();
+    settle(&fake).await;
+
+    // No subtask: the round's implementer turn went on the task itself, with the requested change.
+    no_subtasks(group.id).await;
+    let workflow = top_level_round(group.id, "correction:1", HEAD).await;
+    assert!(turn_accepted(&workflow), "{:?}", workflow.step);
+    assert_eq!(turns(&fake), 1);
+    let prompt = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(prompt.contains("Make the button blue."), "{prompt}");
+    assert!(prompt.contains(HEAD), "{prompt}");
+    assert_eq!(
+        fixups(group.id).await,
+        [("correction:1".to_owned(), false, false)]
+    );
+    assert!(feedback::pending(group.id).await.unwrap());
+    // While the round runs, another request is refused.
+    let refused = correction::request(fake.host(), group.id, request(HEAD, "Again."))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.not_correctable");
+
+    // A rejection keeps the round on the task itself, the requested change still in view.
+    reviewed(group.id, "changes_requested", NEW).await;
+    no_subtasks(group.id).await;
+    top_level_round(group.id, "correction:1", HEAD).await;
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(prompt),
+            ..
+        },
+        ..
+    }) = &store::workflow(group.id).await.unwrap().unwrap().step
+    else {
+        panic!("expected the implementer's next turn")
+    };
+    assert!(prompt.contains("Make the button blue."), "{prompt}");
+
+    // The approval completes the fix-up and records the correction's candidate and approval.
+    reviewed(group.id, "approved", NEWER).await;
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(matches!(&workflow.step, Step::Approved(head) if *head == commit(NEWER)));
+    assert_eq!(workflow.feedback_source, None);
+    assert_eq!(
+        fixups(group.id).await,
+        [("correction:1".to_owned(), false, true)]
+    );
+    assert!(!feedback::pending(group.id).await.unwrap());
+    assert_eq!(
+        corrections(group.id).await,
+        [(Some(NEWER.to_owned()), true)]
+    );
+    let approval: Option<String> = tasks_store::sql(
+        "SELECT approval_id FROM task_corrections WHERE task_id = ?1 AND round = 1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .scalar()
+    .await
+    .unwrap();
+    assert_eq!(approval, workflow.review_approval_id);
+    assert_eq!(
+        tasks::status_of(&tasks::find(group.id).await.unwrap()).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+
+    // The approval goes to the same pull request: the branch is pushed forward and pull request 7 carries it.
+    let before = fake.calls().len();
+    republished(&fake, group.id, NEWER).await;
+    let calls = fake.calls()[before..].to_vec();
+    assert!(calls.contains(&"push_task_branch"), "{calls:?}");
+    assert!(calls.contains(&"ready_task_pull_request"), "{calls:?}");
+    no_subtasks(group.id).await;
+}
+
+#[laravel::test(app = app)]
+async fn interactive_annotator_batch_on_the_open_pull_request_is_a_correction_without_subtasks(
+    _app: Application,
+) {
+    let group = interactive_published().await;
+    let fake = fake("awake").await;
+    let first = annotation::arrive(&fake.host(), 1, "batch-a", "Fix the footer.", || async {
+        Ok(group.id)
+    })
+    .await
+    .unwrap();
+    assert_eq!(first.route, Route::Created);
+
+    let late = annotation::arrive(&fake.host(), 1, "batch-b", NOTE, || async { Ok(0) })
+        .await
+        .unwrap();
+    assert_eq!(
+        (late.route, late.stage),
+        (Route::Correction, Some(Stage::PullRequestOpen))
+    );
+    settle(&fake).await;
+    no_subtasks(group.id).await;
+    assert_eq!(
+        fixups(group.id).await,
+        [("correction:1".to_owned(), false, false)]
+    );
+    let workflow = top_level_round(group.id, "correction:1", HEAD).await;
+    assert!(turn_accepted(&workflow), "{:?}", workflow.step);
+    let prompt = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(prompt.contains(NOTE), "{prompt}");
+
+    reviewed(group.id, "approved", NEW).await;
+    assert_eq!(
+        fixups(group.id).await,
+        [("correction:1".to_owned(), false, true)]
+    );
+    assert_eq!(corrections(group.id).await, [(Some(NEW.to_owned()), true)]);
+    republished(&fake, group.id, NEW).await;
+    no_subtasks(group.id).await;
+}
+
+fn red_ci(head: &str) -> GitHubFeedback {
+    GitHubFeedback {
+        repository: "acme/shop".into(),
+        source: FeedbackSource::Checks(commit(head)),
+        reviewer: 0,
+        url: "https://github.com/acme/shop/actions/runs/1".into(),
+        body: "test failed".into(),
+        location: None,
+        commit: Some(commit(head)),
+    }
+}
+
+fn review_comment(id: u64) -> GitHubFeedback {
+    GitHubFeedback {
+        source: FeedbackSource::Review(id),
+        url: format!("https://github.com/acme/shop/pull/7#review-{id}"),
+        body: format!("Handle case {id}."),
+        ..feedback()
+    }
+}
+
+#[laravel::test(app = app)]
+async fn interactive_github_feedback_and_red_ci_run_on_the_task_without_subtasks(
+    _app: Application,
+) {
+    let group = interactive_published().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+
+    // Trusted review feedback runs a round on the task itself.
+    assert_eq!(
+        record_feedback(group.id, review_comment(5)).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    dispatch_feedback(&*host, group.id).await.unwrap();
+    no_subtasks(group.id).await;
+    assert!(turn_accepted(
+        &top_level_round(group.id, "review:5", HEAD).await
+    ));
+    // The same source again waits for its round; another waits behind it, with no subtask either.
+    assert_eq!(
+        record_feedback(group.id, review_comment(5)).await.unwrap(),
+        FeedbackAdmission::Pending
+    );
+    assert_eq!(
+        record_feedback(group.id, review_comment(6)).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    no_subtasks(group.id).await;
+    top_level_round(group.id, "review:5", HEAD).await;
+
+    // The approval completes review:5 and starts review:6 after the approved head.
+    reviewed(group.id, "approved", NEW).await;
+    no_subtasks(group.id).await;
+    let workflow = top_level_round(group.id, "review:6", NEW).await;
+    assert!(turn_pending(&workflow));
+    dispatch_feedback(&*host, group.id).await.unwrap();
+    let prompt = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(prompt.contains("Handle case 6."), "{prompt}");
+    reviewed(group.id, "approved", NEWER).await;
+    assert_eq!(
+        fixups(group.id).await,
+        [
+            ("review:5".to_owned(), false, true),
+            ("review:6".to_owned(), false, true)
+        ]
+    );
+    assert!(!feedback::pending(group.id).await.unwrap());
+    // A completed source is ignored.
+    assert_eq!(
+        record_feedback(group.id, review_comment(5)).await.unwrap(),
+        FeedbackAdmission::Ignored
+    );
+    republished(&fake, group.id, NEWER).await;
+
+    // Red CI runs rounds on the task itself up to the limit, then flags check_failed.
+    let heads = [
+        NEWER,
+        "3333333333333333333333333333333333333333",
+        "4444444444444444444444444444444444444444",
+        "5555555555555555555555555555555555555555",
+    ];
+    for pair in heads.windows(2) {
+        assert_eq!(
+            record_feedback(group.id, red_ci(pair[0])).await.unwrap(),
+            FeedbackAdmission::Recorded
+        );
+        // Red CI acts only while the task waits on its pull request, never on a running round.
+        assert_eq!(
+            record_feedback(group.id, red_ci(pair[0])).await.unwrap(),
+            FeedbackAdmission::Ignored
+        );
+        dispatch_feedback(&*host, group.id).await.unwrap();
+        let source = FeedbackSource::Checks(commit(pair[0])).key();
+        top_level_round(group.id, &source, pair[0]).await;
+        reviewed(group.id, "approved", pair[1]).await;
+        republished(&fake, group.id, pair[1]).await;
+        // The same red CI again, once its round is done, is ignored.
+        assert_eq!(
+            record_feedback(group.id, red_ci(pair[0])).await.unwrap(),
+            FeedbackAdmission::Ignored
+        );
+    }
+    no_subtasks(group.id).await;
+    assert_eq!(feedback::red_rounds(group.id).await.unwrap(), 3);
+    assert_eq!(
+        record_feedback(group.id, red_ci(heads[3])).await.unwrap(),
+        FeedbackAdmission::Ignored
+    );
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::CheckFailed)
+    );
+    assert_eq!(feedback::red_rounds(group.id).await.unwrap(), 3);
+    no_subtasks(group.id).await;
+}
+
+#[laravel::test(app = app)]
+async fn interactive_github_feedback_and_red_ci_are_ignored_while_the_task_is_edited(
+    _app: Application,
+) {
+    let group = interactive_idle().await;
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    let before = serde_json::to_string(&store::workflow(group.id).await.unwrap().unwrap()).unwrap();
+    for input in [review_comment(5), red_ci(HEAD)] {
+        assert!(!admits_feedback(group.id, &input).await.unwrap());
+        assert_eq!(
+            record_feedback(group.id, input).await.unwrap(),
+            FeedbackAdmission::Ignored
+        );
+    }
+    no_subtasks(group.id).await;
+    assert_eq!(fixups(group.id).await, Vec::<(String, bool, bool)>::new());
+    assert_eq!(
+        serde_json::to_string(&store::workflow(group.id).await.unwrap().unwrap()).unwrap(),
+        before
+    );
+}
+
+#[laravel::test(app = app)]
+async fn interactive_annotator_batch_held_mid_finish_waits_through_a_rejection_then_corrects_the_pull_request(
+    _app: Application,
+) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    annotation::arrive(&fake.host(), 1, "batch-a", "Fix the footer.", || async {
+        Ok(group.id)
+    })
+    .await
+    .unwrap();
+    // task:finish froze candidate HEAD, which its reviewer now reviews.
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    workflow.interactive = Some(finished(1));
+    store::save(group.id, &workflow).await.unwrap();
+    let frozen = serde_json::to_string(&workflow).unwrap();
+
+    let late = annotation::arrive(&fake.host(), 1, "batch-b", NOTE, || async { Ok(0) })
+        .await
+        .unwrap();
+    assert_eq!(
+        late,
+        Arrival {
+            task: group.id,
+            route: Route::Held,
+            stage: Some(Stage::Finishing),
+            replayed: false,
+            carried: Vec::new(),
+        }
+    );
+    crate::retries::scheduled().await.unwrap();
+    assert_eq!(annotation::held(group.id).await.unwrap(), ["batch-b"]);
+    assert_eq!(
+        serde_json::to_string(&store::workflow(group.id).await.unwrap().unwrap()).unwrap(),
+        frozen
+    );
+    assert_eq!(turns(&fake), 0);
+
+    // The review rejects the candidate: the implementer's next turn is part of Finish, so the batch stays held.
+    reviewed(group.id, "changes_requested", HEAD).await;
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(turn_pending(&workflow));
+    assert_eq!(
+        workflow
+            .interactive
+            .as_ref()
+            .and_then(|state| state.finished_commit.clone()),
+        Some(commit(HEAD))
+    );
+    assert_eq!(
+        annotation::stage(&tasks::find(group.id).await.unwrap())
+            .await
+            .unwrap(),
+        Stage::Finishing
+    );
+    assert_eq!(annotation::drain(&fake.host(), group.id).await.unwrap(), 0);
+    assert_eq!(annotation::held(group.id).await.unwrap(), ["batch-b"]);
+    assert_eq!(
+        corrections(group.id).await,
+        Vec::<(Option<String>, bool)>::new()
+    );
+
+    // The repaired candidate is approved and published: the batch goes as a correction round on the open pull request.
+    reviewed(group.id, "approved", NEW).await;
+    assert_eq!(
+        corrections(group.id).await,
+        Vec::<(Option<String>, bool)>::new()
+    );
+    republished(&fake, group.id, NEW).await;
+    crate::retries::scheduled().await.unwrap();
+    settle(&fake).await;
+    assert_eq!(
+        annotation::held(group.id).await.unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(corrections(group.id).await, [(None, false)]);
+    no_subtasks(group.id).await;
+    let workflow = top_level_round(group.id, "correction:1", NEW).await;
+    assert!(turn_accepted(&workflow), "{:?}", workflow.step);
+    let prompt = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(prompt.contains(NOTE), "{prompt}");
+}
+
+// ---- a Linux interactive task's end and its preview ----
+
+/// `task` owns the Project's annotator reservation.
+async fn reserve(task: i64) {
+    tasks_store::sql(
+        "INSERT INTO task_project_reservations (project_id, kind, task_id, batch_id, acquired_at)
+         VALUES (1, 'annotator', ?1, 'batch-a', ?2)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+async fn owner() -> Option<i64> {
+    reservation::owner(1, reservation::Kind::Annotator)
+        .await
+        .unwrap()
+        .map(|owner| owner.task)
+}
+
+fn destroys(fake: &Fake) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|call| **call == "instance_destroy")
+        .count()
+}
+
+/// The task's Linux copy serves its private preview: its domain and a live private Route to it.
+fn serve_preview(fake: &Fake) -> String {
+    let domain = format!("{NAME}.{PREVIEW_SUFFIX}");
+    let served = domain.clone();
+    *fake.instance_override.lock().unwrap() = Some(Box::new(move |facts: &mut InstanceFacts| {
+        facts.domain = Some(served.clone());
+    }));
+    *fake.preview_route.lock().unwrap() = Some(RouteFacts {
+        id: 3,
+        domain: domain.clone(),
+        node: "dev".into(),
+        upstream: None,
+        publication: "private".into(),
+        instance_id: Some(INSTANCE),
+        restricted_proxy: None,
+        status: "active".into(),
+    });
+    format!("https://{domain}")
+}
+
+/// A Linux interactive task: its copy has no macOS host and serves its preview, and it owns the annotator reservation.
+async fn linux_interactive(fake: &Fake, group: &Row) -> tasks_store::TaskInstance {
+    let binding = tasks_store::task_instance(group.id).await.unwrap().unwrap();
+    assert!(binding.host.is_none());
+    assert!(group.mode.is_interactive());
+    let url = serve_preview(fake);
+    reserve(group.id).await;
+    let preview = lifecycle::preview(fake, group, &binding)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((preview.url, preview.node), (url, "dev".to_owned()));
+    binding
+}
+
+async fn ended_preview(fake: &Fake, task: i64, binding: &tasks_store::TaskInstance) {
+    let task = tasks::find(task).await.unwrap();
+    assert!(task.ended_at.is_some());
+    assert!(
+        lifecycle::preview(fake, &task, binding)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[laravel::test(app = app)]
+async fn interactive_linux_cancel_removes_the_copy_releases_the_annotator_and_ends_the_preview(
+    _app: Application,
+) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    let binding = linux_interactive(&fake, &group).await;
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        crate::teardown::Check::Work,
+    )
+    .await
+    .unwrap();
+    assert_eq!(destroys(&fake), 1);
+    assert_eq!(owner().await, None);
+    ended_preview(&fake, group.id, &binding).await;
+}
+
+#[laravel::test(app = app)]
+async fn interactive_linux_merge_removes_the_copy_releases_the_annotator_and_ends_the_preview(
+    _app: Application,
+) {
+    let group = interactive_published().await;
+    let fake = fake("awake").await;
+    let binding = linux_interactive(&fake, &group).await;
+    crate::merged::PullRequests
+        .merged(
+            group.project_id,
+            7,
+            Some("main".into()),
+            Some(commit(HEAD)),
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner().await, None);
+    for _ in 0..600 {
+        if tasks::find(group.id).await.unwrap().ended_at.is_some() {
+            break;
+        }
+        settle(&fake).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(destroys(&fake), 1);
+    ended_preview(&fake, group.id, &binding).await;
+}
+
+#[laravel::test(app = app)]
+async fn interactive_linux_end_held_for_unsaved_work_keeps_the_copy_and_the_preview(
+    _app: Application,
+) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    let binding = linux_interactive(&fake, &group).await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+        "dirty",
+        &[checkout_row(
+            orbit_proto::INSTANCE_WORKSPACE,
+            &["src/lib.rs"],
+            0,
+            0,
+        )],
+    )));
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        crate::teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, crate::teardown::HELD);
+    assert_eq!(destroys(&fake), 0);
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(owner().await, Some(group.id));
+    let task = tasks::find(group.id).await.unwrap();
+    assert!(task.ended_at.is_none());
+    assert!(
+        lifecycle::preview(&*fake.host(), &task, &binding)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

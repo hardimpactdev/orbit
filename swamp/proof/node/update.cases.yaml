@@ -8,6 +8,15 @@ target: app-dev
 sources: [gateway]
 baseline: [operations]
 parallel: 1
+batches:
+  node-update-cluster-lan:
+    summary: Clean clone where `app-prod` holds the `app-prod` role and serves a private marker Route through `app-dev` as Cluster Router.
+    budget_seconds: 1500
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-prod: [app-prod]
 
 cases:
   - id: unchanged-value-reports-skipped-without-operation
@@ -145,3 +154,134 @@ cases:
             json: [{path: data.dns_server_override, equals: null}]
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: member-lan-address-changes-while-the-router-cluster-stays-active
+    batch: node-update-cluster-lan
+    exclusive: true
+    covers: [cluster-lan, lan-address, refused]
+    timeout: 1200
+    summary: >-
+      A Route owner of an active Router Cluster sets and clears its lan_ip (its clone host address) without deactivating the Cluster.
+      Each change converges the Router before the reply, and the private marker stays reachable through the Router.
+      The Router's own address, and a Caddy port change sent with a lan_ip, are refused with
+      cluster.router_change_required; the agent-managed Linux member's wireguard_ip stays refused with
+      node.wireguard_ip_managed.
+    setup:
+      - clone_vpn_enroll: {}
+      - api:
+          method: PATCH
+          path: vpn
+          body: {address: 10.232.2.12/24}
+          expect: {status: 200}
+      - api:
+          method: POST
+          path: vpn/converge
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: GET
+          path: nodes/app-dev
+          save: {data.wireguard_ip: router_wg}
+          expect: {status: 200}
+      - api:
+          method: GET
+          path: nodes/app-prod
+          save: {data.host: prod_host}
+          expect: {status: 200}
+      - http_stub:
+          as: marker
+          on: app-prod
+          routes:
+            "GET /": {status: 200, body: cluster-lan-marker}
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-cluster-lan}
+          save: {data.id: cluster}
+          expect: {status: 201}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-prod'
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-dev'
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/router/app-dev'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: routes
+          body:
+            domain: lan-marker.orbit
+            publication: private
+            node: app-prod
+            upstream: 'http://127.0.0.1:${marker.port}'
+          operation_seconds: 180
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: 'clusters/${cluster}/activate'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-prod
+          cmd: install -m 0644 /var/lib/orbit/caddy/orbit-ca/root.crt /tmp/proof-lan-ca.crt
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev
+          body: {lan_ip: '10.232.2.21'}
+          expect: {status: 409, code: cluster.router_change_required, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: '10.232.2.23', settings: {caddy_https_port: 8443}}
+          expect: {status: 409, code: cluster.router_change_required, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {wireguard_ip: '10.232.2.24'}
+          expect: {status: 409, code: node.wireguard_ip_managed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: '${prod_host}'}
+          expect:
+            status: 200
+            json:
+              - {path: data.lan_ip, equals: '${prod_host}'}
+              - {path: meta.cluster_refresh.router, equals: app-dev}
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            curl --fail --silent --show-error --noproxy '*' --max-time 20
+            --cacert /tmp/proof-lan-ca.crt
+            --resolve lan-marker.orbit:443:${router_wg} https://lan-marker.orbit/
+          contains: [cluster-lan-marker]
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: null}
+          expect:
+            status: 200
+            json:
+              - {path: data.lan_ip, is_null: true}
+              - {path: meta.cluster_refresh.router, equals: app-dev}
+    expect:
+      - api:
+          method: GET
+          path: 'clusters/${cluster}'
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.state, equals: active}
+              - {path: data.router_status, equals: active}
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            curl --fail --silent --show-error --noproxy '*' --max-time 20
+            --cacert /tmp/proof-lan-ca.crt
+            --resolve lan-marker.orbit:443:${router_wg} https://lan-marker.orbit/
+          contains: [cluster-lan-marker]

@@ -132,7 +132,7 @@ async fn endpoint(
     port: u16,
     bindings: &[docker::Binding],
 ) -> ApiResult<Ipv4Addr> {
-    let protected = db::firewall::protected(service, state.firewall_ports).await?;
+    let protected = db::firewall::protected(state, service).await?;
     if [22, 80, 443, 2375, 2376].contains(&port)
         || crate::firewall::guard(&protected, &port.to_string()).is_some()
     {

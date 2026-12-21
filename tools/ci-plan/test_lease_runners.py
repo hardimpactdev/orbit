@@ -13,7 +13,8 @@ import lease_runners as lr
 class _StubServer:
     def __init__(self, handler_cls):
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        # shutdown() waits for the next poll, which defaults to half a second per stub.
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
         host, port = self.httpd.server_address
         self.base_url = f"http://{host}:{port}"

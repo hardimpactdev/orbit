@@ -3,25 +3,45 @@
 //! Reference implementation: `.refs/threadbear/desktop/web/` (`cef-rs` + `dlopen` loader +
 //! CEF offscreen rendering).
 //!
-//! CEF is always compiled in. It is downloaded on first use at runtime (see
-//! [`WebRuntime::ensure_installed`]), never during the build. On non-macOS targets the full
-//! public API remains available and returns [`WebRuntimeState::NotInstalled`] /
-//! [`WebError::Unsupported`].
+//! The embedded runtime is the `cef` feature (on by default until Commander moves to the CEF
+//! host): [`WebRuntime`], [`BrowserView`], [`PageControl`], the CEF download and unpacking, and the
+//! AppKit shims. CEF is downloaded on first use at runtime (see [`WebRuntime::ensure_installed`]),
+//! never during the build. On non-macOS targets the runtime's public API remains available and
+//! returns [`WebRuntimeState::NotInstalled`] / [`WebError::Unsupported`].
+//!
+//! Without `cef` the crate links no Chromium: it keeps the persistent CEF host's IPC ([`ipc`]),
+//! its client proxy ([`proxy`]) and launcher (`host_client::HostSession`), the shared wire and
+//! policy helpers, the pinned archive digest ([`PINNED_CEF_ARCHIVE_SHA256`]), and the official
+//! build's path, identity and signature checks (`verify_official_cef_host`, `AppChannel`).
 
+#[cfg(feature = "cef")]
 mod archive;
 mod cdp;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 mod context_menu;
+pub mod devtools;
+#[cfg(feature = "cef")]
 mod download;
 mod frame;
 #[cfg(target_os = "macos")]
+pub mod host_client;
+pub mod host_page;
+#[cfg(target_os = "macos")]
 pub mod ipc;
 mod load_error;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cef"))]
 mod mac;
 mod menu;
+#[cfg(feature = "cef")]
+pub mod native_windows;
 #[cfg(any(target_os = "macos", test))]
 mod official;
+#[cfg(target_os = "macos")]
+pub use official::{
+    AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_CEF_HOST_BUNDLE_ID, OFFICIAL_HOST_BIN_NAME,
+    OFFICIAL_HOST_SIGNING_ID, OfficialCefHost, RuntimeIdentity, current_runtime_identity,
+    verify_official_cef_host,
+};
 mod popup;
 mod profile;
 #[cfg(any(target_os = "macos", test))]
@@ -31,9 +51,11 @@ pub mod proxy;
 mod request_policy;
 mod trace;
 mod wheel;
+mod wire;
 
 pub use cdp::{
     CdpEventListener, CdpHandle, CdpReply, DialogChangeListener, FileChooserInfo, JsDialogInfo,
+    RawCdpEventListener, RawCdpReply,
 };
 pub use frame::{DEFAULT_FRAME_RATE, MAX_FRAME_RATE, frame_rate_for_refresh_interval};
 pub use load_error::{
@@ -50,12 +72,29 @@ pub use menu::{
     Answer as MenuAnswer, ContextMenuEvent, ContextMenuReply, ContextMenuRequest, MenuEntry,
 };
 
+#[cfg(feature = "cef")]
 use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
 
 /// Pinned CEF build version supported by this crate.
 pub const CEF_VERSION: &str = "156.0.26+g8ea0c73+chromium-156.0.8078.88";
+
+/// SHA-256 of the pinned minimal CEF archive for macOS arm64.
+pub const CEF_ARCHIVE_SHA256_MACOSARM64: &str =
+    "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
+/// SHA-256 of the pinned minimal CEF archive for macOS x86-64.
+pub const CEF_ARCHIVE_SHA256_MACOSX64: &str =
+    "28b343526664cacb8d855891ce112c62437684b4d9cbdc55fb5a6d7e5eac18fb";
+
+/// SHA-256 of the pinned CEF archive this build runs (arm64 or x86-64), the digest development
+/// Commanders and hosts exchange in their `HELLO`. It needs no CEF: a host launcher built
+/// without the `cef` feature uses it as is.
+pub const PINNED_CEF_ARCHIVE_SHA256: &str = if cfg!(target_arch = "x86_64") {
+    CEF_ARCHIVE_SHA256_MACOSX64
+} else {
+    CEF_ARCHIVE_SHA256_MACOSARM64
+};
 
 /// Lifecycle state of the on-demand CEF runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +241,7 @@ pub struct StartOptions {
     pub profile_dir: Option<PathBuf>,
 }
 
+#[cfg(feature = "cef")]
 /// Verified outcome of [`register_early_malloc_zone`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EarlyZoneStatus {
@@ -222,6 +262,7 @@ pub enum EarlyZoneStatus {
     NotApplicable,
 }
 
+#[cfg(feature = "cef")]
 impl EarlyZoneStatus {
     /// Returns `true` when `DelegatingDefaultZoneForPartitionAlloc` was verified specifically at
     /// `malloc_zones[0]`, making background `dlopen` of CEF safe.
@@ -231,6 +272,7 @@ impl EarlyZoneStatus {
     }
 }
 
+#[cfg(feature = "cef")]
 impl fmt::Display for EarlyZoneStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -250,6 +292,7 @@ impl fmt::Display for EarlyZoneStatus {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Registers Chromium's early delegating malloc zone (`DelegatingDefaultZoneForPartitionAlloc`)
 /// at `malloc_zones[0]` on macOS (returns [`EarlyZoneStatus::NotApplicable`] on other platforms).
 ///
@@ -275,6 +318,7 @@ pub fn register_early_malloc_zone() -> EarlyZoneStatus {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Returns the atomically recorded outcome of [`register_early_malloc_zone`], or `None` if it has
 /// not been called yet in this process.
 #[must_use]
@@ -289,6 +333,7 @@ pub fn early_malloc_zone_status() -> Option<EarlyZoneStatus> {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Intercepts CEF helper subprocess invocations (`--type=...`).
 ///
 /// Must be called at the top of `main()` of any binary that hosts `conn-web`, right after
@@ -313,6 +358,7 @@ pub fn maybe_run_subprocess() -> Option<i32> {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Entry point for the standalone `conn-cef-helper` / `conn-cef-renderer` helper binary.
 ///
 /// Must be called from `main()` right after [`register_early_malloc_zone`]. Verifies the
@@ -331,12 +377,15 @@ pub fn run_standalone_helper() -> i32 {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Process-wide handle to the on-demand CEF runtime.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WebRuntime;
 
+#[cfg(feature = "cef")]
 static GLOBAL_RUNTIME: WebRuntime = WebRuntime;
 
+#[cfg(feature = "cef")]
 impl WebRuntime {
     /// Returns the process-wide [`WebRuntime`] singleton.
     #[must_use]
@@ -687,6 +736,42 @@ impl WebRuntime {
         }
     }
 
+    /// Starts CEF for the persistent CEF host: like [`WebRuntime::start_with_options`], but
+    /// `cef_initialize` runs before this returns, in a process that runs no AppKit run loop, with
+    /// an external message pump the caller drives with [`WebRuntime::pump`] on the main thread.
+    /// The runtime reaches [`WebRuntimeState::Running`] during a later pump.
+    ///
+    /// # Errors
+    ///
+    /// As [`WebRuntime::start_with_options`].
+    pub fn start_pumped(&self, options: StartOptions) -> Result<(), WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            mac::host::start_pumped(options)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = options;
+            Err(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))
+        }
+    }
+
+    /// Runs one pass of Chromium's message loop after [`WebRuntime::start_pumped`]. Main thread
+    /// only; does nothing before the start or after [`WebRuntime::shutdown_pumped`].
+    pub fn pump(&self) {
+        #[cfg(target_os = "macos")]
+        mac::host::pump();
+    }
+
+    /// Shuts down CEF started with [`WebRuntime::start_pumped`]. Close every view and pump until
+    /// they are gone first. CEF cannot start again in this process.
+    pub fn shutdown_pumped(&self) {
+        #[cfg(target_os = "macos")]
+        mac::host::shutdown_pumped();
+    }
+
     /// Releases the panel profiles' request contexts and asks Chromium's nested message loop to
     /// exit, if running.
     pub fn quit(&self) {
@@ -708,6 +793,7 @@ pub struct ToolbarResponse {
     pub summary: Option<String>,
 }
 
+#[cfg(feature = "cef")]
 /// A cloneable, thread-safe handle on one view's automation channel: its in-process DevTools
 /// Protocol connection, and the JavaScript dialogs and file pickers held for an agent.
 ///
@@ -718,12 +804,14 @@ pub struct PageControl {
     inner: mac::view::MacPageControl,
 }
 
+#[cfg(feature = "cef")]
 impl fmt::Debug for PageControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PageControl").finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "cef")]
 impl PageControl {
     /// The view's CDP channel.
     #[must_use]
@@ -831,6 +919,7 @@ pub enum HiddenMode {
     KeepRunning,
 }
 
+#[cfg(feature = "cef")]
 /// Handle to an offscreen-rendered embedded Chromium view.
 #[derive(Debug)]
 pub struct BrowserView {
@@ -840,6 +929,7 @@ pub struct BrowserView {
     _private: (),
 }
 
+#[cfg(feature = "cef")]
 impl BrowserView {
     /// Creates a new offscreen-rendered Chromium view sized to `bounds` at `scale`, with its page
     /// in `profile`.
@@ -889,6 +979,135 @@ impl BrowserView {
             Err(WebError::Unsupported(
                 "enable the `cef` feature on macOS to create a BrowserView",
             ))
+        }
+    }
+
+    /// A page of the persistent CEF host ([`host_page`]): [`Self::create_with_policy`], plus the
+    /// renderer binding of `host_page`. Its renderer claims document-start scripts from the arm
+    /// file at `arm` (absolute), and its renderer messages, renderer crash and console messages
+    /// reach `signals` on CEF's UI thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
+    pub fn create_hosted(
+        bounds: Rect,
+        scale: f32,
+        url: &str,
+        profile: &BrowserProfile,
+        policy: Option<std::sync::Arc<dyn RequestPolicy>>,
+        arm: &std::path::Path,
+        signals: host_page::HostSignalSink,
+    ) -> Result<Self, WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            let inner = mac::view::MacBrowserView::create_hosted(
+                bounds, scale, url, profile, policy, arm, signals,
+            )?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (bounds, scale, url, profile, policy, arm, signals);
+            Err(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))
+        }
+    }
+
+    /// A host page's DevTools companion ([`devtools`]): an offscreen view on the bundled DevTools
+    /// frontend, linked to `inspected`'s in-process DevTools session by the returned bridge. It
+    /// never opens a native window or a debugging port. Its dialogs, pickers, menus and console
+    /// reach `signals` like a host page's. Call on the main (CEF UI) thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`], or [`WebError::NotRunning`] when `inspected` is closed.
+    pub fn create_devtools_frontend(
+        bounds: Rect,
+        scale: f32,
+        profile: &BrowserProfile,
+        inspected: &Self,
+        signals: host_page::HostSignalSink,
+    ) -> Result<(Self, devtools::DevToolsBridge), WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            let (inner, bridge) = mac::view::MacBrowserView::create_devtools_frontend(
+                bounds,
+                scale,
+                profile,
+                &inspected.inner,
+                signals,
+            )?;
+            Ok((Self { inner }, bridge))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (bounds, scale, profile, inspected, signals);
+            Err(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))
+        }
+    }
+
+    /// Answers a host page's right-click menu ([`host_page::HostSignal::ContextMenu`]) exactly
+    /// once: `Some(command)` runs it, `None` cancels. Returns `false`, doing nothing, when `id`
+    /// is unknown, already answered, or dismissed by CEF.
+    pub fn answer_host_menu(&self, id: u64, command: Option<i32>) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.answer_host_menu(id, command)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (id, command);
+            false
+        }
+    }
+
+    /// Sends a host page's renderer one [`host_page::BrowserMessage`] through the current main
+    /// frame. Call on the main (CEF UI) thread. Returns `false` when it could not be sent.
+    #[must_use]
+    pub fn send_host_message(&self, message: &host_page::BrowserMessage) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.send_host_message(message)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = message;
+            false
+        }
+    }
+
+    /// Answers a host page's dialog ([`host_page::HostSignal::Dialog`]) exactly once. Returns
+    /// `false`, doing nothing, when `id` is unknown, already answered, or dismissed by CEF
+    /// ([`host_page::HostSignal::DialogsReset`]).
+    pub fn answer_host_dialog(&self, id: u64, accept: bool, text: Option<&str>) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.answer_host_dialog(id, accept, text)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (id, accept, text);
+            false
+        }
+    }
+
+    /// Answers a host page's picker or download ([`host_page::HostSignal::Picker`]) exactly
+    /// once; empty `paths` cancels it. A download continues to `paths[0]` with no Save panel; a
+    /// cancelled one is dropped without writing anything. Returns `false`, doing nothing, when
+    /// `id` is unknown or already answered.
+    pub fn answer_host_picker(&self, id: u64, paths: &[String]) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.answer_host_picker(id, paths)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (id, paths);
+            false
         }
     }
 
@@ -1245,12 +1464,37 @@ impl BrowserView {
         }
     }
 
-    /// Registers a callback for the page's own icon: the page's address, then the icon as PNG bytes
-    /// (at most 64 KiB). It runs after each navigation that declares an icon, and never for a page
+    /// Registers a callback for the page's own icon: the committed address of the document that
+    /// declared it, then the icon as PNG bytes (at most 64 KiB). It runs after each navigation that declares an icon, and never for a page
     /// without one. The browser fetched and decoded the icon, so the bytes are a plain PNG.
     pub fn on_favicon(&self, callback: impl Fn(&str, Vec<u8>) + Send + Sync + 'static) {
         #[cfg(target_os = "macos")]
         self.inner.on_favicon(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
+    /// Registers a callback invoked when a new main-frame document commits, with its generation
+    /// and URL. The generation rises by one per commit, a reload of the same URL included, and
+    /// never for a request that has not committed (or never does) or a same-document change
+    /// (`history.pushState`, a hash change). It runs in the same callback as
+    /// [`Self::on_load_start`], before that document's scripts run.
+    pub fn on_document_commit(&self, callback: impl Fn(u64, &str) + Send + Sync + 'static) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_document_commit(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
+    /// [`Self::on_favicon`] naming the document that declared the icon: the generation and URL
+    /// [`Self::on_document_commit`] reported for it. The icon is reported only while that document
+    /// is still the committed one.
+    pub fn on_document_favicon(
+        &self,
+        callback: impl Fn(u64, &str, Vec<u8>) + Send + Sync + 'static,
+    ) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_document_favicon(callback);
         #[cfg(not(target_os = "macos"))]
         let _ = callback;
     }
@@ -1307,6 +1551,20 @@ impl BrowserView {
         #[cfg(not(target_os = "macos"))]
         {
             HiddenMode::Suspend
+        }
+    }
+
+    /// The most frames per second Chromium paints the view at right now: the view's own rate,
+    /// or the lowest while it is hidden with [`HiddenMode::KeepRunning`]. 0 once closed.
+    #[must_use]
+    pub fn windowless_frame_rate(&self) -> i32 {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.windowless_frame_rate()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
         }
     }
 
@@ -1511,7 +1769,7 @@ impl BrowserView {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cef"))]
 mod tests {
     use super::*;
 

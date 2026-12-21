@@ -11,6 +11,7 @@
 // The store is only painted into on macOS; tests drive it everywhere.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 use crate::FrameSnapshot;
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ pub fn frame_rate_for_refresh_interval(interval: Option<Duration>) -> i32 {
     (hertz as i32).clamp(DEFAULT_FRAME_RATE, MAX_FRAME_RATE)
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 #[derive(Default)]
 pub(crate) struct FrameStore {
     generation: u64,
@@ -42,6 +44,7 @@ pub(crate) struct FrameStore {
     bgra: Vec<u8>,
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 impl FrameStore {
     /// Stores a painted frame and returns its generation. `src` is CEF's full
     /// `width * height * 4` byte frame.

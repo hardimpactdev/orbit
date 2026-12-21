@@ -851,6 +851,41 @@ pub(crate) async fn clear_wait(task: i64) -> Result<bool> {
         > 0)
 }
 
+/// Parks a requested start on `code` in the caller's transaction: it stays requested (requested now if it was not) and
+/// waits with `code`, and gives up its host, VM slot and place in any start queue. Keeps `waiting_since` while the code
+/// stays the same. Answers the macOS host whose slot the start gave back, if any.
+pub(crate) async fn park_start(
+    task: i64,
+    code: &str,
+    message: &str,
+    start_policy: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let freed = sql(
+        "SELECT host FROM task_instances WHERE task_id = ?1 AND instance_id IS NULL AND slot_taken_at IS NOT NULL",
+    )?
+    .bind(task)
+    .scalar::<Option<String>>()
+    .await?
+    .flatten();
+    let now = ts(now);
+    sql("UPDATE task_instances
+         SET host = NULL, slot_taken_at = NULL, queued_at = NULL,
+             waiting_code = ?2, waiting_message = ?3,
+             waiting_since = CASE WHEN waiting_code IS ?2 THEN COALESCE(waiting_since, ?4) ELSE ?4 END,
+             start_policy = COALESCE(?5, start_policy),
+             start_requested_at = COALESCE(start_requested_at, ?4)
+         WHERE task_id = ?1 AND instance_id IS NULL")?
+    .bind(task)
+    .bind(code)
+    .bind(message)
+    .bind(&now)
+    .bind(start_policy)
+    .statement()
+    .await?;
+    Ok(freed)
+}
+
 /// What ending a start's request does with its requested start policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartPolicy {
@@ -896,17 +931,21 @@ pub(crate) async fn drop_kept_start_policy(task: i64) -> Result<()> {
 /// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all,
 /// oldest ready first. A
 /// macOS start that still queues for a slot and a Linux start waiting in the Linux capacity FIFO queue are excluded:
-/// their dedicated queues drain them in FIFO order ([`crate::queue`]).
+/// their dedicated queues drain them in FIFO order ([`crate::queue`]). A start that waits for its blockers, or has a
+/// blocker that has not completed, is excluded too: its blockers' end releases it ([`crate::dependencies`]).
 pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     sql("SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
          WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
             AND (
-                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code != ?2))
+                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3)))
                 OR b.slot_taken_at IS NOT NULL
             )
+            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
+                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
          ORDER BY t.ready_at, b.task_id")?
     .bind(project)
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .bind(crate::dependencies::BLOCKED)
     .select()
     .await?
     .iter()
@@ -932,12 +971,15 @@ pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
 }
 
 /// The top-level `todo` tasks whose start is not queued, oldest ready first (`ready_at`, then id): no requested start
-/// and no Instance. A flagged task waits for its operator's `task:start`.
+/// and no Instance. A flagged task waits for its operator's `task:start`, and a task with a blocker that has not
+/// completed waits for it ([`crate::dependencies::recover`] holds it).
 pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {
     sql(
         "SELECT t.id FROM tasks t LEFT JOIN task_instances b ON b.task_id = t.id
          WHERE t.parent_id IS NULL AND t.status = 'todo' AND t.attention_reason IS NULL
             AND b.instance_id IS NULL AND b.start_requested_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
+                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
          ORDER BY t.ready_at, t.id",
     )?
     .select()
@@ -1190,6 +1232,8 @@ pub(crate) async fn take_next(
          WHERE b.host = ?1 AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
             AND b.start_requested_at IS NOT NULL AND t.status = 'todo'
             AND b.task_id NOT IN (SELECT value FROM json_each(?2))
+            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
+                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
          ORDER BY b.queued_at, b.task_id LIMIT 1",
     )?
     .bind(host)
@@ -1312,6 +1356,8 @@ pub(crate) async fn linux_queued_starts() -> Result<Vec<i64>> {
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'
+           AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
+                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
          ORDER BY b.queued_at ASC, b.task_id ASC",
     )?
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)

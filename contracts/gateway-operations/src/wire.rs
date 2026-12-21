@@ -89,7 +89,7 @@ pub struct OperationRecord {
     pub id: String,
     /// Target node name, or `*` for a `node.converge` over several nodes.
     pub node: String,
-    /// Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`,
+    /// Operation kind, such as `node.add`, `node.remove`, `node.agent_remove`, `node.converge`, `node.action`,
     /// `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`,
     /// `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`,
     /// `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`,

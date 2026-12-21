@@ -50,6 +50,7 @@ impl ContextCommand {
         Self::ALL.into_iter().find(|c| c.id() == id)
     }
 
+    #[cfg(all(target_os = "macos", feature = "cef"))]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Inspect => "Inspect",
@@ -316,6 +317,11 @@ mod tests {
         }
         assert_eq!(ContextCommand::from_id(113), None);
         assert_eq!(Inspect.id(), USER_FIRST);
+        assert_eq!(
+            Inspect.id(),
+            conn_web_proto::INSPECT_COMMAND_ID,
+            "the host protocol names Inspect by this id"
+        );
     }
 
     #[test]

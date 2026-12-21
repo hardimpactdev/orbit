@@ -15,7 +15,9 @@ use inner::{Side, Stage};
 use orbit_incus::{Local, PoolQuery, State, VolumeRequest};
 use orbit_proto::{
     ActionError, nested_fleet,
-    replica::{self, Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, Step, Verified},
+    replica::{
+        self, Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, StagedInner, Step, Verified,
+    },
     seal,
 };
 use serde::{Deserialize, Serialize};
@@ -333,7 +335,7 @@ impl Store {
         Ok(())
     }
 
-    fn inner_offer(
+    fn prepare_inner(
         &self,
         p: &Plan,
         expected: &Identity,
@@ -353,6 +355,52 @@ impl Store {
         }
         self.volume_owned(p, &name)?;
         Ok((name, None))
+    }
+
+    // Bind the receipt to every snapshot the offer will expose. A retake can
+    // replace a seed without changing its name while the root is in flight.
+    fn staged_inner(
+        &self,
+        p: &Plan,
+        mode: Option<InnerTransfer>,
+    ) -> Result<(String, StagedInner), ActionError> {
+        let (name, mut snapshots) = match mode {
+            Some(InnerTransfer::ZfsRefresh) => {
+                let stage = Stage::new(self, p, Side::Source)?;
+                let snapshots = stage.ready_snapshots()?;
+                (stage.name, snapshots)
+            }
+            None => {
+                let name = replica::volume(p.generation);
+                self.volume_owned(p, &name)?;
+                (name, vec![p.snapshot.clone()])
+            }
+        };
+        snapshots.sort_unstable();
+        let mut hash = Sha256::new();
+        for seed in snapshots {
+            hash.update(digest(&self.read(Part::Inner, &name, &seed)?, &seed)?);
+        }
+        Ok((
+            name,
+            StagedInner {
+                generation: p.generation,
+                inner_transfer: mode,
+                snapshot_digest: format!("{:x}", hash.finalize()),
+            },
+        ))
+    }
+
+    fn reopen_inner(
+        &self,
+        p: &Plan,
+        staged: &StagedInner,
+    ) -> Result<(String, Option<InnerTransfer>), ActionError> {
+        let (name, actual) = self.staged_inner(p, staged.inner_transfer)?;
+        if &actual != staged {
+            return Err(invalid());
+        }
+        Ok((name, staged.inner_transfer))
     }
 
     fn scrub_stage(&self, ctx: &Context, p: &Plan, name: &str) -> Result<(), ActionError> {
@@ -934,20 +982,12 @@ fn offer(
     store: &Store,
     p: &Plan,
     part: Part,
-    expected: &Identity,
     recipient: &str,
-    refresh: Option<(InnerTransfer, Option<&str>)>,
+    prepare: impl FnOnce() -> Result<(String, Option<InnerTransfer>), ActionError>,
 ) -> Result<Value, ActionError> {
     let peer = p.destination_ip.ok_or_else(lan_error)?;
     route(peer, Some(p.source_ip))?;
-    let (name, inner_transfer) = match part {
-        Part::Container => {
-            let name = store.stage_root(p, expected, refresh.map(|(mode, _)| mode))?;
-            store.scrub_stage(ctx, p, &name)?;
-            (name, None)
-        }
-        Part::Inner => store.inner_offer(p, expected, refresh)?,
-    };
+    let (name, inner_transfer) = prepare()?;
     let root = store.read(
         Part::Container,
         &replica::container(p.generation),
@@ -1013,7 +1053,7 @@ fn offer(
         operation,
         sealed,
         inner_transfer,
-        concurrent_parts: part == Part::Container,
+        stage_inner: part == Part::Container && p.nested.is_some(),
     }))
 }
 
@@ -1095,8 +1135,35 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             inner_transfer,
             inner_base_snapshot,
         } => {
-            let refresh = inner_transfer.map(|mode| (mode, inner_base_snapshot.as_deref()));
-            return offer(ctx, &store, &p, part, &expected, &recipient, refresh);
+            return offer(ctx, &store, &p, part, &recipient, || match part {
+                Part::Container => {
+                    let name = store.stage_root(&p, &expected, inner_transfer)?;
+                    store.scrub_stage(ctx, &p, &name)?;
+                    Ok((name, None))
+                }
+                Part::Inner => store.prepare_inner(
+                    &p,
+                    &expected,
+                    inner_transfer.map(|mode| (mode, inner_base_snapshot.as_deref())),
+                ),
+            });
+        }
+        Step::StageInner {
+            expected,
+            inner_base_snapshot,
+        } => {
+            let (_, mode) = store.prepare_inner(
+                &p,
+                &expected,
+                Some((InnerTransfer::ZfsRefresh, inner_base_snapshot.as_deref())),
+            )?;
+            let (_, staged) = store.staged_inner(&p, mode)?;
+            return Ok(json!(staged));
+        }
+        Step::OfferStagedInner { recipient, staged } => {
+            return offer(ctx, &store, &p, Part::Inner, &recipient, || {
+                store.reopen_inner(&p, &staged)
+            });
         }
         Step::PullInnerRefresh { offer } => {
             let offer = offer.ok_or_else(invalid)?;

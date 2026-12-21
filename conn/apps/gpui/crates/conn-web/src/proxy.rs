@@ -9,17 +9,44 @@
 //!   Snapshots are cached, not queued.
 //! - [`PageHandle::read_frame`] copies the newest frame from the page's shared-memory ring into a
 //!   buffer the handle reuses, and moves to a new ring when the host announces one (a resize).
+//!   [`PageHandle::take_frame_snapshot`] hands it over as a tightly packed [`FrameSnapshot`]
+//!   whose generation rises with every snapshot the handle takes, across ring swaps (a ring's
+//!   own frame numbers start again with each resize).
+//! - **Edit commands.** [`PageHandle::execute_edit_command`] runs Copy, Cut, Paste, Select All,
+//!   Undo or Redo in the page; the host refuses Copy and Cut while the page is
+//!   credential-locked.
 //! - Dropping a [`PageHandle`] sends `Detach` and nothing else. A live page is destroyed only by
 //!   an explicit [`PageHandle::close`] or [`PageHandle::evict`].
+//! - **DevTools.** [`PageHandle::open_devtools`] (or choosing Inspect in a right-click menu,
+//!   [`PageHandle::reply_menu`]) makes the host announce the page's DevTools companion with
+//!   `DevToolsAttached` *before* its frame ring, so the receive thread caches the companion as a
+//!   page this client controls (with the parent's epoch) and keeps its ring.
+//!   [`HostProxy::devtools_handle`] and [`PageHandle::devtools`] then give a usable handle on it.
+//! - **Cursor.** The host sends the page's cursor on every attach and on every change; the
+//!   receive thread caches it for [`PageHandle::cursor`] and also queues the change as an event.
+//! - **Document blob.** A controller's `Attached` carries the committed document's blob, if it
+//!   has one; [`PageHandle::document_blob`] returns it. The host does not acknowledge
+//!   [`PageHandle::set_document_blob`], so the cache holds only what an attach recovered. It is
+//!   cleared when a new document commits, when control is revoked or given up (an observer
+//!   attach), when the page closes, and when the connection closes.
+//! - **Credentials.** [`PageHandle::fill_credential`] writes one credential through the host's
+//!   atomic fill and waits for its result, which must name this page. The credential travels only
+//!   inside [`CredentialSecret`], whose `Debug` output never shows it.
+//!   [`PageHandle::credential_locked`] reads the lock from the cached snapshot; while it is set
+//!   the host refuses scripts, DevTools and most CDP (`ProxyError::Rejected(CredentialLocked)`).
 
+use crate::FrameSnapshot;
 use crate::ipc::{
     self, Connection, FrameRingReader, IpcError, PeerRequirement, ReadOutcome, RingGeometry,
 };
 use conn_web_proto::{
-    CdpOutcome, CdpRequest, ClientToHost, CloseReason, ControllerEpoch, DialogId, DialogReply,
-    DocumentId, ExecuteJs, FrameRingAnnouncement, Hello, HostToClient, InputEnvelope, InputEvent,
-    InputSeq, JsOutcome, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerReply,
-    Preamble, ProfileSelector, RejectReason, RequestId, Role, ScriptWorld, ShutdownReason,
+    CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuReply, ControllerEpoch,
+    CredentialField, CredentialSecret, CredentialTarget, Cursor, DialogId, DialogReply,
+    DocumentBlob, DocumentId, EditCommand, ExecuteJs, FillCredential, FillCredentialOutcome,
+    FrameRingAnnouncement, Hello, HiddenMode, HostToClient, InputEnvelope, InputEvent, InputSeq,
+    JsOutcome, MenuId, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerReply,
+    Preamble, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate, ScriptWorld,
+    ShutdownReason,
 };
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -86,6 +113,12 @@ struct PageState {
     closed: Option<CloseReason>,
     /// Live [`PageHandle`]s for the page; the last one to drop detaches.
     handles: usize,
+    /// For a DevTools companion: the page it inspects.
+    parent: Option<PageId>,
+    /// The cursor the page last asked for.
+    cursor: Cursor,
+    /// The committed document's blob, as a controller attach recovered it.
+    document_blob: Option<DocumentBlob>,
 }
 
 #[derive(Default)]
@@ -171,7 +204,9 @@ impl Inner {
     }
 }
 
-/// A connection to the persistent CEF host.
+/// A connection to the persistent CEF host. Clones share the connection; it closes when the
+/// last clone drops.
+#[derive(Clone)]
 pub struct HostProxy {
     inner: Arc<Inner>,
 }
@@ -283,6 +318,34 @@ impl HostProxy {
             reader: None,
             buf: Vec::new(),
             next_seq: 1,
+            snapshot_generation: 0,
+            detached: false,
+        })
+    }
+
+    /// A handle on the DevTools companion `page`, once the host announced it
+    /// (`DevToolsAttached`). It drives the companion with its parent's controller epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Rejected`] (`UnknownPage`) when this client holds no such companion.
+    pub fn devtools_handle(&self, page: PageId) -> Result<PageHandle, ProxyError> {
+        {
+            let mut state = lock(&self.inner.state);
+            let companion = state
+                .pages
+                .get_mut(&page)
+                .filter(|p| p.parent.is_some() && p.closed.is_none())
+                .ok_or(ProxyError::Rejected(RejectReason::UnknownPage))?;
+            companion.handles += 1;
+        }
+        Ok(PageHandle {
+            inner: Arc::clone(&self.inner),
+            page,
+            reader: None,
+            buf: Vec::new(),
+            next_seq: 1,
+            snapshot_generation: 0,
             detached: false,
         })
     }
@@ -355,6 +418,10 @@ fn receive_loop(mut conn: Connection, state: &Mutex<State>, events: &Sender<Host
     state.closed = Some(closed);
     // Dropping the waiters wakes every pending request with the close reason.
     state.waiters.clear();
+    // A closed connection holds no document secrets.
+    for page in state.pages.values_mut() {
+        page.document_blob = None;
+    }
 }
 
 /// Applies one pushed message to the cache and returns it when it is an event for the caller.
@@ -366,20 +433,44 @@ fn apply(state: &Mutex<State>, message: HostToClient, fd: Option<OwnedFd>) -> Op
             role,
             epoch,
             snapshot,
+            document_blob,
         } => {
             let page = state.pages.entry(snapshot.page).or_default();
             page.role = Some(role);
             page.epoch = epoch;
             page.closed = None;
             page.scale_milli = snapshot.frame.map_or(page.scale_milli, |f| f.scale_milli);
+            // Only a controller holds the blob, and only for the document it names.
+            page.document_blob = document_blob.filter(|blob| {
+                role == Role::Controller && snapshot.document == Some(blob.document)
+            });
             page.snapshot = Some(Arc::new(snapshot.clone()));
+            // The blob stays in the cache; the reply carries none of it.
             let reply = HostToClient::Attached {
                 request,
                 role,
                 epoch,
                 snapshot,
+                document_blob: None,
             };
             reply_to(&mut state, request, reply)
+        }
+        HostToClient::CursorChanged { page, cursor } => {
+            if let Some(state_page) = state.pages.get_mut(&page) {
+                state_page.cursor = cursor;
+            }
+            Some(HostToClient::CursorChanged { page, cursor })
+        }
+        HostToClient::DocumentCommitted(commit) => {
+            if let Some(state_page) = state.pages.get_mut(&commit.page)
+                && state_page
+                    .document_blob
+                    .as_ref()
+                    .is_some_and(|blob| blob.document != commit.document)
+            {
+                state_page.document_blob = None;
+            }
+            Some(HostToClient::DocumentCommitted(commit))
         }
         // Pages this client holds no handle for (any more) are not cached.
         HostToClient::Snapshot(snapshot) => {
@@ -400,10 +491,30 @@ fn apply(state: &Mutex<State>, message: HostToClient, fd: Option<OwnedFd>) -> Op
             }
             Some(HostToClient::FrameRing(announcement))
         }
+        // Before its frame ring: the companion is a page this client controls from now on.
+        HostToClient::DevToolsAttached {
+            parent,
+            epoch,
+            snapshot,
+        } => {
+            let page = state.pages.entry(snapshot.page).or_default();
+            page.role = Some(Role::Controller);
+            page.epoch = Some(epoch);
+            page.closed = None;
+            page.parent = Some(parent);
+            page.scale_milli = snapshot.frame.map_or(page.scale_milli, |f| f.scale_milli);
+            page.snapshot = Some(Arc::new(snapshot.clone()));
+            Some(HostToClient::DevToolsAttached {
+                parent,
+                epoch,
+                snapshot,
+            })
+        }
         HostToClient::ControlRevoked { page, epoch } => {
             if let Some(state_page) = state.pages.get_mut(&page) {
                 state_page.role = Some(Role::Observer);
                 state_page.epoch = None;
+                state_page.document_blob = None;
             }
             Some(HostToClient::ControlRevoked { page, epoch })
         }
@@ -413,6 +524,7 @@ fn apply(state: &Mutex<State>, message: HostToClient, fd: Option<OwnedFd>) -> Op
                 state_page.role = None;
                 state_page.epoch = None;
                 state_page.pending_ring = None;
+                state_page.document_blob = None;
             }
             Some(HostToClient::PageClosed { page, reason })
         }
@@ -430,6 +542,19 @@ fn apply(state: &Mutex<State>, message: HostToClient, fd: Option<OwnedFd>) -> Op
             request,
             HostToClient::CdpResult {
                 request,
+                page,
+                outcome,
+            },
+        ),
+        HostToClient::FillCredentialResult {
+            req_id,
+            page,
+            outcome,
+        } => reply_to(
+            &mut state,
+            req_id,
+            HostToClient::FillCredentialResult {
+                req_id,
                 page,
                 outcome,
             },
@@ -472,6 +597,53 @@ pub struct Frame<'a> {
     pub bgra: &'a [u8],
 }
 
+/// Bytes per BGRA pixel.
+const BYTES_PER_PIXEL: usize = 4;
+
+impl Frame<'_> {
+    /// The frame as a tightly packed [`FrameSnapshot`] (`width * 4` bytes per row) of
+    /// `generation`: a straight copy when the rows are already tight, row by row when they are
+    /// padded. `None` when the geometry is empty, a row is shorter than its pixels, the size
+    /// overflows, or `bgra` is too short for its rows (the last row needs no padding).
+    #[must_use]
+    pub fn to_snapshot_with_generation(&self, generation: u64) -> Option<FrameSnapshot> {
+        let RingGeometry {
+            width,
+            height,
+            stride,
+            ..
+        } = self.geometry;
+        let row = usize::try_from(width).ok()?.checked_mul(BYTES_PER_PIXEL)?;
+        let stride = usize::try_from(stride).ok()?;
+        let rows = usize::try_from(height).ok()?;
+        if row == 0 || rows == 0 || stride < row {
+            return None;
+        }
+        let tight = row.checked_mul(rows)?;
+        // The last row needs only its pixels, not its padding.
+        let needed = stride.checked_mul(rows - 1)?.checked_add(row)?;
+        if self.bgra.len() < needed {
+            return None;
+        }
+        let bgra = if stride == row {
+            self.bgra[..tight].to_vec()
+        } else {
+            let mut packed = Vec::with_capacity(tight);
+            for y in 0..rows {
+                let start = y * stride;
+                packed.extend_from_slice(&self.bgra[start..start + row]);
+            }
+            packed
+        };
+        Some(FrameSnapshot {
+            generation,
+            width,
+            height,
+            bgra,
+        })
+    }
+}
+
 /// A client's attachment to one page. Dropping the last handle for a page sends `Detach`, never
 /// a close. Attaching again (for example to take control) gives another handle on the same
 /// attachment; the role and epoch are the connection's, shared by every handle.
@@ -481,6 +653,8 @@ pub struct PageHandle {
     reader: Option<FrameRingReader>,
     buf: Vec<u8>,
     next_seq: u64,
+    /// The generation of the last [`PageHandle::take_frame_snapshot`].
+    snapshot_generation: u64,
     detached: bool,
 }
 
@@ -560,6 +734,31 @@ impl PageHandle {
         }
     }
 
+    /// The newest frame, if one arrived since the last read, as a tightly packed
+    /// [`FrameSnapshot`]. Its generation is one above the previous snapshot this handle took,
+    /// whatever ring it came from, so a resize never makes a newer frame look older.
+    pub fn take_frame_snapshot(&mut self) -> Option<FrameSnapshot> {
+        let next = self.snapshot_generation.checked_add(1)?;
+        let snapshot = self.read_frame()?.to_snapshot_with_generation(next)?;
+        self.snapshot_generation = next;
+        Some(snapshot)
+    }
+
+    /// Runs a standard edit command in the page's focused frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`]. The host refuses Copy and Cut on a credential-locked page
+    /// with a `Rejected { CredentialLocked }` event.
+    pub fn execute_edit_command(&self, command: EditCommand) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::EditCommand {
+            page: self.page,
+            epoch,
+            command,
+        })
+    }
+
     /// The address of the reused frame buffer, for tests that prove it is reused.
     #[doc(hidden)]
     #[must_use]
@@ -616,8 +815,10 @@ impl PageHandle {
         })
     }
 
-    /// Hands `document` a blob, dropped by the host unless `document` is still committed at
-    /// `expected_origin`.
+    /// Hands `document` a blob of at most [`conn_web_proto::MAX_DOCUMENT_BLOB_BYTES`], dropped by
+    /// the host unless `document` is still committed at `expected_origin`. The host keeps the
+    /// previous blob when it refuses one (a `Rejected` event). Nothing acknowledges a write, so
+    /// [`Self::document_blob`] does not change.
     ///
     /// # Errors
     ///
@@ -635,6 +836,167 @@ impl PageHandle {
             document,
             expected_origin: expected_origin.to_owned(),
             blob,
+        })
+    }
+
+    /// The committed document's blob as this controller's attach recovered it: a controller that
+    /// reattaches after a restart gets back the blob it handed the document. `None` for an
+    /// observer, and once the document changed, control moved, the page closed or the connection
+    /// closed.
+    #[must_use]
+    pub fn document_blob(&self) -> Option<(DocumentId, OpaqueBlob)> {
+        self.with_state(|page| {
+            page.and_then(|p| p.document_blob.clone())
+                .map(|blob| (blob.document, blob.blob))
+        })
+    }
+
+    /// The cursor the page asks for, as the host last reported it.
+    #[must_use]
+    pub fn cursor(&self) -> Cursor {
+        self.with_state(|page| page.map_or_else(Cursor::default, |p| p.cursor))
+    }
+
+    /// Goes back one history entry.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn go_back(&self) -> Result<(), ProxyError> {
+        self.history(-1)
+    }
+
+    /// Goes forward one history entry.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn go_forward(&self) -> Result<(), ProxyError> {
+        self.history(1)
+    }
+
+    /// Reloads the page.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn reload(&self) -> Result<(), ProxyError> {
+        self.history(0)
+    }
+
+    fn history(&self, delta: i32) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::History {
+            page: self.page,
+            epoch,
+            delta,
+        })
+    }
+
+    /// Shows or hides the page; `mode` says what hiding does, and switches a hidden page.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn set_visible(&self, visible: bool, mode: HiddenMode) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::SetVisible {
+            page: self.page,
+            epoch,
+            visible,
+            hidden_mode: mode,
+        })
+    }
+
+    /// Sets the most frames per second the page paints, `1..=`
+    /// [`conn_web_proto::MAX_FRAME_RATE`].
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn set_frame_rate(&self, frames_per_second: u32) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::SetFrameRate {
+            page: self.page,
+            epoch,
+            frames_per_second,
+        })
+    }
+
+    /// Replaces the page's policy. The host refuses a change of network policy mode or of a
+    /// panel's origins.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn set_policy(&self, policy: PagePolicy) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::SetPolicy {
+            page: self.page,
+            epoch,
+            policy,
+        })
+    }
+
+    /// Holds the main frame to `origin`, or lifts the hold with `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn set_navigation_origin(&self, origin: Option<&str>) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::SetNavigationOrigin {
+            page: self.page,
+            epoch,
+            origin: origin.map(str::to_owned),
+        })
+    }
+
+    /// Registers a token-carrying document-start script; registering its id again replaces it.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn register_script_template(
+        &self,
+        template: ScriptTokenTemplate,
+    ) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::RegisterScriptTemplate {
+            page: self.page,
+            epoch,
+            template,
+        })
+    }
+
+    /// Removes a script template.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn unregister_script_template(&self, id: &str) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::UnregisterScriptTemplate {
+            page: self.page,
+            epoch,
+            id: id.to_owned(),
+        })
+    }
+
+    /// Chooses which CDP event domains reach this controller, replacing the previous choice.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn cdp_subscribe<S: Into<String>>(
+        &self,
+        domains: impl IntoIterator<Item = S>,
+    ) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::CdpSubscribe {
+            page: self.page,
+            epoch,
+            domains: domains.into_iter().map(Into::into).collect(),
         })
     }
 
@@ -696,6 +1058,53 @@ impl PageHandle {
         }
     }
 
+    /// Whether the page's committed document is credential-locked, as the newest snapshot says.
+    #[must_use]
+    pub fn credential_locked(&self) -> bool {
+        self.snapshot().is_some_and(|s| s.credential_locked)
+    }
+
+    /// Writes `value` into `document` (still committed at `expected_origin`, an `http` or
+    /// `https` origin) and waits for the outcome. With `lock_document` and any field but
+    /// [`CredentialField::Username`], the host locks the document first.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Rejected`] when the host refuses the sender, [`ProxyError::UnexpectedReply`]
+    /// when the result names another page, or a transport error.
+    pub fn fill_credential(
+        &self,
+        document: DocumentId,
+        expected_origin: &str,
+        field: CredentialField,
+        target: CredentialTarget,
+        value: CredentialSecret,
+        lock_document: bool,
+    ) -> Result<FillCredentialOutcome, ProxyError> {
+        let epoch = self.controller_epoch()?;
+        let req_id = self.inner.request_id();
+        let reply = self.inner.call(
+            req_id,
+            &ClientToHost::FillCredential(FillCredential {
+                req_id,
+                page: self.page,
+                epoch,
+                document,
+                expected_origin: expected_origin.to_owned(),
+                field,
+                target,
+                value,
+                lock_document,
+            }),
+        )?;
+        match reply {
+            HostToClient::FillCredentialResult { page, outcome, .. } if page == self.page => {
+                Ok(outcome)
+            }
+            _ => Err(ProxyError::UnexpectedReply),
+        }
+    }
+
     /// Answers a dialog.
     ///
     /// # Errors
@@ -725,6 +1134,75 @@ impl PageHandle {
         let epoch = self.controller_epoch()?;
         self.inner
             .send(&ClientToHost::PickerReply(PickerReply { id, epoch, paths }))
+    }
+
+    /// Opens (or reuses and refreshes) the page's DevTools companion, inspecting the element at
+    /// `inspect_at` (view coordinates) when given. The host answers with `DevToolsAttached` and
+    /// the companion's frame ring; [`Self::devtools`] then gives a handle on it.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn open_devtools(&self, inspect_at: Option<(f32, f32)>) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::OpenDevTools {
+            page: self.page,
+            epoch,
+            inspect_at,
+        })
+    }
+
+    /// Closes the page's DevTools companion.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn close_devtools(&self) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::CloseDevTools {
+            page: self.page,
+            epoch,
+        })
+    }
+
+    /// A handle on this page's DevTools companion, once the host announced it.
+    #[must_use]
+    pub fn devtools(&self) -> Option<PageHandle> {
+        let companion = {
+            let state = lock(&self.inner.state);
+            state
+                .pages
+                .iter()
+                .find(|(_, p)| p.parent == Some(self.page) && p.closed.is_none())
+                .map(|(id, _)| *id)
+        }?;
+        HostProxy {
+            inner: Arc::clone(&self.inner),
+        }
+        .devtools_handle(companion)
+        .ok()
+    }
+
+    /// For a DevTools companion: the page it inspects.
+    #[must_use]
+    pub fn devtools_parent(&self) -> Option<PageId> {
+        self.with_state(|page| page.and_then(|p| p.parent))
+    }
+
+    /// Answers a right-click menu: `Some(command)` runs that enabled command (Inspect opens
+    /// DevTools on the menu's point), `None` cancels it.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn reply_menu(&self, id: MenuId, command: Option<i32>) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner
+            .send(&ClientToHost::ContextMenuReply(ContextMenuReply {
+                id,
+                epoch,
+                command,
+            }))
     }
 
     /// Sends a command built from this client's current controller epoch.

@@ -51,7 +51,7 @@ use orbit_proto::macos_app_install::{
     redact_download_url,
 };
 use orbit_proto::macos_signing::{
-    CefDistributionPlistKeys, SignedCefRuntimeBinding, is_valid_source_commit,
+    ApprovedHelper, CefDistributionPlistKeys, SignedCefRuntimeBinding, is_valid_source_commit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1176,11 +1176,19 @@ fn verify_bundle_against_order(
     let icon_path = app_path.join(order.app.icon_relative_path());
     verify_regular_nonempty_file(&icon_path, order.app.icon_relative_path())?;
 
-    // 4. Verify Contents/MacOS contains strictly the expected main executable + approved helpers.
-    verify_macos_dir_entries(app_path, order.app)?;
+    // 4. Select the helper layout the bundle ships (Commander: nested `Commander CEF Host.app`
+    // when present, otherwise the legacy flat-CEF layout; each with the optional outer
+    // `Contents/MacOS/conn-panel-service` exactly when that path exists), then verify
+    // `Contents/MacOS` (and each nested bundle that hosts flat helpers) contains strictly that
+    // layout's executables. A mixed layout fails here as unexpected `Contents/MacOS` entries, and a
+    // `conn-panel-service` inside the nested host as an unexpected nested host entry.
+    let helpers = order
+        .app
+        .select_helper_layout(|rel| fs::symlink_metadata(app_path.join(rel)).is_ok());
+    verify_macos_dir_entries(app_path, order.app, helpers)?;
 
     // 5. Bundled helper signature verification.
-    for helper in order.app.expected_helpers() {
+    for helper in helpers {
         check_not_fenced(controls)?;
         if let Some(nested_rel) = helper.nested_bundle_path() {
             let nested_dir = app_path.join(nested_rel);
@@ -1223,50 +1231,100 @@ fn verify_bundle_against_order(
     Ok(())
 }
 
-fn verify_macos_dir_entries(app_path: &Path, app: ApprovedMacApp) -> Result<(), ActionError> {
-    let macos_dir = app_path.join("Contents").join("MacOS");
+fn verify_macos_dir_entries(
+    app_path: &Path,
+    app: ApprovedMacApp,
+    helpers: &[ApprovedHelper],
+) -> Result<(), ActionError> {
+    let exec_name = |helper: ApprovedHelper| -> &'static str {
+        helper
+            .relative_path()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+    };
     let mut expected: BTreeSet<&str> = BTreeSet::new();
     expected.insert(app.executable_name());
-    for helper in app.expected_helpers() {
-        if helper.nested_bundle_path().is_some() {
+    for &helper in helpers {
+        if helper.nested_bundle_path().is_some() || helper.containing_bundle_path().is_some() {
             continue;
         }
-        let helper_name = helper
+        if helper
             .relative_path()
             .strip_prefix("Contents/MacOS/")
-            .ok_or_else(|| {
-                ActionError::coded(
-                    error_code::POLICY_VIOLATION,
-                    "approved helper path is outside Contents/MacOS",
-                )
-            })?;
-        expected.insert(helper_name);
+            .is_none()
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "approved helper path is outside Contents/MacOS",
+            ));
+        }
+        expected.insert(exec_name(helper));
     }
+    verify_exact_dir_entries(
+        &app_path.join("Contents").join("MacOS"),
+        &expected,
+        "Contents/MacOS",
+    )?;
 
+    // A nested helper bundle that also hosts flat helpers (Commander CEF Host.app) must contain
+    // exactly its main executable plus those helpers.
+    for &bundle_helper in helpers {
+        let Some(nested) = bundle_helper.nested_bundle_path() else {
+            continue;
+        };
+        let hosted: Vec<ApprovedHelper> = helpers
+            .iter()
+            .copied()
+            .filter(|helper| helper.containing_bundle_path() == Some(nested))
+            .collect();
+        if hosted.is_empty() {
+            continue;
+        }
+        let mut nested_expected: BTreeSet<&str> = BTreeSet::new();
+        nested_expected.insert(exec_name(bundle_helper));
+        for helper in hosted {
+            nested_expected.insert(exec_name(helper));
+        }
+        let nested_macos = format!("{nested}/Contents/MacOS");
+        verify_exact_dir_entries(
+            &app_path.join(&nested_macos),
+            &nested_expected,
+            &nested_macos,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_exact_dir_entries(
+    dir: &Path,
+    expected: &BTreeSet<&str>,
+    label: &str,
+) -> Result<(), ActionError> {
     let mut actual: BTreeSet<String> = BTreeSet::new();
-    for entry in fs::read_dir(&macos_dir).map_err(|_| {
+    for entry in fs::read_dir(dir).map_err(|_| {
         ActionError::coded(
             error_code::VERIFY_FAILED,
-            "failed to inspect Contents/MacOS directory",
+            format!("failed to inspect {label} directory"),
         )
     })? {
         let entry = entry.map_err(|_| {
             ActionError::coded(
                 error_code::VERIFY_FAILED,
-                "failed to read Contents/MacOS entry",
+                format!("failed to read {label} entry"),
             )
         })?;
         let name = entry.file_name().into_string().map_err(|_| {
             ActionError::coded(
                 error_code::VERIFY_FAILED,
-                "Contents/MacOS contains non-UTF-8 entry",
+                format!("{label} contains non-UTF-8 entry"),
             )
         })?;
         if !expected.contains(name.as_str()) {
             return Err(ActionError::coded(
                 error_code::VERIFY_FAILED,
                 format!(
-                    "Contents/MacOS contains unexpected entry {}",
+                    "{label} contains unexpected entry {}",
                     bounded_label(&name, 64)
                 ),
             ));
@@ -1276,7 +1334,7 @@ fn verify_macos_dir_entries(app_path: &Path, app: ApprovedMacApp) -> Result<(), 
     if actual.len() != expected.len() {
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
-            "Contents/MacOS is missing one or more required bundle executables",
+            format!("{label} is missing one or more required bundle executables"),
         ));
     }
     Ok(())
@@ -1346,6 +1404,12 @@ fn verify_regular_executable(path: &Path, label: &str) -> Result<(), ActionError
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
             format!("required executable {label} lacks executable permission"),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("required executable {label} is empty"),
         ));
     }
     Ok(())
@@ -2595,7 +2659,7 @@ fn sanitize_install_error(err: ActionError) -> ActionError {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::io::Cursor;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2605,8 +2669,10 @@ mod tests {
     use axum::response::IntoResponse as _;
     use axum::routing::get;
     use orbit_proto::macos_signing::{
-        ApprovedHelper, CEF_PLATFORM, CEF_VERSION, COMMANDER_CEF_PLIST_KEYS,
-        MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex, TRUSTED_TEAM_ID,
+        CEF_PLATFORM, CEF_VERSION, COMMANDER_CEF_PLIST_KEYS, COMMANDER_FLAT_CEF_HELPERS,
+        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
+        TRUSTED_TEAM_ID,
     };
     use serde_json::json;
     use zip::write::SimpleFileOptions;
@@ -2695,6 +2761,7 @@ mod tests {
             commit,
             cef,
             include_framework_symlink,
+            COMMANDER_FLAT_CEF_HELPERS,
         )
     }
 
@@ -2706,6 +2773,29 @@ mod tests {
         commit: &str,
         cef: Option<&SignedCefRuntimeBinding>,
         include_framework_symlink: bool,
+        helpers: &[ApprovedHelper],
+    ) -> (Vec<u8>, String) {
+        build_commander_zip_with_extra(
+            root,
+            version,
+            commit,
+            cef,
+            include_framework_symlink,
+            helpers,
+            &[],
+        )
+    }
+
+    /// [`build_commander_zip_rooted`] plus extra bundle-relative executable `(path, bytes)`
+    /// members (for empty or misplaced helper fixtures).
+    fn build_commander_zip_with_extra(
+        root: &str,
+        version: &str,
+        commit: &str,
+        cef: Option<&SignedCefRuntimeBinding>,
+        include_framework_symlink: bool,
+        helpers: &[ApprovedHelper],
+        extra: &[(&str, &[u8])],
     ) -> (Vec<u8>, String) {
         let mut cursor = Cursor::new(Vec::new());
         {
@@ -2740,11 +2830,15 @@ mod tests {
             zip.write_all(format!("#!/bin/sh\necho {commit}\n").as_bytes())
                 .unwrap();
 
-            for helper in ApprovedMacApp::Commander.expected_helpers() {
+            for helper in helpers {
                 zip.start_file(format!("{root}/{}", helper.relative_path()), exec_opts)
                     .unwrap();
                 zip.write_all(format!("helper-{}-{commit}", helper.identifier()).as_bytes())
                     .unwrap();
+            }
+            for &(rel, data) in extra {
+                zip.start_file(format!("{root}/{rel}"), exec_opts).unwrap();
+                zip.write_all(data).unwrap();
             }
 
             if include_framework_symlink {
@@ -2959,7 +3053,9 @@ mod tests {
                 }
                 "conn-cef-helper" => ApprovedHelper::ConnCefHelper.identifier().to_owned(),
                 "conn-cef-renderer" => ApprovedHelper::ConnCefRenderer.identifier().to_owned(),
+                "conn-panel-service" => ApprovedHelper::ConnPanelService.identifier().to_owned(),
                 "Factory Portal.app" => ApprovedHelper::FactoryPortal.identifier().to_owned(),
+                "Commander CEF Host.app" => ApprovedHelper::ConnCefHost.identifier().to_owned(),
                 "Conn Server.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned())
                 }
@@ -3602,6 +3698,404 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_cef_host_layout_installs_upgrades_from_legacy_rolls_back_and_rejects_mixed_or_incomplete()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let root = ApprovedMacApp::Commander.app_name();
+        let mixed: Vec<ApprovedHelper> = [
+            COMMANDER_FLAT_CEF_HELPERS,
+            &[
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ],
+        ]
+        .concat();
+        let missing_host: Vec<ApprovedHelper> = COMMANDER_NESTED_CEF_HOST_HELPERS
+            .iter()
+            .copied()
+            .filter(|helper| *helper != ApprovedHelper::ConnCefHost)
+            .collect();
+        let variants: Vec<(&str, &str, &str, &[ApprovedHelper])> = vec![
+            ("legacy-v1", "0.5.0", COMMIT_V1, COMMANDER_FLAT_CEF_HELPERS),
+            (
+                "nested-v2",
+                "0.6.0",
+                COMMIT_V2,
+                COMMANDER_NESTED_CEF_HOST_HELPERS,
+            ),
+            ("legacy-v3", "0.7.0", COMMIT_V3, COMMANDER_FLAT_CEF_HELPERS),
+            ("mixed", "0.7.0", COMMIT_V3, &mixed),
+            ("missing-host", "0.7.0", COMMIT_V3, &missing_host),
+        ];
+        let mut router = Router::new();
+        let mut zips: HashMap<&str, (u64, String)> = HashMap::new();
+        for (name, version, commit, helpers) in &variants {
+            let (bytes, sha) =
+                build_commander_zip_rooted(root, version, commit, None, false, helpers);
+            zips.insert(name, (bytes.len() as u64, sha));
+            let payload = Arc::new(bytes);
+            router = router.route(
+                &format!("/{name}.zip"),
+                get(move || {
+                    let b = (*payload).clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            );
+        }
+        let (base_url, server) = spawn_archive_server(router).await;
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let live_app = env.system_applications_dir.join("Commander.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        let order_for = |name: &str, version: &str, commit: &str| {
+            let (len, sha) = &zips[name];
+            make_order(version, commit, *len, sha, None, &format!("{name}.zip"))
+        };
+        let install = |order: AppInstallOrder| {
+            let verifier = verifier.clone();
+            let env = &env;
+            let fetcher = &fetcher;
+            async move {
+                run_with_deps(
+                    env,
+                    fetcher,
+                    verifier,
+                    &serde_json::to_value(&order).unwrap(),
+                    &RunControls::default(),
+                )
+                .await
+            }
+        };
+        let host_dir = live_app.join("Contents/Helpers/Commander CEF Host.app");
+
+        // 1. Legacy flat-CEF layout installs unchanged.
+        install(order_for("legacy-v1", "0.5.0", COMMIT_V1))
+            .await
+            .expect("legacy install");
+        assert!(live_app.join("Contents/MacOS/conn-cef-renderer").is_file());
+        assert!(!host_dir.exists());
+
+        // 2. Upgrade to the nested CEF host layout; the host bundle is verified as a bundle and its
+        // inner helpers as flat executables.
+        verifier.verify_calls.lock().unwrap().clear();
+        let out: AppInstallReceipt = serde_json::from_value(
+            install(order_for("nested-v2", "0.6.0", COMMIT_V2))
+                .await
+                .expect("nested install"),
+        )
+        .unwrap();
+        assert_eq!(out.previous_commit.as_deref(), Some(COMMIT_V1));
+        assert!(host_dir.join("Contents/MacOS/conn-cef-host").is_file());
+        assert!(host_dir.join("Contents/MacOS/conn-cef-renderer").is_file());
+        assert!(!live_app.join("Contents/MacOS/conn-cef-helper").exists());
+        {
+            let calls = verifier.verify_calls.lock().unwrap();
+            assert!(calls.iter().any(|(target, deep)| {
+                *deep && target.ends_with("Contents/Helpers/Commander CEF Host.app")
+            }));
+            assert!(calls.iter().any(|(target, deep)| {
+                !*deep
+                    && target.ends_with(
+                        "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-renderer",
+                    )
+            }));
+        }
+
+        // 3. A failed post-swap verify of a legacy build rolls back to the nested layout intact.
+        verifier
+            .fail_live_verify_after_swap
+            .store(true, Ordering::SeqCst);
+        let err = install(order_for("legacy-v3", "0.7.0", COMMIT_V3))
+            .await
+            .expect_err("post-swap verify failure must fail closed");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(err.message().contains("automatic rollback"));
+        verifier
+            .fail_live_verify_after_swap
+            .store(false, Ordering::SeqCst);
+        assert!(host_dir.join("Contents/MacOS/conn-cef-host").is_file());
+        assert!(
+            fs::read_to_string(live_app.join("Contents/MacOS/conn-app"))
+                .unwrap()
+                .contains(COMMIT_V2)
+        );
+
+        // 4. Mixed and incomplete nested layouts are refused before the swap.
+        for name in ["mixed", "missing-host"] {
+            let err = install(order_for(name, "0.7.0", COMMIT_V3))
+                .await
+                .expect_err("malformed layout must be refused");
+            assert!(
+                err.message().contains("Contents/MacOS"),
+                "{name}: unexpected error {err:?}"
+            );
+            assert!(
+                fs::read_to_string(live_app.join("Contents/MacOS/conn-app"))
+                    .unwrap()
+                    .contains(COMMIT_V2),
+                "{name}: live nested install must stay untouched"
+            );
+        }
+        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).unwrap();
+        assert_eq!(rec.source_commit, COMMIT_V2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn optional_panel_service_installs_upgrades_rolls_back_and_rejects_empty_misplaced_or_mixed()
+     {
+        const COMMIT_V4: &str = "4444444444444444444444444444444444444444";
+        const COMMIT_V5: &str = "5555555555555555555555555555555555555555";
+        const PANEL: &str = "Contents/MacOS/conn-panel-service";
+        const MISPLACED: &str =
+            "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-panel-service";
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let root = ApprovedMacApp::Commander.app_name();
+        let mixed: Vec<ApprovedHelper> = [
+            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+            &[
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ],
+        ]
+        .concat();
+        let without_panel = |layout: &[ApprovedHelper]| -> Vec<ApprovedHelper> {
+            layout
+                .iter()
+                .copied()
+                .filter(|helper| *helper != ApprovedHelper::ConnPanelService)
+                .collect()
+        };
+        let flat_no_panel = without_panel(COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS);
+        let nested_no_panel = without_panel(COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS);
+        let fake_panel: &[u8] = b"panel-service-binary";
+        type Variant<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a [ApprovedHelper],
+            Vec<(&'a str, &'a [u8])>,
+        );
+        let variants: Vec<Variant<'_>> = vec![
+            (
+                "flat-v1",
+                "0.5.0",
+                COMMIT_V1,
+                COMMANDER_FLAT_CEF_HELPERS,
+                vec![],
+            ),
+            (
+                "flat-panel-v2",
+                "0.6.0",
+                COMMIT_V2,
+                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                vec![],
+            ),
+            (
+                "nested-panel-v3",
+                "0.7.0",
+                COMMIT_V3,
+                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                vec![],
+            ),
+            (
+                "nested-v4",
+                "0.8.0",
+                COMMIT_V4,
+                COMMANDER_NESTED_CEF_HOST_HELPERS,
+                vec![],
+            ),
+            (
+                "flat-empty-panel",
+                "0.9.0",
+                COMMIT_V5,
+                &flat_no_panel,
+                vec![(PANEL, &[][..])],
+            ),
+            (
+                "nested-empty-panel",
+                "0.9.0",
+                COMMIT_V5,
+                &nested_no_panel,
+                vec![(PANEL, &[][..])],
+            ),
+            (
+                "nested-misplaced-panel",
+                "0.9.0",
+                COMMIT_V5,
+                &nested_no_panel,
+                vec![(MISPLACED, fake_panel)],
+            ),
+            (
+                "nested-panel-and-misplaced",
+                "0.9.0",
+                COMMIT_V5,
+                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                vec![(MISPLACED, fake_panel)],
+            ),
+            ("mixed-panel", "0.9.0", COMMIT_V5, &mixed, vec![]),
+            (
+                "flat-panel-extra",
+                "0.9.0",
+                COMMIT_V5,
+                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                vec![("Contents/MacOS/conn-unexpected", fake_panel)],
+            ),
+        ];
+        let mut router = Router::new();
+        let mut zips: HashMap<&str, (u64, String)> = HashMap::new();
+        for (name, version, commit, helpers, extra) in &variants {
+            let (bytes, sha) =
+                build_commander_zip_with_extra(root, version, commit, None, false, helpers, extra);
+            zips.insert(name, (bytes.len() as u64, sha));
+            let payload = Arc::new(bytes);
+            router = router.route(
+                &format!("/{name}.zip"),
+                get(move || {
+                    let b = (*payload).clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            );
+        }
+        let (base_url, server) = spawn_archive_server(router).await;
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let live_app = env.system_applications_dir.join("Commander.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        let order_for = |name: &str, version: &str, commit: &str| {
+            let (len, sha) = &zips[name];
+            make_order(version, commit, *len, sha, None, &format!("{name}.zip"))
+        };
+        let install = |order: AppInstallOrder| {
+            let verifier = verifier.clone();
+            let env = &env;
+            let fetcher = &fetcher;
+            async move {
+                run_with_deps(
+                    env,
+                    fetcher,
+                    verifier,
+                    &serde_json::to_value(&order).unwrap(),
+                    &RunControls::default(),
+                )
+                .await
+            }
+        };
+        let host_dir = live_app.join("Contents/Helpers/Commander CEF Host.app");
+        let live_panel = live_app.join(PANEL);
+        let panel_verified = |verifier: &FakeVerifier| {
+            verifier
+                .verify_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(target, deep)| !*deep && target.ends_with(PANEL))
+        };
+        let live_commit = || fs::read_to_string(live_app.join("Contents/MacOS/conn-app")).unwrap();
+
+        // 1. An older flat bundle without conn-panel-service installs unchanged.
+        install(order_for("flat-v1", "0.5.0", COMMIT_V1))
+            .await
+            .expect("flat install without panel service");
+        assert!(!live_panel.exists());
+        assert!(!panel_verified(&verifier));
+
+        // 2. Upgrade to flat + conn-panel-service: the daemon is verified as a flat helper.
+        verifier.verify_calls.lock().unwrap().clear();
+        let out: AppInstallReceipt = serde_json::from_value(
+            install(order_for("flat-panel-v2", "0.6.0", COMMIT_V2))
+                .await
+                .expect("flat install with panel service"),
+        )
+        .unwrap();
+        assert_eq!(out.previous_commit.as_deref(), Some(COMMIT_V1));
+        assert!(live_panel.is_file());
+        assert!(!host_dir.exists());
+        assert!(panel_verified(&verifier));
+
+        // 3. Upgrade to nested + conn-panel-service.
+        verifier.verify_calls.lock().unwrap().clear();
+        let out: AppInstallReceipt = serde_json::from_value(
+            install(order_for("nested-panel-v3", "0.7.0", COMMIT_V3))
+                .await
+                .expect("nested install with panel service"),
+        )
+        .unwrap();
+        assert_eq!(out.previous_commit.as_deref(), Some(COMMIT_V2));
+        assert!(live_panel.is_file());
+        assert!(host_dir.join("Contents/MacOS/conn-cef-host").is_file());
+        assert!(!host_dir.join("Contents/MacOS/conn-panel-service").exists());
+        assert!(!live_app.join("Contents/MacOS/conn-cef-helper").exists());
+        assert!(panel_verified(&verifier));
+
+        // 4. A failed post-swap verify of a nested build without the panel service rolls back to
+        // the nested + conn-panel-service install intact.
+        verifier
+            .fail_live_verify_after_swap
+            .store(true, Ordering::SeqCst);
+        let err = install(order_for("nested-v4", "0.8.0", COMMIT_V4))
+            .await
+            .expect_err("post-swap verify failure must fail closed");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(err.message().contains("automatic rollback"));
+        verifier
+            .fail_live_verify_after_swap
+            .store(false, Ordering::SeqCst);
+        assert!(live_panel.is_file());
+        assert!(host_dir.join("Contents/MacOS/conn-cef-host").is_file());
+        assert!(live_commit().contains(COMMIT_V3));
+
+        // 5. Upgrading to a nested build without conn-panel-service drops it cleanly.
+        verifier.verify_calls.lock().unwrap().clear();
+        install(order_for("nested-v4", "0.8.0", COMMIT_V4))
+            .await
+            .expect("nested install without panel service");
+        assert!(!live_panel.exists());
+        assert!(host_dir.join("Contents/MacOS/conn-cef-host").is_file());
+        assert!(!panel_verified(&verifier));
+
+        // 6. Empty, misplaced, mixed, or extra layouts are refused before the swap.
+        for name in [
+            "flat-empty-panel",
+            "nested-empty-panel",
+            "nested-misplaced-panel",
+            "nested-panel-and-misplaced",
+            "mixed-panel",
+            "flat-panel-extra",
+        ] {
+            let err = install(order_for(name, "0.9.0", COMMIT_V5))
+                .await
+                .expect_err("malformed panel service layout must be refused");
+            assert!(
+                err.message().contains("Contents/MacOS")
+                    || err.message().contains("conn-panel-service"),
+                "{name}: unexpected error {err:?}"
+            );
+            assert!(
+                live_commit().contains(COMMIT_V4),
+                "{name}: live install must stay untouched"
+            );
+            assert!(
+                !live_panel.exists(),
+                "{name}: live install must stay untouched"
+            );
+        }
+        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).unwrap();
+        assert_eq!(rec.source_commit, COMMIT_V4);
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn invalid_order_params_fail_validation_before_network_or_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
@@ -3872,7 +4366,7 @@ mod tests {
                     zip.start_file("Commander.app/Contents/MacOS/conn-app", exec_opts)
                         .unwrap();
                     zip.write_all(b"#!/bin/sh\necho v1\n").unwrap();
-                    for helper in ApprovedMacApp::Commander.expected_helpers() {
+                    for helper in COMMANDER_FLAT_CEF_HELPERS {
                         zip.start_file(
                             format!("Commander.app/{}", helper.relative_path()),
                             exec_opts,
@@ -5382,7 +5876,14 @@ mod tests {
     /// Materializes a Commander bundle (from a `root`-rooted release ZIP) at `dest`.
     fn seed_bundle_at(dest: &Path, root: &str, commit: &str) {
         let scratch = tempfile::tempdir().unwrap();
-        let (zip, _) = build_commander_zip_rooted(root, "0.4.0", commit, None, false);
+        let (zip, _) = build_commander_zip_rooted(
+            root,
+            "0.4.0",
+            commit,
+            None,
+            false,
+            COMMANDER_FLAT_CEF_HELPERS,
+        );
         let archive = scratch.path().join("seed.zip");
         fs::write(&archive, zip).unwrap();
         let staged = extract_hardened_app_zip(
@@ -5416,10 +5917,22 @@ mod tests {
     #[tokio::test]
     async fn installs_commander_app_and_legacy_conn_gpui_app_payloads_at_commander_app() {
         let cef = sample_cef_binding();
-        let (new_zip, new_sha) =
-            build_commander_zip_rooted("Commander.app", "0.5.0", COMMIT_V1, Some(&cef), true);
-        let (legacy_zip, legacy_sha) =
-            build_commander_zip_rooted(LEGACY_APP, "0.5.1", COMMIT_V2, Some(&cef), true);
+        let (new_zip, new_sha) = build_commander_zip_rooted(
+            "Commander.app",
+            "0.5.0",
+            COMMIT_V1,
+            Some(&cef),
+            true,
+            COMMANDER_FLAT_CEF_HELPERS,
+        );
+        let (legacy_zip, legacy_sha) = build_commander_zip_rooted(
+            LEGACY_APP,
+            "0.5.1",
+            COMMIT_V2,
+            Some(&cef),
+            true,
+            COMMANDER_FLAT_CEF_HELPERS,
+        );
         let new_len = new_zip.len() as u64;
         let legacy_len = legacy_zip.len() as u64;
         let (fetcher, _requests, server) =
@@ -5487,7 +6000,14 @@ mod tests {
             "Conn Server.app",
         ] {
             let scratch = tempfile::tempdir().unwrap();
-            let (zip, _) = build_commander_zip_rooted(bad_root, "0.5.0", COMMIT_V1, None, false);
+            let (zip, _) = build_commander_zip_rooted(
+                bad_root,
+                "0.5.0",
+                COMMIT_V1,
+                None,
+                false,
+                COMMANDER_FLAT_CEF_HELPERS,
+            );
             let archive = scratch.path().join("a.zip");
             fs::write(&archive, zip).unwrap();
             let err = extract_hardened_app_zip(
@@ -5499,8 +6019,14 @@ mod tests {
             assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "{bad_root}");
         }
         let scratch = tempfile::tempdir().unwrap();
-        let (mut mixed, _) =
-            build_commander_zip_rooted(LEGACY_APP, "0.5.0", COMMIT_V1, None, false);
+        let (mut mixed, _) = build_commander_zip_rooted(
+            LEGACY_APP,
+            "0.5.0",
+            COMMIT_V1,
+            None,
+            false,
+            COMMANDER_FLAT_CEF_HELPERS,
+        );
         {
             let mut writer = ZipWriter::new_append(Cursor::new(&mut mixed)).unwrap();
             writer
@@ -5535,8 +6061,14 @@ mod tests {
     #[tokio::test]
     async fn upgrades_verified_managed_legacy_conn_gpui_app_with_rollback() {
         let cef = sample_cef_binding();
-        let (zip, sha) =
-            build_commander_zip_rooted("Commander.app", "0.5.0", COMMIT_V2, Some(&cef), false);
+        let (zip, sha) = build_commander_zip_rooted(
+            "Commander.app",
+            "0.5.0",
+            COMMIT_V2,
+            Some(&cef),
+            false,
+            COMMANDER_FLAT_CEF_HELPERS,
+        );
         let zip_len = zip.len() as u64;
         let (fetcher, _requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
         let order = make_order("0.5.0", COMMIT_V2, zip_len, &sha, Some(cef), "v2.zip");
@@ -5616,8 +6148,14 @@ mod tests {
     #[tokio::test]
     async fn refuses_to_replace_or_delete_unrelated_apps_at_commander_or_legacy_path() {
         let cef = sample_cef_binding();
-        let (zip, sha) =
-            build_commander_zip_rooted("Commander.app", "0.5.0", COMMIT_V2, Some(&cef), false);
+        let (zip, sha) = build_commander_zip_rooted(
+            "Commander.app",
+            "0.5.0",
+            COMMIT_V2,
+            Some(&cef),
+            false,
+            COMMANDER_FLAT_CEF_HELPERS,
+        );
         let zip_len = zip.len() as u64;
         let (fetcher, requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
         let params = serde_json::to_value(make_order(

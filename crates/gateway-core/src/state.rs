@@ -421,6 +421,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Whether `node` is the Gateway's serving host (`ORBIT_SERVING_NODE`).
+    #[must_use]
+    pub fn is_serving_node(&self, node: &str) -> bool {
+        self.serving_node.as_deref() == Some(node)
+    }
+
     /// Connects to NATS as the Gateway's own nkey user.
     pub async fn connect(config: &Config) -> anyhow::Result<Self> {
         let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?;

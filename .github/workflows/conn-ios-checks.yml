@@ -701,16 +701,35 @@ jobs:
         run: |
           set -euo pipefail
           derived="${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}/ios-sim-derived"
-          xcodebuild \
-            -project Conn.xcodeproj \
-            -scheme Conn \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
-            -derivedDataPath "$derived" \
-            -only-testing:ConnTests \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            test
+          common=(
+            -project Conn.xcodeproj
+            -scheme Conn
+            -configuration Debug
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID"
+            -derivedDataPath "$derived"
+            -only-testing:ConnTests
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+          )
+          xcodebuild "${common[@]}" build-for-testing
+          log_file="${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}/xcodebuild-test.log"
+          for attempt in 1 2; do
+            set +e
+            xcodebuild "${common[@]}" test-without-building 2>&1 | tee "$log_file"
+            rc="${PIPESTATUS[0]}"
+            set -e
+            if [[ "$rc" -eq 0 ]]; then
+              exit 0
+            fi
+            if [[ "$attempt" -eq 1 ]] \
+              && grep -qE 'IXErrorDomain|Simulator device failed to install the application|Failed to install or launch the test runner' "$log_file" \
+              && ! grep -qE 'Test Case .* failed|error: .*\.swift' "$log_file"; then
+              echo "::warning::Transient iOS simulator install/launch error; retrying test-without-building once"
+              sleep 5
+              continue
+            fi
+            exit "$rc"
+          done
 
       - name: Shut down and delete disposable iOS simulator
         if: always() && env.SIMULATOR_UDID != ''

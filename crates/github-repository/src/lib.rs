@@ -216,6 +216,24 @@ impl RepositoryClient {
         Ok(pull)
     }
 
+    /// Closes pull request `number` without merging it. Requires Pull requests write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the number is invalid or GitHub refuses the update, such as `422` for a pull request that
+    /// merged meanwhile.
+    pub async fn close_pull_request(&self, number: u64) -> Result<()> {
+        let url = path(&self.repository, &["pulls", &pull_number(number)?])?;
+        let request = self
+            .request(Method::PATCH, url)
+            .json(&PullUpdate { state: "closed" });
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            return Err(Error::Http(response.status()));
+        }
+        Ok(())
+    }
+
     /// Lists the repository's open pull requests, most recently updated first. Requires Pull requests read.
     ///
     /// # Errors
@@ -343,15 +361,15 @@ impl RepositoryClient {
             .ok_or(Error::Response)
     }
 
-    /// Whether the pull request with node ID `id` is in the merge queue on exactly `head`. Requires Pull requests read.
+    /// Reads the merge queue state of the pull request with node ID `id` at `head`. Requires Pull requests read.
     ///
     /// # Errors
     ///
     /// Returns an error if the read cannot be completed.
-    pub async fn queued(&self, id: &str, head: &str) -> Result<bool> {
+    pub async fn queue_state(&self, id: &str, head: &str) -> Result<QueueState> {
         let body = QueueRequest {
             query: "query QueueEntry($id: ID!) {
-                node(id: $id) { ... on PullRequest { headRefOid mergeQueueEntry { id } } }
+                node(id: $id) { ... on PullRequest { headRefOid mergeQueue { id } mergeQueueEntry { id } } }
             }",
             variables: QueueVariables { id },
         };
@@ -364,10 +382,17 @@ impl RepositoryClient {
             .data
             .and_then(|data| data.node)
             .ok_or(Error::Response)?;
-        Ok(pull.head_ref_oid == head
+        if pull.head_ref_oid == head
             && pull
                 .merge_queue_entry
-                .is_some_and(|entry| !entry.id.is_empty()))
+                .is_some_and(|entry| !entry.id.is_empty())
+        {
+            Ok(QueueState::Queued)
+        } else if pull.merge_queue.is_some_and(|queue| !queue.id.is_empty()) {
+            Ok(QueueState::Available)
+        } else {
+            Ok(QueueState::Unavailable)
+        }
     }
 
     /// Takes the pull request with node ID `id` out of the merge queue. Requires Pull requests write.
@@ -690,6 +715,21 @@ pub struct Comment {
     pub html_url: String,
 }
 
+/// Merge queue state of a pull request at a checked head commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "admission must decide every queue state explicitly"
+)]
+pub enum QueueState {
+    /// The pull request is already in the merge queue on the checked head.
+    Queued,
+    /// The pull request's base branch has a merge queue, and this head is not in it.
+    Available,
+    /// The pull request's base branch has no GitHub merge queue enabled.
+    Unavailable,
+}
+
 /// The GitHub merge queue entry created by an enqueue mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
@@ -774,7 +814,18 @@ struct QueueData {
 #[serde(rename_all = "camelCase")]
 struct QueuePull {
     head_ref_oid: String,
+    merge_queue: Option<QueueNode>,
     merge_queue_entry: Option<MergeQueueEntry>,
+}
+
+#[derive(Deserialize)]
+struct QueueNode {
+    id: String,
+}
+
+#[derive(Serialize)]
+struct PullUpdate {
+    state: &'static str,
 }
 
 #[derive(Serialize)]

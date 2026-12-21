@@ -51,9 +51,9 @@ Track B updates host OS packages and Gateway-tracked Tools on managed Linux and 
 
 ### Scheduling and on-demand runs
 
-Set `ORBIT_NODE_MAINTENANCE_UTC` on the Gateway to an `HH:MM` UTC time (such as `03:00`) to enable the nightly scheduler. At each window, the Gateway lists managed Linux and macOS nodes that are currently online and starts a `node.maintenance` Operation for each one. Failures on one node are isolated and never block maintenance on other nodes.
+Set `ORBIT_NODE_MAINTENANCE_UTC` on the Gateway to an `HH:MM` UTC time (such as `03:00`) to enable the nightly scheduler. At each window, the Gateway lists managed Linux and macOS nodes that are currently online, excluding the Gateway's serving host, and starts a `node.maintenance` Operation for each one. Failures on one node are isolated and never block maintenance on other nodes.
 
-To run maintenance immediately for one node, call [`node:maintenance:run`](/api/node/maintenance-run).
+To run maintenance immediately for one node, including the serving host when you want to maintain it intentionally, call [`node:maintenance:run`](/api/node/maintenance-run).
 
 ### Linux `apt` ownership
 

@@ -12,10 +12,11 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use super::{
-    Author, CheckRun, CommitStatus, Error, Host, HostLock, HostResult, PullRequest, Refusal,
-    Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge, auto_merge_enabled,
+    Author, CheckRun, CommitStatus, Error, Host, HostLock, HostResult, PullRequest, QueueState,
+    Refusal, Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge, auto_merge_enabled,
     auto_merge_projects, ci_green, ci_not_green, conflicted, connected_repository,
-    dependency_group, enqueue, github_error, green_ci, outside_author, outside_task, queued,
+    dependency_group, enqueue, github_error, green_ci, merge_queue_unavailable, outside_author,
+    outside_task, queue_state,
     red_ci::{Checked, Red, RedCi, TrustedReviewers},
     resolve_services, reviewed_head, state,
     state::FirstCi,
@@ -23,7 +24,7 @@ use super::{
 use crate::github::{Review, workflow_run};
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-const RECORDED: [&str; 11] = [
+const RECORDED: [&str; 12] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -35,6 +36,7 @@ const RECORDED: [&str; 11] = [
     "tasks.pr_merge.dequeue_pending",
     "tasks.pr_merge.ci_not_green",
     "tasks.pr_merge.dependency_waiting",
+    "tasks.pr_merge.merge_queue_unavailable",
 ];
 
 /// Whether a red CI eviction recorded without its merge group starts the head's eviction round on this read.
@@ -515,6 +517,8 @@ async fn reconcile_task(
     // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
     if pull.state != "open" {
         state::closed(project, number).await?;
+        // Closed without a merge, whatever closed it: the task that published it is cancelled unless it reopens first.
+        crate::merged::closed_unmerged(project, number).await?;
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;
@@ -768,9 +772,14 @@ impl Admission<'_> {
         };
         let task = *target;
         let head = self.admissible(&repository, task, &pull).await?;
-        if queued(&repository, &pull, &head).await? {
-            reviews.set_admission_refusal(task, None).await?;
-            return Ok(false);
+        match queue_state(&repository, &pull, &head).await? {
+            QueueState::Queued => {
+                reviews.set_admission_refusal(task, None).await?;
+                return Ok(false);
+            }
+            // Refused before the operation starts, so no tick spends a `tasks.pr_merge` on a branch without a queue.
+            QueueState::Unavailable => return Err(merge_queue_unavailable()),
+            QueueState::Available => {}
         }
         auto_merge_enabled(&**host, project).await?;
         let worker = Arc::clone(host);
@@ -896,7 +905,20 @@ async fn reconcile_standalone(
         );
         return Ok(false);
     }
-    if queued(repository, &pull, &head).await? || !enabled(&**host, project).await? {
+    match queue_state(repository, &pull, &head).await? {
+        QueueState::Queued => return Ok(false),
+        QueueState::Unavailable => {
+            tracing::debug!(
+                project,
+                pr = number,
+                code = merge_queue_unavailable().code,
+                "The pull request is not admitted to the queue"
+            );
+            return Ok(false);
+        }
+        QueueState::Available => {}
+    }
+    if !enabled(&**host, project).await? {
         return Ok(false);
     }
     // GitHub checks the expected head as part of the mutation, including pushes after the reads.

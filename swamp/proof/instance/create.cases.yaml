@@ -490,6 +490,14 @@ cases:
               - {path: status, equals: succeeded}
               - {path: result.deployed, equals: false}
               - {path: result.commit, equals: "${seeded}"}
+      # The inner broker's auth config matches the deployed Hub runtime (including the $SYS account advisories).
+      - node_sh:
+          on: app-dev
+          timeout: 30
+          cmd: |
+            set -eu
+            incus exec --project orbit-nested "instance-${staged}" -- incus exec gateway -- cat /etc/nats/nats-auth.conf
+          contains: ["SYS.ACCOUNT.ORBIT.CONNECT"]
       - api:
           method: GET
           path: "instances/${plain}"

@@ -407,6 +407,7 @@ mod tests {
                     detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
                     transport_ports: Some(state.firewall_ports.transport()),
                     in_sync: Some(true),
+                    wireguard_listen_port: None,
                 }),
                 reserved: BTreeMap::new(),
             },

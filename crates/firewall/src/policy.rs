@@ -307,6 +307,16 @@ impl HostPolicy {
             })
     }
 
+    /// Whether `port` (a single port or `first:last` range) overlaps any `WireGuard` listen port in the floor.
+    pub(crate) fn covers_wireguard_port(&self, port: &str) -> bool {
+        let Some((start, end)) = port_range(port) else {
+            return false;
+        };
+        self.wireguard_ports
+            .iter()
+            .any(|&wg| (start..=end).contains(&wg))
+    }
+
     /// Validates the host policy's interface names, ports, and labels.
     ///
     /// # Errors
@@ -1045,7 +1055,7 @@ fn internal(comment: &str) -> bool {
     comment.starts_with("floor:")
 }
 
-fn interface_text(data: &[u8]) -> String {
+pub(crate) fn interface_text(data: &[u8]) -> String {
     let end = data.iter().position(|b| *b == 0);
     let name = String::from_utf8_lossy(&data[..end.unwrap_or(data.len())]).into_owned();
     if end.is_none() && data.len() < 16 {
@@ -1055,7 +1065,7 @@ fn interface_text(data: &[u8]) -> String {
     }
 }
 
-fn address_text(network: &[u8], mask: Option<&[u8]>) -> Option<String> {
+pub(crate) fn address_text(network: &[u8], mask: Option<&[u8]>) -> Option<String> {
     let ip = match network.len() {
         4 => IpAddr::from(<[u8; 4]>::try_from(network).ok()?),
         16 => IpAddr::from(<[u8; 16]>::try_from(network).ok()?),

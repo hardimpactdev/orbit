@@ -18,11 +18,12 @@ enum ScreenProtocol {
 enum FrameTag: UInt8 {
     /// A UTF-8 JSON control message.
     case json = 0x00
-    /// An `avcC` decoder configuration record.
+    /// A decoder configuration record (ISO/IEC 14496-15): `avcC` when `config.codec` is absent
+    /// or `"h264"`, `hvcC` when `config.codec` is `"hevc"`.
     case avcConfig = 0x01
-    /// An H.264 IDR access unit, AVCC framed.
+    /// A keyframe access unit (H.264 IDR or HEVC IRAP: BLA/IDR/CRA), 4-byte length-prefixed.
     case keyFrame = 0x02
-    /// An H.264 non-IDR access unit, AVCC framed.
+    /// A non-keyframe access unit, 4-byte length-prefixed.
     case deltaFrame = 0x03
 }
 
@@ -80,6 +81,13 @@ enum DisplayMode: String, Codable, Equatable {
     case dynamic
 }
 
+/// Video codec negotiated for the stream (`ScreenCodec` in Rust).
+/// Absent `codecs` in `configure` or absent `codec` in `config` means `h264`.
+enum VideoCodec: String, Codable, Equatable {
+    case h264
+    case hevc
+}
+
 struct StreamConfig: Equatable {
     var epoch: UInt64
     var displayID: UInt32
@@ -89,6 +97,7 @@ struct StreamConfig: Equatable {
     var encodedHeight: UInt32
     var scale: Float
     var mode: DisplayMode
+    var codec: VideoCodec
 }
 
 /// A JSON message the helper sends (`ScreenServerMessage` in Rust).
@@ -122,6 +131,7 @@ enum HelperMessage: Encodable {
         case encodedHeight = "encoded_height"
         case scale
         case mode
+        case codec
         case text
         case code
         case message
@@ -153,6 +163,7 @@ enum HelperMessage: Encodable {
             try c.encode(config.encodedHeight, forKey: .encodedHeight)
             try c.encode(config.scale, forKey: .scale)
             try c.encode(config.mode, forKey: .mode)
+            try c.encode(config.codec, forKey: .codec)
         case let .clipboard(text):
             try c.encode("clipboard", forKey: .type)
             try c.encode(text, forKey: .text)
@@ -216,6 +227,8 @@ struct ConfigureRequest: Equatable {
     /// The client's view in points, for `dynamic`.
     var logicalWidth: UInt32?
     var logicalHeight: UInt32?
+    /// Codecs the client can decode. Absent keeps the current codec preference.
+    var codecs: [VideoCodec]?
 }
 
 /// A JSON message the helper receives (`ScreenClientMessage` in Rust).
@@ -239,6 +252,7 @@ enum ClientMessage: Decodable {
         case mode
         case logicalWidth = "logical_width"
         case logicalHeight = "logical_height"
+        case codecs
         case epoch
         case kind
         case x
@@ -267,7 +281,9 @@ enum ClientMessage: Decodable {
                 // A mode this helper does not know keeps the current one.
                 mode: try c.decodeIfPresent(String.self, forKey: .mode).flatMap(DisplayMode.init(rawValue:)),
                 logicalWidth: try c.decodeIfPresent(UInt32.self, forKey: .logicalWidth),
-                logicalHeight: try c.decodeIfPresent(UInt32.self, forKey: .logicalHeight)
+                logicalHeight: try c.decodeIfPresent(UInt32.self, forKey: .logicalHeight),
+                // Unknown codec names are ignored; absent keeps the current list.
+                codecs: try c.decodeIfPresent([String].self, forKey: .codecs)?.compactMap(VideoCodec.init(rawValue:))
             ))
         case "request_keyframe":
             self = .requestKeyframe

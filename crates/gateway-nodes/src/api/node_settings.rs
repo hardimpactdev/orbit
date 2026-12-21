@@ -32,6 +32,7 @@ use super::{
 use crate::{
     AppState, access,
     db::{self, node_settings as sdb},
+    operations::cluster_routes::RouteChanges,
 };
 
 pub fn routes(route: &mut super::Api<'_>) {
@@ -631,20 +632,28 @@ async fn update_node(
         next.caddy_http_port != current.settings.caddy_http_port
             || next.caddy_https_port != current.settings.caddy_https_port
     });
-    if (lan_ip.is_some() || address.is_some() || caddy_ports_changed)
-        && let Some(cluster) = db::clusters::for_member(&current.name).await?
-        && ((cluster.state == db::clusters::State::Active
-            && (cluster.has_router() || cluster.mode == db::clusters::Mode::Direct))
-            || cluster
-                .router_status
-                .as_deref()
-                .is_some_and(|status| status != "active"))
-    {
-        return Err(ApiError::conflict(
-            "cluster.router_change_required",
-            "Deactivate the Cluster and finish its Router changes before changing a member's addresses or Caddy ports.",
-        ));
+    // A repeated `lan_ip` or `wireguard_ip` retries the unfinished Cluster refresh of the addresses already committed.
+    let pending_refresh = db::clusters::lan_refresh(&current.name).await?.is_some();
+    let lan_retry = lan_ip.is_none() && body.contains_key("lan_ip") && pending_refresh;
+    let wireguard_retry = address.is_none() && body.contains_key("wireguard_ip") && pending_refresh;
+    let change = ClusterAddressChange {
+        lan: lan_ip.is_some() || lan_retry,
+        wireguard: address.is_some() || wireguard_retry,
+        caddy_ports: caddy_ports_changed,
+    };
+    let live = check_cluster_change(
+        db::clusters::for_member(&current.name).await?.as_ref(),
+        &current.name,
+        change,
+    )?;
+    if live.is_some() {
+        check_lan_fallback(&current, lan_ip, address.as_deref()).await?;
     }
+    // Cluster routing and membership changes wait for the refresh, and it waits for theirs.
+    let cluster_lock = match live {
+        Some(id) => Some(lock_cluster(state, &current.name, id, change).await?),
+        None => None,
+    };
     if let Some(lan_ip) = lan_ip
         && let Some(previous) = current
             .lan_ip
@@ -682,7 +691,7 @@ async fn update_node(
         && address.is_none()
         && lan_ip.is_none()
         && resolver.is_none();
-    super::transaction(async || {
+    let router_refresh = super::transaction(async || {
         let fresh = find_node(&current.name).await?;
         if requested_name.is_none() {
             ensure_no_node_claim(state, &names)?;
@@ -717,19 +726,21 @@ async fn update_node(
             next.caddy_http_port != fresh.settings.caddy_http_port
                 || next.caddy_https_port != fresh.settings.caddy_https_port
         });
-        if (lan_ip.is_some() || address.is_some() || fresh_caddy_ports_changed)
-            && let Some(cluster) = db::clusters::for_member(&fresh.name).await?
-            && ((cluster.state == db::clusters::State::Active && cluster.has_router())
-                || cluster
-                    .router_status
-                    .as_deref()
-                    .is_some_and(|status| status != "active"))
-        {
-            return Err(ApiError::conflict(
-                "cluster.router_change_required",
-                "Deactivate the Cluster and finish its Router changes before changing a member's addresses or Caddy ports.",
-            ));
+        let fresh_change = ClusterAddressChange {
+            caddy_ports: fresh_caddy_ports_changed,
+            ..change
+        };
+        let fresh_cluster = db::clusters::for_member(&fresh.name).await?;
+        if check_cluster_change(fresh_cluster.as_ref(), &fresh.name, fresh_change)? != live {
+            return Err(cluster_changed());
         }
+        if live.is_some() {
+            check_lan_fallback(&fresh, lan_ip, address.as_deref()).await?;
+        }
+        let router_refresh = match live {
+            Some(id) => needs_router_refresh(&fresh, id, lan_ip, address.is_some()).await?,
+            None => false,
+        };
         unchanged = name.is_none()
             && platform.is_none()
             && key.is_none()
@@ -765,13 +776,37 @@ async fn update_node(
             }
             sdb::set_lan_ip(&current.name, lan_ip).await?;
         }
+        if let Some(id) = live
+            && router_refresh
+        {
+            // A WireGuard address is never an obsolete source: the Router admits the whole WireGuard network. A
+            // WireGuard-only change keeps the obsolete LAN sources and DNS work of an unfinished refresh.
+            let (previous, next) = match lan_ip {
+                Some(next) => (fresh.lan_ip.clone(), next.map(|ip| ip.to_string())),
+                None => (None, None),
+            };
+            db::clusters::record_lan_refresh(
+                id,
+                &current.name,
+                previous.as_deref(),
+                next.as_deref(),
+                chrono::Utc::now(),
+            )
+            .await?;
+        }
+        // Outside an active Router Cluster nothing admits an earlier address: a deactivated Cluster's Router was
+        // withdrawn, and its next activation or Router change applies every member's address in full. A `lan_ip` or
+        // `wireguard_ip` sent then, changed or the same, ends an unfinished refresh.
+        if live.is_none() && (body.contains_key("lan_ip") || body.contains_key("wireguard_ip")) {
+            db::clusters::finish_lan_refresh(&current.name).await?;
+        }
         if let Some((next, _)) = resolver {
             sdb::set_dns_server_override(&current.name, next).await?;
         }
         if let Some(new) = name {
             sdb::rename(&current.name, new).await?;
         }
-        Ok(())
+        Ok(router_refresh)
     })
     .await?;
     if !unchanged {
@@ -792,7 +827,9 @@ async fn update_node(
             .roles
             .iter()
             .any(|r| r.role == "dns" && r.status == "active");
-    if key.is_some() || address.is_some() || name.is_some() || dns_lan_changed {
+    // A repeated `wireguard_ip` whose refresh is unfinished resends the peers too: an earlier hub update may have
+    // failed.
+    if key.is_some() || address.is_some() || name.is_some() || dns_lan_changed || wireguard_retry {
         crate::vpn::refresh(state).await;
     }
     let resolver_converge = match resolver {
@@ -800,6 +837,26 @@ async fn update_node(
             Some(converge_resolver(state, &current, &renamed, next, proof).await?)
         }
         None => None,
+    };
+    // The addresses are committed: the Cluster converges on them while it stays active. A failure leaves the change
+    // recorded, and repeating the same request retries the refresh. A WireGuard-only change that leaves the Router's
+    // upstream as it was needs no Router refresh.
+    let cluster_refresh = match (live, cluster_lock) {
+        (Some(id), Some(_lock)) if router_refresh => Some(
+            crate::operations::clusters::refresh_member(state, id, &renamed)
+                .await
+                .map_err(|error| {
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "cluster.member_refresh_failed",
+                        format!(
+                            "Node {renamed}'s addresses are saved, but its Cluster did not converge on them: {}. Repeat the same request to retry.",
+                            error.message()
+                        ),
+                    )
+                })?,
+        ),
+        _ => None,
     };
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
@@ -823,14 +880,162 @@ async fn update_node(
             },
         )
     });
+    let mut meta = Map::new();
     if unchanged {
         // Orbit's `UpdateNodeResult::Unchanged`: nothing was written.
-        reply["meta"] = json!({"skipped": "node.unchanged"});
+        meta.insert("skipped".into(), json!("node.unchanged"));
     }
     if let Some(outcome) = resolver_converge {
-        reply["meta"] = json!({"dns_server_converge": outcome});
+        meta.insert("dns_server_converge".into(), outcome);
+    }
+    if let Some(outcome) = cluster_refresh {
+        meta.insert("cluster_refresh".into(), outcome);
+    }
+    if !meta.is_empty() {
+        reply["meta"] = Value::Object(meta);
     }
     Ok(Json(reply))
+}
+
+/// The address and port parts of a node change that a Cluster's routing depends on.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClusterAddressChange {
+    lan: bool,
+    wireguard: bool,
+    caddy_ports: bool,
+}
+
+fn router_change_required(message: impl Into<String>) -> ApiError {
+    ApiError::conflict("cluster.router_change_required", message)
+}
+
+fn cluster_changed() -> ApiError {
+    ApiError::conflict(
+        "cluster.router_busy",
+        "The Cluster's routing or membership changed during the request. Retry it.",
+    )
+}
+
+/// Decides whether a member's address change is allowed. Answers the Cluster that must converge on it while it stays
+/// active: only a LAN or WireGuard address change of a member other than the Router of an active Cluster in Router
+/// mode. The same check runs before the transaction, under the Cluster lock, and inside the transaction.
+///
+/// Refused with `409 cluster.router_change_required`: any change while a Router change is unfinished; any change in an
+/// active Cluster in direct mode; a Caddy port change in an active Cluster with a Router, also alongside an address
+/// change; and any address change of the active Router itself, which needs a Router cutover.
+fn check_cluster_change(
+    cluster: Option<&db::clusters::Cluster>,
+    node: &str,
+    change: ClusterAddressChange,
+) -> ApiResult<Option<i64>> {
+    use db::clusters::{Mode, State};
+    let Some(cluster) = cluster else {
+        return Ok(None);
+    };
+    if !(change.lan || change.wireguard || change.caddy_ports) {
+        return Ok(None);
+    }
+    if cluster.retiring_router.is_some()
+        || !matches!(cluster.router_status.as_deref(), None | Some("active"))
+    {
+        return Err(router_change_required(
+            "Finish the Cluster's Router change before changing a member's addresses or Caddy ports.",
+        ));
+    }
+    if cluster.state != State::Active {
+        return Ok(None);
+    }
+    if cluster.mode == Mode::Direct {
+        return Err(router_change_required(
+            "The Cluster serves its private names directly: deactivate it before changing a member's addresses or Caddy ports.",
+        ));
+    }
+    if !cluster.has_router() {
+        return Ok(None);
+    }
+    if change.caddy_ports {
+        return Err(router_change_required(
+            "Deactivate the Cluster and finish its Router changes before changing a member's Caddy ports.",
+        ));
+    }
+    if cluster.router.as_deref() == Some(node) {
+        return Err(router_change_required(format!(
+            "Node {node} is the Cluster's active Router: moving its addresses needs a Router change."
+        )));
+    }
+    Ok(Some(cluster.id))
+}
+
+/// A Route owner whose LAN address is cleared falls back to its WireGuard address as the Router's upstream: the one
+/// `wireguard_ip` sets in the same request, else its current one.
+async fn check_lan_fallback(
+    node: &db::Node,
+    lan_ip: Option<Option<Ipv4Addr>>,
+    wireguard_ip: Option<&str>,
+) -> ApiResult<()> {
+    if lan_ip == Some(None)
+        && wireguard_ip
+            .or(node.wireguard_ip.as_deref())
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            .is_none()
+        && db::clusters::owns_private_routes(&node.name).await?
+    {
+        return Err(ApiError::conflict(
+            "cluster.lan_ip_required",
+            format!(
+                "Node {} serves private Routes through the Cluster Router and has no WireGuard address to fall back to: keep its LAN address.",
+                node.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the live Cluster `id` must refresh its Router for the member's change: any LAN change, any unfinished
+/// refresh, and a WireGuard change that moves the Router's upstream, which is the WireGuard address only for a Route
+/// owner without a LAN address. `node` is the member's record before the change.
+async fn needs_router_refresh(
+    node: &db::Node,
+    id: i64,
+    lan_ip: Option<Option<Ipv4Addr>>,
+    wireguard_changed: bool,
+) -> ApiResult<bool> {
+    if lan_ip.is_some()
+        || db::clusters::lan_refresh(&node.name)
+            .await?
+            .is_some_and(|pending| pending.cluster_id == id)
+    {
+        return Ok(true);
+    }
+    Ok(wireguard_changed
+        && node.lan_ip.is_none()
+        && db::clusters::owns_private_routes(&node.name).await?)
+}
+
+/// Holds the Cluster as Route publication and Router changes do, then checks again under the lock: an Operation
+/// admitted before it may still run, and the membership or routing may have changed.
+async fn lock_cluster<'a>(
+    state: &'a AppState,
+    node: &'a str,
+    id: i64,
+    change: ClusterAddressChange,
+) -> ApiResult<RouteChanges<'a>> {
+    let lock = RouteChanges::lock(state, [node])
+        .await
+        .map_err(|error| ApiError::conflict("cluster.router_busy", error.message().to_owned()))?;
+    let cluster = db::clusters::for_member(node).await?;
+    if cluster.as_ref().and_then(|c| c.active_router()).is_none()
+        || check_cluster_change(cluster.as_ref(), node, change)? != Some(id)
+    {
+        return Err(cluster_changed());
+    }
+    if db::clusters::router_busy(id).await? || db::clusters::membership_busy(node).await? {
+        return Err(ApiError::conflict(
+            "cluster.router_busy",
+            "Another change is running on the Cluster.",
+        ));
+    }
+    Ok(lock)
 }
 
 fn parse_resolver(raw: &str) -> ApiResult<Ipv4Addr> {
@@ -875,6 +1080,7 @@ async fn check_resolver(
     }
     if !node.agent
         || node.platform != "linux"
+        || state.is_serving_node(&node.name)
         || node
             .roles
             .iter()
@@ -1026,8 +1232,147 @@ mod handler_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_key;
+    use super::{ClusterAddressChange, canonical_key, check_cluster_change};
+    use crate::db::clusters::{Cluster, Mode, State};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    fn cluster(state: State, mode: Mode, router: Option<&str>, status: Option<&str>) -> Cluster {
+        let now = chrono::Utc::now();
+        Cluster {
+            id: 7,
+            name: "dev".into(),
+            tld: Some("test".into()),
+            state,
+            mode,
+            router: router.map(Into::into),
+            router_status: status.map(Into::into),
+            retiring_router: None,
+            nodes: vec!["beast".into(), "studio".into()],
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    const LAN: ClusterAddressChange = ClusterAddressChange {
+        lan: true,
+        wireguard: false,
+        caddy_ports: false,
+    };
+
+    fn code(result: crate::api::ApiResult<Option<i64>>) -> String {
+        result.unwrap_err().code.to_owned()
+    }
+
+    const WIREGUARD: ClusterAddressChange = ClusterAddressChange {
+        lan: false,
+        wireguard: true,
+        caddy_ports: false,
+    };
+
+    #[test]
+    fn only_an_address_change_of_a_non_router_member_of_an_active_router_cluster_runs_live() {
+        let routed = cluster(State::Active, Mode::Router, Some("beast"), Some("active"));
+        for change in [
+            LAN,
+            WIREGUARD,
+            ClusterAddressChange {
+                wireguard: true,
+                ..LAN
+            },
+        ] {
+            assert_eq!(
+                check_cluster_change(Some(&routed), "studio", change).unwrap(),
+                Some(7)
+            );
+        }
+        // No change, no Cluster, an inactive Cluster or an active one without a Router: nothing to converge.
+        let none = ClusterAddressChange::default();
+        assert_eq!(
+            check_cluster_change(Some(&routed), "studio", none).unwrap(),
+            None
+        );
+        assert_eq!(check_cluster_change(None, "studio", LAN).unwrap(), None);
+        let inactive = cluster(State::Inactive, Mode::Router, Some("beast"), Some("active"));
+        let ports = ClusterAddressChange {
+            caddy_ports: true,
+            ..LAN
+        };
+        assert_eq!(
+            check_cluster_change(Some(&inactive), "studio", ports).unwrap(),
+            None
+        );
+        let bare = cluster(State::Active, Mode::Router, None, None);
+        assert_eq!(
+            check_cluster_change(Some(&bare), "studio", LAN).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn router_moves_transitions_direct_mode_and_mixed_changes_are_refused() {
+        let required = "cluster.router_change_required";
+        let routed = cluster(State::Active, Mode::Router, Some("beast"), Some("active"));
+        for change in [
+            LAN,
+            WIREGUARD,
+            ClusterAddressChange {
+                wireguard: true,
+                ..LAN
+            },
+        ] {
+            assert_eq!(
+                code(check_cluster_change(Some(&routed), "beast", change)),
+                required
+            );
+        }
+        for change in [
+            ClusterAddressChange {
+                caddy_ports: true,
+                ..LAN
+            },
+            ClusterAddressChange {
+                caddy_ports: true,
+                ..WIREGUARD
+            },
+            ClusterAddressChange {
+                lan: false,
+                caddy_ports: true,
+                wireguard: false,
+            },
+        ] {
+            assert_eq!(
+                code(check_cluster_change(Some(&routed), "studio", change)),
+                required
+            );
+        }
+        let direct = cluster(State::Active, Mode::Direct, None, None);
+        for change in [LAN, WIREGUARD] {
+            assert_eq!(
+                code(check_cluster_change(Some(&direct), "studio", change)),
+                required
+            );
+        }
+        for status in ["staging", "activating", "deactivating", "withdrawing"] {
+            let moving = cluster(State::Active, Mode::Router, Some("beast"), Some(status));
+            for change in [LAN, WIREGUARD] {
+                assert_eq!(
+                    code(check_cluster_change(Some(&moving), "studio", change)),
+                    required
+                );
+            }
+            let moving = cluster(State::Inactive, Mode::Router, Some("beast"), Some(status));
+            assert_eq!(
+                code(check_cluster_change(Some(&moving), "studio", LAN)),
+                required
+            );
+        }
+        let mut retiring = routed.clone();
+        retiring.retiring_router = Some("shark".into());
+        assert_eq!(
+            code(check_cluster_change(Some(&retiring), "studio", LAN)),
+            required
+        );
+    }
 
     #[test]
     fn wireguard_keys_must_be_canonical_32_byte_base64() {

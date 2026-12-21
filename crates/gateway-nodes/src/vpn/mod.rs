@@ -857,6 +857,7 @@ pub async fn converge_after_dns_move(state: &AppState) -> JobResult {
     {
         if !node.agent
             || node.platform != "linux"
+            || state.is_serving_node(&node.name)
             || node.wireguard_ip.is_none()
             || hub.as_deref() == Some(node.name.as_str())
             || db::node_removal::claimed(&node.name)
@@ -970,6 +971,9 @@ pub enum PeerConverge {
 
 /// Converges the tunnel independently of the node's roles and Tools.
 pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> JobResult {
+    if state.is_serving_node(node) {
+        return Ok(json!({"skipped": "vpn.peer_unmanaged"}));
+    }
     let Some(hub) = hub().await.map_err(db_err)? else {
         return Ok(json!({"skipped": "vpn.inactive"}));
     };
@@ -1006,6 +1010,7 @@ async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobR
     };
     if !n.agent
         || n.platform != "linux"
+        || state.is_serving_node(node)
         || node == hub.node.name
         || db::node_removal::claimed(node).await.map_err(db_err)?
     {
@@ -1090,6 +1095,7 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
         .filter(|n| {
             n.agent
                 && n.platform == "linux"
+                && !state.is_serving_node(&n.name)
                 && state.presence.is_online(&n.name)
                 && hub.node.name != n.name
         })
@@ -1138,6 +1144,13 @@ pub async fn converge_resolver(state: &AppState, node: &str) -> JobResult {
         out["hub_update"] = publish_hub(state, Push::Changed).await?;
     }
     Ok(out)
+}
+
+/// Sends the hub every peer at its current address and waits for its answer, unless it already holds exactly that
+/// input. A Cluster Router reaches a member at its WireGuard address only after this. Without a converged VPN there
+/// is no hub to tell. A failed or unanswered send is an error, and the caller's retry sends again.
+pub async fn accept_peers(state: &AppState) -> JobResult {
+    publish_hub(state, Push::Changed).await
 }
 
 /// Start or refresh the managed hub explicitly.

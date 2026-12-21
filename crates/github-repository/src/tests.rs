@@ -167,6 +167,52 @@ async fn enqueue_binds_the_expected_head_and_refuses_graphql_errors() {
 }
 
 #[tokio::test]
+async fn queue_state_reads_the_entry_at_the_head_and_the_base_branch_queue() {
+    let mock = Server::start(Router::new().route(
+        "/api/graphql",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            app_headers(&headers);
+            let query = body["query"].as_str().expect("query");
+            assert!(query.contains("mergeQueue { id }"));
+            assert!(query.contains("mergeQueueEntry { id }"));
+            let entry = |id: &str| json!({"id": id});
+            let (queue, queued) = match body["variables"]["id"].as_str() {
+                Some("PR_QUEUED") => (Some(entry("MQ_1")), Some(entry("MQE_1"))),
+                Some("PR_ENTRY_WITHOUT_QUEUE") => (None, Some(entry("MQE_1"))),
+                Some("PR_AVAILABLE") => (Some(entry("MQ_1")), None),
+                Some("PR_UNAVAILABLE") => (None, None),
+                Some("PR_EMPTY") => (Some(entry("")), Some(entry(""))),
+                Some("PR_EMPTY_ENTRY") => (Some(entry("MQ_1")), Some(entry(""))),
+                id => panic!("unexpected pull request: {id:?}"),
+            };
+            Json(json!({"data": {"node": {
+                "headRefOid": HEAD, "mergeQueue": queue, "mergeQueueEntry": queued
+            }}}))
+        }),
+    ))
+    .await;
+    let client = mock.client("/api/v3/");
+    let state = async |id: &str, head: &str| client.queue_state(id, head).await;
+    assert_eq!(state("PR_QUEUED", HEAD).await, Ok(QueueState::Queued));
+    assert_eq!(state("PR_AVAILABLE", HEAD).await, Ok(QueueState::Available));
+    assert_eq!(
+        state("PR_UNAVAILABLE", HEAD).await,
+        Ok(QueueState::Unavailable)
+    );
+    // An entry on another head does not count as queued at the checked head.
+    assert_eq!(state("PR_QUEUED", STALE).await, Ok(QueueState::Available));
+    assert_eq!(
+        state("PR_ENTRY_WITHOUT_QUEUE", STALE).await,
+        Ok(QueueState::Unavailable)
+    );
+    assert_eq!(state("PR_EMPTY", HEAD).await, Ok(QueueState::Unavailable));
+    assert_eq!(
+        state("PR_EMPTY_ENTRY", HEAD).await,
+        Ok(QueueState::Available)
+    );
+}
+
+#[tokio::test]
 async fn reads_and_posts_pr_comments_using_the_issue_comments_endpoint() {
     let mock = Server::start(
         Router::new().route(
@@ -255,5 +301,38 @@ fn workflow_runs_are_read_from_actions_details_urls() {
     assert_eq!(
         workflow_run("https://github.com/o/r/actions/runs/x/job/1"),
         None
+    );
+}
+
+#[tokio::test]
+async fn closes_a_pull_request_and_reports_githubs_refusal() {
+    let mock = Server::start(
+        Router::new()
+            .route(
+                "/repos/org/app/pulls/42",
+                axum::routing::patch(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    app_headers(&headers);
+                    assert_eq!(body, json!({"state": "closed"}));
+                    Json(json!({"number": 42, "state": "closed"}))
+                }),
+            )
+            .route(
+                "/repos/org/app/pulls/43",
+                axum::routing::patch(|| async { StatusCode::UNPROCESSABLE_ENTITY }),
+            ),
+    )
+    .await;
+    let client = mock.client("");
+    client
+        .close_pull_request(42)
+        .await
+        .expect("close the pull request");
+    assert_eq!(
+        client.close_pull_request(43).await,
+        Err(Error::Http(StatusCode::UNPROCESSABLE_ENTITY))
+    );
+    assert_eq!(
+        client.close_pull_request(44).await,
+        Err(Error::Http(StatusCode::NOT_FOUND))
     );
 }

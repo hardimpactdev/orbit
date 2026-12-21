@@ -35,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -268,7 +269,12 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
     if sel.server:
         # The groups CI runs (conn-server-checks.yml): fmt, clippy, tests, decode-check,
         # gateway-api --check, cargo-deny, the sealed runner; then the release-build flows.
-        steps += [Step("conn-server", f"tools/check.sh --group {g}", "conn/apps/server", ["tools/check.sh", "--group", g], {"CARGO_INCREMENTAL": "0"}) for g in ("rust", "flows")]
+        for group in ("rust", "flows"):
+            env = {"CARGO_INCREMENTAL": "0"}
+            if group == "rust":
+                env["CONN_SERVER_PACKAGES"] = sel.conn_jobs()["conn_server_packages"]
+            steps.append(Step("conn-server", f"tools/check.sh --group {group}", "conn/apps/server",
+                              ["tools/check.sh", "--group", group], env))
     if sel.release_tools and not sel.server:
         # Conn Server's release tools without the server checks (whose check.sh --group rust runs this
         # suite): CI's tooling step, the same files.
@@ -413,6 +419,51 @@ def missing_tool(s: Step, argv: list[str] | None = None) -> str:
 # still lists every setup failure.
 EXIT_PASSED, EXIT_CHECK, EXIT_SETUP = 0, 1, 2
 STATUS = {EXIT_PASSED: "passed", EXIT_CHECK: "check_failure", EXIT_SETUP: "setup_failure"}
+# The agent keeps the first 64 summaries (crates/proto/src/instance_check.rs).
+REPORT_STEPS = 64
+
+
+def conn_timings(path: Path, rc: int) -> list[dict]:
+    """Only use a complete check.sh run whose timings agree with its exit status."""
+    steps = []
+    try:
+        if path.is_symlink() or not path.is_file():
+            return []
+        with path.open("rb") as stream:
+            data = stream.read(64 * 1024 + 1)
+        if len(data) > 64 * 1024:
+            return []
+        for line in data.splitlines():
+            record = json.loads(line)
+            label, result, seconds = record["label"], record["result"], record["seconds"]
+            if (not isinstance(label, str) or not label.strip() or len(label) > 96 or not label.isprintable()
+                    or result not in ("passed", "failed", "skipped")
+                    or type(seconds) is not int or not 0 <= seconds <= 3600):
+                return []
+            steps.append({"group": "conn-server", "step": label, "result": result,
+                          "failure": "check" if result == "failed" else None, "seconds": seconds})
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return []
+    # A killed check or a failed write can leave a valid JSONL prefix.
+    if not steps or steps[-1]["step"] != "canary" or steps[-1]["result"] == "skipped" or outcome(steps) != rc:
+        return []
+    return steps
+
+
+def run_program(s: Step, argv: list[str], timings: bool) -> tuple[int, list[dict]]:
+    env = {**os.environ, **s.env}
+    if timings and s.group == "conn-server" and argv == ["tools/check.sh", "--group", "rust"]:
+        try:
+            directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        except OSError:
+            pass  # Timing collection is optional. Still run the check once.
+        else:
+            with directory as folder:
+                path = Path(folder).absolute() / "timings.jsonl"
+                env["CONN_CHECK_TIMINGS_FILE"] = str(path)
+                rc = subprocess.run(argv, cwd=ROOT / s.cwd, env=env).returncode
+                return rc, conn_timings(path, rc)
+    return subprocess.run(argv, cwd=ROOT / s.cwd, env=env).returncode, []
 
 
 def outcome(results: list[dict]) -> int:
@@ -433,19 +484,22 @@ def report_head() -> str | None:
         return None
 
 
-def write_report(report: str | None, results: list[dict]) -> int:
+def write_report(report: str | None, results: list[dict], task_check: bool = False) -> int:
     """The run's exit code; with `report`, also the JSON report: HEAD, the overall status and exit code, the
     failure counts by class and every step's result. An unwritable report is a setup failure."""
     code = outcome(results)
     if not report:
         return code
+    # Count the original commands, even when several checks in one command failed or a failure
+    # falls outside the receipt. Only the displayed steps expand.
+    steps = [step for result in results for step in result.get("substeps", [result])]
     document = {
         "head": report_head(),
         "status": STATUS[code],
         "exit_code": code,
         "failures": {kind: sum(r["result"] == "failed" and r.get("failure") == kind for r in results)
                      for kind in ("check", "setup")},
-        "steps": results,
+        "steps": steps[:REPORT_STEPS] if task_check else steps,
     }
     try:
         Path(report).write_text(json.dumps(document, indent=2) + "\n")
@@ -493,7 +547,7 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         print(f"RUN   {name}: (cd {s.cwd} && {' '.join(argv)})", flush=True)
         start = time.monotonic()
         try:
-            rc = subprocess.run(argv, cwd=ROOT / s.cwd, env={**os.environ, **s.env}).returncode
+            rc, substeps = run_program(s, argv, bool(report))
         except OSError as error:
             # The program never started (not found, not executable, no such folder): nothing was checked.
             secs = round(time.monotonic() - start, 1)
@@ -505,6 +559,8 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         print(f"{'PASS' if rc == 0 else 'FAIL'}  {name} in {secs}s (exit {rc})", flush=True)
         results.append({**base, "result": "passed" if rc == 0 else "failed", "failure": None if rc == 0 else "check",
                         "seconds": secs, "exit_code": rc})
+        if substeps:
+            results[-1]["substeps"] = substeps
     changed = [p for p in LOCKFILES if digest(p) != lock_before[p]]
     if changed:
         print(f"FAIL  lockfiles changed during the run: {', '.join(changed)}")
@@ -524,7 +580,7 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
               f" ({checks} check, {len(failed) - checks} setup)")
     else:
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
-    code = write_report(report, results)
+    code = write_report(report, results, task_check)
     if code:
         print(f"exit {code}: {STATUS[code].replace('_', ' ')}")
     return code

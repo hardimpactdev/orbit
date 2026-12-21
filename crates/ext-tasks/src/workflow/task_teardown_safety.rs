@@ -942,46 +942,120 @@ async fn task_teardown_safety_a_spent_safety_wake_is_never_spent_again(_app: App
     .await;
 }
 
-#[laravel::test(app = app)]
-async fn task_teardown_safety_a_retry_while_the_safety_wake_runs_waits_for_it(_app: Application) {
+/// Start the merge's first completion while the node is full, so its safety wake waits for capacity.
+async fn pending_completion() -> (i64, Arc<Fake>) {
     let (group, fake) = waiting("asleep").await;
     merge(group.id).await;
+    *fake.node_task_slots.lock().unwrap() = Some(1);
+    *fake.awake_task_copies.lock().unwrap() = 1;
+    crate::merged::run_for_test(group.id).await.unwrap();
+    let (id, kind, _) = fake.operation_inputs().pop().unwrap();
+    assert_eq!(kind, crate::merged::KIND);
+    assert_eq!(
+        fake.settle(id).await.unwrap().status,
+        OperationStatus::Failed
+    );
+    wake::settled_claims().await;
+    assert_eq!(
+        tasks_store::teardown(group.id).await.unwrap().as_deref(),
+        Some("complete")
+    );
+    assert_eq!(wake_operations(&fake), 0);
+    (group.id, fake)
+}
+
+async fn free_slot(fake: &Arc<Fake>) {
+    *fake.awake_task_copies.lock().unwrap() = 0;
+    wake::wake_deferred(&fake.host()).await.unwrap();
+    wake::settled_claims().await;
+    assert_eq!(wake_operations(fake), 1);
+}
+
+fn completions(fake: &Fake) -> Vec<OperationStatus> {
+    fake.operations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|run| run.facts.kind == crate::merged::KIND)
+        .map(|run| run.facts.status)
+        .collect()
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_repeated_merges_wait_for_one_completion(_app: Application) {
+    let (task, fake) = pending_completion().await;
+    crate::merged::run_for_test(task).await.unwrap();
+    assert_eq!(completions(&fake), [OperationStatus::Failed]);
+
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    free_slot(&fake).await;
+    for _ in 0..4 {
+        crate::merged::run_for_test(task).await.unwrap();
+    }
+    assert_eq!(completions(&fake), [OperationStatus::Failed]);
+    assert_eq!(calls_of(&fake, "task_work"), 0);
+    assert_eq!(calls_of(&fake, "instance_destroy"), 0);
+
+    // Explicit retries still report that the Instance is waking.
     let refused = lifecycle::close(
         &fake.host(),
-        group.id,
+        task,
         lifecycle::End::Complete,
         teardown::Check::Work,
     )
     .await
     .unwrap_err();
-    assert_eq!(refused.code, teardown::WAKING);
-    // The end of a park, Gateway start or a second delivery retries while the wake runs: it neither holds the task as
-    // unknown work nor starts a second wake.
-    for _ in 0..2 {
-        let refused = lifecycle::close(
-            &fake.host(),
-            group.id,
-            lifecycle::End::Complete,
-            teardown::Check::Work,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(refused.code, teardown::WAKING);
-    }
-    assert_eq!(
-        tasks::find(group.id)
-            .await
-            .unwrap()
-            .attention
-            .map(|a| a.reason),
-        None
-    );
+    assert_eq!((refused.status, refused.code), (409, teardown::WAKING));
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
 
-    *fake.gate.lock().unwrap() = None;
     gate.notify_one();
     woken(&fake).await;
+    assert_eq!(
+        completions(&fake),
+        [OperationStatus::Failed, OperationStatus::Succeeded]
+    );
     assert_eq!(calls_of(&fake, "instance_wake"), 1);
-    ended(group.id, TaskStatus::Completed).await;
+    assert_eq!(calls_of(&fake, "task_work"), 1);
+    assert_eq!(calls_of(&fake, "instance_destroy"), 1);
+    ended(task, TaskStatus::Completed).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_failed_wake_allows_completion_once_awake(_app: Application) {
+    let (task, fake) = pending_completion().await;
+    *fake.wake_error.lock().unwrap() = Some("Node offline".into());
+    free_slot(&fake).await;
+    woken(&fake).await;
+    held(&fake, task, "Node offline").await;
+    assert_eq!(tasks_store::teardown(task).await.unwrap(), None);
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+    assert_eq!(calls_of(&fake, "task_work"), 0);
+
+    // The operator woke the Instance. A later delivery can now finish without another safety wake.
+    *fake.power.lock().unwrap() = "awake";
+    crate::merged::run_for_test(task).await.unwrap();
+    let (id, kind, _) = fake.operation_inputs().pop().unwrap();
+    assert_eq!(kind, crate::merged::KIND);
+    assert_eq!(
+        fake.settle(id).await.unwrap().status,
+        OperationStatus::Succeeded
+    );
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    assert_eq!(calls_of(&fake, "task_work"), 1);
+    ended(task, TaskStatus::Completed).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_resumed_completion_keeps_unsaved_work(_app: Application) {
+    let (task, fake) = pending_completion().await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+        "dirty",
+        &[checkout_row(WORKSPACE, &["wip.rs"], 0, 0)],
+    )));
+    free_slot(&fake).await;
+    woken(&fake).await;
+    held(&fake, task, "wip.rs").await;
+    assert_eq!(calls_of(&fake, "task_work"), 1);
+    assert_eq!(tasks_store::teardown(task).await.unwrap(), None);
 }

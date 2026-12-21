@@ -570,7 +570,13 @@ fn cleanup_fences_late_orders_without_interrupting_a_running_pull() {
     let active = claim(&ctx, &p, false).unwrap();
     assert!(claim(&ctx, &p, true).is_err());
     drop(active);
-    drop(claim(&ctx, &p, true).unwrap());
+    let cleanup = claim(&ctx, &p, true).unwrap();
+    assert_eq!(
+        claim(&ctx, &p, true).err().unwrap().code(),
+        "instance.replica_busy"
+    );
+    assert!(claim(&ctx, &plan(), true).is_ok());
+    drop(cleanup);
     // Reopen the persisted fence as a fresh executor would.
     drop(claim(&ctx, &p, true).unwrap());
     assert!(claim(&ctx, &p, false).is_err());
@@ -694,7 +700,7 @@ fn sealed_ticket_and_pull_must_agree_on_the_inner_protocol() {
     let mode = Some(InnerTransfer::ZfsRefresh);
     ticket.inner_transfer = mode;
     let mut offer = Offer {
-        concurrent_parts: false,
+        stage_inner: false,
         inner_transfer: mode,
         operation: ticket.operation.clone(),
         sealed: seal::seal(&key.public(), &serde_json::to_vec(&ticket).unwrap()).unwrap(),
@@ -804,7 +810,7 @@ fn snapshot_only_root_stages_the_inner_seed_eagerly() {
     // An older Gateway can still request refresh on the inner offer.
     let refresh = Some((InnerTransfer::ZfsRefresh, None));
     assert_eq!(
-        store.inner_offer(&p, &before, refresh).unwrap(),
+        store.prepare_inner(&p, &before, refresh).unwrap(),
         (name, None)
     );
 }
@@ -816,7 +822,7 @@ fn inner_fallback_rechecks_both_halves_before_cloning_the_seed() {
     let (store, before) = source_pair(&fake, &p);
     let mode = InnerTransfer::ZfsRefresh;
     store.stage_root(&p, &before, Some(mode)).unwrap();
-    let offer = || store.inner_offer(&p, &before, Some((mode, None)));
+    let offer = || store.prepare_inner(&p, &before, Some((mode, None)));
     let name = replica::volume(p.generation);
     for (part, source) in [(Part::Container, "instance-1"), (Part::Inner, "inner-1")] {
         let path = store.path(part, source, &p.snapshot);
@@ -863,9 +869,51 @@ pub(super) fn put_receive(fake: &orbit_incus::fake::Fake, body: &Value, snapshot
     for &(snapshot, day) in snapshots {
         fake.insert(
             &volume_path(&format!("{name}/snapshots/{snapshot}")),
-            json!({"name":snapshot,"created_at":format!("2026-01-{day:02}T00:00:00Z")}),
+            json!({"name":snapshot,"created_at":format!("2026-01-{day:02}T00:00:00Z"),"config":{}}),
         );
     }
+}
+
+#[test]
+fn staged_inner_offer_rechecks_the_restored_stage_without_rebuilding_it() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let p = plan();
+    let stage = Stage::new(&store, &p, Side::Source).unwrap();
+    let mode = Some(InnerTransfer::ZfsRefresh);
+    stage
+        .copy_local(None, |body| {
+            put_receive(&fake, body, &[("seed-1111111", 1), (&p.snapshot, 2)]);
+            Ok(())
+        })
+        .unwrap();
+    let (_, staged) = store.staged_inner(&p, mode).unwrap();
+    assert!(fake.calls().iter().all(|c| c.body["migration"] != true));
+    let before = fake.calls().len();
+    assert_eq!(
+        store.reopen_inner(&p, &staged).unwrap(),
+        (stage.name.clone(), mode)
+    );
+    assert!(fake.calls()[before..].iter().all(|c| c.method == "GET"));
+
+    let mut other = p.clone();
+    other.generation = Uuid::new_v4();
+    assert!(store.reopen_inner(&other, &staged).is_err());
+    let path = volume_path(&stage.name);
+    let mut meta = fake.doc(&path).unwrap();
+    meta["config"]["user.orbit.replica_incomplete"] = json!("true");
+    fake.insert(&path, meta.clone());
+    assert!(store.reopen_inner(&p, &staged).is_err());
+    meta["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("user.orbit.replica_incomplete");
+    fake.insert(&path, meta);
+    let seed = store.path(Part::Inner, &stage.name, &p.snapshot);
+    let mut retake = fake.doc(&seed).unwrap();
+    retake["created_at"] = json!("2026-01-03T00:00:00Z");
+    fake.insert(&seed, retake);
+    assert!(store.reopen_inner(&p, &staged).is_err());
 }
 
 #[test]

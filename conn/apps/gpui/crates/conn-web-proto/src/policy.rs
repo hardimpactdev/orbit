@@ -26,10 +26,41 @@ pub struct PagePolicy {
     pub context_menu: bool,
 }
 
+/// What a page may load.
+///
+/// Chromium fixes a page's request hooks when the page is made, so a page keeps the mode it was
+/// created with: `SetPolicy` may replace a rule policy's rules, but never gives a page a network
+/// policy, takes one away, switches between modes, or changes a panel's origins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum NetworkPolicy {
+    /// An ordered rule list the controller writes.
+    Rules(RuleNetworkPolicy),
+    /// A web panel's isolation, derived by the host from two origins (see [`PanelNetworkPolicy`]).
+    Panel(PanelNetworkPolicy),
+}
+
+/// A web panel's network isolation. The host validates and normalizes both origins and derives
+/// the whole policy itself: which navigations, subframes, subresources, fetches, WebSockets and
+/// redirects the page may make, and the Content-Security-Policy that holds what its request
+/// hooks cannot see. A panel page must live in a [`crate::ProfileSelector::Persistent`] profile
+/// that only pages with the same panel policy use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelNetworkPolicy {
+    /// The origin the panel is mounted at: `https` on any host, or `http` on `localhost`,
+    /// `127.0.0.1` or `[::1]` only. No userinfo. `None` while the panel is not mounted yet: the
+    /// page may then hold only `about:blank`/`about:srcdoc` documents, `data:` subresources and
+    /// the bridge. `SetPolicy` may mount it once (`None` to a valid origin, same bridge), never
+    /// unmount or move it.
+    pub mounted_origin: Option<String>,
+    /// The loopback `http` origin of the panel's desktop bridge, when the page may use it.
+    pub bridge_origin: Option<String>,
+}
+
 /// What a page may load, as an ordered rule list. The first rule whose origin and kind match
 /// decides; with none matching, `default` does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetworkPolicy {
+pub struct RuleNetworkPolicy {
     /// Rules in priority order.
     pub rules: Vec<NetworkRule>,
     /// The verdict when no rule matches.

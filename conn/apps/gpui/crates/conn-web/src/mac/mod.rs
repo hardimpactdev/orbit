@@ -1,5 +1,6 @@
 //! macOS CEF runtime loader, helper subprocess entry, host lifecycle, and native view.
 
+mod address;
 pub(crate) mod early_zone;
 pub(crate) mod helper;
 pub(crate) mod host;
@@ -14,6 +15,7 @@ pub(crate) mod host;
 mod loader;
 mod loader_support;
 pub(crate) mod profile;
+mod renderer;
 mod toolbar_hooks;
 
 pub(crate) mod view;

@@ -5,22 +5,54 @@
 //! frame from a torn one. A private `Stub` CDP domain lets tests drive and inspect it:
 //!
 //! - `Stub.state` returns what the backend holds for the page (never blob or token bytes, only
-//!   their lengths), including its active emulation overrides.
+//!   their lengths), including its active emulation overrides, and every dialog and picker answer
+//!   of the whole host in order (`answers`), closed pages' included.
 //! - `Stub.openDialog { kind, message }` and `Stub.openPicker { mode }` open a dialog or picker.
+//! - `Stub.dismissDialog { dialog }` dismisses an open dialog engine-side, unanswered.
 //! - `Stub.console { level, message }` logs a console message.
 //! - `Stub.emitEvent { method, params }` emits a CDP event.
 //! - `Stub.crash` kills the page's renderer.
+//! - `Stub.openMenu { x, y }` opens a right-click menu (Back disabled, Reload, Inspect);
+//!   `Stub.dismissMenu { menu }` dismisses it engine-side, unanswered.
+//! - `Stub.frontendEmulation` records an emulation override set by the page's DevTools
+//!   frontend.
+//! - `Stub.cursor { cursor }` changes the cursor the page asks for (`"pointer"`, `"text"`, …).
+//! - `Stub.toolbar { document, method, url, full, summary }` reports a toolbar response.
+//! - `Stub.loadError { url, code, text, main_frame }` reports a failed load.
+//! - `Stub.favicon { document, len }` reports a favicon of `len` bytes declared by `document`.
+//!
+//! Edit commands are recorded in order (`Stub.state`'s `edit_commands`).
+//!
+//! Every navigation reports its main-frame load start and end (status 200).
+//!
+//! A DevTools companion ([`PageBackend::open_devtools`]) is a stub page on the frontend URL that
+//! remembers its parent; `Stub.state` of the parent lists every point inspected (`inspected`).
+//!
+//! Credential locks seal at the next poll ([`StubBackend::lock_seals`]) unless held
+//! ([`StubBackend::hold_locks`]); fills answer [`StubBackend::fill_answer`] at the next poll
+//! unless held ([`StubBackend::hold_fills`]), in which case they time out. The stub never keeps a
+//! credential: `Stub.state` lists each fill's field, target kind, lock flag and value length.
 //!
 //! `Emulation.set*` methods record an override that `Emulation.clear*` or
 //! [`PageBackend::reset_emulation`] removes.
 
-use crate::backend::{BackendError, BackendEvent, PageBackend, PageSpec};
+use crate::backend::{
+    ArmedScript, BackendError, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
+};
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DialogKind, DocumentId, InputEvent, JsOutcome,
-    LoadingState, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode, ScriptWorld,
+    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, Cursor, DialogId, DialogKind,
+    DocumentId, EditCommand, FaviconPng, HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome,
+    LoadEvent, LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode,
+    ScriptWorld, ToolbarResponse,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+/// The stub menu's Reload command.
+pub const STUB_RELOAD_COMMAND: i32 = 103;
+/// The stub menu's disabled Back command.
+pub const STUB_BACK_COMMAND: i32 = 100;
 
 #[derive(Debug, Default)]
 struct StubPage {
@@ -29,21 +61,93 @@ struct StubPage {
     profile: String,
     emulation: BTreeMap<String, Value>,
     blob: Option<(DocumentId, usize)>,
+    /// The armed next document.
+    armed: Option<(DocumentId, Vec<ArmedScript>)>,
+    /// Scripts injected into the current document.
     scripts: Vec<(DocumentId, String)>,
     inputs: u64,
     visible: bool,
+    hidden_mode: HiddenMode,
+    frame_rate: u32,
+    navigation_origin: Option<String>,
+    /// The page's network policy, as the registry handed it over.
+    network: Option<conn_web_proto::NetworkPolicy>,
     size: (u32, u32, u32),
     answered_dialogs: Vec<(u64, bool)>,
     answered_pickers: Vec<(u64, usize)>,
+    /// For a DevTools companion: the page it inspects.
+    devtools_of: Option<PageId>,
+    /// Points inspected in this page's DevTools.
+    inspected: Vec<(f32, f32)>,
+    /// Credential locks begun on the page.
+    locks_begun: u64,
+    /// Whether the page's CDP event gate is closed.
+    gated: bool,
+    /// Every fill: field, selector or auto, lock flag and value length (never the value).
+    fills: Vec<Value>,
+    /// Every edit command, in order.
+    edit_commands: Vec<EditCommand>,
+}
+
+/// One answer the registry gave the backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StubAnswer {
+    /// [`PageBackend::answer_dialog`].
+    Dialog {
+        /// The page.
+        page: PageId,
+        /// The dialog.
+        dialog: DialogId,
+        /// Accepted or cancelled.
+        accept: bool,
+    },
+    /// [`PageBackend::answer_picker`].
+    Picker {
+        /// The page.
+        page: PageId,
+        /// The picker.
+        picker: PickerId,
+        /// How many paths; zero cancelled it.
+        paths: usize,
+    },
+    /// [`PageBackend::answer_context_menu`].
+    Menu {
+        /// The page.
+        page: PageId,
+        /// The menu.
+        menu: MenuId,
+        /// The command run, or `None` when cancelled.
+        command: Option<i32>,
+    },
 }
 
 /// The deterministic backend.
 #[derive(Debug, Default)]
 pub struct StubBackend {
     pages: BTreeMap<PageId, StubPage>,
+    /// Every answer, host-wide, in order.
+    answers: Vec<StubAnswer>,
     events: Vec<BackendEvent>,
     next_dialog: u64,
     next_picker: u64,
+    next_menu: u64,
+    next_commit: u64,
+    /// Pages whose DevTools frontend set emulation overrides since their last reset.
+    frontend_emulation: BTreeSet<PageId>,
+    /// Pages whose first document commits at the next poll, after the registry armed it.
+    initial: Vec<PageId>,
+    /// Credential locks to report at the next poll.
+    pending_locks: Vec<(PageId, Ticket)>,
+    /// Fills waiting for their answer, with their deadline.
+    pending_fills: Vec<(Ticket, Instant)>,
+    /// Report a failed seal instead of a sealed page.
+    pub fail_locks: bool,
+    /// Never report a lock as sealed or failed.
+    pub hold_locks: bool,
+    /// Never answer a fill: it times out.
+    pub hold_fills: bool,
+    /// What a fill reports; `None` reports [`FillReport::Filled`].
+    pub fill_answer: Option<FillReport>,
 }
 
 fn origin_of(url: &str) -> String {
@@ -75,20 +179,187 @@ impl StubBackend {
         Self::default()
     }
 
+    /// Commits the current history entry, claiming the arm and running its matching scripts.
     fn commit(&mut self, page: PageId) {
-        let Some(p) = self.pages.get(&page) else {
+        self.next_commit += 1;
+        let commit = self.next_commit;
+        let Some(p) = self.pages.get_mut(&page) else {
             return;
         };
         let url = p.history.get(p.index).cloned().unwrap_or_default();
+        let origin = origin_of(&url);
+        self.events.push(BackendEvent::Load(LoadEvent::Start {
+            page,
+            url: url.clone(),
+        }));
+        let armed = p.armed.take();
+        let document = armed.as_ref().map(|(document, _)| *document);
+        p.scripts.clear();
+        let mut injected = Vec::new();
+        if let Some((document, scripts)) = armed {
+            for script in scripts.iter().filter(|s| s.origins.contains(&origin)) {
+                injected.push(script.id.clone());
+                p.scripts.push((document, script.source.clone()));
+            }
+        }
         self.events.push(BackendEvent::DocumentCommitted {
             page,
-            origin: origin_of(&url),
+            commit,
+            armed: document,
+            injected,
+            origin,
             can_go_back: p.index > 0,
             can_go_forward: p.index + 1 < p.history.len(),
             url: url.clone(),
         });
+        self.events.push(BackendEvent::TitleChanged {
+            page,
+            title: url.clone(),
+        });
+        self.events.push(BackendEvent::Load(LoadEvent::End {
+            page,
+            url,
+            status: 200,
+        }));
+    }
+
+    /// Queues `event` as if the page did it.
+    pub fn emit(&mut self, event: BackendEvent) {
+        self.events.push(event);
+    }
+
+    /// Every edit command the page received, in order.
+    #[must_use]
+    pub fn edit_commands(&self, page: PageId) -> Vec<EditCommand> {
+        self.pages
+            .get(&page)
+            .map(|p| p.edit_commands.clone())
+            .unwrap_or_default()
+    }
+
+    /// Every dialog and picker answer so far, in order.
+    #[must_use]
+    pub fn answers(&self) -> &[StubAnswer] {
+        &self.answers
+    }
+
+    /// Opens a dialog on `page`, as its page script would.
+    pub fn open_dialog(&mut self, page: PageId, kind: DialogKind) -> DialogId {
+        self.next_dialog += 1;
+        let dialog = DialogId(self.next_dialog);
         self.events
-            .push(BackendEvent::TitleChanged { page, title: url });
+            .push(BackendEvent::DialogOpened { page, dialog, kind });
+        dialog
+    }
+
+    /// Opens a picker on `page`, as its page script (or a download) would.
+    pub fn open_picker(&mut self, page: PageId, mode: PickerMode) -> PickerId {
+        self.next_picker += 1;
+        let picker = PickerId(self.next_picker);
+        self.events.push(BackendEvent::PickerOpened {
+            page,
+            picker,
+            mode,
+            accept_types: Vec::new(),
+            default_name: (mode == PickerMode::Save).then(|| "download.bin".to_owned()),
+        });
+        picker
+    }
+
+    /// Opens a right-click menu on `page` at (`x`, `y`), as a right-click would.
+    pub fn open_menu(&mut self, page: PageId, x: f32, y: f32) -> MenuId {
+        self.next_menu += 1;
+        let menu = MenuId(self.next_menu);
+        let item = |command_id, label: &str, enabled| ContextMenuEntry::Item {
+            command_id,
+            label: label.to_owned(),
+            enabled,
+            checked: None,
+            depth: 0,
+        };
+        self.events.push(BackendEvent::ContextMenuOpened {
+            page,
+            menu,
+            x,
+            y,
+            entries: vec![
+                item(STUB_BACK_COMMAND, "Back", false),
+                item(STUB_RELOAD_COMMAND, "Reload", true),
+                ContextMenuEntry::Separator,
+                item(INSPECT_COMMAND_ID, "Inspect", true),
+            ],
+        });
+        menu
+    }
+
+    /// Tickets of fills still waiting for their answer.
+    #[must_use]
+    pub fn pending_fills(&self) -> Vec<Ticket> {
+        self.pending_fills
+            .iter()
+            .map(|(ticket, _)| *ticket)
+            .collect()
+    }
+
+    /// What the stub recorded of `page`'s fills (never a value).
+    #[must_use]
+    pub fn fills_for_tests(&self, page: PageId) -> Value {
+        self.pages
+            .get(&page)
+            .map_or(Value::Null, |p| Value::Array(p.fills.clone()))
+    }
+
+    /// Reports a favicon of `len` bytes declared by `document`, as the engine would, past the
+    /// registry's request checks (which refuse `Stub.favicon` on a locked page).
+    pub fn report_favicon(&mut self, page: PageId, document: DocumentId, len: usize) {
+        let url = self
+            .pages
+            .get(&page)
+            .and_then(|p| p.history.get(p.index).cloned())
+            .unwrap_or_default();
+        if let Some(png) = FaviconPng::new(vec![0x89; len]) {
+            self.events.push(BackendEvent::Favicon {
+                page,
+                document,
+                url,
+                png,
+            });
+        }
+    }
+
+    /// Credential locks begun on `page`.
+    #[must_use]
+    pub fn locks_begun(&self, page: PageId) -> u64 {
+        self.pages.get(&page).map_or(0, |p| p.locks_begun)
+    }
+
+    /// Dismisses an open dialog engine-side (as CEF's dialog reset does), unanswered.
+    pub fn dismiss_dialog(&mut self, page: PageId, dialog: DialogId) {
+        self.events
+            .push(BackendEvent::DialogDismissed { page, dialog });
+    }
+
+    fn answers_json(&self) -> Value {
+        self.answers
+            .iter()
+            .map(|answer| match answer {
+                StubAnswer::Dialog {
+                    page,
+                    dialog,
+                    accept,
+                } => json!({"page": page.0, "dialog": dialog.0, "accept": accept}),
+                StubAnswer::Picker {
+                    page,
+                    picker,
+                    paths,
+                } => json!({"page": page.0, "picker": picker.0, "paths": paths}),
+                StubAnswer::Menu {
+                    page,
+                    menu,
+                    command,
+                } => json!({"page": page.0, "menu": menu.0, "command": command}),
+            })
+            .collect()
     }
 
     fn state(&self, page: PageId) -> Value {
@@ -106,9 +377,24 @@ impl StubBackend {
             })).collect::<Vec<_>>(),
             "inputs": p.inputs,
             "visible": p.visible,
+            "hidden_mode": match p.hidden_mode {
+                HiddenMode::Suspend => "suspend",
+                HiddenMode::KeepRunning => "keep_running",
+            },
+            "frame_rate": p.frame_rate,
+            "navigation_origin": p.navigation_origin,
+            "network": serde_json::to_value(&p.network).unwrap_or(Value::Null),
             "size": [p.size.0, p.size.1, p.size.2],
             "answered_dialogs": p.answered_dialogs,
             "answered_pickers": p.answered_pickers,
+            "devtools_of": p.devtools_of.map(|parent| parent.0),
+            "inspected": p.inspected.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>(),
+            "locks_begun": p.locks_begun,
+            "gated": p.gated,
+            "fills": p.fills,
+            "edit_commands": serde_json::to_value(&p.edit_commands).unwrap_or(Value::Null),
+            "frontend_emulation": self.frontend_emulation.contains(&page),
+            "answers": self.answers_json(),
         })
     }
 
@@ -119,7 +405,6 @@ impl StubBackend {
                 result: self.state(page),
             },
             "Stub.openDialog" => {
-                self.next_dialog += 1;
                 let message = text("message").to_owned();
                 let kind = match text("kind") {
                     "confirm" => DialogKind::Confirm { message },
@@ -127,31 +412,27 @@ impl StubBackend {
                         message,
                         default_text: String::new(),
                     },
+                    "beforeunload" => DialogKind::BeforeUnload {
+                        is_reload: params
+                            .get("is_reload")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    },
                     _ => DialogKind::Alert { message },
                 };
-                let dialog = DialogId(self.next_dialog);
-                self.events
-                    .push(BackendEvent::DialogOpened { page, dialog, kind });
+                let dialog = self.open_dialog(page, kind);
                 CdpOutcome::Ok {
                     result: json!({ "dialog": dialog.0 }),
                 }
             }
             "Stub.openPicker" => {
-                self.next_picker += 1;
                 let mode = match text("mode") {
                     "save" => PickerMode::Save,
                     "folder" => PickerMode::OpenFolder,
                     "multiple" => PickerMode::OpenMultiple,
                     _ => PickerMode::Open,
                 };
-                let picker = PickerId(self.next_picker);
-                self.events.push(BackendEvent::PickerOpened {
-                    page,
-                    picker,
-                    mode,
-                    accept_types: Vec::new(),
-                    default_name: None,
-                });
+                let picker = self.open_picker(page, mode);
                 CdpOutcome::Ok {
                     result: json!({ "picker": picker.0 }),
                 }
@@ -178,6 +459,110 @@ impl StubBackend {
                 });
                 CdpOutcome::Ok { result: json!({}) }
             }
+            "Stub.dismissDialog" => {
+                let dialog = DialogId(params.get("dialog").and_then(Value::as_u64).unwrap_or(0));
+                self.dismiss_dialog(page, dialog);
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.openMenu" => {
+                let coordinate = |key: &str| {
+                    params
+                        .get(key)
+                        .and_then(Value::as_f64)
+                        .map_or(0.0, |v| v as f32)
+                };
+                let menu = self.open_menu(page, coordinate("x"), coordinate("y"));
+                CdpOutcome::Ok {
+                    result: json!({ "menu": menu.0 }),
+                }
+            }
+            "Stub.dismissMenu" => {
+                let menu = MenuId(params.get("menu").and_then(Value::as_u64).unwrap_or(0));
+                self.events
+                    .push(BackendEvent::ContextMenuDismissed { page, menu });
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.frontendEmulation" => {
+                self.frontend_emulation.insert(page);
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.cursor" => {
+                let cursor = serde_json::from_value::<Cursor>(
+                    params.get("cursor").cloned().unwrap_or(Value::Null),
+                )
+                .unwrap_or_default();
+                self.events
+                    .push(BackendEvent::CursorChanged { page, cursor });
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.toolbar" => {
+                let header = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
+                self.events
+                    .push(BackendEvent::ToolbarResponse(ToolbarResponse {
+                        page,
+                        document: params
+                            .get("document")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        method: text("method").to_owned(),
+                        url: text("url").to_owned(),
+                        full: header("full"),
+                        summary: header("summary"),
+                    }));
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.loadError" => {
+                self.events.push(BackendEvent::Load(LoadEvent::Error {
+                    page,
+                    url: text("url").to_owned(),
+                    code: params
+                        .get("code")
+                        .and_then(Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok())
+                        .unwrap_or(-2),
+                    text: text("text").to_owned(),
+                    main_frame: params
+                        .get("main_frame")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                }));
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.favicon" => {
+                let len = params
+                    .get("len")
+                    .and_then(Value::as_u64)
+                    .and_then(|len| usize::try_from(len).ok())
+                    .unwrap_or(0);
+                let document = DocumentId(
+                    params
+                        .get("document")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default(),
+                );
+                let url = self
+                    .pages
+                    .get(&page)
+                    .and_then(|p| p.history.get(p.index).cloned())
+                    .unwrap_or_default();
+                // The host never forwards an empty or oversized icon.
+                match FaviconPng::new(vec![0x89; len]) {
+                    Some(png) => {
+                        self.events.push(BackendEvent::Favicon {
+                            page,
+                            document,
+                            url,
+                            png,
+                        });
+                        CdpOutcome::Ok {
+                            result: json!({"emitted": true}),
+                        }
+                    }
+                    None => CdpOutcome::Ok {
+                        result: json!({"emitted": false}),
+                    },
+                }
+            }
             "Stub.crash" => {
                 self.events.push(BackendEvent::Crashed { page });
                 CdpOutcome::Ok { result: json!({}) }
@@ -202,11 +587,13 @@ impl PageBackend for StubBackend {
                 history: vec![spec.url.to_owned()],
                 profile,
                 visible: true,
+                frame_rate: 60,
+                network: spec.policy.network.clone(),
                 size: (spec.width, spec.height, spec.scale_milli),
                 ..StubPage::default()
             },
         );
-        self.commit(page);
+        self.initial.push(page);
         Ok(())
     }
 
@@ -239,11 +626,16 @@ impl PageBackend for StubBackend {
         Ok(())
     }
 
-    fn set_policy(&mut self, page: PageId, _policy: &PagePolicy) -> Result<(), BackendError> {
-        self.pages
-            .get(&page)
-            .map(|_| ())
-            .ok_or_else(|| missing(page))
+    fn set_policy(&mut self, page: PageId, policy: &PagePolicy) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.network.clone_from(&policy.network);
+        Ok(())
+    }
+
+    fn edit_command(&mut self, page: PageId, command: EditCommand) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.edit_commands.push(command);
+        Ok(())
     }
 
     fn input(&mut self, page: PageId, _event: &InputEvent) -> Result<(), BackendError> {
@@ -264,59 +656,125 @@ impl PageBackend for StubBackend {
         Ok(())
     }
 
-    fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError> {
+    fn set_visible(
+        &mut self,
+        page: PageId,
+        visible: bool,
+        mode: HiddenMode,
+    ) -> Result<(), BackendError> {
         let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.hidden_mode = mode;
         p.visible = visible;
         Ok(())
     }
 
-    fn set_devtools(
+    fn set_frame_rate(&mut self, page: PageId, frames_per_second: u32) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.frame_rate = frames_per_second;
+        Ok(())
+    }
+
+    fn set_navigation_origin(
         &mut self,
         page: PageId,
-        _open: bool,
-        _inspect_at: Option<(f32, f32)>,
+        origin: Option<&str>,
     ) -> Result<(), BackendError> {
-        self.pages
-            .get(&page)
-            .map(|_| ())
-            .ok_or_else(|| missing(page))
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.navigation_origin = origin.map(str::to_owned);
+        Ok(())
+    }
+
+    fn open_devtools(
+        &mut self,
+        parent: PageId,
+        devtools: PageId,
+        width: u32,
+        height: u32,
+        scale_milli: u32,
+    ) -> Result<(), BackendError> {
+        let profile = self
+            .pages
+            .get(&parent)
+            .ok_or_else(|| missing(parent))?
+            .profile
+            .clone();
+        self.pages.insert(
+            devtools,
+            StubPage {
+                history: vec![conn_web::host_page::DEVTOOLS_FRONTEND_URL.to_owned()],
+                profile,
+                visible: true,
+                frame_rate: 60,
+                size: (width, height, scale_milli),
+                devtools_of: Some(parent),
+                ..StubPage::default()
+            },
+        );
+        Ok(())
+    }
+
+    fn inspect(&mut self, parent: PageId, x: f32, y: f32) {
+        if let Some(p) = self.pages.get_mut(&parent) {
+            p.inspected.push((x, y));
+        }
+    }
+
+    fn devtools_emulation(&self, page: PageId) -> bool {
+        self.frontend_emulation.contains(&page)
+    }
+
+    fn answer_context_menu(&mut self, page: PageId, menu: MenuId, command: Option<i32>) {
+        self.answers.push(StubAnswer::Menu {
+            page,
+            menu,
+            command,
+        });
     }
 
     fn execute_js(
         &mut self,
+        _ticket: Ticket,
         page: PageId,
         document: DocumentId,
+        _origin: &str,
         _world: &ScriptWorld,
         source: &str,
         _timeout_ms: u32,
-    ) -> JsOutcome {
+    ) -> Option<JsOutcome> {
         if !self.pages.contains_key(&page) {
-            return JsOutcome::DocumentChanged { current: None };
+            return Some(JsOutcome::DocumentChanged { current: None });
         }
-        JsOutcome::Value {
+        Some(JsOutcome::Value {
             json: json!({ "document": document.0, "source_len": source.len() }).to_string(),
-        }
+        })
     }
 
-    fn cdp(&mut self, page: PageId, method: &str, params: &Value) -> CdpOutcome {
+    fn cdp(
+        &mut self,
+        _ticket: Ticket,
+        page: PageId,
+        method: &str,
+        params: &Value,
+    ) -> Option<CdpOutcome> {
         if method.starts_with("Stub.") {
-            return self.stub_command(page, method, params);
+            return Some(self.stub_command(page, method, params));
         }
         let Some(p) = self.pages.get_mut(&page) else {
-            return CdpOutcome::Error {
+            return Some(CdpOutcome::Error {
                 code: -32000,
                 message: "no page".into(),
-            };
+            });
         };
         if let Some(name) = method.strip_prefix("Emulation.set") {
             p.emulation.insert(name.to_owned(), params.clone());
         } else if let Some(name) = method.strip_prefix("Emulation.clear") {
             p.emulation.remove(name);
         }
-        CdpOutcome::Ok { result: json!({}) }
+        Some(CdpOutcome::Ok { result: json!({}) })
     }
 
     fn reset_emulation(&mut self, page: PageId) {
+        self.frontend_emulation.remove(&page);
         if let Some(p) = self.pages.get_mut(&page) {
             p.emulation.clear();
         }
@@ -328,27 +786,36 @@ impl PageBackend for StubBackend {
         }
     }
 
-    fn inject_document_start(
+    fn arm_document(
         &mut self,
         page: PageId,
         document: DocumentId,
-        source: &str,
-        _world: &ScriptWorld,
-        _all_frames: bool,
+        scripts: &[ArmedScript],
     ) -> Result<(), BackendError> {
         let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
-        p.scripts.retain(|(doc, _)| *doc == document);
-        p.scripts.push((document, source.to_owned()));
+        p.armed = Some((document, scripts.to_vec()));
         Ok(())
     }
 
+    fn bind_document(&mut self, _page: PageId, _commit: u64, _document: DocumentId) {}
+
     fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, _text: Option<&str>) {
+        self.answers.push(StubAnswer::Dialog {
+            page,
+            dialog,
+            accept,
+        });
         if let Some(p) = self.pages.get_mut(&page) {
             p.answered_dialogs.push((dialog.0, accept));
         }
     }
 
     fn answer_picker(&mut self, page: PageId, picker: PickerId, paths: &[String]) {
+        self.answers.push(StubAnswer::Picker {
+            page,
+            picker,
+            paths: paths.len(),
+        });
         if let Some(p) = self.pages.get_mut(&page) {
             p.answered_pickers.push((picker.0, paths.len()));
         }
@@ -366,6 +833,75 @@ impl PageBackend for StubBackend {
     }
 
     fn poll_events(&mut self) -> Vec<BackendEvent> {
+        for page in std::mem::take(&mut self.initial) {
+            self.commit(page);
+        }
+        if !self.hold_locks {
+            for (page, ticket) in std::mem::take(&mut self.pending_locks) {
+                self.events.push(BackendEvent::CredentialLockReady {
+                    page,
+                    ticket,
+                    sealed: !self.fail_locks,
+                });
+            }
+        }
+        let now = Instant::now();
+        let answer = self.fill_answer.unwrap_or(FillReport::Filled);
+        let hold = self.hold_fills;
+        let mut kept = Vec::new();
+        for (ticket, deadline) in std::mem::take(&mut self.pending_fills) {
+            let report = if !hold {
+                Some(answer)
+            } else if deadline <= now {
+                Some(FillReport::TimedOut)
+            } else {
+                None
+            };
+            match report {
+                Some(report) => self
+                    .events
+                    .push(BackendEvent::FillCompleted { ticket, report }),
+                None => kept.push((ticket, deadline)),
+            }
+        }
+        self.pending_fills = kept;
         std::mem::take(&mut self.events)
+    }
+
+    fn begin_credential_lock(&mut self, page: PageId, _document: DocumentId, ticket: Ticket) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.locks_begun += 1;
+            p.gated = true;
+        }
+        self.pending_locks.push((page, ticket));
+    }
+
+    fn end_credential_lock(&mut self, page: PageId) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.gated = false;
+        }
+    }
+
+    fn fill_credential(
+        &mut self,
+        ticket: Ticket,
+        spec: FillSpec<'_>,
+        timeout: Duration,
+    ) -> Option<FillReport> {
+        let Some(p) = self.pages.get_mut(&spec.page) else {
+            return Some(FillReport::DocumentChanged);
+        };
+        p.fills.push(json!({
+            "document": spec.document.0,
+            "field": spec.field,
+            "target": match spec.target {
+                conn_web_proto::CredentialTarget::Selector(_) => "selector",
+                conn_web_proto::CredentialTarget::Auto { .. } => "auto",
+            },
+            "lock": spec.lock,
+            "value_len": spec.value.expose().len(),
+        }));
+        self.pending_fills.push((ticket, Instant::now() + timeout));
+        None
     }
 }

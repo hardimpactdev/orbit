@@ -67,7 +67,7 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
 
         // GitHub's answer and the pull request's identity: each refusal is the same for a request and an event.
         type Change = fn(&mut GitHub);
-        let cases: [(Change, &str); 10] = [
+        let cases: [(Change, &str); 9] = [
             (|g| g.pulls.get_mut(&61).unwrap()["mergeable"] = Value::Null, "tasks.mergeability_unknown"),
             (|g| g.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true), "tasks.no_conflict"),
             // A clean answer computed for an older base, or for a target that moved since, is no answer.
@@ -76,7 +76,6 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
             (|g| g.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED), "tasks.publication_moved"),
             (|g| g.pulls.get_mut(&61).unwrap()["base"]["ref"] = json!("release"), "tasks.publication_moved"),
             (|g| g.pulls.get_mut(&61).unwrap()["draft"] = json!(true), "tasks.not_published"),
-            (|g| g.pulls.get_mut(&61).unwrap()["state"] = json!("closed"), "tasks.not_published"),
             (|g| g.pulls.get_mut(&61).unwrap()["user"] = json!({"id": 19, "login": "alice", "type": "User"}), "tasks.not_published"),
             (|g| g.pulls.get_mut(&61).unwrap()["head"]["ref"] = json!("other-branch"), "tasks.not_published"),
         ];
@@ -88,6 +87,12 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
             github.pulls.insert(61, conflicted.clone());
             github.tip = None;
         }
+
+        // A closed pull request is refused too. Its event is no refusal: a task pull request closed without a merge
+        // cancels its task (`tasks_merge::cancel`), so only the request is checked here.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("closed");
+        refused(&s, task, "tasks.not_published").await;
+        github.lock().unwrap().pulls.insert(61, conflicted.clone());
 
         // The task's own state: holds, its Instance and its room to run.
         attention(task, Some("agent_question")).await;
