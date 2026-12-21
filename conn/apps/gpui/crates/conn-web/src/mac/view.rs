@@ -187,6 +187,9 @@ struct Shared {
     toolbar_response: super::toolbar_hooks::ToolbarResponseSlot,
     on_console_message: Mutex<Option<ConsoleMessageCallback>>,
     on_favicon: Mutex<Option<FaviconCallback>>,
+    /// Raised on every main-frame navigation (load start and address change), so a favicon
+    /// fetched for one document is dropped when another took its place before it arrived.
+    favicon_navigation: AtomicU64,
     on_context_menu: Mutex<Option<ContextMenuCallback>>,
     on_open_tab: OpenTabSlot,
     /// The only origin the main frame may load, for a view held to one (a web panel).
@@ -571,6 +574,7 @@ impl MacBrowserView {
             toolbar_response: Arc::new(Mutex::new(None)),
             on_console_message: Mutex::new(None),
             on_favicon: Mutex::new(None),
+            favicon_navigation: AtomicU64::new(0),
             on_context_menu: Mutex::new(None),
             on_open_tab: Arc::new(Mutex::new(None)),
             navigation_origin: Arc::new(Mutex::new(None)),
@@ -598,10 +602,22 @@ impl MacBrowserView {
                 WebError::Runtime("CEF could not allocate a host page's extra_info".into())
             })?;
             match kind {
-                Hosted::Page(arm) => dict.set_string(
-                    Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
-                    Some(&CefString::from(arm.to_string_lossy().as_ref())),
-                ),
+                Hosted::Page(arm) => {
+                    // A policy page's documents without a response get its policy from the
+                    // renderer (`host_page::inert_csp_source`).
+                    if let Some(policy) = policy.as_deref() {
+                        dict.set_string(
+                            Some(&CefString::from(crate::host_page::EXTRA_INERT_CSP)),
+                            Some(&CefString::from(
+                                crate::host_page::document_csp(policy).as_str(),
+                            )),
+                        );
+                    }
+                    dict.set_string(
+                        Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
+                        Some(&CefString::from(arm.to_string_lossy().as_ref())),
+                    )
+                }
                 Hosted::DevTools => dict.set_bool(
                     Some(&CefString::from(crate::host_page::EXTRA_DEVTOOLS_FRONTEND)),
                     1,
@@ -2077,18 +2093,33 @@ const MAX_FAVICON_PNG_BYTES: usize = 64 * 1024;
 wrap_download_image_callback! {
     struct FaviconDownload {
         shared: Arc<Shared>,
+        // The URL of the document that declared the icon, and `favicon_navigation` then.
+        page: String,
+        navigation: u64,
     }
 
     impl DownloadImageCallback {
         // The browser fetched and decoded the page's declared icon; it comes back as PNG, whatever
-        // the source format was. A failed fetch gives no image and nothing is reported.
+        // the source format was. A failed fetch gives no image and nothing is reported, and an
+        // icon that arrives after the main frame navigated belongs to a document that is gone.
         fn on_download_image_finished(
             &self,
             _image_url: Option<&CefString>,
             _http_status_code: c_int,
             image: Option<&mut Image>,
         ) {
-            let Some(png) = image.and_then(|image| image.as_png(2.0, 1, None, None)) else {
+            if self.shared.favicon_navigation.load(Ordering::Acquire) != self.navigation {
+                trace("favicon dropped: the main frame navigated");
+                return;
+            }
+            let Some(image) = image else {
+                trace(&format!("favicon dropped: no image (HTTP {_http_status_code})"));
+                return;
+            };
+            // CEF refuses (returns no PNG) unless both size out-parameters are given.
+            let (mut width, mut height) = (0, 0);
+            let Some(png) = image.as_png(2.0, 1, Some(&mut width), Some(&mut height)) else {
+                trace("favicon dropped: no PNG");
                 return;
             };
             let mut bytes = vec![0_u8; png.size()];
@@ -2098,12 +2129,7 @@ wrap_download_image_callback! {
             {
                 return;
             }
-            let page = self
-                .shared
-                .url
-                .lock()
-                .map(|url| url.clone())
-                .unwrap_or_default();
+            let page = self.page.as_str();
             let callback = self
                 .shared
                 .on_favicon
@@ -2111,7 +2137,7 @@ wrap_download_image_callback! {
                 .ok()
                 .and_then(|slot| slot.clone());
             if let Some(callback) = callback {
-                callback(&page, bytes);
+                callback(page, bytes);
             }
         }
     }
@@ -2628,6 +2654,7 @@ wrap_load_handler! {
             let Some(frame) = frame.filter(|f| f.is_main() == 1) else {
                 return;
             };
+            self.shared.favicon_navigation.fetch_add(1, Ordering::AcqRel);
             let url = CefString::from(&frame.url()).to_string();
             trace(&format!("on_load_start {url} {}", self.shared.since_load()));
             // Run in the frame's own callback, the earliest the browser process can, so a script
@@ -2765,9 +2792,19 @@ wrap_display_handler! {
                 .into_iter()
                 .find(|url| url.starts_with("https://") || url.starts_with("data:image/"))
             else {
+                trace("favicon: no https or data: icon declared");
                 return;
             };
-            let mut callback = FaviconDownload::new(self.shared.clone());
+            trace("favicon declared");
+            // Bound to the document that declares it: its URL and the navigation it belongs to.
+            let navigation = self.shared.favicon_navigation.load(Ordering::Acquire);
+            let page = self
+                .shared
+                .url
+                .lock()
+                .map(|url| url.clone())
+                .unwrap_or_default();
+            let mut callback = FaviconDownload::new(self.shared.clone(), page, navigation);
             host.download_image(
                 Some(&CefString::from(url.as_str())),
                 1,
@@ -2787,6 +2824,7 @@ wrap_display_handler! {
                 return;
             }
             let url = url.map(|u| u.to_string()).unwrap_or_default();
+            self.shared.favicon_navigation.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut current) = self.shared.url.lock() {
                 current.clone_from(&url);
             }

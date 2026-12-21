@@ -108,6 +108,12 @@ name = "native_windows"
 harness = false
 required-features = ["cef"]
 
+# Process proof of the CEF-free host launcher (macOS only): it re-executes itself as scripted
+# hosts.
+[[test]]
+name = "host_session"
+harness = false
+
 [[test]]
 name = "ipc_shm"
 # Its own `main` runs the tests one at a time and serves the child processes it spawns.

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::stub::{STUB_BACK_COMMAND, STUB_RELOAD_COMMAND, StubAnswer, StubBackend};
+use conn_web_proto::MAX_FAVICON_PNG_BYTES;
 use conn_web_proto::{
     ConsoleRule, DialogReply, HiddenMode, InputEvent, LoadEvent, NetworkRule, PanelNetworkPolicy,
     PickerReply, RuleNetworkPolicy, ScriptWorld, ToolbarResponse, Verdict,
@@ -955,6 +956,13 @@ impl PageBackend for Deferring {
     fn navigate(&mut self, page: PageId, url: &str) -> Result<(), crate::backend::BackendError> {
         self.stub.navigate(page, url)
     }
+    fn edit_command(
+        &mut self,
+        page: PageId,
+        command: EditCommand,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.edit_command(page, command)
+    }
     fn history(&mut self, page: PageId, delta: i32) -> Result<(), crate::backend::BackendError> {
         self.stub.history(page, delta)
     }
@@ -1723,7 +1731,7 @@ fn menus_are_cancelled_when_their_controller_or_document_goes() {
 fn panel(mounted: &str, bridge: Option<&str>) -> PagePolicy {
     PagePolicy {
         network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
-            mounted_origin: mounted.into(),
+            mounted_origin: Some(mounted.into()),
             bridge_origin: bridge.map(str::to_owned),
         })),
         ..PagePolicy::default()
@@ -3121,4 +3129,254 @@ fn a_lock_refuses_every_script_and_cdp_request_still_pending() {
         });
     let out = pump(&mut r);
     assert!(!format!("{out:?}").contains("leak"), "{out:?}");
+}
+
+// --- v6: edit commands, favicons, unmounted panels ---
+
+fn edit(page: PageId, epoch: u64, command: EditCommand) -> ClientToHost {
+    ClientToHost::EditCommand {
+        page,
+        epoch: ControllerEpoch(epoch),
+        command,
+    }
+}
+
+fn edit_commands(r: &mut Registry<StubBackend>, page: PageId) -> Value {
+    serde_json::to_value(r.backend().edit_commands(page)).expect("json")
+}
+
+#[test]
+fn edit_commands_need_control_and_a_lock_refuses_copy_and_cut() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    attach(&mut r, B, page, Role::Observer);
+    for command in [EditCommand::SelectAll, EditCommand::Copy, EditCommand::Undo] {
+        r.handle(A, edit(page, 1, command));
+    }
+    r.handle(B, edit(page, 1, EditCommand::Paste));
+    r.handle(A, edit(page, 9, EditCommand::Paste));
+    let out = drain(&mut r);
+    assert_eq!(rejections(&out, A), [RejectReason::StaleEpoch]);
+    assert_eq!(rejections(&out, B), [RejectReason::WrongConnection]);
+    assert_eq!(
+        edit_commands(&mut r, page),
+        json!(["select_all", "copy", "undo"])
+    );
+
+    lock_page(&mut r, page, doc);
+    for command in [
+        EditCommand::Copy,
+        EditCommand::Cut,
+        EditCommand::SelectAll,
+        EditCommand::Paste,
+        EditCommand::Undo,
+        EditCommand::Redo,
+    ] {
+        r.handle(A, edit(page, 1, command));
+    }
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, A),
+        [
+            RejectReason::CredentialLocked,
+            RejectReason::CredentialLocked
+        ]
+    );
+    assert_eq!(
+        edit_commands(&mut r, page),
+        json!([
+            "select_all",
+            "copy",
+            "undo",
+            "select_all",
+            "paste",
+            "undo",
+            "redo"
+        ]),
+        "copy and cut never reach a locked page"
+    );
+
+    // A new document lifts the lock.
+    r.handle(A, navigate(page, 1, "https://next.test/"));
+    drain(&mut r);
+    r.handle(A, edit(page, 1, EditCommand::Copy));
+    assert!(rejections(&drain(&mut r), A).is_empty());
+}
+
+fn favicons(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<(String, usize)> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::Favicon { url, png, .. } => Some((url.clone(), png.as_bytes().len())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn emit_favicon(r: &mut Registry<StubBackend>, page: PageId, document: DocumentId, len: usize) {
+    r.handle(
+        A,
+        cdp(
+            page,
+            1,
+            "Stub.favicon",
+            json!({"document": document.0, "len": len}),
+        ),
+    );
+}
+
+#[test]
+fn favicons_reach_clients_only_for_the_committed_unlocked_document() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    attach(&mut r, B, page, Role::Observer);
+    emit_favicon(&mut r, page, doc, 4);
+    emit_favicon(&mut r, page, doc, MAX_FAVICON_PNG_BYTES);
+    emit_favicon(&mut r, page, doc, 0);
+    emit_favicon(&mut r, page, doc, MAX_FAVICON_PNG_BYTES + 1);
+    let out = drain(&mut r);
+    let want = vec![
+        (LOGIN.to_owned(), 4),
+        (LOGIN.to_owned(), MAX_FAVICON_PNG_BYTES),
+    ];
+    assert_eq!(
+        favicons(&out, A),
+        want,
+        "0 B and 64 KiB + 1 never leave the backend"
+    );
+    assert_eq!(favicons(&out, B), want, "observers see icons too");
+
+    // Another document's icon, stale or not yet committed, is dropped.
+    emit_favicon(&mut r, page, DocumentId(doc.0 + 1000), 4);
+    assert!(favicons(&drain(&mut r), A).is_empty());
+
+    // A locked document's icon is suppressed, and so is a late one after the next commit.
+    lock_page(&mut r, page, doc);
+    emit_favicon(&mut r, page, doc, 4);
+    assert!(favicons(&drain(&mut r), A).is_empty(), "locked");
+    r.handle(A, navigate(page, 1, "https://next.test/"));
+    drain(&mut r);
+    let next = document(&r, page);
+    assert!(!r.credential_locked(page));
+    emit_favicon(&mut r, page, doc, 4);
+    assert!(
+        favicons(&drain(&mut r), A).is_empty(),
+        "the locked document's late icon never reaches the unlocked one"
+    );
+    emit_favicon(&mut r, page, next, 5);
+    assert_eq!(
+        favicons(&drain(&mut r), A),
+        vec![("https://next.test/".to_owned(), 5)]
+    );
+}
+
+fn unmounted(bridge: Option<&str>) -> PagePolicy {
+    PagePolicy {
+        network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: None,
+            bridge_origin: bridge.map(str::to_owned),
+        })),
+        ..PagePolicy::default()
+    }
+}
+
+#[test]
+fn an_unmounted_panel_mounts_once_one_way() {
+    const BRIDGE: Option<&str> = Some("http://127.0.0.1:40000");
+    let mut r = registry();
+    let page = try_create(&mut r, A, persistent("p"), unmounted(BRIDGE)).expect("unmounted");
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["network"],
+        json!({"mode": "panel", "mounted_origin": null, "bridge_origin": "http://127.0.0.1:40000"})
+    );
+    // A bridge change is refused while unmounted, and on mount.
+    for next in [
+        unmounted(None),
+        unmounted(Some("http://127.0.0.1:40001")),
+        panel("https://a.test", None),
+        panel("https://a.test", Some("http://127.0.0.1:40001")),
+        panel("http://panel.test", BRIDGE),
+        PagePolicy::default(),
+        rules("https://a.test"),
+    ] {
+        r.handle(A, set_policy(page, 1, next.clone()));
+        assert_eq!(
+            rejections(&drain(&mut r), A),
+            [RejectReason::InvalidArgument],
+            "{next:?}"
+        );
+    }
+    // A no-op is fine; None -> Some(valid) with the same bridge mounts it.
+    r.handle(
+        A,
+        set_policy(page, 1, unmounted(Some("http://127.0.0.1:40000/"))),
+    );
+    r.handle(
+        A,
+        set_policy(page, 1, panel("https://A.test:443/x", BRIDGE)),
+    );
+    assert!(rejections(&drain(&mut r), A).is_empty());
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["network"]["mounted_origin"],
+        "https://a.test"
+    );
+    // Some -> None and Some(A) -> Some(B) are refused; the mount stays.
+    for next in [unmounted(BRIDGE), panel("https://b.test", BRIDGE)] {
+        r.handle(A, set_policy(page, 1, next.clone()));
+        assert_eq!(
+            rejections(&drain(&mut r), A),
+            [RejectReason::InvalidArgument],
+            "{next:?}"
+        );
+    }
+    r.handle(A, set_policy(page, 1, panel("https://a.test", BRIDGE)));
+    assert!(
+        rejections(&drain(&mut r), A).is_empty(),
+        "the same mount again"
+    );
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["network"]["mounted_origin"],
+        "https://a.test"
+    );
+}
+
+#[test]
+fn pages_of_one_persistent_profile_hold_exactly_one_panel_policy() {
+    const BRIDGE: Option<&str> = Some("http://127.0.0.1:40000");
+    let mut r = registry();
+    let first = try_create(&mut r, A, persistent("p"), unmounted(BRIDGE)).expect("first");
+    let second = try_create(&mut r, A, persistent("p"), unmounted(BRIDGE)).expect("same policy");
+    for other in [
+        panel("https://a.test", BRIDGE),
+        unmounted(None),
+        PagePolicy::default(),
+    ] {
+        assert_eq!(
+            try_create(&mut r, A, persistent("p"), other.clone()),
+            Err(RejectReason::InvalidArgument),
+            "{other:?}"
+        );
+    }
+    // Mounting one page alone would split the profile's policy.
+    r.handle(A, set_policy(first, 1, panel("https://a.test", BRIDGE)));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        [RejectReason::InvalidArgument]
+    );
+    // Once it is the only page, it may mount.
+    r.handle(
+        A,
+        ClientToHost::ClosePage {
+            page: second,
+            epoch: ControllerEpoch(1),
+        },
+    );
+    drain(&mut r);
+    r.handle(A, set_policy(first, 1, panel("https://a.test", BRIDGE)));
+    assert!(rejections(&drain(&mut r), A).is_empty());
+    assert!(try_create(&mut r, A, persistent("p"), panel("https://a.test/", BRIDGE)).is_ok());
+    assert_eq!(
+        try_create(&mut r, A, persistent("p"), unmounted(BRIDGE)),
+        Err(RejectReason::InvalidArgument)
+    );
 }

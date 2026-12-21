@@ -31,6 +31,14 @@
 //! `DevToolsAPI.dispatchMessage` (`crate::devtools`). Both directions are refused for any other
 //! browser, frame or URL ([`is_devtools_frontend_url`]).
 //!
+//! - **Documents without a response.** A host page made with a network policy also carries the
+//!   policy's document Content-Security-Policy ([`EXTRA_INERT_CSP`]). An `about:blank` or
+//!   `about:srcdoc` main-frame document has no HTTP response for the view's filter to put the
+//!   policy into, so the renderer adds it itself ([`inert_csp_source`]) as the head's first
+//!   `<meta>`, before the controller's document-start scripts and the page's own. The host keeps
+//!   the current policy in the arm's sidecar file ([`write_inert_csp`]), which wins over the one
+//!   the browser was made with, so a panel mounted later carries its new policy.
+//!
 //! Everything here is plain data; the CEF glue lives in `mac/renderer.rs` and `mac/view.rs`.
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +57,9 @@ pub const DOCUMENT_START_URL: &str = "conn://document-start";
 pub const EXECUTE_URL: &str = "conn://execute";
 /// Prefix of the exception a seal check throws.
 pub const SEAL_ERROR: &str = "conn-host-seal";
+/// `extra_info` key carrying a policy view's document Content-Security-Policy, for documents
+/// without a response (`about:blank`, `about:srcdoc`).
+pub const EXTRA_INERT_CSP: &str = "conn.host.inert-csp";
 /// `extra_info` key marking a DevTools companion browser (its value is ignored).
 pub const EXTRA_DEVTOOLS_FRONTEND: &str = "conn.host.devtools";
 /// Name of the DevTools bridge's process messages; the payload is one string argument holding
@@ -656,6 +667,91 @@ pub fn claim_arm(path: &Path, nonce: &str) -> Option<ArmedDocument> {
     serde_json::from_slice(&bytes.ok()?).ok()
 }
 
+/// The document Content-Security-Policy a view adds for `policy`: the policy's own, then
+/// `worker-src blob:`.
+#[must_use]
+pub fn document_csp(policy: &dyn crate::RequestPolicy) -> String {
+    crate::request_policy::document_csp(policy)
+}
+
+/// The document Content-Security-Policy of a policy whose own is `own`: `own`, then
+/// `worker-src blob:`, as [`document_csp`].
+#[must_use]
+pub fn csp_with_worker_src(own: &str) -> String {
+    crate::request_policy::with_worker_src(Some(own.to_owned()))
+}
+
+/// Records `csp` as the current document policy of the page whose arm file is `arm`, for its
+/// documents without a response; atomic, as [`write_arm`].
+///
+/// # Errors
+///
+/// The file system's.
+pub fn write_inert_csp(arm: &Path, csp: &str) -> std::io::Result<()> {
+    let path = sibling(arm, "csp");
+    let tmp = sibling(arm, &format!("csp-tmp-{}", std::process::id()));
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(csp.as_bytes())?;
+        file.sync_data()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// The document policy [`write_inert_csp`] recorded for `arm`, if any.
+#[must_use]
+pub fn read_inert_csp(arm: &Path) -> Option<String> {
+    std::fs::read_to_string(sibling(arm, "csp"))
+        .ok()
+        .filter(|csp| !csp.trim().is_empty())
+}
+
+/// Removes what [`write_inert_csp`] recorded for `arm`.
+pub fn clear_inert_csp(arm: &Path) {
+    let _ = std::fs::remove_file(sibling(arm, "csp"));
+}
+
+/// Whether a main-frame document at `url` has no response a view could add its policy to.
+#[must_use]
+pub fn is_inert_document_url(url: &str) -> bool {
+    url::Url::parse(url.trim())
+        .is_ok_and(|url| url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc"))
+}
+
+/// The script that puts `csp` into the document as the head's first
+/// `<meta http-equiv="Content-Security-Policy">`. A document still being parsed has no head when
+/// its context is made; then a mutation observer adds the policy the moment the parser makes the
+/// head, in the same task, before any later script runs. It evaluates to `true` once the policy
+/// is in place or armed.
+#[must_use]
+pub fn inert_csp_source(csp: &str) -> String {
+    let csp = serde_json::to_string(csp).unwrap_or_else(|_| "\"connect-src 'none'\"".to_owned());
+    format!(
+        r#"(() => {{
+  const doc = document;
+  const place = () => {{
+    const head = doc.head;
+    if (!head) {{ return false; }}
+    const meta = doc.createElement('meta');
+    meta.httpEquiv = 'Content-Security-Policy';
+    meta.content = {csp};
+    head.insertBefore(meta, head.firstChild);
+    return true;
+  }};
+  if (place()) {{ return true; }}
+  const observer = new MutationObserver(() => {{
+    if (place()) {{ observer.disconnect(); }}
+  }});
+  observer.observe(doc, {{ childList: true, subtree: true }});
+  return true;
+}})()"#
+    )
+}
+
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".");
@@ -711,6 +807,45 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn a_policy_pages_inert_documents_read_its_current_csp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let arm = dir.path().join("page-1.arm");
+        assert_eq!(read_inert_csp(&arm), None);
+        write_inert_csp(&arm, "connect-src 'none'; worker-src blob:").expect("write");
+        assert_eq!(
+            read_inert_csp(&arm).as_deref(),
+            Some("connect-src 'none'; worker-src blob:")
+        );
+        write_inert_csp(&arm, &csp_with_worker_src("connect-src https://a.test")).expect("write");
+        assert_eq!(
+            read_inert_csp(&arm).as_deref(),
+            Some("connect-src https://a.test; worker-src blob:"),
+            "a mount replaces it whole"
+        );
+        clear_inert_csp(&arm);
+        assert_eq!(read_inert_csp(&arm), None);
+        for (url, inert) in [
+            ("about:blank", true),
+            ("about:srcdoc", true),
+            ("about:blank#x", true),
+            ("about:version", false),
+            ("https://a.test/", false),
+            ("data:text/html,x", false),
+        ] {
+            assert_eq!(is_inert_document_url(url), inert, "{url}");
+        }
+        let source = inert_csp_source("connect-src 'none'\"</script>");
+        assert!(
+            source.contains(r#"meta.content = "connect-src 'none'\"</script>";"#),
+            "the policy is a JSON string literal: {source}"
+        );
+        assert!(
+            source.contains("MutationObserver"),
+            "armed for a head still to come"
+        );
     }
 
     #[test]

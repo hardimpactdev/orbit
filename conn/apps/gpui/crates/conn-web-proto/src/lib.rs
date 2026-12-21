@@ -28,11 +28,12 @@ pub use codec::{CodecError, MAX_MESSAGE_BYTES, decode, encode};
 pub use control::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuEntry, ContextMenuReply,
     ContextMenuRequest, CredentialField, CredentialSecret, CredentialTarget, Cursor, DialogKind,
-    DialogReply, DialogRequest, DocumentBlob, DocumentCommitted, ExecuteJs, FillCredential,
-    FillCredentialOutcome, FrameRingAnnouncement, HiddenMode, HostToClient, INSPECT_COMMAND_ID,
-    JsOutcome, LoadEvent, MAX_CREDENTIAL_SELECTOR_BYTES, MAX_CREDENTIAL_VALUE_BYTES,
-    MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE, OpaqueBlob, PickerMode, PickerReply, PickerRequest,
-    ProfileSelector, RejectReason, Role, ToolbarResponse,
+    DialogReply, DialogRequest, DocumentBlob, DocumentCommitted, EditCommand, ExecuteJs,
+    FaviconPng, FillCredential, FillCredentialOutcome, FrameRingAnnouncement, HiddenMode,
+    HostToClient, INSPECT_COMMAND_ID, JsOutcome, LoadEvent, MAX_CREDENTIAL_SELECTOR_BYTES,
+    MAX_CREDENTIAL_VALUE_BYTES, MAX_DOCUMENT_BLOB_BYTES, MAX_FAVICON_PNG_BYTES, MAX_FRAME_RATE,
+    OpaqueBlob, PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, Role,
+    ToolbarResponse,
 };
 pub use ids::{
     ControllerEpoch, DialogId, DocumentId, InputSeq, MenuId, PageId, PickerId, RequestId,
@@ -48,4 +49,4 @@ pub use snapshot::{FrameGeometry, LoadingState, PageSnapshot};
 
 /// Version of the control-message schema. Bump it with every change to a wire type, and update
 /// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
-pub const HOST_PROTOCOL_VERSION: u32 = 5;
+pub const HOST_PROTOCOL_VERSION: u32 = 6;

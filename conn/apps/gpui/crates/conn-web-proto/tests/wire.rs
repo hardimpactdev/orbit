@@ -17,6 +17,7 @@ use conn_web_proto::{
     Cursor, DocumentBlob, HiddenMode, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE,
     PanelNetworkPolicy, ToolbarResponse,
 };
+use conn_web_proto::{EditCommand, FaviconPng, MAX_FAVICON_PNG_BYTES};
 
 #[test]
 fn preamble_encoding_is_frozen() {
@@ -390,7 +391,7 @@ fn oversized_messages_are_refused() {
 fn v4_messages_round_trip_and_encode_stably() {
     let panel = PagePolicy {
         network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
-            mounted_origin: "http://127.0.0.1:5173".into(),
+            mounted_origin: Some("http://127.0.0.1:5173".into()),
             bridge_origin: Some("http://127.0.0.1:40000".into()),
         })),
         ..PagePolicy::default()
@@ -587,5 +588,99 @@ fn snapshots_from_before_the_lock_decode_unlocked() {
     let json = br#"{"page":1,"revision":1,"document":null,"url":"","origin":null,"title":"","loading":{"state":"idle"},"can_go_back":false,"can_go_forward":false,"controller_epoch":null,"frame":null,"devtools_open":false,"devtools":null,"devtools_parent":null}"#;
     let snapshot: PageSnapshot = decode(json).expect("codec");
     assert!(!snapshot.credential_locked);
-    assert_eq!(HOST_PROTOCOL_VERSION, 5);
+    assert_eq!(HOST_PROTOCOL_VERSION, 6);
+}
+
+#[test]
+fn v6_edit_commands_round_trip_and_encode_stably() {
+    for (command, name) in [
+        (EditCommand::Copy, "copy"),
+        (EditCommand::Cut, "cut"),
+        (EditCommand::Paste, "paste"),
+        (EditCommand::SelectAll, "select_all"),
+        (EditCommand::Undo, "undo"),
+        (EditCommand::Redo, "redo"),
+    ] {
+        let message = ClientToHost::EditCommand {
+            page: PageId(4),
+            epoch: ControllerEpoch(2),
+            command,
+        };
+        let bytes = encode(&message).expect("encode");
+        assert_eq!(
+            String::from_utf8(bytes.clone()).expect("utf8"),
+            format!(r#"{{"type":"edit_command","page":4,"epoch":2,"command":"{name}"}}"#)
+        );
+        assert_eq!(decode::<ClientToHost>(&bytes).expect("decode"), message);
+        assert_eq!(
+            command.exposes_selection(),
+            matches!(command, EditCommand::Copy | EditCommand::Cut)
+        );
+    }
+    assert!(
+        decode::<ClientToHost>(br#"{"type":"edit_command","page":4,"epoch":2,"command":"print"}"#)
+            .is_err(),
+        "an unknown command is refused"
+    );
+}
+
+#[test]
+fn v6_favicons_are_bounded_on_both_ends() {
+    assert_eq!(MAX_FAVICON_PNG_BYTES, 64 * 1024);
+    assert!(FaviconPng::new(Vec::new()).is_none(), "0 bytes");
+    assert!(
+        FaviconPng::new(vec![7; MAX_FAVICON_PNG_BYTES + 1]).is_none(),
+        "64 KiB + 1"
+    );
+    let full = FaviconPng::new(vec![7; MAX_FAVICON_PNG_BYTES]).expect("64 KiB");
+    let message = HostToClient::Favicon {
+        page: PageId(9),
+        url: "https://a.test/".into(),
+        png: full.clone(),
+    };
+    let bytes = encode(&message).expect("encode");
+    assert!(bytes.len() <= MAX_MESSAGE_BYTES);
+    assert_eq!(decode::<HostToClient>(&bytes).expect("decode"), message);
+    assert_eq!(format!("{full:?}"), "FaviconPng(<65536 bytes>)");
+
+    let small = HostToClient::Favicon {
+        page: PageId(9),
+        url: "https://a.test/".into(),
+        png: FaviconPng::new(vec![1, 2, 3]).expect("3 bytes"),
+    };
+    assert_eq!(
+        String::from_utf8(encode(&small).expect("encode")).expect("utf8"),
+        r#"{"type":"favicon","page":9,"url":"https://a.test/","png":[1,2,3]}"#
+    );
+
+    let wire = |len: usize| {
+        let bytes = vec!["1"; len].join(",");
+        format!(r#"{{"type":"favicon","page":9,"url":"https://a.test/","png":[{bytes}]}}"#)
+    };
+    assert!(
+        decode::<HostToClient>(wire(0).as_bytes()).is_err(),
+        "decode refuses 0 bytes"
+    );
+    assert!(
+        decode::<HostToClient>(wire(MAX_FAVICON_PNG_BYTES).as_bytes()).is_ok(),
+        "decode takes 64 KiB"
+    );
+    assert!(
+        decode::<HostToClient>(wire(MAX_FAVICON_PNG_BYTES + 1).as_bytes()).is_err(),
+        "decode refuses 64 KiB + 1"
+    );
+}
+
+#[test]
+fn v6_an_unmounted_panel_encodes_a_null_origin() {
+    let policy = NetworkPolicy::Panel(PanelNetworkPolicy {
+        mounted_origin: None,
+        bridge_origin: Some("http://127.0.0.1:40000".into()),
+    });
+    let bytes = encode(&policy).expect("encode");
+    assert_eq!(
+        String::from_utf8(bytes.clone()).expect("utf8"),
+        r#"{"mode":"panel","mounted_origin":null,"bridge_origin":"http://127.0.0.1:40000"}"#
+    );
+    assert_eq!(decode::<NetworkPolicy>(&bytes).expect("decode"), policy);
 }
