@@ -186,7 +186,7 @@ fn app(conn: Arc<FakeConn>) -> Application {
 
 /// The same Gateway on a live NATS server (and so its real JetStream guard store) when `nats` is given.
 fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application {
-    crate::app::testing_mcp_with(move |state| {
+    crate::app::testing_builder(move |state| {
         if let Some(nats) = &nats {
             state.nats = nats.clone();
         }
@@ -207,6 +207,7 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
     })
+    .create()
 }
 
 fn delivery(commit: &str) -> Value {

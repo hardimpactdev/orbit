@@ -5488,7 +5488,7 @@ async fn a_restart_keeps_a_rollback_ahead_of_later_work() {
     );
 }
 
-/// An engine on `db` whose worker waits (`hold_effects`), so a test sees what recovery wrote.
+/// An engine whose worker waits for `start_effects` so tests can inspect pending work.
 fn open_held(db: &TempDb) -> SqliteEngine {
     let mut config = EngineConfig::new(db.path());
     config.projects = vec![ProjectConfig {
@@ -7065,7 +7065,7 @@ async fn an_auto_send_before_the_provider_turn_runs_keeps_its_own_run() {
         ("start", json!({"type": "start_immediately"})),
     ] {
         let db = TempDb::new(&format!("auto-deferred-{case}"));
-        let (engine, _) = open(&db);
+        let engine = open_held(&db);
         dispatch(&engine, create("t1", "c1")).await;
         // Both commands land before the turn's start effect runs, so the run is `starting`.
         dispatch(&engine, message("t1", "c2", "first")).await;
@@ -7077,6 +7077,7 @@ async fn an_auto_send_before_the_provider_turn_runs_keeps_its_own_run() {
         let p = projection(&engine, "t1").await;
         assert_eq!(p["runs"][1]["status"], "queued", "{case}");
         assert!(p["runs"][1]["steerWhenReadyRunId"].is_null(), "{case}");
+        engine.start_effects();
         let p = run_to_end(&engine, "t1", "run:t1:2").await;
         assert_eq!(
             run_statuses(&p),
@@ -11539,7 +11540,7 @@ async fn the_turn_observer_sees_each_turn_start_and_end() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_steer_sent_before_the_provider_turn_runs_waits_then_steers() {
     let db = TempDb::new("steer-deferred");
-    let (engine, _) = open(&db);
+    let engine = open_held(&db);
     dispatch(&engine, create("t1", "c1")).await;
     // Both commands land before the turn's start effect runs, so the run is still `starting`.
     dispatch(&engine, message("t1", "c2", "hang")).await;
@@ -11557,6 +11558,7 @@ async fn a_steer_sent_before_the_provider_turn_runs_waits_then_steers() {
     let p = projection(&engine, "t1").await;
     assert_eq!(p["runs"][1]["status"], "queued");
     assert_eq!(p["runs"][1]["steerWhenReadyRunId"], "run:t1:1");
+    engine.start_effects();
     let p = run_to_end(&engine, "t1", "run:t1:1").await;
     assert_eq!(
         run_statuses(&p),
@@ -11863,7 +11865,6 @@ struct RecordingHost {
     limit_checks: Mutex<Vec<Value>>,
     /// Ids each attachment cleanup removed, in order.
     deleted: Mutex<Vec<Vec<String>>>,
-    deleted_event: tokio::sync::Notify,
     closed: Mutex<Vec<(String, crate::ThreadClose)>>,
     html_cleanup: Mutex<Vec<(String, String)>>,
     closed_event: tokio::sync::Notify,
@@ -11935,7 +11936,6 @@ impl crate::EngineHost for RecordingHost {
     }
     fn delete_attachments(&self, ids: Vec<String>) -> crate::BoxFuture<'_, ()> {
         self.deleted.lock().unwrap().push(ids);
-        self.deleted_event.notify_one();
         Box::pin(async {})
     }
     /// A saved file whose id starts with `gone` was removed.
@@ -18379,19 +18379,22 @@ async fn a_queued_edit_removes_the_files_it_drops() {
             "text": "edited", "attachments": attachments})
     };
     dispatch(&engine, edit("c5", "run:t1:2", json!([]))).await;
+    // Cleanup checks references when it runs. Keep the second reference until then.
+    assert_eq!(
+        settled_statuses(&db, "attachment.cleanup").await,
+        ["succeeded"]
+    );
+    assert!(host.deleted.lock().unwrap().is_empty());
     // Now nothing names it: it goes. The new upload stays.
     dispatch(
         &engine,
         edit("c6", "run:t1:3", json!([text_file("pending-2")])),
     )
     .await;
-    timeout(Duration::from_secs(5), async {
-        while host.deleted.lock().unwrap().is_empty() {
-            host.deleted_event.notified().await;
-        }
-    })
-    .await
-    .expect("the dropped file is cleaned up");
+    assert_eq!(
+        settled_statuses(&db, "attachment.cleanup").await,
+        ["succeeded", "succeeded"]
+    );
     assert_eq!(*host.deleted.lock().unwrap(), [vec!["t1-1".to_owned()]]);
 }
 
