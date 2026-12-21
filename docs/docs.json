@@ -97,6 +97,7 @@
               "concepts/clusters",
               "concepts/tasks",
               "concepts/factory",
+              "concepts/annotations",
               "concepts/metrics",
               "concepts/analytics"
             ]
