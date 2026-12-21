@@ -2,10 +2,10 @@
 title: "firewall-rule:list"
 sidebarTitle: "firewall-rule:list"
 openapi: "/openapi.json GET /api/v1/firewall-rules"
-description: "List firewall rules by node with their drift, and for one node the ports Orbit keeps open and its live table."
+description: "List firewall rules by node with their drift, and for one node the ports Orbit protects and its live table."
 ---
 
-List the firewall rules the Gateway records, one entry per node, each rule with its stored `drift`. For one node, add the ports Orbit keeps open (`managed=true`) or read the node's table now (`live=true`).
+List the firewall rules the Gateway records, one entry per node, each rule with its stored `drift`. For one node, add the ports Orbit protects (`managed=true`) or read the node's table now (`live=true`).
 
 ```bash
 curl -s "$GATEWAY/api/v1/firewall-rules?node=beast&managed=true&live=true"
@@ -16,7 +16,7 @@ curl -s "$GATEWAY/api/v1/firewall-rules?node=beast&managed=true&live=true"
 - **Order.** Nodes come by name. Within a node, rules come in the order the node's table checks them: by id, each above the first earlier rule that overlaps it with a broader source.
 - **Drift is stored.** Each rule's `drift` is what the Gateway last read from the node: `in_sync` (the table has exactly the rule's lines), `changed_on_node` (a line with the rule's name differs), `missing_on_node` (no line has the rule's name), or `unverifiable` (never read). The Gateway reads the table after every firewall Operation and on each `live=true` list; without `live`, the list contacts no node.
 - **`managed` and `live` need `node`.** Without it the request answers `422 validation_failed` with a message that starts with the flag's name.
-- **`managed=true`** adds `managed`: the ports a deny may not cover, each with its `name`, `role` (null for every node), `port`, `protocol` and `source` (`any`). See [`firewall-rule:create`](/api/firewall-rule/create#behavior).
+- **`managed=true`** adds `managed`: the ports a deny may not cover, each with its `name`, `role` (null for every node), `port`, `protocol` and `source` (`any`). For WireGuard, `source: any` means the deny restriction applies to every source. In `Enforce` mode, only the `vpn` node admits WireGuard UDP from every source. Other Cluster members admit new WireGuard traffic only from other members' LAN addresses. See [`firewall-rule:create`](/api/firewall-rule/create#behavior).
 - **`live=true`** reads the node's table now with the agent, records each rule's drift from it, and adds the [node’s liveness object](/concepts/nodes-and-roles#nodes) as `agent` and returns `live`: `status` (`present`, `absent` when the node has no table, or `unverifiable`), `unmatched` (lines in the table that no recorded rule explains, each `unmanaged_on_node`), and `error_code`. When the node cannot be read, `possibly_outdated` is true and the rules keep their stored drift.
 - **Lists are never null.** `rules`, `managed` and `live.unmatched` are `[]` when empty.
 
@@ -26,7 +26,7 @@ curl -s "$GATEWAY/api/v1/firewall-rules?node=beast&managed=true&live=true"
 
 <Accordion title="Changes from Orbit">
 - `firewall-rule:list` replaces `firewall:list`. Nodes are filtered by name with `node` instead of `node_id`.
-- `managed` lists the protected ports Orbit derives from Gateway configuration, node settings, and the node's reported local WireGuard listen port; on dedicated nodes the agent's default-drop nftables host floor admits them, and on shared hosts with an external active `ufw` the table runs in coexistence mode.
+- `managed` lists the protected ports Orbit derives from Gateway configuration, node settings, and the node's reported local WireGuard listen port.
 - `live` reads the node's nftables table instead of the last UFW report.
 </Accordion>
 
