@@ -104,6 +104,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
 }
 
 /// Installs the application router for MCP dispatch after the HTTP routes are built.
+#[cfg(not(test))]
 pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
     let dispatch = mcp::Dispatch::default();
     let app = builder
@@ -118,6 +119,29 @@ pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, Start
         })
         .try_create()?;
     dispatch.install(&app);
+    Ok(app)
+}
+
+/// Keep the test router alive until the test thread exits. A singleton would form a cycle
+/// through the router back to the application, holding SQLite files open across tests.
+/// A transient binding upgrades the weak reference on whichever worker handles the request.
+#[cfg(test)]
+pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
+    thread_local! {
+        static ROUTERS: std::cell::RefCell<Vec<Arc<mcp::Dispatch>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let dispatch = Arc::new(mcp::Dispatch::default());
+    let weak = Arc::downgrade(&dispatch);
+    let app = builder
+        .with_services(move |services| {
+            services.bind_as(move |_| {
+                let router = weak.upgrade().expect("MCP test thread still running");
+                async move { Ok(router) }
+            });
+        })
+        .try_create()?;
+    dispatch.install(&app);
+    ROUTERS.with_borrow_mut(|routers| routers.push(dispatch));
     Ok(app)
 }
 
@@ -543,8 +567,7 @@ fn private_test_dir() -> tempfile::TempDir {
 /// Each test owns a writable copy. Restarts reopen that same file until the directory drops.
 #[cfg(test)]
 pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
-    // MCP dispatch can retain the application through its router. The test thread removes
-    // any directories still held by such applications when the test ends.
+    // Remove any directories still held by test routers when the test thread exits.
     thread_local! {
         static ROOT: tempfile::TempDir = private_test_dir();
     }
@@ -756,6 +779,25 @@ mod tests {
     use laravel_database::db::migrations::MigrationsInternals as _;
 
     use super::*;
+
+    #[test]
+    fn mcp_test_router_releases_application_services_at_thread_exit() {
+        struct Marker;
+        let marker = std::thread::spawn(|| {
+            let service = Arc::new(Marker);
+            let marker = Arc::downgrade(&service);
+            let app = testing_mcp_from(testing_builder(|_| {}).with_services(move |services| {
+                services.instance_as(service);
+            }));
+            laravel::testing::__run(async {
+                let _dispatch = app.resolve::<mcp::Dispatch>().await;
+            });
+            marker
+        })
+        .join()
+        .unwrap();
+        assert!(marker.upgrade().is_none(), "test application leaked");
+    }
 
     /// The Gateway connects Tasks' publication hook to the Actions observer: a committed publication asks for exactly
     /// its repository and head, also while the first full scan is still under way (`state=current` with no complete
