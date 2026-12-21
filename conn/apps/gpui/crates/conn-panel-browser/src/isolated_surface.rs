@@ -22,10 +22,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conn_theme::Tokens;
+use conn_web::host_runtime::{HostRuntime, HostView, ViewRequest};
 use conn_web::{
-    BrowserProfile, BrowserView, HiddenMode, LoadOutcome, LoadReport, LoadSignal, LoadStamp,
-    PageFailure, PageLoadState, ProfileStatus, Rect as WebRect, RequestPolicy, WebError,
-    WebRuntime, WebRuntimeState,
+    BrowserProfile, HiddenMode, LoadOutcome, LoadReport, LoadSignal, PageFailure, PageLoadState,
+    Rect as WebRect, RequestPolicy, WebError, WebRuntimeState,
+};
+use conn_web_proto::{
+    CloseReason, ConsoleAction, ConsoleRule, ScriptRunAt, ScriptWorld, UserScript,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -53,10 +56,6 @@ const UI_LINE_HEIGHT_PX: f32 = 20.0;
 const EVENT_QUEUE: usize = 256;
 /// A console line this long can only be abuse (the host page caps messages below it).
 const MAX_CONSOLE_BYTES: usize = MAX_MESSAGE_BYTES + 1024;
-/// How often a panel asks again whether Chromium has loaded its profile from disk.
-const PROFILE_POLL: Duration = Duration::from_millis(25);
-/// How long a panel waits for Chromium to load its profile before it shows a failure.
-const PROFILE_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where the shared Chromium runtime is, as far as this surface can tell.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +76,7 @@ pub(super) enum SurfacePhase {
 pub type SurfaceRequestPolicy = Option<Arc<dyn RequestPolicy>>;
 
 /// Stands in for Chromium in tests: a surface counts the runtime as running and asks this for
-/// each view instead of [`BrowserView::create_with_policy`]. Tests see which profile a view was
+/// each view instead of asking the CEF host for one. Tests see which profile a view was
 /// asked in, and the network policy it was asked with.
 #[cfg(any(test, feature = "test-support"))]
 #[expect(
@@ -85,7 +84,7 @@ pub type SurfaceRequestPolicy = Option<Arc<dyn RequestPolicy>>;
     reason = "a test stand-in for one call; naming the closure type adds nothing"
 )]
 pub struct TestViewOpener(
-    pub Rc<dyn Fn(&BrowserProfile, &SurfaceRequestPolicy) -> Result<BrowserView, WebError>>,
+    pub Rc<dyn Fn(&BrowserProfile, &SurfaceRequestPolicy) -> Result<HostView, WebError>>,
 );
 
 #[cfg(any(test, feature = "test-support"))]
@@ -105,28 +104,41 @@ fn runtime_running(cx: &gpui_kit::App) -> bool {
         return true;
     }
     let _ = cx;
-    WebRuntime::global().state() == WebRuntimeState::Running
+    runtime_warmup::state() == WebRuntimeState::Running
 }
 
-/// Opens the page's view in `profile`, held to `policy` from its first request, or a test's
-/// stand-in for it. `Ok(None)` while Chromium is still loading the profile from disk.
-fn open_view(
-    rect: WebRect,
-    scale: f32,
-    url: &str,
-    profile: &BrowserProfile,
-    policy: &SurfaceRequestPolicy,
-    cx: &gpui_kit::App,
-) -> Result<Option<BrowserView>, WebError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(opener) = cx.try_global::<TestViewOpener>() {
-        return (opener.0)(profile, policy).map(Some);
+/// What the host enforces for a surface's page: the owner's network isolation, new windows as
+/// tab requests only for a page held to one origin, no downloads or menu, the console lines that
+/// carry the surface's prefix, and the owner's document-start script.
+fn surface_policy(
+    request_policy: &SurfaceRequestPolicy,
+    prefix: &str,
+    popups: bool,
+    script: Option<UserScript>,
+) -> conn_web_proto::PagePolicy {
+    conn_web_proto::PagePolicy {
+        network: request_policy
+            .as_ref()
+            .and_then(|policy| policy.host_network_policy()),
+        popups: if popups {
+            conn_web_proto::PopupPolicy::RequestTab
+        } else {
+            conn_web_proto::PopupPolicy::Deny
+        },
+        downloads: conn_web_proto::DownloadPolicy::Deny,
+        permissions: conn_web_proto::PermissionPolicy::default(),
+        scripts: script.into_iter().collect(),
+        console: (!prefix.is_empty())
+            .then(|| ConsoleRule {
+                levels: Vec::new(),
+                origin: None,
+                message_contains: Some(prefix.to_owned()),
+                action: ConsoleAction::Forward,
+            })
+            .into_iter()
+            .collect(),
+        context_menu: false,
     }
-    let _ = cx;
-    if WebRuntime::global().open_profile(profile)? == ProfileStatus::Opening {
-        return Ok(None);
-    }
-    BrowserView::create_with_policy(rect, scale, url, profile, policy.clone()).map(Some)
 }
 
 /// A signed URL: a secret, so it never prints.
@@ -167,9 +179,9 @@ enum Incoming {
     Event(SurfaceEvent),
     /// A stamped main-frame load callback, for a surface that reports load failures.
     Load(LoadReport),
+    /// The page closed under the surface.
+    Closed(CloseReason),
 }
-
-type DocumentStartHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 #[derive(Clone)]
 struct PanelSurface {
@@ -196,9 +208,9 @@ pub struct IsolatedSurface {
     last_move: Option<(Point<Pixels>, bool)>,
     #[cfg(any(test, feature = "test-support"))]
     sent_pointer: Vec<(&'static str, i32, i32)>,
-    view: Rc<RefCell<Option<BrowserView>>>,
+    view: Rc<RefCell<Option<HostView>>>,
     annotator_surface: Option<PanelSurface>,
-    /// Cached CDP hit-tester for the live `BrowserView`.
+    /// Cached CDP hit-tester for the live `HostView`.
     hit_tester: Rc<RefCell<Option<Arc<dyn SurfaceHitTester>>>>,
     rendered_frame: Option<(u64, Arc<RenderImage>)>,
     /// Sub-pixel trackpad scroll carried between wheel events.
@@ -218,12 +230,11 @@ pub struct IsolatedSurface {
     navigation_origin: Rc<RefCell<Option<String>>>,
     /// The network policy the view is made with: a web panel's, `None` for every other page.
     request_policy: Rc<RefCell<SurfaceRequestPolicy>>,
-    /// Optional document-start script hook (used by web panels for the WebMCP bootstrap).
-    document_start_script: Rc<RefCell<Option<DocumentStartHook>>>,
+    /// Optional document-start script (web panels' WebMCP bootstrap), run by the host before the
+    /// page's own scripts in documents of its origin.
+    document_start_script: Rc<RefCell<Option<UserScript>>>,
     /// The browser profile the page runs in: a web panel's own, or the shared one.
     profile: BrowserProfile,
-    /// Since when the view waits for Chromium to load its profile.
-    profile_wait: Rc<Cell<Option<std::time::Instant>>>,
     /// Whether the main frame's failures are reported ([`SurfaceEvent::LoadFailed`]) instead of
     /// every load end counting as loaded.
     report_load_failures: Rc<Cell<bool>>,
@@ -267,7 +278,7 @@ fn runtime_phase(state: &WebRuntimeState) -> SurfacePhase {
 }
 
 fn initial_phase() -> SurfacePhase {
-    match WebRuntime::global().state() {
+    match runtime_warmup::state() {
         WebRuntimeState::Running => SurfacePhase::Running,
         WebRuntimeState::Starting => SurfacePhase::Starting,
         WebRuntimeState::Downloading { progress_percent } => {
@@ -280,7 +291,7 @@ fn initial_phase() -> SurfacePhase {
 
 /// Sends the hidden state to CEF only when it changes.
 fn apply_hidden(
-    view: &Rc<RefCell<Option<BrowserView>>>,
+    view: &Rc<RefCell<Option<HostView>>>,
     applied: &Rc<Cell<Option<bool>>>,
     hidden: bool,
 ) {
@@ -361,7 +372,6 @@ impl IsolatedSurface {
             request_policy: Rc::new(RefCell::new(None)),
             document_start_script: Rc::new(RefCell::new(None)),
             profile: BrowserProfile::Shared,
-            profile_wait: Rc::new(Cell::new(None)),
             report_load_failures: Rc::new(Cell::new(false)),
             load_state: PageLoadState::default(),
             phase,
@@ -439,7 +449,6 @@ impl IsolatedSurface {
             request_policy: Rc::new(RefCell::new(None)),
             document_start_script: Rc::new(RefCell::new(None)),
             profile,
-            profile_wait: Rc::new(Cell::new(None)),
             report_load_failures: Rc::new(Cell::new(false)),
             load_state: PageLoadState::default(),
             phase,
@@ -484,13 +493,13 @@ impl IsolatedSurface {
     /// Returns a clone of the live CEF CDP handle once the offscreen view has been created.
     #[must_use]
     pub fn cdp(&self) -> Option<conn_web::CdpHandle> {
-        self.view.borrow().as_ref().and_then(BrowserView::cdp)
+        self.view.borrow().as_ref().and_then(HostView::cdp)
     }
 
     /// The page's automation channel once the offscreen view exists, for the preview host.
     #[must_use]
-    pub fn control(&self) -> Option<conn_web::PageControl> {
-        self.view.borrow().as_ref().and_then(BrowserView::control)
+    pub fn control(&self) -> Option<conn_web::host_runtime::HostPageControl> {
+        self.view.borrow().as_ref().and_then(HostView::control)
     }
 
     /// Sets the per-surface random console prefix used to receive JSON messages via
@@ -499,17 +508,17 @@ impl IsolatedSurface {
         *self.prefix.borrow_mut() = prefix;
     }
 
-    /// Registers a document-start script hook invoked on each main-frame document boot.
-    pub fn set_document_start_script(
-        &mut self,
-        hook: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
-    ) {
-        let hook: DocumentStartHook = Arc::new(hook);
-        if let Some(view) = self.view.borrow().as_ref() {
-            let hook_clone = hook.clone();
-            view.on_document_start(move |url| hook_clone(url));
-        }
-        *self.document_start_script.borrow_mut() = Some(hook);
+    /// Runs `source` in the page's main world before its own scripts, in every main-frame
+    /// document of exactly `origin`. Call before the view is made; it takes effect on the next.
+    pub fn set_document_start_script(&mut self, origin: String, source: String) {
+        *self.document_start_script.borrow_mut() = Some(UserScript {
+            id: "conn-document-start".to_owned(),
+            source,
+            run_at: ScriptRunAt::DocumentStart,
+            world: ScriptWorld::Main,
+            origins: vec![origin],
+            all_frames: false,
+        });
     }
 
     /// Holds the page to `policy` from its first request: Chromium cancels every navigation,
@@ -595,7 +604,7 @@ impl IsolatedSurface {
 
     /// The stamp Chromium's callbacks use, to make reports as they do.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn load_stamp_for_test(&self) -> LoadStamp {
+    pub fn load_stamp_for_test(&self) -> conn_web::LoadStamp {
         self.load_state.stamp()
     }
 
@@ -619,7 +628,7 @@ impl IsolatedSurface {
             self.maybe_create_view_deferred(cx);
         } else {
             runtime_warmup::begin(cx);
-            self.phase = runtime_phase(&WebRuntime::global().state());
+            self.phase = runtime_phase(&runtime_warmup::state());
             self.poll_runtime_ready(cx);
         }
     }
@@ -689,11 +698,14 @@ impl IsolatedSurface {
 
     /// Loads the host page again, which replaces everything the previous one held. Callbacks
     /// of the load before it no longer count.
-    pub fn reload_page(&mut self) {
+    pub fn reload_page(&mut self, cx: &mut Context<'_, Self>) {
         self.load_state.begin_attempt();
         if let Some(view) = self.view.borrow().as_ref() {
             view.load_url(&self.page_url);
+            return;
         }
+        // The page went with its host: make a new one.
+        self.start_runtime(cx);
     }
 
     fn start_runtime(&mut self, cx: &mut Context<'_, Self>) {
@@ -713,7 +725,7 @@ impl IsolatedSurface {
         } else {
             // The launch warm-up is normally under way; this joins it, or retries after a failure.
             runtime_warmup::begin(cx);
-            self.phase = runtime_phase(&WebRuntime::global().state());
+            self.phase = runtime_phase(&runtime_warmup::state());
             self.poll_runtime_ready(cx);
         }
         cx.notify();
@@ -730,7 +742,7 @@ impl IsolatedSurface {
                 cx.background_executor()
                     .timer(Duration::from_millis(20))
                     .await;
-                let state = WebRuntime::global().state();
+                let state = runtime_warmup::state();
                 let failure = runtime_warmup::failure();
                 let finished = match (&state, failure) {
                     (WebRuntimeState::Running, _) => Some(SurfacePhase::Running),
@@ -803,199 +815,221 @@ impl IsolatedSurface {
         let request_policy = self.request_policy.clone();
         let document_start_script = self.document_start_script.clone();
         let profile = self.profile.clone();
-        let profile_wait = self.profile_wait.clone();
         let report_load_failures = self.report_load_failures.get();
         let load_stamp = self.load_state.stamp();
         let entity = cx.entity().downgrade();
 
-        // Defer BrowserView creation until after GPUI finishes the current frame.
+        // Defer HostView creation until after GPUI finishes the current frame; the host makes the
+        // page off the UI thread.
         cx.defer(move |cx| {
-            creating_flag.set(false);
             if view_slot.borrow().is_some()
                 || entity.upgrade().is_none()
                 || !(visible.get() || view_while_hidden.get())
             {
+                creating_flag.set(false);
                 return;
             }
             let rect = last_bounds.get().unwrap_or(bounds);
             let scale = last_scale.get().max(1.0);
             let policy = request_policy.borrow().clone();
-            let opened = open_view(rect, scale, &page_url, &profile, &policy, cx);
-            if !matches!(opened, Ok(None)) {
-                profile_wait.set(None);
-            }
-            match opened {
-                Ok(None) => {
-                    let since = profile_wait.get().unwrap_or_else(std::time::Instant::now);
-                    profile_wait.set(Some(since));
-                    if let Some(surface) = entity.upgrade() {
-                        surface.update(cx, |surface, cx| {
-                            if since.elapsed() > PROFILE_OPEN_TIMEOUT {
-                                surface.profile_wait.set(None);
-                                surface.phase = SurfacePhase::ProfileUnavailable(
-                                    "Chromium did not finish opening it".to_owned(),
-                                );
-                                cx.notify();
-                            } else {
-                                surface.create_view_soon(cx);
-                            }
+            let console_prefix = prefix.borrow().clone();
+            let console_prefix_for_policy = console_prefix.clone();
+            let popups = navigation_origin.borrow().is_some();
+            let script = document_start_script.borrow().clone();
+            let finish = move |opened: Result<HostView, WebError>, cx: &mut gpui_kit::App| {
+                creating_flag.set(false);
+                match opened {
+                    Ok(browser_view) => {
+                        // A surface that went while its page was being made closes the page.
+                        if view_slot.borrow().is_some() || entity.upgrade().is_none() {
+                            return;
+                        }
+                        // Capacity 1 coalesces frame bursts into one repaint without a busy loop.
+                        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
+                        browser_view.on_frame(move || {
+                            let _ = wake_tx.try_send(());
                         });
-                    }
-                }
-                Ok(Some(browser_view)) => {
-                    // Capacity 1 coalesces frame bursts into one repaint without a busy loop.
-                    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
-                    browser_view.on_frame(move || {
-                        let _ = wake_tx.try_send(());
-                    });
 
-                    let (event_tx, mut event_rx) =
-                        tokio::sync::mpsc::channel::<Incoming>(EVENT_QUEUE);
-                    let console_prefix = prefix.borrow().clone();
-                    let console_tx = event_tx.clone();
-                    browser_view.on_console_message(move |message| {
-                        if console_prefix.is_empty() {
-                            return false;
-                        }
-                        let Some(rest) = message.strip_prefix(console_prefix.as_str()) else {
-                            return false;
-                        };
-                        if rest.len() <= MAX_CONSOLE_BYTES
-                            && let Ok(value) = serde_json::from_str::<Value>(rest)
-                        {
-                            let _ =
-                                console_tx.try_send(Incoming::Event(SurfaceEvent::Message(value)));
-                        }
-                        true
-                    });
-                    // Read now, not when the view was asked for: the owner may set it after.
-                    let navigation_origin = navigation_origin.borrow().clone();
-                    if navigation_origin.is_some() {
-                        let tab_tx = event_tx.clone();
-                        browser_view.on_open_tab(move |request| {
-                            let _ =
-                                tab_tx.try_send(Incoming::Event(SurfaceEvent::OpenTab(request)));
+                        let (event_tx, mut event_rx) =
+                            tokio::sync::mpsc::channel::<Incoming>(EVENT_QUEUE);
+                        let console_tx = event_tx.clone();
+                        browser_view.on_console_message(move |message| {
+                            if console_prefix.is_empty() {
+                                return false;
+                            }
+                            let Some(rest) = message.strip_prefix(console_prefix.as_str()) else {
+                                return false;
+                            };
+                            if rest.len() <= MAX_CONSOLE_BYTES
+                                && let Ok(value) = serde_json::from_str::<Value>(rest)
+                            {
+                                let _ = console_tx
+                                    .try_send(Incoming::Event(SurfaceEvent::Message(value)));
+                            }
+                            true
                         });
-                        browser_view.set_navigation_origin(navigation_origin);
-                        let address_tx = event_tx.clone();
-                        let address = annotator.clone();
-                        browser_view.on_address_change(move |url| {
-                            if let Some(state) = &address {
+                        let closed_tx = event_tx.clone();
+                        browser_view.on_closed(move |reason| {
+                            let _ = closed_tx.try_send(Incoming::Closed(reason));
+                        });
+                        // Read now, not when the view was asked for: the owner may set it after.
+                        let navigation_origin = navigation_origin.borrow().clone();
+                        if navigation_origin.is_some() {
+                            let tab_tx = event_tx.clone();
+                            browser_view.on_open_tab(move |request| {
+                                let _ = tab_tx
+                                    .try_send(Incoming::Event(SurfaceEvent::OpenTab(request)));
+                            });
+                            browser_view.set_navigation_origin(navigation_origin);
+                            let address_tx = event_tx.clone();
+                            let address = annotator.clone();
+                            browser_view.on_address_change(move |url| {
+                                if let Some(state) = &address {
+                                    state.address_changed(url);
+                                }
+                                let _ = address_tx.try_send(Incoming::Event(
+                                    SurfaceEvent::AddressChanged {
+                                        url: url.to_owned(),
+                                    },
+                                ));
+                            });
+                        }
+                        // Load callbacks are stamped with the attempt current then, so one queued
+                        // before a Retry cannot count for the Retry.
+                        let load_tx = report_load_failures.then(|| event_tx.clone());
+                        let start_annotator = annotator.clone();
+                        let start_tx = load_tx.clone();
+                        let start_stamp = load_stamp.clone();
+                        if start_annotator.is_some() || start_tx.is_some() {
+                            browser_view.on_load_start(move |url| {
+                                if let Some(state) = &start_annotator {
+                                    state.load_started(url);
+                                }
+                                if let Some(tx) = &start_tx {
+                                    let report = start_stamp.report(LoadSignal::Started);
+                                    let _ = tx.try_send(Incoming::Load(report));
+                                }
+                            });
+                        }
+                        if let Some(tx) = load_tx.clone() {
+                            let error_stamp = load_stamp.clone();
+                            browser_view.on_load_error(move |error, main_frame| {
+                                let report = error_stamp.report(LoadSignal::Failed {
+                                    error: error.clone(),
+                                    main_frame,
+                                });
+                                let _ = tx.try_send(Incoming::Load(report));
+                            });
+                        }
+                        browser_view.on_load_end(move |url, status| {
+                            if let Some(state) = &annotator {
                                 state.address_changed(url);
                             }
-                            let _ = address_tx.try_send(Incoming::Event(
-                                SurfaceEvent::AddressChanged {
+                            if let Some(tx) = &load_tx {
+                                let report = load_stamp.report(LoadSignal::Finished {
                                     url: url.to_owned(),
-                                },
-                            ));
-                        });
-                    }
-                    if let Some(hook) = document_start_script.borrow().clone() {
-                        browser_view.on_document_start(move |url| hook(url));
-                    }
-                    // Load callbacks are stamped on Chromium's thread with the attempt current
-                    // then, so one queued before a Retry cannot count for the Retry.
-                    let load_tx = report_load_failures.then(|| event_tx.clone());
-                    let start_annotator = annotator.clone();
-                    let start_tx = load_tx.clone();
-                    let start_stamp = load_stamp.clone();
-                    if start_annotator.is_some() || start_tx.is_some() {
-                        browser_view.on_load_start(move |url| {
-                            if let Some(state) = &start_annotator {
-                                state.load_started(url);
-                            }
-                            if let Some(tx) = &start_tx {
-                                let report = start_stamp.report(LoadSignal::Started);
+                                    status,
+                                });
                                 let _ = tx.try_send(Incoming::Load(report));
+                            } else {
+                                let _ =
+                                    event_tx.try_send(Incoming::Event(SurfaceEvent::PageLoaded {
+                                        url: url.to_owned(),
+                                    }));
                             }
                         });
-                    }
-                    if let Some(tx) = load_tx.clone() {
-                        let error_stamp = load_stamp.clone();
-                        browser_view.on_load_error(move |error, main_frame| {
-                            let report = error_stamp.report(LoadSignal::Failed {
-                                error: error.clone(),
-                                main_frame,
-                            });
-                            let _ = tx.try_send(Incoming::Load(report));
-                        });
-                    }
-                    browser_view.on_load_end(move |url, status| {
-                        if let Some(state) = &annotator {
-                            state.address_changed(url);
-                        }
-                        if let Some(tx) = &load_tx {
-                            let report = load_stamp.report(LoadSignal::Finished {
-                                url: url.to_owned(),
-                                status,
-                            });
-                            let _ = tx.try_send(Incoming::Load(report));
-                        } else {
-                            let _ = event_tx.try_send(Incoming::Event(SurfaceEvent::PageLoaded {
-                                url: url.to_owned(),
-                            }));
-                        }
-                    });
 
-                    let hidden = !visible.get();
-                    browser_view.set_hidden_mode(hidden_mode.get());
-                    browser_view.set_hidden(hidden);
-                    applied_hidden.set(Some(hidden));
-                    *hit_tester_slot.borrow_mut() =
-                        browser_view.cdp().map(annotator_surfaces::cdp_hit_tester);
-                    *view_slot.borrow_mut() = Some(browser_view);
+                        let hidden = !visible.get();
+                        browser_view.set_hidden_mode(hidden_mode.get());
+                        browser_view.set_hidden(hidden);
+                        applied_hidden.set(Some(hidden));
+                        *hit_tester_slot.borrow_mut() =
+                            browser_view.cdp().map(annotator_surfaces::cdp_hit_tester);
+                        // Load milestones reach CDP listeners (the agent driver waits on them).
+                        browser_view.cdp_subscribe(&["Page"]);
+                        browser_view.resume_events();
+                        *view_slot.borrow_mut() = Some(browser_view);
 
-                    if let Some(surface) = entity.upgrade() {
-                        surface.update(cx, |surface, cx| {
-                            surface.phase = SurfacePhase::Running;
-                            surface.wake_task = Some(cx.spawn(async move |this, cx| {
-                                while wake_rx.recv().await.is_some() {
-                                    if this.update(cx, |_surface, cx| cx.notify()).is_err() {
-                                        break;
-                                    }
-                                }
-                            }));
-                            surface.event_task = Some(cx.spawn(async move |this, cx| {
-                                while let Some(incoming) = event_rx.recv().await {
-                                    let delivered = this.update(cx, |surface, cx| match incoming {
-                                        Incoming::Event(event) => cx.emit(event),
-                                        Incoming::Load(report) => {
-                                            surface.apply_load_report(report, cx);
+                        if let Some(surface) = entity.upgrade() {
+                            surface.update(cx, |surface, cx| {
+                                surface.phase = SurfacePhase::Running;
+                                surface.wake_task = Some(cx.spawn(async move |this, cx| {
+                                    while wake_rx.recv().await.is_some() {
+                                        if this.update(cx, |_surface, cx| cx.notify()).is_err() {
+                                            break;
                                         }
-                                    });
-                                    if delivered.is_err() {
-                                        break;
                                     }
-                                }
-                            }));
-                            cx.notify();
-                        });
+                                }));
+                                surface.event_task = Some(cx.spawn(async move |this, cx| {
+                                    while let Some(incoming) = event_rx.recv().await {
+                                        let delivered =
+                                            this.update(cx, |surface, cx| match incoming {
+                                                Incoming::Event(event) => cx.emit(event),
+                                                Incoming::Load(report) => {
+                                                    surface.apply_load_report(report, cx);
+                                                }
+                                                Incoming::Closed(reason) => {
+                                                    surface.page_closed(reason, cx);
+                                                }
+                                            });
+                                        if delivered.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }));
+                                cx.notify();
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        // A panel whose profile cannot open shows that, and gets no view anywhere
+                        // else.
+                        let phase = match err {
+                            WebError::Profile(why) => SurfacePhase::ProfileUnavailable(why),
+                            other => SurfacePhase::Failed(other.to_string()),
+                        };
+                        if let Some(surface) = entity.upgrade() {
+                            surface.update(cx, |surface, cx| {
+                                surface.phase = phase;
+                                cx.notify();
+                            });
+                        }
                     }
                 }
-                Err(err) => {
-                    // A panel whose profile cannot open shows that, and gets no view anywhere else.
-                    let phase = match err {
-                        WebError::Profile(why) => SurfacePhase::ProfileUnavailable(why),
-                        other => SurfacePhase::Failed(other.to_string()),
-                    };
-                    if let Some(surface) = entity.upgrade() {
-                        surface.update(cx, |surface, cx| {
-                            surface.phase = phase;
-                            cx.notify();
-                        });
-                    }
-                }
+            };
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(opener) = cx.try_global::<TestViewOpener>() {
+                let opened = (opener.0)(&profile, &policy);
+                finish(opened, cx);
+                return;
             }
+            let mut request = ViewRequest::new(rect, scale, &page_url, &profile);
+            request.policy = surface_policy(&policy, &console_prefix_for_policy, popups, script);
+            let pending = cx
+                .background_executor()
+                .spawn(async move { HostRuntime::global().create_view(request) });
+            cx.spawn(async move |cx| {
+                let opened = pending.await;
+                cx.update(|cx| finish(opened, cx));
+            })
+            .detach();
         });
     }
 
-    /// Asks for the view again shortly, while Chromium loads the page's profile.
-    fn create_view_soon(&self, cx: &mut Context<'_, Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PROFILE_POLL).await;
-            let _ = this.update(cx, |surface, cx| surface.maybe_create_view_deferred(cx));
-        })
-        .detach();
+    /// The page closed under the surface: the host closed it, it crashed, or the host died. The
+    /// surface shows why; showing it again, or a Retry, makes a new page.
+    fn page_closed(&mut self, reason: CloseReason, cx: &mut Context<'_, Self>) {
+        self.hit_tester.borrow_mut().take();
+        self.view.borrow_mut().take();
+        self.applied_hidden.set(None);
+        self.applied_size.set(None);
+        self.wake_task = None;
+        self.phase = SurfacePhase::Failed(match reason {
+            CloseReason::Crashed => "The page stopped unexpectedly. Retry to load it again.".into(),
+            CloseReason::HostShutdown => "The browser was shut down.".into(),
+            CloseReason::Closed | CloseReason::Evicted => "The page was closed.".into(),
+        });
+        cx.notify();
     }
 
     #[cfg(all(

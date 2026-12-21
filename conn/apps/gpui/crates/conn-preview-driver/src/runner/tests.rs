@@ -1476,3 +1476,239 @@ fn page_input_is_embedded_through_json_parse() {
         r##"JSON.parse("{\"selector\":\"#a\"}")"##
     );
 }
+
+/// A page of the persistent CEF host: the host holds its credential lock and fills atomically.
+struct HostPage {
+    page: Arc<FakePage>,
+    /// `None`: the host sent no lock state (closed, or not yet).
+    locked: Mutex<Option<bool>>,
+    title: Mutex<String>,
+    fills: Mutex<Vec<(String, CredentialField, CredentialTarget, String, bool)>>,
+}
+
+impl HostPage {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            page: FakePage::new(page_script(|_, _| Ok(json!({})))),
+            locked: Mutex::new(Some(false)),
+            title: Mutex::new("Sign in".to_owned()),
+            fills: Mutex::default(),
+        })
+    }
+}
+
+impl PageTarget for HostPage {
+    fn cdp(&self) -> Option<Arc<dyn Cdp>> {
+        self.page.cdp()
+    }
+    fn url(&self) -> String {
+        self.page.url()
+    }
+    fn title(&self) -> String {
+        self.title.lock().unwrap().clone()
+    }
+    fn pending_dialog(&self) -> Option<DialogInfo> {
+        self.page.pending_dialog()
+    }
+    fn handle_dialog(&self, accept: bool, prompt_text: Option<&str>) -> bool {
+        self.page.handle_dialog(accept, prompt_text)
+    }
+    fn pending_file_chooser(&self) -> Option<FileChooserInfo> {
+        self.page.pending_file_chooser()
+    }
+    fn resolve_file_chooser(&self, paths: &[String]) -> bool {
+        self.page.resolve_file_chooser(paths)
+    }
+    fn set_intercepting(&self, intercept: bool) {
+        self.page.set_intercepting(intercept);
+    }
+    fn on_dialog_change(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.page.on_dialog_change(callback);
+    }
+    fn host_backed(&self) -> bool {
+        true
+    }
+    fn credential_locked(&self) -> Option<bool> {
+        *self.locked.lock().unwrap()
+    }
+    fn fill_credential(
+        &self,
+        expected_origin: &str,
+        field: CredentialField,
+        target: CredentialTarget,
+        value: CredentialSecret,
+        lock_document: bool,
+    ) -> Option<Result<FillCredentialOutcome, String>> {
+        self.fills.lock().unwrap().push((
+            expected_origin.to_owned(),
+            field,
+            target,
+            value.expose().to_owned(),
+            lock_document,
+        ));
+        let locked = lock_document && field != CredentialField::Username;
+        if locked {
+            *self.locked.lock().unwrap() = Some(true);
+            // The page shows what it was given in its title.
+            *self.title.lock().unwrap() = format!("hello {}", value.expose());
+        }
+        Some(Ok(FillCredentialOutcome::Filled { locked }))
+    }
+}
+
+fn host_runner(page: &Arc<HostPage>) -> Arc<DesktopTabRunner> {
+    DesktopTabRunner::new(page.clone(), binding(), "connection-1".to_owned())
+}
+
+#[tokio::test]
+async fn a_locked_host_status_blanks_the_title_and_keeps_the_address() {
+    let page = HostPage::new();
+    let runner = host_runner(&page);
+    let response = runner
+        .respond(request(PreviewAutomationOperation::Status, json!({})))
+        .await;
+    assert_eq!(result(&response)["title"], "Sign in");
+    assert_eq!(result(&response)["credentialLocked"], false);
+
+    *page.locked.lock().unwrap() = Some(true);
+    *page.title.lock().unwrap() = "secret-from-page".to_owned();
+    let before = page.page.methods().len();
+    let response = runner
+        .respond(request(PreviewAutomationOperation::Status, json!({})))
+        .await;
+    let status = result(&response);
+    assert_eq!(
+        status["title"], "",
+        "a locked document's title is page-controlled"
+    );
+    assert_eq!(status["url"], "http://localhost:3000/", "the address stays");
+    assert_eq!(status["credentialLocked"], true);
+    assert_eq!(
+        status["viewport"],
+        json!({"width": 800, "height": 600}),
+        "the last viewport read"
+    );
+    assert_eq!(
+        page.page.methods().len(),
+        before,
+        "nothing runs in a locked document"
+    );
+    // The cached title is blank too while a dialog blocks the page.
+    page.page.set_dialog(Some(DialogInfo {
+        dialog_type: "alert".into(),
+        message: "hi".into(),
+        default_value: String::new(),
+    }));
+    let response = runner
+        .respond(request(PreviewAutomationOperation::Status, json!({})))
+        .await;
+    assert_eq!(result(&response)["title"], "");
+}
+
+#[tokio::test]
+async fn an_unknown_host_lock_fails_closed() {
+    let page = HostPage::new();
+    *page.locked.lock().unwrap() = None;
+    let runner = host_runner(&page);
+    for operation in [
+        PreviewAutomationOperation::Status,
+        PreviewAutomationOperation::CredentialLock,
+        PreviewAutomationOperation::Snapshot,
+        PreviewAutomationOperation::Evaluate,
+    ] {
+        let response = runner
+            .respond(request(operation, json!({"expression": "1"})))
+            .await;
+        let error = response.error.expect("refused");
+        assert_eq!(
+            error.tag, "PreviewAutomationCredentialLockError",
+            "{operation:?}"
+        );
+    }
+    assert!(
+        !page.page.methods().iter().any(|m| m == "Runtime.evaluate"),
+        "no script ran"
+    );
+}
+
+#[tokio::test]
+async fn host_credential_fills_go_through_the_host_and_allow_the_next_field() {
+    let page = HostPage::new();
+    let runner = host_runner(&page);
+    let fill = |field: &str, value: &str, selector: Option<&str>| {
+        let mut input = json!({
+            "field": field,
+            "value": value,
+            "expectedOrigin": "http://localhost:3000",
+        });
+        if let Some(selector) = selector {
+            input["selector"] = json!(selector);
+        }
+        request(PreviewAutomationOperation::CredentialFill, input)
+    };
+    let response = runner.respond(fill("username", "ada", Some("#user"))).await;
+    assert_eq!(result(&response)["status"], "filled");
+    let response = runner.respond(fill("password", "hunter2", None)).await;
+    assert_eq!(result(&response)["status"], "filled");
+    // The document is locked now: an OTP can still be filled, nothing else reads it.
+    assert_eq!(page.credential_locked(), Some(true));
+    let response = runner.respond(fill("otp", "123456", None)).await;
+    assert_eq!(result(&response)["status"], "filled");
+    let fills = page.fills.lock().unwrap().clone();
+    assert_eq!(fills.len(), 3);
+    assert_eq!(
+        fills[0],
+        (
+            "http://localhost:3000".to_owned(),
+            CredentialField::Username,
+            CredentialTarget::Selector("#user".into()),
+            "ada".into(),
+            false
+        ),
+        "a username never locks"
+    );
+    assert_eq!(
+        fills[1].2,
+        CredentialTarget::Auto {
+            prefer_focused: false
+        }
+    );
+    assert!(fills[1].4 && fills[2].4, "a password and a code lock");
+    assert!(
+        !page
+            .page
+            .methods()
+            .iter()
+            .any(|m| m.starts_with("Runtime.")),
+        "no page script sees a credential: {:?}",
+        page.page.methods()
+    );
+    // A locked status never shows what the page put in its title.
+    let response = runner
+        .respond(request(PreviewAutomationOperation::Status, json!({})))
+        .await;
+    let text = serde_json::to_string(result(&response)).unwrap();
+    assert!(
+        !text.contains("hunter2") && !text.contains("123456"),
+        "{text}"
+    );
+    // Snapshots and scripts are refused while locked.
+    for operation in [
+        PreviewAutomationOperation::Snapshot,
+        PreviewAutomationOperation::Evaluate,
+    ] {
+        let response = runner
+            .respond(request(operation, json!({"expression": "1"})))
+            .await;
+        assert_eq!(
+            response.error.expect("refused").tag,
+            "PreviewAutomationCredentialLockError"
+        );
+    }
+    // Another origin is never filled.
+    let mut other = fill("password", "x", None);
+    other.input["expectedOrigin"] = json!("https://evil.test");
+    let response = runner.respond(other).await;
+    assert_eq!(result(&response)["status"], "origin_mismatch");
+    assert_eq!(page.fills.lock().unwrap().len(), 3);
+}

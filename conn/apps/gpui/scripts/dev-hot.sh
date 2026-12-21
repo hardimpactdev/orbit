@@ -36,10 +36,11 @@ for arg in "$@"; do
   esac
 done
 
-# One Conn per browser profile. A Conn left running (an orphan of an earlier dev-hot, or the
-# installed app) keeps the profile, and the app dx starts would show no browser and host no agent
-# tabs. conn-web writes its process id into this lock file while it holds the profile.
-CEF_PROFILE="${CONN_GPUI_CEF_PROFILE_DIR:-${CONN_GPUI_CEF_DIR:-$HOME/Library/Application Support/conn-gpui/cef}/profile}"
+# One CEF host per browser profile. A host left running (an orphan of an earlier dev-hot, or the
+# installed dev app's) keeps the profile, and the app dx starts would show no browser and host no
+# agent tabs. conn-web writes the holder's process id into this lock file. Development builds use
+# the development profile (`profile-dev`), never the release app's `profile`.
+CEF_PROFILE="${CONN_GPUI_CEF_PROFILE_DIR:-${CONN_GPUI_CEF_DIR:-$HOME/Library/Application Support/conn-gpui/cef}/profile-dev}"
 PROFILE_PID="$(cat "$CEF_PROFILE/conn-app.lock" 2>/dev/null || true)"
 if [[ "$PROFILE_PID" =~ ^[0-9]+$ ]] && kill -0 "$PROFILE_PID" 2>/dev/null \
   && lsof -t "$CEF_PROFILE/conn-app.lock" 2>/dev/null | grep -qx "$PROFILE_PID"; then
@@ -113,6 +114,13 @@ SIGN_IDENTITY="$(pick_signing_identity)"
 # leaves the installed app and its link as they were.
 # Keep the out-of-process declarative browser panel binary current alongside conn-app.
 (cd "$ROOT/../.." && cargo build -p conn-browser-panel)
+# Commander links no CEF: its web pages live in the persistent CEF host, which the app dx runs
+# finds through CONN_CEF_HOST_BIN (dx's bundle has no nested host).
+(cd "$ROOT" && cargo build -p conn-cef-host --bin conn-cef-host)
+CEF_HOST_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+[[ "$CEF_HOST_TARGET" == /* ]] || CEF_HOST_TARGET="$ROOT/$CEF_HOST_TARGET"
+export CONN_CEF_HOST_BIN="$CEF_HOST_TARGET/debug/conn-cef-host"
+[[ -x "$CONN_CEF_HOST_BIN" ]] || { echo "error: missing $CONN_CEF_HOST_BIN after building it" >&2; exit 1; }
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   # Vault Mac is App-Sandboxed and verifies the parent's code signature on disk, so in live mode
   # place the signed dev bundle in `/Applications` (matching `scripts/bundle-app.sh --install`)

@@ -12,6 +12,7 @@
 )]
 
 use conn_web::host_client::{HostCommand, HostOptions, HostSession, LaunchError};
+use conn_web::host_runtime::HostRuntime;
 use conn_web::ipc::{IpcServer, PeerRequirement};
 use conn_web::proxy::ProxyError;
 use conn_web::{AppChannel, PINNED_CEF_ARCHIVE_SHA256, WebError, WebRuntimeState};
@@ -83,6 +84,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "an_unexpected_exit_is_failed_and_never_respawned",
         an_unexpected_exit_is_failed_and_never_respawned,
+    ),
+    (
+        "a_runtime_quit_during_a_start_reaps_the_child",
+        a_runtime_quit_during_a_start_reaps_the_child,
+    ),
+    (
+        "a_runtime_restarts_cleanly_after_its_host_dies",
+        a_runtime_restarts_cleanly_after_its_host_dies,
     ),
 ];
 
@@ -547,4 +556,88 @@ fn an_unexpected_exit_is_failed_and_never_respawned() {
     );
     assert_eq!(session.shutdown(), status, "idempotent");
     drop(session);
+}
+
+fn leaked_runtime() -> &'static HostRuntime {
+    Box::leak(Box::new(HostRuntime::new()))
+}
+
+fn a_runtime_quit_during_a_start_reaps_the_child() {
+    let fx = Arc::new(fixture());
+    let runtime = leaked_runtime();
+    let pid_seen = Arc::new(AtomicUsize::new(0));
+    let launch_fx = Arc::clone(&fx);
+    let seen = Arc::clone(&pid_seen);
+    let start = std::thread::spawn(move || {
+        runtime.start(Box::new(move |progress, cancel| {
+            let mut options = launch_fx.options("silent", &["--fake-steps", "5"]);
+            options.stall_timeout = Duration::from_secs(30);
+            options.cancel = Some(cancel);
+            let result = HostSession::start_with_progress(&launch_fx.command, &options, progress);
+            if let Err(err) = &result {
+                seen.store(err.pid().map_or(0, |pid| pid as usize), Ordering::SeqCst);
+            }
+            result
+        }))
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime.state()
+        != (WebRuntimeState::Downloading {
+            progress_percent: 5,
+        })
+    {
+        assert!(Instant::now() < deadline, "the start reported its progress");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    runtime.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the quit did not wait for the stall"
+    );
+    assert!(
+        start.join().expect("start thread").is_err(),
+        "the start failed"
+    );
+    let pid = pid_seen.load(Ordering::SeqCst);
+    assert_ne!(pid, 0, "a child was spawned");
+    assert!(reaped(pid as u32), "the quit reaped the child it cancelled");
+    assert!(!runtime.is_running(), "nothing runs after the quit");
+}
+
+fn a_runtime_restarts_cleanly_after_its_host_dies() {
+    let fx = Arc::new(fixture());
+    let runtime = leaked_runtime();
+    let start = |mode: &'static str| {
+        let fx = Arc::clone(&fx);
+        runtime.start(Box::new(move |progress, cancel| {
+            let mut options = fx.options(mode, &[]);
+            options.cancel = Some(cancel);
+            HostSession::start_with_progress(&fx.command, &options, progress)
+        }))
+    };
+    let first = start("exit-after-ready").expect("first start");
+    assert_eq!(runtime.generation(), Some(first), "the first session runs");
+    let pid = runtime.host_pid().expect("pid");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime.is_running() {
+        assert!(Instant::now() < deadline, "the host's death was noticed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        matches!(runtime.state(), WebRuntimeState::Failed(_)),
+        "the dead host failed the runtime"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !reaped(pid) {
+        assert!(Instant::now() < deadline, "the dead host was reaped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let second = start("ready").expect("restart");
+    assert!(second > first, "every session gets a higher generation");
+    assert_ne!(runtime.host_pid(), Some(pid), "a new host");
+    let live = runtime.host_pid().expect("second pid");
+    runtime.shutdown();
+    assert!(reaped(live), "shutdown reaped the second host");
+    assert!(!runtime.is_running(), "nothing runs after the shutdown");
 }

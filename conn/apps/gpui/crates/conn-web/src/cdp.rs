@@ -133,7 +133,6 @@ impl CdpCore {
         id
     }
 
-    #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
     /// Routes a raw CDP JSON message delivered by CEF's `DevToolsMessageObserver`.
     pub(crate) fn on_message(&mut self, bytes: &[u8]) {
         let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
@@ -185,7 +184,6 @@ impl CdpCore {
         }
     }
 
-    #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
     /// Fails all pending CDP calls (called on detach or view close). Raw clients get an error
     /// envelope for each of their requests.
     pub(crate) fn fail_pending(&mut self, reason: &str) {
@@ -194,7 +192,6 @@ impl CdpCore {
         }
     }
 
-    #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
     pub(crate) fn close(&mut self) {
         self.closed = true;
         self.fail_pending("Browser view closed.");
@@ -204,6 +201,49 @@ impl CdpCore {
     fn pending_len(&self) -> usize {
         self.pending.len()
     }
+}
+
+/// Sends one CDP command `(method, params)` for a [`CdpHandle::with_transport`] channel and
+/// answers `reply` exactly once, on any thread.
+pub type CdpTransport = Arc<dyn Fn(String, Value, CdpReply) + Send + Sync + 'static>;
+
+/// Feeds events into a [`CdpHandle::with_transport`] channel, and closes it.
+#[derive(Clone)]
+pub struct CdpEventSink {
+    core: Arc<Mutex<CdpCore>>,
+}
+
+impl fmt::Debug for CdpEventSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CdpEventSink").finish_non_exhaustive()
+    }
+}
+
+impl CdpEventSink {
+    /// Hands one CDP event to the channel's listeners.
+    pub fn deliver(&self, method: &str, params: &Value) {
+        let envelope = serde_json::json!({ "method": method, "params": params });
+        let Ok(bytes) = serde_json::to_vec(&envelope) else {
+            return;
+        };
+        if let Ok(mut core) = self.core.lock() {
+            core.on_message(&bytes);
+        }
+    }
+
+    /// Closes the channel: every pending call fails and later calls fail at once.
+    pub fn close(&self) {
+        if let Ok(mut core) = self.core.lock() {
+            core.close();
+        }
+    }
+}
+
+/// Runs a transport channel's work where it is asked for: the transport itself leaves the
+/// calling thread.
+fn run_now(task: UiTask) -> bool {
+    task();
+    true
 }
 
 /// Thread-safe handle to a [`crate::BrowserView`]'s in-process CDP channel.
@@ -235,6 +275,59 @@ impl CdpHandle {
             run_on_ui,
             dispatch,
         }
+    }
+
+    /// A channel whose commands go through `transport` instead of an in-process DevTools
+    /// session, such as a page of the persistent CEF host. Its events come from the returned
+    /// [`CdpEventSink`]. Raw clients' envelopes travel as their `method` and `params`.
+    #[must_use]
+    pub fn with_transport(transport: CdpTransport) -> (Self, CdpEventSink) {
+        let core = Arc::new(Mutex::new(CdpCore::default()));
+        let reply_core = Arc::clone(&core);
+        let dispatch: CdpDispatch = Arc::new(move |bytes: &[u8]| {
+            let message: Value =
+                serde_json::from_slice(bytes).map_err(|_| "Malformed CDP request.")?;
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let method = message
+                .get("method")
+                .and_then(Value::as_str)
+                .ok_or("Malformed CDP request.")?
+                .to_owned();
+            let params = message
+                .get("params")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let core = Arc::clone(&reply_core);
+            transport(
+                method,
+                params,
+                Box::new(move |result| {
+                    let envelope = match result {
+                        Ok(result) => serde_json::json!({ "id": id, "result": result }),
+                        Err(message) => serde_json::json!({
+                            "id": id,
+                            "error": { "code": -32000, "message": message },
+                        }),
+                    };
+                    if let (Ok(bytes), Ok(mut core)) = (serde_json::to_vec(&envelope), core.lock())
+                    {
+                        core.on_message(&bytes);
+                    }
+                }),
+            );
+            Ok(())
+        });
+        let sink = CdpEventSink {
+            core: Arc::clone(&core),
+        };
+        (
+            Self {
+                core,
+                run_on_ui: run_now,
+                dispatch,
+            },
+            sink,
+        )
     }
 
     /// Sends one CDP command (`method`, `params`) and delivers its result to `reply`.

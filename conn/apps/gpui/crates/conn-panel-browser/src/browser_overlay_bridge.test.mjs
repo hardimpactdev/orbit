@@ -132,7 +132,7 @@ test("deleted overlay bundle files are absent from disk", () => {
   }
 });
 
-test("bridge installs no in-page annotation UI or RPC hooks while preserving toolbar, Vault fill, and preview helpers", async () => {
+test("bridge installs no in-page annotation UI or RPC hooks while preserving toolbar and preview helpers", async () => {
   const { sandbox, emitted, emailInput, headChildren, listeners } = runBridge({
     origin: "https://app.test",
     toolbarData: { requestId: "req-1" },
@@ -140,7 +140,6 @@ test("bridge installs no in-page annotation UI or RPC hooks while preserving too
 
   assert.deepEqual(Object.keys(sandbox.__CONN_GPUI_OVERLAY_BRIDGE__).sort(), [
     "dismissCredentialInline",
-    "fillCredential",
     "previewCall",
     "previewEval",
   ]);
@@ -165,18 +164,9 @@ test("bridge installs no in-page annotation UI or RPC hooks while preserving too
   }
   assert.ok(emitted().some((m) => m.type === "laravelToolbar" && m.kind === "update" && m.data.requestId === "req-2"));
 
-  // Vault credential fill checks origin and sets native value.
-  assert.deepEqual(
-    { ...sandbox.__CONN_GPUI_OVERLAY_BRIDGE__.fillCredential("username", "https://evil.test", "secret") },
-    { ok: false, status: "origin_mismatch" },
-  );
+  // Vault credentials never pass through the page: the host fills them.
+  assert.equal("fillCredential" in sandbox.__CONN_GPUI_OVERLAY_BRIDGE__, false);
   assert.equal(emailInput.value, "");
-  assert.deepEqual(
-    { ...sandbox.__CONN_GPUI_OVERLAY_BRIDGE__.fillCredential("username", "https://app.test", "nick@app.test") },
-    { ok: true, status: "filled" },
-  );
-  assert.equal(emailInput.value, "nick@app.test");
-  assert.deepEqual(emailInput.events, ["input", "change"]);
 
   // previewEval resolves over the suppressed console channel.
   sandbox.__CONN_GPUI_OVERLAY_BRIDGE__.previewEval("p1", "2 + 2");
