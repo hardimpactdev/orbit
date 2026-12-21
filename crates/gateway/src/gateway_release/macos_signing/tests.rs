@@ -268,8 +268,8 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
     assert_eq!(spec.target.policy().team_id, "9SVJ4SYB9B");
     assert_eq!(spec.target.policy().signing_node, "mini");
     assert_eq!(
-        spec.target.policy().helpers,
-        &[orbit_proto::macos_signing::ApprovedHelper::FactoryPortal]
+        spec.target.policy().helper_layouts,
+        &[&[orbit_proto::macos_signing::ApprovedHelper::FactoryPortal][..]]
     );
     assert_eq!(spec.repository, "hardimpactdev/orbit");
     assert_eq!(spec.version, "0.7.7");

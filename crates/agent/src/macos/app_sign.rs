@@ -24,10 +24,13 @@
 //! - **Commander** (`ApprovedBundle::ConnGpui`): `.app` release signing target on physical `mini`
 //!   gated on a Hub-verified [`SignedCefRuntimeBinding`] matched exactly against `Info.plist`
 //!   (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and post-sign,
-//!   exact 4 flat helpers with pristine identical pre-sign `conn-cef-helper`/`conn-cef-renderer`
+//!   exactly one helper layout (legacy 4 flat helpers, or `conn-browser-panel`,
+//!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Commander CEF Host.app`
+//!   holding `conn-cef-host`, `conn-cef-helper`, and `conn-cef-renderer`, signed inside-out
+//!   before its host seal), pristine identical pre-sign `conn-cef-helper`/`conn-cef-renderer`
 //!   bytes, no embedded framework, no bootstrap/unexpected keys, and closed per-helper
 //!   entitlements (`com.apple.security.cs.allow-jit=true` on `conn-cef-renderer` only; zero
-//!   everywhere else, library validation intact).
+//!   everywhere else including `conn-cef-host`, library validation intact).
 //!
 //! ## Non-interactive Keychain and GUI session limits
 //!
@@ -2849,23 +2852,12 @@ fn validate_bundle_policy(
             ),
         ));
     }
-    let required_helpers: BTreeSet<ApprovedHelper> =
-        bundle.required_helpers().iter().copied().collect();
-    let mut provided_helpers = BTreeSet::new();
-    for &helper in helpers {
-        if !provided_helpers.insert(helper) {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                format!("duplicate helper {helper:?} in bundle signing policy"),
-            ));
-        }
-    }
-    if provided_helpers != required_helpers {
-        return Err(ActionError::coded(
+    bundle.helper_layout(helpers).map_err(|_| {
+        ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "bundle helpers do not match exact required helper set",
-        ));
-    }
+            "bundle helpers do not match exactly one approved helper layout",
+        )
+    })?;
 
     let plist = parse_top_level_plist_values(info_plist_xml)?;
     let check_plist = |key: &str, want: &str| -> Result<(), ActionError> {
@@ -3111,7 +3103,7 @@ fn validate_bundle_policy(
     }
 
     if !allow_code_signature {
-        for &(first, second) in bundle.identical_presign_helper_pairs() {
+        for (first, second) in bundle.identical_presign_helper_pairs_in(helpers) {
             let first_rel = first.relative_path();
             let second_rel = second.relative_path();
             match (inventory.get(first_rel), inventory.get(second_rel)) {
@@ -4749,18 +4741,24 @@ fn load_and_validate_nested_helper_plists(
             .rsplit('/')
             .next()
             .unwrap_or_default();
-        for (key, want) in [
+        let mut required = vec![
             ("CFBundleIdentifier", helper.identifier()),
             ("CFBundleExecutable", exec_name),
             ("CFBundlePackageType", "APPL"),
-            ("CFBundleShortVersionString", release_version),
-        ] {
+        ];
+        if helper.is_launchd_helper_bundle() {
+            required.push(("CFBundleShortVersionString", release_version));
+        }
+        for (key, want) in required {
             if parsed.strings.get(key).map(String::as_str) != Some(want) {
                 return Err(ActionError::coded(
                     err_code,
                     format!("{plist_rel} {key} does not match expected policy value"),
                 ));
             }
+        }
+        if !helper.is_launchd_helper_bundle() {
+            continue;
         }
         let launchd_plist = format!("{nested}/Contents/Resources/{}.plist", helper.identifier());
         if !matches!(
@@ -5577,9 +5575,9 @@ mod tests {
     use flate2::write::GzEncoder;
     use orbit_proto::macos_signing::{
         APP_RECEIPT_FIELDS, ApprovedBinary, BinarySignOrder, BinarySignReceipt,
-        CEF_UPSTREAM_SHA256, CEF_VERSION, COMMANDER_APP_RECEIPT_FIELDS, InputArchive,
-        MAX_CEF_SIGNED_ZIP_BYTES, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_AGENT_BINARY_NAME,
-        ORBIT_AGENT_IDENTIFIER, ObjectKey,
+        CEF_UPSTREAM_SHA256, CEF_VERSION, COMMANDER_APP_RECEIPT_FIELDS,
+        COMMANDER_NESTED_CEF_HOST_HELPERS, InputArchive, MAX_CEF_SIGNED_ZIP_BYTES,
+        MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_AGENT_BINARY_NAME, ORBIT_AGENT_IDENTIFIER, ObjectKey,
     };
     use serde_json::json;
     use zip::ZipWriter;
@@ -7558,6 +7556,277 @@ mod tests {
             assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
             assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
         }
+    }
+
+    #[derive(Default)]
+    struct NestedCefHostFixture {
+        /// Also ships the flat `Contents/MacOS/conn-cef-{helper,renderer}` (a mixed layout).
+        mixed_flat_cef: bool,
+        /// Omits `conn-cef-host` from the nested host bundle.
+        omit_host_exe: bool,
+        /// Ships diverged pre-sign bytes for the nested `conn-cef-renderer`.
+        diverged_renderer: bool,
+        /// Replaces the nested host `CFBundleIdentifier`.
+        host_identifier: Option<&'static str>,
+    }
+
+    /// Builds a Commander ZIP in the nested `Contents/Helpers/Commander CEF Host.app` layout.
+    fn conn_gpui_nested_cef_host_zip(fixture: &NestedCefHostFixture) -> Vec<u8> {
+        let root = ApprovedBundle::ConnGpui.bundle_name();
+        let host = format!("{root}/Contents/Helpers/Commander CEF Host.app");
+        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let host_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>conn-cef-host</string>
+  <key>CFBundleIdentifier</key><string>{}</string>
+  <key>CFBundleName</key><string>Commander CEF Host</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>"#,
+            fixture
+                .host_identifier
+                .unwrap_or("com.nckrtl.conn.cef-host")
+        );
+        let app_exe = fake_macho(b"conn-app-bin");
+        let browser_exe = fake_macho(b"conn-browser-panel-bin");
+        let db_exe = fake_macho(b"conn-database-helper-bin");
+        let host_exe = fake_macho(b"conn-cef-host-bin");
+        let cef_helper = fake_macho(b"conn-web-standalone-helper");
+        let cef_renderer = if fixture.diverged_renderer {
+            fake_macho(b"conn-web-diverged-renderer")
+        } else {
+            cef_helper.clone()
+        };
+        let mut members: Vec<(String, u32, &[u8])> = vec![
+            (format!("{root}/"), 0o040_755, &[]),
+            (format!("{root}/Contents/"), 0o040_755, &[]),
+            (format!("{root}/Contents/MacOS/"), 0o040_755, &[]),
+            (format!("{root}/Contents/Resources/"), 0o040_755, &[]),
+            (format!("{root}/Contents/Helpers/"), 0o040_755, &[]),
+            (format!("{host}/"), 0o040_755, &[]),
+            (format!("{host}/Contents/"), 0o040_755, &[]),
+            (format!("{host}/Contents/MacOS/"), 0o040_755, &[]),
+            (
+                format!("{root}/Contents/Info.plist"),
+                0o100_644,
+                plist.as_bytes(),
+            ),
+            (
+                format!("{root}/Contents/MacOS/conn-app"),
+                0o100_755,
+                &app_exe,
+            ),
+            (
+                format!("{root}/Contents/MacOS/conn-browser-panel"),
+                0o100_755,
+                &browser_exe,
+            ),
+            (
+                format!("{root}/Contents/MacOS/conn-database-helper"),
+                0o100_755,
+                &db_exe,
+            ),
+            (
+                format!("{root}/Contents/Resources/Conn.icns"),
+                0o100_644,
+                b"icns",
+            ),
+            (
+                format!("{host}/Contents/Info.plist"),
+                0o100_644,
+                host_plist.as_bytes(),
+            ),
+            (
+                format!("{host}/Contents/MacOS/conn-cef-helper"),
+                0o100_755,
+                &cef_helper,
+            ),
+            (
+                format!("{host}/Contents/MacOS/conn-cef-renderer"),
+                0o100_755,
+                &cef_renderer,
+            ),
+        ];
+        if !fixture.omit_host_exe {
+            members.push((
+                format!("{host}/Contents/MacOS/conn-cef-host"),
+                0o100_755,
+                &host_exe,
+            ));
+        }
+        if fixture.mixed_flat_cef {
+            members.push((
+                format!("{root}/Contents/MacOS/conn-cef-helper"),
+                0o100_755,
+                &cef_helper,
+            ));
+            members.push((
+                format!("{root}/Contents/MacOS/conn-cef-renderer"),
+                0o100_755,
+                &cef_helper,
+            ));
+        }
+        let entries: Vec<ZipFixtureEntry<'_>> = members
+            .iter()
+            .map(|(path, unix_mode, data)| ZipFixtureEntry {
+                path: path.as_str(),
+                unix_mode: *unix_mode,
+                data,
+            })
+            .collect();
+        build_zip(&entries)
+    }
+
+    #[test]
+    fn signs_nested_cef_host_inside_out_with_closed_entitlements_and_rejects_mixed_layouts() {
+        let nested_helpers = COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec();
+        let zip = conn_gpui_nested_cef_host_zip(&NestedCefHostFixture::default());
+        let params = order_json(ApprovedBundle::ConnGpui, nested_helpers.clone(), &zip);
+        let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
+        order.validate().expect("nested CEF host order validates");
+
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::new();
+        let out = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("nested CEF host Commander must sign and verify");
+        let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
+        receipt
+            .validate_against(&order, "orbit-out-mini")
+            .expect("nested receipt validates against its order");
+        assert_eq!(receipt.signed_helpers, nested_helpers);
+
+        // Strict inside-out order: outer flat helpers, then the CEF helpers inside the host, then
+        // the sealed host bundle (`conn-cef-host` is its main executable), then Commander.app.
+        assert_eq!(
+            *runner.signed_order.borrow(),
+            vec![
+                (
+                    "conn-browser-panel".to_owned(),
+                    "com.nckrtl.conn.browser-panel".to_owned(),
+                ),
+                (
+                    "conn-database-helper".to_owned(),
+                    "com.nckrtl.conn.database-helper".to_owned(),
+                ),
+                (
+                    "conn-cef-helper".to_owned(),
+                    "com.nckrtl.conn.cef-helper".to_owned(),
+                ),
+                (
+                    "conn-cef-renderer".to_owned(),
+                    "com.nckrtl.conn.cef-renderer".to_owned(),
+                ),
+                (
+                    "Commander CEF Host.app".to_owned(),
+                    "com.nckrtl.conn.cef-host".to_owned(),
+                ),
+                ("Commander.app".to_owned(), "com.nckrtl.conn".to_owned()),
+            ]
+        );
+        let ents = runner.signed_entitlements.borrow();
+        assert!(ents.get("Commander CEF Host.app").unwrap().is_none());
+        assert!(ents.get("conn-cef-helper").unwrap().is_none());
+        assert!(ents.get("Commander.app").unwrap().is_none());
+        verify_allow_jit_only_entitlements(
+            ents.get("conn-cef-renderer")
+                .unwrap()
+                .as_deref()
+                .expect("nested renderer receives allow-jit"),
+        )
+        .expect("nested renderer entitlements are exact allow-jit=true");
+        drop(ents);
+
+        // allow-jit leaked onto the nested host is refused after signing.
+        let mut leak = BTreeMap::new();
+        leak.insert(
+            "Commander CEF Host.app".to_owned(),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>".to_owned(),
+        );
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::with_faults(Faults {
+            override_target_entitlements: leak,
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &params)
+            .expect_err("allow-jit on conn-cef-host must be refused");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // Layout/order mismatches and malformed nested bundles are refused before signing.
+        let legacy_zip = conn_gpui_zip(true);
+        let cases: Vec<(&str, Vec<u8>, Vec<ApprovedHelper>)> = vec![
+            (
+                "legacy order for nested bundle",
+                zip.clone(),
+                conn_gpui_helpers(),
+            ),
+            (
+                "nested order for legacy bundle",
+                legacy_zip,
+                nested_helpers.clone(),
+            ),
+            (
+                "mixed flat CEF helpers and nested host",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                    mixed_flat_cef: true,
+                    ..Default::default()
+                }),
+                nested_helpers.clone(),
+            ),
+            (
+                "nested host missing conn-cef-host",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                    omit_host_exe: true,
+                    ..Default::default()
+                }),
+                nested_helpers.clone(),
+            ),
+            (
+                "diverged nested conn-cef-renderer",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                    diverged_renderer: true,
+                    ..Default::default()
+                }),
+                nested_helpers.clone(),
+            ),
+            (
+                "wrong nested host identifier",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                    host_identifier: Some("com.nckrtl.conn"),
+                    ..Default::default()
+                }),
+                nested_helpers.clone(),
+            ),
+        ];
+        for (label, bad_zip, helpers) in cases {
+            let params = order_json(ApprovedBundle::ConnGpui, helpers, &bad_zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", bad_zip);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+            assert!(runner.signed_order.borrow().is_empty(), "{label} signed");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // A mixed helper set in the order itself never validates.
+        let mixed_params = order_json(
+            ApprovedBundle::ConnGpui,
+            [conn_gpui_helpers(), vec![ApprovedHelper::ConnCefHost]].concat(),
+            &zip,
+        );
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let err = run(
+            &mini_root_host(),
+            &objects,
+            &FakeRunner::new(),
+            &mixed_params,
+        )
+        .expect_err("mixed order must be refused");
+        assert!(objects.out_bucket.borrow().is_empty(), "{err}");
     }
 
     #[test]
