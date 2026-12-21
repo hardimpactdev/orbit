@@ -135,8 +135,10 @@ pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, Start
     let app = builder
         .with_services(move |services| {
             services.bind_as(move |_| {
-                let router = weak.upgrade().expect("MCP test thread still running");
-                async move { Ok(router) }
+                let dispatch = weak.upgrade();
+                async move {
+                    dispatch.ok_or_else(|| laravel::Error::msg("MCP test Gateway has shut down"))
+                }
             });
         })
         .try_create()?;

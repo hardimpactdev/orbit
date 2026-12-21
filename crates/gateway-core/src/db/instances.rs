@@ -647,6 +647,22 @@ pub async fn vm_template(id: i64) -> Result<Option<String>> {
         .await
 }
 
+/// A task runner gets its `VMPal` clone record at admission, before the VM boots.
+pub async fn task_vm_count(node: &str) -> Result<usize> {
+    let count: i64 = sql(
+        "SELECT COUNT(*) FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
+         WHERE i.node = ?1 AND i.kind != ?2 AND i.status IN (?3, ?4)",
+    )?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
 /// The `instances AS i` filter for an awake Linux task Instance holding a `task_slots` slot. The
 /// restricted marker (`instance_restricted_guests`) is what makes it a task Instance: core writes it
 /// in the create transaction only for the tasks extension's restricted clone, so a feature Instance

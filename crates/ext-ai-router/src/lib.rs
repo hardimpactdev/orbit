@@ -91,6 +91,13 @@ impl Extension for AiRouter {
         services.instance(runtime::Collector::default());
         services.instance(forwarding::Relay::default());
         services.instance(forwarding::GuardResponder::default());
+        #[cfg(feature = "test-fixtures")]
+        services.instance(orbit_gateway_core::testing::CredentialFixture {
+            answer: |host, node, payload| {
+                Box::pin(forwarding::credential_decision(host, node, payload))
+            },
+            reissue: |host, id| Box::pin(InstanceCredentials::reissue(host, id)),
+        });
         // The tasks extension's read-only brief review of requested Backlog starts.
         services.singleton_as(|_| async {
             let reviewer: std::sync::Arc<dyn BriefReviewer> =

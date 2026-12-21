@@ -1,12 +1,21 @@
 //! Gateway model forwarding. Only this process decrypts the upstream client key.
+//!
+//! The node's bootstrap snapshot reports `hub_credentials` when the Hub answers Fetch and Verify
+//! for it. A Mac keeps seed placeholders until this fact is true. Eligibility comes from a recorded
+//! `VMPal` task clone, since even Macs without VMs have a concurrency limit. The snapshot is advisory.
+//! A Mac should request a fresh snapshot at VM provisioning, since the first clone can arrive
+//! after the forwarder starts. Each request rechecks the authenticated node and the Instance, including after teardown.
 
 use axum::{
     body::{Body, Bytes},
     http::{HeaderValue, Response, StatusCode, Uri, header},
 };
 use laravel::{container::Inject, crypt::Encrypted, routing::Router};
-use orbit_ai_forwarder::{RELAY_PATH, Route, request_headers, response_headers, route};
-use orbit_extension::{Host, HostResult, Refusal};
+use orbit_ai_forwarder::{
+    CredentialDecision, CredentialRequest, Guards, RELAY_PATH, Route, Snapshot, request_headers,
+    response_headers, route,
+};
+use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
 use orbit_gateway_core::node_requests::{NodeRequest, NodeRequests};
 
 /// The shared HTTP pool for model requests. Redirects and host proxy variables cannot forward the credential.
@@ -302,34 +311,8 @@ async fn answer_task(
         .map_err(|_| guard_unavailable())
 }
 
-/// Answers a node's request for, or check of, an Instance's Hub-issued credential. Only Linux app-dev nodes hold
-/// these credentials; a macOS node keeps its seed-derived placeholders.
 async fn answer_credential(host: &dyn Host, request: NodeRequest) -> HostResult<()> {
-    use crate::credentials::InstanceCredentials;
-    use orbit_ai_forwarder::{CredentialDecision, CredentialRequest};
-
-    let decision = match host.node(&request.node).await {
-        Ok(Some(node)) if receives_credentials(&node) => {
-            let decided = match serde_json::from_slice::<CredentialRequest>(&request.payload) {
-                Ok(CredentialRequest::Fetch { instance_id }) if instance_id > 0 => {
-                    InstanceCredentials::fetch(host, &request.node, instance_id).await
-                }
-                Ok(CredentialRequest::Verify { credential }) => {
-                    InstanceCredentials::verify(host, &request.node, &credential).await
-                }
-                _ => Ok(CredentialDecision::InstanceDenied),
-            };
-            decided.unwrap_or_else(|error| {
-                tracing::warn!(code = error.code, "AI Router credential unavailable");
-                CredentialDecision::Unavailable
-            })
-        }
-        Ok(_) => CredentialDecision::InstanceDenied,
-        Err(error) => {
-            tracing::warn!(code = error.code, "AI Router credential unavailable");
-            CredentialDecision::Unavailable
-        }
-    };
+    let decision = credential_decision(host, &request.node, &request.payload).await;
     request
         .reply
         .json(&decision)
@@ -337,9 +320,58 @@ async fn answer_credential(host: &dyn Host, request: NodeRequest) -> HostResult<
         .map_err(|_| guard_unavailable())
 }
 
-/// Linux app-dev nodes provision Hub-issued credentials into their development and task containers.
-pub(crate) fn receives_credentials(node: &orbit_extension::NodeFacts) -> bool {
+/// Answers the credential request on an authenticated node's subject.
+pub(super) async fn credential_decision(
+    host: &dyn Host,
+    node: &str,
+    payload: &[u8],
+) -> CredentialDecision {
+    use crate::credentials::InstanceCredentials;
+
+    let result = match host.node(node).await {
+        Ok(Some(facts)) => match admitted_request(&facts, payload) {
+            Some(CredentialRequest::Fetch { instance_id }) => {
+                InstanceCredentials::fetch(host, node, instance_id).await
+            }
+            Some(CredentialRequest::Verify { credential }) => {
+                InstanceCredentials::verify(host, node, &credential).await
+            }
+            _ => Ok(CredentialDecision::InstanceDenied),
+        },
+        Ok(None) => Ok(CredentialDecision::InstanceDenied),
+        Err(error) => Err(error),
+    };
+    result.unwrap_or_else(|error| {
+        tracing::warn!(code = error.code, "AI Router credential unavailable");
+        CredentialDecision::Unavailable
+    })
+}
+
+fn admitted_request(node: &NodeFacts, payload: &[u8]) -> Option<CredentialRequest> {
+    if !receives_credentials(node) {
+        return None;
+    }
+    match serde_json::from_slice(payload).ok()? {
+        request @ CredentialRequest::Fetch { instance_id } if instance_id > 0 => Some(request),
+        request @ CredentialRequest::Verify { .. } => Some(request),
+        _ => None,
+    }
+}
+
+pub(crate) fn linux_app_dev(node: &NodeFacts) -> bool {
     node.platform == "linux" && node.roles.iter().any(|role| role == "app-dev")
+}
+
+fn receives_credentials(node: &NodeFacts) -> bool {
+    linux_app_dev(node) || (node.platform == "macos" && node.task_vm_count > 0)
+}
+
+fn bootstrap(node: &NodeFacts, origin: Option<std::net::SocketAddr>, guards: Guards) -> Snapshot {
+    Snapshot {
+        hub_credentials: receives_credentials(node),
+        origin,
+        guards,
+    }
 }
 
 async fn answer(
@@ -347,13 +379,9 @@ async fn answer(
     request: NodeRequest,
     store: Option<&orbit_ai_forwarder::GuardStore>,
 ) -> HostResult<()> {
-    if !host
-        .node(&request.node)
-        .await?
-        .is_some_and(|node| receives_guards(&node))
-    {
+    let Some(node) = host.node(&request.node).await?.filter(receives_guards) else {
         return Ok(());
-    }
+    };
     if let Some(store) = store {
         let guards = store
             .snapshot(&request.node)
@@ -361,10 +389,7 @@ async fn answer(
             .map_err(|_| guard_unavailable())?;
         request
             .reply
-            .json(&orbit_ai_forwarder::Snapshot {
-                origin: host.node_http_address(),
-                guards,
-            })
+            .json(&bootstrap(&node, host.node_http_address(), guards))
             .await
     } else {
         request.reply.bytes(Bytes::new()).await
@@ -374,7 +399,7 @@ async fn answer(
 
 /// App-dev nodes and macOS task runners run `orbit-ai-forwarder` for their task Instances.
 /// A macOS node cannot hold the Linux-only `app-dev` role, so its platform admits it.
-fn receives_guards(node: &orbit_extension::NodeFacts) -> bool {
+fn receives_guards(node: &NodeFacts) -> bool {
     node.platform == "macos" || node.roles.iter().any(|role| role == "app-dev")
 }
 
@@ -390,8 +415,8 @@ fn guard_unavailable() -> Refusal {
 mod tests {
     use super::*;
 
-    fn node(platform: &str, roles: &[&str]) -> orbit_extension::NodeFacts {
-        orbit_extension::NodeFacts {
+    fn node(platform: &str, roles: &[&str]) -> NodeFacts {
+        NodeFacts {
             name: "node".into(),
             platform: platform.into(),
             online: true,
@@ -400,6 +425,7 @@ mod tests {
             wireguard_address: None,
             serves_routes: false,
             roles: roles.iter().map(|role| (*role).into()).collect(),
+            task_vm_count: 0,
             max_concurrent_vms: 2,
             task_instances: None,
             task_slots: None,
@@ -416,10 +442,55 @@ mod tests {
     }
 
     #[test]
-    fn only_linux_app_dev_nodes_receive_hub_issued_credentials() {
+    fn mac_credential_linux_unchanged() {
         assert!(receives_credentials(&node("linux", &["app-dev"])));
         assert!(!receives_credentials(&node("macos", &[])));
         assert!(!receives_credentials(&node("macos", &["app-dev"])));
         assert!(!receives_credentials(&node("linux", &["app-prod"])));
+    }
+
+    fn mac_task_node() -> NodeFacts {
+        NodeFacts {
+            task_vm_count: 1,
+            ..node("macos", &[])
+        }
+    }
+
+    #[test]
+    fn mac_credential_macos_task_node_fetches() {
+        let payload = br#"{"request":"fetch","instance_id":42}"#;
+        assert!(matches!(
+            admitted_request(&mac_task_node(), payload),
+            Some(CredentialRequest::Fetch { instance_id: 42 })
+        ));
+    }
+
+    #[test]
+    fn mac_credential_macos_task_node_verifies() {
+        let payload = serde_json::to_vec(&CredentialRequest::Verify {
+            credential: orbit_ai_forwarder::InstanceCredential::new(format!(
+                "instance-42.{}",
+                "A".repeat(43)
+            )),
+        })
+        .unwrap();
+        assert!(matches!(admitted_request(&mac_task_node(), &payload),
+            Some(CredentialRequest::Verify { credential }) if credential.instance_id() == Some(42)));
+    }
+
+    #[test]
+    fn mac_credential_macos_without_task_vms_refused() {
+        let mac = node("macos", &["app-dev"]);
+        assert!(admitted_request(&mac, br#"{"request":"fetch","instance_id":42}"#).is_none());
+        assert!(!bootstrap(&mac, None, Guards::default()).hub_credentials);
+    }
+
+    #[test]
+    fn mac_credential_readiness_fact_reported() {
+        let snapshot = bootstrap(&mac_task_node(), None, Guards::default());
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap()["hub_credentials"],
+            true
+        );
     }
 }

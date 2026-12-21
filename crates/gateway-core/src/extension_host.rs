@@ -567,27 +567,32 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
         Box::pin(async move {
-            Ok(db::get_node(name)
-                .await
-                .map_err(db_error)?
-                .map(|node| NodeFacts {
-                    online: self.state.presence.is_online(&node.name),
-                    private_address: api::private_address(&node).ok(),
-                    wireguard_peer: node.wireguard_ip.is_some(),
-                    wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
-                    serves_routes: crate::validation::domain::serves_routes(&node),
-                    max_concurrent_vms: node.settings.concurrent_vms(),
-                    task_instances: node.settings.task_instances,
-                    task_slots: node.settings.task_slots,
-                    name: node.name,
-                    platform: node.platform,
-                    roles: node
-                        .roles
-                        .into_iter()
-                        .filter(|r| r.status == "active")
-                        .map(|r| r.role)
-                        .collect(),
-                }))
+            let Some(node) = db::get_node(name).await.map_err(db_error)? else {
+                return Ok(None);
+            };
+            Ok(Some(NodeFacts {
+                task_vm_count: if node.platform == "macos" {
+                    instances::task_vm_count(name).await.map_err(db_error)?
+                } else {
+                    0
+                },
+                online: self.state.presence.is_online(&node.name),
+                private_address: api::private_address(&node).ok(),
+                wireguard_peer: node.wireguard_ip.is_some(),
+                wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
+                serves_routes: crate::validation::domain::serves_routes(&node),
+                max_concurrent_vms: node.settings.concurrent_vms(),
+                task_instances: node.settings.task_instances,
+                task_slots: node.settings.task_slots,
+                name: node.name,
+                platform: node.platform,
+                roles: node
+                    .roles
+                    .into_iter()
+                    .filter(|r| r.status == "active")
+                    .map(|r| r.role)
+                    .collect(),
+            }))
         })
     }
 

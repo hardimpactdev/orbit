@@ -71,6 +71,7 @@ uuid.workspace = true
 orbit-broker-handoff = { path = "../broker-handoff" }
 
 [dev-dependencies]
+orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
 # The Technician library the scale set, Conn relay, interactive task and factory dependency tests drive.
 orbit-agent = { path = "../agent" }
