@@ -69,6 +69,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
                 transport_ports: Some(state.firewall_ports.transport()),
                 in_sync: Some(true),
+                wireguard_listen_port: None,
             }),
             reserved: [
                 ("caddy", "tool.package_role_owned"),

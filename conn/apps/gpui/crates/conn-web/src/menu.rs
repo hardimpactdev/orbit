@@ -7,6 +7,7 @@
 
 use std::sync::Mutex;
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// What kind of row a Chromium menu item is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RawKind {
@@ -17,6 +18,7 @@ pub(crate) enum RawKind {
     Submenu,
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// One item of Chromium's menu model, read as it is (before any cleanup).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawMenuItem {
@@ -58,9 +60,11 @@ impl MenuEntry {
     }
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// How deep submenus are flattened; deeper ones are dropped.
 const MAX_DEPTH: u8 = 2;
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// Removes Chromium's `&` mnemonic markers from a label (`Cu&t` is `Cut`, `&&` is `&`).
 #[must_use]
 pub(crate) fn strip_mnemonic(label: &str) -> String {
@@ -79,6 +83,7 @@ pub(crate) fn strip_mnemonic(label: &str) -> String {
     out.trim().to_owned()
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// The rows to show for Chromium's menu: hidden and unlabelled items dropped, mnemonics removed,
 /// submenus flattened under a heading, and no separator at the start, at the end, or twice in a
 /// row.
@@ -101,6 +106,7 @@ pub(crate) fn menu_entries(items: &[RawMenuItem]) -> Vec<MenuEntry> {
     tidy
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 fn flatten(items: &[RawMenuItem], depth: u8, out: &mut Vec<MenuEntry>) {
     for item in items.iter().filter(|i| i.visible) {
         match item.kind {
@@ -136,6 +142,35 @@ fn flatten(items: &[RawMenuItem], depth: u8, out: &mut Vec<MenuEntry>) {
             }
         }
     }
+}
+
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
+/// The rows as the host protocol carries them to a controller.
+#[must_use]
+pub(crate) fn to_proto(entries: &[MenuEntry]) -> Vec<conn_web_proto::ContextMenuEntry> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item {
+                command_id,
+                label,
+                enabled,
+                checked,
+                depth,
+            } => conn_web_proto::ContextMenuEntry::Item {
+                command_id: *command_id,
+                label: label.clone(),
+                enabled: *enabled,
+                checked: *checked,
+                depth: *depth,
+            },
+            MenuEntry::Heading { label, depth } => conn_web_proto::ContextMenuEntry::Heading {
+                label: label.clone(),
+                depth: *depth,
+            },
+            MenuEntry::Separator => conn_web_proto::ContextMenuEntry::Separator,
+        })
+        .collect()
 }
 
 /// The one answer to a menu.
@@ -359,6 +394,46 @@ mod tests {
         assert!(!reply.is_answered());
         drop(reply);
         assert_eq!(*answers.lock().expect("lock"), vec![Answer::Cancel]);
+    }
+
+    #[test]
+    fn rows_reach_the_protocol_unchanged() {
+        let mut check = raw(RawKind::Check, 7, "Spell check");
+        check.checked = true;
+        let mut sub = raw(RawKind::Submenu, -1, "More");
+        sub.children = vec![item(9, "Nested")];
+        let rows = to_proto(&menu_entries(&[item(1, "Copy"), sep(), check, sub]));
+        assert_eq!(
+            rows,
+            vec![
+                conn_web_proto::ContextMenuEntry::Item {
+                    command_id: 1,
+                    label: "Copy".into(),
+                    enabled: true,
+                    checked: None,
+                    depth: 0,
+                },
+                conn_web_proto::ContextMenuEntry::Separator,
+                conn_web_proto::ContextMenuEntry::Item {
+                    command_id: 7,
+                    label: "Spell check".into(),
+                    enabled: true,
+                    checked: Some(true),
+                    depth: 0,
+                },
+                conn_web_proto::ContextMenuEntry::Heading {
+                    label: "More".into(),
+                    depth: 0,
+                },
+                conn_web_proto::ContextMenuEntry::Item {
+                    command_id: 9,
+                    label: "Nested".into(),
+                    enabled: true,
+                    checked: None,
+                    depth: 1,
+                },
+            ]
+        );
     }
 
     #[test]

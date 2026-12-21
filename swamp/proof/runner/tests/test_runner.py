@@ -1,11 +1,12 @@
 """Unit tests for the Orbit Swamp proof runner and all proof cases files."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 RUNNER_DIR = Path(__file__).resolve().parents[1]
 PROOF_ROOT = RUNNER_DIR.parent
@@ -70,6 +71,38 @@ class FakeFleet:
 
 
 class CasesValidationTest(unittest.TestCase):
+    def test_shared_batches_are_copied_and_reloaded_on_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            batches = Path(tmp) / 'batches.yaml'
+            cases = Path(tmp) / 'demo.cases.yaml'
+            cases.write_text('command: demo\nchart: demo\ntarget: gateway\nsources: []\ncases: []\n')
+            valid = 'batches: {demo: {summary: one, budget_seconds: 301}}\n'
+            batches.write_text(valid)
+            with patch.object(spec_module, '_parse_yaml', wraps=spec_module._parse_yaml) as parse:
+                first = spec_module.load(cases, batches)
+                first.batches['demo']['summary'] = 'edited'
+                self.assertEqual(spec_module.load(cases, batches).batches['demo']['summary'], 'one')
+                self.assertEqual(parse.call_args_list.count(call(batches, valid)), 1)
+
+            # A same-size edit can preserve the timestamp, too.
+            stamp = batches.stat().st_mtime_ns
+            batches.write_text(valid.replace('301', '300'))
+            os.utime(batches, ns=(stamp, stamp))
+            with self.assertRaisesRegex(spec_module.SpecError, 'budget_seconds must be a whole number above 300'):
+                spec_module.load(cases, batches)
+
+            stamp = batches.stat().st_mtime_ns + 1_000_000_000
+            batches.write_text(valid.replace('one', 'two'))
+            os.utime(batches, ns=(stamp, stamp))
+            self.assertEqual(spec_module.load(cases, batches).batches['demo']['summary'], 'two')
+            batches.write_text('batches: {}\n')
+            os.utime(batches, ns=(stamp, stamp))
+            with self.assertRaisesRegex(spec_module.SpecError, 'no batches'):
+                spec_module.load(cases, batches)
+            batches.write_text('batches: {demo: {setup: wrong}}\n')
+            self.assertRaises(spec_module.SpecError, spec_module.load, cases, batches)
+            self.assertNotIn((batches.resolve(), batches.read_bytes()), spec_module._BATCHES_CACHE)
+
     def test_slice5_shards_cover_every_manifest_entry_once(self):
         files = [path for host in runner.SLICE5_HOSTS for path in runner.slice5_files(host)]
         expected = (PROOF_ROOT / 'slice5.txt').read_text().splitlines()

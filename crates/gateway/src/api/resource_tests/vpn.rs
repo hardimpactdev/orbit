@@ -817,3 +817,452 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
     let (_, after_view) = call(&s, Method::GET, VPN, None).await;
     assert_eq!(after_view["data"]["dns"], view["data"]["dns"]);
 }
+
+fn configure_serving_adopt(state: &mut AppState, timeout: chrono::TimeDelta) {
+    state.node_add_timeout = timeout;
+    let ssh = Arc::new(FakeBootstrap {
+        wireguard_public_key: Some(key(77)),
+        ..FakeBootstrap::default()
+    });
+    state.bootstrap = ssh;
+    let agent = Agent::new(|kind, params| match kind {
+        action::VPN_CONVERGE => Ok(json!({
+            "wireguard": {"public_key": key(1)},
+            "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
+        })),
+        action::NODE_WIREGUARD_CONVERGE => Ok(json!({"public_key": key(77), "key_created": true})),
+        action::NODE_REMOVE => Ok(json!({
+            "systemd": true,
+            "unit": "orbit-agent.service",
+            "stopping": true,
+            "remove_firewall": params["remove_firewall"].as_bool().unwrap_or(false),
+        })),
+        _ => Ok(json!({})),
+    });
+    state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+}
+
+fn serving_adopt_timeout_app() -> Application {
+    crate::app::testing_with(|state| configure_serving_adopt(state, chrono::TimeDelta::zero()))
+}
+
+fn serving_adopt_app() -> Application {
+    crate::app::testing_with(|state| configure_serving_adopt(state, chrono::TimeDelta::seconds(30)))
+}
+
+#[laravel::test(app = serving_adopt_timeout_app)]
+async fn serving_host_adoption_failure_before_check_in_keeps_wireguard_key_and_stays_agentless(
+    app: Application,
+) {
+    use orbit_gateway_core::testing::{SERVING_IP, SERVING_NODE};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    db::record_seal_key("vpn", &agent.seal_key("vpn"))
+        .await
+        .unwrap();
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        VPN,
+        Some(json!({"address": "10.44.0.1/24", "endpoint": "192.0.2.1:51820"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = call(&s, Method::POST, CONVERGE, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+
+    // Seed the serving host with an existing WireGuard public key, active `nats` role, and a grant.
+    let hub_wg_key = key(42);
+    db::node_settings::set_wireguard_key(SERVING_NODE, &hub_wg_key)
+        .await
+        .unwrap();
+    db::set_role(SERVING_NODE, "nats", "active", Utc::now())
+        .await
+        .unwrap();
+    db::access::add_grant("vpn", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let runs_before = agent.runs().len();
+    let nodes_before = db::list_nodes(None, 100).await.unwrap().len();
+
+    let (status, reply) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": SERVING_NODE,
+            "host": "127.0.0.1",
+            "wireguard_ip": SERVING_IP.to_string(),
+            "ssh_host_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(
+        reply["data"]["input"]["harden_ssh"], false,
+        "serving host defaults harden_ssh to false"
+    );
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert!(outcome["error"].as_str().unwrap().contains("no heartbeat"));
+
+    // No VPN work was sent and no second node record was created.
+    assert_eq!(agent.runs().len(), runs_before);
+    assert_eq!(db::list_nodes(None, 100).await.unwrap().len(), nodes_before);
+
+    // WireGuard public key, address, roles, and grants stay intact; record remains agentless and retryable.
+    let after = db::get_node(SERVING_NODE).await.unwrap().unwrap();
+    assert!(!after.agent);
+    assert!(!after.has_checked_in());
+    assert!(after.can_adopt_serving());
+    assert!(after.nats_key.is_none());
+    assert_eq!(after.host, SERVING_IP.to_string());
+    assert_eq!(after.wireguard_ip.as_deref(), Some("10.44.0.7"));
+    assert_eq!(
+        after.wireguard_public_key.as_deref(),
+        Some(hub_wg_key.as_str())
+    );
+    assert!(
+        after
+            .roles
+            .iter()
+            .any(|r| r.role == "nats" && r.status == "active"),
+        "existing roles stay intact: {:?}",
+        after.roles
+    );
+    assert!(db::tools::list(SERVING_NODE).await.unwrap().is_empty());
+    assert!(db::access::has_grant("vpn", SERVING_NODE).await.unwrap());
+}
+
+#[laravel::test(app = serving_adopt_app)]
+async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_agentless(
+    app: Application,
+) {
+    use orbit_gateway_core::testing::{SERVING_IP, SERVING_NODE};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    db::record_seal_key("vpn", &agent.seal_key("vpn"))
+        .await
+        .unwrap();
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        VPN,
+        Some(json!({"address": "10.44.0.1/24", "endpoint": "192.0.2.1:51820"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = call(&s, Method::POST, CONVERGE, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+
+    let hub_wg_key = key(42);
+    db::node_settings::set_wireguard_key(SERVING_NODE, &hub_wg_key)
+        .await
+        .unwrap();
+    db::set_role(SERVING_NODE, "nats", "active", Utc::now())
+        .await
+        .unwrap();
+    db::access::add_grant("vpn", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let nodes_before = db::list_nodes(None, 100).await.unwrap().len();
+
+    // Way-back refuses an agentless serving host and refuses a non-serving node.
+    let (status, reply) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/nodes/{SERVING_NODE}/agent"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.executor_unavailable");
+    let (status, reply) = call(&s, Method::DELETE, "/api/v1/nodes/vpn/agent", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.not_serving_host");
+
+    // Adopt Technician onto the serving host's existing record.
+    let (status, reply) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": SERVING_NODE,
+            "host": "127.0.0.1",
+            "wireguard_ip": SERVING_IP.to_string(),
+            "ssh_host_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+
+    // Wait for bootstrap to store `nats_key`, then report Technician's connection and first NodeState.
+    for _ in 0..100 {
+        if db::get_node(SERVING_NODE)
+            .await
+            .unwrap()
+            .unwrap()
+            .nats_key
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let now = Utc::now();
+    let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
+        "node": SERVING_NODE,
+        "observed_at": now,
+        "roles": {},
+        "tools": {},
+        "settings": "s",
+        "agent": {
+            "version": "0.1.0",
+            "started_at": now,
+            "seal_key": agent.seal_key(SERVING_NODE),
+        },
+    }))
+    .unwrap();
+    crate::presence::test_node_state_put(&s, observed, now, true).await;
+
+    let outcome = finished(&s, &op_id).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    assert_eq!(
+        outcome["result"]["vpn"],
+        json!({"skipped": "vpn.peer_unmanaged"})
+    );
+    assert_eq!(db::list_nodes(None, 100).await.unwrap().len(), nodes_before);
+
+    let runs = agent.runs();
+    let setup = runs
+        .iter()
+        .find(|r| r.node == SERVING_NODE && r.kind == action::NODE_SETUP)
+        .expect("node.setup ran on serving host");
+    assert_eq!(setup.params["harden_ssh"], false);
+    assert!(
+        runs.iter()
+            .all(|r| !(r.node == SERVING_NODE && r.kind == action::NODE_WIREGUARD_CONVERGE)),
+        "serving host must never receive node.wireguard_converge: {runs:?}"
+    );
+
+    let adopted = db::get_node(SERVING_NODE).await.unwrap().unwrap();
+    assert!(adopted.agent);
+    assert!(adopted.has_checked_in());
+    assert_eq!(adopted.host, SERVING_IP.to_string());
+    assert_eq!(adopted.wireguard_ip.as_deref(), Some("10.44.0.7"));
+    assert_eq!(
+        adopted.wireguard_public_key.as_deref(),
+        Some(hub_wg_key.as_str())
+    );
+    assert!(
+        adopted
+            .roles
+            .iter()
+            .any(|r| r.role == "nats" && r.status == "active")
+    );
+    assert!(
+        db::tools::find(SERVING_NODE, "agent", "orbit-agent")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Second `node:add` on already-adopted serving host refuses with 409 node.exists.
+    let (status, reply) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": SERVING_NODE,
+            "host": "127.0.0.1",
+            "wireguard_ip": SERVING_IP.to_string(),
+            "ssh_host_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.exists");
+
+    // Converge on the serving host (both direct `vpn::converge_node`, `node:converge`, and `vpn:converge`) sends NO WireGuard work to it.
+    let skipped = vpn::converge_node(&s, SERVING_NODE, vpn::PeerConverge::Full)
+        .await
+        .unwrap();
+    assert_eq!(skipped, json!({"skipped": "vpn.peer_unmanaged"}));
+    let (status, reply) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/nodes/{SERVING_NODE}/converge"),
+        Some(json!({"full": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let conv = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(conv["status"], "succeeded", "{conv}");
+    assert_eq!(
+        conv["result"]["nodes"][SERVING_NODE]["vpn"],
+        json!({"skipped": "vpn.peer_unmanaged"})
+    );
+    let (status, reply) = call(&s, Method::POST, CONVERGE, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let vpn_conv = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(vpn_conv["status"], "succeeded", "{vpn_conv}");
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .all(|r| !(r.node == SERVING_NODE && r.kind == action::NODE_WIREGUARD_CONVERGE)),
+        "no converge path may send WireGuard work to the serving host"
+    );
+
+    // `dns_server_override` is refused on the serving host because its WireGuard is unmanaged.
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/nodes/{SERVING_NODE}"),
+        Some(json!({"dns_server_override": "10.44.0.1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.dns_server_override_unmanaged");
+
+    // `node:remove` still refuses the serving host.
+    let (status, reply) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/nodes/{SERVING_NODE}"),
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.serving_host");
+
+    // Way back: `DELETE /api/v1/nodes/{serving}/agent` contacts Technician with `remove_firewall: true` and returns the record to agentless.
+    let (status, reply) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/nodes/{SERVING_NODE}/agent"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["kind"], "node.agent_remove");
+    let remove_outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(remove_outcome["status"], "succeeded", "{remove_outcome}");
+    assert_eq!(remove_outcome["result"]["agent"]["remove_firewall"], true);
+    let remove_run = agent
+        .runs()
+        .into_iter()
+        .find(|r| r.node == SERVING_NODE && r.kind == action::NODE_REMOVE)
+        .expect("node.remove order sent to serving host");
+    assert_eq!(remove_run.params, json!({"remove_firewall": true}));
+
+    let reverted = db::get_node(SERVING_NODE).await.unwrap().unwrap();
+    assert!(!reverted.agent);
+    assert!(!reverted.has_checked_in());
+    assert!(reverted.nats_key.is_none());
+    assert!(reverted.seal_key.is_none());
+    assert!(reverted.version.is_none());
+    assert_eq!(reverted.host, SERVING_IP.to_string());
+    assert_eq!(reverted.wireguard_ip.as_deref(), Some("10.44.0.7"));
+    assert_eq!(
+        reverted.wireguard_public_key.as_deref(),
+        Some(hub_wg_key.as_str())
+    );
+    assert!(
+        reverted
+            .roles
+            .iter()
+            .any(|r| r.role == "nats" && r.status == "active"),
+        "roles stay after returning to agentless"
+    );
+    assert!(db::tools::list(SERVING_NODE).await.unwrap().is_empty());
+    assert!(db::access::has_grant("vpn", SERVING_NODE).await.unwrap());
+    assert!(reverted.can_adopt_serving());
+}
+
+#[laravel::test(app = serving_adopt_timeout_app)]
+async fn harden_ssh_defaults_false_only_for_serving_host_and_remains_overridable(app: Application) {
+    use orbit_gateway_core::testing::{SERVING_IP, SERVING_NODE};
+
+    let s = state(&app).await;
+    let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    // 1. Ordinary node omitting `harden_ssh` -> true.
+    let (status, reply) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": "worker-default",
+            "host": "192.0.2.10",
+            "wireguard_ip": "10.44.0.20",
+            "ssh_host_fingerprint": fp,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["input"]["harden_ssh"], true);
+    finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+
+    // 2. Ordinary node with explicit `harden_ssh: false` -> false.
+    let (status, reply) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": "worker-false",
+            "host": "192.0.2.11",
+            "wireguard_ip": "10.44.0.21",
+            "ssh_host_fingerprint": fp,
+            "harden_ssh": false,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["input"]["harden_ssh"], false);
+    finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+
+    // 3. Serving host omitting `harden_ssh` -> false.
+    let (status, reply) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": SERVING_NODE,
+            "host": "127.0.0.1",
+            "wireguard_ip": SERVING_IP.to_string(),
+            "ssh_host_fingerprint": fp,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["input"]["harden_ssh"], false);
+    finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+
+    // 4. Serving host with explicit `harden_ssh: true` -> true.
+    let (status, reply) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": SERVING_NODE,
+            "host": "127.0.0.1",
+            "wireguard_ip": SERVING_IP.to_string(),
+            "ssh_host_fingerprint": fp,
+            "harden_ssh": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["input"]["harden_ssh"], true);
+    finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+}

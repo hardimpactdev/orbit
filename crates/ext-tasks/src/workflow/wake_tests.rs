@@ -111,6 +111,9 @@ pub(crate) struct Fake {
     pub(super) clone_refusal: Mutex<Option<Refusal>>,
     /// The restricted clones core was asked for.
     clones: std::sync::atomic::AtomicUsize,
+    /// While set, a restricted clone succeeds at once with Instance [`INSTANCE`], as core's does once its node made the
+    /// copy; otherwise it is refused.
+    pub(crate) clone_succeeds: std::sync::atomic::AtomicBool,
     /// While set, the next restricted clone notifies `clone_entered` and answers only once it is notified, as a slow
     /// core does: a test holds a start attempt mid-clone with it.
     pub(super) clone_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -159,9 +162,9 @@ pub(crate) struct Fake {
     /// The result of each internal Operation whose job succeeded, by ID.
     pub(super) outputs: Arc<Mutex<HashMap<Uuid, Value>>>,
     /// GitHub's answer to whether `(ancestor, descendant)` holds; a pair not listed cannot be told (`None`).
-    pub(super) ancestry: Mutex<HashMap<(String, String), bool>>,
+    pub(crate) ancestry: Mutex<HashMap<(String, String), bool>>,
     /// How many ancestry lookups reached GitHub.
-    pub(super) ancestry_reads: std::sync::atomic::AtomicUsize,
+    pub(crate) ancestry_reads: std::sync::atomic::AtomicUsize,
     /// The Projects on the Gateway's release repository.
     pub(super) release_projects: Mutex<Vec<i64>>,
     /// What `recent_settled_deployments` answers.
@@ -342,7 +345,7 @@ impl Fake {
     }
 
     /// Waits for Operation `id`'s job to end and records its outcome.
-    pub(super) async fn settle(&self, id: Uuid) -> Option<OperationFacts> {
+    pub(crate) async fn settle(&self, id: Uuid) -> Option<OperationFacts> {
         let job = self
             .operations
             .lock()
@@ -929,10 +932,27 @@ impl Host for Fake {
         let refusal = self.clone_refusal.lock().unwrap().clone();
         let gate = self.clone_gate.lock().unwrap().take();
         let entered = Arc::clone(&self.clone_entered);
+        let succeeds = self
+            .clone_succeeds
+            .load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             if let Some(gate) = gate {
                 entered.notify_one();
                 gate.notified().await;
+            }
+            if succeeds && refusal.is_none() {
+                return Ok((
+                    INSTANCE,
+                    OperationFacts {
+                        id: Uuid::new_v4(),
+                        kind: "instance.create".into(),
+                        node: "dev".into(),
+                        status: OperationStatus::Succeeded,
+                        error: None,
+                        error_code: None,
+                        input: Value::Null,
+                    },
+                ));
             }
             Err(refusal.unwrap_or_else(|| {
                 Refusal::conflict(

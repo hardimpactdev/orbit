@@ -16,7 +16,7 @@ use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    SLUG, brief_review, check,
+    SLUG, brief_review, check, dependencies,
     model::{AttentionReason, TaskStatus},
     queue, runner,
     store::{self, Admission, Row},
@@ -354,6 +354,13 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
     // Only an approved brief version enters the start queue; a later edit makes a version the start does not run.
     brief_review::require(task.id).await?;
     queue_start(task.id).await?;
+    // A task with a blocker that has not completed waits for it; its blockers' end starts it.
+    if let dependencies::Gate::Waiting { ids, ended } =
+        dependencies::gate(task.id, task.project_id).await?
+    {
+        dependencies::hold(task, &ids, ended.as_deref(), None).await?;
+        return Ok(());
+    }
     let id = task.id;
     laravel::db::after_commit(move || async move {
         // Counted before the spawn, so a settle that follows the commit always sees the start.
@@ -408,6 +415,15 @@ pub(crate) async fn starts_settled() {
         .subscribe()
         .wait_for(|spawned| *spawned == 0)
         .await;
+}
+
+/// Runs `work` in the background, counted as a queued start until it ends, so [`starts_settled`] waits for it.
+pub(crate) async fn spawn_counted(work: impl Future<Output = ()> + Send + 'static) {
+    let spawned = Spawned::enter(&starts().await);
+    laravel::task::spawn(async move {
+        let _spawned = spawned;
+        work.await;
+    });
 }
 
 /// The Gateway's start: queues every top-level `todo` task whose start is not queued, oldest ready first, so a task
@@ -662,7 +678,7 @@ pub(crate) async fn resume_waiting(
     Ok(())
 }
 
-async fn resume_task(host: Arc<dyn Host>, id: i64, claim: Claim) {
+pub(crate) async fn resume_task(host: Arc<dyn Host>, id: i64, claim: Claim) {
     let Some(worker) = Worker::claim(starts().await, id) else {
         return;
     };
@@ -705,6 +721,10 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
+    // A start whose blockers have not all completed waits for them, with no Operation.
+    if dependencies::held(&host, id).await? {
+        return Ok(());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     start_resumed(&host, lock, id, Trigger::Resumed, Some(tx)).await?;
     let _ = rx.await;
@@ -737,6 +757,10 @@ async fn start_resumed(
 /// the task, then reads the task again: a start cancelled meanwhile has no reservation any more and is skipped.
 pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
+    // A start whose blockers have not all completed gives its slot back and waits for them.
+    if dependencies::held(host, id).await? {
+        return Ok(());
+    }
     let binding = store::task_instance(id).await?;
     let todo = match store::get(id).await? {
         Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
@@ -761,6 +785,10 @@ pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()
 /// order without head-of-line blocking later tasks.
 pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
+    // A start whose blockers have not all completed leaves the queue and waits for them.
+    if dependencies::held(host, id).await? {
+        return Ok(());
+    }
     let binding = store::task_instance(id).await?;
     let todo = match store::get(id).await? {
         Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
@@ -1093,6 +1121,11 @@ async fn provision(
     owner: &mut Owner,
 ) -> HostResult<Provisioned> {
     let requested = start.is_some();
+    // Before admission: a `todo` start whose blockers have not all completed waits for them and asks core for nothing.
+    let policy_text = start.as_ref().and_then(Start::stored_text);
+    if let Some(waiting) = admit_blockers(host, id, policy_text.as_deref()).await? {
+        return Ok(Provisioned::Waiting(waiting));
+    }
     let claimed = match owner {
         Owner::Claimed(attempt) => Some(attempt.clone()),
         Owner::Unclaimed | Owner::Released => None,
@@ -1396,11 +1429,158 @@ async fn ready(
         None => start.policy(required)?,
     };
     let base = recheck(host, id, copy, &attempt, owner).await?;
+    if let Some(waiting) = check_blockers(host, id, copy, &base, &attempt, owner).await? {
+        return Ok(Provisioned::Waiting(waiting));
+    }
     still_owns(id, &attempt).await?;
     policy.apply(&**host, copy.instance).await?;
-    bind_base(id, copy.instance, &start.origin_text(), &attempt, &base).await?;
+    match bind_base(id, copy.instance, &start.origin_text(), &attempt, &base).await {
+        Ok(()) => {}
+        // A blocker added while the copy was made: the copy goes and the start waits for it.
+        Err(refusal) if refusal.code == dependencies::BLOCKED => {
+            return match check_blockers(host, id, copy, &base, &attempt, owner).await? {
+                Some(waiting) => Ok(Provisioned::Waiting(waiting)),
+                None => Err(refusal),
+            };
+        }
+        Err(refusal) => return Err(refusal),
+    }
     crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(copy.instance, attempt))
+}
+
+/// Holds a `todo` start whose blockers have not all completed before it is admitted, in one transaction: it keeps its
+/// request and reservation and waits with [`dependencies::BLOCKED`], with no host, slot or queue place. A released
+/// start loses its blocked wait here, so its `blocked_by` is fixed from now on. A same-Project blocker whose merge
+/// cannot be checked refuses the start ([`dependencies::UNVERIFIED`]); a resumed start is then flagged.
+async fn admit_blockers(
+    host: &Arc<dyn Host>,
+    id: i64,
+    policy: Option<&str>,
+) -> HostResult<Option<WaitingView>> {
+    let held = tasks::transaction(async {
+        let task = group(id).await?;
+        let binding = store::task_instance(id).await?;
+        if tasks::status_of(&task)? != TaskStatus::Todo
+            || binding.as_ref().is_some_and(|b| b.instance_id.is_some())
+        {
+            return Ok(None);
+        }
+        // An unapproved brief is refused as before, never held.
+        check_start(&task, None).await?;
+        match dependencies::gate(id, task.project_id).await? {
+            dependencies::Gate::Waiting { ids, ended } => {
+                let (message, freed) =
+                    dependencies::hold(&task, &ids, ended.as_deref(), policy).await?;
+                Ok(Some((message, freed)))
+            }
+            dependencies::Gate::Unverifiable(message) => Err(dependencies::unverified(message)),
+            dependencies::Gate::Clear => {
+                if binding
+                    .and_then(|b| b.waiting)
+                    .is_some_and(|w| w.code == dependencies::BLOCKED)
+                    && store::clear_wait(id).await?
+                {
+                    tasks::publish(tasks::UPDATED, id).await?;
+                }
+                Ok(None)
+            }
+        }
+    })
+    .await?;
+    let Some((message, freed)) = held else {
+        return Ok(None);
+    };
+    if let Some(node) = freed {
+        queue::wake(host, &node).await;
+    }
+    Ok(Some(WaitingView {
+        code: dependencies::BLOCKED,
+        message,
+    }))
+}
+
+/// Right before binding the task's active copy: its blockers must still all be complete, and its starting commit
+/// (`base`) must contain the merge of each same-Project blocker ([`dependencies::base_contains`]). A copy that started
+/// too early is removed and the start waits for a newer seed ([`dependencies::BASE_BEHIND`]); a blocker added meanwhile
+/// removes it and the start waits for that blocker. A merge that cannot be checked removes the copy, gives its
+/// reservation back and flags the task, as a refused base does ([`refuse_base`]). `None` when the start may bind.
+async fn check_blockers(
+    host: &Arc<dyn Host>,
+    id: i64,
+    copy: ActiveCopy<'_>,
+    base: &ActualBase,
+    attempt: &store::Attempt,
+    owner: &mut Owner,
+) -> HostResult<Option<WaitingView>> {
+    let task = group(id).await?;
+    let unknown = match dependencies::gate(id, task.project_id).await? {
+        dependencies::Gate::Waiting { ids, ended } => {
+            let waiting = park_copy(host, id, copy, attempt, async {
+                let task = group(id).await?;
+                let (message, freed) =
+                    dependencies::hold(&task, &ids, ended.as_deref(), None).await?;
+                Ok((dependencies::BLOCKED, message, freed))
+            })
+            .await?;
+            return Ok(Some(waiting));
+        }
+        dependencies::Gate::Unverifiable(message) => message,
+        dependencies::Gate::Clear => {
+            match dependencies::base_contains(&**host, id, task.project_id, base.commit.as_deref())
+                .await?
+            {
+                dependencies::Base::Contains => return Ok(None),
+                dependencies::Base::Behind(ids) => {
+                    let message =
+                        dependencies::behind_message(&ids, base.commit.as_deref().unwrap_or("?"));
+                    let waiting = park_copy(host, id, copy, attempt, async {
+                        let freed = store::park_start(
+                            id,
+                            dependencies::BASE_BEHIND,
+                            &message,
+                            None,
+                            Utc::now(),
+                        )
+                        .await?;
+                        tasks::publish(tasks::UPDATED, id).await?;
+                        Ok((dependencies::BASE_BEHIND, message.clone(), freed))
+                    })
+                    .await?;
+                    return Ok(Some(waiting));
+                }
+                dependencies::Base::Unknown(message) => message,
+            }
+        }
+    };
+    let refusal = dependencies::unverified(unknown);
+    if refuse_base(host, id, copy.instance, copy.runner, attempt, &refusal).await? {
+        *owner = Owner::Released;
+    }
+    Err(refusal)
+}
+
+/// Removes the task's unbound copy and, while `attempt` still owns the start, parks the start with `park` in the same
+/// transaction as the fence: its request and reserved name stay, so the next signal clones again. The slot or Linux
+/// capacity the copy held goes back to its queue. A copy core cannot remove fails the attempt.
+async fn park_copy(
+    host: &Arc<dyn Host>,
+    id: i64,
+    copy: ActiveCopy<'_>,
+    attempt: &store::Attempt,
+    park: impl Future<Output = HostResult<(&'static str, String, Option<String>)>> + Send,
+) -> HostResult<WaitingView> {
+    still_owns(id, attempt).await?;
+    if let Some(operation) = host.instance_destroy(copy.instance).await? {
+        wait(&**host, operation).await?;
+    }
+    let (code, message, freed) = fenced(id, attempt, park).await?;
+    match (copy.runner, freed) {
+        (_, Some(node)) => queue::wake(host, &node).await,
+        (Some(runner), None) => queue::wake(host, &runner.node).await,
+        (None, None) => queue::wake_linux(host).await,
+    }
+    Ok(WaitingView { code, message })
 }
 
 /// A task's copy that cannot run the task's first turn: a Linux copy of a previewed draft whose starting commit is
@@ -1540,7 +1720,7 @@ async fn recheck(
     ) {
         Ok(base) => Ok(base),
         Err(refusal) => {
-            if refuse_base(host, id, &facts, copy.runner, attempt, &refusal).await? {
+            if refuse_base(host, id, facts.id, copy.runner, attempt, &refusal).await? {
                 *owner = Owner::Released;
             }
             Err(refusal)
@@ -1555,7 +1735,7 @@ async fn recheck(
 async fn refuse_base(
     host: &Arc<dyn Host>,
     id: i64,
-    copy: &orbit_extension::InstanceFacts,
+    copy: i64,
     runner: Option<&runner::Runner>,
     attempt: &store::Attempt,
     refusal: &Refusal,
@@ -1574,7 +1754,7 @@ async fn refuse_base(
         Ok(())
     })
     .await?;
-    let removed = match host.instance_destroy(copy.id).await {
+    let removed = match host.instance_destroy(copy).await {
         Ok(Some(operation)) => wait(&**host, operation).await,
         Ok(None) => Ok(()),
         Err(error) => Err(error),
@@ -1582,7 +1762,7 @@ async fn refuse_base(
     if let Err(error) = removed {
         tracing::warn!(
             task = id,
-            instance = copy.id,
+            instance = copy,
             code = error.code,
             "Could not remove a task copy the base recheck refused"
         );
@@ -1718,7 +1898,12 @@ pub(crate) async fn bind_base(
     base: &ActualBase,
 ) -> HostResult<()> {
     fenced(id, attempt, async {
-        check_start(&tasks::find(id).await?, None).await?;
+        let task = tasks::find(id).await?;
+        check_start(&task, None).await?;
+        // The last check before the first turn: every blocker is still complete.
+        if !dependencies::gate(id, task.project_id).await?.clear() {
+            return Err(dependencies::blocked());
+        }
         store::provisioned(id, instance, Utc::now()).await?;
         store::set_applied_policy(id, Some(applied)).await?;
         store::record_actual_base(id, base.commit.as_deref(), base.vm_template.as_deref()).await?;
@@ -2138,6 +2323,8 @@ pub(crate) async fn close(
         // The release committed with the end of the task; now the host's queue may start the next start.
         queue::wake(worker, &node).await;
     }
+    // The task's final status committed: the tasks that wait for it are looked at again, oldest ready first.
+    dependencies::released(worker, id).await;
     crate::relay::changed(&**worker).await;
     // A shared repair of a red base branch ends with its task, so a later failure of the same check opens a new one.
     if let Err(error) = crate::PullRequestReactions

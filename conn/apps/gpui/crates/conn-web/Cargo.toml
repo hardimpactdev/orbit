@@ -15,22 +15,42 @@ thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
 
-# CEF download/verify/unpack dependencies. CEF itself downloads on first use at runtime.
-bzip2.workspace = true
-crc32fast.workspace = true
-flate2.workspace = true
 plist.workspace = true
-sha1.workspace = true
 sha2.workspace = true
-tar.workspace = true
-ureq.workspace = true
+
+# CEF download/verify/unpack dependencies (`cef` feature). CEF itself downloads on first use at
+# runtime.
+bzip2 = { workspace = true, optional = true }
+crc32fast = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-cef.workspace = true
-cef-dll-sys.workspace = true
+cef = { workspace = true, optional = true }
+cef-dll-sys = { workspace = true, optional = true }
+
+[features]
+# Temporary: Commander still embeds CEF until it cuts over to `conn-cef-host` (#755 sets
+# `default = []`).
+default = ["cef"]
+# The embedded Chromium runtime: `WebRuntime`, `BrowserView`, the CEF download and unpacking,
+# the AppKit shims and the helper binary. Without it the crate keeps the host IPC (`ipc`), the
+# client proxy (`proxy`), the wire helpers and official-build verification.
+cef = [
+    "dep:cef",
+    "dep:cef-dll-sys",
+    "dep:bzip2",
+    "dep:crc32fast",
+    "dep:flate2",
+    "dep:sha1",
+    "dep:tar",
+    "dep:ureq",
+]
 
 [dev-dependencies]
 # `tests/sqlite_across_cef.rs` opens the same bundled SQLite that `conn-cache` gives `conn-app`.
@@ -45,34 +65,55 @@ cc.workspace = true
 [[bin]]
 name = "conn-cef-helper"
 path = "src/bin/conn_cef_helper.rs"
+required-features = ["cef"]
 
 [[example]]
 name = "cef_smoke"
+required-features = ["cef"]
 
 [[example]]
 name = "ensure_cef"
+required-features = ["cef"]
 
 [[example]]
 name = "cef_profile_isolation"
+required-features = ["cef"]
 
 [[example]]
 name = "cef_load_errors"
+required-features = ["cef"]
 
 [[example]]
 name = "cef_hidden"
+required-features = ["cef"]
 
 [[example]]
 name = "cef_origin_lock"
+required-features = ["cef"]
 
 [[test]]
 name = "early_malloc_zone"
 harness = false
+required-features = ["cef"]
 
 [[test]]
 name = "sqlite_across_cef"
 harness = false
+required-features = ["cef"]
 
 # Multi-process proof of the CEF host socket and shared-memory frame ring (macOS only).
+# The native window observer sees a real window (macOS only; AppKit wants the main thread).
+[[test]]
+name = "native_windows"
+harness = false
+required-features = ["cef"]
+
+# Process proof of the CEF-free host launcher (macOS only): it re-executes itself as scripted
+# hosts.
+[[test]]
+name = "host_session"
+harness = false
+
 [[test]]
 name = "ipc_shm"
 # Its own `main` runs the tests one at a time and serves the child processes it spawns.

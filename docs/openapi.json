@@ -1348,8 +1348,7 @@
                   },
                   "harden_ssh": {
                     "type": "boolean",
-                    "default": true,
-                    "description": "Whether `node.setup` closes root SSH login after verifying `login_user` key access."
+                    "description": "Whether `node.setup` closes root SSH login after verifying `login_user` key access. Defaults to `true` for ordinary nodes and `false` for the Gateway's serving host."
                   },
                   "instance_proxy": {
                     "type": [
@@ -1658,7 +1657,7 @@
                       "null"
                     ],
                     "format": "ipv4",
-                    "description": "Private IPv4 host address for same-subnet traffic. Send null to clear it on update.",
+                    "description": "Private IPv4 host address for same-subnet traffic. Send null to clear it on update. On a member of an active Router-mode Cluster, other than its Router, Orbit converges the Router's upstream and source list and the Cluster's private DNS answer before it answers. Sending the same value again retries an unfinished refresh.",
                     "example": "192.168.6.40"
                   },
                   "wireguard_public_key": {
@@ -1685,7 +1684,7 @@
         },
         "responses": {
           "200": {
-            "description": "The node as `node:show` returns it, without `drift`. When nothing changed, `meta.skipped` is `node.unchanged`. When `dns_server_override` changed, `meta.dns_server_converge` holds the node's converge outcome.",
+            "description": "The node as `node:show` returns it, without `drift`. When nothing changed, `meta.skipped` is `node.unchanged`. When `dns_server_override` changed, `meta.dns_server_converge` holds the node's converge outcome. When a Cluster converged on a member's `lan_ip`, `meta.cluster_refresh` holds the outcome.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1707,6 +1706,11 @@
                           "type": "object",
                           "additionalProperties": true,
                           "description": "Present when `dns_server_override` changed: the node's `node.wireguard_converge` reply, `skipped` (such as `vpn.inactive`), `error`, or `pending` when the node has not answered within 60 seconds. A WireGuard-address resolver or `null` stays saved when the node missed it."
+                        },
+                        "cluster_refresh": {
+                          "type": "object",
+                          "additionalProperties": true,
+                          "description": "Present when the node's active Router Cluster converged on its `lan_ip`: `cluster_id`, `router`, `probed` (the Router's TLS probes of the node's upstream), `dns` (the private DNS publication, or `null` when the answer did not change) and `removed_sources` (the earlier LAN addresses the Router stopped admitting)."
                         }
                       }
                     }
@@ -1722,7 +1726,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed` or `node.rename_managed`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. Deactivate a Cluster that has a Router before changing a member's addresses or Caddy ports. A `dns_server_override` change needs exactly one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`) and a managed Linux VPN peer (`node.dns_server_override_unmanaged`); a `lan_ip` resolver needs the node online (`node.offline`). The `dns` node keeps its `lan_ip` while a node resolves there (`node.dns_server_override_in_use`).",
+            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed` or `node.rename_managed`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. A member of an active Cluster in Router mode, other than its Router, changes its `lan_ip` while the Cluster stays active; a Route owner without a WireGuard address keeps it (`cluster.lan_ip_required`). `cluster.router_change_required` refuses any address or Caddy port change while a Router change is unfinished or in an active direct-mode Cluster, a `wireguard_ip` or Caddy port change in an active Cluster with a Router (also beside a `lan_ip`), and a `lan_ip` change of the active Router. `cluster.router_busy` means another routing or membership change of the Cluster is running. A `dns_server_override` change needs exactly one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`) and a managed Linux VPN peer (`node.dns_server_override_unmanaged`); a `lan_ip` resolver needs the node online (`node.offline`). The `dns` node keeps its `lan_ip` while a node resolves there (`node.dns_server_override_in_use`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1735,7 +1739,7 @@
             "$ref": "#/components/responses/ValidationFailed"
           },
           "502": {
-            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish. Or the node could not resolve private names at its new `lan_ip` resolver, which was undone (`node.dns_server_override_unreachable`).",
+            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish. Or the node could not resolve private names at its new `lan_ip` resolver, which was undone (`node.dns_server_override_unreachable`). Or the `lan_ip` is saved but its Cluster did not converge on it (`cluster.member_refresh_failed`); sending the same request again retries the refresh.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1747,6 +1751,62 @@
                       "$ref": "#/components/schemas/ErrorResponse"
                     }
                   ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/agent": {
+      "delete": {
+        "operationId": "node-agent-remove",
+        "summary": "Remove agent from serving host",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Starts a `node.agent_remove` Operation for the Gateway's serving host while its agent is online. Contacts Technician with `node.remove` (`remove_firewall: true`) so a short-lived removal unit stops `orbit-agent.service`, disables and removes its unit, deletes the `inet <prefix>_firewall` nftables table (leaving external firewalls such as `ufw` untouched), and removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent`. Then returns the serving host's record to agentless (`agent: false`, clears NATS key, seal key, version, and Tool rows) while keeping its WireGuard address, WireGuard public key, roles, and access grants intact.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `node.agent_remove` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node is not the Gateway's serving host (`node.not_serving_host`), runs no Linux agent (`node.executor_unavailable`), is offline (`node.unreachable`), has another node lifecycle, role, or converge Operation running (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.agent_remove` request (`operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The `Idempotency-Key` header is malformed (`validation.failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -23708,6 +23768,16 @@
                     "maxLength": 200,
                     "pattern": "^[A-Za-z0-9._~:/-]+$",
                     "description": "Provenance: a private opaque reference to where the brief came from, such as a Conn thread. It holds no credentials or text and authorizes nothing. Recording one needs Gateway access, and only a caller with Gateway access reads it back."
+                  },
+                  "blocked_by": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "description": "Top-level tasks, from any Project, that must complete before this task starts. Only a top-level task takes it, in `backlog` or `todo`; a list that names the task itself, a subtask, an unknown task, an ID twice, or a task that already waits for this one (directly or through other tasks) is refused with `422 validation_failed`. The list replaces the previous one; an empty list clears it. Changing it never changes the brief or its review."
                   }
                 },
                 "additionalProperties": false,
@@ -24710,7 +24780,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. A todo task starts only under an approval of its current brief version: the start checks it on admission and again in the transaction that binds the task Instance and saves the first turn, so an edit that lands while the copy is made fails the start with `tasks.brief_review_required` and no turn runs. A running or reviewing task's recovery needs no approval.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. A todo task starts only under an approval of its current brief version: the start checks it on admission and again in the transaction that binds the task Instance and saves the first turn, so an edit that lands while the copy is made fails the start with `tasks.brief_review_required` and no turn runs. A running or reviewing task's recovery needs no approval. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -25879,7 +25949,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Update a task\u2019s title and brief in backlog, or move it between backlog and todo. Moving to todo checks readiness. Set the task\u2019s own deliverables in backlog or todo. A subtask\u2019s title, brief, deliverables, and position can change in backlog or while the subtask is still in todo and its task is open. Each change to the task's title, brief or own deliverables, or to a subtask, records a new brief version that no earlier verdict covers. Moving to todo also needs an approval of the current brief version (`409 tasks.brief_review_required`), so an edit and a move in one request are refused.",
+        "description": "Update a task\u2019s title and brief in backlog, or move it between backlog and todo. Moving to todo checks readiness. Set the task\u2019s own deliverables in backlog or todo. A subtask\u2019s title, brief, deliverables, and position can change in backlog or while the subtask is still in todo and its task is open. Each change to the task's title, brief or own deliverables, or to a subtask, records a new brief version that no earlier verdict covers. Moving to todo also needs an approval of the current brief version (`409 tasks.brief_review_required`), so an edit and a move in one request are refused. `blocked_by` changes in `backlog` and `todo` only (`409 tasks.blocked_by_locked` otherwise). A `todo` task whose start waits for its blockers (`start_waiting.code` `tasks.blocked`, also while flagged `blocker_ended`) still takes an update that changes only `blocked_by`; every other change of a reserved task stays refused with `409 tasks.provisioning`. Orbit looks at the start again at once: a resolved `blocker_ended` flag clears and the start goes ahead when every blocker completed.",
         "requestBody": {
           "required": true,
           "content": {
@@ -25934,6 +26004,16 @@
                       "interactive"
                     ],
                     "description": "Changes a backlog task execution mode (`409 tasks.not_in_backlog` after backlog). An interactive task cannot have subtasks."
+                  },
+                  "blocked_by": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "description": "Top-level tasks, from any Project, that must complete before this task starts. Only a top-level task takes it, in `backlog` or `todo`; a list that names the task itself, a subtask, an unknown task, an ID twice, or a task that already waits for this one (directly or through other tasks) is refused with `422 validation_failed`. The list replaces the previous one; an empty list clears it. Changing it never changes the brief or its review."
                   }
                 },
                 "additionalProperties": false,
@@ -31349,7 +31429,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.agent_remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
             "description": "Public input parameters for the Operation with internal fields removed and secret patterns in string values redacted to `[REDACTED]`. `operation:show` returns a compact view keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes; `202 Accepted` responses return the full public input. An object for most kinds; a `node.action` may carry any JSON value."
@@ -36902,6 +36982,13 @@
               }
             ]
           },
+          "blocked_by": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BlockedByEntry"
+            },
+            "description": "The top-level tasks this task waits for before it starts, in the order given, each with its current status. A blocker is done only when it is `completed`, which needs a confirmed merge. A `todo` task with a blocker that is not done waits (`start_waiting.code` `tasks.blocked`). Present on top-level tasks only."
+          },
           "started_at": {
             "type": [
               "string",
@@ -37484,8 +37571,10 @@
               "cleanup_failed",
               "pull_request_merged",
               "node_offline",
-              "unsaved_work"
-            ]
+              "unsaved_work",
+              "blocker_ended"
+            ],
+            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted with its Project; the task keeps waiting until the blocker is removed from `blocked_by`."
           },
           "message": {
             "type": [
@@ -37827,14 +37916,16 @@
           "since",
           "position"
         ],
-        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default is at its `task_slots` ceiling of awake task Instances, offline, missing a ready replica, or out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Gateway startup, draining without head-of-line blocking across Projects. `instance.vm_limit_reached`: the task's macOS runner node has no free VM slot (`max_concurrent_vms`) or starts queued ahead, or the host refused the VM at its own limit; the start waits in the node's first-in, first-out queue and the next release of a slot (a task that ends, fails or is cancelled) or a higher cap starts it, never a timer.",
+        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default is at its `task_slots` ceiling of awake task Instances, offline, missing a ready replica, or out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Gateway startup, draining without head-of-line blocking across Projects. `instance.vm_limit_reached`: the task's macOS runner node has no free VM slot (`max_concurrent_vms`) or starts queued ahead, or the host refused the VM at its own limit; the start waits in the node's first-in, first-out queue and the next release of a slot (a task that ends, fails or is cancelled) or a higher cap starts it, never a timer. `tasks.blocked`: a task in `blocked_by` has not completed; the start holds no Instance, host, VM slot or queue place (`position` is null) and `blocker_ids` names the tasks it waits for. The end of a blocker, a change of `blocked_by` or the Gateway's start look at it again; the task starts through the normal start path once every blocker completed. A blocker that ended `cancelled` or `failed`, or that was deleted with its Project, keeps it waiting and flags it `blocker_ended`. `tasks.base_behind_blockers`: the task's copy started from a commit that does not contain the merge commit of a blocker in the same Project; the copy was removed and the start waits for a newer seed of the default, resuming whenever copy admission may have reopened.",
         "properties": {
           "code": {
             "type": "string",
             "enum": [
               "instance.default_seed_in_flight",
               "instance.task_capacity_reached",
-              "instance.vm_limit_reached"
+              "instance.vm_limit_reached",
+              "tasks.blocked",
+              "tasks.base_behind_blockers"
             ]
           },
           "message": {
@@ -37850,7 +37941,17 @@
               "null"
             ],
             "minimum": 1,
-            "description": "The start's 1-based place in its macOS node's queue (`instance.vm_limit_reached`) or the Linux capacity FIFO queue (`instance.task_capacity_reached`); null for a wait on the default's seed."
+            "description": "The start's 1-based place in its macOS node's queue (`instance.vm_limit_reached`) or the Linux capacity FIFO queue (`instance.task_capacity_reached`); null for a wait on the default's seed or on blockers."
+          },
+          "blocker_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer"
+            },
+            "description": "With `tasks.blocked`: the IDs of the blockers that have not completed. Null for every other wait."
           }
         }
       },
@@ -40153,6 +40254,47 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "BlockedByEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "status"
+        ],
+        "description": "A task this task waits for, with its current status. `project_id` and `status` are null when the blocker was deleted with its Project: the dependency is unresolved, and the task waits until it is removed.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "project_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "backlog",
+                  "todo",
+                  "running",
+                  "reviewing",
+                  "waiting_for_review",
+                  "completed",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       }

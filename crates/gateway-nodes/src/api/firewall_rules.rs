@@ -202,7 +202,7 @@ async fn create(
     let op = super::transaction(async || {
         not_busy(&node).await?;
         if rule.action == "deny"
-            && let Some(p) = firewall::guard(&fdb::protected(&n, state.firewall_ports).await?, &rule.port)
+            && let Some(p) = firewall::guard(&fdb::protected(&state, &n).await?, &rule.port)
         {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -356,7 +356,7 @@ async fn list(
         let rules = firewall::ordered(fdb::list(Some(&n.name)).await?);
         entry["rules"] = json!(rules);
         if managed {
-            entry["managed"] = json!(fdb::protected(&n, state.firewall_ports).await?);
+            entry["managed"] = json!(fdb::protected(&state, &n).await?);
         }
         out.push(entry);
     }

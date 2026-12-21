@@ -1,4 +1,4 @@
-//! The screen protocol: a Mac's desktop as H.264 video plus input and clipboard messages.
+//! The screen protocol: a Mac's desktop as H.264 or HEVC video plus input and clipboard messages.
 //!
 //! Three parties speak it. `Factory Portal.app` captures and encodes the
 //! desktop and injects input. `conn-server` relays between that helper and its clients on
@@ -14,13 +14,15 @@
 //!   is exactly the WebSocket binary message, so the server relays video without copying it.
 //!
 //! Tags ([`ScreenTag`]): `0x00` UTF-8 JSON ([`ScreenServerMessage`] or [`ScreenClientMessage`]),
-//! `0x01` an `avcC` decoder configuration record, `0x02` an H.264 IDR access unit, `0x03` an
-//! H.264 delta access unit. Access units hold NAL units with 4-byte big-endian length prefixes
-//! (AVCC), as the `avcC` record's `lengthSizeMinusOne = 3` says.
+//! `0x01` a decoder configuration record (ISO/IEC 14496-15 `avcC` when `config.codec` is absent
+//! or `"h264"`, `hvcC` when `config.codec` is `"hevc"`), `0x02` a keyframe access unit (H.264
+//! IDR or HEVC IRAP: BLA/IDR/CRA), `0x03` a delta access unit. Access units hold NAL units with
+//! 4-byte big-endian length prefixes (AVCC/HVCC), matching `lengthSizeMinusOne = 3`.
 //!
-//! A configuration change bumps the `epoch`. The helper then sends `config`, the new `avcC`
-//! and an IDR, in that order. Input carries the epoch its coordinates were computed in; the
-//! helper drops input from another epoch and releases every held key and button.
+//! A configuration change bumps the `epoch`. The helper then sends `config`, the new decoder
+//! configuration record (`avcC` or `hvcC`) and a keyframe, in that order. Input carries the epoch
+//! its coordinates were computed in; the helper drops input from another epoch and releases every
+//! held key and button.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,11 +41,12 @@ pub const MAX_SCREEN_CLIPBOARD_BYTES: usize = 1024 * 1024;
 pub enum ScreenTag {
     /// A UTF-8 JSON control message.
     Json = 0x00,
-    /// An `avcC` decoder configuration record (ISO/IEC 14496-15).
+    /// A decoder configuration record (ISO/IEC 14496-15): `avcC` for H.264, `hvcC` for HEVC,
+    /// as identified by the preceding `config.codec` (absent means H.264).
     AvcConfig = 0x01,
-    /// An H.264 IDR access unit, AVCC framed.
+    /// A keyframe access unit (H.264 IDR or HEVC IRAP), 4-byte length-prefixed (AVCC/HVCC).
     KeyFrame = 0x02,
-    /// An H.264 non-IDR access unit, AVCC framed.
+    /// A non-keyframe access unit, 4-byte length-prefixed (AVCC/HVCC).
     DeltaFrame = 0x03,
 }
 
@@ -252,6 +255,18 @@ pub enum ScreenDisplayMode {
     Dynamic,
 }
 
+/// Video codec negotiated for the screen stream.
+///
+/// Absent `codecs` in `configure` or absent `codec` in `config` means [`ScreenCodec::H264`],
+/// so older and newer peers stay compatible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenCodec {
+    #[default]
+    H264,
+    Hevc,
+}
+
 /// Helper (and server) to client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -266,7 +281,8 @@ pub enum ScreenServerMessage {
         control_granted: bool,
         display: Option<ScreenDisplayInfo>,
     },
-    /// The stream's geometry for `epoch`; an `avcC` record and an IDR follow.
+    /// The stream's geometry and codec for `epoch`; a decoder configuration record (`avcC` or
+    /// `hvcC`) and a keyframe follow.
     Config {
         epoch: u64,
         display_id: u32,
@@ -279,6 +295,10 @@ pub enum ScreenServerMessage {
         /// [`ScreenDisplayMode::Fixed`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<ScreenDisplayMode>,
+        /// The video codec this epoch uses. Absent from helpers that predate it, which only
+        /// serve [`ScreenCodec::H264`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<ScreenCodec>,
     },
     /// The Mac's clipboard text, in answer to `get_clipboard`.
     Clipboard {
@@ -342,6 +362,10 @@ pub enum ScreenClientMessage {
         logical_width: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logical_height: Option<u32>,
+        /// Codecs the client can decode. Absent keeps the helper's current preference
+        /// (defaulting to [`ScreenCodec::H264`] for older clients).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codecs: Option<Vec<ScreenCodec>>,
     },
     /// Asks for an IDR now, such as after a decoder error or dropped frames.
     RequestKeyframe,
@@ -387,7 +411,7 @@ pub enum ScreenClientMessage {
 impl ScreenClientMessage {
     /// Whether the message acts on the Mac (input, clipboard, or a `configure` that changes
     /// its display), so needs the control lease. A `configure` that only bounds the encoded
-    /// size or rate (`max_width`, `max_height`, `fps`) leaves the desktop alone and does not.
+    /// size, rate, or codecs leaves the desktop alone and does not.
     #[must_use]
     pub const fn needs_control(&self) -> bool {
         match self {
@@ -460,6 +484,7 @@ mod tests {
                 mode: None,
                 logical_width: None,
                 logical_height: None,
+                codecs: None,
             },
             ScreenClientMessage::Configure {
                 max_width: Some(1840),
@@ -468,6 +493,7 @@ mod tests {
                 mode: Some(ScreenDisplayMode::Dynamic),
                 logical_width: Some(920),
                 logical_height: Some(1100),
+                codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
             },
             ScreenClientMessage::RequestKeyframe,
             ScreenClientMessage::Key {
@@ -529,6 +555,7 @@ mod tests {
                 encoded_height: 900,
                 scale: 2.0,
                 mode: None,
+                codec: None,
             },
             ScreenServerMessage::Config {
                 epoch: 3,
@@ -539,6 +566,7 @@ mod tests {
                 encoded_height: 2200,
                 scale: 2.0,
                 mode: Some(ScreenDisplayMode::Dynamic),
+                codec: Some(ScreenCodec::Hevc),
             },
             ScreenServerMessage::Clipboard { text: "c".into() },
             ScreenServerMessage::ClipboardAck,
@@ -576,13 +604,14 @@ mod tests {
                 mode: None,
                 logical_width: None,
                 logical_height: None,
+                codecs: None,
             },
             "a v1 configure still decodes"
         );
         assert_eq!(
             serde_json::to_string(&old).unwrap(),
             r#"{"type":"configure","max_width":2880,"max_height":1800,"fps":null}"#,
-            "unset mode fields stay off the wire, so a v1 helper sees what it always did"
+            "unset mode and codec fields stay off the wire, so a v1 helper sees what it always did"
         );
         let dynamic = serde_json::to_value(ScreenClientMessage::Configure {
             max_width: None,
@@ -591,24 +620,42 @@ mod tests {
             mode: Some(ScreenDisplayMode::Dynamic),
             logical_width: Some(1280),
             logical_height: Some(760),
+            codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
         })
         .unwrap();
         assert_eq!(dynamic["mode"], "dynamic", "modes are snake_case");
         assert_eq!(dynamic["logical_width"], 1280, "the view's width in points");
+        assert_eq!(
+            dynamic["codecs"],
+            serde_json::json!(["hevc", "h264"]),
+            "codecs serialize as snake_case strings"
+        );
 
-        // A helper from before the mode field: its config decodes with no mode.
+        // A helper from before the mode and codec fields: its config decodes with both absent.
         let old_config: ScreenServerMessage = serde_json::from_str(
             r#"{"type":"config","epoch":1,"display_id":1,"logical_width":1440,"logical_height":900,"encoded_width":2880,"encoded_height":1800,"scale":2.0}"#,
         )
         .unwrap();
         assert!(
-            matches!(old_config, ScreenServerMessage::Config { mode: None, .. }),
-            "a v1 config has no mode: {old_config:?}"
+            matches!(
+                old_config,
+                ScreenServerMessage::Config {
+                    mode: None,
+                    codec: None,
+                    ..
+                }
+            ),
+            "a v1 config has no mode or codec: {old_config:?}"
         );
         assert_eq!(
             ScreenDisplayMode::default(),
             ScreenDisplayMode::Fixed,
             "no mode means the fixed display"
+        );
+        assert_eq!(
+            ScreenCodec::default(),
+            ScreenCodec::H264,
+            "no codec means H.264"
         );
     }
 
@@ -727,10 +774,11 @@ mod tests {
             mode: None,
             logical_width: None,
             logical_height: None,
+            codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
         };
         assert!(
             !encoding_only.needs_control(),
-            "bounding the encoded size leaves the desktop alone"
+            "bounding the encoded size and codecs leaves the desktop alone"
         );
         let display_changes = [
             (Some(ScreenDisplayMode::Dynamic), Some(920), Some(1100)),
@@ -746,6 +794,7 @@ mod tests {
                 mode,
                 logical_width,
                 logical_height,
+                codecs: None,
             };
             assert!(
                 configure.needs_control(),

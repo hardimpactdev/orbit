@@ -403,14 +403,15 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
         crate::extensions::settle_background().await;
         let provisions: Vec<String> = db::sql("SELECT id FROM operations WHERE kind = 'tasks.provision'")
             .unwrap().select().await.unwrap().iter().map(|r| r.try_get(0).unwrap()).collect();
-        assert_eq!(provisions.len(), 4, "one automatic start per maintenance task");
+        assert_eq!(provisions.len(), 3, "one automatic start per maintenance task");
         for id in provisions {
             host.wait_operation(id.parse().unwrap(), Duration::from_secs(5)).await.unwrap();
         }
         let (status, list) = call(&s, Method::GET, "/api/v1/tasks", None).await;
         assert_eq!(status, StatusCode::OK, "{list}");
         let groups = list["data"].as_array().unwrap();
-        assert_eq!(groups.len(), 4, "{list}");
+        // One task per ecosystem: Composer, Cargo and JavaScript.
+        assert_eq!(groups.len(), 3, "{list}");
         let mut javascript_sizes = Vec::new();
         for group in groups {
             assert_eq!(group["project"]["id"], project_id);
@@ -434,8 +435,8 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
                 title => panic!("unexpected task group {title}"),
             }
         }
-        javascript_sizes.sort_unstable();
-        assert_eq!(javascript_sizes, [1, 10]);
+        // The 11th JavaScript update waits for the next round.
+        assert_eq!(javascript_sizes, [10]);
 
         let update_round_week = |week: &'static str| async move {
             db::sql("UPDATE factory_maintenance_rounds SET week = date('now', 'weekday 0', ?2) WHERE project_id = ?1")

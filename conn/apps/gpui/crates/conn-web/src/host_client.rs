@@ -1,0 +1,803 @@
+//! [`HostSession`]: Commander's launch of the persistent CEF host (`conn-cef-host`), with no CEF
+//! in this process.
+//!
+//! - **Which host** ([`HostCommand::for_commander`]). The Commander executable's channel decides
+//!   ([`crate::AppChannel::for_exe`]); a bundle whose official markers do not verify stops the
+//!   launch. An official Commander launches only its verified nested `Commander CEF Host.app`
+//!   ([`crate::verify_official_cef_host`]) with the archive digest both bundles pin and the
+//!   `release` channel, and accepts only that host's Developer ID signature with the verified
+//!   code directory hash. A development Commander launches `CONN_CEF_HOST_BIN` (an absolute path
+//!   to an executable), else the nested host beside it, else a sibling `conn-cef-host`, with
+//!   [`crate::PINNED_CEF_ARCHIVE_SHA256`] and the `dev` channel.
+//! - **Socket.** Each session gets a clean private socket directory: a directory where a host
+//!   still answers is refused, never shared (persistent hosts that outlive Commander come later).
+//! - **Start** ([`HostSession::start`]). The host's stdout is read line by line. A
+//!   `DOWNLOADING <0..=100>` line reports [`WebRuntimeState::Downloading`] and, only when the
+//!   percentage rises above every earlier one, restarts the stall deadline, so a host that
+//!   repeats or goes back stalls out. `READY <socket>` is accepted only for exactly this
+//!   session's socket; any other line, or the deadline, fails the launch. Then the host is
+//!   authenticated and its `HELLO` must match exactly ([`HostProxy::connect`]). Its stderr is kept
+//!   as a bounded tail for diagnosis.
+//! - **Failure and shutdown.** Every failure after the spawn kills and reaps the child. A host
+//!   that exits on its own turns the session [`WebRuntimeState::Failed`] (it is never respawned)
+//!   and is reaped when noticed. [`HostSession::shutdown`] is idempotent and serialized: it asks
+//!   the host to shut down from a helper thread, so a sender wedged on the connection cannot hold
+//!   it up, waits for the exit until the grace deadline, then sends `SIGKILL` and reaps. Dropping
+//!   the session shuts it down.
+
+use crate::ipc::{self, PeerRequirement, PeerRole};
+use crate::proxy::HostProxy;
+use crate::{
+    AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_HOST_BIN_NAME, PINNED_CEF_ARCHIVE_SHA256,
+    WebError, WebRuntimeState, verify_official_cef_host,
+};
+use conn_web_proto::Hello;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{BufRead as _, BufReader, Read};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+/// Environment variable naming a development host executable (an absolute path).
+pub const HOST_BIN_ENV: &str = "CONN_CEF_HOST_BIN";
+/// How long the host may go without progress before [`HostSession::start`] gives up.
+pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long [`HostSession::shutdown`] waits for the host to exit before killing it.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// How much of the host's stderr a session keeps.
+pub const STDERR_TAIL_BYTES: usize = 16 * 1024;
+/// The longest stdout line a host may print.
+const MAX_STDOUT_LINE: usize = 4096;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Which host executable to launch and what it must prove.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCommand {
+    exe: PathBuf,
+    hello: Hello,
+    requirement: PeerRequirement,
+    channel: AppChannel,
+}
+
+impl HostCommand {
+    /// The host the Commander executable at `commander_exe` launches (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// [`WebError::Integrity`] when the bundle's official markers or its nested host do not
+    /// verify, [`WebError::InvalidArgument`] for an unusable `CONN_CEF_HOST_BIN`, and
+    /// [`WebError::NotInstalled`] when a development Commander finds no host.
+    pub fn for_commander(commander_exe: &Path) -> Result<Self, WebError> {
+        match AppChannel::for_exe(commander_exe)? {
+            AppChannel::Release => {
+                let host = verify_official_cef_host(commander_exe)?.ok_or_else(|| {
+                    WebError::Integrity("the official Commander has no verified CEF host".into())
+                })?;
+                Ok(Self {
+                    exe: host.host_exe,
+                    hello: Hello::new(host.archive_sha256, AppChannel::Release.hello_channel()),
+                    requirement: PeerRequirement::developer_id_pinned(
+                        PeerRole::CefHost.signing_identifier(),
+                        &host.host_cdhash,
+                    ),
+                    channel: AppChannel::Release,
+                })
+            }
+            AppChannel::Dev => Ok(Self::development(dev_host_exe(commander_exe, |name| {
+                std::env::var_os(name)
+            })?)),
+        }
+    }
+
+    /// A development host at `exe`: the pinned archive digest, the `dev` channel and this
+    /// build's requirement for a CEF host.
+    #[must_use]
+    pub fn development(exe: PathBuf) -> Self {
+        Self {
+            exe,
+            hello: Hello::new(PINNED_CEF_ARCHIVE_SHA256, AppChannel::Dev.hello_channel()),
+            requirement: PeerRequirement::for_role(PeerRole::CefHost),
+            channel: AppChannel::Dev,
+        }
+    }
+
+    /// A host at `exe` that must send exactly `hello` and satisfy `requirement`.
+    #[must_use]
+    pub fn new(
+        exe: PathBuf,
+        hello: Hello,
+        requirement: PeerRequirement,
+        channel: AppChannel,
+    ) -> Self {
+        Self {
+            exe,
+            hello,
+            requirement,
+            channel,
+        }
+    }
+
+    /// The executable.
+    #[must_use]
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+
+    /// The `HELLO` both peers must send.
+    #[must_use]
+    pub fn hello(&self) -> &Hello {
+        &self.hello
+    }
+
+    /// What the host must prove.
+    #[must_use]
+    pub fn requirement(&self) -> &PeerRequirement {
+        &self.requirement
+    }
+
+    /// The channel.
+    #[must_use]
+    pub fn channel(&self) -> AppChannel {
+        self.channel
+    }
+}
+
+/// Whether `path` is a regular file someone may execute (following symlinks).
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+}
+
+/// The development host for `commander_exe`, reading the environment through `env`:
+/// `CONN_CEF_HOST_BIN`, else `../Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host`
+/// beside Commander's executable, else a sibling `conn-cef-host`.
+///
+/// # Errors
+///
+/// [`WebError::InvalidArgument`] when `CONN_CEF_HOST_BIN` is set but is not an absolute path to an
+/// executable file (there is no fallback then), [`WebError::NotInstalled`] when nothing is found.
+pub fn dev_host_exe(
+    commander_exe: &Path,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf, WebError> {
+    if let Some(value) = env(HOST_BIN_ENV).filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.is_absolute() && is_executable_file(&path) {
+            return Ok(path);
+        }
+        return Err(WebError::InvalidArgument(format!(
+            "{HOST_BIN_ENV} must be an absolute path to an executable ({})",
+            path.display()
+        )));
+    }
+    let dir = commander_exe.parent().ok_or(WebError::NotInstalled)?;
+    let nested = dir
+        .join("../Helpers")
+        .join(OFFICIAL_CEF_HOST_APP_NAME)
+        .join("Contents/MacOS")
+        .join(OFFICIAL_HOST_BIN_NAME);
+    let sibling = dir.join(OFFICIAL_HOST_BIN_NAME);
+    [nested, sibling]
+        .into_iter()
+        .find(|path| is_executable_file(path))
+        .ok_or(WebError::NotInstalled)
+}
+
+/// How a session launches its host.
+#[derive(Clone, Debug)]
+pub struct HostOptions {
+    /// The session's private socket directory.
+    pub socket_dir: PathBuf,
+    /// The host's Chromium profile directory.
+    pub profile_dir: PathBuf,
+    /// Install the pinned CEF runtime first when it is missing (`--install-if-missing`).
+    pub install_if_missing: bool,
+    /// More arguments for the host, after the launcher's own.
+    pub extra_args: Vec<OsString>,
+    /// How long the host may go without rising progress or `READY`.
+    pub stall_timeout: Duration,
+    /// How long [`HostSession::shutdown`] waits before `SIGKILL`.
+    pub shutdown_grace: Duration,
+}
+
+impl HostOptions {
+    /// Options for a host on `socket_dir` and `profile_dir` that installs a missing runtime, with
+    /// the default timeouts.
+    #[must_use]
+    pub fn new(socket_dir: PathBuf, profile_dir: PathBuf) -> Self {
+        Self {
+            socket_dir,
+            profile_dir,
+            install_if_missing: true,
+            extra_args: Vec::new(),
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+        }
+    }
+}
+
+/// A launch that failed. The child, if one was spawned, is already killed and reaped.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct LaunchError {
+    error: WebError,
+    pid: Option<u32>,
+    stderr: String,
+}
+
+impl LaunchError {
+    fn before_spawn(error: WebError) -> Self {
+        Self {
+            error,
+            pid: None,
+            stderr: String::new(),
+        }
+    }
+
+    /// Why.
+    #[must_use]
+    pub fn error(&self) -> &WebError {
+        &self.error
+    }
+
+    /// The reaped child's pid, when one was spawned.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// The end of the child's stderr.
+    #[must_use]
+    pub fn stderr_tail(&self) -> &str {
+        &self.stderr
+    }
+
+    /// The error itself.
+    #[must_use]
+    pub fn into_error(self) -> WebError {
+        self.error
+    }
+}
+
+/// A bounded tail of a stream.
+#[derive(Debug, Default)]
+struct Tail(VecDeque<u8>);
+
+impl Tail {
+    fn push(&mut self, bytes: &[u8]) {
+        self.0.extend(bytes);
+        let excess = self.0.len().saturating_sub(STDERR_TAIL_BYTES);
+        self.0.drain(..excess);
+    }
+
+    fn text(&self) -> String {
+        let (a, b) = self.0.as_slices();
+        let mut bytes = a.to_vec();
+        bytes.extend_from_slice(b);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn keep_tail(mut stderr: ChildStderr, tail: Arc<Mutex<Tail>>) {
+    let _ = std::thread::Builder::new()
+        .name("conn-cef-host-stderr".into())
+        .spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                lock(&tail).push(&chunk[..n]);
+            }
+        });
+}
+
+/// One line of the host's stdout.
+#[derive(Debug, PartialEq, Eq)]
+enum StdoutLine {
+    Downloading(u8),
+    Ready(PathBuf),
+}
+
+/// Parses one stdout line (without its newline): exactly `DOWNLOADING <0..=100>` in canonical
+/// decimal, or `READY <path>`.
+fn parse_stdout_line(line: &str) -> Option<StdoutLine> {
+    if let Some(pct) = line.strip_prefix("DOWNLOADING ") {
+        let value: u8 = pct.parse().ok()?;
+        return (value <= 100 && value.to_string() == pct)
+            .then_some(StdoutLine::Downloading(value));
+    }
+    let path = line.strip_prefix("READY ")?;
+    (!path.is_empty()).then(|| StdoutLine::Ready(PathBuf::from(path)))
+}
+
+/// What the stdout reader saw.
+enum Out {
+    Line(String),
+    Malformed,
+    Eof,
+}
+
+fn read_stdout(stdout: ChildStdout, lines: mpsc::Sender<Out>) {
+    let _ = std::thread::Builder::new()
+        .name("conn-cef-host-stdout".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut report = true;
+            loop {
+                let mut line = Vec::new();
+                let read = reader
+                    .by_ref()
+                    .take(MAX_STDOUT_LINE as u64 + 1)
+                    .read_until(b'\n', &mut line);
+                let message = match read {
+                    Ok(0) | Err(_) => Out::Eof,
+                    Ok(_) if line.last() != Some(&b'\n') && line.len() > MAX_STDOUT_LINE => {
+                        Out::Malformed
+                    }
+                    Ok(_) => {
+                        if line.last() == Some(&b'\n') {
+                            line.pop();
+                        }
+                        match String::from_utf8(line) {
+                            Ok(text) => Out::Line(text),
+                            Err(_) => Out::Malformed,
+                        }
+                    }
+                };
+                let eof = matches!(message, Out::Eof);
+                // After READY nobody listens; keep draining so the host never blocks on stdout.
+                if report && lines.send(message).is_err() {
+                    report = false;
+                }
+                if eof {
+                    break;
+                }
+            }
+        });
+}
+
+/// Makes `dir` this user's private directory and refuses one where a host still answers.
+fn prepare_socket_dir(dir: &Path) -> Result<(), WebError> {
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != ipc::own_euid() {
+        return Err(WebError::InvalidArgument(format!(
+            "{} is not a directory of this user",
+            dir.display()
+        )));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let socket = dir.join(ipc::SOCKET_FILE);
+    if std::fs::symlink_metadata(&socket).is_ok() {
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            return Err(WebError::Runtime(format!(
+                "a CEF host already serves {}",
+                dir.display()
+            )));
+        }
+        // A stale socket of a host that is gone.
+        std::fs::remove_file(&socket)?;
+    }
+    Ok(())
+}
+
+/// The child and what became of it.
+#[derive(Debug)]
+struct Life {
+    child: Option<Child>,
+    state: WebRuntimeState,
+    exit: Option<ExitStatus>,
+    shut_down: bool,
+}
+
+/// A running `conn-cef-host` this process launched, and the authenticated connection to it.
+pub struct HostSession {
+    proxy: HostProxy,
+    socket_dir: PathBuf,
+    pid: u32,
+    life: Mutex<Life>,
+    stderr: Arc<Mutex<Tail>>,
+    shutdown_grace: Duration,
+}
+
+impl std::fmt::Debug for HostSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSession")
+            .field("pid", &self.pid)
+            .field("socket_dir", &self.socket_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Kills and reaps `child`.
+fn reap(child: &mut Child) -> Option<ExitStatus> {
+    if let Ok(Some(status)) = child.try_wait() {
+        return Some(status);
+    }
+    let _ = child.kill();
+    child.wait().ok()
+}
+
+impl HostSession {
+    /// Launches the host and connects to it (see the module docs). Blocking: run it off the UI
+    /// thread.
+    ///
+    /// # Errors
+    ///
+    /// A [`LaunchError`]; any child is killed and reaped first.
+    pub fn start(command: &HostCommand, options: &HostOptions) -> Result<Self, LaunchError> {
+        Self::start_with_progress(command, options, &mut |_| {})
+    }
+
+    /// [`HostSession::start`], reporting each state it passes through: rising
+    /// [`WebRuntimeState::Downloading`] values, then [`WebRuntimeState::Starting`] once the host
+    /// is ready and [`WebRuntimeState::Running`] once it is authenticated.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostSession::start`].
+    pub fn start_with_progress(
+        command: &HostCommand,
+        options: &HostOptions,
+        progress: &mut dyn FnMut(WebRuntimeState),
+    ) -> Result<Self, LaunchError> {
+        prepare_socket_dir(&options.socket_dir).map_err(LaunchError::before_spawn)?;
+        let socket = options.socket_dir.join(ipc::SOCKET_FILE);
+        let mut cmd = Command::new(&command.exe);
+        cmd.arg("--backend")
+            .arg("cef")
+            .arg("--cef-archive-sha256")
+            .arg(&command.hello.cef_archive_sha256)
+            .arg("--channel")
+            .arg(&command.hello.channel)
+            .arg("--socket-dir")
+            .arg(&options.socket_dir)
+            .arg("--profile-dir")
+            .arg(&options.profile_dir);
+        if options.install_if_missing {
+            cmd.arg("--install-if-missing");
+        }
+        cmd.args(&options.extra_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| LaunchError::before_spawn(WebError::Io(err)))?;
+        let pid = child.id();
+        let stderr = Arc::new(Mutex::new(Tail::default()));
+        if let Some(pipe) = child.stderr.take() {
+            keep_tail(pipe, Arc::clone(&stderr));
+        }
+        let fail = |child: &mut Child, error: WebError| {
+            reap(child);
+            LaunchError {
+                error,
+                pid: Some(pid),
+                stderr: lock(&stderr).text(),
+            }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return Err(fail(&mut child, WebError::Runtime("no stdout".into())));
+        };
+        let (tx, lines) = mpsc::channel();
+        read_stdout(stdout, tx);
+
+        let mut deadline = Instant::now() + options.stall_timeout;
+        let mut high: Option<u8> = None;
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let line = match lines.recv_timeout(wait) {
+                Ok(Out::Line(line)) => line,
+                Ok(Out::Malformed) => {
+                    return Err(fail(
+                        &mut child,
+                        WebError::Runtime("the CEF host printed a malformed line".into()),
+                    ));
+                }
+                Ok(Out::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                    let status = reap(&mut child);
+                    return Err(LaunchError {
+                        error: WebError::Runtime(format!(
+                            "the CEF host exited before READY ({})",
+                            status.map_or_else(|| "unknown status".into(), |s| s.to_string())
+                        )),
+                        pid: Some(pid),
+                        stderr: lock(&stderr).text(),
+                    });
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(fail(
+                        &mut child,
+                        WebError::Runtime(format!(
+                            "the CEF host made no progress in {:?}",
+                            options.stall_timeout
+                        )),
+                    ));
+                }
+            };
+            match parse_stdout_line(&line) {
+                Some(StdoutLine::Downloading(pct)) => {
+                    // Only progress moves the deadline: a repeated or lower value never does.
+                    if high.is_none_or(|high| pct > high) {
+                        high = Some(pct);
+                        deadline = Instant::now() + options.stall_timeout;
+                        progress(WebRuntimeState::Downloading {
+                            progress_percent: pct,
+                        });
+                    }
+                }
+                Some(StdoutLine::Ready(path)) if path == socket => break,
+                Some(StdoutLine::Ready(_)) => {
+                    return Err(fail(
+                        &mut child,
+                        WebError::Runtime("the CEF host is ready on another socket".into()),
+                    ));
+                }
+                None => {
+                    return Err(fail(
+                        &mut child,
+                        WebError::Runtime(format!(
+                            "the CEF host printed an unexpected line ({} bytes)",
+                            line.len()
+                        )),
+                    ));
+                }
+            }
+        }
+        progress(WebRuntimeState::Starting);
+        let proxy =
+            match HostProxy::connect(&options.socket_dir, &command.requirement, &command.hello) {
+                Ok(proxy) => proxy,
+                Err(err) => {
+                    return Err(fail(
+                        &mut child,
+                        WebError::Runtime(format!("the CEF host failed its handshake: {err}")),
+                    ));
+                }
+            };
+        progress(WebRuntimeState::Running);
+        Ok(Self {
+            proxy,
+            socket_dir: options.socket_dir.clone(),
+            pid,
+            life: Mutex::new(Life {
+                child: Some(child),
+                state: WebRuntimeState::Running,
+                exit: None,
+                shut_down: false,
+            }),
+            stderr,
+            shutdown_grace: options.shutdown_grace,
+        })
+    }
+
+    /// The authenticated connection to the host.
+    #[must_use]
+    pub fn proxy(&self) -> &HostProxy {
+        &self.proxy
+    }
+
+    /// The host's process id.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The session's socket directory.
+    #[must_use]
+    pub fn socket_dir(&self) -> &Path {
+        &self.socket_dir
+    }
+
+    /// The end of the host's stderr.
+    #[must_use]
+    pub fn stderr_tail(&self) -> String {
+        lock(&self.stderr).text()
+    }
+
+    /// The session's state: [`WebRuntimeState::Running`] while the host runs, and
+    /// [`WebRuntimeState::Failed`] once it exited on its own (reaped here) or was shut down.
+    #[must_use]
+    pub fn state(&self) -> WebRuntimeState {
+        let mut life = lock(&self.life);
+        if !life.shut_down
+            && let Some(child) = life.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            life.child = None;
+            life.exit = Some(status);
+            life.state =
+                WebRuntimeState::Failed(format!("the CEF host exited unexpectedly ({status})"));
+        }
+        life.state.clone()
+    }
+
+    /// Shuts the host down and reaps it, once; later calls return the same exit status. It asks
+    /// the host with `ShutdownHost` (sent from a helper thread, so a sender wedged on the
+    /// connection cannot block it), waits until the grace deadline, then kills it.
+    pub fn shutdown(&self) -> Option<ExitStatus> {
+        let mut life = lock(&self.life);
+        if life.shut_down {
+            return life.exit;
+        }
+        life.shut_down = true;
+        let deadline = Instant::now() + self.shutdown_grace;
+        if let Some(mut child) = life.child.take() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let proxy = self.proxy.clone();
+                let (sent_tx, sent) = mpsc::channel();
+                let asked = std::thread::Builder::new()
+                    .name("conn-cef-host-shutdown".into())
+                    .spawn(move || {
+                        let _ = sent_tx.send(proxy.shutdown_host().is_ok());
+                    });
+                if asked.is_ok() {
+                    let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+            }
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) | Err(_) => break reap(&mut child),
+                }
+            };
+            life.exit = status;
+        }
+        life.state = WebRuntimeState::Failed("the CEF host session was shut down".into());
+        life.exit
+    }
+}
+
+impl Drop for HostSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdout_lines_are_exact() {
+        assert_eq!(
+            parse_stdout_line("DOWNLOADING 0"),
+            Some(StdoutLine::Downloading(0))
+        );
+        assert_eq!(
+            parse_stdout_line("DOWNLOADING 100"),
+            Some(StdoutLine::Downloading(100))
+        );
+        for bad in [
+            "DOWNLOADING 101",
+            "DOWNLOADING -1",
+            "DOWNLOADING +5",
+            "DOWNLOADING 05",
+            "DOWNLOADING 5 ",
+            "DOWNLOADING",
+            "DOWNLOADING ",
+            "downloading 5",
+            "READY",
+            "READY ",
+            "",
+            "hello",
+        ] {
+            assert_eq!(parse_stdout_line(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_stdout_line("READY /tmp/x/host.sock"),
+            Some(StdoutLine::Ready(PathBuf::from("/tmp/x/host.sock")))
+        );
+    }
+
+    #[test]
+    fn the_stderr_tail_is_bounded() {
+        let mut tail = Tail::default();
+        tail.push(&vec![b'a'; STDERR_TAIL_BYTES]);
+        tail.push(b"end");
+        let text = tail.text();
+        assert_eq!(text.len(), STDERR_TAIL_BYTES);
+        assert!(text.ends_with("aend"));
+    }
+
+    fn executable(path: &Path) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(path, b"#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[test]
+    fn a_development_host_is_found_by_env_nested_then_sibling() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let macos = tmp.path().join("ConnDev.app/Contents/MacOS");
+        let commander = macos.join("conn-app");
+        executable(&commander);
+        let none = |_: &str| None;
+        assert!(matches!(
+            dev_host_exe(&commander, none),
+            Err(WebError::NotInstalled)
+        ));
+        let sibling = macos.join(OFFICIAL_HOST_BIN_NAME);
+        executable(&sibling);
+        assert_eq!(dev_host_exe(&commander, none).expect("sibling"), sibling);
+        let nested = tmp
+            .path()
+            .join("ConnDev.app/Contents/Helpers")
+            .join(OFFICIAL_CEF_HOST_APP_NAME)
+            .join("Contents/MacOS")
+            .join(OFFICIAL_HOST_BIN_NAME);
+        executable(&nested);
+        assert_eq!(
+            dev_host_exe(&commander, none)
+                .expect("nested")
+                .canonicalize()
+                .expect("canonical"),
+            nested.canonicalize().expect("canonical"),
+            "the nested host wins over the sibling"
+        );
+        let custom = tmp.path().join("custom-host");
+        executable(&custom);
+        let env = |name: &str| (name == HOST_BIN_ENV).then(|| custom.clone().into_os_string());
+        assert_eq!(dev_host_exe(&commander, env).expect("env"), custom);
+        // An unusable override fails closed, with no fallback.
+        for bad in ["relative/host", "/nonexistent/conn-cef-host"] {
+            let env = |name: &str| (name == HOST_BIN_ENV).then(|| OsString::from(bad));
+            assert!(
+                matches!(
+                    dev_host_exe(&commander, env),
+                    Err(WebError::InvalidArgument(_))
+                ),
+                "{bad}"
+            );
+        }
+        let plain = tmp.path().join("not-executable");
+        std::fs::write(&plain, b"x").expect("write");
+        let env = |name: &str| (name == HOST_BIN_ENV).then(|| plain.clone().into_os_string());
+        assert!(dev_host_exe(&commander, env).is_err());
+    }
+
+    #[test]
+    fn a_development_command_carries_the_pinned_identity() {
+        let command = HostCommand::development(PathBuf::from("/x/conn-cef-host"));
+        assert_eq!(
+            command.hello(),
+            &Hello::new(PINNED_CEF_ARCHIVE_SHA256, "dev")
+        );
+        assert_eq!(
+            command.requirement(),
+            &PeerRequirement::for_role(PeerRole::CefHost)
+        );
+        assert_eq!(command.channel(), AppChannel::Dev);
+    }
+
+    #[test]
+    fn a_live_socket_is_refused_and_a_stale_one_cleared() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("ns");
+        prepare_socket_dir(&dir).expect("fresh");
+        let mode = std::fs::metadata(&dir).expect("meta").mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let socket = dir.join(ipc::SOCKET_FILE);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        assert!(matches!(
+            prepare_socket_dir(&dir),
+            Err(WebError::Runtime(_))
+        ));
+        drop(listener);
+        assert!(socket.exists(), "a stale socket file stays behind");
+        prepare_socket_dir(&dir).expect("stale");
+        assert!(!socket.exists(), "and is cleared");
+    }
+}

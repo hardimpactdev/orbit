@@ -178,6 +178,71 @@ pub fn parse_avcc_record(avcc: &[u8]) -> Option<AvccConfig> {
     })
 }
 
+/// Parsed VPS/SPS/PPS parameter sets and NAL length size from an `HEVCDecoderConfigurationRecord`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HvccConfig {
+    /// Length in bytes of each NAL unit length prefix (1, 2, or 4; normally 4).
+    pub nal_length_size: u8,
+    pub vps: Vec<Vec<u8>>,
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+}
+
+/// Parses an ISO/IEC 14496-15 `HEVCDecoderConfigurationRecord` (`hvcC`) into VPS/SPS/PPS NAL
+/// units and NAL length prefix size.
+#[must_use]
+pub fn parse_hvcc_record(hvcc: &[u8]) -> Option<HvccConfig> {
+    if hvcc.len() < 23 || hvcc[0] != 1 {
+        return None;
+    }
+    let nal_length_size = (hvcc[21] & 0x03) + 1;
+    // ISO/IEC 14496-15 forbids 3-byte NAL length prefixes for HEVC.
+    if nal_length_size == 3 {
+        return None;
+    }
+    let num_arrays = usize::from(hvcc[22]);
+    let mut offset = 23usize;
+
+    let mut vps = Vec::new();
+    let mut sps = Vec::new();
+    let mut pps = Vec::new();
+
+    for _ in 0..num_arrays {
+        let header = hvcc.get(offset..offset.checked_add(3)?)?;
+        let nal_unit_type = header[0] & 0x3f;
+        let num_nalus = usize::from(u16::from_be_bytes([header[1], header[2]]));
+        offset += 3;
+
+        for _ in 0..num_nalus {
+            let len_bytes = hvcc.get(offset..offset.checked_add(2)?)?;
+            let nal_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+            offset += 2;
+            let nal_end = offset.checked_add(nal_len)?;
+            let nal = hvcc.get(offset..nal_end)?;
+            offset = nal_end;
+            if nal.is_empty() {
+                continue;
+            }
+            match nal_unit_type {
+                32 => vps.push(nal.to_vec()),
+                33 => sps.push(nal.to_vec()),
+                34 => pps.push(nal.to_vec()),
+                _ => {}
+            }
+        }
+    }
+
+    if vps.is_empty() || sps.is_empty() || pps.is_empty() {
+        return None;
+    }
+    Some(HvccConfig {
+        nal_length_size,
+        vps,
+        sps,
+        pps,
+    })
+}
+
 /// Normalizes an AVCC access unit with 1/2/3/4-byte NAL length prefixes into 4-byte big-endian
 /// length-prefixed AVCC bytes (when `nal_length_size == 4`, returns a clone directly).
 #[must_use]
@@ -443,6 +508,39 @@ mod tests {
         assert_eq!(cfg.nal_length_size, 4, "must parse 4-byte NAL length size");
         assert_eq!(cfg.sps, vec![vec![0x67, 0x64, 0x00]], "must extract SPS");
         assert_eq!(cfg.pps, vec![vec![0x68, 0xee]], "must extract PPS");
+    }
+
+    #[test]
+    fn parses_hvcc_decoder_configuration_record_and_rejects_malformed() {
+        // Real 111-byte hvcC record emitted by macOS VideoToolbox HEVC Main (16x16).
+        let hvcc: [u8; 111] = [
+            0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0,
+            0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0b, 0x03, 0xa0, 0x00, 0x01, 0x00, 0x18,
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x0b, 0xc0, 0x90, 0xa1, 0x00, 0x01, 0x00,
+            0x2a, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x14, 0x20, 0x41, 0xc0, 0x93, 0x0c, 0xe2, 0x02,
+            0xfb, 0x91, 0x64, 0x52, 0xff, 0xcb, 0x9f, 0xc4, 0xfe, 0xa6, 0xe0, 0x20, 0x20, 0xc0,
+            0x10, 0xa2, 0x00, 0x01, 0x00, 0x07, 0x44, 0x01, 0xc0, 0x72, 0xf0, 0x53, 0x24,
+        ];
+        let cfg = parse_hvcc_record(&hvcc).expect("valid hvcC record must parse");
+        assert_eq!(cfg.nal_length_size, 4, "must parse 4-byte NAL length size");
+        assert_eq!(cfg.vps.len(), 1, "must extract 1 VPS");
+        assert_eq!(cfg.sps.len(), 1, "must extract 1 SPS");
+        assert_eq!(cfg.pps.len(), 1, "must extract 1 PPS");
+        assert_eq!((cfg.vps[0][0] >> 1) & 0x3f, 32, "VPS NAL type is 32");
+        assert_eq!((cfg.sps[0][0] >> 1) & 0x3f, 33, "SPS NAL type is 33");
+        assert_eq!((cfg.pps[0][0] >> 1) & 0x3f, 34, "PPS NAL type is 34");
+
+        // Truncated or bad lengthSizeMinusOne (2 => 3 bytes, forbidden in HEVC) must fail.
+        assert!(parse_hvcc_record(&hvcc[..22]).is_none(), "too short");
+        assert!(parse_hvcc_record(&hvcc[..100]).is_none(), "truncated NAL");
+        let mut bad_len = hvcc;
+        bad_len[21] = 0x0a; // lengthSizeMinusOne = 2 -> 3 bytes
+        assert!(
+            parse_hvcc_record(&bad_len).is_none(),
+            "3-byte NAL lengths are forbidden in HEVC"
+        );
     }
 
     #[test]

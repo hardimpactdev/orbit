@@ -538,7 +538,7 @@ pub(crate) async fn start_project_script(
             let ready = matches!(
                 kind,
                 Some(super::script_completion::CompletionShell::PowerShell) | None
-            ) || shell_ready(&mut readiness).await;
+            ) || shell_ready(&mut readiness, conn_terminal::Subscription::next).await;
             if !ready {
                 return None;
             }
@@ -582,7 +582,10 @@ pub(crate) async fn start_project_script(
 }
 
 // RC-file prompts may consume early input. Match T3's line-editor signal or quiet fallback.
-async fn shell_ready(stream: &mut conn_terminal::Subscription) -> bool {
+async fn shell_ready<S>(
+    stream: &mut S,
+    next: impl AsyncFn(&mut S) -> conn_contract::TerminalAttachStreamEvent,
+) -> bool {
     use conn_contract::TerminalAttachStreamEvent as Event;
     const QUIET: std::time::Duration = std::time::Duration::from_secs(3);
     const ON: &str = "\x1b[?2004h";
@@ -593,7 +596,7 @@ async fn shell_ready(stream: &mut conn_terminal::Subscription) -> bool {
     let mut carry = String::new();
     loop {
         tokio::select! {
-            event = stream.next() => {
+            event = next(stream) => {
                 match event {
                     Event::Output(output) => {
                         carry.push_str(&output.data);
@@ -613,4 +616,34 @@ async fn shell_ready(stream: &mut conn_terminal::Subscription) -> bool {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_plain_shell_is_ready_after_three_seconds_since_its_last_output() {
+    use conn_contract::{TerminalAttachStreamEvent, TerminalAttachStreamEventOutput};
+    use tokio::time::{Duration, pause, timeout};
+
+    pause();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let ready = shell_ready(&mut rx, async |stream| stream.recv().await.unwrap());
+    tokio::pin!(ready);
+    let prompt = TerminalAttachStreamEvent::Output(TerminalAttachStreamEventOutput {
+        thread_id: "thread".into(),
+        terminal_id: "shell".into(),
+        sequence: None,
+        r#type: Default::default(),
+        data: "$ ".into(),
+    });
+
+    tx.try_send(prompt.clone()).unwrap();
+    assert!(timeout(Duration::from_secs(2), &mut ready).await.is_err());
+    // A second plain prompt restarts the quiet window, past the original deadline.
+    tx.try_send(prompt).unwrap();
+    assert!(
+        timeout(Duration::from_millis(2999), &mut ready)
+            .await
+            .is_err()
+    );
+    assert!(timeout(Duration::from_millis(2), ready).await.unwrap());
 }

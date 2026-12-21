@@ -1477,6 +1477,7 @@ mod tests {
             detected_mode: Some(PolicyMode::Enforce),
             transport_ports: Some(ports),
             in_sync: Some(true),
+            wireguard_listen_port: None,
         };
         state.firewall = Some(healthy);
         assert!(plan(&desired, Some(&state), None, false).is_empty());

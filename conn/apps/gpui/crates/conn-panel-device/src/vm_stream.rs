@@ -33,10 +33,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use conn_client::Connection;
-use conn_client::device_hub::{normalize_avcc_to_4byte_lengths, parse_avcc_record};
+use conn_client::device_hub::{
+    AvccConfig, HvccConfig, normalize_avcc_to_4byte_lengths, parse_avcc_record, parse_hvcc_record,
+};
 use conn_client::screen::{
     KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent,
-    ScreenClientMessage, ScreenCommandSender, ScreenDisplayMode, ScreenProbeOutcome,
+    ScreenClientMessage, ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenProbeOutcome,
     ScreenServerMessage, ScreenStatusResponse, ScreenTag, ScreenTccStatus, mods,
 };
 use conn_video::{SurfaceFrame, VideoToolboxDecoder};
@@ -58,6 +60,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
 /// Target frame rate Commander requests from the screen helper.
 pub(super) const TARGET_FPS: u32 = 60;
+/// Video codecs Commander advertises in `configure`, in preference order.
+pub(super) const SUPPORTED_CODECS: &[ScreenCodec] = &[ScreenCodec::Hevc, ScreenCodec::H264];
 /// The display widths Dynamic asks for, in points (the helper clamps to the same range).
 pub(super) const DYNAMIC_WIDTH: std::ops::RangeInclusive<u32> = 480..=1920;
 /// The display heights Dynamic asks for, in points.
@@ -117,6 +121,7 @@ pub(super) fn configure_message(
     viewport: Option<(u32, u32)>,
     control: bool,
 ) -> Option<ScreenClientMessage> {
+    let codecs = Some(SUPPORTED_CODECS.to_vec());
     if !control {
         return Some(ScreenClientMessage::Configure {
             max_width: Some(FIT_RETINA_SIZE.0),
@@ -125,6 +130,7 @@ pub(super) fn configure_message(
             mode: None,
             logical_width: None,
             logical_height: None,
+            codecs,
         });
     }
     match mode {
@@ -137,6 +143,7 @@ pub(super) fn configure_message(
                 mode: Some(ScreenDisplayMode::Dynamic),
                 logical_width: Some(width),
                 logical_height: Some(height),
+                codecs,
             })
         }
         VmDisplayMode::Fit => Some(ScreenClientMessage::Configure {
@@ -146,6 +153,7 @@ pub(super) fn configure_message(
             mode: Some(ScreenDisplayMode::Fixed),
             logical_width: None,
             logical_height: None,
+            codecs,
         }),
     }
 }
@@ -313,7 +321,7 @@ impl VmStatus {
     }
 }
 
-/// The stream geometry of the newest `config`.
+/// The stream geometry and codec of the newest `config`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct VmConfig {
     pub(super) epoch: u64,
@@ -323,6 +331,8 @@ pub(super) struct VmConfig {
     pub(super) encoded_height: u32,
     /// The helper's mode for this epoch; `None` from a helper that cannot resize.
     pub(super) mode: Option<ScreenDisplayMode>,
+    /// The video codec for this epoch (`H264` when absent from older helpers).
+    pub(super) codec: ScreenCodec,
 }
 
 impl VmConfig {
@@ -631,7 +641,7 @@ impl Session {
     ) -> conn_client::screen::ScreenCloseReason {
         // A frame left from the previous socket belongs to another epoch numbering.
         let _ = self.surface_slot.take();
-        let (video_tx, mut video_rx) = mpsc::channel::<(ScreenTag, Vec<u8>, u64)>(DECODE_QUEUE);
+        let (video_tx, mut video_rx) = mpsc::channel::<VideoPacket>(DECODE_QUEUE);
         let decoder = DecodeWorker {
             slot: Arc::clone(&self.surface_slot),
             wake: self.frame_wake_tx.clone(),
@@ -683,6 +693,7 @@ impl Session {
                 encoded_width,
                 encoded_height,
                 mode,
+                codec,
                 ..
             } => self.emit(VmEvent::Config(VmConfig {
                 epoch,
@@ -691,6 +702,7 @@ impl Session {
                 encoded_width,
                 encoded_height,
                 mode,
+                codec: codec.unwrap_or_default(),
             })),
             ScreenServerMessage::Clipboard { text } => self.emit(VmEvent::Clipboard(text)),
             ScreenServerMessage::ClipboardAck => self.emit(VmEvent::ClipboardAck),
@@ -702,20 +714,31 @@ impl Session {
     }
 }
 
+/// One video message handed from `relay_events` to [`DecodeWorker`], carrying the epoch and
+/// codec of the `config` it arrived under.
+#[derive(Debug)]
+struct VideoPacket {
+    tag: ScreenTag,
+    payload: Vec<u8>,
+    epoch: u64,
+    codec: ScreenCodec,
+}
+
 /// Relays socket events into the decode queue and control handler until the socket or decoder
 /// ends. While dropping deltas after the decode queue fills, re-requests a keyframe every
-/// `retry_interval` until an IDR arrives, including when the screen goes idle.
+/// `retry_interval` until a keyframe arrives, including when the screen goes idle.
 async fn relay_events(
     events: &mut mpsc::Receiver<ScreenClientEvent>,
-    video_tx: &mpsc::Sender<(ScreenTag, Vec<u8>, u64)>,
+    video_tx: &mpsc::Sender<VideoPacket>,
     retry_interval: Duration,
     mut on_request_keyframe: impl FnMut(),
     mut on_control: impl FnMut(ScreenServerMessage),
 ) -> conn_client::screen::ScreenCloseReason {
     let mut skipping_deltas = false;
     let mut retry_deadline: Option<tokio::time::Instant> = None;
-    // The epoch of the newest `config`: video that follows it on the socket is of it.
+    // The epoch and codec of the newest `config`: video that follows it on the socket is of it.
     let mut epoch = 0;
+    let mut codec = ScreenCodec::H264;
     loop {
         let next = match retry_deadline {
             Some(deadline) => {
@@ -747,11 +770,16 @@ async fn relay_events(
                     skipping_deltas = false;
                     retry_deadline = None;
                 }
-                let item = (tag, payload.to_vec(), epoch);
+                let item = VideoPacket {
+                    tag,
+                    payload: payload.to_vec(),
+                    epoch,
+                    codec,
+                };
                 let sent = if tag == ScreenTag::DeltaFrame {
                     match video_tx.try_send(item) {
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            // The decoder fell behind: drop deltas until the next IDR.
+                            // The decoder fell behind: drop deltas until the next keyframe.
                             skipping_deltas = true;
                             retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
                             on_request_keyframe();
@@ -760,7 +788,8 @@ async fn relay_events(
                         other => other.is_ok(),
                     }
                 } else {
-                    // An avcC or IDR is never dropped: the stream cannot recover without it.
+                    // A decoder config record or keyframe is never dropped: the stream cannot
+                    // recover without it.
                     video_tx.send(item).await.is_ok()
                 };
                 if !sent {
@@ -771,10 +800,54 @@ async fn relay_events(
                 }
             }
             ScreenClientEvent::Control(message) => {
-                if let ScreenServerMessage::Config { epoch: next, .. } = &message {
+                if let ScreenServerMessage::Config {
+                    epoch: next,
+                    codec: next_codec,
+                    ..
+                } = &message
+                {
                     epoch = *next;
+                    codec = next_codec.unwrap_or_default();
                 }
                 on_control(message);
+            }
+        }
+    }
+}
+
+/// Parsed decoder configuration record (`avcC` or `hvcC`).
+enum DecoderConfig {
+    H264(AvccConfig),
+    Hevc(HvccConfig),
+}
+
+impl DecoderConfig {
+    fn parse(codec: ScreenCodec, payload: &[u8]) -> Option<Self> {
+        match codec {
+            ScreenCodec::H264 => parse_avcc_record(payload).map(Self::H264),
+            ScreenCodec::Hevc => parse_hvcc_record(payload).map(Self::Hevc),
+        }
+    }
+
+    const fn codec(&self) -> ScreenCodec {
+        match self {
+            Self::H264(_) => ScreenCodec::H264,
+            Self::Hevc(_) => ScreenCodec::Hevc,
+        }
+    }
+
+    const fn nal_length_size(&self) -> u8 {
+        match self {
+            Self::H264(cfg) => cfg.nal_length_size,
+            Self::Hevc(cfg) => cfg.nal_length_size,
+        }
+    }
+
+    fn build_decoder(&self) -> Option<VideoToolboxDecoder> {
+        match self {
+            Self::H264(cfg) => VideoToolboxDecoder::new_surface(&cfg.sps, &cfg.pps).ok(),
+            Self::Hevc(cfg) => {
+                VideoToolboxDecoder::new_hevc_surface(&cfg.vps, &cfg.sps, &cfg.pps).ok()
             }
         }
     }
@@ -791,9 +864,9 @@ struct DecodeWorker {
 }
 
 impl DecodeWorker {
-    fn run(self, video: &mut mpsc::Receiver<(ScreenTag, Vec<u8>, u64)>) {
+    fn run(self, video: &mut mpsc::Receiver<VideoPacket>) {
         let mut decoder: Option<VideoToolboxDecoder> = None;
-        let mut config: Option<conn_client::device_hub::AvccConfig> = None;
+        let mut config: Option<DecoderConfig> = None;
         let mut awaiting_keyframe = true;
         let mut last_request: Option<Instant> = None;
         let request_keyframe = |last: &mut Option<Instant>| {
@@ -802,23 +875,26 @@ impl DecodeWorker {
                 let _ = self.commands.send(ScreenClientMessage::RequestKeyframe);
             }
         };
-        let mut record: Vec<u8> = Vec::new();
-        while let Some((tag, payload, epoch)) = video.blocking_recv() {
+        let mut last_record: Option<(ScreenCodec, Vec<u8>)> = None;
+        while let Some(packet) = video.blocking_recv() {
             if self.cancel.load(Ordering::Acquire) {
                 return;
             }
-            match tag {
+            match packet.tag {
                 ScreenTag::AvcConfig => {
                     awaiting_keyframe = true;
-                    // Every IDR repeats its avcC: keep the decoder while the record is the same.
-                    if decoder.is_some() && payload == record {
+                    // Every keyframe repeats its avcC/hvcC: keep the decoder while codec and
+                    // bytes are unchanged.
+                    if decoder.is_some()
+                        && last_record
+                            .as_ref()
+                            .is_some_and(|(c, r)| *c == packet.codec && r == &packet.payload)
+                    {
                         continue;
                     }
-                    record.clone_from(&payload);
-                    config = parse_avcc_record(&payload);
-                    decoder = config
-                        .as_ref()
-                        .and_then(|cfg| VideoToolboxDecoder::new_surface(&cfg.sps, &cfg.pps).ok());
+                    last_record = Some((packet.codec, packet.payload.clone()));
+                    config = DecoderConfig::parse(packet.codec, &packet.payload);
+                    decoder = config.as_ref().and_then(DecoderConfig::build_decoder);
                     if decoder.is_none() {
                         let _ = self.events.try_send(VmEvent::VideoIssue(
                             "The VM's video configuration could not be decoded; waiting for the next one."
@@ -827,28 +903,34 @@ impl DecodeWorker {
                     }
                 }
                 ScreenTag::KeyFrame | ScreenTag::DeltaFrame => {
-                    let is_key = tag == ScreenTag::KeyFrame;
+                    let is_key = packet.tag == ScreenTag::KeyFrame;
                     if awaiting_keyframe && !is_key {
                         request_keyframe(&mut last_request);
                         continue;
                     }
                     if decoder.is_none()
-                        && let Some(cfg) = config.as_ref()
+                        && let Some(cfg) = config.as_ref().filter(|c| c.codec() == packet.codec)
                     {
-                        decoder = VideoToolboxDecoder::new_surface(&cfg.sps, &cfg.pps).ok();
+                        decoder = cfg.build_decoder();
                     }
-                    let (Some(dec), Some(cfg)) = (decoder.as_mut(), config.as_ref()) else {
+                    let (Some(dec), Some(cfg)) = (
+                        decoder.as_mut(),
+                        config.as_ref().filter(|c| c.codec() == packet.codec),
+                    ) else {
                         continue;
                     };
                     let Some(sample) =
-                        normalize_avcc_to_4byte_lengths(&payload, cfg.nal_length_size)
+                        normalize_avcc_to_4byte_lengths(&packet.payload, cfg.nal_length_size())
                     else {
                         continue;
                     };
                     match dec.decode_avcc_surface(&sample) {
                         Ok(Some(frame)) => {
                             awaiting_keyframe = false;
-                            self.slot.store(VmFrame { epoch, frame });
+                            self.slot.store(VmFrame {
+                                epoch: packet.epoch,
+                                frame,
+                            });
                             let _ = self.wake.try_send(());
                         }
                         Ok(None) => {
@@ -858,7 +940,7 @@ impl DecodeWorker {
                         }
                         Err(error) => {
                             // Not the end of the stream: drop the session, wait for the next
-                            // IDR and ask for one. After sleep/wake this is
+                            // keyframe and ask for one. After sleep/wake this is
                             // kVTInvalidSessionErr.
                             if !error.is_recoverable() {
                                 let _ = self.events.try_send(VmEvent::VideoIssue(format!(
@@ -1260,8 +1342,9 @@ mod tests {
                 mode: Some(ScreenDisplayMode::Dynamic),
                 logical_width: Some(1280),
                 logical_height: Some(760),
+                codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
             }),
-            "Dynamic asks for the viewport at 2x and 60 fps"
+            "Dynamic asks for the viewport at 2x, 60 fps, and advertises HEVC + H.264"
         );
         assert_eq!(
             configure_message(VmDisplayMode::Dynamic, None, true),
@@ -1277,10 +1360,11 @@ mod tests {
                     fps: Some(60),
                     mode: Some(ScreenDisplayMode::Fixed),
                     logical_width: None,
+                    codecs: Some(ref codecs),
                     ..
-                })
+                }) if codecs == &[ScreenCodec::Hevc, ScreenCodec::H264]
             ),
-            "Fit asks for the fixed display at 2x and 60 fps"
+            "Fit asks for the fixed display at 2x, 60 fps, and advertises HEVC + H.264"
         );
         let encoding_only = Some(ScreenClientMessage::Configure {
             max_width: Some(2880),
@@ -1289,6 +1373,7 @@ mod tests {
             mode: None,
             logical_width: None,
             logical_height: None,
+            codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
         });
         for mode in [VmDisplayMode::Dynamic, VmDisplayMode::Fit] {
             assert_eq!(
@@ -1313,6 +1398,7 @@ mod tests {
             encoded_width: 1840,
             encoded_height: 2200,
             mode: Some(ScreenDisplayMode::Dynamic),
+            codec: ScreenCodec::Hevc,
         };
         assert!(
             !is_stale_frame(1, None),
@@ -1363,6 +1449,7 @@ mod tests {
             encoded_width: 2880,
             encoded_height: 1800,
             mode: Some(ScreenDisplayMode::Fixed),
+            codec: ScreenCodec::H264,
         };
         assert!((config.aspect() - 1.6).abs() < 1e-6, "16:10 desktop");
         let hello = VmHello {
@@ -1670,8 +1757,8 @@ mod tests {
                 })
                 .await
                 .expect("send idr");
-            let (tag, _, _) = video_rx.recv().await.expect("idr forwarded");
-            assert_eq!(tag, ScreenTag::KeyFrame);
+            let packet = video_rx.recv().await.expect("idr forwarded");
+            assert_eq!(packet.tag, ScreenTag::KeyFrame);
 
             let after_idr = requests.load(Ordering::Acquire);
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1689,9 +1776,88 @@ mod tests {
                 })
                 .await
                 .expect("send post-idr delta");
-            let (tag, payload, _) = video_rx.recv().await.expect("delta after idr");
-            assert_eq!(tag, ScreenTag::DeltaFrame);
-            assert_eq!(payload, vec![3]);
+            let packet = video_rx.recv().await.expect("delta after idr");
+            assert_eq!(packet.tag, ScreenTag::DeltaFrame);
+            assert_eq!(packet.payload, vec![3]);
+
+            drop(events_tx);
+            let _ = task.await;
+        });
+    }
+
+    #[test]
+    fn relay_events_tracks_codec_from_config_and_defaults_absent_to_h264() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (events_tx, mut events_rx) = mpsc::channel(8);
+            let (video_tx, mut video_rx) = mpsc::channel(8);
+            let task = tokio::spawn(async move {
+                relay_events(
+                    &mut events_rx,
+                    &video_tx,
+                    Duration::from_secs(1),
+                    || {},
+                    |_| {},
+                )
+                .await
+            });
+
+            // Old helper omits `codec`: video arrives tagged as H.264.
+            events_tx
+                .send(ScreenClientEvent::Control(ScreenServerMessage::Config {
+                    epoch: 1,
+                    display_id: 1,
+                    logical_width: 1440,
+                    logical_height: 900,
+                    encoded_width: 2880,
+                    encoded_height: 1800,
+                    scale: 2.0,
+                    mode: None,
+                    codec: None,
+                }))
+                .await
+                .expect("send h264 config");
+            events_tx
+                .send(ScreenClientEvent::Video {
+                    tag: ScreenTag::AvcConfig,
+                    payload: vec![1, 2].into(),
+                })
+                .await
+                .expect("send avcc");
+
+            // New helper negotiates HEVC: subsequent video carries ScreenCodec::Hevc.
+            events_tx
+                .send(ScreenClientEvent::Control(ScreenServerMessage::Config {
+                    epoch: 2,
+                    display_id: 1,
+                    logical_width: 1440,
+                    logical_height: 900,
+                    encoded_width: 2880,
+                    encoded_height: 1800,
+                    scale: 2.0,
+                    mode: Some(ScreenDisplayMode::Fixed),
+                    codec: Some(ScreenCodec::Hevc),
+                }))
+                .await
+                .expect("send hevc config");
+            events_tx
+                .send(ScreenClientEvent::Video {
+                    tag: ScreenTag::AvcConfig,
+                    payload: vec![3, 4].into(),
+                })
+                .await
+                .expect("send hvcc");
+
+            let first = video_rx.recv().await.expect("first packet");
+            assert_eq!(first.epoch, 1);
+            assert_eq!(first.codec, ScreenCodec::H264);
+
+            let second = video_rx.recv().await.expect("second packet");
+            assert_eq!(second.epoch, 2);
+            assert_eq!(second.codec, ScreenCodec::Hevc);
 
             drop(events_tx);
             let _ = task.await;

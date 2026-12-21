@@ -1176,6 +1176,7 @@ mod tests {
             "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
             "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
             "DROP TABLE project_thread_filings".to_owned(),
+            "DROP TABLE cluster_lan_refreshes".to_owned(),
             "DROP TABLE annotation_purge_files".to_owned(),
             "DROP TABLE archived_annotation_tasks".to_owned(),
             "DROP TABLE annotation_changes".to_owned(),
@@ -1217,6 +1218,7 @@ mod tests {
             "DROP TABLE task_brief_review_runs".to_owned(),
             "DROP TABLE task_brief_reviews".to_owned(),
             "DROP TABLE task_brief_versions".to_owned(),
+            "DROP TABLE task_dependencies".to_owned(),
             "DROP TABLE tasks".to_owned(),
             "DROP TABLE task_project_runners".to_owned(),
             "DROP TABLE task_project_checks".to_owned(),
@@ -1696,6 +1698,9 @@ mod tests {
                 "DROP TABLE release_promotion",
                 "DROP TABLE release_manifests",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_000000_release_promotions'",
+                // A Gateway from before live Cluster LAN refreshes.
+                "DROP TABLE cluster_lan_refreshes",
+                "DELETE FROM migrations WHERE migration = '2026_12_20_130000_cluster_lan_refreshes'",
                 // A Gateway from before the task archive purge of annotations.
                 "DROP TABLE annotation_purge_files",
                 "DROP TABLE archived_annotation_tasks",

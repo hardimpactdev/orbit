@@ -82,18 +82,27 @@ struct StreamRequest: Equatable {
     /// The largest encoded frame: H.264 level 5.2's 36,864 macroblocks. A larger display is
     /// encoded scaled down to fit, rather than not at all.
     static let maxEncodedPixels = 36_864 * 256
-    /// The main display at its full pixel size (2x on a Retina display), 60 fps.
+    /// The main display at its full pixel size (2x on a Retina display), 60 fps, H.264 until
+    /// a client advertises HEVC.
     static let `default` = StreamRequest(
         maxWidth: widthRange.upperBound,
         maxHeight: heightRange.upperBound,
         fps: 60,
-        target: .main
+        target: .main,
+        codecs: [.h264]
     )
 
     var maxWidth: Int
     var maxHeight: Int
     var fps: Int
     var target: DisplayTarget
+    var codecs: [VideoCodec]
+
+    /// Codec preference order to try when opening an encoder: HEVC first if the client
+    /// advertised it, always falling back to H.264.
+    var codecCandidates: [VideoCodec] {
+        codecs.contains(.hevc) ? [.hevc, .h264] : [.h264]
+    }
 
     /// Applies a `configure`: absent fields keep their value, present ones are clamped. A
     /// `dynamic` request without both view sides keeps the current target.
@@ -102,6 +111,7 @@ struct StreamRequest: Equatable {
         if let newWidth = configure.maxWidth { next.maxWidth = Self.clamp(newWidth, to: Self.widthRange) }
         if let newHeight = configure.maxHeight { next.maxHeight = Self.clamp(newHeight, to: Self.heightRange) }
         if let newFPS = configure.fps { next.fps = Self.clamp(newFPS, to: Self.fpsRange) }
+        if let newCodecs = configure.codecs { next.codecs = newCodecs }
         switch configure.mode {
         case .fixed:
             next.target = .main

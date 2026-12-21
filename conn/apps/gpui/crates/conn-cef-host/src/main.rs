@@ -3,16 +3,23 @@
 //! ```text
 //! conn-cef-host --backend stub|cef --cef-archive-sha256 <hex> --channel <name>
 //!               [--socket-dir <dir>] [--frame-interval-ms <ms>]
-//!               [--profile-dir <dir>] [--test-hooks]          (cef only)
+//!               [--profile-dir <dir>] [--test-hooks] [--install-if-missing]   (cef only)
 //! ```
 //!
 //! It prints `READY <socket path>` once it accepts clients and exits after a client sends
 //! `ShutdownHost`.
 //!
+//! - **Identity.** The host resolves its own runtime mode first (a bundle whose official markers
+//!   do not verify exits with status 2). An official host needs `--channel release` and the
+//!   archive digest its bundle pins, and accepts only Commander's Developer ID signature; a
+//!   development host needs `--channel dev` and the pinned CEF archive digest. The `HELLO` comes
+//!   from those verified values, never from the command line ([`conn_cef_host::launch`]).
 //! - `stub` is the deterministic backend of the offline proof.
 //! - `cef` runs real Chromium from the pinned CEF runtime (`CONN_GPUI_CEF_DIR` overrides where
 //!   it is installed). `--profile-dir` is required: the host never falls back to a live user
 //!   profile. `--test-hooks` enables the private `ConnHost` CDP domain the live suite uses.
+//!   A missing runtime stops the host unless `--install-if-missing` is given; then it installs
+//!   the runtime first, printing flushed `DOWNLOADING <0..=100>` lines before `READY`.
 //!
 //! The same binary is its own CEF helper: development helpers re-execute it with `--type=...`,
 //! so the early malloc zone is registered and helper processes are dispatched before anything
@@ -59,12 +66,30 @@ fn main() -> std::process::ExitCode {
 mod macos {
     use conn_cef_host::chromium::{CefBackend, CefOptions};
     use conn_cef_host::daemon::{self, DaemonConfig};
+    use conn_cef_host::launch::{self, RuntimeInstaller};
     use conn_cef_host::stub::StubBackend;
-    use conn_web::ipc::{self, PeerRequirement, PeerRole};
-    use conn_web_proto::Hello;
+    use conn_web::WebRuntime;
+    use conn_web::ipc;
+    use std::cell::RefCell;
     use std::io::Write as _;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// The pinned CEF runtime of this process.
+    struct CefInstaller;
+
+    impl RuntimeInstaller for CefInstaller {
+        fn is_installed(&self) -> bool {
+            WebRuntime::global().is_installed()
+        }
+
+        fn ensure_installed(&self, progress: &mut dyn FnMut(u8)) -> Result<(), String> {
+            let progress = RefCell::new(progress);
+            WebRuntime::global()
+                .ensure_installed(|pct| (progress.borrow_mut())(pct))
+                .map_err(|err| err.to_string())
+        }
+    }
 
     pub(crate) fn run(args: Vec<String>) -> Result<(), String> {
         let mut backend = None;
@@ -73,6 +98,7 @@ mod macos {
         let mut socket_dir = None;
         let mut profile_dir = None;
         let mut test_hooks = false;
+        let mut install_if_missing = false;
         let mut frame_interval = Duration::from_millis(16);
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
@@ -84,6 +110,7 @@ mod macos {
                 "--socket-dir" => socket_dir = Some(PathBuf::from(value()?)),
                 "--profile-dir" => profile_dir = Some(PathBuf::from(value()?)),
                 "--test-hooks" => test_hooks = true,
+                "--install-if-missing" => install_if_missing = true,
                 "--frame-interval-ms" => {
                     let ms: u64 = value()?
                         .parse()
@@ -95,10 +122,15 @@ mod macos {
         }
         let archive = archive.ok_or("--cef-archive-sha256 is required")?;
         let channel = channel.ok_or("--channel is required")?;
+        // Who this host is decides the HELLO and the client it accepts; a bundle whose official
+        // markers do not verify stops here.
+        let identity =
+            conn_web::current_runtime_identity().map_err(|err| format!("identity: {err}"))?;
+        let identity = launch::host_identity(&identity, &archive, &channel)?;
         let config = DaemonConfig {
             socket_dir: socket_dir.unwrap_or_else(ipc::default_socket_dir),
-            requirement: PeerRequirement::for_role(PeerRole::Commander),
-            hello: Hello::new(archive, channel),
+            requirement: identity.requirement,
+            hello: identity.hello,
             frame_interval,
             handshake_timeout: Duration::from_secs(10),
         };
@@ -109,8 +141,11 @@ mod macos {
         };
         match backend.as_deref() {
             Some("stub") => {
-                if profile_dir.is_some() || test_hooks {
-                    return Err("--profile-dir and --test-hooks need --backend cef".into());
+                if profile_dir.is_some() || test_hooks || install_if_missing {
+                    return Err(
+                        "--profile-dir, --test-hooks and --install-if-missing need --backend cef"
+                            .into(),
+                    );
                 }
                 daemon::run(&config, StubBackend::new(), ready)
                     .map(drop)
@@ -122,6 +157,11 @@ mod macos {
                 )?;
                 let profile_dir = std::path::absolute(&profile_dir)
                     .map_err(|err| format!("--profile-dir: {err}"))?;
+                launch::prepare_runtime(
+                    &CefInstaller,
+                    install_if_missing,
+                    &mut std::io::stdout().lock(),
+                )?;
                 let backend = CefBackend::start(&CefOptions {
                     profile_dir,
                     test_hooks,

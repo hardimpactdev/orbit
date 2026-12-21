@@ -1,13 +1,23 @@
 //! Encoding of the frozen preamble and round trips of control messages.
 
 use conn_web_proto::{
-    CdpOutcome, CdpRequest, ClientToHost, CloseReason, CodecError, ControllerEpoch, DocumentId,
-    ExecuteJs, HOST_PROTOCOL_VERSION, Hello, HostToClient, InputEnvelope, InputEvent, InputSeq,
-    JsOutcome, LoadingState, MAX_MESSAGE_BYTES, Modifiers, NetworkPolicy, NetworkRule, OpaqueBlob,
-    PageId, PagePolicy, PageSnapshot, PointerPhase, Preamble, ProfileSelector, RejectReason,
-    RequestId, RequestKind, Role, ScriptTokenTemplate, ScriptWorld, ShutdownReason, Verdict,
-    decode, encode, negotiate,
+    CdpOutcome, CdpRequest, ClientToHost, CloseReason, CodecError, ContextMenuEntry,
+    ContextMenuReply, ContextMenuRequest, ControllerEpoch, DocumentId, ExecuteJs,
+    HOST_PROTOCOL_VERSION, Hello, HostToClient, INSPECT_COMMAND_ID, InputEnvelope, InputEvent,
+    InputSeq, JsOutcome, LoadingState, MAX_MESSAGE_BYTES, MenuId, Modifiers, NetworkPolicy,
+    NetworkRule, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PointerPhase, Preamble,
+    ProfileSelector, RejectReason, RequestId, RequestKind, Role, RuleNetworkPolicy,
+    ScriptTokenTemplate, ScriptWorld, ShutdownReason, Verdict, decode, encode, negotiate,
 };
+use conn_web_proto::{
+    CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
+    MAX_CREDENTIAL_SELECTOR_BYTES, MAX_CREDENTIAL_VALUE_BYTES,
+};
+use conn_web_proto::{
+    Cursor, DocumentBlob, HiddenMode, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE,
+    PanelNetworkPolicy, ToolbarResponse,
+};
+use conn_web_proto::{EditCommand, FaviconPng, MAX_FAVICON_PNG_BYTES};
 
 #[test]
 fn preamble_encoding_is_frozen() {
@@ -94,7 +104,7 @@ fn control_messages_round_trip() {
                 name: "panel.orbit".into(),
             },
             policy: PagePolicy {
-                network: Some(NetworkPolicy {
+                network: Some(NetworkPolicy::Rules(RuleNetworkPolicy {
                     rules: vec![NetworkRule {
                         origin: "https://panel.test".into(),
                         kinds: vec![RequestKind::Navigation, RequestKind::Fetch],
@@ -102,7 +112,7 @@ fn control_messages_round_trip() {
                     }],
                     default: Verdict::Block,
                     content_security_policy: Some("connect-src https://panel.test".into()),
-                }),
+                })),
                 ..PagePolicy::default()
             },
             width: 2560,
@@ -199,9 +209,56 @@ fn control_messages_round_trip() {
         controller_epoch: Some(ControllerEpoch(4)),
         frame: None,
         devtools_open: false,
+        devtools: None,
+        devtools_parent: None,
+        credential_locked: true,
+    };
+    let companion = PageSnapshot {
+        page: PageId(4),
+        url: "devtools://devtools/bundled/devtools_app.html".into(),
+        devtools_parent: Some(PageId(3)),
+        ..snapshot.clone()
     };
     let replies = vec![
         HostToClient::Snapshot(snapshot),
+        HostToClient::DevToolsAttached {
+            parent: PageId(3),
+            epoch: ControllerEpoch(4),
+            snapshot: companion,
+        },
+        HostToClient::ContextMenu(ContextMenuRequest {
+            id: MenuId(9),
+            page: PageId(3),
+            document: DocumentId(5),
+            epoch: ControllerEpoch(4),
+            x: 12.5,
+            y: 300.0,
+            entries: vec![
+                ContextMenuEntry::Item {
+                    command_id: 100,
+                    label: "Back".into(),
+                    enabled: false,
+                    checked: None,
+                    depth: 0,
+                },
+                ContextMenuEntry::Heading {
+                    label: "Spelling".into(),
+                    depth: 0,
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Item {
+                    command_id: INSPECT_COMMAND_ID,
+                    label: "Inspect".into(),
+                    enabled: true,
+                    checked: Some(false),
+                    depth: 1,
+                },
+            ],
+        }),
+        HostToClient::ContextMenuClosed {
+            page: PageId(3),
+            id: MenuId(9),
+        },
         HostToClient::JsResult {
             request: RequestId(2),
             outcome: JsOutcome::OriginMismatch {
@@ -262,6 +319,47 @@ fn v2_encodings_are_stable() {
 }
 
 #[test]
+fn v3_menu_and_devtools_messages_round_trip_and_encode_stably() {
+    let replies = [
+        ClientToHost::ContextMenuReply(ContextMenuReply {
+            id: MenuId(9),
+            epoch: ControllerEpoch(4),
+            command: Some(INSPECT_COMMAND_ID),
+        }),
+        ClientToHost::ContextMenuReply(ContextMenuReply {
+            id: MenuId(9),
+            epoch: ControllerEpoch(4),
+            command: None,
+        }),
+    ];
+    for message in replies {
+        let decoded: ClientToHost = decode(&encode(&message).expect("codec")).expect("codec");
+        assert_eq!(decoded, message, "menu reply round trip");
+    }
+    assert_eq!(
+        String::from_utf8_lossy(
+            &encode(&ClientToHost::ContextMenuReply(ContextMenuReply {
+                id: MenuId(9),
+                epoch: ControllerEpoch(4),
+                command: None,
+            }))
+            .expect("codec")
+        ),
+        r#"{"type":"context_menu_reply","id":9,"epoch":4,"command":null}"#,
+        "a cancelled menu reply"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&encode(&ContextMenuEntry::Separator).expect("codec")),
+        r#"{"kind":"separator"}"#,
+        "separator encoding"
+    );
+    assert_eq!(
+        INSPECT_COMMAND_ID, 26_500,
+        "Inspect keeps Conn's first command id"
+    );
+}
+
+#[test]
 fn a_document_token_never_appears_in_debug_output() {
     let message = HostToClient::DocumentToken {
         page: PageId(1),
@@ -287,4 +385,302 @@ fn oversized_messages_are_refused() {
         matches!(decode::<Preamble>(&huge), Err(CodecError::TooLarge(_))),
         "decode refuses oversized input"
     );
+}
+
+#[test]
+fn v4_messages_round_trip_and_encode_stably() {
+    let panel = PagePolicy {
+        network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: Some("http://127.0.0.1:5173".into()),
+            bridge_origin: Some("http://127.0.0.1:40000".into()),
+        })),
+        ..PagePolicy::default()
+    };
+    let messages = vec![
+        ClientToHost::SetPolicy {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            policy: panel.clone(),
+        },
+        ClientToHost::SetVisible {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            visible: false,
+            hidden_mode: HiddenMode::KeepRunning,
+        },
+        ClientToHost::SetFrameRate {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            frames_per_second: MAX_FRAME_RATE,
+        },
+        ClientToHost::SetNavigationOrigin {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            origin: Some("https://panel.test".into()),
+        },
+        ClientToHost::SetNavigationOrigin {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            origin: None,
+        },
+    ];
+    for message in messages {
+        let decoded: ClientToHost = decode(&encode(&message).expect("codec")).expect("codec");
+        assert_eq!(decoded, message, "client message round trip");
+    }
+    let replies = vec![
+        HostToClient::CursorChanged {
+            page: PageId(3),
+            cursor: Cursor::ResizeNwse,
+        },
+        HostToClient::ToolbarResponse(ToolbarResponse {
+            page: PageId(3),
+            document: true,
+            method: "GET".into(),
+            url: "https://app.test/".into(),
+            full: None,
+            summary: None,
+        }),
+        HostToClient::Load(LoadEvent::Error {
+            page: PageId(3),
+            url: "https://app.test/frame".into(),
+            code: -3,
+            text: "net::ERR_ABORTED".into(),
+            main_frame: false,
+        }),
+        HostToClient::Load(LoadEvent::End {
+            page: PageId(3),
+            url: "https://app.test/".into(),
+            status: 200,
+        }),
+    ];
+    for reply in replies {
+        let decoded: HostToClient = decode(&encode(&reply).expect("codec")).expect("codec");
+        assert_eq!(decoded, reply, "host message round trip");
+    }
+
+    assert_eq!(
+        String::from_utf8_lossy(&encode(&panel.network).expect("codec")),
+        r#"{"mode":"panel","mounted_origin":"http://127.0.0.1:5173","bridge_origin":"http://127.0.0.1:40000"}"#,
+        "panel policies are tagged by mode"
+    );
+    // A v3-style `SetVisible` without a hidden mode suspends.
+    let legacy: ClientToHost =
+        decode(br#"{"type":"set_visible","page":3,"epoch":4,"visible":false}"#).expect("codec");
+    assert_eq!(
+        legacy,
+        ClientToHost::SetVisible {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            visible: false,
+            hidden_mode: HiddenMode::Suspend,
+        }
+    );
+    assert_eq!(MAX_DOCUMENT_BLOB_BYTES, 64 * 1024);
+}
+
+#[test]
+fn a_reattach_blob_never_appears_in_debug_output() {
+    let attached = HostToClient::Attached {
+        request: RequestId(1),
+        role: Role::Controller,
+        epoch: Some(ControllerEpoch(2)),
+        snapshot: PageSnapshot {
+            page: PageId(3),
+            revision: 1,
+            document: Some(DocumentId(5)),
+            url: String::new(),
+            origin: None,
+            title: String::new(),
+            loading: LoadingState::Idle,
+            can_go_back: false,
+            can_go_forward: false,
+            controller_epoch: Some(ControllerEpoch(2)),
+            frame: None,
+            devtools_open: false,
+            devtools: None,
+            devtools_parent: None,
+            credential_locked: false,
+        },
+        document_blob: Some(DocumentBlob {
+            document: DocumentId(5),
+            blob: OpaqueBlob(b"bridge-secret".to_vec()),
+        }),
+    };
+    let debug = format!("{attached:?}");
+    assert!(
+        !debug.contains("bridge-secret") && !debug.contains("98, 114"),
+        "{debug}"
+    );
+}
+
+#[test]
+fn fill_credential_round_trips_and_never_shows_the_secret() {
+    let fill = ClientToHost::FillCredential(FillCredential {
+        req_id: RequestId(7),
+        page: PageId(3),
+        epoch: ControllerEpoch(2),
+        document: DocumentId(5),
+        expected_origin: "https://login.test".into(),
+        field: CredentialField::Password,
+        target: CredentialTarget::Selector("#pw".into()),
+        value: CredentialSecret::new("hunter2-\u{1F511}"),
+        lock_document: true,
+    });
+    let encoded = encode(&fill).expect("codec");
+    assert_eq!(decode::<ClientToHost>(&encoded).expect("codec"), fill);
+    let text = String::from_utf8(encoded).expect("utf8");
+    assert!(
+        text.contains(r#""type":"fill_credential""#)
+            && text.contains(r##""target":{"selector":"#pw"}"##),
+        "{text}"
+    );
+    let debug = format!("{fill:?}");
+    assert!(
+        !debug.contains("hunter2") && debug.contains("[REDACTED]"),
+        "{debug}"
+    );
+    let auto = CredentialTarget::Auto {
+        prefer_focused: true,
+    };
+    assert_eq!(
+        decode::<CredentialTarget>(&encode(&auto).expect("codec")).expect("codec"),
+        auto
+    );
+
+    for outcome in [
+        FillCredentialOutcome::Filled { locked: true },
+        FillCredentialOutcome::Busy,
+        FillCredentialOutcome::DocumentChanged,
+        FillCredentialOutcome::OriginMismatch,
+        FillCredentialOutcome::FieldNotFound,
+        FillCredentialOutcome::IncompatibleField,
+        FillCredentialOutcome::InsertFailed,
+        FillCredentialOutcome::TimedOut,
+        FillCredentialOutcome::Rejected {
+            reason: RejectReason::CredentialLocked,
+        },
+    ] {
+        let reply = HostToClient::FillCredentialResult {
+            req_id: RequestId(7),
+            page: PageId(3),
+            outcome,
+        };
+        assert_eq!(
+            decode::<HostToClient>(&encode(&reply).expect("codec")).expect("codec"),
+            reply
+        );
+    }
+}
+
+#[test]
+fn credential_values_are_bounded_and_free_of_nul() {
+    assert!(CredentialSecret::new("x").is_acceptable());
+    assert!(CredentialSecret::new("é".repeat(MAX_CREDENTIAL_VALUE_BYTES / 2)).is_acceptable());
+    assert!(!CredentialSecret::new("x".repeat(MAX_CREDENTIAL_VALUE_BYTES + 1)).is_acceptable());
+    assert!(!CredentialSecret::new("").is_acceptable());
+    assert!(!CredentialSecret::new("a\0b").is_acceptable());
+    assert_eq!(MAX_CREDENTIAL_SELECTOR_BYTES, 1024);
+}
+
+#[test]
+fn snapshots_from_before_the_lock_decode_unlocked() {
+    let json = br#"{"page":1,"revision":1,"document":null,"url":"","origin":null,"title":"","loading":{"state":"idle"},"can_go_back":false,"can_go_forward":false,"controller_epoch":null,"frame":null,"devtools_open":false,"devtools":null,"devtools_parent":null}"#;
+    let snapshot: PageSnapshot = decode(json).expect("codec");
+    assert!(!snapshot.credential_locked);
+    assert_eq!(HOST_PROTOCOL_VERSION, 6);
+}
+
+#[test]
+fn v6_edit_commands_round_trip_and_encode_stably() {
+    for (command, name) in [
+        (EditCommand::Copy, "copy"),
+        (EditCommand::Cut, "cut"),
+        (EditCommand::Paste, "paste"),
+        (EditCommand::SelectAll, "select_all"),
+        (EditCommand::Undo, "undo"),
+        (EditCommand::Redo, "redo"),
+    ] {
+        let message = ClientToHost::EditCommand {
+            page: PageId(4),
+            epoch: ControllerEpoch(2),
+            command,
+        };
+        let bytes = encode(&message).expect("encode");
+        assert_eq!(
+            String::from_utf8(bytes.clone()).expect("utf8"),
+            format!(r#"{{"type":"edit_command","page":4,"epoch":2,"command":"{name}"}}"#)
+        );
+        assert_eq!(decode::<ClientToHost>(&bytes).expect("decode"), message);
+        assert_eq!(
+            command.exposes_selection(),
+            matches!(command, EditCommand::Copy | EditCommand::Cut)
+        );
+    }
+    assert!(
+        decode::<ClientToHost>(br#"{"type":"edit_command","page":4,"epoch":2,"command":"print"}"#)
+            .is_err(),
+        "an unknown command is refused"
+    );
+}
+
+#[test]
+fn v6_favicons_are_bounded_on_both_ends() {
+    assert_eq!(MAX_FAVICON_PNG_BYTES, 64 * 1024);
+    assert!(FaviconPng::new(Vec::new()).is_none(), "0 bytes");
+    assert!(
+        FaviconPng::new(vec![7; MAX_FAVICON_PNG_BYTES + 1]).is_none(),
+        "64 KiB + 1"
+    );
+    let full = FaviconPng::new(vec![7; MAX_FAVICON_PNG_BYTES]).expect("64 KiB");
+    let message = HostToClient::Favicon {
+        page: PageId(9),
+        url: "https://a.test/".into(),
+        png: full.clone(),
+    };
+    let bytes = encode(&message).expect("encode");
+    assert!(bytes.len() <= MAX_MESSAGE_BYTES);
+    assert_eq!(decode::<HostToClient>(&bytes).expect("decode"), message);
+    assert_eq!(format!("{full:?}"), "FaviconPng(<65536 bytes>)");
+
+    let small = HostToClient::Favicon {
+        page: PageId(9),
+        url: "https://a.test/".into(),
+        png: FaviconPng::new(vec![1, 2, 3]).expect("3 bytes"),
+    };
+    assert_eq!(
+        String::from_utf8(encode(&small).expect("encode")).expect("utf8"),
+        r#"{"type":"favicon","page":9,"url":"https://a.test/","png":[1,2,3]}"#
+    );
+
+    let wire = |len: usize| {
+        let bytes = vec!["1"; len].join(",");
+        format!(r#"{{"type":"favicon","page":9,"url":"https://a.test/","png":[{bytes}]}}"#)
+    };
+    assert!(
+        decode::<HostToClient>(wire(0).as_bytes()).is_err(),
+        "decode refuses 0 bytes"
+    );
+    assert!(
+        decode::<HostToClient>(wire(MAX_FAVICON_PNG_BYTES).as_bytes()).is_ok(),
+        "decode takes 64 KiB"
+    );
+    assert!(
+        decode::<HostToClient>(wire(MAX_FAVICON_PNG_BYTES + 1).as_bytes()).is_err(),
+        "decode refuses 64 KiB + 1"
+    );
+}
+
+#[test]
+fn v6_an_unmounted_panel_encodes_a_null_origin() {
+    let policy = NetworkPolicy::Panel(PanelNetworkPolicy {
+        mounted_origin: None,
+        bridge_origin: Some("http://127.0.0.1:40000".into()),
+    });
+    let bytes = encode(&policy).expect("encode");
+    assert_eq!(
+        String::from_utf8(bytes.clone()).expect("utf8"),
+        r#"{"mode":"panel","mounted_origin":null,"bridge_origin":"http://127.0.0.1:40000"}"#
+    );
+    assert_eq!(decode::<NetworkPolicy>(&bytes).expect("decode"), policy);
 }

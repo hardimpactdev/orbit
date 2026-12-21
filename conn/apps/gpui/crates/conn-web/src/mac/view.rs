@@ -58,6 +58,28 @@ unsafe impl Send for SendBrowser {}
 unsafe impl Sync for SendBrowser {}
 
 impl SendBrowser {
+    /// Hands a DevTools companion's frontend one CDP envelope through its renderer, only while
+    /// its main frame is the bundled frontend. Must run on `ThreadId::UI`.
+    fn send_frontend(&self, text: &str) -> bool {
+        let Some(frame) = self.0.main_frame() else {
+            return false;
+        };
+        if !crate::host_page::is_devtools_frontend_url(&CefString::from(&frame.url()).to_string()) {
+            return false;
+        }
+        let Some(mut message) = process_message_create(Some(&CefString::from(
+            crate::host_page::DEVTOOLS_MESSAGE_NAME,
+        ))) else {
+            return false;
+        };
+        let Some(args) = message.argument_list() else {
+            return false;
+        };
+        args.set_string(0, Some(&CefString::from(text)));
+        frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+        true
+    }
+
     fn send_cdp(&self, bytes: &[u8]) -> Result<(), &'static str> {
         let host = self
             .0
@@ -82,9 +104,31 @@ struct SendFileDialogCallback(FileDialogCallback);
 // SAFETY: CEF callbacks use atomic refcounting and `cont`/`cancel` are invoked on `ThreadId::UI`.
 unsafe impl Send for SendFileDialogCallback {}
 
+/// CEF `BeforeDownloadCallback` wrapper, executed or dropped exclusively on `ThreadId::UI`.
+struct SendBeforeDownloadCallback(BeforeDownloadCallback);
+
+// SAFETY: CEF callbacks use atomic refcounting and `cont` is always invoked on `ThreadId::UI`;
+// dropping it there unexecuted cancels the download (`cef_download_handler.h`).
+unsafe impl Send for SendBeforeDownloadCallback {}
+
 struct PendingJsDialog {
     info: JsDialogInfo,
     callback: SendJsDialogCallback,
+}
+
+/// A host page's picker, held until the host answers it (`crate::host_page`).
+enum HostPicker {
+    /// A file picker: `cont` with the paths, or `cancel`.
+    File(SendFileDialogCallback),
+    /// A download's save destination: `cont(path, 0)`, or dropped unexecuted to cancel.
+    Download(SendBeforeDownloadCallback),
+}
+
+/// Ids of host pages' dialogs and pickers, unique within the process.
+static NEXT_HOST_UI_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_host_ui_id() -> u64 {
+    NEXT_HOST_UI_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 struct PendingFileChooser {
@@ -143,6 +187,9 @@ struct Shared {
     toolbar_response: super::toolbar_hooks::ToolbarResponseSlot,
     on_console_message: Mutex<Option<ConsoleMessageCallback>>,
     on_favicon: Mutex<Option<FaviconCallback>>,
+    /// Raised on every main-frame navigation (load start and address change), so a favicon
+    /// fetched for one document is dropped when another took its place before it arrived.
+    favicon_navigation: AtomicU64,
     on_context_menu: Mutex<Option<ContextMenuCallback>>,
     on_open_tab: OpenTabSlot,
     /// The only origin the main frame may load, for a view held to one (a web panel).
@@ -165,6 +212,19 @@ struct Shared {
     paint_suppressed: AtomicBool,
     /// A host page's signal sink (`crate::host_page`); `None` for every other view.
     host_signals: HostSignalSlot,
+    /// A host page (`crate::host_page`): its dialogs, pickers and downloads never open native
+    /// UI; they reach the host as [`crate::host_page::HostSignal`]s and wait for its answer.
+    host_mode: bool,
+    /// A host page's open dialogs, by id.
+    host_dialogs: Mutex<std::collections::BTreeMap<u64, SendJsDialogCallback>>,
+    /// A host page's open pickers and pending downloads, by id.
+    host_pickers: Mutex<std::collections::BTreeMap<u64, HostPicker>>,
+    /// A host page's open right-click menus, by id; each answers CEF exactly once.
+    host_menus: Mutex<std::collections::BTreeMap<u64, ContextMenuReply>>,
+    /// A DevTools companion (`crate::host_page::EXTRA_DEVTOOLS_FRONTEND`): its frontend's protocol
+    /// messages go to the bridge here (`crate::devtools`).
+    devtools_frontend: bool,
+    devtools_inbound: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 impl Shared {
@@ -173,6 +233,46 @@ impl Shared {
         if let Some(sink) = sink {
             sink(signal);
         }
+    }
+
+    /// Holds a host page's dialog and reports it to the host.
+    fn hold_host_dialog(&self, kind: conn_web_proto::DialogKind, callback: &JsdialogCallback) {
+        let id = next_host_ui_id();
+        // The kind only: a dialog's text is the page's and may hold a credential.
+        let label = match &kind {
+            conn_web_proto::DialogKind::Alert { .. } => "alert",
+            conn_web_proto::DialogKind::Confirm { .. } => "confirm",
+            conn_web_proto::DialogKind::Prompt { .. } => "prompt",
+            conn_web_proto::DialogKind::BeforeUnload { .. } => "beforeunload",
+        };
+        trace(&format!("host dialog #{id} held: {label}"));
+        if let Ok(mut dialogs) = self.host_dialogs.lock() {
+            dialogs.insert(id, SendJsDialogCallback(callback.clone()));
+        }
+        self.host_signal(crate::host_page::HostSignal::Dialog { id, kind });
+        self.notify_frame();
+    }
+
+    /// Holds a host page's picker or download and reports it to the host.
+    fn hold_host_picker(
+        &self,
+        picker: HostPicker,
+        mode: conn_web_proto::PickerMode,
+        accept_types: Vec<String>,
+        default_name: Option<String>,
+    ) {
+        let id = next_host_ui_id();
+        trace(&format!("host picker #{id} held: {mode:?}"));
+        if let Ok(mut pickers) = self.host_pickers.lock() {
+            pickers.insert(id, picker);
+        }
+        self.host_signal(crate::host_page::HostSignal::Picker {
+            id,
+            mode,
+            accept_types,
+            default_name,
+        });
+        self.notify_frame();
     }
 
     fn notify_dialog_change(&self) {
@@ -217,6 +317,14 @@ impl Shared {
         self.page_state_generation.fetch_add(1, Ordering::AcqRel);
         self.notify_frame();
     }
+}
+
+/// What kind of host browser a view is.
+enum Hosted<'a> {
+    /// A host page, with its arm file.
+    Page(&'a std::path::Path),
+    /// A host page's DevTools companion.
+    DevTools,
 }
 
 /// Handle to an offscreen-rendered CEF browser view.
@@ -365,7 +473,54 @@ impl MacBrowserView {
         arm: &std::path::Path,
         signals: crate::host_page::HostSignalSink,
     ) -> Result<Self, WebError> {
-        Self::create_inner(bounds, scale, url, profile, policy, Some((arm, signals)))
+        Self::create_inner(
+            bounds,
+            scale,
+            url,
+            profile,
+            policy,
+            Some((Hosted::Page(arm), signals)),
+        )
+    }
+
+    /// A host page's DevTools companion: an offscreen browser on the bundled frontend whose
+    /// protocol traffic is carried by `crate::devtools::DevToolsBridge` to `inspected`. It is a
+    /// host page in every other respect (its dialogs, pickers, menus and console reach
+    /// `signals`), but it binds no documents.
+    pub(crate) fn create_devtools_frontend(
+        bounds: Rect,
+        scale: f32,
+        profile: &crate::BrowserProfile,
+        inspected: &Self,
+        signals: crate::host_page::HostSignalSink,
+    ) -> Result<(Self, crate::devtools::DevToolsBridge), WebError> {
+        let inspected_cdp = inspected.cdp().ok_or(WebError::NotRunning)?;
+        let view = Self::create_inner(
+            bounds,
+            scale,
+            crate::host_page::DEVTOOLS_FRONTEND_URL,
+            profile,
+            None,
+            Some((Hosted::DevTools, signals)),
+        )?;
+        let companion = Arc::new(SendBrowser(view.browser.clone()));
+        let bridge = crate::devtools::DevToolsBridge::new(
+            inspected_cdp,
+            Box::new(move |text: String| {
+                let companion = companion.clone();
+                if currently_on(ThreadId::UI) == 1 {
+                    companion.send_frontend(&text)
+                } else {
+                    run_on_ui_thread(Box::new(move || {
+                        companion.send_frontend(&text);
+                    }))
+                }
+            }),
+        );
+        if let Ok(mut slot) = view.shared.devtools_inbound.lock() {
+            *slot = Some(bridge.inbound());
+        }
+        Ok((view, bridge))
     }
 
     fn create_inner(
@@ -374,7 +529,7 @@ impl MacBrowserView {
         url: &str,
         profile: &crate::BrowserProfile,
         policy: SharedRequestPolicy,
-        hosted: Option<(&std::path::Path, crate::host_page::HostSignalSink)>,
+        hosted: Option<(Hosted<'_>, crate::host_page::HostSignalSink)>,
     ) -> Result<Self, WebError> {
         if super::host::state() != WebRuntimeState::Running {
             return Err(WebError::NotRunning);
@@ -394,6 +549,8 @@ impl MacBrowserView {
         } else {
             1.0
         };
+        let host_mode = hosted.is_some();
+        let devtools_frontend = matches!(hosted, Some((Hosted::DevTools, _)));
 
         let shared = Arc::new(Shared {
             size: Mutex::new((width, height)),
@@ -417,6 +574,7 @@ impl MacBrowserView {
             toolbar_response: Arc::new(Mutex::new(None)),
             on_console_message: Mutex::new(None),
             on_favicon: Mutex::new(None),
+            favicon_navigation: AtomicU64::new(0),
             on_context_menu: Mutex::new(None),
             on_open_tab: Arc::new(Mutex::new(None)),
             navigation_origin: Arc::new(Mutex::new(None)),
@@ -424,22 +582,47 @@ impl MacBrowserView {
             load_began: Mutex::new(None),
             paints_since_load: AtomicU32::new(0),
             load_error: Mutex::new(None),
-            intercept_dialogs: AtomicBool::new(false),
+            // A host page intercepts its dialogs and pickers from before its first navigation.
+            intercept_dialogs: AtomicBool::new(host_mode),
             pending_js_dialog: Mutex::new(None),
-            intercept_file_dialogs: AtomicBool::new(false),
+            intercept_file_dialogs: AtomicBool::new(host_mode),
             pending_file_chooser: Mutex::new(None),
             on_dialog_change: Mutex::new(None),
             host_signals: Arc::new(Mutex::new(None)),
+            host_mode,
+            host_dialogs: Mutex::new(std::collections::BTreeMap::new()),
+            host_pickers: Mutex::new(std::collections::BTreeMap::new()),
+            host_menus: Mutex::new(std::collections::BTreeMap::new()),
+            devtools_frontend,
+            devtools_inbound: Mutex::new(None),
         });
         let mut extra_info = None;
-        if let Some((arm, signals)) = hosted {
+        if let Some((kind, signals)) = hosted {
             let dict = dictionary_value_create().ok_or_else(|| {
                 WebError::Runtime("CEF could not allocate a host page's extra_info".into())
             })?;
-            dict.set_string(
-                Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
-                Some(&CefString::from(arm.to_string_lossy().as_ref())),
-            );
+            match kind {
+                Hosted::Page(arm) => {
+                    // A policy page's documents without a response get its policy from the
+                    // renderer (`host_page::inert_csp_source`).
+                    if let Some(policy) = policy.as_deref() {
+                        dict.set_string(
+                            Some(&CefString::from(crate::host_page::EXTRA_INERT_CSP)),
+                            Some(&CefString::from(
+                                crate::host_page::document_csp(policy).as_str(),
+                            )),
+                        );
+                    }
+                    dict.set_string(
+                        Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
+                        Some(&CefString::from(arm.to_string_lossy().as_ref())),
+                    )
+                }
+                Hosted::DevTools => dict.set_bool(
+                    Some(&CefString::from(crate::host_page::EXTRA_DEVTOOLS_FRONTEND)),
+                    1,
+                ),
+            };
             extra_info = Some(dict);
             if let Ok(mut slot) = shared.host_signals.lock() {
                 *slot = Some(signals);
@@ -464,7 +647,7 @@ impl MacBrowserView {
             ViewLoadHandler::new(shared.clone()),
             ViewDisplayHandler::new(shared.clone()),
             ViewContextMenu::new(shared.clone()),
-            ViewDownloadHandler::new(),
+            ViewDownloadHandler::new(shared.clone()),
             super::toolbar_hooks::ToolbarRequestHandler::new(
                 shared.toolbar_response.clone(),
                 shared.on_open_tab.clone(),
@@ -838,6 +1021,15 @@ impl MacBrowserView {
         self.hidden_mode.get()
     }
 
+    pub(crate) fn windowless_frame_rate(&self) -> i32 {
+        if self.closed.get() {
+            return 0;
+        }
+        self.browser
+            .host()
+            .map_or(0, |host| host.windowless_frame_rate())
+    }
+
     pub(crate) fn is_audio_muted(&self) -> bool {
         !self.closed.get()
             && self
@@ -1031,7 +1223,9 @@ impl MacBrowserView {
         let Some(args) = process_message.argument_list() else {
             return false;
         };
-        args.set_string(0, Some(&CefString::from(json.as_str())));
+        if args.set_string(0, Some(&CefString::from(json.as_str()))) != 1 {
+            return false;
+        }
         frame.send_process_message(ProcessId::RENDERER, Some(&mut process_message));
         true
     }
@@ -1103,6 +1297,7 @@ impl MacBrowserView {
         {
             run_on_ui_thread(Box::new(move || pending.callback.0.cancel()));
         }
+        self.release_host_ui();
         if let Ok(mut slot) = self.shared.on_frame.lock() {
             slot.take();
         }
@@ -1130,16 +1325,133 @@ impl MacBrowserView {
         if let Ok(mut slot) = self.shared.host_signals.lock() {
             slot.take();
         }
+        if let Ok(mut slot) = self.shared.devtools_inbound.lock() {
+            slot.take();
+        }
         if let Some(host) = self.browser.host() {
-            host.close_dev_tools();
+            // Never a native DevTools window in host mode: there is none to close.
+            if !self.shared.host_mode {
+                host.close_dev_tools();
+            }
             host.close_browser(1);
         }
+    }
+
+    /// Answers a host page's dialog `id` once; later answers, and answers to a dialog CEF
+    /// already dismissed, return `false` and do nothing.
+    pub(crate) fn answer_host_dialog(&self, id: u64, accept: bool, text: Option<&str>) -> bool {
+        let callback = self
+            .shared
+            .host_dialogs
+            .lock()
+            .ok()
+            .and_then(|mut dialogs| dialogs.remove(&id));
+        let Some(callback) = callback else {
+            return false;
+        };
+        let text = text.map(str::to_owned);
+        run_on_ui_thread(Box::new(move || {
+            let input = text.as_deref().map(CefString::from);
+            callback.0.cont(i32::from(accept), input.as_ref());
+        }))
+    }
+
+    /// Answers a host page's picker `id` once: `paths` empty cancels it. A download continues
+    /// to `paths[0]` with no Save panel (`show_dialog = 0`); cancelled, its callback is released
+    /// unexecuted, which cancels the download without writing anything.
+    pub(crate) fn answer_host_picker(&self, id: u64, paths: &[String]) -> bool {
+        let picker = self
+            .shared
+            .host_pickers
+            .lock()
+            .ok()
+            .and_then(|mut pickers| pickers.remove(&id));
+        let Some(picker) = picker else {
+            return false;
+        };
+        let paths = paths.to_vec();
+        run_on_ui_thread(Box::new(move || match picker {
+            HostPicker::File(callback) if paths.is_empty() => callback.0.cancel(),
+            HostPicker::File(callback) => {
+                let mut list = CefStringList::new();
+                for path in &paths {
+                    list.append(path);
+                }
+                callback.0.cont(Some(&mut list));
+            }
+            HostPicker::Download(callback) => match paths.first() {
+                Some(path) if !path.is_empty() => {
+                    callback.0.cont(Some(&CefString::from(path.as_str())), 0);
+                }
+                // Never `cont("")`: CEF would download into a temporary directory.
+                _ => drop(callback),
+            },
+        }))
+    }
+
+    /// Answers a host page's right-click menu `id` once: `Some(command)` runs it, `None`
+    /// cancels. Later answers, and answers to a menu CEF dismissed, return `false`.
+    pub(crate) fn answer_host_menu(&self, id: u64, command: Option<i32>) -> bool {
+        let reply = self
+            .shared
+            .host_menus
+            .lock()
+            .ok()
+            .and_then(|mut menus| menus.remove(&id));
+        let Some(reply) = reply else {
+            return false;
+        };
+        run_on_ui_thread(Box::new(move || match command {
+            Some(command) => reply.choose(command),
+            None => reply.cancel(),
+        }))
+    }
+
+    /// Cancels every dialog, picker and download a host page still holds.
+    fn release_host_ui(&self) {
+        let menus = self
+            .shared
+            .host_menus
+            .lock()
+            .map(|mut menus| std::mem::take(&mut *menus))
+            .unwrap_or_default();
+        if !menus.is_empty() {
+            // Each reply cancels its menu when dropped.
+            run_on_ui_thread(Box::new(move || drop(menus)));
+        }
+        let dialogs = self
+            .shared
+            .host_dialogs
+            .lock()
+            .map(|mut dialogs| std::mem::take(&mut *dialogs))
+            .unwrap_or_default();
+        let pickers = self
+            .shared
+            .host_pickers
+            .lock()
+            .map(|mut pickers| std::mem::take(&mut *pickers))
+            .unwrap_or_default();
+        if dialogs.is_empty() && pickers.is_empty() {
+            return;
+        }
+        run_on_ui_thread(Box::new(move || {
+            for callback in dialogs.into_values() {
+                callback.0.cont(0, None);
+            }
+            for picker in pickers.into_values() {
+                match picker {
+                    HostPicker::File(callback) => callback.0.cancel(),
+                    HostPicker::Download(callback) => drop(callback),
+                }
+            }
+        }));
     }
 
     /// Opens Chrome DevTools in a separate window, inspecting the element at `inspect_at`
     /// (view coordinates) when given.
     pub(crate) fn show_dev_tools(&self, inspect_at: Option<(i32, i32)>) {
-        if self.closed.get() {
+        // A host page never opens a native DevTools window (`crate::devtools`).
+        if self.closed.get() || self.shared.host_mode {
             return;
         }
         open_dev_tools(&self.browser, inspect_at);
@@ -1333,10 +1645,35 @@ wrap_client! {
                 return 0;
             };
             // Only the main frame's renderer speaks for the page, never a subframe's.
-            if !frame.is_some_and(|f| f.is_main() == 1) {
+            let Some(frame) = frame.filter(|f| f.is_main() == 1) else {
                 return 0;
+            };
+            let name = CefString::from(&message.name()).to_string();
+            if name == crate::host_page::DEVTOOLS_MESSAGE_NAME {
+                // Only a companion's bundled frontend talks to the DevTools bridge.
+                let trusted = self.shared.devtools_frontend
+                    && crate::host_page::is_devtools_frontend_url(
+                        &CefString::from(&frame.url()).to_string(),
+                    );
+                if !trusted {
+                    return 0;
+                }
+                let text = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .unwrap_or_default();
+                let inbound = self
+                    .shared
+                    .devtools_inbound
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(inbound) = inbound {
+                    inbound(&text);
+                }
+                return 1;
             }
-            if CefString::from(&message.name()).to_string() != crate::host_page::MESSAGE_NAME {
+            if name != crate::host_page::MESSAGE_NAME || self.shared.devtools_frontend {
                 return 0;
             }
             let json = message
@@ -1422,8 +1759,33 @@ wrap_jsdialog_handler! {
             message_text: Option<&CefString>,
             default_prompt_text: Option<&CefString>,
             callback: Option<&mut JsdialogCallback>,
-            _suppress_message: Option<&mut c_int>,
+            suppress_message: Option<&mut c_int>,
         ) -> c_int {
+            if self.shared.host_mode {
+                let Some(callback) = callback else {
+                    // Nothing to answer with: suppress it, which reads as "cancel", rather than
+                    // let CEF show a native dialog.
+                    if let Some(suppress) = suppress_message {
+                        *suppress = 1;
+                    }
+                    return 0;
+                };
+                let message = message_text.map(ToString::to_string).unwrap_or_default();
+                let kind = if dialog_type == JsdialogType::CONFIRM {
+                    conn_web_proto::DialogKind::Confirm { message }
+                } else if dialog_type == JsdialogType::PROMPT {
+                    conn_web_proto::DialogKind::Prompt {
+                        message,
+                        default_text: default_prompt_text
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                    }
+                } else {
+                    conn_web_proto::DialogKind::Alert { message }
+                };
+                self.shared.hold_host_dialog(kind, callback);
+                return 1;
+            }
             if !self.shared.intercept_dialogs.load(Ordering::Acquire) {
                 return 0;
             }
@@ -1459,9 +1821,21 @@ wrap_jsdialog_handler! {
             &self,
             _browser: Option<&mut Browser>,
             message_text: Option<&CefString>,
-            _is_reload: c_int,
+            is_reload: c_int,
             callback: Option<&mut JsdialogCallback>,
         ) -> c_int {
+            if self.shared.host_mode {
+                // With no callback there is nothing to answer, and no native dialog either.
+                if let Some(callback) = callback {
+                    self.shared.hold_host_dialog(
+                        conn_web_proto::DialogKind::BeforeUnload {
+                            is_reload: is_reload != 0,
+                        },
+                        callback,
+                    );
+                }
+                return 1;
+            }
             if !self.shared.intercept_dialogs.load(Ordering::Acquire) {
                 return 0;
             }
@@ -1485,6 +1859,23 @@ wrap_jsdialog_handler! {
         }
 
         fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            if self.shared.host_mode {
+                // CEF dismissed the page's dialogs: release their callbacks, and tell the host
+                // so a late answer is refused rather than run.
+                let dismissed = self
+                    .shared
+                    .host_dialogs
+                    .lock()
+                    .map(|mut dialogs| std::mem::take(&mut *dialogs))
+                    .unwrap_or_default();
+                if !dismissed.is_empty() {
+                    let ids = dismissed.keys().copied().collect();
+                    drop(dismissed);
+                    self.shared
+                        .host_signal(crate::host_page::HostSignal::DialogsReset { ids });
+                }
+                return;
+            }
             let cleared = self
                 .shared
                 .pending_js_dialog
@@ -1557,12 +1948,43 @@ wrap_dialog_handler! {
             _browser: Option<&mut Browser>,
             mode: FileDialogMode,
             _title: Option<&CefString>,
-            _default_file_path: Option<&CefString>,
+            default_file_path: Option<&CefString>,
             accept_filters: Option<&mut CefStringList>,
             _accept_extensions: Option<&mut CefStringList>,
             _accept_descriptions: Option<&mut CefStringList>,
             callback: Option<&mut FileDialogCallback>,
         ) -> c_int {
+            if self.shared.host_mode {
+                // Never a native panel. With no callback there is nothing to answer.
+                let Some(callback) = callback else {
+                    return 1;
+                };
+                let mode = if mode == FileDialogMode::OPEN_MULTIPLE {
+                    conn_web_proto::PickerMode::OpenMultiple
+                } else if mode == FileDialogMode::OPEN_FOLDER {
+                    conn_web_proto::PickerMode::OpenFolder
+                } else if mode == FileDialogMode::SAVE {
+                    conn_web_proto::PickerMode::Save
+                } else {
+                    conn_web_proto::PickerMode::Open
+                };
+                let accept_types = accept_filters.map(read_cef_string_list).unwrap_or_default();
+                let default_name = default_file_path
+                    .map(ToString::to_string)
+                    .and_then(|path| {
+                        std::path::Path::new(&path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
+                    .filter(|name| !name.is_empty());
+                self.shared.hold_host_picker(
+                    HostPicker::File(SendFileDialogCallback(callback.clone())),
+                    mode,
+                    accept_types,
+                    default_name,
+                );
+                return 1;
+            }
             if !self.shared.intercept_file_dialogs.load(Ordering::Acquire) {
                 return 0;
             }
@@ -1671,18 +2093,33 @@ const MAX_FAVICON_PNG_BYTES: usize = 64 * 1024;
 wrap_download_image_callback! {
     struct FaviconDownload {
         shared: Arc<Shared>,
+        // The URL of the document that declared the icon, and `favicon_navigation` then.
+        page: String,
+        navigation: u64,
     }
 
     impl DownloadImageCallback {
         // The browser fetched and decoded the page's declared icon; it comes back as PNG, whatever
-        // the source format was. A failed fetch gives no image and nothing is reported.
+        // the source format was. A failed fetch gives no image and nothing is reported, and an
+        // icon that arrives after the main frame navigated belongs to a document that is gone.
         fn on_download_image_finished(
             &self,
             _image_url: Option<&CefString>,
             _http_status_code: c_int,
             image: Option<&mut Image>,
         ) {
-            let Some(png) = image.and_then(|image| image.as_png(2.0, 1, None, None)) else {
+            if self.shared.favicon_navigation.load(Ordering::Acquire) != self.navigation {
+                trace("favicon dropped: the main frame navigated");
+                return;
+            }
+            let Some(image) = image else {
+                trace(&format!("favicon dropped: no image (HTTP {_http_status_code})"));
+                return;
+            };
+            // CEF refuses (returns no PNG) unless both size out-parameters are given.
+            let (mut width, mut height) = (0, 0);
+            let Some(png) = image.as_png(2.0, 1, Some(&mut width), Some(&mut height)) else {
+                trace("favicon dropped: no PNG");
                 return;
             };
             let mut bytes = vec![0_u8; png.size()];
@@ -1692,12 +2129,7 @@ wrap_download_image_callback! {
             {
                 return;
             }
-            let page = self
-                .shared
-                .url
-                .lock()
-                .map(|url| url.clone())
-                .unwrap_or_default();
+            let page = self.page.as_str();
             let callback = self
                 .shared
                 .on_favicon
@@ -1705,14 +2137,16 @@ wrap_download_image_callback! {
                 .ok()
                 .and_then(|slot| slot.clone());
             if let Some(callback) = callback {
-                callback(&page, bytes);
+                callback(page, bytes);
             }
         }
     }
 }
 
 wrap_download_handler! {
-    struct ViewDownloadHandler;
+    struct ViewDownloadHandler {
+        shared: Arc<Shared>,
+    }
 
     impl DownloadHandler {
         // CEF's default answer is "no", which cancels every download, "Save image as…" included.
@@ -1736,6 +2170,21 @@ wrap_download_handler! {
             let Some(callback) = callback else {
                 return 0;
             };
+            if self.shared.host_mode {
+                // The host picks the destination: never a Save panel (`cont(.., 1)`), never
+                // `cont("")` (a temporary directory). The callback waits for its answer, and is
+                // released unexecuted, which cancels the download, if none comes.
+                let default_name = suggested_name
+                    .map(|n| n.to_string())
+                    .filter(|name| !name.is_empty());
+                self.shared.hold_host_picker(
+                    HostPicker::Download(SendBeforeDownloadCallback(callback.clone())),
+                    conn_web_proto::PickerMode::Save,
+                    Vec::new(),
+                    default_name,
+                );
+                return 1;
+            }
             let name = suggested_name.map(|n| n.to_string()).unwrap_or_default();
             let name = if name.is_empty() { "download".to_owned() } else { name };
             let folder = std::env::var_os("HOME")
@@ -1857,6 +2306,37 @@ wrap_context_menu_handler! {
             let (Some(params), Some(model), Some(callback)) = (params, model, callback) else {
                 return 0;
             };
+            if self.shared.host_mode {
+                // A host page's menu goes to its controller, never to native UI or to an
+                // in-process callback; it waits for one answer (`answer_host_menu`).
+                let entries = menu::menu_entries(&read_menu(model));
+                if !entries.iter().any(menu::MenuEntry::is_actionable) {
+                    callback.cancel();
+                    return 1;
+                }
+                let id = next_host_ui_id();
+                let cef_callback = MenuCallback(callback.clone());
+                let reply = ContextMenuReply::new(move |answer| match answer {
+                    Answer::Choose(command_id) => cef_callback.0.cont(
+                        command_id,
+                        EventFlags::from(cef::sys::cef_event_flags_t::EVENTFLAG_NONE),
+                    ),
+                    Answer::Cancel => cef_callback.0.cancel(),
+                });
+                trace(&format!("host menu #{id} held"));
+                if let Ok(mut menus) = self.shared.host_menus.lock() {
+                    menus.insert(id, reply);
+                }
+                self.shared
+                    .host_signal(crate::host_page::HostSignal::ContextMenu {
+                        id,
+                        x: params.xcoord(),
+                        y: params.ycoord(),
+                        entries: menu::to_proto(&entries),
+                    });
+                self.shared.notify_frame();
+                return 1;
+            }
             let host_menu = self
                 .shared
                 .on_context_menu
@@ -1894,6 +2374,21 @@ wrap_context_menu_handler! {
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
         ) {
+            if self.shared.host_mode {
+                // CEF dismissed whatever is still held (an answered menu is no longer held): its
+                // callback is disconnected, so cancelling it on drop does nothing.
+                let held = self
+                    .shared
+                    .host_menus
+                    .lock()
+                    .map(|mut menus| std::mem::take(&mut *menus))
+                    .unwrap_or_default();
+                for id in held.keys() {
+                    self.shared
+                        .host_signal(crate::host_page::HostSignal::ContextMenuDismissed { id: *id });
+                }
+                return;
+            }
             let host_menu = self
                 .shared
                 .on_context_menu
@@ -1921,6 +2416,9 @@ wrap_context_menu_handler! {
             };
             let info = menu_params(params);
             match command {
+                // The host's controller owns Inspect (offscreen DevTools); a host page never
+                // opens a native DevTools window, whoever chose the command.
+                ContextCommand::Inspect if self.shared.host_mode => {}
                 ContextCommand::Inspect => {
                     open_dev_tools(browser, Some((params.xcoord(), params.ycoord())));
                 }
@@ -2156,6 +2654,7 @@ wrap_load_handler! {
             let Some(frame) = frame.filter(|f| f.is_main() == 1) else {
                 return;
             };
+            self.shared.favicon_navigation.fetch_add(1, Ordering::AcqRel);
             let url = CefString::from(&frame.url()).to_string();
             trace(&format!("on_load_start {url} {}", self.shared.since_load()));
             // Run in the frame's own callback, the earliest the browser process can, so a script
@@ -2293,9 +2792,19 @@ wrap_display_handler! {
                 .into_iter()
                 .find(|url| url.starts_with("https://") || url.starts_with("data:image/"))
             else {
+                trace("favicon: no https or data: icon declared");
                 return;
             };
-            let mut callback = FaviconDownload::new(self.shared.clone());
+            trace("favicon declared");
+            // Bound to the document that declares it: its URL and the navigation it belongs to.
+            let navigation = self.shared.favicon_navigation.load(Ordering::Acquire);
+            let page = self
+                .shared
+                .url
+                .lock()
+                .map(|url| url.clone())
+                .unwrap_or_default();
+            let mut callback = FaviconDownload::new(self.shared.clone(), page, navigation);
             host.download_image(
                 Some(&CefString::from(url.as_str())),
                 1,
@@ -2315,6 +2824,7 @@ wrap_display_handler! {
                 return;
             }
             let url = url.map(|u| u.to_string()).unwrap_or_default();
+            self.shared.favicon_navigation.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut current) = self.shared.url.lock() {
                 current.clone_from(&url);
             }

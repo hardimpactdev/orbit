@@ -70,6 +70,31 @@ pub(crate) const ARCHIVES: &[Archive] = &[
     },
 ];
 
+// The table keeps literal digests: CI scripts and the CEF cache key read them from this file.
+// They must equal the CEF-free pins in `lib.rs`, so drift fails the build.
+const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+const _: () = assert!(
+    same_str(ARCHIVES[0].sha256, crate::CEF_ARCHIVE_SHA256_MACOSARM64),
+    "arm64 archive digest drifted from lib.rs"
+);
+const _: () = assert!(
+    same_str(ARCHIVES[1].sha256, crate::CEF_ARCHIVE_SHA256_MACOSX64),
+    "x86-64 archive digest drifted from lib.rs"
+);
+
 impl Archive {
     /// Download URL on the official CEF CDN (`+` percent-encoded as `%2B`).
     pub(crate) fn url(&self) -> String {
@@ -756,6 +781,17 @@ fn helper_plist(name: &str, bundle_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cef_free_pin_is_this_platforms_archive() {
+        if let Some(archive) = current_archive() {
+            assert_eq!(
+                archive.sha256,
+                crate::PINNED_CEF_ARCHIVE_SHA256,
+                "one pinned digest"
+            );
+        }
+    }
 
     #[test]
     fn archive_url_encodes_plus_signs() {

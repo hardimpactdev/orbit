@@ -35,6 +35,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     route
         .delete("node:remove", "/nodes/{node}", remove)
         .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
+    route.delete("node:agent:remove", "/nodes/{node}/agent", remove_agent);
     route.get("node:role:list", "/nodes/{node}/roles", role_list);
     route.post("node:role:add", "/nodes/{node}/roles", role_add);
     route.delete(
@@ -311,8 +312,8 @@ struct AddBody {
     http_port: Option<u16>,
     #[serde(default)]
     https_port: Option<u16>,
-    #[serde(default = "default_harden_ssh")]
-    harden_ssh: bool,
+    #[serde(default)]
+    harden_ssh: Option<bool>,
     /// The HTTP proxy the node's Instance containers use: `http://<host>:<port>`.
     #[serde(default)]
     instance_proxy: Option<String>,
@@ -343,10 +344,6 @@ fn default_ssh_key() -> String {
 
 fn default_login_user() -> String {
     bootstrap::LOGIN_USER.into()
-}
-
-fn default_harden_ssh() -> bool {
-    true
 }
 
 /// `http://<host>:<port>`: a host of letters, digits, `.` and `-` and a port from 1 to 65535. It goes into the
@@ -489,6 +486,8 @@ async fn add(
     body.roles.dedup();
     co_locate_dns(&mut body.roles);
 
+    let is_serving = state.is_serving_node(&body.name);
+    let harden_ssh = body.harden_ssh.unwrap_or(!is_serving);
     let now = Utc::now();
     let deadline = now + state.node_add_timeout;
     let target = Target {
@@ -501,7 +500,7 @@ async fn add(
         login_user: body.login_user,
         http_port,
         https_port,
-        harden_ssh: body.harden_ssh,
+        harden_ssh,
         instance_proxy: body.instance_proxy,
         settings: body.settings,
         roles: body.roles,
@@ -512,7 +511,8 @@ async fn add(
     ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
     // node.add issues the node's NATS key and installs its seed over SSH. A node that never
     // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
-    // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`).
+    // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`), and the
+    // serving host's existing agentless record can adopt Technician in place.
     let (op, revoke_old_identity) = super::transaction(async || {
         ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
         let existing = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?;
@@ -521,7 +521,9 @@ async fn add(
             .is_some_and(|e| e.wireguard_ip.as_deref() != Some(&wireguard_ip));
         let op = operations::record(&name, kind::NODE_ADD, input.clone()).await?;
         if !revoke_old {
-            if existing.is_some() {
+            if existing.is_some() && is_serving {
+                db::prepare_serving_adoption(&name, &target.roles, &target.settings, now).await?;
+            } else if existing.is_some() {
                 db::reenroll_node_with_settings(
                     &name,
                     host,
@@ -628,19 +630,36 @@ async fn check_enrollment(
     roles: &[String],
 ) -> ApiResult<Option<db::Node>> {
     ensure_no_running_node_operation(name).await?;
+    let is_serving = state.is_serving_node(name);
     let existing = db::get_node(name).await?;
-    if let Some(ref node) = existing
-        && !node.can_reenroll()
-    {
-        return Err(ApiError::conflict(
-            "node.exists",
-            format!("node {name} already exists"),
-        ));
+    if let Some(ref node) = existing {
+        let allowed = if is_serving {
+            node.can_adopt_serving()
+        } else {
+            node.can_reenroll()
+        };
+        if !allowed {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {name} already exists"),
+            ));
+        }
+        if is_serving {
+            for role in roles {
+                if let Some(other) = assigned_role_conflict(role, &node.roles) {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "node.role_conflict",
+                        format!("Role [{role}] conflicts with assigned role [{other}]."),
+                    ));
+                }
+            }
+        }
     }
     let existing_address = existing
         .as_ref()
         .and_then(|node| node.wireguard_ip.as_deref());
-    if state.serving_node.as_deref() == Some(name) && existing_address != Some(wireguard_ip) {
+    if is_serving && existing_address != Some(wireguard_ip) {
         return Err(ApiError::conflict(
             "node.serving_host",
             "The serving host's address is configured by the Gateway.",
@@ -1198,6 +1217,49 @@ async fn remove(
             operations::node_remove(s, name, offline).await
         });
     }
+    Ok(accepted(op))
+}
+
+/// Removes Technician from the Gateway's serving host while it is reachable and returns its record
+/// to agentless, keeping its WireGuard address, public key, roles, and access grants intact.
+async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
+    let n = find_node(&node).await?;
+    if !state.is_serving_node(&node) {
+        return Err(ApiError::conflict(
+            "node.not_serving_host",
+            "Only the Gateway's serving host can return to agentless; use node:remove for other Nodes.",
+        ));
+    }
+    if !n.agent || n.platform != "linux" {
+        return Err(ApiError::conflict(
+            "node.executor_unavailable",
+            "This Node runs no agent to remove.",
+        ));
+    }
+    super::require_online_at_request(&state, &n, || {
+        ApiError::conflict("node.unreachable", "The Node does not answer.")
+    })?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    let op = super::transaction(async || {
+        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_running_node_operation(&node).await?;
+        let current = find_node(&node).await?;
+        if !current.agent || current.platform != "linux" {
+            return Err(ApiError::conflict(
+                "node.executor_unavailable",
+                "This Node runs no agent to remove.",
+            ));
+        }
+        super::require_online_at_request(&state, &current, || {
+            ApiError::conflict("node.unreachable", "The Node does not answer.")
+        })?;
+        Ok(operations::record(&node, kind::NODE_AGENT_REMOVE, json!({})).await?)
+    })
+    .await?;
+    let name = node.clone();
+    operations::run(&state, op.clone(), move |s| async move {
+        operations::node_agent_remove(s, name).await
+    });
     Ok(accepted(op))
 }
 

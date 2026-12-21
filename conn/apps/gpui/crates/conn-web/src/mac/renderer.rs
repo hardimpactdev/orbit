@@ -1,16 +1,32 @@
 //! The renderer side of host pages (`crate::host_page`): document-start injection, context
-//! binding and atomic `ExecuteJs`.
+//! binding, atomic `ExecuteJs` and atomic `FillCredential`.
+//!
+//! **Credential fill.** When a host document's main-world context is created, before any page or
+//! document-start script, the renderer compiles [`CREDENTIAL_FILL_SOURCE`] there: it captures the
+//! native DOM accessors (the `window.origin` getter among them) and yields the fill function,
+//! kept beside the binding and never reachable from the page. A `FillCredential` runs in one
+//! renderer task: it checks the nonce, that the bound context is still the frame's live main
+//! world, the URL's origin, and then (inside the function) the native security origin, so a
+//! sandboxed (`null`) or replaced document refuses it. The credential reaches V8 only as a string
+//! argument, never as source, and is never retried in another context.
 //!
 //! [`RendererApp`] is the `App` every CEF helper process runs (`helper.rs`). Its render process
 //! handler does nothing for a browser unless that browser was created with the host's
 //! `extra_info` ([`EXTRA_ARM_PATH`]); Commander's in-process views carry none and are untouched.
 //!
+//! It also serves DevTools companions (`crate::host_page::EXTRA_DEVTOOLS_FRONTEND`): in such a
+//! browser's main frame, and only while that frame is the bundled frontend, it installs the
+//! DevTools bridge before the frontend's first script, and hands the frontend what the browser
+//! process sends it (`DevToolsAPI.dispatchMessage`).
+//!
 //! Every callback here runs on the renderer main thread, so the per-browser state lives in a
 //! thread-local.
 
 use crate::host_page::{
-    self, BrowserMessage, DOCUMENT_START_URL, EXECUTE_URL, EXTRA_ARM_PATH, MESSAGE_NAME,
-    RendererMessage, RendererOutcome, SEAL_GLOBAL,
+    self, BrowserMessage, CREDENTIAL_FILL_SOURCE, DEVTOOLS_BRIDGE_SOURCE, DEVTOOLS_MESSAGE_NAME,
+    DOCUMENT_START_URL, EXECUTE_URL, EXTRA_ARM_PATH, EXTRA_DEVTOOLS_FRONTEND, EXTRA_INERT_CSP,
+    FillField, FillOutcome, FillTarget, MESSAGE_NAME, RendererMessage, RendererOutcome,
+    RendererSecret, SEAL_GLOBAL,
 };
 use cef::*;
 use std::cell::RefCell;
@@ -29,18 +45,150 @@ struct BoundContext {
     context: V8Context,
     origin: String,
     seal: String,
+    /// The document's credential fill function, compiled before any page script.
+    fill: Option<V8Value>,
 }
 
 struct HostBrowser {
     arm: PathBuf,
+    /// A policy page's document policy when its browser was made; the arm's sidecar wins.
+    inert_csp: Option<String>,
     current: Option<BoundContext>,
     /// Live browser objects with this id in this process. Navigating can create the next one
     /// before the previous one is destroyed, so the entry goes only with the last.
     objects: usize,
 }
 
+/// A DevTools companion browser in this process.
+struct FrontendBrowser {
+    /// The frontend document's main-world context the bridge was installed in.
+    context: Option<V8Context>,
+    /// Live browser objects with this id in this process.
+    objects: usize,
+}
+
 thread_local! {
     static BROWSERS: RefCell<HashMap<c_int, HostBrowser>> = RefCell::new(HashMap::new());
+    static FRONTENDS: RefCell<HashMap<c_int, FrontendBrowser>> = RefCell::new(HashMap::new());
+}
+
+/// Whether `frame` is a companion's main frame on the bundled frontend.
+fn is_frontend_frame(browser_id: c_int, frame: &Frame) -> bool {
+    frame.is_main() == 1
+        && host_page::is_devtools_frontend_url(&frame_url(frame))
+        && FRONTENDS.with(|f| f.borrow().contains_key(&browser_id))
+}
+
+// The bridge's native `send`: one frontend message to the browser process.
+wrap_v8_handler! {
+    struct FrontendSend;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> c_int {
+            let Some(text) = arguments
+                .and_then(|args| args.first())
+                .and_then(Option::as_ref)
+                .filter(|value| value.is_string() == 1)
+                .map(|value| CefString::from(&value.string_value()).to_string())
+            else {
+                return 1;
+            };
+            let Some(context) = v8_context_get_current_context() else {
+                return 1;
+            };
+            let (Some(browser), Some(frame)) = (context.browser(), context.frame()) else {
+                return 1;
+            };
+            if !is_frontend_frame(browser.identifier(), &frame) {
+                return 1;
+            }
+            let Some(mut message) =
+                process_message_create(Some(&CefString::from(DEVTOOLS_MESSAGE_NAME)))
+            else {
+                return 1;
+            };
+            if let Some(args) = message.argument_list() {
+                args.set_string(0, Some(&CefString::from(text.as_str())));
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+/// Installs the DevTools bridge in a companion's frontend document, before its first script.
+fn install_frontend_bridge(browser_id: c_int, context: &V8Context) {
+    if context.enter() != 1 {
+        return;
+    }
+    let installed = eval(context, DEVTOOLS_BRIDGE_SOURCE, DOCUMENT_START_URL)
+        .ok()
+        .flatten()
+        .filter(|install| install.is_function() == 1)
+        .and_then(|install| {
+            let mut handler = FrontendSend::new();
+            let send =
+                v8_value_create_function(Some(&CefString::from("send")), Some(&mut handler))?;
+            install.execute_function(None, Some(&[Some(send)]))
+        })
+        .is_some_and(|result| result.is_bool() == 1 && result.bool_value() == 1);
+    context.exit();
+    if installed {
+        FRONTENDS.with(|f| {
+            if let Some(frontend) = f.borrow_mut().get_mut(&browser_id) {
+                frontend.context = Some(context.clone());
+            }
+        });
+    }
+}
+
+/// Hands a companion's frontend one CDP envelope from the browser process, only in the document
+/// the bridge was installed in.
+fn dispatch_to_frontend(browser: &Browser, text: &str) {
+    let Some(frame) = browser.main_frame() else {
+        return;
+    };
+    let id = browser.identifier();
+    if !is_frontend_frame(id, &frame) {
+        return;
+    }
+    let live = frame.v8_context();
+    let context = FRONTENDS.with(|f| f.borrow().get(&id).and_then(|b| b.context.clone()));
+    let Some(context) = context.filter(|c| {
+        c.is_valid() == 1
+            && live
+                .clone()
+                .is_some_and(|mut live| c.is_same(Some(&mut live)) == 1)
+    }) else {
+        return;
+    };
+    if context.enter() != 1 {
+        return;
+    }
+    if let Some(global) = context.global() {
+        // The embedder's queueing `DevToolsAPI`, or the frontend's own API when it has none.
+        let target = ["DevToolsAPI", "InspectorFrontendAPI"]
+            .into_iter()
+            .find_map(|name| {
+                let mut api = global
+                    .value_bykey(Some(&CefString::from(name)))
+                    .filter(|api| api.is_object() == 1)?;
+                let dispatch = api
+                    .value_bykey(Some(&CefString::from("dispatchMessage")))
+                    .filter(|f| f.is_function() == 1)?;
+                let argument = v8_value_create_string(Some(&CefString::from(text)));
+                dispatch.execute_function(Some(&mut api), Some(&[argument]))
+            });
+        let _ = target;
+    }
+    context.exit();
 }
 
 fn send(frame: &Frame, message: &RendererMessage) {
@@ -51,8 +199,11 @@ fn send(frame: &Frame, message: &RendererMessage) {
     else {
         return;
     };
-    if let Some(args) = process_message.argument_list() {
-        args.set_string(0, Some(&CefString::from(json.as_str())));
+    let Some(args) = process_message.argument_list() else {
+        return;
+    };
+    if args.set_string(0, Some(&CefString::from(json.as_str()))) != 1 {
+        return;
     }
     frame.send_process_message(ProcessId::BROWSER, Some(&mut process_message));
 }
@@ -166,7 +317,11 @@ fn to_json(value: Option<&V8Value>, depth: usize, budget: &mut usize) -> serde_j
 /// Binds a new main-frame document: claims its arm, runs its document-start scripts before any
 /// page script, and reports the binding.
 fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
-    let Some(arm) = BROWSERS.with(|b| b.borrow().get(&browser_id).map(|h| h.arm.clone())) else {
+    let Some((arm, inert_csp)) = BROWSERS.with(|b| {
+        b.borrow()
+            .get(&browser_id)
+            .map(|h| (h.arm.clone(), h.inert_csp.clone()))
+    }) else {
         return;
     };
     let (Some(nonce), Some(seal)) = (host_page::random_hex(), host_page::random_hex()) else {
@@ -177,12 +332,38 @@ fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
     let origin = host_page::origin_of(&url);
     let armed = host_page::claim_arm(&arm, &nonce);
     let mut injected = Vec::new();
-    if let Some(armed) = armed.as_ref()
-        && context.enter() == 1
-    {
-        for script in host_page::scripts_for(armed, &origin) {
-            if eval(context, &script.source, DOCUMENT_START_URL).is_ok() {
-                injected.push(script.id.clone());
+    let mut fill = None;
+    // A policy page's document without a response carries no policy of its own: add it before
+    // anything else runs (the request hooks never see a WebSocket).
+    let inert_csp = inert_csp
+        .filter(|_| host_page::is_inert_document_url(&url))
+        .map(|initial| host_page::read_inert_csp(&arm).unwrap_or(initial));
+    if context.enter() == 1 {
+        if let Some(csp) = inert_csp.as_deref() {
+            let placed = eval(
+                context,
+                &host_page::inert_csp_source(csp),
+                DOCUMENT_START_URL,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.is_bool() == 1 && value.bool_value() == 1);
+            if !placed {
+                // Without its policy the document runs nothing of the controller's.
+                context.exit();
+                return;
+            }
+        }
+        // First, before the controller's document-start scripts and the page's own.
+        fill = eval(context, CREDENTIAL_FILL_SOURCE, DOCUMENT_START_URL)
+            .ok()
+            .flatten()
+            .filter(|fill| fill.is_function() == 1);
+        if let Some(armed) = armed.as_ref() {
+            for script in host_page::scripts_for(armed, &origin) {
+                if eval(context, &script.source, DOCUMENT_START_URL).is_ok() {
+                    injected.push(script.id.clone());
+                }
             }
         }
         context.exit();
@@ -194,6 +375,7 @@ fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
                 context: context.clone(),
                 origin: origin.clone(),
                 seal: seal.clone(),
+                fill,
             });
         }
     });
@@ -287,6 +469,106 @@ fn execute(browser: &Browser, ticket: u64, nonce: &str, origin: &str, source: &s
     send(&frame, &RendererMessage::Result { ticket, outcome });
 }
 
+/// One accepted credential fill.
+struct FillRequest {
+    ticket: u64,
+    nonce: String,
+    origin: String,
+    field: FillField,
+    target: FillTarget,
+    value: RendererSecret,
+    lock: bool,
+}
+
+/// Whether `origin` is a serialized `http` or `https` tuple origin.
+fn is_web_origin(origin: &str) -> bool {
+    url::Url::parse(origin).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.origin().is_tuple()
+            && url.origin().ascii_serialization() == origin
+    })
+}
+
+/// Runs an accepted `FillCredential` in one task, only in the context and origin it was accepted
+/// for, and answers it.
+fn fill_credential(browser: &Browser, request: FillRequest) {
+    let Some(frame) = browser.main_frame() else {
+        return;
+    };
+    let live = frame.v8_context();
+    let browser_id = browser.identifier();
+    let bound = BROWSERS.with(|b| {
+        b.borrow().get(&browser_id).and_then(|h| {
+            h.current.as_ref().map(|c| {
+                (
+                    c.nonce.clone(),
+                    c.context.clone(),
+                    c.origin.clone(),
+                    c.fill.clone(),
+                )
+            })
+        })
+    });
+    let current = bound.filter(|(bound_nonce, context, _, _)| {
+        *bound_nonce == request.nonce
+            && context.is_valid() == 1
+            && live
+                .clone()
+                .is_some_and(|mut live| context.is_same(Some(&mut live)) == 1)
+    });
+    let outcome = match current {
+        None => FillOutcome::DocumentChanged,
+        Some((_, mut context, bound_origin, fill)) => {
+            let actual = host_page::origin_of(&frame_url(&frame));
+            if !is_web_origin(&request.origin)
+                || actual != request.origin
+                || bound_origin != request.origin
+            {
+                FillOutcome::OriginMismatch
+            } else {
+                match fill {
+                    // Without the function compiled before the page's scripts, nothing runs.
+                    None => FillOutcome::InsertFailed,
+                    Some(fill) => run_fill(&fill, &mut context, &request),
+                }
+            }
+        }
+    };
+    send(
+        &frame,
+        &RendererMessage::FillResult {
+            ticket: request.ticket,
+            nonce: request.nonce,
+            outcome,
+        },
+    );
+}
+
+/// Calls the document's fill function; the credential is a V8 string argument only.
+fn run_fill(fill: &V8Value, context: &mut V8Context, request: &FillRequest) -> FillOutcome {
+    let string = |text: &str| v8_value_create_string(Some(&CefString::from(text)));
+    let (selector, prefer_focused) = match &request.target {
+        FillTarget::Selector { css } => (string(css), false),
+        FillTarget::Auto { prefer_focused } => (v8_value_create_null(), *prefer_focused),
+    };
+    let arguments = [
+        v8_value_create_string(Some(&CefString::from(request.value.expose()))),
+        string(request.field.as_str()),
+        selector,
+        v8_value_create_bool(c_int::from(prefer_focused)),
+        v8_value_create_bool(c_int::from(request.lock)),
+        string(&request.origin),
+    ];
+    if arguments.iter().any(Option::is_none) {
+        return FillOutcome::InsertFailed;
+    }
+    let result = fill.execute_function_with_context(Some(context), None, Some(&arguments));
+    match result.filter(|value| value.is_string() == 1) {
+        Some(code) => FillOutcome::from_code(&CefString::from(&code.string_value()).to_string()),
+        None => FillOutcome::InsertFailed,
+    }
+}
+
 wrap_render_process_handler! {
     pub(crate) struct HostRenderProcessHandler {
         loads: LoadHandler,
@@ -301,6 +583,18 @@ wrap_render_process_handler! {
             let (Some(browser), Some(extra)) = (browser, extra_info) else {
                 return;
             };
+            if extra.has_key(Some(&CefString::from(EXTRA_DEVTOOLS_FRONTEND))) == 1 {
+                FRONTENDS.with(|f| {
+                    f.borrow_mut()
+                        .entry(browser.identifier())
+                        .or_insert(FrontendBrowser {
+                            context: None,
+                            objects: 0,
+                        })
+                        .objects += 1;
+                });
+                return;
+            }
             let key = CefString::from(EXTRA_ARM_PATH);
             if extra.has_key(Some(&key)) != 1 {
                 return;
@@ -309,12 +603,16 @@ wrap_render_process_handler! {
             if !arm.is_absolute() {
                 return;
             }
+            let csp_key = CefString::from(EXTRA_INERT_CSP);
+            let inert_csp = (extra.has_key(Some(&csp_key)) == 1)
+                .then(|| CefString::from(&extra.string(Some(&csp_key))).to_string());
             let id = browser.identifier();
             BROWSERS.with(|b| {
                 b.borrow_mut()
                     .entry(id)
                     .or_insert(HostBrowser {
                         arm,
+                        inert_csp,
                         current: None,
                         objects: 0,
                     })
@@ -325,6 +623,15 @@ wrap_render_process_handler! {
         fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
                 let id = browser.identifier();
+                FRONTENDS.with(|f| {
+                    let mut frontends = f.borrow_mut();
+                    if let Some(frontend) = frontends.get_mut(&id) {
+                        frontend.objects = frontend.objects.saturating_sub(1);
+                        if frontend.objects == 0 {
+                            frontends.remove(&id);
+                        }
+                    }
+                });
                 BROWSERS.with(|b| {
                     let mut browsers = b.borrow_mut();
                     if let Some(host) = browsers.get_mut(&id) {
@@ -351,6 +658,12 @@ wrap_render_process_handler! {
                 return;
             };
             let id = browser.identifier();
+            if is_frontend_frame(id, frame) {
+                if is_main_world(frame, context) {
+                    install_frontend_bridge(id, context);
+                }
+                return;
+            }
             if frame.is_main() != 1 || !BROWSERS.with(|b| b.borrow().contains_key(&id)) {
                 return;
             }
@@ -405,7 +718,19 @@ wrap_render_process_handler! {
             if source_process != ProcessId::BROWSER {
                 return 0;
             }
-            if CefString::from(&message.name()).to_string() != MESSAGE_NAME {
+            let name = CefString::from(&message.name()).to_string();
+            if name == DEVTOOLS_MESSAGE_NAME {
+                if !FRONTENDS.with(|f| f.borrow().contains_key(&browser.identifier())) {
+                    return 0;
+                }
+                let text = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .unwrap_or_default();
+                dispatch_to_frontend(browser, &text);
+                return 1;
+            }
+            if name != MESSAGE_NAME {
                 return 0;
             }
             let id = browser.identifier();
@@ -423,6 +748,26 @@ wrap_render_process_handler! {
                     origin,
                     source,
                 }) => execute(browser, ticket, &nonce, &origin, &source),
+                Ok(BrowserMessage::FillCredential {
+                    ticket,
+                    nonce,
+                    origin,
+                    field,
+                    target,
+                    value,
+                    lock,
+                }) => fill_credential(
+                    browser,
+                    FillRequest {
+                        ticket,
+                        nonce,
+                        origin,
+                        field,
+                        target,
+                        value,
+                        lock,
+                    },
+                ),
                 Err(_) => {}
             }
             1

@@ -10,7 +10,7 @@ sequenceDiagram
   participant D as Database<br/>task records
   C->>G: task:update<br/>PATCH /api/v1/tasks/{task}
   %%> Request:
-  %%> - a task takes `title`, `brief`, `status` (`backlog` or `todo`), `mode` (`automated` or `interactive`), its own `deliverables` and `runner`; a subtask takes `title`, `brief`, `deliverables` and `position`
+  %%> - a task takes `title`, `brief`, `status` (`backlog` or `todo`), `mode` (`automated` or `interactive`), its own `deliverables`, `runner` and `blocked_by` (top-level task IDs from any Project); a subtask takes `title`, `brief`, `deliverables` and `position`
   %%> - MCP: `tools/call` `task-update` with `{ "task": <id>, ... }`
   Note over G: Authenticate and read the body<br/>switch · task · known fields
   %%> Checks:
@@ -23,7 +23,8 @@ sequenceDiagram
   else a task
     Note over G: Check the change against the status<br/>reservation · backlog · deliverables · runner
     %%> Checks:
-    %%> - a `todo` task that has reserved its Instance (a start ran or waits) takes no change (`409 tasks.provisioning`); retry the start or cancel the task
+    %%> - a `todo` task that has reserved its Instance (a start ran or waits) takes no change (`409 tasks.provisioning`); retry the start or cancel the task. Only a start that waits for its blockers (`tasks.blocked`, also flagged `blocker_ended`) takes an update that changes only `blocked_by`
+    %%> - `blocked_by` changes only in `backlog` or `todo` (`409 tasks.blocked_by_locked`); the task itself, a subtask, an unknown task, an ID twice or a direct or indirect cycle is refused (`422 validation_failed`). The list replaces the old one, an empty list clears it, and it never records a brief version. In `todo`, once the update commits, Orbit looks at the start again: a resolved `blocker_ended` clears and the start goes ahead when every blocker completed
     %%> - `title`, `brief` and `mode` change only in `backlog` (`409 tasks.not_in_backlog`); an interactive task cannot have subtasks (`422 validation_failed`)
     %%> - the task's own `deliverables` change only when it has no subtasks, and only in `backlog` or `todo` (`409 tasks.deliverables_locked`); in `todo` the new list must not be empty (`422 tasks.subtask_deliverables_missing`) and needs a `command` deliverable unless the brief has a `Proof` section (`422 tasks.command_deliverable_required`)
     %%> - `runner` changes only in `backlog` or `todo` (`409 tasks.runner_locked`); a runner whose node is unknown or not macOS, or whose `vm_template` is invalid, is refused (`422 validation.failed`)
@@ -45,7 +46,7 @@ sequenceDiagram
         G->>D: Save the task in todo and queue its start<br/>ready_at on the first move · start_requested_at · task.updated
         %%> What it does:
         %%> - in the same transaction, reserves the task's Instance name and records its requested start; once the transaction commits, the start begins as an automatic resume of `task:start` (see `task/start`)
-        %%> - full macOS VM slots, a full Linux fleet or a refreshing default make the start wait in `todo` with `start_waiting`; any other failure flags `needs_attention` `start_failed`, and `task:start` retries it
+        %%> - a blocker that has not completed holds the start in `todo` with `start_waiting.code` `tasks.blocked` and no Operation (see `task/start`); full macOS VM slots, a full Linux fleet or a refreshing default make the start wait in `todo` with `start_waiting`; any other failure flags `needs_attention` `start_failed`, and `task:start` retries it
         G-->>C: 200 OK<br/>task · status todo
       end
     else todo to backlog, or an edit

@@ -330,6 +330,7 @@ fn polar_release_timeout(params: &Value) -> Duration {
 pub mod kind {
     pub const NODE_ADD: &str = "node.add";
     pub const NODE_REMOVE: &str = "node.remove";
+    pub const NODE_AGENT_REMOVE: &str = "node.agent_remove";
     pub const ROLE_ADD: &str = "node.role_add";
     pub const ROLE_REMOVE: &str = "node.role_remove";
     pub const ACTION: &str = "node.action";
@@ -558,6 +559,7 @@ pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>
         }
         kind::NODE_ADD
         | kind::NODE_REMOVE
+        | kind::NODE_AGENT_REMOVE
         | kind::ROLE_ADD
         | kind::ROLE_REMOVE
         | kind::NODE_CONVERGE

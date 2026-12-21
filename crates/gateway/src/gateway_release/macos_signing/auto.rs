@@ -44,7 +44,8 @@ use orbit_gateway_core::macos_signing::{
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
     ApprovedHelper, COMMANDER_CEF_HOST_BUNDLE_PATH, COMMANDER_FLAT_CEF_HELPERS,
-    COMMANDER_NESTED_CEF_HOST_HELPERS, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
+    COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
+    COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_EXTRACTED_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, SIGNING_HOST, Sha256Hex,
     is_valid_release_version, is_valid_source_commit,
@@ -129,6 +130,10 @@ const COMMANDER_MACOS_ENTRIES: &[&str] = &[
 /// CEF host layout.
 const COMMANDER_NESTED_MACOS_ENTRIES: &[&str] =
     &["conn-app", "conn-browser-panel", "conn-database-helper"];
+
+/// Optional outer `Commander.app/Contents/MacOS/` executable for the lazily started panel service
+/// daemon. Accepted in both the flat and nested layouts, never inside the nested CEF host.
+const COMMANDER_PANEL_SERVICE_ENTRY: &str = "conn-panel-service";
 
 /// Exact set of executable files required under
 /// `Commander.app/Contents/Helpers/Commander CEF Host.app/Contents/MacOS/`.
@@ -1485,7 +1490,10 @@ fn require_identical_cef_helpers(
 
 /// Verifies the unsigned Commander ZIP and returns the exact helper layout it carries: the legacy
 /// flat-CEF layout ([`COMMANDER_FLAT_CEF_HELPERS`]) or the nested CEF host layout
-/// ([`COMMANDER_NESTED_CEF_HOST_HELPERS`]). Mixed layouts are refused.
+/// ([`COMMANDER_NESTED_CEF_HOST_HELPERS`]), each optionally with a non-empty outer
+/// `Contents/MacOS/conn-panel-service` ([`COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`],
+/// [`COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]). Mixed layouts, an empty panel
+/// service, and a panel service inside the nested CEF host are refused.
 fn verify_commander_unsigned_zip(
     zip_bytes: &[u8],
     expected_version: &str,
@@ -1523,6 +1531,7 @@ fn verify_commander_unsigned_zip(
     let mut host_info_plist_bytes: Option<Vec<u8>> = None;
     let mut host_cef_helper_digest: Option<(u64, [u8; 32])> = None;
     let mut host_cef_renderer_digest: Option<(u64, [u8; 32])> = None;
+    let mut panel_service_present = false;
 
     for index in 0..inner.len() {
         let mut entry = inner.by_index(index).map_err(|err| {
@@ -1592,6 +1601,19 @@ fn verify_commander_unsigned_zip(
             )));
         }
         if entry.is_dir() {
+            for (prefix, location) in [
+                (&macos_prefix, "Contents/MacOS/"),
+                (&host_macos_prefix, "Commander CEF Host.app Contents/MacOS/"),
+            ] {
+                if name
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rel| !rel.is_empty())
+                {
+                    return Err(SignError::PolicyViolation(format!(
+                        "unexpected directory {name:?} under {location}"
+                    )));
+                }
+            }
             continue;
         }
 
@@ -1609,12 +1631,22 @@ fn verify_commander_unsigned_zip(
                 "conn-cef-renderer" => {
                     cef_renderer_digest = Some(digest_commander_helper(&mut entry, rel)?);
                 }
+                COMMANDER_PANEL_SERVICE_ENTRY => {
+                    // Bounded read proves the optional daemon is non-empty and matches its header.
+                    digest_commander_helper(&mut entry, rel)?;
+                    panel_service_present = true;
+                }
                 _ => {}
             }
         } else if let Some(rel) = name.strip_prefix(&host_macos_prefix) {
             if rel.is_empty() || rel.contains('/') {
                 return Err(SignError::PolicyViolation(format!(
                     "unexpected nested path {name:?} under Commander CEF Host.app Contents/MacOS/"
+                )));
+            }
+            if rel == COMMANDER_PANEL_SERVICE_ENTRY {
+                return Err(SignError::PolicyViolation(format!(
+                    "{COMMANDER_PANEL_SERVICE_ENTRY} is only permitted in the outer Commander.app Contents/MacOS/, not inside the nested Commander CEF Host.app ({name:?})"
                 )));
             }
             host_macos_entries.insert(rel.to_owned());
@@ -1698,6 +1730,14 @@ fn verify_commander_unsigned_zip(
 
     let as_set =
         |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| (*s).to_owned()).collect() };
+    // The optional panel service joins the outer `Contents/MacOS/` set of either layout.
+    let outer_set = |names: &[&str]| -> BTreeSet<String> {
+        let mut set = as_set(names);
+        if panel_service_present {
+            set.insert(COMMANDER_PANEL_SERVICE_ENTRY.to_owned());
+        }
+        set
+    };
     let helpers = if host_present {
         if macos_entries.contains("conn-cef-helper") || macos_entries.contains("conn-cef-renderer")
         {
@@ -1705,7 +1745,7 @@ fn verify_commander_unsigned_zip(
                 "Commander unsigned ZIP mixes flat Contents/MacOS CEF helpers with the nested Commander CEF Host.app".into(),
             ));
         }
-        let expected_macos = as_set(COMMANDER_NESTED_MACOS_ENTRIES);
+        let expected_macos = outer_set(COMMANDER_NESTED_MACOS_ENTRIES);
         if macos_entries != expected_macos {
             return Err(SignError::PolicyViolation(format!(
                 "Commander Contents/MacOS entries {macos_entries:?} did not match exact approved nested CEF host layout set {expected_macos:?}"
@@ -1723,16 +1763,24 @@ fn verify_commander_unsigned_zip(
             "CEF Host.app",
         )?;
         verify_commander_cef_host_info_plist(host_info_plist_bytes.as_deref())?;
-        COMMANDER_NESTED_CEF_HOST_HELPERS
+        if panel_service_present {
+            COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
+        } else {
+            COMMANDER_NESTED_CEF_HOST_HELPERS
+        }
     } else {
-        let expected_macos = as_set(COMMANDER_MACOS_ENTRIES);
+        let expected_macos = outer_set(COMMANDER_MACOS_ENTRIES);
         if macos_entries != expected_macos {
             return Err(SignError::PolicyViolation(format!(
                 "Commander Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
             )));
         }
         require_identical_cef_helpers(cef_helper_digest, cef_renderer_digest, "flat")?;
-        COMMANDER_FLAT_CEF_HELPERS
+        if panel_service_present {
+            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS
+        } else {
+            COMMANDER_FLAT_CEF_HELPERS
+        }
     };
 
     let Some(plist_raw) = info_plist_bytes else {

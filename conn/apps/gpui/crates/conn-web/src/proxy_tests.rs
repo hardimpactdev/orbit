@@ -63,6 +63,9 @@ fn snapshot(revision: u64, title: &str, generation: u64) -> PageSnapshot {
             scale_milli: 2000,
         }),
         devtools_open: false,
+        devtools: None,
+        devtools_parent: None,
+        credential_locked: false,
     }
 }
 
@@ -96,6 +99,7 @@ fn create(fx: &mut Fixture) -> PageHandle {
                     role: Role::Controller,
                     epoch: Some(ControllerEpoch(1)),
                     snapshot: snapshot(1, "one", 1),
+                    document_blob: None,
                 },
                 None,
             )
@@ -326,6 +330,7 @@ fn only_the_last_handle_for_a_page_detaches() {
                     role: Role::Controller,
                     epoch: Some(ControllerEpoch(2)),
                     snapshot: snapshot(2, "two", 1),
+                    document_blob: None,
                 },
                 None,
             )
@@ -350,5 +355,628 @@ fn only_the_last_handle_for_a_page_detaches() {
         recv(&mut fx.host),
         ClientToHost::Detach { page: PAGE },
         "the last handle detaches"
+    );
+}
+
+#[test]
+fn a_devtools_companion_is_attached_before_its_ring_and_driven_with_the_parent_epoch() {
+    const COMPANION: PageId = PageId(8);
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    page.open_devtools(Some((10.0, 20.0))).expect("open");
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::OpenDevTools {
+            page: PAGE,
+            epoch: ControllerEpoch(1),
+            inspect_at: Some((10.0, 20.0)),
+        }
+    );
+    // A ring for a page the client does not know is dropped; the companion's is announced first.
+    let companion = PageSnapshot {
+        page: COMPANION,
+        url: "devtools://devtools/bundled/devtools_app.html".into(),
+        devtools_parent: Some(PAGE),
+        ..snapshot(1, "DevTools", 1)
+    };
+    fx.host
+        .send_message(
+            &HostToClient::DevToolsAttached {
+                parent: PAGE,
+                epoch: ControllerEpoch(1),
+                snapshot: companion,
+            },
+            None,
+        )
+        .expect("attached");
+    let mut writer = FrameRingWriter::create(64, 32, 1).expect("ring");
+    let geometry = writer.geometry();
+    fx.host
+        .send_message(
+            &HostToClient::FrameRing(FrameRingAnnouncement {
+                page: COMPANION,
+                geometry: FrameGeometry {
+                    generation: geometry.generation,
+                    width: geometry.width,
+                    height: geometry.height,
+                    scale_milli: 2000,
+                },
+            }),
+            Some(writer.fd()),
+        )
+        .expect("ring");
+    fill(&mut writer, 0x44);
+    wait_for(
+        &fx.proxy,
+        |e| matches!(e, HostToClient::FrameRing(r) if r.page == COMPANION),
+    );
+
+    let mut devtools = page.devtools().expect("companion handle");
+    assert_eq!(devtools.id(), COMPANION);
+    assert_eq!(devtools.devtools_parent(), Some(PAGE));
+    assert_eq!(
+        devtools.epoch(),
+        Some(ControllerEpoch(1)),
+        "the parent's epoch"
+    );
+    let frame = devtools
+        .read_frame()
+        .expect("the companion's ring was kept");
+    assert!(frame.bgra.iter().all(|&b| b == 0x44));
+    devtools.resize(64, 64, 2000).expect("resize companion");
+    assert!(matches!(
+        recv(&mut fx.host),
+        ClientToHost::Resize {
+            page: COMPANION,
+            epoch: ControllerEpoch(1),
+            ..
+        }
+    ));
+    assert!(
+        fx.proxy.devtools_handle(PAGE).is_err(),
+        "an ordinary page is no companion"
+    );
+
+    page.reply_menu(MenuId(3), Some(conn_web_proto::INSPECT_COMMAND_ID))
+        .expect("menu reply");
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::ContextMenuReply(ContextMenuReply {
+            id: MenuId(3),
+            epoch: ControllerEpoch(1),
+            command: Some(conn_web_proto::INSPECT_COMMAND_ID),
+        })
+    );
+    page.close_devtools().expect("close devtools");
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::CloseDevTools {
+            page: PAGE,
+            epoch: ControllerEpoch(1),
+        }
+    );
+    fx.host
+        .send_message(
+            &HostToClient::PageClosed {
+                page: COMPANION,
+                reason: CloseReason::Closed,
+            },
+            None,
+        )
+        .expect("closed");
+    wait_for(&fx.proxy, |e| matches!(e, HostToClient::PageClosed { .. }));
+    assert_eq!(devtools.closed(), Some(CloseReason::Closed));
+    assert!(
+        page.devtools().is_none(),
+        "a closed companion has no new handles"
+    );
+}
+
+/// Attaches through the proxy while `host` answers with `role`, `epoch` and `blob`.
+fn attach_with(
+    fx: &mut Fixture,
+    role: Role,
+    epoch: Option<ControllerEpoch>,
+    blob: Option<DocumentBlob>,
+) -> PageHandle {
+    std::thread::scope(|scope| {
+        let proxy = &fx.proxy;
+        let pending = scope.spawn(move || proxy.attach(PAGE, role));
+        let ClientToHost::Attach { request, .. } = recv(&mut fx.host) else {
+            panic!("expected Attach");
+        };
+        fx.host
+            .send_message(
+                &HostToClient::Attached {
+                    request,
+                    role,
+                    epoch,
+                    snapshot: snapshot(2, "two", 1),
+                    document_blob: blob,
+                },
+                None,
+            )
+            .expect("attached");
+        pending.join().expect("attach thread").expect("attach")
+    })
+}
+
+fn blob(document: u64) -> DocumentBlob {
+    DocumentBlob {
+        document: DocumentId(document),
+        blob: OpaqueBlob(b"bridge-credentials".to_vec()),
+    }
+}
+
+/// Waits until the receive thread applied everything the host sent before `marker`.
+fn sync(fx: &mut Fixture, marker: &str) {
+    fx.host
+        .send_message(
+            &HostToClient::NewTabRequested {
+                page: PAGE,
+                url: marker.into(),
+            },
+            None,
+        )
+        .expect("marker");
+    wait_for(
+        &fx.proxy,
+        |event| matches!(event, HostToClient::NewTabRequested { url, .. } if url == marker),
+    );
+}
+
+#[test]
+fn a_controller_recovers_its_document_blob_until_the_document_or_control_changes() {
+    let mut fx = fixture();
+    let page = attach_with(
+        &mut fx,
+        Role::Controller,
+        Some(ControllerEpoch(2)),
+        Some(blob(1)),
+    );
+    assert_eq!(
+        page.document_blob(),
+        Some((DocumentId(1), OpaqueBlob(b"bridge-credentials".to_vec()))),
+        "the attach recovers the committed document's blob"
+    );
+    // A write is not acknowledged, so it does not change the recovered value.
+    page.set_document_blob(DocumentId(1), "https://panel.test", OpaqueBlob(vec![9]))
+        .expect("send blob");
+    assert!(matches!(
+        recv(&mut fx.host),
+        ClientToHost::SetDocumentBlob { blob, .. } if blob.0 == [9]
+    ));
+    assert_eq!(page.document_blob().map(|(d, _)| d), Some(DocumentId(1)));
+
+    // A new document clears it.
+    fx.host
+        .send_message(
+            &HostToClient::DocumentCommitted(conn_web_proto::DocumentCommitted {
+                page: PAGE,
+                document: DocumentId(2),
+                url: "https://panel.test/next".into(),
+                origin: "https://panel.test".into(),
+            }),
+            None,
+        )
+        .expect("commit");
+    sync(&mut fx, "after-commit");
+    assert_eq!(page.document_blob(), None, "a commit clears the blob");
+
+    // Revocation clears it.
+    let again = attach_with(
+        &mut fx,
+        Role::Controller,
+        Some(ControllerEpoch(3)),
+        Some(blob(1)),
+    );
+    assert!(again.document_blob().is_some());
+    fx.host
+        .send_message(
+            &HostToClient::ControlRevoked {
+                page: PAGE,
+                epoch: ControllerEpoch(4),
+            },
+            None,
+        )
+        .expect("revoke");
+    sync(&mut fx, "after-revoke");
+    assert_eq!(page.document_blob(), None, "revocation clears the blob");
+
+    // A blob for another document than the snapshot's is never cached, and an observer
+    // attach never holds one (a downgrade clears it).
+    let _controller = attach_with(
+        &mut fx,
+        Role::Controller,
+        Some(ControllerEpoch(5)),
+        Some(blob(9)),
+    );
+    assert_eq!(page.document_blob(), None, "a stale blob is ignored");
+    let _ = attach_with(
+        &mut fx,
+        Role::Controller,
+        Some(ControllerEpoch(6)),
+        Some(blob(1)),
+    );
+    assert!(page.document_blob().is_some());
+    let _observer = attach_with(&mut fx, Role::Observer, None, Some(blob(1)));
+    assert_eq!(page.document_blob(), None, "a downgrade clears the blob");
+
+    // Close clears it.
+    let _ = attach_with(
+        &mut fx,
+        Role::Controller,
+        Some(ControllerEpoch(7)),
+        Some(blob(1)),
+    );
+    assert!(page.document_blob().is_some());
+    fx.host
+        .send_message(
+            &HostToClient::PageClosed {
+                page: PAGE,
+                reason: CloseReason::Closed,
+            },
+            None,
+        )
+        .expect("close");
+    sync(&mut fx, "after-close");
+    assert_eq!(page.document_blob(), None, "a close clears the blob");
+}
+
+#[test]
+fn a_disconnect_clears_the_document_blob() {
+    let mut fx = fixture();
+    let page = attach_with(
+        &mut fx,
+        Role::Controller,
+        Some(ControllerEpoch(2)),
+        Some(blob(1)),
+    );
+    assert!(page.document_blob().is_some());
+    fx.host.shutdown();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fx.proxy.closed().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fx.proxy.closed().is_some(), "the proxy sees the disconnect");
+    assert_eq!(page.document_blob(), None, "a disconnect clears the blob");
+}
+
+#[test]
+fn the_cursor_is_cached_and_reported() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    assert_eq!(page.cursor(), Cursor::Default);
+    fx.host
+        .send_message(
+            &HostToClient::CursorChanged {
+                page: PAGE,
+                cursor: Cursor::Pointer,
+            },
+            None,
+        )
+        .expect("cursor");
+    wait_for(&fx.proxy, |event| {
+        matches!(
+            event,
+            HostToClient::CursorChanged {
+                cursor: Cursor::Pointer,
+                ..
+            }
+        )
+    });
+    assert_eq!(page.cursor(), Cursor::Pointer);
+}
+
+#[test]
+fn typed_page_commands_carry_the_controller_epoch() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    let epoch = ControllerEpoch(1);
+    page.go_back().expect("back");
+    page.go_forward().expect("forward");
+    page.reload().expect("reload");
+    page.set_visible(false, HiddenMode::KeepRunning)
+        .expect("visible");
+    page.set_frame_rate(30).expect("fps");
+    page.set_policy(PagePolicy::default()).expect("policy");
+    page.set_navigation_origin(Some("https://panel.test"))
+        .expect("origin");
+    page.register_script_template(ScriptTokenTemplate {
+        id: "t".into(),
+        source: "x(\"T\")".into(),
+        placeholder: "\"T\"".into(),
+        world: ScriptWorld::Main,
+        origins: vec![],
+        all_frames: false,
+    })
+    .expect("register");
+    page.unregister_script_template("t").expect("unregister");
+    page.cdp_subscribe(["Network"]).expect("subscribe");
+    let expected = [
+        ClientToHost::History {
+            page: PAGE,
+            epoch,
+            delta: -1,
+        },
+        ClientToHost::History {
+            page: PAGE,
+            epoch,
+            delta: 1,
+        },
+        ClientToHost::History {
+            page: PAGE,
+            epoch,
+            delta: 0,
+        },
+        ClientToHost::SetVisible {
+            page: PAGE,
+            epoch,
+            visible: false,
+            hidden_mode: HiddenMode::KeepRunning,
+        },
+        ClientToHost::SetFrameRate {
+            page: PAGE,
+            epoch,
+            frames_per_second: 30,
+        },
+        ClientToHost::SetPolicy {
+            page: PAGE,
+            epoch,
+            policy: PagePolicy::default(),
+        },
+        ClientToHost::SetNavigationOrigin {
+            page: PAGE,
+            epoch,
+            origin: Some("https://panel.test".into()),
+        },
+    ];
+    for want in expected {
+        assert_eq!(recv(&mut fx.host), want);
+    }
+    assert!(matches!(
+        recv(&mut fx.host),
+        ClientToHost::RegisterScriptTemplate {
+            epoch: ControllerEpoch(1),
+            ..
+        }
+    ));
+    assert!(matches!(
+        recv(&mut fx.host),
+        ClientToHost::UnregisterScriptTemplate {
+            epoch: ControllerEpoch(1),
+            ..
+        }
+    ));
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::CdpSubscribe {
+            page: PAGE,
+            epoch,
+            domains: vec!["Network".into()],
+        }
+    );
+}
+
+#[test]
+fn a_fill_waits_for_its_own_pages_result_and_the_lock_is_read_from_the_snapshot() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    assert!(!page.credential_locked());
+    let fill = |fx: &mut Fixture, reply_page: PageId, outcome| {
+        std::thread::scope(|scope| {
+            let host = &mut fx.host;
+            let responder = scope.spawn(move || {
+                let ClientToHost::FillCredential(request) = recv(host) else {
+                    panic!("expected FillCredential");
+                };
+                assert_eq!(request.page, PAGE);
+                assert_eq!(request.epoch, ControllerEpoch(1));
+                assert_eq!(request.value.expose(), "pa55-\u{e9}");
+                assert!(!format!("{request:?}").contains("pa55"));
+                let mut locked = snapshot(2, "one", 1);
+                locked.credential_locked = true;
+                host.send_message(&HostToClient::Snapshot(locked), None)
+                    .expect("snapshot");
+                host.send_message(
+                    &HostToClient::FillCredentialResult {
+                        req_id: request.req_id,
+                        page: reply_page,
+                        outcome,
+                    },
+                    None,
+                )
+                .expect("result");
+            });
+            let result = page.fill_credential(
+                DocumentId(1),
+                "https://panel.test",
+                CredentialField::Password,
+                CredentialTarget::Auto {
+                    prefer_focused: true,
+                },
+                CredentialSecret::new("pa55-\u{e9}"),
+                true,
+            );
+            responder.join().expect("host thread");
+            result
+        })
+    };
+    let filled = fill(
+        &mut fx,
+        PAGE,
+        FillCredentialOutcome::Filled { locked: true },
+    );
+    assert!(
+        matches!(filled, Ok(FillCredentialOutcome::Filled { locked: true })),
+        "{filled:?}"
+    );
+    assert!(page.credential_locked(), "the snapshot before the result");
+    let foreign = fill(&mut fx, PageId(99), FillCredentialOutcome::Busy);
+    assert!(
+        matches!(foreign, Err(ProxyError::UnexpectedReply)),
+        "a result for another page is refused: {foreign:?}"
+    );
+}
+
+#[test]
+fn a_locked_page_refusal_surfaces_as_rejected() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    let result = std::thread::scope(|scope| {
+        let host = &mut fx.host;
+        let responder = scope.spawn(move || {
+            let ClientToHost::ExecuteJs(request) = recv(host) else {
+                panic!("expected ExecuteJs");
+            };
+            host.send_message(
+                &HostToClient::Rejected {
+                    request: Some(request.request),
+                    page: Some(PAGE),
+                    reason: RejectReason::CredentialLocked,
+                },
+                None,
+            )
+            .expect("reject");
+        });
+        let result = page.execute_js(
+            DocumentId(1),
+            "https://panel.test",
+            ScriptWorld::Main,
+            "1",
+            100,
+        );
+        responder.join().expect("host thread");
+        result
+    });
+    assert!(
+        matches!(
+            result,
+            Err(ProxyError::Rejected(RejectReason::CredentialLocked))
+        ),
+        "{result:?}"
+    );
+}
+
+fn geometry(width: u32, height: u32, stride: u32) -> RingGeometry {
+    RingGeometry {
+        width,
+        height,
+        stride,
+        generation: 1,
+    }
+}
+
+fn frame_of(geometry: RingGeometry, bgra: &[u8]) -> Frame<'_> {
+    Frame {
+        frame_no: 1,
+        geometry,
+        scale_milli: 1000,
+        bgra,
+    }
+}
+
+#[test]
+fn frames_become_tight_snapshots() {
+    // Tight rows: a straight copy, extra bytes after the frame ignored.
+    let tight: Vec<u8> = (0..2 * 2 * 4 + 3).map(|b| b as u8).collect();
+    let snapshot = frame_of(geometry(2, 2, 8), &tight)
+        .to_snapshot_with_generation(9)
+        .expect("tight");
+    assert_eq!(
+        (snapshot.generation, snapshot.width, snapshot.height),
+        (9, 2, 2)
+    );
+    assert_eq!(snapshot.bgra, tight[..16]);
+
+    // Padded rows: repacked row by row, padding dropped; the last row needs no padding.
+    let mut padded = Vec::new();
+    for y in 0..3u8 {
+        padded.extend_from_slice(&[y; 8]);
+        if y < 2 {
+            padded.extend_from_slice(&[0xEE; 4]);
+        }
+    }
+    let snapshot = frame_of(geometry(2, 3, 12), &padded)
+        .to_snapshot_with_generation(1)
+        .expect("padded");
+    assert_eq!(snapshot.bgra.len(), 2 * 3 * 4);
+    assert!(!snapshot.bgra.contains(&0xEE), "no padding");
+    assert_eq!(&snapshot.bgra[16..], &[2; 8]);
+}
+
+#[test]
+fn invalid_frames_make_no_snapshot() {
+    let bytes = vec![0u8; 64];
+    for (geometry, why) in [
+        (geometry(0, 2, 8), "zero width"),
+        (geometry(2, 0, 8), "zero height"),
+        (geometry(2, 2, 7), "stride shorter than a row"),
+        (geometry(4, 5, 16), "short slice"),
+        (geometry(2, 6, 12), "short padded slice"),
+        (geometry(u32::MAX, u32::MAX, u32::MAX), "overflow"),
+    ] {
+        assert!(
+            frame_of(geometry, &bytes)
+                .to_snapshot_with_generation(1)
+                .is_none(),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_generations_rise_across_ring_swaps() {
+    let mut fx = fixture();
+    let mut page = create(&mut fx);
+    let mut writer = FrameRingWriter::create(64, 32, 1).expect("ring");
+    announce(&mut fx.host, &writer);
+    fill(&mut writer, 0x11);
+    fx.host
+        .send_message(
+            &HostToClient::NewTabRequested {
+                page: PAGE,
+                url: "marker".into(),
+            },
+            None,
+        )
+        .expect("marker");
+    wait_for(&fx.proxy, |e| {
+        matches!(e, HostToClient::NewTabRequested { .. })
+    });
+    let first = page.take_frame_snapshot().expect("first");
+    assert_eq!(first.generation, 1);
+    assert_eq!(first.bgra.len(), 64 * 32 * 4);
+    assert!(page.take_frame_snapshot().is_none(), "nothing new");
+    fill(&mut writer, 0x22);
+    fill(&mut writer, 0x23);
+    let second = page.take_frame_snapshot().expect("second");
+    assert_eq!(second.generation, 2);
+    assert!(second.bgra.iter().all(|&b| b == 0x23), "the newest frame");
+
+    // The new ring's frame numbers start again; the snapshot generation does not.
+    let mut resized = writer.resize(48, 40).expect("resize");
+    announce(&mut fx.host, &resized);
+    fill(&mut resized, 0x33);
+    wait_for(&fx.proxy, |e| matches!(e, HostToClient::FrameRing(_)));
+    let third = page.take_frame_snapshot().expect("third");
+    assert_eq!(third.generation, 3, "monotonic across the swap");
+    assert_eq!((third.width, third.height), (48, 40));
+    assert!(third.bgra.iter().all(|&b| b == 0x33));
+}
+
+#[test]
+fn edit_commands_carry_the_epoch() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    page.execute_edit_command(EditCommand::SelectAll)
+        .expect("send");
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::EditCommand {
+            page: PAGE,
+            epoch: ControllerEpoch(1),
+            command: EditCommand::SelectAll,
+        }
     );
 }

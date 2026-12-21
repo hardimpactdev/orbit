@@ -515,7 +515,7 @@ fn with_terminals(f: &mut Fixture) -> conn_terminal::TerminalManager {
     let shell = f.dir.join("shell");
     conn_support::test_util::executable(
         &shell,
-        "#!/bin/sh\nexport HISTFILE=/dev/null\nexec /bin/sh \"$@\"\n",
+        "#!/bin/sh\nexport HISTFILE=/dev/null PS1='\x1b[?2004h'\nexec /bin/sh \"$@\"\n",
     )
     .unwrap();
     let terminals = conn_terminal::TerminalManager::new(conn_terminal::TerminalConfig {

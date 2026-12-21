@@ -58,8 +58,9 @@ pub use orbit_proto::macos_signing::{
     CEF_RELEASE_TAG, CEF_SIGN_SCRIPT_REL_PATH, CEF_SIGNED_RELEASE_URL, CEF_UPSTREAM_ARCHIVE_FILE,
     CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA1, CEF_UPSTREAM_SHA256, CEF_UPSTREAM_URL, CEF_VERSION,
     COMMANDER_APP_RECEIPT_FIELDS, COMMANDER_CEF_HOST_BUNDLE_PATH, COMMANDER_CEF_PLIST_KEYS,
-    COMMANDER_FLAT_CEF_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS, CefDistributionPlistKeys,
-    MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
+    COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+    COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+    CefDistributionPlistKeys, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY,
     SIGNED_CEF_RUNTIME_BINDING_FIELDS, SignedCefRuntimeBinding, cef_signed_release_url,
 };
@@ -358,7 +359,9 @@ const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
     bundle: ApprovedBundle::ConnGpui,
     helper_layouts: &[
         COMMANDER_FLAT_CEF_HELPERS,
+        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
         COMMANDER_NESTED_CEF_HOST_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
     ],
 };
 
@@ -602,6 +605,7 @@ impl ApprovedPolicy {
                     ApprovedHelper::ConnBrowserPanel
                     | ApprovedHelper::ConnDatabaseHelper
                     | ApprovedHelper::ConnCefHelper
+                    | ApprovedHelper::ConnPanelService
                     | ApprovedHelper::ConnCefHostHelper
                     | ApprovedHelper::ConnCefHost
                     | ApprovedHelper::FactoryPortal => &[],
@@ -889,8 +893,9 @@ impl ApprovedRelease {
 
     /// Validates and binds a Commander ([`ReleaseTarget::Commander`]) `.app` release to its exact
     /// source commit, unsigned ZIP digest, required Hub-verified [`SignedCefRuntimeBinding`], and
-    /// the helper layout the Hub verified in the unsigned ZIP ([`COMMANDER_FLAT_CEF_HELPERS`] or
-    /// [`COMMANDER_NESTED_CEF_HOST_HELPERS`]).
+    /// the helper layout the Hub verified in the unsigned ZIP ([`COMMANDER_FLAT_CEF_HELPERS`],
+    /// [`COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`], [`COMMANDER_NESTED_CEF_HOST_HELPERS`], or
+    /// [`COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]).
     ///
     /// # Errors
     /// Returns [`SignError::PolicyViolation`] for an unapproved repository, disabled policy,

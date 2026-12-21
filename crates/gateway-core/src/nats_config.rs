@@ -128,6 +128,7 @@ fn existing_pem_valid(root_certificate: &str, path: &Path, host: &str, now: Date
     pki::server_pem_valid(root_certificate, &existing, host, now)
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 fn render(
     keys: &Keys,
     root: &pki::Authority,
