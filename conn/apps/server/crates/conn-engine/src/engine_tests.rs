@@ -18364,6 +18364,7 @@ async fn a_queued_edit_removes_the_files_it_drops() {
     let mut first = message_with("t1", "c3", "first", queue.clone(), None);
     first["attachments"] = json!([
         text_file("pending-1"),
+        text_file("pending-only-first"),
         text_file(page),
         text_file(RECORDING),
         text_file(ACP_RECORDING)
@@ -18379,20 +18380,28 @@ async fn a_queued_edit_removes_the_files_it_drops() {
             "text": "edited", "attachments": attachments})
     };
     dispatch(&engine, edit("c5", "run:t1:2", json!([]))).await;
+    // Cleanup checks references when the effect runs. Wait for the first edit's
+    // private file to go while the second message still references t1-1.
+    timeout(Duration::from_secs(5), host.deleted_event.notified())
+        .await
+        .expect("the first edit cleaned up its private file");
+    assert_eq!(
+        *host.deleted.lock().unwrap(),
+        [vec!["t1-only-first".to_owned()]]
+    );
     // Now nothing names it: it goes. The new upload stays.
     dispatch(
         &engine,
         edit("c6", "run:t1:3", json!([text_file("pending-2")])),
     )
     .await;
-    timeout(Duration::from_secs(5), async {
-        while host.deleted.lock().unwrap().is_empty() {
-            host.deleted_event.notified().await;
-        }
-    })
-    .await
-    .expect("the dropped file is cleaned up");
-    assert_eq!(*host.deleted.lock().unwrap(), [vec!["t1-1".to_owned()]]);
+    timeout(Duration::from_secs(5), host.deleted_event.notified())
+        .await
+        .expect("the second edit cleaned up the shared file");
+    assert_eq!(
+        *host.deleted.lock().unwrap(),
+        [vec!["t1-only-first".to_owned()], vec!["t1-1".to_owned()]]
+    );
 }
 
 /// `Orchestrator.ts`, `queued-run.edit`: a steer the provider declined waits in the queue with
