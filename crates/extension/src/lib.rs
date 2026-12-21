@@ -55,6 +55,18 @@ pub struct RegisteredPanel {
     /// The source Project's numeric ID, when the panel names one.
     pub project_id: Option<i64>,
 }
+
+/// Whether an extension exempts an Instance from HTTP-idle container sleep, derived from live state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IdleSleepDecision {
+    /// This extension does not own a workload record for the Instance.
+    Unrelated,
+    /// The Instance backs a non-terminal workload and must not be slept by the idle sweep.
+    Exempt,
+    /// The extension's workload for the Instance has reached a terminal state.
+    Terminal,
+}
 pub use api::{Api, Operation, ToolInput};
 pub mod ci_places;
 pub mod deployment;
@@ -322,6 +334,18 @@ pub trait Extension: Send + Sync + 'static {
     /// Instance IDs for which this enabled extension needs Conn observations.
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Whether this extension exempts Instance `instance_id` (in `project_id`, named `name`) from
+    /// HTTP-idle container sleep, derived from live extension state. Runs even while disabled so an
+    /// active workload's Instance is never slept while the switch is toggled.
+    fn idle_sleep_decision<'a>(
+        &'a self,
+        _instance_id: i64,
+        _project_id: i64,
+        _name: &'a str,
+    ) -> BoxFuture<'a, HostResult<IdleSleepDecision>> {
+        Box::pin(async { Ok(IdleSleepDecision::Unrelated) })
     }
 
     /// Whether `attempt_id` names a task attempt this enabled extension holds, of `task_id` when one is given. A Hub

@@ -351,6 +351,44 @@ pub(crate) async fn metrics_web_instances(node: &str) -> Result<Vec<i64>> {
     .collect()
 }
 
+/// Live attributes of an active Instance on its own node needed for HTTP-idle sleep eligibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IdleSleepTarget {
+    pub project_id: i64,
+    pub name: String,
+    pub never_sleep: bool,
+    pub restricted: bool,
+}
+
+/// Reads the idle-sleep policy inputs for an active Instance on `node`.
+pub(crate) async fn idle_sleep_target(id: i64, node: &str) -> Result<Option<IdleSleepTarget>> {
+    sql(concat!(
+        "SELECT project_id, name, ",
+        never_sleep!(),
+        ", EXISTS (
+            SELECT 1 FROM instance_restricted_guests AS r
+            WHERE r.instance_id = instances.id
+        )
+         FROM instances
+         WHERE id = ?1
+           AND node = ?2
+           AND status = 'active'"
+    ))?
+    .bind(id)
+    .bind(node)
+    .select_one()
+    .await?
+    .map(|row| {
+        Ok(IdleSleepTarget {
+            project_id: row.try_get(0)?,
+            name: row.try_get(1)?,
+            never_sleep: row.try_get::<i64>(2)? != 0,
+            restricted: row.try_get::<i64>(3)? != 0,
+        })
+    })
+    .transpose()
+}
+
 /// Reads the current idle sleep policy for an active Instance on its own node.
 /// Restricted task Instances (`instance_restricted_guests`) are never eligible for HTTP-idle
 /// sleep: task execution runs over Conn RPC without generating Caddy HTTP traffic, and task

@@ -201,6 +201,17 @@ impl Extension for Tasks {
         Box::pin(async { Ok(store::conn_instances().await?) })
     }
 
+    fn idle_sleep_decision<'a>(
+        &'a self,
+        instance_id: i64,
+        project_id: i64,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::IdleSleepDecision>> {
+        Box::pin(
+            async move { Ok(store::idle_sleep_decision(instance_id, project_id, name).await?) },
+        )
+    }
+
     fn annotation_attempt_exists(
         &self,
         task_id: Option<i64>,
@@ -1606,6 +1617,84 @@ mod tests {
         assert_eq!(
             task_orchestration(1).await.unwrap(),
             TaskOrchestration::default()
+        );
+    }
+
+    #[laravel::test(app = app)]
+    async fn idle_sleep_decision_tracks_live_task_state_and_provisioning_reservation(
+        _app: Application,
+    ) {
+        use model::TaskStatus;
+        use orbit_extension::IdleSleepDecision;
+
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let task_id = task(None).await;
+        let instance_id = 611_i64;
+        let name = format!("task-{task_id}-work");
+
+        // Unrelated instance with no reservation or binding.
+        assert_eq!(
+            store::idle_sleep_decision(instance_id, 1, &name)
+                .await
+                .unwrap(),
+            IdleSleepDecision::Unrelated
+        );
+
+        // Provisioning reservation (unbound `instance_id IS NULL`) is exempt while non-terminal.
+        store::reserve_instance(task_id, &name).await.unwrap();
+        assert_eq!(
+            store::idle_sleep_decision(instance_id, 1, &name)
+                .await
+                .unwrap(),
+            IdleSleepDecision::Exempt
+        );
+        // A different project with the same name does not match the unbound reservation.
+        assert_eq!(
+            store::idle_sleep_decision(instance_id, 2, &name)
+                .await
+                .unwrap(),
+            IdleSleepDecision::Unrelated
+        );
+
+        // Bind the instance and check every TaskStatus variant.
+        store::provisioned(task_id, instance_id, now).await.unwrap();
+        for &status in TaskStatus::ALL {
+            store::sql("UPDATE tasks SET status = ?2 WHERE id = ?1")
+                .unwrap()
+                .bind(task_id)
+                .bind(status.as_str())
+                .statement()
+                .await
+                .unwrap();
+            let expected = if status.ended() {
+                IdleSleepDecision::Terminal
+            } else {
+                IdleSleepDecision::Exempt
+            };
+            assert_eq!(
+                store::idle_sleep_decision(instance_id, 1, &name)
+                    .await
+                    .unwrap(),
+                expected,
+                "status {status}"
+            );
+        }
+
+        // Ending a task removes `task_instances` so the instance is no longer bound to an active task.
+        store::end(task_id, TaskStatus::Completed, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store::idle_sleep_decision(instance_id, 1, &name)
+                .await
+                .unwrap(),
+            IdleSleepDecision::Unrelated
         );
     }
 }

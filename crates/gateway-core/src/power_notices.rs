@@ -94,8 +94,51 @@ async fn check_idle_eligibility(
             };
         }
         return match db::instances::default_auto_sleep_policy(id, node).await {
+            Ok(DefaultSleepPolicy::Eligible) => {
+                match db::instances::idle_sleep_target(id, node).await {
+                    Ok(Some(target)) => match crate::extensions::idle_sleep_decision(
+                        id,
+                        target.project_id,
+                        &target.name,
+                    )
+                    .await
+                    {
+                        Ok(orbit_extension::IdleSleepDecision::Exempt) => IdleSleepReply {
+                            eligible: false,
+                            default_policy: Some(DefaultSleepPolicy::Exempt),
+                        },
+                        Ok(_) => IdleSleepReply {
+                            eligible: true,
+                            default_policy: Some(DefaultSleepPolicy::Eligible),
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                instance_id,
+                                default_only,
+                                %err,
+                                "read extension idle sleep policy"
+                            );
+                            IdleSleepReply {
+                                eligible: false,
+                                default_policy: None,
+                            }
+                        }
+                    },
+                    Ok(None) => IdleSleepReply {
+                        eligible: false,
+                        default_policy: Some(DefaultSleepPolicy::Ineligible),
+                    },
+                    Err(err) => {
+                        tracing::warn!(instance_id, default_only, %err, "read idle sleep target");
+                        IdleSleepReply {
+                            eligible: false,
+                            default_policy: None,
+                        }
+                    }
+                }
+            }
             Ok(policy) => IdleSleepReply {
-                eligible: policy == DefaultSleepPolicy::Eligible,
+                eligible: false,
                 default_policy: Some(policy),
             },
             Err(err) => {
@@ -109,9 +152,31 @@ async fn check_idle_eligibility(
     }
     let eligible = async {
         if instances::busy(id, &instances::busy_kinds()).await {
-            return Ok(false);
+            return Ok::<_, String>(false);
         }
-        db::instances::allows_idle_sleep(id, node).await
+        let Some(target) = db::instances::idle_sleep_target(id, node)
+            .await
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(false);
+        };
+        let decision = crate::extensions::idle_sleep_decision(id, target.project_id, &target.name)
+            .await
+            .map_err(|err| err.to_string())?;
+        let exempt_by_task = match decision {
+            orbit_extension::IdleSleepDecision::Exempt => true,
+            orbit_extension::IdleSleepDecision::Terminal => false,
+            orbit_extension::IdleSleepDecision::Unrelated => {
+                // When the tasks extension is registered, its `task_instances` table is authoritative
+                // for whether a restricted guest belongs to an active task: once a task completes or
+                // is cancelled (`store::end` removes its `task_instances` row), the instance is no
+                // longer exempt. When no tasks extension is registered (e.g. core-only unit tests),
+                // keep restricted guests exempt by default.
+                target.restricted && crate::extensions::registry().find("tasks").is_none()
+            }
+            _ => true,
+        };
+        Ok(!target.never_sleep && !exempt_by_task)
     }
     .await;
     IdleSleepReply {

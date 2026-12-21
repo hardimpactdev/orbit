@@ -1133,6 +1133,41 @@ pub(crate) async fn conn_instances() -> Result<Vec<i64>> {
         .collect()
 }
 
+/// Derives the HTTP-idle sleep decision for Instance `instance_id` (in `project_id`, named `name`)
+/// directly from its task's live status in `tasks` and `task_instances`.
+///
+/// Matches both bound task Instances (`task_instances.instance_id = instance_id`) and reserved
+/// names still provisioning (`instance_id IS NULL` with matching `project_id` and `name`).
+pub(crate) async fn idle_sleep_decision(
+    instance_id: i64,
+    project_id: i64,
+    name: &str,
+) -> Result<orbit_extension::IdleSleepDecision> {
+    let rows = sql("SELECT t.status
+         FROM task_instances b
+         JOIN tasks t ON t.id = b.task_id
+         WHERE b.instance_id = ?1
+            OR (b.instance_id IS NULL AND t.project_id = ?2 AND b.name = ?3)")?
+    .bind(instance_id)
+    .bind(project_id)
+    .bind(name)
+    .select()
+    .await?;
+    if rows.is_empty() {
+        return Ok(orbit_extension::IdleSleepDecision::Unrelated);
+    }
+    for row in rows {
+        let status: String = row.try_get(0)?;
+        let ended = status
+            .parse::<crate::model::TaskStatus>()
+            .is_ok_and(crate::model::TaskStatus::ended);
+        if !ended {
+            return Ok(orbit_extension::IdleSleepDecision::Exempt);
+        }
+    }
+    Ok(orbit_extension::IdleSleepDecision::Terminal)
+}
+
 /// What the host's VM slots answered a start.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Admission {

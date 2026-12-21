@@ -42,6 +42,37 @@ pub async fn registered_panel(
     Ok(None)
 }
 
+/// Consults every registered extension for its live idle-sleep decision on Instance `instance_id`
+/// (in `project_id`, named `name`). Runs even while an extension switch is off so toggling a switch
+/// never allows an active workload's Instance to idle-sleep.
+///
+/// `Exempt` takes precedence over `Terminal`, which takes precedence over `Unrelated`.
+pub async fn idle_sleep_decision(
+    instance_id: i64,
+    project_id: i64,
+    name: &str,
+) -> Result<orbit_extension::IdleSleepDecision, orbit_extension::Refusal> {
+    let mut decision = orbit_extension::IdleSleepDecision::Unrelated;
+    for extension in registry().iter() {
+        match extension
+            .idle_sleep_decision(instance_id, project_id, name)
+            .await?
+        {
+            orbit_extension::IdleSleepDecision::Exempt => {
+                return Ok(orbit_extension::IdleSleepDecision::Exempt);
+            }
+            orbit_extension::IdleSleepDecision::Terminal => {
+                decision = orbit_extension::IdleSleepDecision::Terminal;
+            }
+            orbit_extension::IdleSleepDecision::Unrelated => {}
+            _ => {
+                return Ok(orbit_extension::IdleSleepDecision::Exempt);
+            }
+        }
+    }
+    Ok(decision)
+}
+
 /// Dispatches database credential invalidations after the SQLite write has committed.
 pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) {
     if targets.is_empty() {

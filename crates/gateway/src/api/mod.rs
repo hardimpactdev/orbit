@@ -67,6 +67,8 @@ mod secret_json_tests;
 #[cfg(test)]
 mod tasks_extension_tests;
 #[cfg(test)]
+mod tasks_idle_sleep_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 mod wake_and_me_tests;
