@@ -17,7 +17,7 @@ use conn_web::ipc::{self, IpcError, PeerRequirement};
 use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
 use conn_web_proto::{
     ClientToHost, DialogId, DocumentId, Hello, OpaqueBlob, PageId, PagePolicy, PickerId, Preamble,
-    ProfileSelector, Role, ScriptWorld,
+    ProfileSelector, Role, ScriptOrigins, ScriptWorld,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -984,7 +984,9 @@ fn document_blobs_and_tokens_are_wiped_on_document_committed() {
             source: "window.__bridge = \"__CONN_TOKEN__\";".into(),
             placeholder: "\"__CONN_TOKEN__\"".into(),
             world: ScriptWorld::Main,
-            origins: vec!["https://a.test".into()],
+            origins: ScriptOrigins::Exact {
+                origins: vec!["https://a.test".into()],
+            },
             all_frames: false,
         },
     });

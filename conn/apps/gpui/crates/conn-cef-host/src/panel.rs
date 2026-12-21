@@ -30,8 +30,8 @@ use conn_web_proto::PanelNetworkPolicy;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
 
-/// A validated panel policy with normalized origins. Two pages share a persistent profile only
-/// when their rules are equal.
+/// A validated panel policy with normalized origins. Which pages may share a persistent profile
+/// is the registry's call (`panels_may_share`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelRules {
     mounted_origin: Option<String>,
@@ -112,6 +112,16 @@ impl PanelRules {
         })
     }
 
+    /// A panel not mounted yet and without a bridge: `about:blank`, `about:srcdoc` and `data:`
+    /// only.
+    #[must_use]
+    pub fn unmounted() -> Self {
+        Self {
+            mounted_origin: None,
+            bridge_origin: None,
+        }
+    }
+
     /// The normalized wire form.
     #[must_use]
     pub fn to_policy(&self) -> PanelNetworkPolicy {
@@ -125,6 +135,27 @@ impl PanelRules {
     #[must_use]
     pub fn mounted(&self) -> Option<&str> {
         self.mounted_origin.as_deref()
+    }
+
+    /// Whether the panel is served by its own bridge: mounted, at exactly the bridge's origin.
+    /// Its static files and the bridge's API then share one origin, so its workers reaching the
+    /// mounted origin reach that bridge too (its API still wants the page's bearer token).
+    #[must_use]
+    pub fn serves_itself(&self) -> bool {
+        self.mounted_origin.is_some() && self.mounted_origin == self.bridge_origin
+    }
+
+    /// What the service and shared workers of a profile holding these rules may reach: the
+    /// mounted origin, and never a bridge as such. Every page sharing a persistent profile is
+    /// mounted at one origin, but each may hold a bridge of its own, and the profile's workers
+    /// serve all of them. A panel served by its bridge ([`Self::serves_itself`]) shares its
+    /// profile with no other bridge, so its workers still reach its mounted origin.
+    #[must_use]
+    pub fn for_workers(&self) -> Self {
+        Self {
+            mounted_origin: self.mounted_origin.clone(),
+            bridge_origin: None,
+        }
     }
 
     /// Whether a page under these rules may take `next` with `SetPolicy`: the same rules, or a

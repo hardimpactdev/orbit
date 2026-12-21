@@ -312,6 +312,13 @@ const SETTLE_STALL: TimeDelta = TimeDelta::minutes(15);
 /// Bounded inactivity window before a turn that previously made progress but stopped advancing
 /// metrics or emitting Conn events is flagged `turn_failed`.
 const INACTIVITY_STALL: TimeDelta = TimeDelta::minutes(45);
+/// Bounded wait after a turn ended (`TurnFinished`) with no live run while Conn still reports
+/// unsettled background work (such as an agent running the Project's task check in the background):
+/// the Project task-check timeout (`orbit_proto::instance_check::TIMEOUT`) plus [`SETTLE_STALL`]
+/// margin so a long check can finish and settle without a false stall.
+const UNSETTLED_WORK_STALL: TimeDelta = TimeDelta::seconds(
+    orbit_proto::instance_check::TIMEOUT.as_secs().cast_signed() + SETTLE_STALL.num_seconds(),
+);
 
 #[expect(
     clippy::trivially_copy_pass_by_ref,
@@ -491,6 +498,17 @@ struct ActivityProgress {
     live_run: bool,
 }
 
+/// How busy Conn last reported the turn's thread to be after `TurnFinished`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusyState {
+    /// Neither a live run nor unsettled background work is reported.
+    Idle,
+    /// A run is live in Conn (keeps [`INACTIVITY_STALL`]).
+    LiveRun,
+    /// No run is live, but Conn still waits on unsettled background work (uses [`UNSETTLED_WORK_STALL`]).
+    UnsettledWork,
+}
+
 impl ActivityProgress {
     fn from_activity(activity: &ThreadActivity, previous: Option<&Self>) -> Self {
         Self {
@@ -504,9 +522,15 @@ impl ActivityProgress {
         }
     }
 
-    /// Whether Conn last reported a live run or delegated work it still waits for.
-    fn busy(&self) -> bool {
-        self.live_run || self.work_settled == Some(false)
+    /// Classifies Conn's last activity report into live run, unsettled background work, or idle.
+    fn busy_state(&self) -> BusyState {
+        if self.live_run {
+            BusyState::LiveRun
+        } else if self.work_settled == Some(false) {
+            BusyState::UnsettledWork
+        } else {
+            BusyState::Idle
+        }
     }
 
     /// Whether the thread gained runs or items, or changed, since `earlier`.
@@ -2398,7 +2422,12 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
     }
     match transition {
         Transition::Ignore => return Ok(()),
-        Transition::Attention(reason) => attention(task, active.id, reason).await?,
+        Transition::Attention(reason) => {
+            if reason == AttentionReason::TurnFailed {
+                crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
+            }
+            attention(task, active.id, reason).await?;
+        }
         Transition::Resume => {
             store::state(active.id, AgentState::Working).await?;
             recompute_attention(task).await?;
@@ -2406,6 +2435,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
         // Saved below: a later settle decides on the receipt.
         Transition::Ended => {}
         Transition::Refused(message) => {
+            crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
             flag_agent(
                 task,
                 active.id,
@@ -2429,6 +2459,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             ));
         }
         Transition::MissingReceipt(diagnosis) => {
+            crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
             let message = format!(
                 "{}: {diagnosis}.",
                 MISSING_RECEIPT_MESSAGE.trim_end_matches('.')
@@ -2484,6 +2515,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 None
             };
             store::state(agent_id, AgentState::Idle).await?;
+            crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
             recompute_attention(task).await?;
             if let Some(interactive) = &mut workflow.interactive {
                 interactive.turns = interactive.turns.saturating_add(1);
@@ -2668,6 +2700,7 @@ fn has_run(observed: Option<&str>) -> bool {
 
 async fn finish_turn(task: i64, agent: i64) -> HostResult<()> {
     store::state(agent, AgentState::Done).await?;
+    crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
     recompute_attention(task).await
 }
 
@@ -3389,8 +3422,94 @@ pub(crate) async fn reconcile_active_turns(
     Ok(())
 }
 
+/// Whether a failed active turn is eligible for the watchdog's one automatic stall retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StallRecovery {
+    /// Non-stall failure (missing instance, missing thread ref, Conn 404): park for a person.
+    None,
+    /// Watchdog stall (`flag_inactive`, zero progress, or missed settle): record one automatic
+    /// retry on the first stall; once that single retry is spent, mark exhausted and park.
+    RetryOnce,
+}
+
+/// State of a task's workflow with respect to [`crate::retries::RetryKind::StalledTurn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StalledTurnState {
+    /// The workflow holds a terminal failed agent turn that `prepare_start` can resend now.
+    Ready,
+    /// The retried turn is waking, queued, or running: keep the spent retry row so a second stall
+    /// on the same turn parks for a person instead of retrying again.
+    InFlight,
+    /// The workflow moved past this agent turn (or holds a turn that cannot auto-retry).
+    Done,
+}
+
+pub(crate) async fn stalled_turn_state(task: i64) -> HostResult<StalledTurnState> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(StalledTurnState::Done);
+    };
+    if workflow.review.held || has_interactive_followup(&workflow) {
+        return Ok(StalledTurnState::Done);
+    }
+    let Step::Agent(active) = &workflow.step else {
+        return Ok(StalledTurnState::Done);
+    };
+    Ok(match &active.turn {
+        Turn::Accepted { terminal: true, .. } => StalledTurnState::Ready,
+        Turn::Pending { .. }
+        | Turn::Accepted {
+            terminal: false, ..
+        } => StalledTurnState::InFlight,
+    })
+}
+
+fn has_interactive_followup(workflow: &Workflow) -> bool {
+    workflow.is_interactive_editing()
+        && workflow
+            .interactive
+            .as_ref()
+            .is_some_and(|state| state.last_request.is_some())
+}
+
+/// Resends a stalled terminal agent turn through the same `prepare_start` + `wake::ready` +
+/// `dispatch_with_host` path as `task:start`. Called with the task lock by [`crate::retries::run`].
+pub(crate) async fn retry_stalled_turn(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+    // Check instance lookup before `prepare_start` moves the turn to `Turn::Pending` so a
+    // transient `host.instance()` error leaves the terminal turn intact for the next retry tick
+    // to exhaust and park rather than stranding an unsent `Turn::Pending`.
+    if let Some(instance) = crate::store::task_instance(task)
+        .await?
+        .and_then(|binding| binding.instance_id)
+    {
+        let _ = host.instance(instance).await?;
+    }
+    let prepared = tasks::transaction(async {
+        let prepared = prepare_start(task, None).await?;
+        if prepared {
+            changed(task).await?;
+        }
+        Ok(prepared)
+    })
+    .await?;
+    if !prepared {
+        return Ok(());
+    }
+    if !wake::ready(&**host, task).await? {
+        return Ok(());
+    }
+    dispatch_with_host(host, task).await
+}
+
 /// Marks an active accepted turn terminal + failed with a diagnostic `TurnFailed` attention flag.
-async fn fail_active_turn(task: i64, agent_id: i64, message: &str) -> HostResult<()> {
+/// For [`StallRecovery::RetryOnce`], records one automatic [`crate::retries::RetryKind::StalledTurn`]
+/// retry on the first stall; once that retry has already been spent, clears the row and appends
+/// [`crate::retries::EXHAUSTED`] so the task parks for human attention.
+async fn fail_active_turn(
+    task: i64,
+    agent_id: i64,
+    message: &str,
+    recovery: StallRecovery,
+) -> HostResult<()> {
     tasks::transaction(async {
         let Some(mut workflow) = store::workflow(task).await? else {
             return Ok(());
@@ -3400,12 +3519,34 @@ async fn fail_active_turn(task: i64, agent_id: i64, message: &str) -> HostResult
         {
             *terminal = true;
         }
+        let kind = crate::retries::RetryKind::StalledTurn;
+        let retryable =
+            recovery == StallRecovery::RetryOnce && !has_interactive_followup(&workflow);
+        let final_message = if retryable {
+            match crate::retries::get(task, kind).await? {
+                Some(existing) if existing.attempts >= kind.policy().max_attempts => {
+                    crate::retries::done(task, kind).await?;
+                    if message.contains(crate::retries::EXHAUSTED) {
+                        message.to_owned()
+                    } else {
+                        format!("{} {}", message.trim_end(), crate::retries::EXHAUSTED)
+                    }
+                }
+                _ => {
+                    crate::retries::record(task, kind, message, None).await?;
+                    message.to_owned()
+                }
+            }
+        } else {
+            crate::retries::done(task, kind).await?;
+            message.to_owned()
+        };
         flag_agent(
             task,
             agent_id,
             AgentState::Failed,
             AttentionReason::TurnFailed,
-            message,
+            &final_message,
         )
         .await?;
         store::save(task, &workflow).await?;
@@ -3680,6 +3821,7 @@ pub(crate) async fn reconcile_active_turn(
                 task,
                 agent_id,
                 "The task has no active Instance while an agent turn was running. Use task:start to retry.",
+                StallRecovery::None,
             )
             .await?;
             Ok(true)
@@ -3693,6 +3835,7 @@ pub(crate) async fn reconcile_active_turn(
                 task,
                 agent_id,
                 "The active agent turn is missing its Conn thread reference. Use task:start to retry.",
+                StallRecovery::None,
             )
             .await?;
             Ok(true)
@@ -3710,7 +3853,7 @@ pub(crate) async fn reconcile_active_turn(
                 message = %trimmed,
                 "Active Conn turn failed during reconciliation"
             );
-            fail_active_turn(task, agent_id, &diagnostic).await?;
+            fail_active_turn(task, agent_id, &diagnostic, StallRecovery::None).await?;
             Ok(true)
         }
         TurnProbe::Active {
@@ -3747,8 +3890,9 @@ pub(crate) async fn reconcile_active_turn(
                     ended,
                     busy: fresh
                         .as_ref()
+                        .or(stored_progress.as_ref())
                         .and_then(|f| f.activity.as_ref())
-                        .is_some_and(ActivityProgress::busy),
+                        .map_or(BusyState::Idle, ActivityProgress::busy_state),
                     accepted_at,
                     last_progress_at,
                     ended_at,
@@ -3769,8 +3913,8 @@ struct TurnStallContext<'a> {
     agent_id: i64,
     run_id: &'a str,
     ended: bool,
-    /// Conn reports a live run or delegated work it still waits for: a missing settle is expected.
-    busy: bool,
+    /// Conn's last activity classification after `TurnFinished`: live run, unsettled background work, or idle.
+    busy: BusyState,
     accepted_at: Option<DateTime<Utc>>,
     last_progress_at: Option<DateTime<Utc>>,
     ended_at: Option<DateTime<Utc>>,
@@ -3845,25 +3989,33 @@ async fn evaluate_turn_progress(
         .or(ctx.accepted_at)
         .unwrap_or(ctx.now);
         let settle_elapsed = ctx.now.signed_duration_since(ended_since);
-        // A live run or delegated work Conn still waits for explains the missing settle; only
-        // the inactivity bound applies to it.
-        if !ctx.busy && settle_elapsed >= SETTLE_STALL {
-            let message = format!(
-                "The agent turn finished in Conn but never settled after {}m (run {}). Use task:start to retry.",
-                settle_elapsed.num_minutes().max(1),
-                ctx.run_id,
-            );
-            tracing::warn!(
-                task = ctx.task,
-                run_id = ctx.run_id,
-                minutes = settle_elapsed.num_minutes(),
-                "Flagging turn whose WorkSettled never arrived"
-            );
-            fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
-            return Ok(true);
-        }
-        if ctx.busy && elapsed >= INACTIVITY_STALL {
-            return flag_inactive(ctx, current, elapsed).await;
+        // A live run keeps `INACTIVITY_STALL` (45 m). Unsettled background work with no live run
+        // (such as a full Project task check running in the background) gets `UNSETTLED_WORK_STALL`
+        // (`instance_check::TIMEOUT` + `SETTLE_STALL`).
+        match ctx.busy {
+            BusyState::Idle if settle_elapsed >= SETTLE_STALL => {
+                let message = format!(
+                    "The agent turn finished in Conn but never settled after {}m (run {}). Use task:start to retry.",
+                    settle_elapsed.num_minutes().max(1),
+                    ctx.run_id,
+                );
+                tracing::warn!(
+                    task = ctx.task,
+                    run_id = ctx.run_id,
+                    minutes = settle_elapsed.num_minutes(),
+                    "Flagging turn whose WorkSettled never arrived"
+                );
+                fail_active_turn(ctx.task, ctx.agent_id, &message, StallRecovery::RetryOnce)
+                    .await?;
+                return Ok(true);
+            }
+            BusyState::LiveRun if elapsed >= INACTIVITY_STALL => {
+                return flag_inactive(ctx, current, elapsed).await;
+            }
+            BusyState::UnsettledWork if elapsed >= UNSETTLED_WORK_STALL => {
+                return flag_inactive(ctx, current, elapsed).await;
+            }
+            _ => {}
         }
         save_progress(ctx, fresh, None).await?;
         return Ok(false);
@@ -3890,7 +4042,7 @@ async fn evaluate_turn_progress(
             output_tokens = out,
             "Flagging zero-progress stalled agent turn"
         );
-        fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
+        fail_active_turn(ctx.task, ctx.agent_id, &message, StallRecovery::RetryOnce).await?;
         return Ok(true);
     }
     if !zero_progress && elapsed >= INACTIVITY_STALL {
@@ -3901,7 +4053,8 @@ async fn evaluate_turn_progress(
     Ok(false)
 }
 
-/// Flags a turn that made progress once but none for [`INACTIVITY_STALL`].
+/// Flags a turn that made progress once but none for [`INACTIVITY_STALL`] (or
+/// [`UNSETTLED_WORK_STALL`] when waiting on unsettled background work after `TurnFinished`).
 async fn flag_inactive(
     ctx: &TurnStallContext<'_>,
     current: Option<&TurnProgress>,
@@ -3922,7 +4075,7 @@ async fn flag_inactive(
         output_tokens = out,
         "Flagging inactive stalled agent turn"
     );
-    fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
+    fail_active_turn(ctx.task, ctx.agent_id, &message, StallRecovery::RetryOnce).await?;
     Ok(true)
 }
 

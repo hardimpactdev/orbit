@@ -883,3 +883,144 @@ fn pending_failure_replaces_connecting_and_connect_resumes_probe(cx: &mut TestAp
     }
     rt.shutdown_background();
 }
+
+#[gpui_kit::test]
+fn passes_the_annotator_hotkey_only_to_a_focused_connected_vm(cx: &mut TestAppContext) {
+    use super::vm_stream::{VmEvent, VmStatus};
+    use conn_client::screen::{KeyPhase, ScreenClientMessage, mods};
+    use conn_video::distributed::UserInfo;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (window, panel) = mount(cx);
+    open_vm(cx, window, &panel, vm_candidate(&rt));
+    // ⌥⌘A, as the Annotator registers it.
+    let chord = UserInfo::from([
+        ("keyCode".to_owned(), 0x00),
+        ("modifiers".to_owned(), 0x900),
+    ]);
+    let tap = |phase| ScreenClientMessage::Key {
+        epoch: 1,
+        phase,
+        key: "a".to_owned(),
+        mods: mods::COMMAND | mods::OPTION,
+    };
+    cx.update_window(window, |_, _window, cx| {
+        panel.update(cx, |p, cx| {
+            let forward = |p: &mut DevicePanel,
+                           capture: bool,
+                           cx: &mut gpui_kit::Context<'_, DevicePanel>| {
+                p.vm_set_capture(capture, cx);
+                p.vm.sent.borrow_mut().clear();
+                p.vm_forward_hotkey(&chord);
+                p.vm.sent.take()
+            };
+
+            // Not focused, and the session never connected: nothing goes out.
+            p.vm.in_key_window = false;
+            p.vm.status = VmStatus::Connecting(None);
+            p.vm_announce_focus();
+            assert!(forward(p, false, cx).is_empty(), "unfocused, no session");
+            p.vm.in_key_window = true;
+            p.vm_announce_focus();
+            assert!(forward(p, true, cx).is_empty(), "focused, no session");
+            assert!(p.vm.announced.is_empty(), "no session: nothing announced");
+            p.vm.status = VmStatus::Connected;
+            p.vm.in_key_window = false;
+            p.vm_announce_focus();
+            assert!(forward(p, true, cx).is_empty(), "connected, unfocused");
+            assert!(p.vm.announced.is_empty(), "unfocused: nothing announced");
+
+            // Focused on a connected session: exactly one down/up pair, capture on or off.
+            p.vm.in_key_window = true;
+            p.vm_announce_focus();
+            assert_eq!(p.vm.announced, vec![true], "focus is announced once");
+            for capture in [false, true] {
+                assert_eq!(
+                    forward(p, capture, cx),
+                    vec![tap(KeyPhase::Down), tap(KeyPhase::Up)],
+                    "one key press with capture {capture}"
+                );
+            }
+            let unmapped = UserInfo::from([
+                ("keyCode".to_owned(), 0x37),
+                ("modifiers".to_owned(), 0x900),
+            ]);
+            p.vm.sent.borrow_mut().clear();
+            p.vm_forward_hotkey(&unmapped);
+            assert!(
+                p.vm.sent.take().is_empty(),
+                "an unmapped key code is ignored"
+            );
+            p.vm_announce_focus();
+            assert_eq!(p.vm.announced, vec![true], "no duplicate announcement");
+
+            // A reconnect: unfocused until the new socket has a config and a frame of it.
+            p.vm_apply_event(VmEvent::Status(VmStatus::Connecting(None)), cx);
+            assert_eq!(
+                p.vm.announced,
+                vec![true, false],
+                "reconnecting loses focus"
+            );
+            p.vm_apply_event(VmEvent::Status(VmStatus::Connected), cx);
+            assert_eq!(p.vm.announced, vec![true, false], "no epoch yet");
+            assert!(
+                forward(p, false, cx).is_empty(),
+                "no epoch: nothing forwarded"
+            );
+            p.vm.config = Some(super::vm_stream::VmConfig {
+                epoch: 1,
+                logical_width: 1440,
+                logical_height: 900,
+                encoded_width: 1440,
+                encoded_height: 900,
+                mode: None,
+                codec: conn_client::screen::ScreenCodec::H264,
+            });
+            p.vm.frame_epoch = Some(1);
+            p.vm_announce_focus();
+            assert_eq!(p.vm.announced, vec![true, false, true], "reconnected");
+
+            // Hiding the panel stops the session and loses focus; teardown posts nothing more.
+            p.set_visible(false, cx);
+            assert_eq!(p.vm.announced, vec![true, false, true, false], "hidden");
+            assert!(
+                forward(p, false, cx).is_empty(),
+                "hidden: nothing forwarded"
+            );
+            p.vm.shutdown();
+            assert_eq!(
+                p.vm.announced,
+                vec![true, false, true, false],
+                "teardown after hide: no duplicate"
+            );
+        });
+    })
+    .expect("window");
+    rt.shutdown_background();
+}
+
+#[gpui_kit::test]
+fn panel_teardown_announces_lost_focus(cx: &mut TestAppContext) {
+    use super::vm_stream::VmStatus;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (window, panel) = mount(cx);
+    open_vm(cx, window, &panel, vm_candidate(&rt));
+    cx.update(|cx| {
+        panel.update(cx, |p, _cx| {
+            p.vm.status = VmStatus::Connected;
+            p.vm.in_key_window = true;
+            p.vm_announce_focus();
+            p.vm.shutdown();
+            assert_eq!(p.vm.announced, vec![true, false], "teardown loses focus");
+        });
+    });
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
+    rt.shutdown_background();
+}

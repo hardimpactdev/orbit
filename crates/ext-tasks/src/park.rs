@@ -226,9 +226,11 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     };
     // A macOS task VM cannot sleep and keeps its slot; a requested wake runs or waits for `task:start`.
     // A running wake, also one only `task:wake` asked for, keeps the task instance awake until it ends.
+    // A pending automatic stall retry also keeps the task instance awake so we don't freeze and thaw it.
     if binding.host.is_some()
         || store::wake_requested(task).await?
         || crate::wake::running(host, task).await?.is_some()
+        || crate::retries::pending_stalled_turn(task).await?
     {
         return Ok(None);
     }

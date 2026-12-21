@@ -1121,6 +1121,7 @@ mod tests {
             "ALTER TABLE projects DROP COLUMN icon".to_owned(),
             "DROP TABLE project_external_domains".to_owned(),
             "DROP TABLE project_app_bundle_ids".to_owned(),
+            "ALTER TABLE nodes DROP COLUMN offline_since".to_owned(),
             "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
             "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),

@@ -73,6 +73,7 @@
               "concepts/fleet-releases",
               "concepts/hub-backups",
               "concepts/macos-release-signing",
+              "concepts/remote-control",
               "concepts/projects-and-instances",
               "concepts/production-instances",
               "concepts/processes",

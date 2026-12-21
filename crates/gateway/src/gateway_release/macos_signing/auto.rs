@@ -2414,7 +2414,7 @@ pub(crate) struct MiniPresenceSnapshot {
 /// Captures `mini`'s current live presence posture from `gateway.presence`.
 #[must_use]
 pub(crate) fn snapshot_mini_presence(gateway: &AppState) -> MiniPresenceSnapshot {
-    match gateway.presence.online_heartbeat(SIGNING_HOST) {
+    match gateway.presence.online_agent(SIGNING_HOST) {
         Some(hb) => MiniPresenceSnapshot {
             online: true,
             runtime_version: hb.runtime_version,
@@ -2495,7 +2495,7 @@ pub(crate) async fn check_signing_fleet_ready(
             message: format!("signing node {SIGNING_HOST} has no recorded seal key yet"),
         });
     }
-    let Some(hb) = gateway.presence.online_heartbeat(SIGNING_HOST) else {
+    let Some(hb) = gateway.presence.online_agent(SIGNING_HOST) else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "node.offline",
             message: format!("signing node {SIGNING_HOST} is offline or has no fresh heartbeat"),

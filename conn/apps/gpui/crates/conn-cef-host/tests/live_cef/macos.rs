@@ -23,7 +23,7 @@ use conn_web_proto::{
     INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, Modifiers,
     MouseButton, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PanelNetworkPolicy, PickerMode,
     PickerRequest, PointerPhase, PopupPolicy, ProfileSelector, RejectReason, RequestId, Role,
-    ScriptTokenTemplate, ScriptWorld,
+    ScriptOrigins, ScriptTokenTemplate, ScriptWorld,
 };
 use conn_web_proto::{
     CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
@@ -177,6 +177,18 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     (
         "a_host_session_child_streams_snapshots_and_is_reaped",
         a_host_session_child_streams_snapshots_and_is_reaped,
+    ),
+    (
+        "concurrent_panel_pages_share_a_mount_and_keep_their_own_bridges",
+        concurrent_panel_pages_share_a_mount_and_keep_their_own_bridges,
+    ),
+    (
+        "ephemeral_profiles_are_each_pages_own_and_leave_nothing_on_disk",
+        ephemeral_profiles_are_each_pages_own_and_leave_nothing_on_disk,
+    ),
+    (
+        "an_any_https_template_never_reaches_http_or_blob_documents",
+        an_any_https_template_never_reaches_http_or_blob_documents,
     ),
     // Last: it covers every scenario before it.
     (
@@ -1073,7 +1085,9 @@ fn heap_and_dom_survive_reattach_and_secrets_wipe_on_navigation(session: &mut Se
         source: format!("window.__connToken = {TOKEN_PLACEHOLDER};"),
         placeholder: TOKEN_PLACEHOLDER.into(),
         world: ScriptWorld::Main,
-        origins: vec![origin.clone()],
+        origins: ScriptOrigins::Exact {
+            origins: vec![origin.clone()],
+        },
         all_frames: false,
     };
     page.send_with_epoch(|page, epoch| ClientToHost::RegisterScriptTemplate {
@@ -1158,7 +1172,9 @@ fn document_start_runs_before_the_first_inline_script(session: &mut Session) {
         ),
         placeholder: TOKEN_PLACEHOLDER.into(),
         world: ScriptWorld::Main,
-        origins: vec![origin.clone()],
+        origins: ScriptOrigins::Exact {
+            origins: vec![origin.clone()],
+        },
         all_frames: false,
     };
     page.send_with_epoch(|page, epoch| ClientToHost::RegisterScriptTemplate {
@@ -4340,6 +4356,501 @@ fn an_unmounted_panel_holds_about_blank_and_mounts_once(session: &mut Session) {
         page.set_policy(next).expect("send");
         wait_rejected(&session.proxy, &mut log, id, RejectReason::InvalidArgument);
     }
+    page.close().expect("close");
+}
+
+/// A panel policy at `mounted` (or unmounted) with `bridge`.
+fn panel_policy(mounted: Option<&str>, bridge: Option<&str>) -> PagePolicy {
+    PagePolicy {
+        network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: mounted.map(str::to_owned),
+            bridge_origin: bridge.map(str::to_owned),
+        })),
+        ..PagePolicy::default()
+    }
+}
+
+/// Runs `worker` (a dedicated worker's source, which posts one message) from a blob in the
+/// page, and returns what it posted.
+fn blob_worker(page: &PageHandle, document: DocumentId, origin: &str, worker: &str) -> Value {
+    settle(
+        page,
+        document,
+        origin,
+        &format!(
+            "new Promise((ok, fail) => {{ const w = new Worker(URL.createObjectURL(\
+             new Blob([{worker:?}], {{ type: 'text/javascript' }}))); \
+             w.onmessage = (e) => ok(e.data); w.onerror = (e) => fail(String(e.message)); \
+             setTimeout(() => fail('timeout'), 8000); }})"
+        ),
+    )
+}
+
+/// Runs `worker` (a shared worker's source, which answers its first port once) from a blob in
+/// the page, and returns its answer.
+fn blob_shared_worker(
+    page: &PageHandle,
+    document: DocumentId,
+    origin: &str,
+    worker: &str,
+) -> Value {
+    settle(
+        page,
+        document,
+        origin,
+        &format!(
+            "new Promise((ok, fail) => {{ const w = new SharedWorker(URL.createObjectURL(\
+             new Blob([{worker:?}], {{ type: 'text/javascript' }}))); \
+             w.port.onmessage = (e) => ok(e.data); w.onerror = () => fail('error'); \
+             w.port.start(); setTimeout(() => fail('timeout'), 8000); }})"
+        ),
+    )
+}
+
+/// A worker expression that fetches `url` and settles to its status, or `"blocked"`.
+fn worker_fetch(url: &str) -> String {
+    format!("fetch('{url}', {{ mode: 'no-cors' }}).then((r) => r.status, () => 'blocked')")
+}
+
+/// (32) Two panel pages share one persistent profile: both start unmounted with a bridge each,
+/// mount (`None -> Some`) at one origin, and share its `localStorage`. Each page reaches its own
+/// bridge and never the other's; another mount cannot join. A dedicated blob worker of page A
+/// reaches the mount and never page B's bridge, and the profile's shared worker (held by the
+/// profile's browser-less handler) reaches the mount and neither bridge: neither bridge records
+/// a request.
+fn concurrent_panel_pages_share_a_mount_and_keep_their_own_bridges(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let mount = authority(&origin).to_owned();
+    let bridge_a = session.bridge.clone();
+    let bridge_b = format!("http://127.0.0.1:{}", serve_http());
+    let profile = ProfileSelector::Persistent {
+        name: "live-multi".into(),
+    };
+    let (a, _) = session.create_with(
+        "about:blank",
+        profile.clone(),
+        panel_policy(None, Some(&bridge_a)),
+    );
+    let (b, _) = session.create_with(
+        "about:blank",
+        profile.clone(),
+        panel_policy(None, Some(&bridge_b)),
+    );
+    for (page, bridge) in [(&a, &bridge_a), (&b, &bridge_b)] {
+        page.set_policy(panel_policy(Some(&format!("{origin}/")), Some(bridge)))
+            .expect("mount");
+        assert!(
+            !rejected_within(
+                &session.proxy,
+                page.id(),
+                RejectReason::InvalidArgument,
+                Duration::from_millis(400)
+            ),
+            "None -> Some({origin}) with {bridge} is accepted"
+        );
+    }
+    let a_doc = session.navigate(&a, &format!("{origin}/plain?multi-a"));
+    let b_doc = session.navigate(&b, &format!("{origin}/plain?multi-b"));
+
+    // One profile: one localStorage.
+    settle(
+        &a,
+        a_doc,
+        &origin,
+        "localStorage.setItem('multi', 'from-a') ?? 'set'",
+    );
+    assert_eq!(
+        settle(&b, b_doc, &origin, "localStorage.getItem('multi')"),
+        json!({"ok": "from-a"}),
+        "pages of one persistent profile share its storage"
+    );
+
+    // Each page: its own bridge, never the other's, in its hooks and its CSP.
+    for (page, doc, own, other, tag) in [
+        (&a, a_doc, &bridge_a, &bridge_b, "a"),
+        (&b, b_doc, &bridge_b, &bridge_a, "b"),
+    ] {
+        let csp = value(
+            page,
+            doc,
+            &origin,
+            &main_world(),
+            "document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]').content",
+        );
+        assert_eq!(
+            csp,
+            json!(format!(
+                "connect-src {origin} ws://{mount} {own} data: blob:; worker-src blob:"
+            )),
+            "page {tag}'s CSP names its own bridge only"
+        );
+        assert_eq!(
+            settle(
+                page,
+                doc,
+                &origin,
+                &format!(
+                    "fetch('{own}/plain?multi-{tag}-own', {{ mode: 'no-cors' }}).then(() => 'sent')"
+                )
+            ),
+            json!({"ok": "sent"}),
+            "page {tag} reaches its own bridge"
+        );
+        wait_served(authority(own), &format!("multi-{tag}-own"));
+        assert!(
+            settle(
+                page,
+                doc,
+                &origin,
+                &format!(
+                    "fetch('{other}/plain?multi-{tag}-other', {{ mode: 'no-cors' }}).then(() => 'sent')"
+                )
+            )
+            .get("err")
+            .is_some(),
+            "page {tag} never reaches the other page's bridge"
+        );
+    }
+
+    // A dedicated blob worker of page A: the mount, never page B's bridge.
+    let dedicated = format!(
+        "Promise.all([{}, {}]).then((v) => postMessage(v))",
+        worker_fetch(&format!("{origin}/plain?multi-worker-mount")),
+        worker_fetch(&format!("{bridge_b}/plain?multi-worker-b")),
+    );
+    assert_eq!(
+        blob_worker(&a, a_doc, &origin, &dedicated),
+        json!({"ok": [200, "blocked"]}),
+        "page A's dedicated worker reaches the mount only"
+    );
+    wait_served(&mount, "multi-worker-mount");
+
+    // The profile's shared workers send requests without a browser, so no page's own rules
+    // (and own bridge) apply: each page's shared worker reaches the mount and neither bridge,
+    // not even the page's own, which its inherited CSP would let through.
+    for (page, doc, own, other, tag) in [
+        (&a, a_doc, &bridge_a, &bridge_b, "a"),
+        (&b, b_doc, &bridge_b, &bridge_a, "b"),
+    ] {
+        let shared = format!(
+            "onconnect = (e) => {{ const port = e.ports[0]; \
+             Promise.all([{}, {}, {}]).then((v) => port.postMessage(v)); }};",
+            worker_fetch(&format!("{origin}/plain?multi-shared-{tag}-mount")),
+            worker_fetch(&format!("{own}/plain?multi-shared-{tag}-own")),
+            worker_fetch(&format!("{other}/plain?multi-shared-{tag}-other")),
+        );
+        assert_eq!(
+            blob_shared_worker(page, doc, &origin, &shared),
+            json!({"ok": [200, "blocked", "blocked"]}),
+            "page {tag}'s shared worker reaches the mount only"
+        );
+        wait_served(&mount, &format!("multi-shared-{tag}-mount"));
+    }
+
+    settle_time();
+    for refused in [
+        "multi-a-other",
+        "multi-b-other",
+        "multi-worker-b",
+        "multi-shared-a-own",
+        "multi-shared-a-other",
+        "multi-shared-b-own",
+        "multi-shared-b-other",
+    ] {
+        assert!(
+            !served(authority(&bridge_a), refused) && !served(authority(&bridge_b), refused),
+            "{refused} reached a bridge"
+        );
+    }
+
+    // Another mount never joins the profile; a page without a panel policy neither.
+    for policy in [
+        panel_policy(Some(&session.site_b), Some(&bridge_a)),
+        PagePolicy::default(),
+    ] {
+        let refused = session.proxy.create_page(PageRequest {
+            url: "about:blank".into(),
+            profile: profile.clone(),
+            policy,
+            width: WIDTH,
+            height: HEIGHT,
+            scale_milli: 1000,
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(ProxyError::Rejected(RejectReason::InvalidArgument))
+            ),
+            "{refused:?}"
+        );
+    }
+    a.close().expect("close a");
+    b.close().expect("close b");
+}
+
+/// The names of the folders directly in `dir`.
+fn folders(dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// (33) Ephemeral profiles: two panels served by their bridges (`mounted_origin ==
+/// bridge_origin`) at different loopback origins run side by side and never reach each other;
+/// two ephemeral pages at one origin keep separate cookies and `localStorage`; a page made
+/// again after its predecessor closed starts empty; and no profile folder reaches disk.
+fn ephemeral_profiles_are_each_pages_own_and_leave_nothing_on_disk(session: &mut Session) {
+    let profile_root = session.root().join("profile");
+    let before = folders(&profile_root);
+
+    // Two served panels side by side.
+    let one = format!("http://127.0.0.1:{}", serve_http());
+    let two = format!("http://127.0.0.1:{}", serve_http());
+    let (p1, d1) = session.create_with(
+        &format!("{one}/plain?eph-one"),
+        ProfileSelector::Ephemeral,
+        panel_policy(Some(&one), Some(&one)),
+    );
+    let (p2, d2) = session.create_with(
+        &format!("{two}/plain?eph-two"),
+        ProfileSelector::Ephemeral,
+        panel_policy(Some(&two), Some(&two)),
+    );
+    for (page, doc, own, other, tag) in [(&p1, d1, &one, &two, "one"), (&p2, d2, &two, &one, "two")]
+    {
+        assert_eq!(
+            settle(
+                page,
+                doc,
+                own,
+                &format!("fetch('/plain?eph-{tag}-own').then((r) => r.status)")
+            ),
+            json!({"ok": 200}),
+            "{tag} reaches its own origin, its bridge"
+        );
+        assert!(
+            settle(
+                page,
+                doc,
+                own,
+                &format!(
+                    "fetch('{other}/plain?eph-{tag}-cross', {{ mode: 'no-cors' }}).then(() => 'sent')"
+                )
+            )
+            .get("err")
+            .is_some(),
+            "{tag} never reaches the other panel"
+        );
+        let worker = format!(
+            "Promise.all([{}, {}]).then((v) => postMessage(v))",
+            worker_fetch(&format!("{own}/plain?eph-{tag}-worker-own")),
+            worker_fetch(&format!("{other}/plain?eph-{tag}-worker-cross")),
+        );
+        assert_eq!(
+            blob_worker(page, doc, own, &worker),
+            json!({"ok": [200, "blocked"]}),
+            "{tag}'s worker reaches its own origin only"
+        );
+    }
+    settle_time();
+    for (host, refused) in [
+        (&two, "eph-one-cross"),
+        (&two, "eph-one-worker-cross"),
+        (&one, "eph-two-cross"),
+        (&one, "eph-two-worker-cross"),
+    ] {
+        assert!(!served(authority(host), refused), "{refused} left Chromium");
+    }
+    p1.close().expect("close");
+    p2.close().expect("close");
+
+    // Two ephemeral pages at one origin: separate cookies and storage.
+    let origin = session.site_a.clone();
+    let url = format!("{origin}/plain?eph-same");
+    let same = || panel_policy(Some(&origin), Some(&origin));
+    let (q1, e1) = session.create_with(&url, ProfileSelector::Ephemeral, same());
+    let (q2, e2) = session.create_with(&url, ProfileSelector::Ephemeral, same());
+    let write = |page: &PageHandle, doc, tag: &str| {
+        value(
+            page,
+            doc,
+            &origin,
+            &main_world(),
+            &format!(
+                "document.cookie = 'eph={tag}; path=/'; localStorage.setItem('eph', '{tag}'); 1"
+            ),
+        );
+    };
+    let read = |page: &PageHandle, doc| {
+        value(
+            page,
+            doc,
+            &origin,
+            &main_world(),
+            "[document.cookie, localStorage.getItem('eph')]",
+        )
+    };
+    assert_eq!(
+        read(&q1, e1),
+        json!(["", null]),
+        "a new ephemeral page starts empty"
+    );
+    write(&q1, e1, "q1");
+    assert_eq!(
+        read(&q1, e1),
+        json!(["eph=q1", "q1"]),
+        "the page keeps what it wrote"
+    );
+    assert_eq!(
+        read(&q2, e2),
+        json!(["", null]),
+        "the other page sees none of it"
+    );
+    write(&q2, e2, "q2");
+    assert_eq!(read(&q1, e1), json!(["eph=q1", "q1"]), "and keeps its own");
+    assert_eq!(
+        read(&q2, e2),
+        json!(["eph=q2", "q2"]),
+        "the other page keeps its own"
+    );
+
+    // Closed and made again: empty.
+    q1.close().expect("close");
+    let (q3, e3) = session.create_with(&url, ProfileSelector::Ephemeral, same());
+    assert_eq!(
+        read(&q3, e3),
+        json!(["", null]),
+        "a closed page's storage is gone"
+    );
+    assert_eq!(
+        read(&q2, e2),
+        json!(["eph=q2", "q2"]),
+        "the open page keeps its own"
+    );
+    q2.close().expect("close");
+    q3.close().expect("close");
+
+    settle_time();
+    assert_eq!(
+        folders(&profile_root),
+        before,
+        "no ephemeral profile folder reached disk"
+    );
+}
+
+/// (34) An any-`https` template injects nothing and sends no token in an `http` document or a
+/// `blob:` document, while an exact template for the same origin still runs there (so the
+/// pipeline is live). Its `https` matching is proven offline in the renderer's and the stub's
+/// shared matcher (`host_page::script_matches`) and the registry tests.
+fn an_any_https_template_never_reaches_http_or_blob_documents(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, _) = session.create(&format!("{origin}/plain?any-https-0"));
+    let id = page.id();
+    for (template, origins) in [
+        ("any", ScriptOrigins::AnyHttps),
+        (
+            "exact",
+            ScriptOrigins::Exact {
+                origins: vec![origin.clone()],
+            },
+        ),
+    ] {
+        let template = ScriptTokenTemplate {
+            id: template.into(),
+            source: format!("window.__{template} = {TOKEN_PLACEHOLDER};"),
+            placeholder: TOKEN_PLACEHOLDER.into(),
+            world: ScriptWorld::Main,
+            origins,
+            all_frames: false,
+        };
+        page.send_with_epoch(|page, epoch| ClientToHost::RegisterScriptTemplate {
+            page,
+            epoch,
+            template,
+        })
+        .expect("register template");
+    }
+    let tokens = |events: &[HostToClient], document: DocumentId| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HostToClient::DocumentToken {
+                    page: p,
+                    document: d,
+                    template,
+                    ..
+                } if *p == id && *d == document => Some(template.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // An http document: the exact template runs, the any-https one does not.
+    page.navigate(&format!("{origin}/plain?any-https-1"))
+        .expect("navigate");
+    let mut events = Vec::new();
+    let http_doc = wait_logged(&session.proxy, &mut events, |event| match event {
+        HostToClient::DocumentCommitted(c) if c.page == id && c.url.ends_with("any-https-1") => {
+            Some(c.document)
+        }
+        _ => None,
+    });
+    events.extend(collect(&session.proxy, Duration::from_millis(600)));
+    assert_eq!(
+        tokens(&events, http_doc),
+        ["exact"],
+        "http: no any-https token"
+    );
+    assert_eq!(
+        value(
+            &page,
+            http_doc,
+            &origin,
+            &main_world(),
+            "[typeof window.__any, typeof window.__exact]"
+        ),
+        json!(["undefined", "string"]),
+        "http: only the exact template ran"
+    );
+
+    // A blob document whose origin is the page's: neither the URL nor the scheme is https.
+    value(
+        &page,
+        http_doc,
+        &origin,
+        &main_world(),
+        "location.href = URL.createObjectURL(new Blob(['<!doctype html><p>blob</p>'], \
+         { type: 'text/html' })); 1",
+    );
+    let mut events = Vec::new();
+    let blob_doc = wait_logged(&session.proxy, &mut events, |event| match event {
+        HostToClient::DocumentCommitted(c) if c.page == id && c.url.starts_with("blob:") => {
+            Some(c.document)
+        }
+        _ => None,
+    });
+    events.extend(collect(&session.proxy, Duration::from_millis(600)));
+    assert!(
+        !tokens(&events, blob_doc).contains(&"any".to_owned()),
+        "blob: no any-https token"
+    );
+    assert_eq!(
+        value(
+            &page,
+            blob_doc,
+            &origin,
+            &main_world(),
+            "typeof window.__any"
+        ),
+        json!("undefined"),
+        "blob: the any-https template never ran"
+    );
     page.close().expect("close");
 }
 

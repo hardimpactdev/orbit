@@ -687,7 +687,7 @@ fn typed_page_commands_carry_the_controller_epoch() {
         source: "x(\"T\")".into(),
         placeholder: "\"T\"".into(),
         world: ScriptWorld::Main,
-        origins: vec![],
+        origins: conn_web_proto::ScriptOrigins::AnyHttps,
         all_frames: false,
     })
     .expect("register");

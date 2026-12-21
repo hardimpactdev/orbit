@@ -197,7 +197,10 @@ impl StubBackend {
         p.scripts.clear();
         let mut injected = Vec::new();
         if let Some((document, scripts)) = armed {
-            for script in scripts.iter().filter(|s| s.origins.contains(&origin)) {
+            for script in scripts
+                .iter()
+                .filter(|s| conn_web::host_page::script_matches(&s.origins, &url))
+            {
                 injected.push(script.id.clone());
                 p.scripts.push((document, script.source.clone()));
             }
@@ -580,6 +583,7 @@ impl PageBackend for StubBackend {
         let profile = match spec.profile {
             conn_web_proto::ProfileSelector::Shared => "shared".to_owned(),
             conn_web_proto::ProfileSelector::Persistent { name } => format!("persistent:{name}"),
+            conn_web_proto::ProfileSelector::Ephemeral => format!("ephemeral:{}", page.0),
         };
         self.pages.insert(
             page,
