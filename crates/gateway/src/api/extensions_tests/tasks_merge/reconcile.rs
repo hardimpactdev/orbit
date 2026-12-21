@@ -10,7 +10,7 @@ use super::webhook::{
 use super::*;
 
 /// `nckrtl`, whose own pull requests count as reviewed.
-fn owner() -> Value {
+pub(super) fn owner() -> Value {
     json!({"id": 18_613_261, "login": "nckrtl", "type": "User"})
 }
 
@@ -19,7 +19,7 @@ fn alice() -> Value {
 }
 
 /// A pull request no task published, from branch `feature` to `main`, opened by `user`.
-fn standalone(number: u64, user: Value) -> Value {
+pub(super) fn standalone(number: u64, user: Value) -> Value {
     let mut pull = pull_json(number, "feature");
     pull["user"] = user;
     pull
@@ -38,7 +38,7 @@ async fn handled(s: &TestState, event: &str, payload: &Value) -> Value {
 }
 
 /// A Project on GitHub through the App, with Factory on, `auto_merge` on and `main` as its default branch.
-async fn auto_merge_project(s: &TestState) -> i64 {
+pub(super) async fn auto_merge_project(s: &TestState) -> i64 {
     let project = create_project(s).await;
     record_serving().await;
     enable_factory(s).await;
@@ -290,7 +290,7 @@ async fn statuses_late_failures_and_reopening_keep_the_evidence_of_the_live_head
     .await;
 }
 
-fn merge_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+pub(super) fn merge_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
         action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
         rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
@@ -301,7 +301,7 @@ fn merge_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     }
 }
 
-async fn merged_at(task: i64) -> Option<String> {
+pub(super) async fn merged_at(task: i64) -> Option<String> {
     db::sql("SELECT merged_at FROM tasks WHERE id = ?1")
         .unwrap()
         .bind(task)

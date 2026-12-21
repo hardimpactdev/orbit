@@ -257,3 +257,36 @@ fn workflow_runs_are_read_from_actions_details_urls() {
         None
     );
 }
+
+#[tokio::test]
+async fn closes_a_pull_request_and_reports_githubs_refusal() {
+    let mock = Server::start(
+        Router::new()
+            .route(
+                "/repos/org/app/pulls/42",
+                axum::routing::patch(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    app_headers(&headers);
+                    assert_eq!(body, json!({"state": "closed"}));
+                    Json(json!({"number": 42, "state": "closed"}))
+                }),
+            )
+            .route(
+                "/repos/org/app/pulls/43",
+                axum::routing::patch(|| async { StatusCode::UNPROCESSABLE_ENTITY }),
+            ),
+    )
+    .await;
+    let client = mock.client("");
+    client
+        .close_pull_request(42)
+        .await
+        .expect("close the pull request");
+    assert_eq!(
+        client.close_pull_request(43).await,
+        Err(Error::Http(StatusCode::UNPROCESSABLE_ENTITY))
+    );
+    assert_eq!(
+        client.close_pull_request(44).await,
+        Err(Error::Http(StatusCode::NOT_FOUND))
+    );
+}

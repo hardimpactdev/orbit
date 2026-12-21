@@ -42,7 +42,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{
-    Host, HostResult, OperationOutput, Refusal, task_merge::PullRequestState,
+    Host, HostResult, OperationOutput, Refusal,
+    task_merge::{MergedPullRequest, PullRequestState},
     task_pull_requests::TaskPullRequests,
 };
 use orbit_proto::instance_check::Commit;
@@ -84,6 +85,10 @@ impl TaskPullRequests for PullRequests {
 
     fn touched(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<usize>> {
         Box::pin(touched(project, number))
+    }
+
+    fn closed_unmerged(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<usize>> {
+        Box::pin(closed_unmerged(project, number))
     }
 }
 
@@ -260,16 +265,30 @@ pub(crate) async fn confirm(host: &Arc<dyn Host>, row: &store::Row) -> HostResul
     let PullRequestState::Merged(merged) = live else {
         return Err(not_merged());
     };
+    if !record_live(host, row.project_id, row.id, &merged).await? {
+        return Err(not_merged());
+    }
+    Ok(())
+}
+
+/// Records a merge GitHub shows live for task `task`'s pull request, as its webhook would, and follows its merge commit
+/// into the Project's releases. A merge into another branch than the Project's default does not put the work there: it
+/// records nothing and answers `false`. A Project with no recorded default branch is not checked.
+pub(crate) async fn record_live(
+    host: &Arc<dyn Host>,
+    project: i64,
+    task: i64,
+    merged: &MergedPullRequest,
+) -> HostResult<bool> {
     let default = host
-        .project_by_id(row.project_id)
+        .project_by_id(project)
         .await?
         .and_then(|project| project.default_branch);
-    // As with the webhook: a merge into another branch than the default does not put the work there.
     if default
         .as_ref()
         .is_some_and(|default| *default != merged.base_branch)
     {
-        return Err(not_merged());
+        return Ok(false);
     }
     let merge_commit = merged
         .merge_commit_sha
@@ -277,16 +296,16 @@ pub(crate) async fn confirm(host: &Arc<dyn Host>, row: &store::Row) -> HostResul
         .and_then(full_commit)
         .filter(|_| default.is_some());
     if record(
-        row.id,
+        task,
         merged.head.as_ref(),
         merge_commit.as_deref(),
         merged.merged_at,
     )
     .await?
     {
-        follow_deploy(host, row.project_id);
+        follow_deploy(host, project);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `task:complete` on a task whose pull request is not confirmed merged.
@@ -318,6 +337,99 @@ async fn touched(project: i64, number: u64) -> HostResult<usize> {
     .await
     .map_err(crate::database_error)?;
     Ok(usize::try_from(touched).unwrap_or(usize::MAX))
+}
+
+/// Pull request `number` closed without merging (`task/publish-and-merge`): each open task that published it, with no
+/// recorded merge, is looked at in the background once its task lock is free ([`after_close`]). Answers how many tasks
+/// matched; a standalone pull request matches none.
+pub(crate) async fn closed_unmerged(project: i64, number: u64) -> HostResult<usize> {
+    let host = host().await?;
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(0);
+    }
+    let Ok(number) = i64::try_from(number) else {
+        return Ok(0);
+    };
+    let open = ids(store::sql(
+        "SELECT t.id FROM task_publications p JOIN tasks t ON t.id = p.task_id
+         WHERE t.project_id = ?1 AND t.parent_id IS NULL AND t.ended_at IS NULL AND t.merged_at IS NULL
+           AND json_extract(p.pull_request, '$.number') = ?2
+         ORDER BY t.id",
+    )?
+    .bind(project)
+    .bind(number))
+    .await?;
+    for &task in &open {
+        let host = Arc::clone(&host);
+        laravel::task::spawn(async move {
+            if let Err(error) = after_close(host, task).await {
+                tracing::warn!(
+                    task,
+                    code = error.code,
+                    "Could not cancel the task whose pull request closed unmerged"
+                );
+            }
+        });
+    }
+    Ok(open.len())
+}
+
+/// Cancels open task `task` whose pull request closed without merging, under its task lock, as `tasks.cancel` with the
+/// unsaved-work check. A task that ended or merged meanwhile, or whose end already waits for its safety wake, is left
+/// alone. GitHub is read live first: a pull request reopened since changes nothing, and one that merged into the
+/// default branch records the merge and ends as merged instead.
+pub(crate) async fn after_close(host: Arc<dyn Host>, task: i64) -> HostResult<()> {
+    // Waits for any cancel, start, publication or other end that holds the task: a `task:cancel` that closed this pull
+    // request itself ends the task first.
+    let lock = host.lock(SLUG, &task.to_string()).await?;
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    let Some(row) = store::get(task)
+        .await?
+        .filter(|row| row.parent_id.is_none() && row.ended_at.is_none() && row.merged_at.is_none())
+    else {
+        return Ok(());
+    };
+    // The safety wake owns a pending end; its own end runs the cancel once.
+    if store::teardown(task).await?.is_some() {
+        return Ok(());
+    }
+    let Some(number) = crate::publish::pull_request(task)
+        .await?
+        .map(|pull| pull.number)
+    else {
+        return Ok(());
+    };
+    match crate::conflict::merge_queue()
+        .await?
+        .pull_state(row.project_id, number)
+        .await?
+    {
+        PullRequestState::Open => Ok(()),
+        PullRequestState::Merged(merged) => {
+            if record_live(&host, row.project_id, task, &merged).await? {
+                drop(lock);
+                schedule(task);
+            }
+            Ok(())
+        }
+        _ => {
+            let worker = Arc::clone(&host);
+            host.start_internal_operation_with_input(
+                lifecycle::CANCEL,
+                crate::operation_input(task),
+                lock,
+                Box::pin(async move {
+                    lifecycle::close(&worker, task, End::Cancel, crate::teardown::Check::Work)
+                        .await?;
+                    Ok(OperationOutput::default())
+                }),
+            )
+            .await?;
+            Ok(())
+        }
+    }
 }
 
 /// `text` as a full lowercase commit, or `None` when it is not one.

@@ -358,6 +358,17 @@ pub trait TaskMergeQueue: Send + Sync + 'static {
         })
     }
 
+    /// Closes a task pull request for `task:cancel`, after taking it out of GitHub's merge queue when it is queued. A
+    /// merged pull request is never closed: the answer is its merge, which wins over the cancel. A pull request already
+    /// closed, or one Orbit can never close (no GitHub connection, gone, outside the Project's repository or not opened by
+    /// the Orbit GitHub App), answers [`PullRequestState::ClosedUnmerged`] so the task can still be cancelled. GitHub
+    /// that cannot be reached refuses with `503 github.unavailable`, and nothing changed.
+    fn close_pull_request(
+        &self,
+        project: i64,
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<PullRequestState>>;
+
     /// Takes a pull request out of GitHub's merge queue, if it is queued.
     fn withdraw(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<()>>;
 
