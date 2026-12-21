@@ -134,7 +134,7 @@ pub(crate) fn parse(e: &mut Errors, value: Option<&Value>) -> Option<Vec<i64>> {
     let mut ids = Vec::with_capacity(items.len());
     let mut ok = true;
     for (i, item) in items.iter().enumerate() {
-        match item.as_i64().filter(|id| *id >= 1) {
+        match tasks::whole(item).filter(|id| *id >= 1) {
             Some(id) if ids.contains(&id) => {
                 e.add(format!("blocked_by.{i}"), format!("names task {id} twice"));
                 ok = false;
