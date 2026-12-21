@@ -52,7 +52,7 @@
 //! and its last Inspect (`ConnHost.devtools`).
 
 use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
-use conn_web::devtools::{self as web_devtools, BridgeOutcome, DevToolsBridge};
+use conn_web::devtools::{self as web_devtools, BridgeOutcome, DevToolsBridge, Teardown};
 use conn_web::host_page::{
     self, ArmedDocument, BrowserMessage, ConsoleSeverity, HostSignal, RendererMessage,
     RendererOutcome,
@@ -264,6 +264,9 @@ pub struct CefBackend {
     last_inspect: BTreeMap<PageId, Value>,
     /// What the last closed bridge of each page left behind, for the test hooks.
     retired: BTreeMap<PageId, Value>,
+    /// What automation's own CDP keeps on each page's session, which a closing frontend's
+    /// teardown must leave in place.
+    automation: BTreeMap<PageId, Teardown>,
 }
 
 impl std::fmt::Debug for CefBackend {
@@ -500,6 +503,7 @@ impl CefBackend {
             next_inspect: 0,
             last_inspect: BTreeMap::new(),
             retired: BTreeMap::new(),
+            automation: BTreeMap::new(),
         })
     }
 
@@ -1131,10 +1135,14 @@ impl PageBackend for CefBackend {
 
     fn close_page(&mut self, page: PageId, _reason: CloseReason) {
         self.inspects.remove(&page);
+        self.automation.remove(&page);
         if let Some(p) = self.pages.remove(&page) {
             if let (Some(parent), Some(bridge)) = (p.devtools_of, p.bridge.as_ref()) {
-                // Nothing in flight may reach a later companion: end the link first.
-                bridge.close();
+                // Nothing in flight may reach a later companion: end the link first, and undo
+                // the pause, breakpoints, inspect mode and child sessions the frontend left on
+                // the page's session (CloseDevTools, the parent's close, the end of its term).
+                let keep = self.automation.get(&parent).copied().unwrap_or_default();
+                let teardown = bridge.close(keep);
                 if bridge.emulation_overridden() {
                     self.frontend_emulation.insert(parent);
                 }
@@ -1147,6 +1155,7 @@ impl PageBackend for CefBackend {
                         "replies": stats.replies,
                         "pending": bridge.pending(),
                         "open": bridge.is_open(),
+                        "teardown": teardown,
                     }),
                 );
                 if self.devtools.get(&parent) == Some(&page) {
@@ -1512,6 +1521,18 @@ impl PageBackend for CefBackend {
                 message: "no page".into(),
             });
         };
+        let keep = self.automation.entry(page).or_default();
+        match method {
+            "Debugger.enable" => keep.keep_debugger = true,
+            "Debugger.disable" => keep.keep_debugger = false,
+            "Target.setAutoAttach" => {
+                keep.keep_auto_attach = params
+                    .get("autoAttach")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            _ => {}
+        }
         cdp.send(method, params.clone(), cdp_reply(&self.arrivals, ticket));
         None
     }

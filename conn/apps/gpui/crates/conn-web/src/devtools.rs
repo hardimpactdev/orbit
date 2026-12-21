@@ -16,7 +16,12 @@
 //!   envelope (`DevToolsAPI.dispatchMessage`).
 //! - **Teardown.** [`DevToolsBridge::close`] (and dropping the bridge) stops both directions and
 //!   discards the frontend's pending requests, so a late reply never reaches a closed frontend or
-//!   a companion opened after it.
+//!   a companion opened after it. Because the session outlives the frontend, closing also undoes
+//!   the debugging state the frontend left on it ([`teardown_commands`]): its inspect mode and
+//!   highlight, its DOM, event and XHR breakpoints, its JavaScript breakpoints, a pause (it
+//!   resumes, and `Debugger.disable` unless automation enabled the debugger itself), the child
+//!   sessions it attached and its auto-attach. A page is never left paused or swallowing clicks
+//!   for want of a frontend.
 //!
 //! The frontend and automation share the page's one session, so emulation the frontend sets
 //! (`Emulation.*`, the device toolbar) outlives its controller unless reset: the bridge remembers
@@ -90,6 +95,131 @@ struct State {
     succeeded: BTreeSet<String>,
     /// `Emulation.*` methods the frontend sent since the last reset.
     emulation: BTreeSet<String>,
+    /// What the frontend left on the session, for [`teardown_commands`].
+    left: Leftovers,
+}
+
+/// The debugging state a frontend set on the page's session (root session unless noted).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Leftovers {
+    /// Methods the frontend called on the root session.
+    pub called: BTreeSet<String>,
+    /// JavaScript breakpoints it set and did not remove.
+    pub breakpoints: BTreeSet<String>,
+    /// `(remove method, params)` for each DOM, event, XHR or instrumentation breakpoint it set
+    /// and did not remove.
+    pub dom_breakpoints: Vec<(String, Value)>,
+    /// Child target sessions attached on its behalf (`Target.attachedToTarget`).
+    pub sessions: BTreeSet<String>,
+}
+
+/// What automation itself relies on, so teardown leaves it in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Teardown {
+    /// Automation enabled `Debugger` on the root session: resume and remove the frontend's
+    /// breakpoints, but do not disable it.
+    pub keep_debugger: bool,
+    /// Automation turned on `Target.setAutoAttach`: leave it on.
+    pub keep_auto_attach: bool,
+}
+
+/// The `(remove method)` of a breakpoint-setting method of `DOMDebugger` or `EventBreakpoints`.
+fn removal_of(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "DOMDebugger.setDOMBreakpoint" => "DOMDebugger.removeDOMBreakpoint",
+        "DOMDebugger.setEventListenerBreakpoint" => "DOMDebugger.removeEventListenerBreakpoint",
+        "DOMDebugger.setXHRBreakpoint" => "DOMDebugger.removeXHRBreakpoint",
+        "DOMDebugger.setInstrumentationBreakpoint" => "DOMDebugger.removeInstrumentationBreakpoint",
+        "EventBreakpoints.setInstrumentationBreakpoint" => {
+            "EventBreakpoints.removeInstrumentationBreakpoint"
+        }
+        _ => return None,
+    })
+}
+
+/// Records one frontend request on the root session in `left`.
+fn note_request(left: &mut Leftovers, method: &str, params: &Value) {
+    left.called.insert(method.to_owned());
+    if let Some(remove) = removal_of(method) {
+        let entry = (remove.to_owned(), params.clone());
+        if !left.dom_breakpoints.contains(&entry) {
+            left.dom_breakpoints.push(entry);
+        }
+    } else if method.starts_with("DOMDebugger.remove")
+        || method == "EventBreakpoints.removeInstrumentationBreakpoint"
+    {
+        left.dom_breakpoints
+            .retain(|(remove, p)| !(remove == method && p == params));
+    } else if method == "Debugger.removeBreakpoint"
+        && let Some(id) = params.get("breakpointId").and_then(Value::as_str)
+    {
+        left.breakpoints.remove(id);
+    }
+}
+
+/// The commands that undo what a closed frontend left on the session, in order, each
+/// `(method, params)` for the root session (child sessions are detached from there); their
+/// answers do not matter.
+#[must_use]
+pub fn teardown_commands(left: &Leftovers, keep: Teardown) -> Vec<(&'static str, Value)> {
+    use serde_json::json;
+    let called = |m: &str| left.called.contains(m);
+    let mut out: Vec<(&'static str, Value)> = Vec::new();
+    if called("Overlay.enable") || called("Overlay.setInspectMode") {
+        out.push((
+            "Overlay.setInspectMode",
+            json!({ "mode": "none", "highlightConfig": {} }),
+        ));
+        out.push(("Overlay.hideHighlight", json!({})));
+    }
+    for (remove, params) in &left.dom_breakpoints {
+        let method: &'static str = match remove.as_str() {
+            "DOMDebugger.removeDOMBreakpoint" => "DOMDebugger.removeDOMBreakpoint",
+            "DOMDebugger.removeEventListenerBreakpoint" => {
+                "DOMDebugger.removeEventListenerBreakpoint"
+            }
+            "DOMDebugger.removeXHRBreakpoint" => "DOMDebugger.removeXHRBreakpoint",
+            "DOMDebugger.removeInstrumentationBreakpoint" => {
+                "DOMDebugger.removeInstrumentationBreakpoint"
+            }
+            _ => "EventBreakpoints.removeInstrumentationBreakpoint",
+        };
+        out.push((method, params.clone()));
+    }
+    for id in &left.breakpoints {
+        out.push(("Debugger.removeBreakpoint", json!({ "breakpointId": id })));
+    }
+    if called("Debugger.enable") || called("Debugger.pause") {
+        if keep.keep_debugger {
+            if called("Debugger.setPauseOnExceptions") {
+                out.push(("Debugger.setPauseOnExceptions", json!({ "state": "none" })));
+            }
+            if called("Debugger.setBreakpointsActive") {
+                out.push(("Debugger.setBreakpointsActive", json!({ "active": true })));
+            }
+            if called("Debugger.setSkipAllPauses") {
+                out.push(("Debugger.setSkipAllPauses", json!({ "skip": false })));
+            }
+            out.push(("Debugger.resume", json!({})));
+        } else {
+            out.push(("Debugger.resume", json!({})));
+            // Disabling also drops every breakpoint and pending pause of the session.
+            out.push(("Debugger.disable", json!({})));
+        }
+    }
+    for session in &left.sessions {
+        out.push(("Target.detachFromTarget", json!({ "sessionId": session })));
+    }
+    if called("Target.setAutoAttach") && !keep.keep_auto_attach {
+        out.push((
+            "Target.setAutoAttach",
+            json!({ "autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true }),
+        ));
+    }
+    if called("Page.startScreencast") {
+        out.push(("Page.stopScreencast", json!({})));
+    }
+    out
 }
 
 struct Inner {
@@ -138,6 +268,14 @@ impl Inner {
                 record.outcome = Some(outcome);
             }
             if let Some(method) = method {
+                if method.starts_with("Debugger.setBreakpoint")
+                    && method != "Debugger.setBreakpointsActive"
+                    && let Some(id) = envelope
+                        .pointer("/result/breakpointId")
+                        .and_then(Value::as_str)
+                {
+                    state.left.breakpoints.insert(id.to_owned());
+                }
                 state.succeeded.insert(method);
             }
         }
@@ -151,6 +289,18 @@ impl Inner {
                 return;
             }
             state.stats.events += 1;
+            let session = envelope
+                .pointer("/params/sessionId")
+                .and_then(Value::as_str);
+            match (envelope.get("method").and_then(Value::as_str), session) {
+                (Some("Target.attachedToTarget"), Some(session)) => {
+                    state.left.sessions.insert(session.to_owned());
+                }
+                (Some("Target.detachedFromTarget"), Some(session)) => {
+                    state.left.sessions.remove(session);
+                }
+                _ => {}
+            }
         }
         self.forward(envelope);
     }
@@ -275,24 +425,47 @@ impl DevToolsBridge {
         lock(&self.inner.state).alive
     }
 
-    /// Ends the link: no more messages either way, and the frontend's pending requests are
-    /// discarded unanswered.
-    pub fn close(&self) {
-        let listener = {
+    /// What the frontend has left on the session so far.
+    #[must_use]
+    pub fn leftovers(&self) -> Leftovers {
+        lock(&self.inner.state).left.clone()
+    }
+
+    /// Ends the link: no more messages either way, the frontend's pending requests are
+    /// discarded unanswered, and what it left on the session is undone ([`teardown_commands`]),
+    /// keeping what automation relies on (`keep`). Returns the teardown commands sent; a second
+    /// call sends nothing.
+    pub fn close(&self, keep: Teardown) -> Vec<&'static str> {
+        let (listener, left) = {
             let mut state = lock(&self.inner.state);
+            if !state.alive {
+                return Vec::new();
+            }
             state.alive = false;
-            state.listener.take()
+            (state.listener.take(), std::mem::take(&mut state.left))
         };
         if let Some(listener) = listener {
             self.inner.inspected.remove_event_listener(listener);
         }
         self.inner.inspected.discard_owner(self.inner.owner);
+        let commands = teardown_commands(&left, keep);
+        let mut sent = Vec::with_capacity(commands.len());
+        for (method, params) in commands {
+            self.inner.inspected.send(method, params, Box::new(|_| {}));
+            sent.push(method);
+        }
+        sent
     }
 }
 
 impl Drop for DevToolsBridge {
     fn drop(&mut self) {
-        self.close();
+        // Closed with what automation relies on unknown: keep the debugger enabled and only
+        // resume and remove the frontend's own breakpoints.
+        let _ = self.close(Teardown {
+            keep_debugger: true,
+            keep_auto_attach: true,
+        });
     }
 }
 
@@ -313,6 +486,10 @@ fn from_frontend(inner: &Arc<Inner>, message: &str) {
         state.stats.requests += 1;
         if method.starts_with("Emulation.") {
             state.emulation.insert(method.clone());
+        }
+        if envelope.get("sessionId").is_none() {
+            let params = envelope.get("params").cloned().unwrap_or(Value::Null);
+            note_request(&mut state.left, &method, &params);
         }
         state.next_seq += 1;
         let seq = state.next_seq;
@@ -511,7 +688,7 @@ mod tests {
         assert!(rig.bridge.emulation_overridden());
         let upstream = upstream_id(&rig, "Emulation.setDeviceMetricsOverride");
         assert_eq!(rig.bridge.pending(), 1);
-        rig.bridge.close();
+        let _ = rig.bridge.close(Teardown::default());
         assert_eq!(rig.bridge.pending(), 0, "pending mappings are discarded");
         {
             let mut core = rig.core.lock().expect("lock");
@@ -566,6 +743,118 @@ mod tests {
             rig.frontend.lock().expect("lock")[1],
             json!({"method": "Overlay.inspectNodeRequested", "params": {"backendNodeId": 42}})
         );
+    }
+
+    fn methods(rig: &Rig, from: usize) -> Vec<String> {
+        rig.sent.lock().expect("lock")[from..]
+            .iter()
+            .map(|m| m["method"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// Answers every frontend request sent so far with `result`.
+    fn answer_all(rig: &Rig, result: &Value) {
+        let ids: Vec<i64> = rig
+            .sent
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter_map(|m| m["id"].as_i64())
+            .collect();
+        let mut core = rig.core.lock().expect("lock");
+        for id in ids {
+            core.on_message(json!({ "id": id, "result": result }).to_string().as_bytes());
+        }
+    }
+
+    #[test]
+    fn closing_undoes_the_frontends_pause_breakpoints_and_inspect_mode() {
+        let rig = rig();
+        let inbound = rig.bridge.inbound();
+        for message in [
+            r#"{"id":1,"method":"Overlay.enable"}"#,
+            r#"{"id":2,"method":"Debugger.enable"}"#,
+            r#"{"id":3,"method":"Overlay.setInspectMode","params":{"mode":"searchForNode"}}"#,
+            r#"{"id":4,"method":"DOMDebugger.setEventListenerBreakpoint","params":{"eventName":"click"}}"#,
+            r#"{"id":5,"method":"DOMDebugger.setXHRBreakpoint","params":{"url":"a"}}"#,
+            r#"{"id":6,"method":"DOMDebugger.removeXHRBreakpoint","params":{"url":"a"}}"#,
+            r#"{"id":7,"method":"Debugger.pause"}"#,
+            r#"{"id":8,"method":"Target.setAutoAttach","params":{"autoAttach":true}}"#,
+        ] {
+            inbound(message);
+        }
+        answer_all(&rig, &json!({}));
+        inbound(r#"{"id":9,"method":"Debugger.setBreakpointByUrl","params":{"lineNumber":1}}"#);
+        let upstream = upstream_id(&rig, "Debugger.setBreakpointByUrl");
+        rig.core.lock().expect("lock").on_message(
+            format!(r#"{{"id":{upstream},"result":{{"breakpointId":"bp-1","locations":[]}}}}"#)
+                .as_bytes(),
+        );
+        rig.core.lock().expect("lock").on_message(
+            br#"{"method":"Target.attachedToTarget","params":{"sessionId":"child","targetInfo":{}}}"#,
+        );
+        // A child session's own requests are not the root session's state.
+        inbound(r#"{"id":10,"sessionId":"child","method":"Debugger.enable"}"#);
+
+        let before = rig.sent.lock().expect("lock").len();
+        let sent = rig.bridge.close(Teardown::default());
+        assert_eq!(
+            sent,
+            [
+                "Overlay.setInspectMode",
+                "Overlay.hideHighlight",
+                "DOMDebugger.removeEventListenerBreakpoint",
+                "Debugger.removeBreakpoint",
+                "Debugger.resume",
+                "Debugger.disable",
+                "Target.detachFromTarget",
+                "Target.setAutoAttach",
+            ],
+            "the frontend's leftovers are undone, the removed XHR breakpoint is not"
+        );
+        assert_eq!(methods(&rig, before), sent, "and sent to the page");
+        let sent = rig.sent.lock().expect("lock");
+        let tail = &sent[before..];
+        assert_eq!(tail[0]["params"]["mode"], "none");
+        assert_eq!(tail[2]["params"], json!({"eventName": "click"}));
+        assert_eq!(tail[3]["params"], json!({"breakpointId": "bp-1"}));
+        assert_eq!(tail[6]["params"], json!({"sessionId": "child"}));
+        assert_eq!(tail[7]["params"]["autoAttach"], false);
+        drop(sent);
+        assert!(
+            rig.bridge.close(Teardown::default()).is_empty(),
+            "a second close sends nothing"
+        );
+    }
+
+    #[test]
+    fn closing_keeps_what_automation_relies_on() {
+        let rig = rig();
+        let inbound = rig.bridge.inbound();
+        inbound(r#"{"id":1,"method":"Debugger.enable"}"#);
+        inbound(r#"{"id":2,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}}"#);
+        inbound(r#"{"id":3,"method":"Debugger.setBreakpointsActive","params":{"active":false}}"#);
+        inbound(r#"{"id":4,"method":"Target.setAutoAttach","params":{"autoAttach":true}}"#);
+        let sent = rig.bridge.close(Teardown {
+            keep_debugger: true,
+            keep_auto_attach: true,
+        });
+        assert_eq!(
+            sent,
+            [
+                "Debugger.setPauseOnExceptions",
+                "Debugger.setBreakpointsActive",
+                "Debugger.resume",
+            ],
+            "automation's debugger and auto-attach stay on; the frontend's pause settings go"
+        );
+    }
+
+    #[test]
+    fn a_frontend_that_debugged_nothing_needs_no_teardown() {
+        let rig = rig();
+        rig.bridge.inbound()(r#"{"id":1,"method":"Runtime.enable"}"#);
+        assert!(rig.bridge.close(Teardown::default()).is_empty());
     }
 
     #[test]

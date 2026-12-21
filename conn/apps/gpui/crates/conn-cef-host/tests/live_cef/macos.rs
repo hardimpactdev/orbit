@@ -99,6 +99,10 @@ const SCENARIOS: &[(&str, Scenario)] = &[
         devtools_and_menus_follow_the_controller_lifecycle,
     ),
     (
+        "closing_devtools_never_leaves_the_page_paused_or_inspecting",
+        closing_devtools_never_leaves_the_page_paused_or_inspecting,
+    ),
+    (
         "devtools_opens_no_debugging_port",
         devtools_opens_no_debugging_port,
     ),
@@ -1851,7 +1855,156 @@ fn devtools_and_menus_follow_the_controller_lifecycle(session: &mut Session) {
     drop(observer);
 }
 
-/// (14) With DevTools open, neither the host nor any of its helper processes listens on a TCP
+/// Arms what a user leaves behind in DevTools, through the real frontend: a click event-listener
+/// breakpoint, the element picker's inspect mode, and a pause the page then hits. Returns once
+/// the page is paused, after proving a script cannot run.
+fn freeze_through_the_frontend(
+    session: &Session,
+    page: &mut PageHandle,
+    document: DocumentId,
+    origin: &str,
+) -> PageHandle {
+    let id = page.id();
+    assert_eq!(
+        value(
+            page,
+            document,
+            origin,
+            &main_world(),
+            "window.__clicks = 0; window.__ran = 0; \
+             document.addEventListener('click', () => { window.__clicks += 1; }); 1"
+        ),
+        json!(1),
+        "the page counts its clicks"
+    );
+    page.send_with_epoch(|page, epoch| ClientToHost::CdpSubscribe {
+        page,
+        epoch,
+        domains: vec!["Debugger".into()],
+    })
+    .expect("subscribe");
+    page.open_devtools(None).expect("open DevTools");
+    session.devtools_attached(id);
+    let devtools = page.devtools().expect("companion");
+    wait_frontend_ready(page);
+    assert_eq!(
+        evaluate(
+            &devtools,
+            &frontend_sdk(
+                "await target.domdebuggerAgent().invoke_setEventListenerBreakpoint({ \
+                   eventName: 'click' }); \
+                 await target.overlayAgent().invoke_setInspectMode({ mode: 'searchForNode', \
+                   highlightConfig: { showInfo: true } }); \
+                 await target.debuggerAgent().invoke_pause(); \
+                 target.runtimeAgent().invoke_evaluate({ \
+                   expression: 'setTimeout(() => { window.__ran += 1; }, 0); 0' }); \
+                 return 'armed';"
+            )
+        ),
+        json!("armed"),
+        "the frontend armed a breakpoint, inspect mode and a pause"
+    );
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::CdpEvent {
+            page: p, method, ..
+        } if *p == id && method == "Debugger.paused" => Some(()),
+        _ => None,
+    });
+    // The freeze is real: the page's own work stops. Its pending timer does not run, and a
+    // real click is not counted (paused, stopped at the breakpoint, or taken by inspect mode).
+    click(page, 100.0, 100.0);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        value(
+            page,
+            document,
+            origin,
+            &main_world(),
+            "[window.__ran, window.__clicks]"
+        ),
+        json!([0, 0]),
+        "the frozen page ran no timer and took no click"
+    );
+    devtools
+}
+
+/// Waits until the page runs scripts, its paused timer ran, and a real click reaches it.
+fn assert_page_runs_and_takes_clicks(
+    page: &mut PageHandle,
+    document: DocumentId,
+    origin: &str,
+    label: &str,
+) {
+    wait_value(page, document, origin, "window.__ran", &json!(1));
+    assert_eq!(
+        value(page, document, origin, &main_world(), "6 * 7"),
+        json!(42),
+        "{label}: scripts run again"
+    );
+    click(page, 100.0, 100.0);
+    wait_value(page, document, origin, "window.__clicks", &json!(1));
+    assert_eq!(
+        value(page, document, origin, &main_world(), "window.__clicks"),
+        json!(1),
+        "{label}: the click reached the page, once, with no inspect mode or breakpoint in the way"
+    );
+}
+
+/// (14) Closing DevTools, or losing the page's control, never leaves the page paused, stopping at
+/// the frontend's breakpoints, or swallowing clicks in the frontend's inspect mode.
+fn closing_devtools_never_leaves_the_page_paused_or_inspecting(session: &mut Session) {
+    let origin = session.site_a.clone();
+
+    // CloseDevTools.
+    let (mut page, document) = session.create(&format!("{origin}/inspect?unfreeze-close"));
+    let devtools = freeze_through_the_frontend(session, &mut page, document, &origin);
+    page.close_devtools().expect("close DevTools");
+    let state = wait_until(
+        "the companion closes",
+        || devtools_state(&page),
+        |state| state["open"] == json!(false),
+    );
+    let teardown = state["retired"]["teardown"].clone();
+    for method in [
+        "Overlay.setInspectMode",
+        "DOMDebugger.removeEventListenerBreakpoint",
+        "Debugger.resume",
+        "Debugger.disable",
+    ] {
+        assert!(
+            teardown
+                .as_array()
+                .is_some_and(|sent| sent.contains(&json!(method))),
+            "closing sent {method}: {state}"
+        );
+    }
+    assert_page_runs_and_takes_clicks(&mut page, document, &origin, "after CloseDevTools");
+    drop(devtools);
+    page.close().expect("close");
+
+    // Takeover: the next controller gets a running, clickable page.
+    let (mut page, document) = session.create(&format!("{origin}/inspect?unfreeze-takeover"));
+    let id = page.id();
+    let devtools = freeze_through_the_frontend(session, &mut page, document, &origin);
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    let mut next = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("take over");
+    assert_page_runs_and_takes_clicks(&mut next, document, &origin, "after takeover");
+    assert_eq!(
+        devtools_state(&next)["open"],
+        json!(false),
+        "takeover closed DevTools"
+    );
+    assert_no_native_windows(&next, "closing DevTools");
+    drop(devtools);
+    drop(page);
+    drop(old);
+    next.close().expect("close");
+}
+
+/// (15) With DevTools open, neither the host nor any of its helper processes listens on a TCP
 /// port, none was started with a debugging port, and no `DevToolsActivePort` file exists.
 fn devtools_opens_no_debugging_port(session: &mut Session) {
     let (page, _) = session.create(&format!("{}/inspect?port", session.site_a));
@@ -1904,7 +2057,7 @@ fn devtools_opens_no_debugging_port(session: &mut Session) {
     page.close().expect("close");
 }
 
-/// (15) The host process created no native window and put none on screen, transient panels and
+/// (16) The host process created no native window and put none on screen, transient panels and
 /// sheets included, across every scenario before this one.
 fn no_native_window_was_created_or_shown(session: &mut Session) {
     let (page, _) = session.create(&format!("{}/plain?windows", session.site_a));
