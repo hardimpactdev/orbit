@@ -294,6 +294,10 @@ pub(super) async fn hold(
     }))
 }
 
+/// The turn's task context supplies the current Project setting, which can change after drafting.
+const REPAIR_CHECKS: &str = "If task_check is configured, reproduce and verify the failing steps locally and \
+    leave the full task_check to Orbit at handoff. Otherwise, run the Project checks.";
+
 /// The instruction that starts the round of a task released from waiting for shared repairs.
 fn release(branch: &str, sha: &str, checks: &[&str], states: &[Base]) -> String {
     let repaired: Vec<&str> = checks
@@ -305,7 +309,7 @@ fn release(branch: &str, sha: &str, checks: &[&str], states: &[Base]) -> String 
     format!(
         "This pull request was held waiting for a shared repair of {branch}. {branch} is no longer red on {} at {sha}. \
          Fetch origin/{branch} and merge it into the task branch; do not fix the shared failure in isolation unless it \
-         still fails after the merge. Run the Project checks and deliver the updated merge commit.\n\n",
+         still fails after the merge. {REPAIR_CHECKS} Deliver the updated merge commit.\n\n",
         repaired.join(", ")
     )
 }
@@ -447,7 +451,7 @@ fn repair_brief(branch: &str, check: &str, problem: &str, log: Option<&str>) -> 
         "## Problem\n{problem}- Task pull requests red only on checks red on {branch:?} wait for this repair instead of each repairing it.\n\n\
          ## Expected outcome\n- Check {check:?} passes on {branch:?}.\n\n\
          ## Guardrails\n- Limit the change to what makes the check pass on {branch:?}.\n\n\
-         ## Proof\n- Run the Project checks and record in the task receipt that {check:?} passes."
+         ## Proof\n- {REPAIR_CHECKS} Record the result for {check:?} in the task receipt."
     )
 }
 
@@ -681,6 +685,21 @@ mod tests {
             brief.contains("Fetch origin/main and merge it into the task branch"),
             "{brief}"
         );
+    }
+
+    #[test]
+    fn shared_repairs_and_releases_leave_configured_checks_to_orbit() {
+        let repair = draft("main", "abc", "lint", None, None);
+        let released = release("main", "abc", &["lint"], &[Base::Green]);
+        for brief in [repair.brief, released] {
+            for expected in [
+                "If task_check is configured, reproduce and verify the failing steps locally",
+                "leave the full task_check to Orbit at handoff",
+                "Otherwise, run the Project checks",
+            ] {
+                assert!(brief.contains(expected), "{expected}\n{brief}");
+            }
+        }
     }
 
     /// Opens an active repair of `lint` on `main` at `sha`.
