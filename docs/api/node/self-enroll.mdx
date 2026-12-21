@@ -10,10 +10,12 @@ Call this from the node itself. Orbit identifies the caller by its WireGuard add
 Fresh Linux machines that the Gateway can bootstrap over SSH still use [`node:add`](/api/node/add). The Gateway's own serving host can adopt Technician either here or with [`node:add`](/api/node/add). iPhone and iPad peers (`platform: ipados`) stay operator devices.
 
 ```bash
-curl -sS -X POST "https://gateway.orbit/api/v1/nodes/whoami/enroll"
+umask 077
+response=$(mktemp)
+curl -fsS -X POST "https://gateway.orbit/api/v1/nodes/whoami/enroll" -o "$response"
 ```
 
-The request must originate at the node's WireGuard address. The answer holds `credentials.nats_seed` once.
+The request must originate at the node's WireGuard address. The private response file holds `credentials.nats_seed` once. Remove it after saving the seed.
 
 ## Behavior
 
@@ -26,33 +28,98 @@ The request must originate at the node's WireGuard address. The answer holds `cr
 
 ## Adopt Technician on an existing agentless Linux node
 
-On the node, as root, once the Linux `orbit-agent` binary matching the fleet's promoted release is at `/opt/orbit-agent/current/bin/orbit-agent`. The enroll request must originate at this node's WireGuard address (not from the Gateway).
+Run the block in an interactive root Bash shell on the node. It makes its own enrollment request over WireGuard. Skip the standalone request above. You need systemd, GNU coreutils and tar, curl, jq, OpenSSL, and `update-ca-certificates`. The node must already trust the Gateway's HTTPS certificate.
+
+- Stage the [promoted Linux release](/concepts/fleet-releases) for this architecture in a root-only directory. Enter its local tarball path, full commit and tarball SHA-256 from the promotion. Use lowercase hexadecimal for the commit and both checksums.
+- Get the expected SHA-256 of the Fleet Root CA **PEM file** independently from the Hub administrator. A certificate fingerprint hashes different bytes. Host Conn registration reads `/usr/local/share/ca-certificates/orbit-fleet-root.crt` to trust the Hub, and `fleet_root_ca` compares that file's bytes with the Gateway's PEM. Having only `orbit-root.crt` leaves both checks without the required file.
+- Choose `enroll` for an agentless node. Choose `repair` if Technician already connected and its working seed and environment are still in `/etc/orbit`. This preserves them without requesting another key.
+
+Linux resolves the running executable to `/opt/orbit-agent/<commit>/bin/orbit-agent`. The agent reports that commit and checks the version folder during rollouts. A real `current` directory causes persistent `agent/orbit-agent` drift and blocks updates with `tool.agent_not_in_runtime`. The block moves that directory aside before switching the symlink, since a rename cannot replace a directory with a link.
+
+The block stops any existing agent unit before switching versions. This cancels pending automatic restarts that could apply firewall rules during the preview. Keep the printed backup path. At the read-only firewall preview, check SSH and workload access before typing `yes`. Expect `coexist` when active ufw owns host policy and `enforce` for default-drop policy. An answer other than `yes` stops before enrollment and service replacement.
 
 ```bash
+(
+set -euo pipefail
 umask 077
-install -d -m 0755 /etc/orbit /opt/orbit-agent/current/bin
-resp=$(curl -sS -X POST "https://gateway.orbit/api/v1/nodes/whoami/enroll")
-printf '%s\n' "$resp" | jq -e '.credentials.nats_seed' >/dev/null
-printf '%s\n' "$resp" | jq -r '.credentials.nats_seed' > /etc/orbit/nats.nkey
-chmod 0600 /etc/orbit/nats.nkey
-nats_url=$(printf '%s\n' "$resp" | jq -r '.data.nats_url')
-node=$(printf '%s\n' "$resp" | jq -r '.data.node')
-prefix=$(printf '%s\n' "$resp" | jq -r '.data.subject_prefix')
-cat > /etc/orbit/agent.env <<EOF
-ORBIT_NATS_URL=${nats_url}
-ORBIT_NODE=${node}
-ORBIT_SUBJECT_PREFIX=${prefix}
+read -r -p 'Local orbit-agent.tar.gz path: ' archive
+read -r -p 'Promoted commit: ' commit
+read -r -p 'Tarball SHA-256: ' agent_sha
+read -r -p 'Fleet Root PEM SHA-256: ' ca_sha
+read -r -p 'Action (enroll or repair): ' action
+[[ $commit =~ ^[0-9a-f]{40}$ ]]
+[[ $agent_sha =~ ^[0-9a-f]{64}$ && $ca_sha =~ ^[0-9a-f]{64}$ ]]
+[[ $action == enroll || $action == repair ]]
+if [[ $action == repair ]]; then
+  test -s /etc/orbit/nats.nkey
+  test -s /etc/orbit/agent.env
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cp -- "$archive" "$tmp/agent.tar.gz"
+printf '%s  %s\n' "$agent_sha" "$tmp/agent.tar.gz" | sha256sum -c -
+tar -xOzf "$tmp/agent.tar.gz" orbit-agent > "$tmp/orbit-agent"
+curl -fsS https://gateway.orbit/api/v1/ca/root -o "$tmp/root.crt"
+openssl x509 -inform PEM -in "$tmp/root.crt" -noout
+printf '%s  %s\n' "$ca_sha" "$tmp/root.crt" | sha256sum -c -
+install -o root -g root -m 0644 "$tmp/root.crt" /usr/local/share/ca-certificates/orbit-fleet-root.crt
+update-ca-certificates
+
+root=/opt/orbit-agent
+unit=/etc/systemd/system/orbit-agent.service
+install -d -o root -g root -m 0755 "$root" /etc/orbit /var/lib/orbit/agent
+backup=$(mktemp -d "$root/backup.XXXXXXXX")
+printf 'Rollback directory: %s\n' "$backup"
+for file in "$unit" /etc/orbit/nats.nkey /etc/orbit/agent.env; do
+  if [ -e "$file" ]; then cp -a "$file" "$backup/"; fi
+done
+load_state=$(systemctl show --property=LoadState --value orbit-agent.service)
+if [ "$load_state" != not-found ]; then
+  systemctl stop orbit-agent.service
+fi
+if [ -d "$root/current" ] && [ ! -L "$root/current" ]; then
+  mv -T "$root/current" "$backup/current"
+elif [ -L "$root/current" ]; then
+  cp -a "$root/current" "$backup/current"
+fi
+
+version="$root/$commit"
+if [ -e "$version" ]; then mv -T "$version" "$backup/$commit"; fi
+install -d -o root -g root -m 0755 "$version" "$version/bin"
+install -o root -g root -m 0755 "$tmp/orbit-agent" "$version/bin/orbit-agent"
+printf '%s\n' "$commit" > "$tmp/version"
+printf '%s\n' "$agent_sha" > "$tmp/sha256"
+install -o root -g root -m 0644 "$tmp/version" "$version/.orbit-version"
+install -o root -g root -m 0644 "$tmp/sha256" "$version/.orbit-sha256"
+ln -sfn "$commit" "$root/.current.new"
+mv -Tf "$root/.current.new" "$root/current"
+
+ORBIT_NAME_PREFIX=orbit /opt/orbit-agent/current/bin/orbit-agent firewall render
+read -r -p 'Proceed with this firewall policy? Type yes to continue: ' confirm
+[[ $confirm == yes ]]
+
+if [[ $action == enroll ]]; then
+  curl -fsS -X POST https://gateway.orbit/api/v1/nodes/whoami/enroll -o "$tmp/response"
+  jq -er '.credentials.nats_seed | strings | select(length > 0)' "$tmp/response" > "$tmp/nats.nkey"
+  jq -er '.data |
+    "ORBIT_NATS_URL=\(.nats_url)",
+    "ORBIT_NODE=\(.node)",
+    "ORBIT_SUBJECT_PREFIX=\(.subject_prefix)"' "$tmp/response" > "$tmp/agent.env"
+  cat >> "$tmp/agent.env" <<'EOF'
 ORBIT_NATS_CREDENTIALS=/etc/orbit/nats.nkey
 ORBIT_NAME_PREFIX=orbit
 ORBIT_AGENT_UNIT=orbit-agent.service
 EOF
-chmod 0600 /etc/orbit/agent.env
-cat > /etc/systemd/system/orbit-agent.service <<'EOF'
+  install -o root -g root -m 0600 "$tmp/nats.nkey" "$tmp/agent.env" /etc/orbit/
+fi
+chmod 0600 /etc/orbit/nats.nkey /etc/orbit/agent.env
+cat > "$tmp/orbit-agent.service" <<'EOF'
 # Managed by Orbit (node:self-enroll).
 [Unit]
 Description=Orbit node agent
 Wants=network-online.target
-After=network-online.target
+After=network-online.target orbit-vpn@orbit.service
 
 [Service]
 Type=simple
@@ -66,11 +133,24 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 EOF
+install -o root -g root -m 0644 "$tmp/orbit-agent.service" "$unit"
 systemctl daemon-reload
-systemctl enable --now orbit-agent.service
+systemctl enable orbit-agent.service
+systemctl restart orbit-agent.service
+systemctl is-active orbit-agent.service
+)
 ```
 
-Leave WireGuard, `conn-server`, and user workloads running. Do not run `node:add`, `node.setup`, or `DELETE /api/v1/nodes/{node}`. The first presence put marks the node online.
+Enabling the unit only configures boot. Restarting loads the selected binary and environment even if the service was already active. The first presence put marks the node online. The unit's `After=` tracks `orbit-vpn@orbit.service` once the Hub's first [`node.converge`](/api/node/converge) switches the tunnel from `wg-quick@orbit.service`. Check [node drift](/api/node/doctor) for `agent/orbit-agent`, `host/fleet_root_ca` and `firewall/host`.
+
+### Rollback
+
+If the preview fails, you decline the policy, or startup fails, use the printed backup directory. Leave WireGuard, `conn-server`, and workloads running. Never delete or re-add the node or run `node.setup` to recover.
+
+1. Run `systemctl show --property=LoadState --value orbit-agent.service`. Unless it returns `not-found`, run `systemctl stop orbit-agent.service` and wait for it to finish, even if the agent is between restarts. If either command fails, stop here.
+2. Under `/opt/orbit-agent`, unlink only the new `current` symlink. If the backup contains the same commit folder, move the replacement aside and restore that folder. Move the saved `current` directory or symlink back if present.
+3. Restore the saved unit to `/etc/systemd/system/orbit-agent.service` and any saved seed and environment to `/etc/orbit` with their original permissions. If there was no previous unit, disable and remove only the unit you installed. Keep any newly issued credentials private for retry. Restoring local files cannot reverse a key change on the Gateway.
+4. Run `systemctl daemon-reload`. If the previous service was running, run `systemctl restart orbit-agent.service` and check `systemctl is-active orbit-agent.service`.
 
 ## Flow
 
