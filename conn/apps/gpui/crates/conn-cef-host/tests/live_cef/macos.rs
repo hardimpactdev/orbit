@@ -167,6 +167,10 @@ const SCENARIOS: &[(&str, Scenario)] = &[
         favicons_reach_the_controller_only_for_unlocked_documents,
     ),
     (
+        "a_same_url_reload_after_a_lock_gets_only_its_own_icon",
+        a_same_url_reload_after_a_lock_gets_only_its_own_icon,
+    ),
+    (
         "an_unmounted_panel_holds_about_blank_and_mounts_once",
         an_unmounted_panel_holds_about_blank_and_mounts_once,
     ),
@@ -4150,6 +4154,56 @@ fn favicons_reach_the_controller_only_for_unlocked_documents(session: &mut Sessi
     assert!(
         favicons(&session.proxy, id, Duration::from_millis(2500)).is_empty(),
         "no late icon of a locked document reaches the unlocked one"
+    );
+    page.close().expect("close");
+}
+
+/// (29b) A locked document is reloaded at the same URL: its own late icon never arrives, and the
+/// reloaded, unlocked document's icon reaches its clients under that URL.
+fn a_same_url_reload_after_a_lock_gets_only_its_own_icon(session: &mut Session) {
+    let origin = session.site_a.clone();
+    // The icon appears 900 ms after load; the document is locked well before.
+    let url = format!("{origin}/cred/login?icon=900&reload");
+    let (page, document) = session.create(&url);
+    let id = page.id();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            css("#pw"),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the fill locks the document"
+    );
+    assert!(
+        favicons(&session.proxy, id, Duration::from_millis(1800)).is_empty(),
+        "a locked document's icon is suppressed"
+    );
+    page.reload().expect("reload");
+    let reloaded = session.committed(id, &url);
+    assert_ne!(reloaded, document, "a reload commits a new document");
+    wait_unlocked(&page, "the reloaded document");
+    let icon_url = wait_event_in(
+        &session.proxy,
+        "the reloaded document's icon",
+        |event| match event {
+            HostToClient::Favicon { page: p, url, png } if *p == id => {
+                Some((url.clone(), png.as_bytes().len()))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(
+        icon_url.0, url,
+        "the icon names the reloaded document's URL"
+    );
+    assert!(
+        (1..=conn_web_proto::MAX_FAVICON_PNG_BYTES).contains(&icon_url.1),
+        "bounded PNG bytes: {}",
+        icon_url.1
     );
     page.close().expect("close");
 }

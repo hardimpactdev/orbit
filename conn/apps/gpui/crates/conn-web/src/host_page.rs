@@ -484,6 +484,12 @@ pub enum RendererMessage {
         /// The renderer process the document lives in.
         pid: u32,
     },
+    /// A new main-frame document committed but could not be bound (no randomness, or its policy
+    /// could not be placed): it never reports [`Self::Bound`].
+    BindFailed {
+        /// The document's URL.
+        url: String,
+    },
     /// That context was released (navigation, frame detach or renderer shutdown).
     Released {
         /// The nonce it was bound with.
@@ -906,6 +912,14 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<RendererMessage>(&json).expect("decode"),
             message
+        );
+        let failed = RendererMessage::BindFailed {
+            url: "https://a.test/".into(),
+        };
+        let json = serde_json::to_string(&failed).expect("encode");
+        assert_eq!(
+            serde_json::from_str::<RendererMessage>(&json).expect("decode"),
+            failed
         );
     }
 

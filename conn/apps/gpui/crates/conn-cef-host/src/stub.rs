@@ -309,6 +309,24 @@ impl StubBackend {
             .map_or(Value::Null, |p| Value::Array(p.fills.clone()))
     }
 
+    /// Reports a favicon of `len` bytes declared by `document`, as the engine would, past the
+    /// registry's request checks (which refuse `Stub.favicon` on a locked page).
+    pub fn report_favicon(&mut self, page: PageId, document: DocumentId, len: usize) {
+        let url = self
+            .pages
+            .get(&page)
+            .and_then(|p| p.history.get(p.index).cloned())
+            .unwrap_or_default();
+        if let Some(png) = FaviconPng::new(vec![0x89; len]) {
+            self.events.push(BackendEvent::Favicon {
+                page,
+                document,
+                url,
+                png,
+            });
+        }
+    }
+
     /// Credential locks begun on `page`.
     #[must_use]
     pub fn locks_begun(&self, page: PageId) -> u64 {
