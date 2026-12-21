@@ -194,6 +194,8 @@ const CARGO_RUN_VARIABLE =
 export const RUN_KNOBS = [
   "CONN_NETWORK_LOG", "ACP_FIXTURE", "ACP_DUMP", "CONN_CONTRACT_REAL_PAYLOADS",
   "CONN_LARAVEL_FIXTURE",
+  // Preserve the caller's glibc arena limit for conn-server and its startup warning.
+  "MALLOC_ARENA_MAX",
   // conn-vcs's hardening test: the repository a child test binary reads.
   "CONN_TEST_REPO",
   "REPLAY_MCP_CAPTURE", "RSS_TURNS", "RSS_SETTINGS", "STREAM", "REOPEN", "IDLE_MS", "CHECKPOINTS",
