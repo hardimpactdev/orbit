@@ -51,6 +51,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
+            vm_observations: Default::default(),
             vm_templates: Vec::new(),
             agent: None,
             boot_id: None,

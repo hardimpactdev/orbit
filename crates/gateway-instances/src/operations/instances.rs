@@ -1719,6 +1719,8 @@ mod tests {
             metrics: false,
             php_version: None,
             bun_version: None,
+            ip: None,
+            remote_control: None,
         }
     }
 

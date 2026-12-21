@@ -139,6 +139,8 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "shared_paths": i.is_production().then(|| production::shared_paths(&i, p)),
         "auto_deploy": i.supports_deploy().then(|| auto_deploy::view(&i)),
         "power": i.power,
+        "ip": i.ip,
+        "remote_control": i.remote_control,
         "never_sleep": i.never_sleep,
         "metrics": i.metrics,
         // The Instance's own minor overrides, and the minors it runs with: each override, else the Project's.

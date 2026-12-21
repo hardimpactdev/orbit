@@ -39,6 +39,10 @@ curl -s -X POST "$GATEWAY/api/v1/annotations" \
 - **Display binding**: `task_id` and `attempt_id` say where the annotation is shown. `attempt_id` names a Tasks conversation row and needs `task_id`. It binds only while that row exists and Tasks is enabled. A missing row is no binding, and the annotation is still accepted.
 - **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
 - **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist. No list count, claim error, replay or conflict names it.
+- **Instance callers** (planned): Annotator and Factory inside an Instance call this route through the host's Orbit-services door, and the Hub narrows them to that one Instance. `X-Orbit-Instance` without valid node proof is refused. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
+- **Default owner** (planned): An Instance caller may leave out `environment_id` and `thread_id`, and `capture.environment_id`. The owner is then the Instance's root task thread, the first implementer conversation of its active task. With no active task the answer is `409 annotations.owner_required`.
+- **Delivery** (planned): An intake from an Instance caller, or one with `notify_owner: true`, is delivered to the owner thread as one user message. See [Delivery to the owning thread](/concepts/annotations#delivery-to-the-owning-thread).
+- **Screenshot timing** (planned): `screenshot` is `"expected"` when an upload follows, or `"none"` (the default). An expected screenshot holds the delivery until the upload succeeds.
 - **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the capture.
 
 This operation is HTTP only. No MCP tool offers it.
@@ -47,13 +51,15 @@ This operation is HTTP only. No MCP tool offers it.
 
 | Field | Description |
 | --- | --- |
-| `environment_id`, `thread_id` | Required. The owner thread, 1 to 256 characters each, without control characters. |
-| `capture.environment_id` | Required. The Conn environment the capture came from. |
+| `environment_id`, `thread_id` | Required, except for an Instance caller (planned), which may leave both out for the default owner. The owner thread, 1 to 256 characters each, without control characters. |
+| `capture.environment_id` | Required, except for an Instance caller (planned). The Conn environment the capture came from. |
 | `capture.capture_id` | Required. The client's ID for the capture, 1 to 128 characters from `A-Z a-z 0-9 . _ : -`, unique within its environment. |
 | `capture.comment` | Required. At most 10000 bytes. |
 | `capture.details` | Optional. A JSON object of every other captured field, such as the page URL, element and geometry, at most 65536 bytes. |
 | `target` | Required. The lookup [`annotation:resolve-target`](/api/annotations/resolve-target) takes: `surface`, its one lookup field and an optional `expected_target`. |
 | `task_id`, `attempt_id` | Optional positive integers. The display binding. |
+| `notify_owner` | Optional boolean, planned. `true` delivers the annotation to the owner thread. An Instance caller's intake is always delivered. |
+| `screenshot` | Optional, planned. `"expected"` or `"none"` (default): whether a screenshot upload follows. |
 
 ## Flow
 
@@ -71,3 +77,4 @@ This operation is HTTP only. No MCP tool offers it.
 | `409` | `annotation.capture_conflict` | The capture ID was used for other content. |
 | `409` | `annotation.capture_moved` | Another thread holds the capture now. |
 | `409` | `annotation.capture_removed` | The capture was removed and is not accepted again. |
+| `409` | `annotations.owner_required` | Planned. An Instance caller named no owner, and the Instance has no active task. |

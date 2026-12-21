@@ -24,7 +24,7 @@ use super::{
 use crate::github::{Review, workflow_run};
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-const RECORDED: [&str; 12] = [
+const RECORDED: [&str; 13] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -37,6 +37,7 @@ const RECORDED: [&str; 12] = [
     "tasks.pr_merge.ci_not_green",
     "tasks.pr_merge.dependency_waiting",
     "tasks.pr_merge.merge_queue_unavailable",
+    "tasks.pr_merge.ci_infra_failure",
 ];
 
 /// Whether a red CI eviction recorded without its merge group starts the head's eviction round on this read.
@@ -571,18 +572,27 @@ async fn reconcile_task(
         // A failed round leaves the head for a later event or tick; admission still goes on.
         let red = red_ci(repository, &pull, task, &recorded, ci, veto).await;
         match &red {
-            // The task waits for shared repairs of its base branch, which its refusal says.
+            // The task waits for shared repairs of its base branch or for CI to run again, which its refusal says.
             Ok(Red::Held) => return Ok(false),
             Ok(Red::Round(round)) => acted = *round,
             Ok(Red::Not) => {}
             Err(error) => tracing::warn!(task, code = error.code, "Red CI round did not start"),
         }
-        // A task waiting for shared repairs keeps that refusal through a read that settles nothing.
-        if !acted
-            && (red.is_err() || !ci.green() || recorded.evicted_for_ci(&head))
-            && reviews.admission_refusal(task).await?.as_deref() == Some(super::repairs::MAIN_RED)
-        {
-            return Ok(false);
+        // A task waiting for shared repairs keeps that refusal through a read that settles nothing. One waiting for CI
+        // infrastructure to run its checks again keeps it only while they still run or the read failed: settled red CI
+        // the task does not act on, ignored or past its rounds, is refused as admission says.
+        if !acted {
+            let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && !ci.green();
+            let keeps = match reviews.admission_refusal(task).await?.as_deref() {
+                Some(super::repairs::MAIN_RED) => {
+                    red.is_err() || !ci.green() || recorded.evicted_for_ci(&head)
+                }
+                Some(super::red_ci::CI_INFRA_FAILURE) => unsettled,
+                _ => false,
+            };
+            if keeps {
+                return Ok(false);
+            }
         }
     }
 

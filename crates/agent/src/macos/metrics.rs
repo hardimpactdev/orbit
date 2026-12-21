@@ -570,6 +570,7 @@ mod tests {
             routes: std::sync::Arc::new(crate::macos::vmpal::Routes::new(Box::new(|_| {
                 Err("no routes".into())
             }))),
+            links: std::sync::Arc::new(crate::macos::vmpal::Links::unused()),
             scaleset: std::sync::Arc::new(crate::macos::scaleset::NativeRunner::new(
                 std::path::Path::new(""),
                 crate::macos::scaleset::NativeRunnerConfig::default(),
