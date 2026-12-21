@@ -8,6 +8,40 @@ Keep this file accurate. Update it whenever a milestone lands, a proof passes, o
 
 The annotation popover's rows get **Move to…** (`ann-move-<id>`, `annotations.item.<n>.move`) for a pin the Orbit Hub keeps. It opens a list of the other live threads of the same Orbit Project, on this environment or another one that serves the Project, and a pick sends Hub's `annotation:reassign` through conn-orbit's new `OrbitAnnotationsClient::reassign_annotation` and its own allowlist arm (`POST /api/v1/annotations/{id}/reassign`, JSON object body only). The app decides that a thread's pins live in the Hub as Station does. The thread's environment reports its own `environmentId`, its Instance's Orbit Project (`orbitInstance.projectId`) and its served folder (`cwd`) in its server config, which `ServerConfigState` now keeps, and the thread's project is that folder. Both ends are named by the server-reported id, never the Orbit target id. A draft, an unmanaged project, an environment whose id is not known yet, a pin whose id is not a plain decimal Hub id and a revision that is not an integer of at least 1 offer no Move to…. On success the pin leaves the thread's list at once, and the destination thread gets it from its own server's list. On a `422`, `404`, `409` (`annotation.revision_conflict`, `annotations.task_archived`), `node_access.required` or no answer, the pin stays and the chat says why. Proven by `conn-orbit` `annotations::tests` and `gateway::tests::admits_annotation_reassign_only_with_a_json_object_body`, `conn-state` `the_orbit_project_and_served_folder_come_from_the_config`, `conn-annotations` tests and `conn-app` `ui_tests::annotation_queue::annotation_queue_*move*`. A live move between two threads of a managed project in the packaged app is pending.
 
+## CEF host dialogs, file pickers and downloads with zero native windows (CEF Host 2b-iii), 20 December 2026
+
+Host pages' JavaScript dialogs, file pickers and downloads now reach the page's controller and never open a native window. As before, nothing in `conn-app`, `conn-panel-browser`, `conn-panel-web-toolbar` or `bundle-app.sh` uses the host yet, and in-process views behave as before. The wire protocol is unchanged (still v2).
+
+- **Pending-request lifecycle** (`conn-cef-host/src/registry.rs`). Each dialog and picker is answered exactly once:
+  - A controller that takes over from another still inherits them, with its new epoch.
+  - They are cancelled (`answer_dialog(false)`, `answer_picker([])`) when control ends with no successor: the controller detaches, disconnects or becomes an observer.
+  - They are also cancelled when the document is replaced, and when the page closes, is evicted or crashes, or the host shuts down.
+  - One that opens while the page has no controller is cancelled at once instead of being queued.
+  - A dialog CEF dismisses itself (`on_reset_dialog_state` → `BackendEvent::DialogDismissed`) is forgotten without an answer.
+  - Every later reply to any of these is refused as `StaleReply`.
+- **Interception** (`conn-web/src/mac/view.rs`). A hosted view intercepts from creation, before its first navigation. Dialogs and pickers become new `host_page::HostSignal` variants, and CEF's callbacks are kept under process-unique ids until `BrowserView::answer_host_dialog` or `BrowserView::answer_host_picker` answers them once.
+  - Dialogs cover `alert`, `confirm`, `prompt` and `beforeunload`, which keeps `is_reload`.
+  - File pickers report the `Open`, `OpenMultiple`, `OpenFolder` or `Save` mode, the accepted types and the suggested name.
+  - A download becomes a `PickerMode::Save` picker carrying its suggested name. An answer with a path continues the download with `cont(path, 0)`, so no Save panel opens. A cancel releases the callback without running it, which cancels the download and writes nothing. The host never calls `cont(.., 1)` or `cont("")`.
+  - `CefBackend::answer_dialog` and `CefBackend::answer_picker` are now implemented. DevTools stays stubbed, and the context menu keeps cancelling, until CEF Host 2b-iv.
+- **Native window observer** (`conn-web/native/appkit_hooks.m`, `conn_web::native_windows`):
+  - `CefBackend::start` installs it before Chromium starts, and it stays installed for the life of the process.
+  - It hooks `NSWindow`'s designated initializers. It also hooks the window's ordering, key-front, sheet and critical-sheet calls, `NSApplication`'s modal runs and sessions, and `NSAlert` and `NSSavePanel` runs and sheets. Window key, main, sheet and occlusion notifications back it up. A transient panel is therefore counted.
+  - The `ConnHost.nativeWindows` test hook reports the counts. `conn-web/tests/native_windows.rs` is a positive control: a real window is counted as created and ordered.
+- Proven offline:
+  - `cargo test -p conn-web-proto -p conn-cef-host` runs 21 registry tests, 6 of them new: takeover transfer, a lost controller in 3 ways, a document commit, close, evict, crash and shutdown, a request with no controller, and an engine dismissal.
+  - The multi-process suite has 12 stub scenarios. One is new: a killed controller, a navigation and a close each cancel once. The takeover scenario now asserts that the commit cancels the picker.
+  - `cargo test -p conn-web --lib` and `cargo test -p conn-web --test ipc_shm` pass, and clippy reports no warnings under `-D warnings`.
+- Proven live in `studio-vm` by `CONN_REQUIRE_CEF_HOST_LIVE=1 cargo test -p conn-cef-host --test live_cef`. One bounded session passes 10 scenarios, the 6 from 2b-ii and 4 new ones:
+  7. `alert`, `confirm` (accept and cancel) and `prompt` (with its default text) are routed and answered, and a second answer is stale. A `beforeunload` on reload arrives with `is_reload: true`, and cancelling it keeps the document. One on leaving arrives with `is_reload: false`, and accepting it lets the navigation commit. A controller that disconnects with a `confirm` open gets it cancelled (`false`), and the page runs on. A dialog left open across a cross-site navigation is gone, and a late reply to it is stale.
+  8. `<input type="file">` (clicked through input) reports `.txt` in its accepted types. Choosing a file fires `change` with the file. An empty reply fires `cancel` and keeps the earlier selection.
+  9. A download arrives as a `Save` picker with the suggested name and saves the served bytes to the chosen path. A cancelled download writes nothing in the session folders, the profile included, or in `$TMPDIR`.
+  10. The observer counted 0 windows created, ordered, modal, sheet or notified across the whole session.
+- Limits:
+  - CEF 156 sometimes routes a second, internal dialog past the handler when a `beforeunload` is accepted for a navigation. Its default runner then logs that it has no parent window and cancels the dialog. No window appears (the observer still counts 0), and the navigation commits.
+  - The live suite does not read `~/Downloads`. The folder is TCC-protected, so reading it blocks on a consent prompt, and the host never names it.
+  - There is no wire message telling a controller that a dialog was cancelled or dismissed; its next reply is refused as `StaleReply`.
+
 ## CEF host on real Chromium with renderer-bound ExecuteJs (CEF Host 2b-ii), 20 December 2026
 
 `conn-cef-host --backend cef` runs real Chromium from the pinned CEF runtime. As in 2b-i, nothing in `conn-app`, `conn-panel-browser`, `conn-panel-web-toolbar` or `bundle-app.sh` uses it yet. The wire protocol is unchanged (still v2).

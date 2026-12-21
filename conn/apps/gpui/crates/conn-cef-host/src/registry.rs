@@ -15,7 +15,20 @@
 //!
 //! A new controller epoch starts clean: input ordering restarts, CDP subscriptions are dropped,
 //! and the previous epoch's emulation overrides are cleared from the view before the new
-//! controller's first command. Pending dialogs and pickers move to the new controller.
+//! controller's first command.
+//!
+//! Dialogs and pickers (downloads asking where to save included) hold the page's engine until
+//! they are answered, so each one is answered **exactly once**, and never left waiting:
+//!
+//! - A controller that takes over from another inherits them: they are sent again, and only its
+//!   epoch can answer them.
+//! - They are cancelled (`answer_dialog(false)`, `answer_picker([])`) when control ends with no
+//!   successor (the controller detaches, disconnects or becomes an observer), when the page's
+//!   document is replaced, and when the page closes, is evicted or crashes. One that opens while
+//!   the page has no controller is cancelled at once.
+//! - One the engine dismissed itself ([`BackendEvent::DialogDismissed`]) is forgotten unanswered.
+//!
+//! Every reply to a dialog or picker that is no longer pending is refused as `StaleReply`.
 //!
 //! Each page also holds per-document secrets: the blob a controller hands a document and the
 //! tokens minted for its document-start script templates. They are keyed by `(PageId,
@@ -743,6 +756,34 @@ impl<B: PageBackend> Registry<B> {
         }
         if epoch.is_some() {
             self.route_pending_to_controller(page);
+        } else if previous.is_some() {
+            // The controller stepped down to observer: no one is left to answer.
+            self.cancel_pending(page);
+        }
+    }
+
+    /// Cancels the page's pending dialogs and pickers in the backend, each exactly once, and
+    /// forgets them; later replies to them are stale.
+    fn cancel_pending(&mut self, page: PageId) {
+        let dialogs: Vec<DialogId> = self
+            .dialogs
+            .iter()
+            .filter(|(_, d)| d.page == page)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dialogs {
+            self.dialogs.remove(&id);
+            self.backend.answer_dialog(page, id, false, None);
+        }
+        let pickers: Vec<PickerId> = self
+            .pickers
+            .iter()
+            .filter(|(_, p)| p.page == page)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in pickers {
+            self.pickers.remove(&id);
+            self.backend.answer_picker(page, id, &[]);
         }
     }
 
@@ -789,6 +830,8 @@ impl<B: PageBackend> Registry<B> {
         }
         if p.controller_conn() == Some(conn) {
             self.end_term(page);
+            // No one is left to answer the page's dialogs and pickers.
+            self.cancel_pending(page);
             self.publish(page);
         }
     }
@@ -807,13 +850,16 @@ impl<B: PageBackend> Registry<B> {
     }
 
     fn close(&mut self, page: PageId, reason: CloseReason) {
+        if !self.pages.contains_key(&page) {
+            return;
+        }
+        // Release what the engine holds for the page before it goes.
+        self.cancel_pending(page);
         let Some(p) = self.pages.remove(&page) else {
             return;
         };
         self.backend.close_page(page, reason);
         p.ring.retire();
-        self.dialogs.retain(|_, d| d.page != page);
-        self.pickers.retain(|_, d| d.page != page);
         // Nothing more can run in this page: fail its pending requests closed.
         let orphaned: Vec<Ticket> = self
             .pending
@@ -1154,7 +1200,9 @@ impl<B: PageBackend> Registry<B> {
             return;
         };
         if p.document != Some(document) {
+            // Unreachable while commits cancel their page's dialogs; cancel it all the same.
             self.dialogs.remove(&id);
+            self.backend.answer_dialog(page, id, false, None);
             self.reject(conn, None, Some(page), RejectReason::StaleReply);
             return;
         }
@@ -1174,7 +1222,9 @@ impl<B: PageBackend> Registry<B> {
             return;
         };
         if p.document != Some(document) {
+            // Unreachable while commits cancel their page's pickers; cancel it all the same.
             self.pickers.remove(&id);
+            self.backend.answer_picker(page, id, &[]);
             self.reject(conn, None, Some(page), RejectReason::StaleReply);
             return;
         }
@@ -1221,6 +1271,11 @@ impl<B: PageBackend> Registry<B> {
             }
             BackendEvent::DialogOpened { page, dialog, kind } => {
                 self.dialog_opened(page, dialog, kind)
+            }
+            BackendEvent::DialogDismissed { page, dialog } => {
+                if self.dialogs.get(&dialog).is_some_and(|d| d.page == page) {
+                    self.dialogs.remove(&dialog);
+                }
             }
             BackendEvent::PickerOpened {
                 page,
@@ -1304,9 +1359,8 @@ impl<B: PageBackend> Registry<B> {
             }
         };
         self.backend.bind_document(page, commit, document);
-        // Dialogs and pickers of the old document can no longer be answered.
-        self.dialogs.retain(|_, d| d.page != page);
-        self.pickers.retain(|_, d| d.page != page);
+        // Dialogs and pickers of the old document can no longer be answered: cancel them.
+        self.cancel_pending(page);
         let Some(p) = self.pages.get_mut(&page) else {
             return;
         };
@@ -1363,7 +1417,10 @@ impl<B: PageBackend> Registry<B> {
             self.backend.answer_dialog(page, dialog, false, None);
             return;
         };
-        let (Some(document), Some(origin)) = (p.document, p.origin.clone()) else {
+        let (Some(document), Some(origin), Some(to)) =
+            (p.document, p.origin.clone(), p.controller_conn())
+        else {
+            // No document to hold it, or no controller to answer it: cancel it at once.
             self.backend.answer_dialog(page, dialog, false, None);
             return;
         };
@@ -1374,7 +1431,6 @@ impl<B: PageBackend> Registry<B> {
             origin,
             kind,
         };
-        let to = p.controller_conn();
         self.dialogs.insert(
             dialog,
             PendingDialog {
@@ -1383,10 +1439,7 @@ impl<B: PageBackend> Registry<B> {
                 request: request.clone(),
             },
         );
-        // Without a controller the dialog waits; the next controller receives it on attach.
-        if let Some(to) = to {
-            self.send(to, HostToClient::Dialog(request));
-        }
+        self.send(to, HostToClient::Dialog(request));
     }
 
     fn picker_opened(
@@ -1397,7 +1450,12 @@ impl<B: PageBackend> Registry<B> {
         accept_types: Vec<String>,
         default_name: Option<String>,
     ) {
-        let Some(document) = self.pages.get(&page).and_then(|p| p.document) else {
+        let held = self
+            .pages
+            .get(&page)
+            .and_then(|p| Some((p.document?, p.controller_conn()?)));
+        let Some((document, to)) = held else {
+            // No document to hold it, or no controller to answer it: cancel it at once.
             self.backend.answer_picker(page, picker, &[]);
             return;
         };
@@ -1408,7 +1466,6 @@ impl<B: PageBackend> Registry<B> {
             accept_types,
             default_name,
         };
-        let to = self.pages.get(&page).and_then(Page::controller_conn);
         self.pickers.insert(
             picker,
             PendingPicker {
@@ -1417,9 +1474,7 @@ impl<B: PageBackend> Registry<B> {
                 request: request.clone(),
             },
         );
-        if let Some(to) = to {
-            self.send(to, HostToClient::Picker(request));
-        }
+        self.send(to, HostToClient::Picker(request));
     }
 
     fn console(&mut self, page: PageId, level: ConsoleLevel, message: &str) {
