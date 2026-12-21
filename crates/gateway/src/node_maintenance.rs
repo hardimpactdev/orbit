@@ -305,15 +305,11 @@ async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> Job
     let fresh = newest
         .as_ref()
         .filter(|(_, at)| converge::is_fresh(*at, Utc::now()));
-    let heartbeat = state.presence.online_heartbeat(&node.name);
+    let agent = state.presence.online_agent(&node.name);
     let fleet_root_ca = db::pki::root_certificate().await.map_err(db_err)?;
     let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref());
     desired.runtimes = converge::runtimes_digest(node).await.map_err(db_err)?;
-    let items = converge::items(
-        &desired,
-        fresh.map(|(report, _)| report),
-        heartbeat.as_ref(),
-    );
+    let items = converge::items(&desired, fresh.map(|(report, _)| report), agent.as_ref());
     let health = converge::health(state.presence.of(node), &items);
     if health != "healthy" || fresh.is_none() {
         return Err(operations::JobError::coded(
