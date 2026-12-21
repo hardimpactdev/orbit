@@ -97,7 +97,8 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers: [liveness, offline, recovery]
-    summary: Stopping orbit-agent marks the node offline within 15 s with agent.since set; starting it brings the node back online with agent.since cleared.
+    timeout: 180
+    summary: Stopping orbit-agent marks the node offline within 15 s with agent.since set and keeps kernel, reboot_required and drift.items for more than 75 s while offline; starting it brings the node back online with agent.since cleared.
     stages:
       - act:
           - node_sh: {on: app-prod, cmd: "systemctl stop orbit-agent.service"}
@@ -105,6 +106,18 @@ cases:
               method: GET
               path: nodes/app-prod
               until_seconds: 15
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.online, equals: false}
+                  - {path: data.possibly_outdated, equals: true}
+                  - {path: data.agent.state, equals: offline}
+                  - {path: data.agent.since, type: string, min_len: 1}
+          - node_sh: {on: gateway, cmd: "sleep 80", timeout: 100}
+          - api:
+              method: GET
+              path: nodes/app-prod
               expect:
                 status: 200
                 request: none

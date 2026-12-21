@@ -809,12 +809,16 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
         Ok((updated, nats_seed))
     })
     .await?;
-    // The node's seal key is gone; its next presence put records the one its agent holds now.
+    // The node's seal key is gone; its next state put records the one its agent holds now.
     state.presence.forget(&node);
+    state.node_states.forget(&node);
     // Connections admitted with the old key keep their JWTs until they expire. End them now: the old key no longer
     // passes the auth callout, so only the agent holding the new seed reconnects.
     if let Err(error) = nats_auth::disconnect_node(&state, &node).await {
         tracing::warn!(%node, %error, "disconnecting the node's NATS connections after a key rotation failed");
+    }
+    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
+        tracing::warn!(%node, %error, "purging the node's state key after a key rotation failed");
     }
     let tools = db::tools::list(&updated.name).await?;
     let runtimes = converge::runtimes_digest(&updated).await?;
@@ -928,12 +932,22 @@ async fn self_enroll(
     })
     .await?;
     state.presence.forget(&node_name);
-    if rotated_key && let Err(error) = nats_auth::disconnect_node(&state, &node_name).await {
-        tracing::warn!(
-            node = %node_name,
-            %error,
-            "disconnecting the node's NATS connections after self-enrollment key rotation failed"
-        );
+    state.node_states.forget(&node_name);
+    if rotated_key {
+        if let Err(error) = nats_auth::disconnect_node(&state, &node_name).await {
+            tracing::warn!(
+                node = %node_name,
+                %error,
+                "disconnecting the node's NATS connections after self-enrollment key rotation failed"
+            );
+        }
+        if let Err(error) = crate::presence::purge_node_state(&state, &node_name).await {
+            tracing::warn!(
+                node = %node_name,
+                %error,
+                "purging the node's state key after self-enrollment key rotation failed"
+            );
+        }
     }
     let ip = updated
         .wireguard_ip

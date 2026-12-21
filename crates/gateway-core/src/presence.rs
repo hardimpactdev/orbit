@@ -619,6 +619,54 @@ pub async fn bucket(nats: &async_nats::Client, prefix: &str) -> anyhow::Result<S
         .map_err(|e| anyhow::anyhow!("open KV bucket {name}: {e}"))
 }
 
+/// Purges `node`'s key from the `orbit_node_state` JetStream KV bucket so a removed, revoked, or
+/// rekeyed node's old `NodeState` (including its `seal_key`) cannot be reseeded later if the name
+/// is reused.
+pub async fn purge_node_state(state: &AppState, node: &str) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        purge_node_state_on(&state.nats, &state.subject_prefix, node),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("NATS node state purge timed out"))?
+}
+
+async fn purge_node_state_on(
+    nats: &async_nats::Client,
+    prefix: &str,
+    node: &str,
+) -> anyhow::Result<()> {
+    let server = nats.server_info().server_id;
+    anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
+    let js = jetstream::new(nats.clone());
+    let bucket_name = kv::node_state_bucket(prefix);
+    let stream_name = format!("KV_{bucket_name}");
+    let stream = match js.get_stream(&stream_name).await {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                jetstream::context::GetStreamErrorKind::JetStream(e)
+                    if e.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "open node state stream {stream_name}: {err}"
+            ));
+        }
+    };
+    let subject = kv::node_state_subject(prefix, node);
+    stream
+        .purge()
+        .filter(&subject)
+        .await
+        .map_err(|e| anyhow::anyhow!("purge node state key {subject}: {e}"))?;
+    Ok(())
+}
+
 /// A bucket's current values and the stream sequence they were read at: a watch from the next
 /// sequence misses nothing.
 async fn snapshot(store: &Store) -> anyhow::Result<(Vec<Entry>, u64)> {
@@ -2431,6 +2479,41 @@ mod tests {
             assert!(
                 store.entry("a").await.unwrap().is_some(),
                 "existing entry must survive max_age update"
+            );
+        }
+
+        /// `purge_node_state` removes only the target node's KV key (`get` returns `None`) while
+        /// leaving sibling nodes' entries intact.
+        #[laravel::test(app = crate::testing::testing)]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_purge_node_state_removes_only_target_key(app: Application) {
+            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+            let live = Live::start(&[("a", &a), ("b", &b)]).await;
+            let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
+            let store = bucket(&live.gateway, &s.subject_prefix).await.unwrap();
+
+            for (name, kp) in [("a", &a), ("b", &b)] {
+                let conn = live.node(name, kp).await;
+                let js = jetstream::new(conn);
+                kv::put(
+                    &js,
+                    kv::node_state_subject(&s.subject_prefix, name),
+                    node_state_bytes(name, uuid::Uuid::new_v4(), 1),
+                )
+                .await
+                .unwrap();
+            }
+            assert!(store.get("a").await.unwrap().is_some());
+            assert!(store.get("b").await.unwrap().is_some());
+
+            purge_node_state(&s, "a").await.unwrap();
+            assert!(
+                store.get("a").await.unwrap().is_none(),
+                "purged node key must return nothing"
+            );
+            assert!(
+                store.get("b").await.unwrap().is_some(),
+                "sibling node key must remain intact"
             );
         }
     }

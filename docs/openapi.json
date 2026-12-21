@@ -2230,7 +2230,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation. A fresh report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
+        "description": "Starts a `node.converge` Operation. While the node is online, its latest state report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -31010,7 +31010,7 @@
         "properties": {
           "status": {
             "$ref": "#/components/schemas/HealthStatus",
-            "description": "`ok` when the query resolved, `failing` when a fresh probe got no address, else `unknown`."
+            "description": "`ok` when the query resolved, `failing` when the online node's latest probe got no address, else `unknown`."
           },
           "reason": {
             "oneOf": [
@@ -31169,10 +31169,10 @@
           },
           "verified": {
             "type": "boolean",
-            "description": "Whether fresh evidence shows the intended destination and nothing else. True exactly when `status` is `ok`."
+            "description": "Whether the online node's latest probe shows the intended destination and nothing else. True exactly when `status` is `ok`."
           }
         },
-        "description": "The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read from the private DNS probe; never claimed verified without fresh evidence of the intended destination alone."
+        "description": "The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read from the online node's latest private DNS probe; never claimed verified without live evidence of the intended destination alone."
       },
       "Node": {
         "type": "object",

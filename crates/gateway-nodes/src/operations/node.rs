@@ -56,6 +56,9 @@ pub async fn node_add(
             } else {
                 crate::vpn::refresh(&state).await;
             }
+            if let Err(error) = crate::presence::purge_node_state(&state, &name).await {
+                tracing::warn!(%name, %error, "purging the node's state key after unjoined failure failed");
+            }
         }
     }
     res
@@ -696,6 +699,9 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
     if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
         tracing::warn!(%node, %error, "disconnecting the node's NATS connections after removal failed");
     }
+    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
+        tracing::warn!(%node, %error, "purging the node's state key after removal failed");
+    }
     crate::vpn::refresh(&state).await;
     Ok(json!({
         "contacted": agent.is_some(),
@@ -858,6 +864,9 @@ pub async fn node_agent_remove(state: AppState, node: String) -> JobResult {
     state.node_states.forget(&node);
     if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
         tracing::warn!(%node, %error, "disconnecting the serving host's NATS connections after agent removal failed");
+    }
+    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
+        tracing::warn!(%node, %error, "purging the serving host's state key after agent removal failed");
     }
     Ok(json!({ "agent": agent }))
 }
