@@ -161,20 +161,19 @@ pub fn host_policy_for(
         roles::access::INSTANCE_REVERB_PORT,
     ];
     let installed_roles = role::installed_roles(&effective.role_marks());
-    // Only the hub accepts unsolicited handshakes from anywhere. Members still reserve both
-    // ports against denies, but rely on Cluster LAN allows and established replies.
-    let wg_ports: Vec<_> = ports
+    // Members reserve both ports against denies. During relocation only the switched
+    // destination's authorized local listener needs handshakes before role installation.
+    let vpn = installed_roles.iter().any(|role| role == "vpn");
+    let switching_listener = local_wg.filter(|port| {
+        !vpn && crate::hub_switch::Store::in_state_dir(&effective.state)
+            .authorizes_hub_listener(wg_iface, port.get())
+    });
+    let (wireguard_ports, protected_wireguard_ports) = ports
         .wireguard
         .into_iter()
         .chain(local_wg)
         .map(NonZeroU16::get)
-        .collect();
-    let (wireguard_ports, protected_wireguard_ports) =
-        if installed_roles.iter().any(|role| role == "vpn") {
-            (wg_ports, Vec::new())
-        } else {
-            (Vec::new(), wg_ports)
-        };
+        .partition(|port| vpn || switching_listener.map(NonZeroU16::get) == Some(*port));
     // The `dns` role answers on the WireGuard interface, which the floor admits whole, and on the LAN address its
     // published zone names: only that address's /24 reaches port 53 there.
     let lan_dns = if installed_roles.iter().any(|role| role == "dns") {

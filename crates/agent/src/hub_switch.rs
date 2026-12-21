@@ -87,6 +87,28 @@ impl Store {
         Ok(Some(state))
     }
 
+    /// The destination serves handshakes before the Gateway verifies them and installs `vpn`.
+    /// Execution and rollback persist their phases before syncing the interface and firewall.
+    pub(crate) fn authorizes_hub_listener(&self, interface: &str, port: u16) -> bool {
+        let state = match self.load() {
+            Ok(Some(state)) => state,
+            Ok(None) => return false,
+            Err(_) => {
+                tracing::warn!("cannot verify the hub switch for the WireGuard firewall");
+                return false;
+            }
+        };
+        state.phase == HubSwitchPhase::Switched
+            && state.permission(Utc::now()) == orbit_proto::hub_switch::Permission::Valid
+            && state
+                .prepare
+                .wireguard_hub
+                .is_some_and(|hub| hub.listen_port == port)
+            && state
+                .wireguard
+                .is_some_and(|plan| plan.interface == interface)
+    }
+
     fn save(&self, state: &HubSwitchState) -> anyhow::Result<()> {
         let bytes = serde_json::to_vec_pretty(state).context("encode the hub switch state")?;
         orbit_atomic_file::publish_file(&self.path, &bytes, STATE_MODE)
@@ -1632,9 +1654,14 @@ mod tests {
 
             /// A node on the old hub, as `node.wireguard_converge` left it.
             fn peer() -> Self {
+                Self::peer_with_listener(None)
+            }
+
+            fn peer_with_listener(listen_port: Option<u16>) -> Self {
                 let node = Self::new();
                 let params = json!({
                     "address": "10.6.0.5/24",
+                    "listen_port": listen_port,
                     "hub": {"public_key": OLD_HUB, "endpoint": "198.51.100.1:51820", "allowed_ips": "10.6.0.0/24"},
                     "dns": null,
                 });
@@ -1829,9 +1856,11 @@ mod tests {
 
         #[test]
         fn hub_switch_real_target_stages_the_destination_hub_passively_and_syncs_the_firewall() {
-            let node = Node::peer();
-            TestKernel::install_vpn(&node.roles);
+            // The member already listens on the planned port for LAN peers. It has no vpn mark.
+            let node = Node::peer_with_listener(Some(51821));
+            let now = Utc::now();
             let staged = HubSwitchPrepare {
+                deadline: now + Duration::seconds(300),
                 destination: HubEndpoints::nats(PRIOR),
                 wireguard_hub: Some(WireGuardHubPlan {
                     address: "10.6.0.5/24".into(),
@@ -1845,7 +1874,16 @@ mod tests {
                 ..prepare()
             };
             let mut stager = node.stager();
-            stager.prepare(staged, &prior(), at(0)).unwrap();
+            stager.prepare(staged, &prior(), now).unwrap();
+            assert_eq!(node.syncs(), 0);
+            let mut ports =
+                orbit_proto::firewall::TransportPorts::bootstrap(node.roles.agent_nats_port);
+            ports.wireguard = std::num::NonZeroU16::new(51820);
+            node.firewall
+                .lock()
+                .unwrap()
+                .configure(&node.roles, Some(ports))
+                .unwrap();
             assert_eq!(
                 node.hub_keys(),
                 vec![OLD_HUB.to_owned()],
@@ -1857,13 +1895,18 @@ mod tests {
                 public()
             );
 
-            stager.switch(&step(), at(10)).unwrap();
+            stager.switch(&step(), now).unwrap();
             assert_eq!(node.vpn.kernel.listen_port("orbit"), Some(51821));
             assert!(
                 node.listener_open(51821),
                 "the firewall opens the new listener"
             );
+            assert!(
+                !node.listener_open(51820),
+                "only the planned listener is authorized"
+            );
             stager.rollback(&step(), RollbackReason::Requested).unwrap();
+            assert_eq!(node.vpn.kernel.listen_port("orbit"), Some(51821));
             assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
             assert!(!node.listener_open(51821), "and closes it on rollback");
         }
