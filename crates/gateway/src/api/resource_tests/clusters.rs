@@ -3002,3 +3002,101 @@ async fn failed_post_commit_lan_refresh_still_queues_vpn_converge_and_retry_conv
             .is_none()
     );
 }
+
+#[laravel::test(app = router_agent)]
+async fn removing_app_prod_member_from_no_dns_cluster_republishes_zone_suffix(app: Application) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let now = Utc::now();
+    for (name, wg, lan, role) in [
+        ("vpn", "10.44.0.1", None, "vpn"),
+        ("router", "10.44.0.10", Some("192.168.6.10"), "ingress"),
+        ("app", "10.44.0.11", Some("192.168.6.11"), "app-prod"),
+    ] {
+        node(name, lan).await;
+        db::vpn::set_wireguard_ip(name, Some(wg.parse().unwrap()))
+            .await
+            .unwrap();
+        db::set_role(name, role, "active", now).await.unwrap();
+        if role == "vpn" {
+            db::set_role(name, "dns", "active", now).await.unwrap();
+        }
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    db::vpn::set_settings(
+        &db::vpn::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: None,
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    // Active Router Cluster with no TLD and no private routes.
+    assert_eq!(create(&s, json!({"name": "NoDns"})).await["id"], 1);
+    for member in ["router", "app"] {
+        clusters::add_member(1, member, now).await.unwrap();
+    }
+    let op = router_operation(
+        &s,
+        Method::PUT,
+        "/api/v1/clusters/1/router/router",
+        None,
+        "cluster.router_set",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let op = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/clusters/1/activate",
+        None,
+        "cluster.activate",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let (status, reply) = call(&s, Method::POST, "/api/v1/vpn/converge", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let op = crate::api::tests::finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(
+        zone_answer(&s).await["suffixes"].get("app").is_none(),
+        "an active app-prod Cluster member has no standalone <name> suffix"
+    );
+
+    // Removing the app-prod member from the no-DNS Cluster republishes the private DNS zone
+    // so the member's <name> suffix is answered again.
+    let before = agent.runs().len();
+    let op = router_operation(
+        &s,
+        Method::DELETE,
+        "/api/v1/clusters/1/nodes/app",
+        Some(json!({"force": true})),
+        "cluster.node_remove",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = agent.runs();
+    let published = runs[before..]
+        .iter()
+        .find(|run| run.kind == action::VPN_CONVERGE)
+        .expect("node_remove_job must republish the private DNS zone even without Cluster DNS");
+    assert_eq!(published.params["dns"]["suffixes"]["app"], "10.44.0.11");
+    assert_eq!(zone_answer(&s).await["suffixes"]["app"], "10.44.0.11");
+}

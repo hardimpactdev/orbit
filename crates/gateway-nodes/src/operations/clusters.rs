@@ -1104,7 +1104,12 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
             )
             .await?;
         }
-        vpn::sync_cluster_peers_now(&state).await;
+        if dns.is_some() {
+            vpn::sync_cluster_peers_now(&state).await;
+        } else {
+            // Even without Cluster DNS, membership changes `clustered_nodes` (and `<member>` suffixes) in the zone.
+            vpn::publish_now(&state).await;
+        }
         Ok(json!({"cluster_id": id, "node": member, "router": router}))
     })
     .await
@@ -1179,11 +1184,17 @@ pub async fn node_remove_job(
             grace().await;
         }
         configure(&state, id, &router, Some(config)).await?;
+        let published_dns = previous_dns.is_some() || (!has_routes && (used_dns || dns.is_some()));
         if !has_routes && (used_dns || dns.is_some()) {
             vpn::publish_cluster_dns(&state).await?;
         }
         vpn::sync_cluster_lan_firewall_for(&state, &member).await;
-        vpn::sync_cluster_peers_now(&state).await;
+        if published_dns {
+            vpn::sync_cluster_peers_now(&state).await;
+        } else {
+            // Even without Cluster DNS, membership changes `clustered_nodes` (and `<member>` suffixes) in the zone.
+            vpn::publish_now(&state).await;
+        }
         Ok(json!({"cluster_id": id, "node": member, "router": router}))
     })
     .await

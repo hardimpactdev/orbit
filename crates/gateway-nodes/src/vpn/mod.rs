@@ -1588,6 +1588,18 @@ pub async fn sync_cluster_peers_now(state: &AppState) {
     }
 }
 
+/// Runs a synchronous best-effort hub, DNS, and peer publish inside an in-flight Cluster operation when membership
+/// changed without a dedicated Cluster DNS publication (for example, adding or removing an `app-prod` member of a
+/// Cluster with no `tld` and no private routes, which still changes `clustered_nodes` and `<member>` zone suffixes).
+pub async fn publish_now(state: &AppState) {
+    if let Err(error) = publish(state, Push::Changed).await {
+        tracing::warn!(
+            error = %error.message(),
+            "could not publish VPN and private DNS after Cluster change"
+        );
+    }
+}
+
 pub async fn refresh_after_commit() -> db::Result<()> {
     laravel::db::after_commit(|| async {
         if let Ok(state) = laravel::container::resolve::<AppState>().await {
