@@ -221,7 +221,7 @@ fn fake_hub() -> (Hub, HubTransport) {
             Some(Some(answer)) => Ok(answer),
             None => Ok(serve(&mut state, &request)),
         };
-        let answer = answer.map(|(status, body)| (status, body.to_string()));
+        let answer = answer.map(crate::orbit_link::json_reply);
         Box::pin(async move { answer })
     });
     (hub, transport)

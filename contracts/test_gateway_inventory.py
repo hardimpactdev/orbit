@@ -442,12 +442,12 @@ class RealTree(unittest.TestCase):
         """The callers' real data, joined: these counts are this tree's (callers.md, State at this tree), read from
         source and never from traffic. Change them with the callers' rows, not to make this pass. 8D-1a Pt2c-i adds
         Station's eight Hub annotation routes (intake, list, claim, complete, release, update, reassign, delete);
-        8D-1a Pt2c-ii adds its screenshot upload, which a managed draft's launch replays."""
+        Station also uploads and downloads screenshots."""
         inventory, problems = self.inventory, self.problems
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (67, 62, 5, 2, 0, 51))
+                          k["allowlist_arms"]), (68, 63, 5, 2, 0, 51))
         self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
@@ -467,18 +467,13 @@ class RealTree(unittest.TestCase):
         # in-tree client, for the Orbit-managed checkout's annotations. 8D-1b Pt2: the Mac's Move to… (conn-orbit)
         # calls annotation-reassign too, on its own allowlist arm.
         for served in ("annotation-create", "annotation-list", "annotation-claim", "annotation-reassign",
-                       "annotation-delete", "annotation-complete", "annotation-release", "annotation-update"):
+                       "annotation-delete", "annotation-complete", "annotation-release", "annotation-update",
+                       "annotation-screenshot-upload", "annotation-screenshot-download"):
             self.assertEqual(ops[served]["use"]["in_tree"], "shipped", served)
             expected = {"conn-server orbit_link"}
             if served == "annotation-reassign":
                 expected |= {"conn-orbit", "conn-orbit allowlist"}
             self.assertEqual({c["client"] for c in ops[served]["callers"]}, expected, served)
-        # 8B-2b, 8D-1a Pt2c-ii: Station's orbit_link uploads a staged draft capture's screenshot when the draft's launch
-        # replays it to the Hub. The download has no in-tree client yet.
-        self.assertEqual(ops["annotation-screenshot-upload"]["use"]["in_tree"], "shipped")
-        self.assertEqual({c["client"] for c in ops["annotation-screenshot-upload"]["callers"]},
-                         {"conn-server orbit_link"})
-        self.assertEqual(ops["annotation-screenshot-download"]["use"]["in_tree"], "none")
         # 6A-4: project:update gained its first in-tree client, conn-orbit's Project icon edit; 4E-2: task:archive,
         # the Desktop tasks panel's Archive task. 5B: task:brief-review has no in-tree client until the brief-review agent
         # (5B-1b) calls it. 5A-5b: task:create gained its first in-tree client, conn-orbit's Backlog draft Save and
@@ -492,8 +487,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual(ops["task-annotator-batch-create"]["use"]["in_tree"], "none")
         # 8D-1a Pt2c-i: Station's eight Hub annotation routes leave the uncalled set (290 before); 8D-1a Pt2c-ii: its
         # screenshot upload too (282 before); 8C-1b adds task:annotator-batch:create; hub-adopt adds node:agent:remove;
-        # remote-control:token, which nothing in the tree calls yet.
-        self.assertEqual(k["no_in_tree_client_ids"], 284)
+        # remote-control:token, which nothing in the tree calls yet. Station now downloads screenshots too.
+        self.assertEqual(k["no_in_tree_client_ids"], 283)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

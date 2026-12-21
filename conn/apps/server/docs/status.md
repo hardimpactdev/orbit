@@ -31,6 +31,11 @@ folder before it makes, claims or rebinds a thread. `engine_tests::existing_work
 
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
+**Hub screenshot downloads (2026-12-21).** The annotation client reads PNG, JPEG and WebP
+screenshots up to 8 MiB directly or through the services door. The `screenshot_download_`
+tests use a fake transport to check both paths, the size limit and error handling. The Factory
+deliver route still needs to attach the downloaded screenshot.
+
 **Hub annotations reach a Mac VM guest through the Orbit-services door (2026-12-21).** A Mac VM
 guest has no WireGuard, so `https://gateway.orbit` times out there. With `ORBIT_SERVICES_URL`
 set, every Hub annotation call goes to that base, with `ORBIT_MODEL_KEY` as `Authorization:

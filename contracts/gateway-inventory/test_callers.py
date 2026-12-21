@@ -188,7 +188,7 @@ class RealTree(unittest.TestCase):
         # Hub-first agent link resolver's two allowlist arms and its three reads. 5A-5b adds
         # conn-orbit's task:create call and its allowlist arm.
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (51, 101, 0))
+                          counts["use_records_test_only"]), (51, 103, 0))
         # 8D-1b Pt2: conn-orbit moves a Hub-backed pin (annotation:reassign) on its own POST arm; Station
         # already calls the same id, so no served id is added.
         # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
@@ -196,11 +196,11 @@ class RealTree(unittest.TestCase):
         # The Desktop tasks panel's task actions, history and insights reads left with the panel:
         # Mission Control, outside this tree, holds the Tasks board now.
         # 8D-1a Pt2c-i: Station routes the Orbit-managed checkout's annotations to the Hub (eight routes).
-        # 8D-1a Pt2c-ii: a managed draft's launch uploads each staged capture's screenshot.
-        self.assertEqual(counts["served_ids_called"], 67)
+        # 8D-1a Pt2c-ii: Station uploads and downloads annotation screenshots.
+        self.assertEqual(counts["served_ids_called"], 68)
         # 7D-9a: the Technicians register the host Conn Server (conn-environment-register) from Orbit.
         # 7D-9b: Conn's registration shell is gone, so only Orbit calls it.
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 62, "orbit": 5, "orbit_local": 2})
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 63, "orbit": 5, "orbit_local": 2})
         registrations = sorted((c["source"].split(":")[0], c["method"], c["id"]) for c in self.calls
                                if c["id"] == "conn-environment-register")
         self.assertEqual(registrations, [(TECHNICIAN_REGISTER, "POST", "conn-environment-register")])
@@ -213,6 +213,7 @@ class RealTree(unittest.TestCase):
         annotations = sorted({(c["method"], c["id"]) for c in self.calls
                               if c["client"] == "conn-server orbit_link" and c["path"].startswith("/api/v1/annotations")})
         self.assertEqual(annotations, [("DELETE", "annotation-delete"), ("GET", "annotation-list"),
+                                       ("GET", "annotation-screenshot-download"),
                                        ("PATCH", "annotation-update"), ("POST", "annotation-claim"),
                                        ("POST", "annotation-complete"), ("POST", "annotation-create"),
                                        ("POST", "annotation-reassign"), ("POST", "annotation-release"),
