@@ -1918,21 +1918,23 @@ async fn compact_context_in_the_context_meter_sends_compact_to_the_thread(cx: &m
     assert_eq!(command["dispatchMode"]["type"], "start_immediately");
 }
 
-/// A Claude thread against a loopback server that refuses each command after 400ms, with
-/// `draft` typed in its composer and `Compact context` clicked. Returns once the server has
-/// the `/compact`, before its refusal.
+/// A Claude thread against a loopback server that refuses each command once the returned gate
+/// is signalled, with `draft` typed in its composer and `Compact context` clicked. Returns once
+/// the server has the `/compact`, before its refusal.
 fn compact_against_a_refusing_server(
     cx: &mut TestAppContext,
     draft: &str,
 ) -> (
     gpui_kit::AnyWindowHandle,
     gpui_kit::Entity<crate::app::ConnApp>,
+    std::sync::Arc<tokio::sync::Notify>,
 ) {
     use super::annotation_queue::{DispatchReply, Seen, spawn_mock_server};
 
     cx.executor().allow_parking();
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
     let (http_base_url, seen) =
-        spawn_mock_server(DispatchReply::Refuse(Duration::from_millis(400)));
+        spawn_mock_server(DispatchReply::RefuseWhen(std::sync::Arc::clone(&gate)));
     let (window, app) = mount_app_with_server(
         cx,
         Some(crate::live::StartupServer {
@@ -1996,19 +1998,23 @@ fn compact_against_a_refusing_server(
         unreachable!("waited for a dispatch");
     };
     assert_eq!(command["text"], "/compact");
-    (window, app)
+    (window, app, gate)
 }
 
 /// Lets the app take the server's answer until no send waits for one.
 fn settle_sends(cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnApp>) {
-    for _ in 0..200 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
         cx.run_until_parked();
         if app.read_with(cx, |app, _| app.sends_in_flight_for_test()) == 0 {
             return;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the send never got an answer"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("the send never got an answer");
 }
 
 /// A `Compact context` refused after the user moved to another thread leaves the original
@@ -2016,10 +2022,21 @@ fn settle_sends(cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::Conn
 #[gpui_kit::test]
 fn a_refused_compact_after_switching_threads_leaves_the_parked_draft(cx: &mut TestAppContext) {
     const DRAFT: &str = "half-typed reply";
-    let (window, app) = compact_against_a_refusing_server(cx, DRAFT);
+    let (window, app, gate) = compact_against_a_refusing_server(cx, DRAFT);
     let composer = cx.update(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    assert_eq!(
+        app.read_with(cx, |app, _| app.sends_in_flight_for_test()),
+        1,
+        "the /compact waits for the server"
+    );
     app.update(cx, |app, cx| app.select_thread("thread-pinned", cx));
     super::settle_timeline(cx, window);
+    assert_eq!(
+        app.read_with(cx, |app, _| app.sends_in_flight_for_test()),
+        1,
+        "the refusal has not arrived before the thread switch"
+    );
+    gate.notify_one();
     settle_sends(cx, &app);
     assert_eq!(
         composer.read_with(cx, |composer, cx| composer.draft_text_for_test(cx)),
