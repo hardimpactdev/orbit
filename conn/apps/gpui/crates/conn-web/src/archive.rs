@@ -760,7 +760,11 @@ mod tests {
     #[test]
     fn the_cef_free_pin_is_this_platforms_archive() {
         if let Some(archive) = current_archive() {
-            assert_eq!(archive.sha256, crate::PINNED_CEF_ARCHIVE_SHA256, "one pinned digest");
+            assert_eq!(
+                archive.sha256,
+                crate::PINNED_CEF_ARCHIVE_SHA256,
+                "one pinned digest"
+            );
         }
     }
 

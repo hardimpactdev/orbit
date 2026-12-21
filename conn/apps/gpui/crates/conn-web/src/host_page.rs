@@ -842,7 +842,10 @@ mod tests {
             source.contains(r#"meta.content = "connect-src 'none'\"</script>";"#),
             "the policy is a JSON string literal: {source}"
         );
-        assert!(source.contains("MutationObserver"), "armed for a head still to come");
+        assert!(
+            source.contains("MutationObserver"),
+            "armed for a head still to come"
+        );
     }
 
     #[test]
