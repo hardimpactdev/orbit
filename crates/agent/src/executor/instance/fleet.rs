@@ -30,10 +30,10 @@
 //! [`orbit_proto::nested_fleet::PHASE_SECONDS`], which the Gateway's wait for the order covers with a margin.
 //!
 //! The fleet tooling's paths are fixed and the agent picks the arguments; nothing a Project or a request names runs.
-//! They are the canonical fan-out tooling's (`dev/fanout`, installed by its `tooling_push`): a source pair made by older
-//! tooling (`orbit-runtime-refresh`) fails the phase for the missing tool. Before every publish, the agent pushes its
-//! bundled `orbit-runtime-refresh` into the container so existing fleets run the current script, which re-renders and
-//! validates the inner broker's `/etc/nats/nats-auth.conf` with the new `orbit-gateway nats-config` and restarts
+//! Only a deploy of hardimpactdev/orbit's main tip or a verified first-parent commit may update the helpers from
+//! Git. The agent reads the commit's regular files from the node's mirror, so workspace edits cannot run as root.
+//! Publishes without a trusted refresh script retain the agent's bundled
+//! `orbit-runtime-refresh`, which re-renders the inner broker's config with `orbit-gateway nats-config` and restarts
 //! `nats-server` when it changes before restarting `orbit-gateway`. Only the one-time host-side bootstrap steps
 //! (`gateway_db_ready`, initial `nats_auth_ensure` seed and include setup) stay outside the phase; a fleet that lacks
 //! them fails the Gateway status check instead of being taken into a seed.
@@ -154,6 +154,7 @@ impl<'a> Container<'a> {
             project: self.project,
             name: self.name,
             root: None,
+            files: orbit_incus::Local::default(),
         }
     }
 }
@@ -163,6 +164,7 @@ pub(super) struct Session<'a> {
     project: &'a str,
     name: &'a str,
     root: Option<String>,
+    files: orbit_incus::Local,
 }
 
 impl Session<'_> {
@@ -294,7 +296,7 @@ impl Inside for Session<'_> {
             .len();
         let target = orbit_incus::FilePath::new(self.project, self.name, path)
             .map_err(incus::incus_error)?;
-        orbit_incus::Local::default()
+        self.files
             .put_file(
                 target,
                 orbit_incus::FileOwner {
@@ -312,7 +314,7 @@ impl Inside for Session<'_> {
     fn push_tool(&mut self, path: &str, content: &[u8]) -> Result<(), String> {
         let target = orbit_incus::FilePath::new(self.project, self.name, path)
             .map_err(incus::incus_error)?;
-        orbit_incus::Local::default()
+        self.files
             .publish_file(
                 target,
                 orbit_incus::FileOwner {
@@ -588,6 +590,64 @@ fn tool(sh: &mut impl Inside, path: &str, check: &str) -> Result<(), ActionError
         .map_err(|_| unhealthy(check, format_args!("the fleet has no {path}")))
 }
 
+/// Only these regular files from the verified deploy commit may become root executables.
+#[derive(Default)]
+pub(super) struct Tools {
+    fleet: Option<String>,
+    refresh: Option<String>,
+}
+
+impl Tools {
+    pub(super) fn for_deploy(
+        url: &str,
+        mirror: &str,
+        verified_main: Option<&str>,
+        commit: &str,
+    ) -> Result<Self, ActionError> {
+        if verified_main != Some(commit)
+            || github_repository(url).as_deref() != Some("hardimpactdev/orbit")
+        {
+            return Ok(Self::default());
+        }
+        let paths = [
+            "dev/fanout/fanout-fleet.py",
+            "dev/fanout/orbit-runtime-refresh",
+        ]
+        .map(String::from);
+        let mut files =
+            orbit_git::source_files(&orbit_git::NodeSystem::new(), mirror, commit, &paths)
+                .map_err(|e| unhealthy("tooling", e))?;
+        // Missing paths and symlinks have no content. Never follow a link or consult the work tree.
+        let [fleet, refresh] = paths.map(|path| files.remove(&path).flatten()?.content);
+        Ok(Self { fleet, refresh })
+    }
+}
+
+fn sync_tool(
+    sh: &mut impl Inside,
+    path: &str,
+    content: &[u8],
+    batch: Option<&str>,
+) -> Result<(), ActionError> {
+    use sha2::{Digest, Sha256};
+    let read;
+    let installed = match batch {
+        Some(output) => output,
+        None => {
+            read = sh
+                .outer(30, &["sh", "-c", READ_RECORDS, "sh", path])
+                .map_err(|e| unhealthy("tooling", e))?;
+            &read
+        }
+    };
+    let expected = format!("{:x}  {path}", Sha256::digest(content));
+    if !installed.lines().any(|line| line == expected) {
+        sh.push_tool(path, content)
+            .map_err(|e| unhealthy("tooling", e))?;
+    }
+    Ok(())
+}
+
 /// Where the fleet phase reads and writes its records in the container.
 pub struct Records {
     /// [`marker`]: the runtime and agent the fleet last converged with.
@@ -613,18 +673,44 @@ impl Records {
 }
 
 // NUL cannot occur in JSON or a marker. Reject a malformed batch and read separately.
-const READ_RECORDS: &str = r#"for path do cat -- "$path" 2>/dev/null; printf '\0'; done"#;
+// A batch starts with three record paths. A standalone retry probes just one helper.
+const READ_RECORDS: &str = r#"if [ "$#" -ge 3 ]; then
+    for path in "$1" "$2" "$3"; do cat -- "$path" 2>/dev/null; printf '\0'; done
+    shift 3
+fi
+for p do
+    if [ ! -L "$p" ] && [ -f "$p" ] && [ "$(stat -c '%u:%g:%a' -- "$p")" = 0:0:755 ]; then
+        sha256sum -- "$p" || exit 1
+    fi
+done"#;
 
-fn read_records(sh: &mut impl Inside, records: &Records) -> [String; 3] {
+fn read_records_and_sync_tools(
+    sh: &mut impl Inside,
+    records: &Records,
+    tools: &Tools,
+) -> Result<[String; 3], ActionError> {
     let paths = [&*records.provenance, &*records.pending, &*records.marker];
-    if let Ok(out) = sh.outer(
-        30,
-        &["sh", "-c", READ_RECORDS, "sh", paths[0], paths[1], paths[2]],
-    ) && let [record, pending, marker, ""] = out.split('\0').collect::<Vec<_>>().as_slice()
+    let mut args = vec!["sh", "-c", READ_RECORDS, "sh", paths[0], paths[1], paths[2]];
+    // Hash only the installed counterparts of available Git blobs, in the existing record read.
+    let scripts = [
+        (FLEET_TOOL, &tools.fleet),
+        (RUNTIME_REFRESH, &tools.refresh),
+    ]
+    .into_iter()
+    .filter_map(|(path, script)| Some((path, script.as_ref()?.as_bytes())));
+    args.extend(scripts.clone().map(|(path, _)| path));
+    if let Ok(out) = sh.outer(30, &args)
+        && let [record, pending, marker, installed] = out.split('\0').collect::<Vec<_>>().as_slice()
     {
-        return [record, pending, marker].map(|s| (*s).to_owned());
+        for (path, script) in scripts {
+            sync_tool(sh, path, script, Some(installed))?;
+        }
+        return Ok([record, pending, marker].map(|s| (*s).to_owned()));
     }
-    paths.map(|path| sh.outer(30, &["cat", path]).unwrap_or_default())
+    for (path, script) in scripts {
+        sync_tool(sh, path, script, None)?;
+    }
+    Ok(paths.map(|path| sh.outer(30, &["cat", path]).unwrap_or_default()))
 }
 
 const PERSIST: &str = r#"set -e
@@ -777,7 +863,7 @@ pub fn converge(
         runtime::Identity::starting,
     )?;
     let version = runtime_commit(sh, fleet);
-    let [record, pending, recorded] = read_records(sh, records);
+    let [record, pending, recorded] = read_records_and_sync_tools(sh, records, &origin.tools)?;
     let record = serde_json::from_str(record.trim()).ok();
     let pending = serde_json::from_str(pending.trim()).ok();
     let rt = runtime::ensure(
@@ -1183,6 +1269,21 @@ mod tests {
             assert!(out.status.success());
             assert_eq!(out.stdout, expected.as_bytes());
         }
+        // The temporary files belong to the test user. Simulate the installed helpers' metadata.
+        let out = run(
+            &format!("stat() {{ echo 0:0:755; }}\n{READ_RECORDS}"),
+            &["record", "pending", "marker", "record", "marker"],
+        );
+        assert!(out.status.success());
+        let out = String::from_utf8(out.stdout).unwrap();
+        let (_, hashes) = out.rsplit_once('\0').unwrap();
+        let mut sh = Fleet::default();
+        for path in ["record", "marker"] {
+            let bytes = fs::read(dir.path().join(path)).unwrap();
+            sync_tool(&mut sh, path, &bytes, Some(hashes)).unwrap();
+        }
+        assert!(sh.pushed_tools.is_empty());
+
         let args = ["record", "proved", "marker", "live", "pending"];
         let marker = dir.path().join("marker");
         let old = dir.path().join("old");
@@ -1271,6 +1372,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         installed: Vec<String>,
         pushed: Vec<String>,
         pushed_tools: Vec<(String, Vec<u8>)>,
+        tools: BTreeMap<String, Vec<u8>>,
         push_tool_error: Option<String>,
         ran: Vec<String>,
         pauses: u32,
@@ -1326,6 +1428,15 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     impl Fleet {
+        fn tool_digest(&self, path: &str) -> String {
+            use sha2::{Digest, Sha256};
+            let bytes = self
+                .tools
+                .get(path)
+                .map_or(b"old".as_slice(), Vec::as_slice);
+            format!("{:x}  {path}\n", Sha256::digest(bytes))
+        }
+
         fn current_gateway(&self) -> String {
             if self.gateway_bin.is_empty() {
                 G0.into()
@@ -1507,9 +1618,24 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             self.ran.push(argv.join(" "));
             match argv {
                 ["test", "-x", _] | ["install", "-d", ..] | ["rm", "-rf", ..] => Ok(String::new()),
-                ["sh", "-c", READ_RECORDS, "sh", RECORD, PENDING, MARKER] => Ok(format!(
-                    "{}\0{}\0{}\0",
-                    self.provenance, self.pending, self.marker
+                [
+                    "sh",
+                    "-c",
+                    READ_RECORDS,
+                    "sh",
+                    RECORD,
+                    PENDING,
+                    MARKER,
+                    paths @ ..,
+                ] => Ok(format!(
+                    "{}\0{}\0{}\0{}",
+                    self.provenance,
+                    self.pending,
+                    self.marker,
+                    paths
+                        .iter()
+                        .map(|p| self.tool_digest(p))
+                        .collect::<String>()
                 )),
                 [
                     "sh",
@@ -1526,6 +1652,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     self.marker = format!("{marker}\n");
                     self.pending.clear();
                     Ok(String::new())
+                }
+                ["sh", "-c", READ_RECORDS, "sh", RUNTIME_REFRESH] => {
+                    Ok(self.tool_digest(RUNTIME_REFRESH))
                 }
                 ["sha256sum", "--", _, _] => self
                     .target
@@ -1651,6 +1780,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             if let Some(err) = &self.push_tool_error {
                 return Err(err.clone());
             }
+            self.tools.insert(path.to_owned(), content.to_vec());
             Ok(())
         }
 
@@ -1784,6 +1914,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     /// The trusted commits (main's first-parent chain) and the published builds.
     fn trusting<'a>(main: &'a [&'a str], builds: &'a mut Builds) -> Origin<'a> {
         Origin {
+            tools: Tools::default(),
             on_main: Box::new(move |c| main.contains(&c)),
             releases: Some(builds),
         }
@@ -2117,7 +2248,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             trusting(&[C1, C2], &mut builds),
         )
         .unwrap();
-        assert!(!ran(&sh, "sha256sum --"));
+        assert!(!ran(&sh, "sha256sum -- /srv/workspace/target/release"));
         assert!(!ran(&sh, "gateway: sha256sum ") && !ran(&sh, "gateway: readlink "));
         assert_eq!(
             sh.ran
@@ -2186,13 +2317,14 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         sh.runtime_commit = C3.into();
         let mut builds = Builds::default();
         let origin = Origin {
+            tools: Tools::default(),
             on_main: Box::new(|_| false),
             releases: Some(&mut builds),
         };
         let out = converge(&mut sh, &fleet(), C1, &records(), origin).unwrap();
         assert_eq!(out["runtime"]["kept"], "record");
         assert!(!ran(&sh, "gateway: sha256sum ") && !ran(&sh, "gateway: readlink "));
-        assert!(!ran(&sh, "sha256sum --"));
+        assert!(!ran(&sh, "sha256sum -- /srv/workspace/target/release"));
         assert_eq!(out["changed"], json!([]));
         assert_eq!(out["converged"], false);
         assert_eq!(builds.reads, 0);
@@ -2232,6 +2364,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         sh.boot_reads = 3;
         let mut builds = Builds::default();
         let origin = Origin {
+            tools: Tools::default(),
             on_main: Box::new(|_| false),
             releases: Some(&mut builds),
         };
@@ -2942,8 +3075,155 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     #[test]
-    fn tooling_push_runs_before_runtime_refresh_on_repair_and_blocks_refresh_on_failure() {
-        // Repair path: an interrupted publish still pushes the current orbit-runtime-refresh before running it.
+    fn deploy_tools_read_only_regular_files_from_the_verified_orbit_commit() {
+        use std::{fs, os::unix::fs::symlink, process::Command};
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let dir = repo.path().join("dev/fanout");
+        fs::create_dir_all(&dir).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join("fanout-fleet.py"), "fleet").unwrap();
+        git(&["add", "dev"]);
+        git(&["commit", "-qm", "before refresh"]);
+        let older = git(&["rev-parse", "HEAD"]);
+        fs::remove_file(dir.join("fanout-fleet.py")).unwrap();
+        symlink("orbit-runtime-refresh", dir.join("fanout-fleet.py")).unwrap();
+        fs::write(dir.join("orbit-runtime-refresh"), "refresh").unwrap();
+        git(&["add", "dev"]);
+        git(&["commit", "-qm", "link"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        fs::write(dir.join("orbit-runtime-refresh"), "uncommitted").unwrap();
+        let url = "https://github.com/hardimpactdev/orbit.git";
+        let mirror = repo.path().to_str().unwrap();
+        let old = Tools::for_deploy(url, mirror, Some(&older), &older).unwrap();
+        assert_eq!(old.fleet.as_deref(), Some("fleet"));
+        assert!(old.refresh.is_none());
+        let tools = Tools::for_deploy(url, mirror, Some(&head), &head).unwrap();
+        assert!(tools.fleet.is_none());
+        assert_eq!(tools.refresh.as_deref(), Some("refresh"));
+        for (repo, verified) in [
+            (url, None),
+            (url, Some(older.as_str())),
+            ("https://github.com/fork/orbit", Some(head.as_str())),
+        ] {
+            let tools = Tools::for_deploy(repo, mirror, verified, &head).unwrap();
+            assert!(tools.fleet.is_none() && tools.refresh.is_none());
+        }
+    }
+
+    #[test]
+    fn trusted_tools_refresh_before_use_and_only_when_different() {
+        let origin = || Origin {
+            tools: Tools {
+                fleet: Some("fleet".into()),
+                refresh: Some("refresh".into()),
+            },
+            ..Origin::local()
+        };
+        let mut sh = stale();
+        converge(&mut sh, &fleet(), C2, &records(), origin()).unwrap();
+        assert_eq!(
+            sh.pushed_tools,
+            [
+                (FLEET_TOOL.into(), b"fleet".to_vec()),
+                (RUNTIME_REFRESH.into(), b"refresh".to_vec())
+            ]
+        );
+        assert!(
+            at(&sh, &format!("push_tool {FLEET_TOOL}")) < at(&sh, &format!("{FLEET_TOOL} join"))
+        );
+        assert!(at(&sh, &format!("push_tool {RUNTIME_REFRESH}")) < at(&sh, RUNTIME_REFRESH));
+
+        sh.pushed_tools.clear();
+        let out = converge(&mut sh, &fleet(), C2, &records(), origin()).unwrap();
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert!(sh.pushed_tools.is_empty());
+
+        // A script-only change must reach the seed even when the runtime stays.
+        sh.tools.insert(FLEET_TOOL.into(), b"stale".to_vec());
+        let out = converge(&mut sh, &fleet(), C2, &records(), origin()).unwrap();
+        assert_eq!(out["converged"], false);
+        assert_eq!(sh.pushed_tools, [(FLEET_TOOL.into(), b"fleet".to_vec())]);
+    }
+
+    #[test]
+    fn matching_bytes_do_not_make_a_symlink_or_writable_helper_trusted() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+            process::Command,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("helper");
+        fs::write(&file, b"same").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o777)).unwrap();
+        symlink("helper", dir.path().join("link")).unwrap();
+        let out = Command::new("sh")
+            .current_dir(dir.path())
+            .args([
+                "-c",
+                READ_RECORDS,
+                "sh",
+                "record",
+                "pending",
+                "marker",
+                "helper",
+                "link",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let output = String::from_utf8(out.stdout).unwrap();
+        let hashes = output.strip_prefix("\0\0\0").unwrap();
+        assert!(hashes.is_empty());
+        let mut sh = Fleet::default();
+        sync_tool(&mut sh, "helper", b"same", Some(hashes)).unwrap();
+        assert_eq!(sh.pushed_tools, [("helper".into(), b"same".to_vec())]);
+    }
+
+    #[test]
+    fn fleet_tool_is_replaced_atomically_with_root_mode_0755() {
+        let fake = orbit_incus::fake::Fake::new();
+        fake.insert("/1.0/instances/task?project=p", json!({"status":"Running"}));
+        let url = "/1.0/instances/task/files?project=p&path=%2Fusr%2Flocal%2Fsbin%2Ffanout-fleet";
+        fake.put_guest_file(url, (1, 1, 0o700), b"old");
+        let mut sh = Container {
+            project: "p",
+            name: "task",
+        }
+        .session();
+        sh.files = orbit_incus::Local::at(&fake.socket());
+        let installed = format!("{G0}  {FLEET_TOOL}\n");
+        fake.on_exec(|_, _| orbit_incus::fake::ExecReply {
+            code: 1,
+            ..Default::default()
+        });
+        assert!(sync_tool(&mut sh, FLEET_TOOL, b"new", Some(&installed)).is_err());
+        assert_eq!(fake.guest_file(url), Some(((1, 1, 0o700), b"old".to_vec())));
+        fake.on_exec(|_, _| Default::default());
+        sync_tool(&mut sh, FLEET_TOOL, b"new", Some(&installed)).unwrap();
+        assert_eq!(fake.guest_file(url), Some(((0, 0, 0o755), b"new".to_vec())));
+        assert_eq!(fake.guest_file_urls(), [url]);
+    }
+
+    #[test]
+    fn runtime_repair_skips_matching_tool_and_blocks_refresh_on_push_failure() {
+        // A retry sees the bundled script installed by the interrupted publish.
         let mut sh = stale();
         sh.refresh_breaks = 1;
         let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
@@ -2954,10 +3234,8 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         sh.ran.clear();
         sh.pushed_tools.clear();
         converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
-        assert!(at(&sh, &format!("push_tool {RUNTIME_REFRESH}")) < at(&sh, RUNTIME_REFRESH));
-        assert_eq!(sh.pushed_tools.len(), 1);
-        assert_eq!(sh.pushed_tools[0].0, RUNTIME_REFRESH);
-        assert_eq!(sh.pushed_tools[0].1, runtime::RUNTIME_REFRESH_SCRIPT);
+        assert!(sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
+        assert!(sh.pushed_tools.is_empty(), "matching script was rewritten");
 
         // A failed tooling push fails the phase before invoking orbit-runtime-refresh.
         let mut failed = stale();
