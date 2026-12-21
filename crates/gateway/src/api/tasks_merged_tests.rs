@@ -1257,3 +1257,109 @@ async fn task_history_capture_that_fails_never_holds_task_cancel() {
     })
     .await;
 }
+
+// ---- dependants: released only once the blocker's end commits ----
+
+/// A todo task of another Project that waits for `blocker`: only the blocker's completion counts across Projects.
+async fn dependant(s: &TestState, blocker: i64) -> Value {
+    let other = db::sql(
+        "INSERT INTO projects (name, slug, code, type, source_access, created_at, updated_at)
+         VALUES ('other', 'other', 'OTH', 'generic', 'github_app', ?1, ?1) RETURNING id",
+    )
+    .unwrap()
+    .bind(db::ts(Utc::now()))
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    let (status, body) = super::create(
+        s,
+        json!({"project_id": other, "title": "Builds on it", "brief": super::READY,
+            "deliverables": super::command(), "blocked_by": [blocker]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["data"]["id"].clone();
+    let (status, body) = super::update(s, &id, json!({"status": "todo"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    id
+}
+
+/// Asserts `id` still waits for `blocker` and no start of it ran.
+async fn still_blocked(s: &TestState, id: &Value, blocker: i64) {
+    let shown = show(s, id).await;
+    assert_eq!(shown["status"], "todo", "{shown}");
+    assert_eq!(shown["start_waiting"]["code"], "tasks.blocked", "{shown}");
+    assert_eq!(
+        shown["start_waiting"]["blocker_ids"],
+        json!([blocker]),
+        "{shown}"
+    );
+    assert_eq!(super::provisions().await, 0);
+}
+
+/// A merge whose cleanup fails does not release the task that waits for it, nor does the same merge delivered again:
+/// only the completion that commits the blocker's final status does, and it starts the dependant exactly once.
+#[tokio::test]
+async fn a_merge_releases_its_dependants_only_once_the_blocker_completes() {
+    let destroy_fails = Arc::new(AtomicBool::new(true));
+    let app = app_with(Arc::clone(&destroy_fails));
+    app.scope(async || {
+        let (s, project) = gateway(&app, false).await;
+        let (task, _) = published(project, "waiting_for_review", APPROVED).await;
+        let id = dependant(&s, task).await;
+        crate::extensions::settle_background().await;
+        still_blocked(&s, &id, task).await;
+
+        merged(&s, MERGED).await;
+        attention(&s, task, "cleanup_failed").await;
+        crate::extensions::settle_background().await;
+        still_blocked(&s, &id, task).await;
+        // GitHub delivers the merge again: nothing changes.
+        merged(&s, MERGED).await;
+        crate::extensions::settle_background().await;
+        still_blocked(&s, &id, task).await;
+
+        destroy_fails.store(false, Ordering::SeqCst);
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        lifecycle_done(&app, &body["data"], "tasks.complete").await;
+        completed(&s, task).await;
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, &id).await;
+        assert_eq!(super::provisions().await, 1, "the dependant started once");
+        assert_ne!(
+            show(&s, &id).await["start_waiting"]["code"],
+            "tasks.blocked"
+        );
+
+        // A late duplicate of the merge, and a Gateway start, start nothing more.
+        merged(&s, MERGED).await;
+        crate::extensions::reconcile_runtime("tasks").await;
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, &id).await;
+        assert_eq!(super::provisions().await, 1);
+    })
+    .await;
+}
+
+/// A merge held while the blocker is still at work releases nothing; `task:complete` ends the blocker and starts the
+/// dependant once.
+#[laravel::test(app = app)]
+async fn a_held_merge_keeps_dependants_waiting_until_the_blocker_completes(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, _) = published(project, "running", APPROVED).await;
+    let id = dependant(&s, task).await;
+    merged(&s, MERGED).await;
+    attention(&s, task, "pull_request_merged").await;
+    crate::extensions::settle_background().await;
+    still_blocked(&s, &id, task).await;
+
+    let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    lifecycle_done(&app, &body["data"], "tasks.complete").await;
+    completed(&s, task).await;
+    crate::extensions::settle_background().await;
+    crate::api::tests::task_settled(&app, &id).await;
+    assert_eq!(super::provisions().await, 1);
+}
