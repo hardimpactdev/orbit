@@ -30,6 +30,12 @@ pub const LIFETIME_SECS: i64 = 60;
 /// How far past `exp` a token is still accepted, in seconds, to absorb clock skew between the Hub and the guest.
 pub const CLOCK_SKEW_SECS: i64 = 5;
 
+/// How long a Mac host refuses a peer's new Remote Control connections to an Instance after
+/// `remote_control.drop_peer`, in seconds: a token minted just before the revoke lives [`LIFETIME_SECS`], the verifier
+/// accepts it [`CLOCK_SKEW_SECS`] longer, and 5 s of margin covers the Hub's and the host's clocks.
+pub const DROP_REFUSAL_SECS: i64 = LIFETIME_SECS + CLOCK_SKEW_SECS + 5;
+const _: () = assert!(DROP_REFUSAL_SECS == 70);
+
 /// What a token lets its viewer do. A grant to the Instance's node means full control: watch, input and clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
