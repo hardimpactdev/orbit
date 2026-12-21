@@ -5145,7 +5145,7 @@
         "tags": [
           "Annotations"
         ],
-        "description": "Accepts one capture for an owner thread and numbers it in its destination Project. An Instance caller files in its own Project and Instance. The required `target` records capture context only. For other callers the Gateway resolves `target` with the `annotation:resolve-target` rules and access checks, in the same transaction that allocates the Project's next number, inserts the annotation and stores the request key. A refused or failed intake writes nothing and uses no number. Needs the direct access edge to the owner environment and, when it differs, the capture's environment. Intake is idempotent on two levels: an optional `Idempotency-Key` (scoped to the calling Node and, for Instance callers, the Instance) replays the same request and refuses another request; the capture's own `(environment_id, capture_id)` replays the same capture under any key, refuses other content under the same ID, and is never accepted again after removal. A replay reads the annotation as it is now, through the owner thread's visibility: a capture another thread holds now answers `annotation.capture_moved` and names nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding. HTTP only, never an MCP tool. Activity keeps no input.",
+        "description": "Accepts one capture for an owner thread and numbers it in its destination Project. The Hub queues delivery to the owner thread for Instance callers or when `notify_owner` is true, waiting for any expected screenshot to be uploaded or reported missing. An Instance caller files in its own Project and Instance. The required `target` records capture context only. For other callers the Gateway resolves `target` with the `annotation:resolve-target` rules and access checks, in the same transaction that allocates the Project's next number, inserts the annotation and stores the request key. A refused or failed intake writes nothing and uses no number. Needs the direct access edge to the owner environment and, when it differs, the capture's environment. Intake is idempotent on two levels: an optional `Idempotency-Key` (scoped to the calling Node and, for Instance callers, the Instance) replays the same request and refuses another request; the capture's own `(environment_id, capture_id)` replays the same capture under any key, refuses other content under the same ID, and is never accepted again after removal. A replay reads the annotation as it is now, through the owner thread's visibility: a capture another thread holds now answers `annotation.capture_moved` and names nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding. HTTP only, never an MCP tool. Activity keeps no input.",
         "parameters": [
           {
             "$ref": "#/components/parameters/OrbitInstance"
@@ -5405,11 +5405,11 @@
       },
       "patch": {
         "operationId": "annotation-update",
-        "summary": "Edit an annotation's comment",
+        "summary": "Edit an annotation's comment or report a missing screenshot",
         "tags": [
           "Annotations"
         ],
-        "description": "Replaces the owner thread's annotation comment with `comment`, trimmed, only while the annotation is still at `expected_revision` and not `done`. Its capture, status, claim, number and summary are kept, and its revision grows. A committed edit advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
+        "description": "Send `comment`, `screenshot`, or both. A comment edit requires a matching `expected_revision` and an annotation that is not `done`. It trims the comment and increments the revision. A screenshot report alone is allowed even when the annotation is `done` and leaves the revision unchanged. A change advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
           {
             "$ref": "#/components/parameters/OrbitInstance"
@@ -5435,10 +5435,25 @@
                 "additionalProperties": false,
                 "required": [
                   "environment_id",
-                  "thread_id",
-                  "expected_revision",
-                  "comment"
+                  "thread_id"
                 ],
+                "anyOf": [
+                  {
+                    "required": [
+                      "comment"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "screenshot"
+                    ]
+                  }
+                ],
+                "dependentRequired": {
+                  "comment": [
+                    "expected_revision"
+                  ]
+                },
                 "properties": {
                   "environment_id": {
                     "type": "string",
@@ -5455,7 +5470,12 @@
                   "expected_revision": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "The revision the caller last read."
+                    "description": "Required with a comment. If supplied, it must match the current revision."
+                  },
+                  "screenshot": {
+                    "type": "string",
+                    "const": "missing",
+                    "description": "Report that an expected screenshot could not be uploaded. Only `expected` changes to `missing`. Repeated or late reports leave the screenshot state unchanged."
                   },
                   "comment": {
                     "type": "string",
@@ -5470,7 +5490,7 @@
         },
         "responses": {
           "200": {
-            "description": "The annotation with its new comment and revision.",
+            "description": "The annotation after the update.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5508,7 +5528,7 @@
             }
           },
           "409": {
-            "description": "Conflict: the annotation changed since `expected_revision` (`annotation.revision_conflict`), or it is `done` and keeps its comment (`annotation.done`); both carry `details.current_revision` and `details.annotation`, the annotation as the owner sees it now. Or its task or subtask is archived (`annotations.task_archived`).",
+            "description": "Conflict: the annotation changed since `expected_revision` (`annotation.revision_conflict`), or the caller tried to edit the comment of a `done` annotation (`annotation.done`); both carry `details.current_revision` and `details.annotation`, the annotation as the owner sees it now. Or its task or subtask is archived (`annotations.task_archived`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -40730,6 +40750,20 @@
           "target": {
             "$ref": "#/components/schemas/AnnotationTargetRequest"
           },
+          "notify_owner": {
+            "type": "boolean",
+            "default": false,
+            "description": "Request delivery to the owner thread. Instance callers get delivery automatically."
+          },
+          "screenshot": {
+            "type": "string",
+            "enum": [
+              "expected",
+              "none"
+            ],
+            "default": "none",
+            "description": "Set to `expected` if a screenshot upload will follow."
+          },
           "task_id": {
             "type": [
               "integer",
@@ -40792,6 +40826,7 @@
           "owner",
           "binding",
           "claim",
+          "screenshot_state",
           "screenshot",
           "completed_at",
           "created_at",
@@ -40930,6 +40965,15 @@
                 "format": "date-time"
               }
             }
+          },
+          "screenshot_state": {
+            "type": "string",
+            "enum": [
+              "none",
+              "expected",
+              "stored",
+              "missing"
+            ]
           },
           "screenshot": {
             "description": "The annotation's screenshot's metadata, `null` without one. Never its bytes: `annotation:screenshot:download` serves them.",
