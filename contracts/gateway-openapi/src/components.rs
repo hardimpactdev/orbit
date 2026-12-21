@@ -76,6 +76,28 @@ pub(crate) fn hub_task_state() -> Value {
     schema
 }
 
+/// `delivery_revisions` on the task GET: a list of the inlined
+/// [`orbit_gateway_operations::task::TaskDeliveryRevision`] schema, like [`hub_task_state`].
+pub(crate) fn delivery_revisions() -> Value {
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.contract = Contract::Serialize;
+    settings.meta_schema = None;
+    settings.inline_subschemas = true;
+    let revision = settings
+        .into_generator()
+        .into_root_schema_for::<orbit_gateway_operations::task::TaskDeliveryRevision>()
+        .to_value();
+    let mut schema = serde_json::json!({
+        "type": "array",
+        "description": "Only on `task:show` (`GET /api/v1/tasks/{task}`) and its MCP tool for a top-level task, never on \
+            a subtask, `task:list` rows or a broadcast. Each published revision of the task, oldest first, with its \
+            delivery stages; empty before the first publication. Read from the Gateway's records only.",
+        "items": revision,
+    });
+    normalize(&mut schema);
+    schema
+}
+
 /// Applies the conventions to `schema` and every schema inside it.
 fn normalize(schema: &mut Value) {
     let Some(object) = schema.as_object_mut() else {

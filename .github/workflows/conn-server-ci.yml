@@ -192,7 +192,13 @@ jobs:
       # musl-gcc compiles the bundled SQLite.
       - name: Install musl tools
         if: runner.environment == 'github-hosted'
-        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+        # Drop the hosted image's third-party Microsoft repo first: when packages.microsoft.com
+        # answers 403, apt-get update fails even though musl-tools comes from Ubuntu's mirrors
+        # in the DEB822 ubuntu.sources file.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 musl-tools
 
       - name: Rust cache
         if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}

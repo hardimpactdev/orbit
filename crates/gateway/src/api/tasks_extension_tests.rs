@@ -162,6 +162,15 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
         shown.as_object_mut().unwrap().remove("evidence").unwrap(),
         json!({"checks": [], "deliveries": [], "reviews": [], "findings": [], "conversations": [], "usage": null})
     );
+    // A task that never published has no published revisions; the show-only list is still there.
+    assert_eq!(
+        shown
+            .as_object_mut()
+            .unwrap()
+            .remove("delivery_revisions")
+            .unwrap(),
+        json!([])
+    );
     assert_eq!(
         shown.as_object_mut().unwrap().remove("hub").unwrap(),
         json!({
@@ -935,9 +944,10 @@ async fn assert_recovery(s: &TestState, task: &Value) {
     let (status, http) = call(s, Method::GET, T, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed, http);
-    // A list row is the read without its show-only `evidence`.
+    // A list row is the read without its show-only `evidence` and `delivery_revisions`.
     let mut row = shown["data"].clone();
     row.as_object_mut().unwrap().remove("evidence");
+    row.as_object_mut().unwrap().remove("delivery_revisions");
     assert!(listed["data"].as_array().unwrap().contains(&row));
     assert_eq!(shown["data"]["hub"]["station"], "unknown");
     assert_eq!(
@@ -1029,6 +1039,10 @@ async fn the_mcp_tools_answer_the_api_json(app: Application) {
     let (listed, _) = tool(&s, "task-list", json!({"project_id": project})).await;
     let mut row = shown["data"].clone();
     assert!(row.as_object_mut().unwrap().remove("evidence").is_some());
+    assert_eq!(
+        row.as_object_mut().unwrap().remove("delivery_revisions"),
+        Some(json!([]))
+    );
     assert_eq!(listed["data"][0], row);
     assert_eq!(listed["meta"]["next_cursor"], Value::Null);
     let (filtered, error) = tool(&s, "task-list", json!({"needs_attention": true})).await;
@@ -6723,4 +6737,85 @@ async fn tasks_annotator_batches_create_hold_and_replay_over_http_only(app: Appl
         !names.iter().any(|name| name.contains("annotator")),
         "{names:?}"
     );
+}
+
+/// `delivery_revisions` is on the top-level task read only, over HTTP and MCP: each published revision oldest first,
+/// with an earlier one superseded, and a merged pull request that never implies a deployment. A subtask read and the
+/// list rows omit it.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_show_delivery_revisions_on_a_top_level_read_only(app: Application) {
+    let (s, project) = ready(&app).await;
+    let (status, body) = create(
+        &s,
+        json!({"project_id": project, "title": "Group", "brief": "Draft."}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["data"]["id"].clone();
+    let (status, sub) = create(&s, json!({"parent_id": id, "title": "Sub", "brief": "x"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{sub}");
+    let task = id.as_i64().unwrap();
+    for (commit, at) in [
+        ("A".repeat(40), "2026-12-20 10:00:00+00:00"),
+        ("b".repeat(40), "2026-12-20 11:00:00+00:00"),
+    ] {
+        db::sql(
+            "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+             VALUES (?1, ?2, 7, 'https://github.com/acme/shop/pull/7', ?3)",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(commit)
+        .bind(at)
+        .statement()
+        .await
+        .unwrap();
+    }
+    db::sql(
+        "UPDATE tasks SET merged_at = '2026-12-20 12:00:00+00:00', merge_commit_sha = ?2 WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind("c".repeat(40))
+    .statement()
+    .await
+    .unwrap();
+
+    let shown = show(&s, &id).await;
+    let revisions = shown["delivery_revisions"].as_array().unwrap();
+    assert_eq!(revisions.len(), 2, "{shown}");
+    let state = |revision: &Value, stage: &str| revision["stages"][stage]["state"].clone();
+    let (first, second) = (&revisions[0], &revisions[1]);
+    assert_eq!(
+        (&first["revision"], &first["commit"], &first["current"]),
+        (&json!(1), &json!("a".repeat(40)), &json!(false))
+    );
+    assert_eq!(first["published_at"], "2026-12-20T10:00:00+00:00");
+    for stage in ["pr", "queue", "merge"] {
+        assert_eq!(state(first, stage), "superseded", "{stage}");
+    }
+    for stage in ["review", "checks", "preview", "deployment", "verification"] {
+        assert_eq!(state(first, stage), "not_applicable", "{stage}");
+    }
+    assert_eq!(
+        (&second["revision"], &second["current"]),
+        (&json!(2), &json!(true))
+    );
+    assert_eq!(state(second, "merge"), "passed");
+    assert_eq!(second["stages"]["merge"]["detail"], json!("c".repeat(40)));
+    assert_eq!(state(second, "pr"), "passed");
+    assert_eq!(state(second, "preview"), "not_applicable");
+    assert_eq!(state(second, "deployment"), "pending");
+    assert_eq!(state(second, "verification"), "pending");
+
+    let (tool_shown, error) = tool(&s, "task-show", json!({"task": id})).await;
+    assert!(!error, "{tool_shown}");
+    assert_eq!(tool_shown["data"], shown);
+    let (status, listed) = call(&s, Method::GET, T, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    for row in listed["data"].as_array().unwrap() {
+        assert!(row.get("delivery_revisions").is_none(), "{row}");
+    }
+    let subtask = show(&s, &sub["data"]["id"]).await;
+    assert!(subtask.get("delivery_revisions").is_none(), "{subtask}");
 }
