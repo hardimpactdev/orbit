@@ -110,10 +110,28 @@ pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, Start
         .with_services({
             let dispatch = dispatch.clone();
             move |services| {
+                #[cfg(not(test))]
                 services.singleton(move |_| {
                     let dispatch = dispatch.clone();
                     async move { Ok(dispatch) }
                 });
+                #[cfg(test)]
+                {
+                    // The router owns the service container. A singleton dispatch would keep
+                    // the router and its SQLite handles alive after the test directory is gone.
+                    thread_local! {
+                        static ROUTERS: std::cell::RefCell<Vec<Arc<mcp::Dispatch>>> = const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let owner = Arc::new(dispatch);
+                    let weak = Arc::downgrade(&owner);
+                    ROUTERS.with_borrow_mut(|routers| routers.push(owner));
+                    services.bind_as(move |_| {
+                        let dispatch = weak.upgrade();
+                        async move {
+                            dispatch.ok_or_else(|| laravel::Error::msg("MCP test thread exited"))
+                        }
+                    });
+                }
             }
         })
         .try_create()?;
@@ -543,8 +561,7 @@ fn private_test_dir() -> tempfile::TempDir {
 /// Each test owns a writable copy. Restarts reopen that same file until the directory drops.
 #[cfg(test)]
 pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
-    // MCP dispatch can retain the application through its router. The test thread removes
-    // any directories still held by such applications when the test ends.
+    // The test thread removes any directories still held by applications when the test ends.
     thread_local! {
         static ROOT: tempfile::TempDir = private_test_dir();
     }
@@ -756,6 +773,21 @@ mod tests {
     use laravel_database::db::migrations::MigrationsInternals as _;
 
     use super::*;
+
+    #[test]
+    fn mcp_test_thread_releases_the_application() {
+        let marker = Arc::new(());
+        let service = Arc::clone(&marker);
+        std::thread::spawn(move || {
+            let app = testing_mcp_from(testing_builder(|_| {}).with_services(move |services| {
+                services.instance(service);
+            }));
+            laravel::testing::__run(app.resolve::<mcp::Dispatch>());
+        })
+        .join()
+        .unwrap();
+        assert_eq!(Arc::strong_count(&marker), 1);
+    }
 
     /// The Gateway connects Tasks' publication hook to the Actions observer: a committed publication asks for exactly
     /// its repository and head, also while the first full scan is still under way (`state=current` with no complete
