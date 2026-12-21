@@ -454,6 +454,7 @@ mod tests {
                 port: NonZeroU16::new(8444).unwrap(),
             }],
             lan_dns: vec!["192.168.6.10".parse().unwrap()],
+            cluster_lan_allows: Vec::new(),
         };
         let op_rules = [
             FirewallRule {

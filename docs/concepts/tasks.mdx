@@ -137,7 +137,7 @@ A request with the same `request_id`, task and `instance_id` returns the Operati
 <div className="flow-at" data-chart="task/wake"></div>
 
 <Note>
-Parts of this lifecycle are being built: cancelling a task when its pull request closes without merging, closing the pull request on `task:cancel`, and removing the unused `failed` status. Tasks reacts to red CI, trusted feedback and merge conflicts on its pull requests whether or not the [Factory](/concepts/factory) extension is on, and none of these rounds needs `auto_merge`. Only joining GitHub's merge queue needs Factory's `auto_merge` setting.
+Removing the unused `failed` status is being built. Tasks reacts to red CI, trusted feedback and merge conflicts on its pull requests whether or not the [Factory](/concepts/factory) extension is on, and none of these rounds needs `auto_merge`. Only joining GitHub's merge queue needs Factory's `auto_merge` setting.
 </Note>
 
 ## Trust boundary and zero-credential containers
@@ -210,7 +210,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn 
 | [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle interactive task to check, review, and publication (`tasks.finish`). |
 | [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
-| [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task back for a correction round before publication, or a fixup round on its open pull request (`tasks.request_changes`). |
+| [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task back for a fixup round on its open pull request, bound to its head (`tasks.request_changes`). |
 | [`task:resolve-conflicts`](/api/task/resolve-conflicts) | `task-resolve-conflicts` | Ask the task's implementer to resolve a conflict GitHub confirmed on its published pull request, or retry that fix's publication (`tasks.resolve_conflicts`). |
 | [`task:wake`](/api/task/wake) | `task-wake` | Wake a task's sleeping task instance without moving the task on (`tasks.wake`). |
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |

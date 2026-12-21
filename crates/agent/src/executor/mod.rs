@@ -249,6 +249,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::FIREWALL_ALLOW => firewall::allow(ctx, &req.params),
         action::FIREWALL_DENY => firewall::deny(ctx, &req.params),
         action::FIREWALL_REMOVE => firewall::remove(ctx, &req.params),
+        action::FIREWALL_CLUSTER_LAN => firewall::cluster_lan(ctx, &req.params),
         action::TOOL_INSTALL => tools::run(ctx, &req.params, orbit_agent_tools::install_action),
         action::TOOL_UPDATE => tools::run(ctx, &req.params, orbit_agent_tools::update_action),
         action::TOOL_REMOVE => tools::run(ctx, &req.params, orbit_agent_tools::remove_action),

@@ -5,6 +5,7 @@
 //! public key (this replaces Orbit's `node:agent:rekey`); the Gateway then sends the hub the new key. The tunnel is the
 //! kernel's WireGuard interface, changed in place over netlink, so neither a converge nor an agent restart drops it.
 
+use std::collections::BTreeSet;
 use std::fs;
 
 use orbit_proto::state::WireGuardPeerState;
@@ -28,11 +29,29 @@ pub struct Hub {
     pub allowed_ips: Cidr,
 }
 
+/// Another Cluster member reachable directly over the LAN inside WireGuard.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LanPeer {
+    /// The peer Node's name.
+    pub name: String,
+    pub public_key: String,
+    /// `<lan_ip>:<listen_port>` the node reaches this peer at on the LAN.
+    pub endpoint: String,
+    /// `<wireguard_ip>/32` routed directly to this peer when active.
+    pub allowed_ips: Cidr,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Input {
     /// The node's WireGuard address with the subnet's prefix, such as `10.6.0.5/24`.
     pub address: Cidr,
+    /// Fixed UDP listen port for Cluster members with a `lan_ip`, so LAN peers can address them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
     pub hub: Hub,
+    /// Same-Cluster peers where both nodes have a `lan_ip`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_peers: Vec<LanPeer>,
     /// The split DNS policy, or `null` for a node that keeps its own resolver.
     pub dns: Option<Policy>,
 }
@@ -40,6 +59,9 @@ pub struct Input {
 impl Input {
     pub fn validate(&self) -> Result<(), String> {
         let invalid = |what: &str| Err(format!("wireguard.input_invalid: {what}"));
+        if self.listen_port == Some(0) {
+            return invalid("listen_port");
+        }
         if !is_key(&self.hub.public_key) || keys::decode_public(&self.hub.public_key).is_none() {
             return invalid("hub.public_key");
         }
@@ -48,6 +70,28 @@ impl Input {
         }
         if !self.hub.allowed_ips.contains(self.address.ip) {
             return invalid("address is outside hub.allowed_ips");
+        }
+        let mut seen_keys = BTreeSet::new();
+        for peer in &self.lan_peers {
+            if !super::net::valid_name(&peer.name) {
+                return invalid("lan_peers.name");
+            }
+            if !is_key(&peer.public_key)
+                || keys::decode_public(&peer.public_key).is_none()
+                || peer.public_key == self.hub.public_key
+                || !seen_keys.insert(peer.public_key.as_str())
+            {
+                return invalid("lan_peers.public_key");
+            }
+            if !valid_endpoint(&peer.endpoint) {
+                return invalid("lan_peers.endpoint");
+            }
+            if peer.allowed_ips.prefix != 32
+                || !self.hub.allowed_ips.contains(peer.allowed_ips.ip)
+                || peer.allowed_ips.ip == self.address.ip
+            {
+                return invalid("lan_peers.allowed_ips");
+            }
         }
         if let Some(dns) = &self.dns {
             dns.validate()?;

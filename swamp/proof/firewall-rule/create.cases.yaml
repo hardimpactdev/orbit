@@ -540,3 +540,108 @@ cases:
                 status: 202
                 operation:
                   - {path: status, equals: succeeded}
+
+  - id: coexist-cluster-lan-allows
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 600
+    covers: [allow, coexist, cluster-lan, nftables]
+    summary: >-
+      A Cluster member with a lan_ip receives inbound UDP WireGuard allow rules from other Cluster members
+      and inbound TCP Caddy allow rules from the Cluster Router, rendered in coexist mode alongside enforce mode.
+    setup:
+      - clone_vpn_enroll: {}
+      - api:
+          method: PATCH
+          path: vpn
+          body:
+            address: "${app-dev.ip}/24"
+            listen_port: 51820
+            endpoint: null
+            domain: "${gateway.domain_suffix}"
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev
+          body: {lan_ip: "192.168.61.10"}
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: "192.168.61.11"}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-fw-coexist-lan}
+          save: {data.id: cluster}
+          expect: {status: 201, request: none}
+      - api:
+          method: PUT
+          path: "clusters/${cluster}/nodes/app-dev"
+          expect: {status: 200, request: none}
+      - api:
+          method: PUT
+          path: "clusters/${cluster}/nodes/app-prod"
+          expect: {status: 200, request: none}
+      - api:
+          method: PUT
+          path: "clusters/${cluster}/router/app-dev"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: POST
+          path: vpn/converge
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - node_sh:
+          on: app-prod
+          cmd: /opt/orbit-agent/current/bin/orbit-agent firewall render --mode coexist
+          contains:
+            - "mode: coexist"
+            - "192.168.61.10 -> 51820/udp"
+            - "192.168.61.10 -> 80/tcp"
+            - "192.168.61.10 -> 443/tcp"
+            - "floor:cluster-lan"
+    expect:
+      - api:
+          method: DELETE
+          path: "clusters/${cluster}/router"
+          body: {force: true}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: DELETE
+          path: "clusters/${cluster}/nodes/app-prod"
+          body: {force: true}
+          expect: {status: 200, request: none}
+      - node_sh:
+          on: app-prod
+          cmd: /opt/orbit-agent/current/bin/orbit-agent firewall render --mode coexist
+          contains:
+            - "mode: coexist"
+          lacks:
+            - "cluster_lan_allows"
+            - "floor:cluster-lan"
+            - "192.168.61.10"
+      - api:
+          method: DELETE
+          path: "clusters/${cluster}/nodes/app-dev"
+          body: {force: true}
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: "clusters/${cluster}"
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: null}
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev
+          body: {lan_ip: null}
+          expect: {status: 200, request: none}
