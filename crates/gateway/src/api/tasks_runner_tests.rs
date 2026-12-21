@@ -500,6 +500,49 @@ async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(ap
 }
 
 #[laravel::test(app = mac_app)]
+async fn tasks_runner_web_lab_releases_a_blocked_start_after_a_policy_change(app: Application) {
+    let (s, project) = ready(&app).await;
+    branch_from_main().await;
+    node(&s, MAC, "macos", true).await;
+    let mac = runner(MAC, "base");
+    let (status, body) =
+        placement(&s, json!({"task_execution":"mac_runner","task_runner":mac})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let blocker = super::backlog_task(&s, project).await;
+    let (status, body) = create(
+        &s,
+        json!({
+            "project_id": project, "title": "Blocked", "status": "todo", "brief": super::READY,
+            "deliverables": command(), "runner": mac, "blocked_by": [blocker],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = &body["data"]["id"];
+    crate::extensions::settle_background().await;
+    task_settled(&app, id).await;
+    assert_eq!(show(&s, id).await["start_waiting"]["code"], "tasks.blocked");
+    assert!(reserved(id).await.is_some());
+    assert_eq!(
+        count("SELECT COUNT(*) FROM task_instances WHERE host IS NOT NULL").await,
+        0
+    );
+
+    let (status, body) = placement(&s, json!({"task_execution":"web_lab"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = update(&s, id, json!({"blocked_by": []})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    crate::extensions::settle_background().await;
+    task_settled(&app, id).await;
+    assert_eq!(show(&s, id).await["attention"]["reason"], "start_failed");
+    assert!(creates(&s).is_empty());
+    assert_eq!(reserved(id).await, None);
+    let (status, body) = update(&s, id, json!({"runner": null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["runner"], Value::Null);
+}
+
+#[laravel::test(app = mac_app)]
 async fn tasks_runner_web_lab_releases_obsolete_mac_queue_reservations(app: Application) {
     let s = super::state(&app).await;
     let (default, project) = super::waiting_fixture(&s, "shop", 81200).await;

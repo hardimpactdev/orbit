@@ -1197,23 +1197,18 @@ async fn provision(
                 },
             )
         };
-        // A queued start may have just taken a slot on a host the Project no longer selects.
-        // Only this attempt owns the reservation, and only an unused name can change placement.
+        // A terminal refusal invalidates even a dependency wait that never chose a host.
+        // A valid new target only needs to give back a Mac placement it no longer uses.
+        let obsolete = match &target {
+            Err(error) => error.status < 500,
+            Ok(target) => binding
+                .host
+                .as_deref()
+                .is_some_and(|node| target.runner().is_none_or(|runner| runner.node != node)),
+        };
         let mut freed = None;
-        if binding.instance_id.is_none()
-            && let Some(node) = binding.host.as_deref()
-            && target
-                .as_ref()
-                .ok()
-                .and_then(Target::runner)
-                .map(|r| r.node.as_str())
-                != Some(node)
-        {
-            if let Err(error) = &target
-                && error.status >= 500
-            {
-                return Err(error.clone());
-            }
+        if binding.instance_id.is_none() && obsolete {
+            // Under the attempt fence, only an unused name can be released or moved.
             if host
                 .instance_named(task.project_id, &binding.name)
                 .await?
