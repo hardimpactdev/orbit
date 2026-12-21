@@ -22,9 +22,19 @@
 //!   cannot run at document start (CEF exposes no world creation), so it is not injected and
 //!   receives no token.
 //!
+//! - **No native windows.** Every page's JavaScript dialogs (`alert`, `confirm`, `prompt`,
+//!   `beforeunload`), file pickers and downloads are intercepted from the page's creation: they
+//!   become [`BackendEvent::DialogOpened`] and [`BackendEvent::PickerOpened`] (a download is a
+//!   [`conn_web_proto::PickerMode::Save`] picker), and CEF's callback waits in the view until
+//!   [`PageBackend::answer_dialog`] or [`PageBackend::answer_picker`] answers it, once. A download
+//!   continues to the chosen path with no Save panel; a cancelled one is released unexecuted and
+//!   writes nothing. The process watches AppKit for windows from start to exit
+//!   (`conn_web::native_windows`).
+//!
 //! With test hooks on (`--test-hooks`), a private `ConnHost` CDP domain pauses and resumes
 //! script dispatch after the registry accepted a request, so the live suite can land a
-//! navigation in between, and reports the backend's per-page state.
+//! navigation in between, reports the backend's per-page state, and reports the native windows
+//! the process created or showed (`ConnHost.nativeWindows`).
 
 use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
 use conn_web::host_page::{
@@ -395,6 +405,8 @@ impl CefBackend {
                 "the pinned CEF runtime is not installed".into(),
             ));
         }
+        // Before Chromium starts, and for the life of the process: no AppKit window, ever.
+        conn_web::native_windows::install_observer();
         create_private_dir(&options.profile_dir)?;
         // CEF compares cache paths textually: resolve symlinks such as `/tmp`.
         let profile_dir = std::fs::canonicalize(&options.profile_dir)
@@ -525,6 +537,19 @@ impl CefBackend {
                 }
                 CdpOutcome::Ok {
                     result: json!({ "dispatched": count }),
+                }
+            }
+            "ConnHost.nativeWindows" => {
+                let seen = conn_web::native_windows::counts();
+                CdpOutcome::Ok {
+                    result: json!({
+                        "created": seen.created,
+                        "ordered": seen.ordered,
+                        "modal": seen.modal,
+                        "sheets": seen.sheets,
+                        "notified": seen.notified,
+                        "total": seen.total(),
+                    }),
                 }
             }
             "ConnHost.state" => match self.pages.get(&page) {
@@ -685,6 +710,35 @@ impl CefBackend {
                     page,
                     level: console_level(level),
                     message,
+                });
+            }
+            HostSignal::Dialog { id, kind } => {
+                self.events.push(BackendEvent::DialogOpened {
+                    page,
+                    dialog: DialogId(id),
+                    kind,
+                });
+            }
+            HostSignal::DialogsReset { ids } => {
+                for id in ids {
+                    self.events.push(BackendEvent::DialogDismissed {
+                        page,
+                        dialog: DialogId(id),
+                    });
+                }
+            }
+            HostSignal::Picker {
+                id,
+                mode,
+                accept_types,
+                default_name,
+            } => {
+                self.events.push(BackendEvent::PickerOpened {
+                    page,
+                    picker: PickerId(id),
+                    mode,
+                    accept_types,
+                    default_name,
                 });
             }
         }
@@ -1006,7 +1060,8 @@ impl PageBackend for CefBackend {
         _inspect_at: Option<(f32, f32)>,
     ) -> Result<(), BackendError> {
         self.page(page)?;
-        // Offscreen DevTools comes with its own change (#787).
+        // Offscreen DevTools comes with its own change (CEF Host 2b-iv): pinned CEF refuses
+        // `show_dev_tools` for a windowless browser.
         Err(BackendError(
             "DevTools is not available in the host yet".into(),
         ))
@@ -1176,18 +1231,18 @@ impl PageBackend for CefBackend {
         }
     }
 
-    fn answer_dialog(
-        &mut self,
-        _page: PageId,
-        _dialog: DialogId,
-        _accept: bool,
-        _text: Option<&str>,
-    ) {
-        // This backend opens no dialogs yet (#787).
+    fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, text: Option<&str>) {
+        // The view answers each held dialog once and ignores one CEF already dismissed.
+        if let Some(p) = self.pages.get(&page) {
+            p.view.answer_host_dialog(dialog.0, accept, text);
+        }
     }
 
-    fn answer_picker(&mut self, _page: PageId, _picker: PickerId, _paths: &[String]) {
-        // This backend opens no pickers yet (#787).
+    fn answer_picker(&mut self, page: PageId, picker: PickerId, paths: &[String]) {
+        // A download continues to `paths[0]` with no Save panel, or is released unexecuted.
+        if let Some(p) = self.pages.get(&page) {
+            p.view.answer_host_picker(picker.0, paths);
+        }
     }
 
     fn has_new_frame(&mut self, page: PageId) -> bool {

@@ -164,6 +164,36 @@ pub enum HostSignal {
         /// Its text.
         message: String,
     },
+    /// The page opened a JavaScript dialog (`alert`, `confirm`, `prompt` or `beforeunload`).
+    /// No native dialog is shown: the view holds CEF's callback under `id` until
+    /// [`crate::BrowserView::answer_host_dialog`] answers it, or CEF dismisses it
+    /// ([`HostSignal::DialogsReset`]).
+    Dialog {
+        /// The view's id for the dialog, unique within the process.
+        id: u64,
+        /// What kind of dialog.
+        kind: conn_web_proto::DialogKind,
+    },
+    /// CEF dismissed the page's open dialogs itself (a navigation or a closing page): their
+    /// callbacks are released and answering them does nothing.
+    DialogsReset {
+        /// The dismissed dialogs.
+        ids: Vec<u64>,
+    },
+    /// The page opened a file picker (`<input type="file">`, a File System Access picker), or a
+    /// download asks where to save (mode [`conn_web_proto::PickerMode::Save`]). No native panel is
+    /// shown: the view holds CEF's callback under `id` until
+    /// [`crate::BrowserView::answer_host_picker`] answers it.
+    Picker {
+        /// The view's id for the picker, unique within the process.
+        id: u64,
+        /// What may be picked.
+        mode: conn_web_proto::PickerMode,
+        /// Accepted MIME types or extensions.
+        accept_types: Vec<String>,
+        /// The suggested name, for a save picker.
+        default_name: Option<String>,
+    },
 }
 
 /// Where a host page's [`HostSignal`]s go.

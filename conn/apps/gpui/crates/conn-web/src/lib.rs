@@ -21,6 +21,7 @@ mod load_error;
 #[cfg(target_os = "macos")]
 mod mac;
 mod menu;
+pub mod native_windows;
 #[cfg(any(target_os = "macos", test))]
 mod official;
 mod popup;
@@ -973,6 +974,37 @@ impl BrowserView {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = message;
+            false
+        }
+    }
+
+    /// Answers a host page's dialog ([`host_page::HostSignal::Dialog`]) exactly once. Returns
+    /// `false`, doing nothing, when `id` is unknown, already answered, or dismissed by CEF
+    /// ([`host_page::HostSignal::DialogsReset`]).
+    pub fn answer_host_dialog(&self, id: u64, accept: bool, text: Option<&str>) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.answer_host_dialog(id, accept, text)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (id, accept, text);
+            false
+        }
+    }
+
+    /// Answers a host page's picker or download ([`host_page::HostSignal::Picker`]) exactly
+    /// once; empty `paths` cancels it. A download continues to `paths[0]` with no Save panel; a
+    /// cancelled one is dropped without writing anything. Returns `false`, doing nothing, when
+    /// `id` is unknown or already answered.
+    pub fn answer_host_picker(&self, id: u64, paths: &[String]) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.answer_host_picker(id, paths)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (id, paths);
             false
         }
     }

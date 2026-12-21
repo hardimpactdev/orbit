@@ -1,7 +1,8 @@
 //! One bounded `conn-cef-host --backend cef --test-hooks` session in disposable socket and
 //! profile directories, a local HTTP server on two sites (`127.0.0.1` and `localhost`, so a
-//! navigation between them swaps renderer processes), and five scenarios run in order through
-//! one [`HostProxy`].
+//! navigation between them swaps renderer processes), and the scenarios run in order through
+//! one [`HostProxy`]. The host watches AppKit for its whole life; the last scenario proves it never
+//! created or showed a native window, through every dialog, picker and download before it.
 
 #![expect(
     clippy::expect_used,
@@ -12,8 +13,10 @@
 use conn_web::ipc::PeerRequirement;
 use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
 use conn_web_proto::{
-    ClientToHost, DocumentId, ExecuteJs, Hello, HostToClient, JsOutcome, OpaqueBlob, PageId,
-    PagePolicy, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate, ScriptWorld,
+    ClientToHost, DialogKind, DialogRequest, DocumentId, ExecuteJs, Hello, HostToClient,
+    InputEvent, JsOutcome, Modifiers, MouseButton, OpaqueBlob, PageId, PagePolicy, PickerMode,
+    PickerRequest, PointerPhase, ProfileSelector, RejectReason, RequestId, Role,
+    ScriptTokenTemplate, ScriptWorld,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -35,6 +38,8 @@ const JS_TIMEOUT_MS: u32 = 10_000;
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 400;
 const TOKEN_PLACEHOLDER: &str = "__CONN_TOKEN__";
+/// What `/download` serves.
+const DOWNLOAD_BODY: &str = "conn-live-download-body";
 
 type Scenario = fn(&mut Session);
 
@@ -62,6 +67,23 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     (
         "a_crashed_or_hung_renderer_fails_closed",
         a_crashed_or_hung_renderer_fails_closed,
+    ),
+    (
+        "js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled",
+        js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled,
+    ),
+    (
+        "file_pickers_route_to_the_controller",
+        file_pickers_route_to_the_controller,
+    ),
+    (
+        "downloads_save_where_the_controller_says_or_nowhere",
+        downloads_save_where_the_controller_says_or_nowhere,
+    ),
+    // Last: it covers every scenario before it.
+    (
+        "no_native_window_was_created_or_shown",
+        no_native_window_was_created_or_shown,
     ),
 ];
 
@@ -147,7 +169,7 @@ struct Session {
     /// `http://localhost:<port>`: another site, so another renderer process.
     site_b: String,
     next_request: u64,
-    _root: tempfile::TempDir,
+    root_dir: tempfile::TempDir,
 }
 
 impl Session {
@@ -203,8 +225,13 @@ impl Session {
             site_a: format!("http://127.0.0.1:{port}"),
             site_b: format!("http://localhost:{port}"),
             next_request: 1 << 40,
-            _root: root,
+            root_dir: root,
         }
+    }
+
+    /// The session's disposable root: sockets, profile and test files.
+    fn root(&self) -> PathBuf {
+        self.root_dir.path().to_path_buf()
     }
 
     fn request_id(&mut self) -> RequestId {
@@ -243,6 +270,33 @@ impl Session {
             }
             _ => None,
         })
+    }
+
+    /// Waits for `page`'s next dialog.
+    fn dialog(&self, page: PageId) -> DialogRequest {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Dialog(dialog) if dialog.page == page => Some(dialog.clone()),
+            _ => None,
+        })
+    }
+
+    /// Waits for `page`'s next picker.
+    fn picker(&self, page: PageId) -> PickerRequest {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Picker(picker) if picker.page == page => Some(picker.clone()),
+            _ => None,
+        })
+    }
+
+    /// Waits for a `StaleReply` refusal.
+    fn stale_reply(&self) {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Rejected {
+                reason: RejectReason::StaleReply,
+                ..
+            } => Some(()),
+            _ => None,
+        });
     }
 
     fn shutdown(mut self) -> bool {
@@ -356,6 +410,79 @@ fn wait_pixel(page: &mut PageHandle, want: impl Fn([u8; 4]) -> bool) -> (u64, [u
     panic!("no frame with the wanted centre pixel; last {last:?}");
 }
 
+/// Clicks the view at (`x`, `y`): a trusted user gesture.
+fn click(page: &mut PageHandle, x: f32, y: f32) {
+    let modifiers = Modifiers::default();
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    page.input(InputEvent::Pointer {
+        phase: PointerPhase::Move,
+        x,
+        y,
+        modifiers,
+    })
+    .expect("move");
+    for down in [true, false] {
+        page.input(InputEvent::Button {
+            button: MouseButton::Left,
+            down,
+            clicks: 1,
+            x,
+            y,
+            modifiers,
+        })
+        .expect("click");
+    }
+}
+
+/// Polls `source` until its value is `want`.
+fn wait_value(page: &PageHandle, document: DocumentId, origin: &str, source: &str, want: &Value) {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let got = value(page, document, origin, &main_world(), source);
+        if &got == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{source:?} stayed {got}, never {want}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A file under `dir` (at most `depth` levels down) whose name contains `name`.
+fn find_named(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().contains(name) {
+            return Some(path);
+        }
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir
+            && depth > 0
+            && let Some(found) = find_named(&path, name, depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// What the host's native window observer saw since the host started.
+fn native_windows(page: &PageHandle) -> Value {
+    hook(page, "ConnHost.nativeWindows")
+}
+
+fn assert_no_native_windows(page: &PageHandle, label: &str) {
+    let seen = native_windows(page);
+    assert_eq!(
+        seen["total"],
+        json!(0),
+        "{label}: the host created or showed native windows: {seen}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // The local web server
 // ---------------------------------------------------------------------------------------------
@@ -391,6 +518,28 @@ fn respond(mut stream: TcpStream) {
         .next()
         .unwrap_or("/")
         .to_owned();
+    let query = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|target| target.split_once('?'))
+        .map_or("", |(_, query)| query)
+        .to_owned();
+    if path == "/download" {
+        // An attachment named by the query (`name=<file>`).
+        let name = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("name="))
+            .unwrap_or("download.bin");
+        let body = DOWNLOAD_BODY;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return;
+    }
     let (status, body) = match path.as_str() {
         "/plain" => (
             "200 OK",
@@ -404,6 +553,26 @@ fn respond(mut stream: TcpStream) {
              window.__firstSaw = window.__connSetup ? window.__connSetup.token : null;\
              window.__order = (window.__order || []).concat([\"inline\"]);\
              </script></head><body>order</body></html>",
+        ),
+        "/dialogs" => (
+            "200 OK",
+            "<!doctype html><html><head><title>dialogs</title><script>\
+             window.__log = [];\
+             window.addEventListener('beforeunload', (e) => {\
+               if (window.__guard) { e.preventDefault(); e.returnValue = 'stay'; }\
+             });\
+             </script></head><body style=\"margin:0;height:100vh\">dialogs</body></html>",
+        ),
+        "/picker" => (
+            "200 OK",
+            "<!doctype html><html><head><title>picker</title></head><body style=\"margin:0\">\
+             <input id=\"f\" type=\"file\" accept=\".txt,image/png\" \
+             style=\"position:fixed;left:0;top:0;width:100vw;height:100vh;opacity:0.01\">\
+             <script>window.__events = [];\
+             f.addEventListener('change', () => __events.push('change:' + \
+               [...f.files].map((x) => x.name + '/' + x.size).join(',')));\
+             f.addEventListener('cancel', () => __events.push('cancel'));</script>\
+             </body></html>",
         ),
         _ => ("404 Not Found", "<!doctype html><title>missing</title>"),
     };
@@ -900,4 +1069,290 @@ fn a_crashed_or_hung_renderer_fails_closed(session: &mut Session) {
         "answered near its timeout"
     );
     page.evict().expect("evict");
+}
+
+/// (7) `alert`, `confirm`, `prompt` and `beforeunload` (keeping `is_reload`) reach the controller
+/// as `DialogRequest`s and its `DialogReply` resolves them in the page; each is answered once. A
+/// dialog whose controller disconnects is cancelled at once, and one CEF dismisses on navigation
+/// is forgotten: neither leaves the page hanging.
+fn js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/dialogs?round=1"));
+    let id = page.id();
+    let run = |page: &PageHandle, source: &str| {
+        value(page, document, &origin, &main_world(), source);
+    };
+
+    run(
+        &page,
+        "setTimeout(() => { alert('hello'); __log.push('alerted'); }, 0); 1",
+    );
+    let alert = session.dialog(id);
+    assert_eq!(
+        alert.kind,
+        DialogKind::Alert {
+            message: "hello".into()
+        },
+        "alert"
+    );
+    assert_eq!(
+        (alert.document, alert.origin.as_str()),
+        (document, origin.as_str()),
+        "the dialog names its document and origin"
+    );
+    page.reply_dialog(alert.id, true, None).expect("reply");
+
+    for accept in [false, true] {
+        run(
+            &page,
+            "setTimeout(() => { __log.push(confirm('sure?')); }, 0); 1",
+        );
+        let confirm = session.dialog(id);
+        assert_eq!(
+            confirm.kind,
+            DialogKind::Confirm {
+                message: "sure?".into()
+            },
+            "confirm"
+        );
+        page.reply_dialog(confirm.id, accept, None).expect("reply");
+    }
+
+    run(
+        &page,
+        "setTimeout(() => { __log.push(prompt('name?', 'anon')); }, 0); 1",
+    );
+    let prompt = session.dialog(id);
+    assert_eq!(
+        prompt.kind,
+        DialogKind::Prompt {
+            message: "name?".into(),
+            default_text: "anon".into()
+        },
+        "prompt keeps its default text"
+    );
+    page.reply_dialog(prompt.id, true, Some("conn".into()))
+        .expect("reply");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "__log",
+        &json!(["alerted", false, true, "conn"]),
+    );
+    page.reply_dialog(prompt.id, false, None).expect("reply");
+    session.stale_reply();
+
+    // `beforeunload` needs a user gesture first. A cancelled reload keeps the document.
+    click(&mut page, 20.0, 20.0);
+    run(&page, "window.__guard = true; 1");
+    page.send_with_epoch(|page, epoch| ClientToHost::History {
+        page,
+        epoch,
+        delta: 0,
+    })
+    .expect("reload");
+    let reload = session.dialog(id);
+    assert_eq!(
+        reload.kind,
+        DialogKind::BeforeUnload { is_reload: true },
+        "a reload keeps is_reload"
+    );
+    page.reply_dialog(reload.id, false, None).expect("stay");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "[window.__guard, __log.length]",
+        &json!([true, 4]),
+    );
+    let next = format!("{origin}/dialogs?round=2");
+    page.navigate(&next).expect("navigate");
+    let leave = session.dialog(id);
+    assert_eq!(
+        leave.kind,
+        DialogKind::BeforeUnload { is_reload: false },
+        "leaving is not a reload"
+    );
+    page.reply_dialog(leave.id, true, None).expect("leave");
+    let document = session.committed(id, &next);
+
+    // A controller that disconnects with a dialog open: cancelled at once, not left to hang.
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "setTimeout(() => { window.__answer = confirm('still there?'); }, 0); 1",
+    );
+    let lost = session.dialog(id);
+    drop(page);
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    drop(old);
+    let page = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("reattach");
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "window.__answer"),
+        json!(false),
+        "the lost controller's dialog was cancelled, and the page runs on"
+    );
+    page.reply_dialog(lost.id, true, None).expect("late reply");
+    session.stale_reply();
+
+    // A dialog still open when the page navigates elsewhere is dismissed with its document.
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "setTimeout(() => { alert('going'); }, 0); 1",
+    );
+    let going = session.dialog(id);
+    let elsewhere = format!("{}/plain?dismissed", session.site_b);
+    let replacement = session.navigate(&page, &elsewhere);
+    page.reply_dialog(going.id, true, None).expect("late reply");
+    session.stale_reply();
+    assert_eq!(
+        value(
+            &page,
+            replacement,
+            &session.site_b,
+            &main_world(),
+            "document.title"
+        ),
+        json!("plain"),
+        "the replacement document runs"
+    );
+    assert_no_native_windows(&page, "dialogs");
+    page.close().expect("close");
+}
+
+/// (8) `<input type="file">` reaches the controller as a `PickerRequest`; its `PickerReply`
+/// selects a file, and an empty one cancels.
+fn file_pickers_route_to_the_controller(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/picker"));
+    let id = page.id();
+    let chosen = session.dir.join("chosen.txt");
+    std::fs::write(&chosen, b"twelve bytes").expect("write chosen file");
+
+    click(&mut page, 100.0, 100.0);
+    let picker = session.picker(id);
+    assert_eq!(picker.mode, PickerMode::Open, "a single-file picker");
+    assert!(
+        picker.accept_types.iter().any(|t| t == ".txt"),
+        "accept types reach the controller: {:?}",
+        picker.accept_types
+    );
+    page.reply_picker(picker.id, vec![chosen.to_string_lossy().into_owned()])
+        .expect("reply");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "__events",
+        &json!(["change:chosen.txt/12"]),
+    );
+    page.reply_picker(picker.id, Vec::new())
+        .expect("late reply");
+    session.stale_reply();
+
+    click(&mut page, 100.0, 100.0);
+    let again = session.picker(id);
+    assert_ne!(again.id, picker.id, "every picker has its own id");
+    page.reply_picker(again.id, Vec::new()).expect("cancel");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "[__events, f.files.length]",
+        &json!([["change:chosen.txt/12", "cancel"], 1]),
+    );
+    assert_no_native_windows(&page, "pickers");
+    page.close().expect("close");
+}
+
+/// (9) A download asks the controller where to save (`PickerMode::Save` with the suggested
+/// name) and saves exactly there with no Save panel; cancelled, it writes nothing anywhere.
+fn downloads_save_where_the_controller_says_or_nowhere(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/plain?downloads"));
+    let id = page.id();
+    let tag = std::process::id();
+    let saved_name = format!("conn-live-saved-{tag}.txt");
+    let target = session.dir.join("downloads");
+    std::fs::create_dir_all(&target).expect("downloads dir");
+    let destination = target.join("chosen-destination.txt");
+
+    page.navigate(&format!("{origin}/download?name={saved_name}"))
+        .expect("download");
+    let save = session.picker(id);
+    assert_eq!(save.mode, PickerMode::Save, "a download is a save picker");
+    assert_eq!(
+        save.default_name.as_deref(),
+        Some(saved_name.as_str()),
+        "the suggested name reaches the controller"
+    );
+    page.reply_picker(save.id, vec![destination.to_string_lossy().into_owned()])
+        .expect("save");
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while std::fs::read_to_string(&destination).ok().as_deref() != Some(DOWNLOAD_BODY) {
+        assert!(
+            Instant::now() < deadline,
+            "the download never reached the chosen path"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let cancelled_name = format!("conn-live-cancelled-{tag}.txt");
+    page.navigate(&format!("{origin}/download?name={cancelled_name}"))
+        .expect("download");
+    let cancel = session.picker(id);
+    assert_eq!(
+        cancel.default_name.as_deref(),
+        Some(cancelled_name.as_str()),
+        "the suggested name reaches the controller"
+    );
+    page.reply_picker(cancel.id, Vec::new()).expect("cancel");
+    page.reply_picker(cancel.id, Vec::new())
+        .expect("late reply");
+    session.stale_reply();
+    // Give a wrongly continued download time to land, then look where it could: the chosen
+    // folder, the session's directories (the profile too), and the temporary directory CEF
+    // falls back to for an empty path. (`~/Downloads` is TCC-protected: reading it would block
+    // on a consent prompt, and the host never names it.)
+    std::thread::sleep(Duration::from_secs(2));
+    for place in [session.root(), std::env::temp_dir()] {
+        if let Some(found) = find_named(&place, &cancelled_name, 3) {
+            panic!("a cancelled download wrote {}", found.display());
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(&target).map(Iterator::count).ok(),
+        Some(1),
+        "only the saved download is in the chosen folder"
+    );
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "location.search"),
+        json!("?downloads"),
+        "the page stays on its document and runs on"
+    );
+    assert_no_native_windows(&page, "downloads");
+    page.close().expect("close");
+}
+
+/// (10) The host process created no native window and put none on screen, transient panels and
+/// sheets included, across every scenario before this one.
+fn no_native_window_was_created_or_shown(session: &mut Session) {
+    let (page, _) = session.create(&format!("{}/plain?windows", session.site_a));
+    let seen = native_windows(&page);
+    println!("live_cef: native windows observed: {seen}");
+    assert_eq!(
+        seen,
+        json!({"created": 0, "ordered": 0, "modal": 0, "sheets": 0, "notified": 0, "total": 0}),
+        "no native window, ever"
+    );
+    page.close().expect("close");
 }

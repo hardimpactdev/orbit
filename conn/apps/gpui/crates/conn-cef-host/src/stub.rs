@@ -5,8 +5,10 @@
 //! frame from a torn one. A private `Stub` CDP domain lets tests drive and inspect it:
 //!
 //! - `Stub.state` returns what the backend holds for the page (never blob or token bytes, only
-//!   their lengths), including its active emulation overrides.
+//!   their lengths), including its active emulation overrides, and every dialog and picker answer
+//!   of the whole host in order (`answers`), closed pages' included.
 //! - `Stub.openDialog { kind, message }` and `Stub.openPicker { mode }` open a dialog or picker.
+//! - `Stub.dismissDialog { dialog }` dismisses an open dialog engine-side, unanswered.
 //! - `Stub.console { level, message }` logs a console message.
 //! - `Stub.emitEvent { method, params }` emits a CDP event.
 //! - `Stub.crash` kills the page's renderer.
@@ -40,10 +42,35 @@ struct StubPage {
     answered_pickers: Vec<(u64, usize)>,
 }
 
+/// One answer the registry gave the backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StubAnswer {
+    /// [`PageBackend::answer_dialog`].
+    Dialog {
+        /// The page.
+        page: PageId,
+        /// The dialog.
+        dialog: DialogId,
+        /// Accepted or cancelled.
+        accept: bool,
+    },
+    /// [`PageBackend::answer_picker`].
+    Picker {
+        /// The page.
+        page: PageId,
+        /// The picker.
+        picker: PickerId,
+        /// How many paths; zero cancelled it.
+        paths: usize,
+    },
+}
+
 /// The deterministic backend.
 #[derive(Debug, Default)]
 pub struct StubBackend {
     pages: BTreeMap<PageId, StubPage>,
+    /// Every answer, host-wide, in order.
+    answers: Vec<StubAnswer>,
     events: Vec<BackendEvent>,
     next_dialog: u64,
     next_picker: u64,
@@ -114,6 +141,59 @@ impl StubBackend {
             .push(BackendEvent::TitleChanged { page, title: url });
     }
 
+    /// Every dialog and picker answer so far, in order.
+    #[must_use]
+    pub fn answers(&self) -> &[StubAnswer] {
+        &self.answers
+    }
+
+    /// Opens a dialog on `page`, as its page script would.
+    pub fn open_dialog(&mut self, page: PageId, kind: DialogKind) -> DialogId {
+        self.next_dialog += 1;
+        let dialog = DialogId(self.next_dialog);
+        self.events
+            .push(BackendEvent::DialogOpened { page, dialog, kind });
+        dialog
+    }
+
+    /// Opens a picker on `page`, as its page script (or a download) would.
+    pub fn open_picker(&mut self, page: PageId, mode: PickerMode) -> PickerId {
+        self.next_picker += 1;
+        let picker = PickerId(self.next_picker);
+        self.events.push(BackendEvent::PickerOpened {
+            page,
+            picker,
+            mode,
+            accept_types: Vec::new(),
+            default_name: (mode == PickerMode::Save).then(|| "download.bin".to_owned()),
+        });
+        picker
+    }
+
+    /// Dismisses an open dialog engine-side (as CEF's dialog reset does), unanswered.
+    pub fn dismiss_dialog(&mut self, page: PageId, dialog: DialogId) {
+        self.events
+            .push(BackendEvent::DialogDismissed { page, dialog });
+    }
+
+    fn answers_json(&self) -> Value {
+        self.answers
+            .iter()
+            .map(|answer| match answer {
+                StubAnswer::Dialog {
+                    page,
+                    dialog,
+                    accept,
+                } => json!({"page": page.0, "dialog": dialog.0, "accept": accept}),
+                StubAnswer::Picker {
+                    page,
+                    picker,
+                    paths,
+                } => json!({"page": page.0, "picker": picker.0, "paths": paths}),
+            })
+            .collect()
+    }
+
     fn state(&self, page: PageId) -> Value {
         let Some(p) = self.pages.get(&page) else {
             return Value::Null;
@@ -132,6 +212,7 @@ impl StubBackend {
             "size": [p.size.0, p.size.1, p.size.2],
             "answered_dialogs": p.answered_dialogs,
             "answered_pickers": p.answered_pickers,
+            "answers": self.answers_json(),
         })
     }
 
@@ -142,7 +223,6 @@ impl StubBackend {
                 result: self.state(page),
             },
             "Stub.openDialog" => {
-                self.next_dialog += 1;
                 let message = text("message").to_owned();
                 let kind = match text("kind") {
                     "confirm" => DialogKind::Confirm { message },
@@ -150,31 +230,27 @@ impl StubBackend {
                         message,
                         default_text: String::new(),
                     },
+                    "beforeunload" => DialogKind::BeforeUnload {
+                        is_reload: params
+                            .get("is_reload")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    },
                     _ => DialogKind::Alert { message },
                 };
-                let dialog = DialogId(self.next_dialog);
-                self.events
-                    .push(BackendEvent::DialogOpened { page, dialog, kind });
+                let dialog = self.open_dialog(page, kind);
                 CdpOutcome::Ok {
                     result: json!({ "dialog": dialog.0 }),
                 }
             }
             "Stub.openPicker" => {
-                self.next_picker += 1;
                 let mode = match text("mode") {
                     "save" => PickerMode::Save,
                     "folder" => PickerMode::OpenFolder,
                     "multiple" => PickerMode::OpenMultiple,
                     _ => PickerMode::Open,
                 };
-                let picker = PickerId(self.next_picker);
-                self.events.push(BackendEvent::PickerOpened {
-                    page,
-                    picker,
-                    mode,
-                    accept_types: Vec::new(),
-                    default_name: None,
-                });
+                let picker = self.open_picker(page, mode);
                 CdpOutcome::Ok {
                     result: json!({ "picker": picker.0 }),
                 }
@@ -199,6 +275,11 @@ impl StubBackend {
                     method: text("method").to_owned(),
                     params: params.get("params").cloned().unwrap_or(Value::Null),
                 });
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.dismissDialog" => {
+                let dialog = DialogId(params.get("dialog").and_then(Value::as_u64).unwrap_or(0));
+                self.dismiss_dialog(page, dialog);
                 CdpOutcome::Ok { result: json!({}) }
             }
             "Stub.crash" => {
@@ -373,12 +454,22 @@ impl PageBackend for StubBackend {
     fn bind_document(&mut self, _page: PageId, _commit: u64, _document: DocumentId) {}
 
     fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, _text: Option<&str>) {
+        self.answers.push(StubAnswer::Dialog {
+            page,
+            dialog,
+            accept,
+        });
         if let Some(p) = self.pages.get_mut(&page) {
             p.answered_dialogs.push((dialog.0, accept));
         }
     }
 
     fn answer_picker(&mut self, page: PageId, picker: PickerId, paths: &[String]) {
+        self.answers.push(StubAnswer::Picker {
+            page,
+            picker,
+            paths: paths.len(),
+        });
         if let Some(p) = self.pages.get_mut(&page) {
             p.answered_pickers.push((picker.0, paths.len()));
         }

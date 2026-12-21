@@ -112,7 +112,16 @@ pub enum BackendEvent {
         /// What kind.
         kind: DialogKind,
     },
-    /// The page opened a file or folder picker.
+    /// The engine dismissed an open dialog itself (a navigation, say): it was never answered and
+    /// can no longer be. The registry forgets it, so a late reply is refused as stale.
+    DialogDismissed {
+        /// The page.
+        page: PageId,
+        /// The dialog.
+        dialog: DialogId,
+    },
+    /// The page opened a file or folder picker, or a download asks where to save
+    /// ([`PickerMode::Save`]); the backend answers it through [`PageBackend::answer_picker`].
     PickerOpened {
         /// The page.
         page: PageId,
@@ -298,10 +307,14 @@ pub trait PageBackend {
     /// Names the commit `commit` of [`BackendEvent::DocumentCommitted`] as `document`.
     fn bind_document(&mut self, page: PageId, commit: u64, document: DocumentId);
 
-    /// Answers a dialog the backend opened.
+    /// Answers a dialog the backend opened. The registry calls it exactly once per dialog it
+    /// was told of (with the controller's answer, or `false` when the dialog is cancelled
+    /// because no controller can answer it), except for one the backend dismissed itself; a
+    /// backend must ignore an answer to a dialog it no longer holds.
     fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, text: Option<&str>);
 
-    /// Answers a picker the backend opened; empty `paths` cancels it.
+    /// Answers a picker the backend opened, exactly once as [`Self::answer_dialog`]; empty
+    /// `paths` cancels it. A cancelled download writes nothing.
     fn answer_picker(&mut self, page: PageId, picker: PickerId, paths: &[String]);
 
     /// Whether the page has painted since the last [`PageBackend::paint`].

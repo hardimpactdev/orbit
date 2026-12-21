@@ -490,8 +490,270 @@ fn dialogs_and_pickers_reach_the_controller_and_stale_replies_are_refused() {
     );
     assert_eq!(
         stub_state(&mut r, A, page, 1)["answered_pickers"],
-        json!([]),
-        "never reached the backend"
+        json!([[picker.0, 0]]),
+        "the commit cancelled it once; the late reply never reached the backend"
+    );
+}
+
+/// The answers the backend got for `page`, in order: `(dialog or picker id, accepted or path
+/// count)`, dialogs as `("d", id, accept as 0/1)` and pickers as `("p", id, paths)`.
+fn answers(r: &Registry<StubBackend>, page: PageId) -> Vec<(&'static str, u64, usize)> {
+    r.backend()
+        .answers()
+        .iter()
+        .filter_map(|answer| match answer {
+            crate::stub::StubAnswer::Dialog {
+                page: p,
+                dialog,
+                accept,
+            } if *p == page => Some(("d", dialog.0, usize::from(*accept))),
+            crate::stub::StubAnswer::Picker {
+                page: p,
+                picker,
+                paths,
+            } if *p == page => Some(("p", picker.0, *paths)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Opens a confirm dialog and a save picker (a download) on `page` and returns their ids and the
+/// messages they produced.
+fn open_both(
+    r: &mut Registry<StubBackend>,
+    page: PageId,
+) -> (DialogId, PickerId, Vec<(ConnId, HostToClient)>) {
+    let dialog = r.backend_mut_for_tests().open_dialog(
+        page,
+        DialogKind::Confirm {
+            message: "leave?".into(),
+        },
+    );
+    let picker = r
+        .backend_mut_for_tests()
+        .open_picker(page, PickerMode::Save);
+    (dialog, picker, drain(r))
+}
+
+fn dialog_reply(id: DialogId, epoch: u64) -> ClientToHost {
+    ClientToHost::DialogReply(DialogReply {
+        id,
+        epoch: ControllerEpoch(epoch),
+        accept: true,
+        text: None,
+    })
+}
+
+fn picker_reply(id: PickerId, epoch: u64) -> ClientToHost {
+    ClientToHost::PickerReply(PickerReply {
+        id,
+        epoch: ControllerEpoch(epoch),
+        paths: vec!["/tmp/chosen".into()],
+    })
+}
+
+#[test]
+fn a_takeover_moves_pending_dialogs_and_pickers_to_the_new_controller() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let (dialog, picker, out) = open_both(&mut r, page);
+    let save = out
+        .iter()
+        .find_map(|(c, m)| match m {
+            HostToClient::Picker(p) if *c == A => Some(p.clone()),
+            _ => None,
+        })
+        .expect("save picker routed");
+    assert_eq!(save.mode, PickerMode::Save, "a download is a save picker");
+    assert_eq!(save.default_name.as_deref(), Some("download.bin"));
+
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert!(
+        out.contains(&(B, HostToClient::Picker(save))),
+        "the picker moves to the new controller"
+    );
+    assert!(
+        out.iter()
+            .any(|(c, m)| *c == B && matches!(m, HostToClient::Dialog(d) if d.id == dialog)),
+        "the dialog moves to the new controller"
+    );
+    assert!(
+        answers(&r, page).is_empty(),
+        "nothing cancelled by a takeover"
+    );
+
+    r.handle(A, dialog_reply(dialog, 1));
+    r.handle(B, dialog_reply(dialog, 2));
+    r.handle(B, picker_reply(picker, 2));
+    r.handle(B, picker_reply(picker, 2));
+    let out = drain(&mut r);
+    assert_eq!(rejections(&out, A), vec![RejectReason::NotController]);
+    assert_eq!(rejections(&out, B), vec![RejectReason::StaleReply]);
+    assert_eq!(
+        answers(&r, page),
+        vec![("d", dialog.0, 1), ("p", picker.0, 1)],
+        "each answered exactly once, by the new epoch"
+    );
+}
+
+#[test]
+fn losing_control_without_a_successor_cancels_pending_dialogs_and_pickers() {
+    // Detach, disconnect, and stepping down to observer all leave no one to answer.
+    for how in ["detach", "disconnect", "observe"] {
+        let mut r = registry();
+        let page = create(&mut r, A, "https://a.test/");
+        attach(&mut r, B, page, Role::Observer);
+        let (dialog, picker, _) = open_both(&mut r, page);
+        match how {
+            "detach" => r.handle(A, ClientToHost::Detach { page }),
+            "disconnect" => r.disconnected(A),
+            _ => {
+                attach(&mut r, A, page, Role::Observer);
+            }
+        }
+        drain(&mut r);
+        assert_eq!(
+            answers(&r, page),
+            vec![("d", dialog.0, 0), ("p", picker.0, 0)],
+            "{how}: cancelled exactly once"
+        );
+        // The next controller inherits nothing and cannot answer the cancelled requests.
+        let out = attach(&mut r, B, page, Role::Controller);
+        assert!(
+            !out.iter()
+                .any(|(_, m)| matches!(m, HostToClient::Dialog(_) | HostToClient::Picker(_))),
+            "{how}: nothing re-delivered"
+        );
+        r.handle(B, dialog_reply(dialog, 2));
+        r.handle(B, picker_reply(picker, 2));
+        assert_eq!(
+            rejections(&drain(&mut r), B),
+            vec![RejectReason::StaleReply, RejectReason::StaleReply],
+            "{how}: late replies are stale"
+        );
+        assert_eq!(answers(&r, page).len(), 2, "{how}: never answered twice");
+    }
+}
+
+#[test]
+fn a_document_commit_cancels_its_dialogs_and_pickers() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let (dialog, picker, _) = open_both(&mut r, page);
+    r.handle(A, navigate(page, 1, "https://a.test/next"));
+    drain(&mut r);
+    assert_eq!(
+        answers(&r, page),
+        vec![("d", dialog.0, 0), ("p", picker.0, 0)],
+        "the replaced document's requests are cancelled once"
+    );
+    r.handle(A, dialog_reply(dialog, 1));
+    r.handle(A, picker_reply(picker, 1));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::StaleReply, RejectReason::StaleReply]
+    );
+    assert_eq!(answers(&r, page).len(), 2, "never answered twice");
+}
+
+#[test]
+fn closing_evicting_crashing_or_shutting_down_cancels_dialogs_and_pickers() {
+    for how in ["close", "evict", "crash", "shutdown"] {
+        let mut r = registry();
+        let page = create(&mut r, A, "https://a.test/");
+        let (dialog, picker, _) = open_both(&mut r, page);
+        let epoch = ControllerEpoch(1);
+        match how {
+            "close" => r.handle(A, ClientToHost::ClosePage { page, epoch }),
+            "evict" => r.handle(A, ClientToHost::EvictPage { page, epoch }),
+            "crash" => {
+                r.handle(
+                    A,
+                    ClientToHost::Cdp(CdpRequest {
+                        request: RequestId(9),
+                        page,
+                        epoch,
+                        method: "Stub.crash".into(),
+                        params: json!({}),
+                    }),
+                );
+            }
+            _ => r.handle(
+                A,
+                ClientToHost::ShutdownHost {
+                    request: RequestId(9),
+                },
+            ),
+        }
+        drain(&mut r);
+        assert!(r.page_ids().is_empty(), "{how}: the page is gone");
+        assert_eq!(
+            answers(&r, page),
+            vec![("d", dialog.0, 0), ("p", picker.0, 0)],
+            "{how}: cancelled exactly once before the page went"
+        );
+        r.handle(A, dialog_reply(dialog, 1));
+        assert_eq!(
+            rejections(&drain(&mut r), A),
+            vec![RejectReason::StaleReply],
+            "{how}: a late reply is stale"
+        );
+    }
+}
+
+#[test]
+fn a_request_with_no_controller_is_cancelled_at_once() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    attach(&mut r, B, page, Role::Observer);
+    r.handle(A, ClientToHost::Detach { page });
+    drain(&mut r);
+    let (dialog, picker, out) = open_both(&mut r, page);
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::Dialog(_) | HostToClient::Picker(_))),
+        "no one is told: observers never see dialogs or pickers"
+    );
+    assert_eq!(
+        answers(&r, page),
+        vec![("d", dialog.0, 0), ("p", picker.0, 0)],
+        "cancelled at once, never queued"
+    );
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::Dialog(_) | HostToClient::Picker(_))),
+        "a later controller inherits nothing"
+    );
+    r.handle(B, dialog_reply(dialog, 2));
+    assert_eq!(
+        rejections(&drain(&mut r), B),
+        vec![RejectReason::StaleReply]
+    );
+    assert_eq!(answers(&r, page).len(), 2, "never answered twice");
+}
+
+#[test]
+fn a_dialog_the_engine_dismissed_is_forgotten_unanswered() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let (dialog, picker, _) = open_both(&mut r, page);
+    r.backend_mut_for_tests().dismiss_dialog(page, dialog);
+    drain(&mut r);
+    r.handle(A, dialog_reply(dialog, 1));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::StaleReply],
+        "a late reply to a dismissed dialog is stale"
+    );
+    // Neither a later commit nor a lost controller answers it again.
+    r.handle(A, navigate(page, 1, "https://a.test/next"));
+    r.disconnected(A);
+    drain(&mut r);
+    assert_eq!(
+        answers(&r, page),
+        vec![("p", picker.0, 0)],
+        "the dismissed dialog is never answered; the picker is cancelled once"
     );
 }
 

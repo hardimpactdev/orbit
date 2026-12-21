@@ -54,6 +54,10 @@ const SCENARIOS: &[(&str, fn())] = &[
         stale_dialog_and_picker_replies_are_rejected,
     ),
     (
+        "lost_control_navigation_and_close_cancel_pending_dialogs_and_pickers",
+        lost_control_navigation_and_close_cancel_pending_dialogs_and_pickers,
+    ),
+    (
         "replayed_and_out_of_order_input_is_rejected",
         replayed_and_out_of_order_input_is_rejected,
     ),
@@ -845,8 +849,100 @@ fn stale_dialog_and_picker_replies_are_rejected() {
     replacement.rejected("stale_reply");
     assert_eq!(
         replacement.stub_state(page)["answered_pickers"],
-        json!([]),
-        "a picker of a replaced document is never answered"
+        json!([[picker, 0]]),
+        "the commit cancelled the replaced document's picker once; the late reply never landed"
+    );
+}
+
+/// Pending dialogs and pickers are cancelled, exactly once, when control ends with no successor
+/// (a controller process dies), when the document is replaced, and when the page closes; the
+/// next controller inherits none of them and its late replies are stale.
+fn lost_control_navigation_and_close_cancel_pending_dialogs_and_pickers() {
+    let daemon = Daemon::start();
+    let mut doomed = Client::connected(&daemon);
+    let (page, _) = doomed.create("https://a.test/");
+    let mut heir = Client::connected(&daemon);
+    heir.ok(json!({"op": "attach", "page": page, "role": "observer"}));
+    doomed.ok(json!({
+        "op": "cdp", "page": page, "method": "Stub.openDialog",
+        "params": {"kind": "beforeunload", "is_reload": true},
+    }));
+    let dialog = doomed.wait("dialog", json!({"page": page}));
+    assert_eq!(
+        dialog["kind"],
+        json!({"kind": "before_unload", "is_reload": true}),
+        "beforeunload keeps is_reload"
+    );
+    let dialog = dialog["id"].as_u64().expect("dialog id");
+    doomed.ok(json!({
+        "op": "cdp", "page": page, "method": "Stub.openPicker", "params": {"mode": "save"},
+    }));
+    let picker = doomed.wait("picker", json!({"page": page, "mode": "save"}));
+    assert_eq!(
+        picker["default_name"],
+        json!("download.bin"),
+        "a save picker carries its suggested name"
+    );
+    let picker = picker["id"].as_u64().expect("picker id");
+    heir.none("dialog", 100);
+
+    // The controller's process dies with both open: no successor, so both are cancelled.
+    doomed.kill();
+    heir.ok(json!({"op": "wait_snapshot", "page": page, "match": {"controller_epoch": null}}));
+    let epoch = heir.ok(json!({"op": "attach", "page": page, "role": "controller"}))["epoch"]
+        .as_u64()
+        .expect("epoch");
+    heir.none("dialog", 200);
+    assert_eq!(
+        heir.stub_state(page)["answers"],
+        json!([
+            {"page": page, "dialog": dialog, "accept": false},
+            {"page": page, "picker": picker, "paths": 0},
+        ]),
+        "a lost controller's requests are cancelled once"
+    );
+    heir.ok(json!({"op": "reply_dialog", "page": page, "id": dialog, "accept": true}));
+    heir.rejected("stale_reply");
+    heir.ok(json!({"op": "reply_picker", "page": page, "id": picker, "paths": ["/tmp/x"]}));
+    heir.rejected("stale_reply");
+
+    // A navigation cancels the replaced document's dialog.
+    heir.ok(json!({
+        "op": "cdp", "page": page, "method": "Stub.openDialog",
+        "params": {"kind": "prompt", "message": "name?"},
+    }));
+    let prompt = heir.wait("dialog", json!({"page": page}))["id"]
+        .as_u64()
+        .expect("prompt id");
+    heir.ok(json!({"op": "navigate", "page": page, "url": "https://a.test/next"}));
+    heir.wait("document_committed", json!({"url": "https://a.test/next"}));
+    assert_eq!(
+        heir.stub_state(page)["answers"][2],
+        json!({"page": page, "dialog": prompt, "accept": false}),
+        "the replaced document's dialog is cancelled"
+    );
+
+    // Closing the page cancels what it still holds; another page sees the host-wide log.
+    heir.ok(json!({"op": "cdp", "page": page, "method": "Stub.openPicker", "params": {}}));
+    let open = heir.wait("picker", json!({"page": page}))["id"]
+        .as_u64()
+        .expect("picker id");
+    let (other, _) = heir.create("https://b.test/");
+    heir.raw(&ClientToHost::ClosePage {
+        page: PageId(page),
+        epoch: conn_web_proto::ControllerEpoch(epoch),
+    });
+    heir.wait("page_closed", json!({"page": page}));
+    let answers = heir.stub_state(other)["answers"].clone();
+    assert_eq!(
+        answers[3],
+        json!({"page": page, "picker": open, "paths": 0}),
+        "closing the page cancels its picker"
+    );
+    assert_eq!(
+        answers.as_array().map(Vec::len),
+        Some(4),
+        "every request answered exactly once"
     );
 }
 
