@@ -2,7 +2,7 @@
 //!
 //! A mounted panel reaches two origins and nothing else: the exact origin it is mounted at
 //! (scheme, host and port, as the registration names it) and, when the page may hold the bridge,
-//! the exact loopback origin of its own desktop [`WebBridge`](super::super::web_bridge::WebBridge).
+//! the exact loopback origin of its own bridge session in the persistent panel service.
 //! Another loopback port, another host, a subdomain, the other scheme, and every popup are
 //! refused. Origins compare as [`url::Url::origin`] tuples, the same identity
 //! [`origin_of_url`](super::super::addons::origin_of_url) and the bridge's origin rule use, never
@@ -28,8 +28,8 @@ pub struct PanelNetworkPolicy {
 }
 
 impl PanelNetworkPolicy {
-    /// The policy of `config` mounted with the bridge at `bridge_url` (its
-    /// [`WebBridge::url`](super::super::web_bridge::WebBridge::url)), if one was started.
+    /// The policy of `config` mounted with the bridge at `bridge_url` (its session's
+    /// `http://127.0.0.1:<port>`), if it has one.
     ///
     /// The mounted origin is the origin of the URL the panel loads: the registered URL, or the
     /// bridge itself for files the bridge serves. The bridge origin is admitted only when it is a
@@ -262,6 +262,7 @@ mod tests {
             registered_origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
             requests_store: None,
             orbit_route: None,
+            identity: Default::default(),
         }
     }
 
@@ -616,9 +617,8 @@ mod tests {
             .expect("the bridged route binds the relay");
         assert_eq!(policy.mounted_origin(), Some(nodes.origin.as_str()));
         let endpoint = "wss://fleet-tools.example.test:8443/__conn/nodes-v1";
-        #[cfg(feature = "panel-api")]
         assert_eq!(
-            crate::nodes_relay::endpoint_for(&nodes.origin).as_deref(),
+            crate::web_bridge::nodes_endpoint_for(&nodes.origin).as_deref(),
             Some(endpoint)
         );
         assert!(policy.allows(WebSocket, endpoint));
@@ -707,14 +707,14 @@ mod tests {
     /// refused either way.
     #[test]
     fn bridge_switch_holds_the_page_to_its_registered_origin_and_its_own_bridge() {
-        use crate::web_bridge::{CAPABILITY_API_SEND, WebBridge};
+        use crate::web_bridge::CAPABILITY_API_SEND;
         use conn_web::RequestPolicy;
         use std::sync::Arc;
 
         const ORIGIN: &str = "https://bridge-fixture.example.test";
         let bridged = registration(&[CAPABILITY_API_SEND]);
-        let bridge = WebBridge::start_with_config(bridged.bridge_config()).expect("bridge");
-        let bridge_url = bridge.url();
+        // A session's bridge as the panel service hands it out.
+        let bridge_url = "http://127.0.0.1:40123".to_owned();
         let port = url::Url::parse(&bridge_url)
             .ok()
             .and_then(|url| url.port())

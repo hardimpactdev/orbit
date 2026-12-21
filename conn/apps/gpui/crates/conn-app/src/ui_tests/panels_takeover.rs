@@ -487,36 +487,15 @@ fn every_reserved_panel_without_a_registration_offers_retry_and_never_a_packaged
     }
 }
 
-async fn bridge_answers(bridge: (String, String), origin: String) -> Option<u16> {
-    conn_ui::RT
-        .spawn(async move {
-            reqwest::Client::new()
-                .get(format!("{}/health", bridge.0))
-                .bearer_auth(bridge.1)
-                .header("Origin", origin)
-                .timeout(std::time::Duration::from_secs(5))
-                .send()
-                .await
-                .ok()
-                .map(|response| response.status().as_u16())
-        })
-        .await
-        .ok()
-        .flatten()
-}
-
-fn origin_of(url: &str) -> String {
-    crate::panels::addons::origin_of_url(url).expect("origin")
-}
-
-/// Asserts `host` is gone from wherever it lived and its bridge token no longer works.
-async fn assert_replaced(
+/// Asserts `host` is gone from wherever it lived and its bridge session is closed, so its token
+/// no longer works.
+fn assert_replaced(
     cx: &mut TestAppContext,
     app: &Entity<ConnApp>,
+    service: &conn_panel_browser::panel_session::AutoService,
     owner: &conn_state::PanelOwner,
     old: &gpui_kit::WeakEntity<WebPanelHost>,
-    bridge: (String, String),
-    origin: String,
+    session: conn_panel_browser::panel_service::BridgeSessionId,
     step: &str,
 ) {
     cx.run_until_parked();
@@ -531,25 +510,24 @@ async fn assert_replaced(
         "{step}: the old page is replaced"
     );
     assert!(old.upgrade().is_none(), "{step}: the old page is dropped");
-    let answer = bridge_answers(bridge, origin).await;
     assert!(
-        answer.is_none_or(|status| status == 401),
-        "{step}: the old bridge token stops working ({answer:?})"
+        service.session(session).is_none(),
+        "{step}: the old bridge session is closed"
     );
 }
 
 /// The shown owner's Linked items host (visible or hidden) and the other thread's parked one, each
 /// with its bridge.
-async fn hosts_with_live_bridges(
+fn hosts_with_live_bridges(
     cx: &mut TestAppContext,
     app: &Entity<ConnApp>,
+    service: &conn_panel_browser::panel_session::AutoService,
     window: gpui_kit::AnyWindowHandle,
     visible: bool,
 ) -> Vec<(
     conn_state::PanelOwner,
     gpui_kit::WeakEntity<WebPanelHost>,
-    (String, String),
-    String,
+    conn_panel_browser::panel_service::BridgeSessionId,
 )> {
     select(cx, app, linked_tab());
     render_frames(cx, window);
@@ -585,22 +563,14 @@ async fn hosts_with_live_bridges(
             })
             .unwrap_or_else(|| panic!("a Linked items page for {owner:?}"));
         cx.read(|cx| assert_eq!(host.read(cx).is_visible(cx), visible && out.is_empty()));
-        let bridge = cx
-            .read(|cx| host.read(cx).bridge_for_test())
-            .expect("the page holds the bridge");
-        // A registered page runs at its own origin; a static one at its bridge's.
-        let page = resting(cx, &host);
-        let origin = if page.starts_with("https://") {
-            origin_of(&page)
-        } else {
-            origin_of(&bridge.0)
-        };
-        assert_eq!(
-            bridge_answers(bridge.clone(), origin.clone()).await,
-            Some(200),
-            "the live bridge answers"
+        let session = cx
+            .read(|cx| host.read(cx).session_id())
+            .expect("the page holds a bridge session");
+        assert!(
+            service.session(session).is_some(),
+            "the live bridge session is open"
         );
-        out.push((owner, host.downgrade(), bridge, origin));
+        out.push((owner, host.downgrade(), session));
     }
     out
 }
@@ -611,6 +581,10 @@ async fn a_profile_update_replaces_every_linked_items_host_and_stops_its_bridge(
 ) {
     cx.executor().allow_parking();
     let _staged = stage();
+    let service = conn_panel_browser::panel_session::AutoService::new();
+    cx.update(|cx| {
+        conn_panel_browser::panel_session::PanelSessions::install(service.clone(), None, cx);
+    });
     let (window, app) = mount(cx);
     let steps = [
         (
@@ -634,12 +608,12 @@ async fn a_profile_update_replaces_every_linked_items_host_and_stops_its_bridge(
             json!([row(LINKED_ITEMS_ADDON_ID, LINKED_URL)]),
         );
         for (step, items) in steps.clone() {
-            let hosts = hosts_with_live_bridges(cx, &app, window, visible).await;
+            let hosts = hosts_with_live_bridges(cx, &app, &service, window, visible);
             version += 1;
             apply_profile(cx, &app, window, version, items);
-            for (owner, host, bridge, origin) in hosts {
+            for (owner, host, session) in hosts {
                 let label = format!("{step}, visible={visible}, owner={}", owner.thread);
-                assert_replaced(cx, &app, &owner, &host, bridge, origin, &label).await;
+                assert_replaced(cx, &app, &service, &owner, &host, session, &label);
             }
         }
     }

@@ -1,9 +1,13 @@
-//! One bridge switch in the app. Legacy `mcp_connect` / `mcp_call` run through to a result in the
-//! panel registered as `mcp-addon` when it holds the bridge, and every bridged
-//! host, shown or parked, takes its MCP scope from its owner rather than its panel id.
+//! One bridge switch in the app. Legacy `mcp_connect` / `mcp_call` reach the page of the panel
+//! registered as `mcp-addon` when it holds the bridge, whose service session is bound to the
+//! owner's MCP scope and project folder; and every bridged host, shown or parked, binds its
+//! session to its owner's MCP scope rather than its panel id. The service runs the MCP servers
+//! themselves (`conn-panel-service`'s multi-process tests prove that half).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use conn_panel_browser::panel_session::{AutoService, PanelSessions};
 
 use conn_preview_driver::{Cdp, CdpFuture, EventListener, Subscription};
 use gpui_kit::TestAppContext;
@@ -47,78 +51,33 @@ fn mount_two_thread_app_at(
     (window, app)
 }
 
-/// The bridge of the page under test, as `setBridge` would hand it to the page.
-static BRIDGE: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// The tools the MCP page under test was asked to run, in order.
+static CALLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The registered address of the MCP page under test.
 const MCP_URL: &str = "https://mcp.orbit.test/";
-/// The origin the MCP page under test runs at.
-const MCP_ORIGIN: &str = "https://mcp.orbit.test";
 
-fn fixture_command() -> String {
-    format!(
-        "python3 -u {}/../../../../crates/conn-mcp-client/tests/fixtures/bridge_mcp_server.py",
-        env!("CARGO_MANIFEST_DIR")
-    )
-}
-
-/// The tool name and arguments of a host tool-call script.
-fn tool_call(expression: &str) -> Option<(String, Value)> {
+/// The tool name of a host tool-call script.
+fn tool_call(expression: &str) -> Option<String> {
     let tail = &expression[expression.rfind("})(")? + 3..];
     let mut tool = serde_json::Deserializer::from_str(tail).into_iter::<String>();
-    let name = tool.next()?.ok()?;
-    let rest = tail[tool.byte_offset()..].trim_start().strip_prefix(',')?;
-    let args = serde_json::Deserializer::from_str(rest)
-        .into_iter::<Value>()
-        .next()?
-        .ok()?;
-    Some((name, args))
+    tool.next()?.ok()
 }
 
-/// Acts as the MCP Client page does: `connect_server` and `call_tool` become one `agentConnect`
-/// or `agentCall` on the panel's bridge, in the MCP scope the host gave the page.
-struct McpPage {
-    project_key: String,
-}
+/// Stands in for the MCP Client page: it records the tools it is asked to run.
+struct McpPage;
 
 impl Cdp for McpPage {
     fn send(&self, method: &str, params: Value) -> CdpFuture {
         assert_eq!(method, "Runtime.evaluate");
         let expression = params["expression"].as_str().unwrap_or_default().to_owned();
-        let project_key = self.project_key.clone();
         Box::pin(async move {
-            let (tool, mut body) = tool_call(&expression).ok_or("not a tool call")?;
-            body["action"] = json!(match tool.as_str() {
-                "connect_server" => "agentConnect",
-                "call_tool" => "agentCall",
-                other => return Err(format!("unexpected tool {other}")),
-            });
-            body["projectKey"] = json!(project_key);
-            let (url, token) = BRIDGE
+            let tool = tool_call(&expression).ok_or("not a tool call")?;
+            CALLED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-                .ok_or("no bridge")?;
-            let reply = conn_ui::RT
-                .spawn(async move {
-                    reqwest::Client::new()
-                        .post(format!("{url}/mcp"))
-                        .bearer_auth(token)
-                        .header("Origin", MCP_ORIGIN)
-                        .json(&body)
-                        .send()
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .json::<Value>()
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-                .await
-                .map_err(|e| e.to_string())??;
-            Ok(match reply["error"].as_str() {
-                Some(error) => json!({ "exceptionDetails": { "text": error } }),
-                None => json!({ "result": { "value": reply["result"]["agent"].clone() } }),
-            })
+                .push(tool);
+            Ok(json!({ "result": { "value": null } }))
         })
     }
 
@@ -127,8 +86,25 @@ impl Cdp for McpPage {
     }
 }
 
-/// `mcp_connect` then `mcp_call` in the shown thread, through the bridge of the MCP panel the
-/// Hub panel registry serves under `mcp-addon` to a real stdio MCP server.
+fn install_service(cx: &mut TestAppContext) -> Arc<AutoService> {
+    let service = AutoService::new();
+    cx.update(|cx| PanelSessions::install(service.clone(), None, cx));
+    service
+}
+
+/// The MCP context the service holds for `host`'s session.
+fn session_mcp(
+    service: &AutoService,
+    cx: &mut TestAppContext,
+    host: &gpui_kit::Entity<crate::panels::web_panel::WebPanelHost>,
+) -> Option<conn_panel_browser::panel_service::McpContextConfig> {
+    let session = cx.read(|cx| host.read(cx).session_id())?;
+    service.session(session)?.config.mcp_context
+}
+
+/// `mcp_connect` then `mcp_call` in the shown thread reach the page of the MCP panel the Hub
+/// panel registry serves under `mcp-addon`, whose session holds the switch and is bound to the
+/// owner's project and its folder.
 #[cfg(feature = "panel-mcp")]
 #[gpui_kit::test]
 async fn legacy_mcp_actions_run_through_to_a_result_in_a_bridged_mcp_addon(
@@ -137,140 +113,116 @@ async fn legacy_mcp_actions_run_through_to_a_result_in_a_bridged_mcp_addon(
     use crate::panels::web_panel::TestPanelPages;
 
     cx.executor().allow_parking();
-    {
-        let temp = tempfile::TempDir::new().expect("tempdir");
-        let store_file = temp.path().join("mcp.json");
-        let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
-        let _store = conn_mcp_client::disk::set_test_store_path(store_file.clone());
-
-        let project_root = temp.path().join("project");
-        std::fs::create_dir_all(&project_root).expect("project folder");
-        let (window, app) = mount_two_thread_app_at(cx, &project_root);
-        cx.update(|cx| {
-            cx.set_global(TestPanelPages {
-                make_page: |context| {
-                    Arc::new(McpPage {
-                        project_key: context.mcp.project_key.clone().unwrap_or_default(),
-                    })
-                },
-                loaded: false,
-            });
-            app.update(cx, |app, cx| {
-                app.learn_primary_environment_for_test("env-a", cx);
-                app.select_thread("thread-selected", cx);
-            });
+    CALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
+    let _store = conn_mcp_client::disk::set_test_store_path(temp.path().join("mcp.json"));
+    let project_root = temp.path().join("project");
+    std::fs::create_dir_all(&project_root).expect("project folder");
+    let service = install_service(cx);
+    let (window, app) = mount_two_thread_app_at(cx, &project_root);
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| Arc::new(McpPage),
+            loaded: false,
         });
-        let fetch = crate::orbit_sync::tests::panel_fetch(
-            1,
-            2,
-            json!([{
-                "id": "mcp-addon", "driver": "orbit", "url": MCP_URL,
-                "capabilities": ["api.send"],
-                "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ]
-            }]),
-        );
-        cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.learn_primary_environment_for_test("env-a", cx);
+            app.select_thread("thread-selected", cx);
+        });
+    });
+    let fetch = crate::orbit_sync::tests::panel_fetch(
+        1,
+        2,
+        json!([{
+            "id": "mcp-addon", "driver": "orbit", "url": MCP_URL,
+            "capabilities": ["api.send"],
+            "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ]
+        }]),
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_orbit_profile_fetch_for_test(fetch, cx);
+        })
+    });
+    render_frames(cx, window);
+    cx.run_until_parked();
+
+    for (request_id, body) in [
+        (
+            "req-connect",
+            json!({ "mcpServer": { "name": "Fixture", "command": "fixture" } }),
+        ),
+        (
+            "req-call",
+            json!({ "mcpCall": { "tool": "cwd", "arguments": {}, "server": "Fixture" } }),
+        ),
+    ] {
+        let mut request = json!({
+            "requestId": request_id, "threadId": "thread-selected", "panel": "mcp",
+            "focusWindow": false
+        });
+        if let (Some(target), Some(extra)) = (request.as_object_mut(), body.as_object()) {
+            target.extend(extra.clone());
+        }
+        let reply = cx.update(|cx| {
             app.update(cx, |app, cx| {
-                app.apply_orbit_profile_fetch_for_test(fetch, cx);
+                app.dispatch_agent_panel_request_for_test(panel_request(request), None, cx)
             })
         });
         render_frames(cx, window);
         cx.run_until_parked();
-        let addon = cx.read(|cx| {
-            let panel = app.read(cx).right_panel_for_test().read(cx);
-            let addons = panel.addons_arc();
-            addons
-                .iter()
-                .find(|addon| addon.manifest.id == "mcp-addon")
-                .cloned()
-                .expect("mcp-addon registered")
+        let host = cx.read(|cx| {
+            app.read(cx)
+                .right_panel_for_test()
+                .read(cx)
+                .addon_host_for_test("mcp-addon")
+                .expect("the MCP page is mounted")
         });
-        assert!(addon.synced && !addon.bundled && addon.root_dir.is_none());
-
-        let mut answers = Vec::new();
-        for (request_id, body) in [
-            (
-                "req-connect",
-                json!({ "mcpServer": { "name": "Fixture", "command": fixture_command() } }),
-            ),
-            (
-                "req-call",
-                json!({ "mcpCall": { "tool": "cwd", "arguments": {}, "server": "Fixture" } }),
-            ),
-        ] {
-            let mut request = json!({
-                "requestId": request_id, "threadId": "thread-selected", "panel": "mcp",
-                "focusWindow": false
-            });
-            if let (Some(target), Some(extra)) = (request.as_object_mut(), body.as_object()) {
-                target.extend(extra.clone());
-            }
-            let reply = cx.update(|cx| {
-                app.update(cx, |app, cx| {
-                    app.dispatch_agent_panel_request_for_test(panel_request(request), None, cx)
-                })
-            });
-            render_frames(cx, window);
-            let host = cx.read(|cx| {
-                app.read(cx)
-                    .right_panel_for_test()
-                    .read(cx)
-                    .addon_host_for_test("mcp-addon")
-                    .expect("the MCP page is mounted")
-            });
-            let bridge = cx.read(|cx| host.read(cx).bridge_for_test());
-            assert!(bridge.is_some(), "the page holds the bridge");
-            *BRIDGE.lock().unwrap_or_else(PoisonError::into_inner) = bridge;
-            cx.update(|cx| host.update(cx, |host, cx| host.page_loaded_for_test(cx)));
-            cx.run_until_parked();
-            let answer = reply.await.expect("panel response").panel;
-            assert!(answer.ok, "{request_id}: {:?}", answer.error);
-            answers.push(answer);
-        }
-        let connected = answers[0].mcp.as_ref().expect("typed connect result");
         assert!(
-            serde_json::to_string(connected)
-                .expect("connect result")
-                .contains("who"),
-            "{connected:?}"
+            cx.read(|cx| host.read(cx).bridge_for_test()).is_some(),
+            "the page holds a bridge session"
         );
-        let called = answers[1].mcp_call.as_ref().expect("typed call result");
-        let folder = called.content[0]["text"].as_str().unwrap_or_default();
+        let context = session_mcp(&service, cx, &host).expect("the session's MCP context");
         assert_eq!(
-            Path::new(folder).canonicalize().ok(),
-            project_root.canonicalize().ok(),
-            "the program ran in the owner's project folder: {called:?}"
+            context.scope,
+            conn_panel_browser::panel_service::McpEditorScope::Project("env-a:proj-parity".into()),
+            "the owner's project"
         );
-        cx.update(|cx| cx.remove_global::<TestPanelPages>());
+        assert!(
+            context.folder_bound,
+            "a primary project thread binds its folder"
+        );
+        assert_eq!(
+            context
+                .workspace_root
+                .as_deref()
+                .and_then(|p| p.canonicalize().ok()),
+            project_root.canonicalize().ok(),
+            "the owner's project folder"
+        );
+        cx.update(|cx| host.update(cx, |host, cx| host.page_loaded_for_test(cx)));
+        cx.run_until_parked();
+        let _ = reply.await;
     }
+    assert_eq!(
+        *CALLED.lock().unwrap_or_else(PoisonError::into_inner),
+        vec!["connect_server".to_owned(), "call_tool".to_owned()],
+        "both actions reached the page"
+    );
+    cx.update(|cx| cx.remove_global::<TestPanelPages>());
 }
 
-async fn mcp_servers(bridge: &(String, String), project_key: &str) -> Value {
-    let (url, token) = bridge.clone();
-    let project_key = project_key.to_owned();
-    conn_ui::RT
-        .spawn(async move {
-            reqwest::Client::new()
-                .post(format!("{url}/mcp"))
-                .bearer_auth(token)
-                .json(&json!({ "action": "servers", "projectKey": project_key }))
-                .send()
-                .await
-                .expect("bridge answer")
-                .json::<Value>()
-                .await
-                .expect("JSON answer")
-        })
-        .await
-        .expect("request task")
-}
-
-/// Two owners each hold a bridged panel that is not the MCP panel. Shown or parked, each host
-/// keeps its own owner's MCP scope and refuses the other's, across thread switches, and a host
-/// made for a parked owner by an agent call gets that owner's scope too.
+/// Two owners each hold a bridged panel that is not the MCP panel. Shown or parked, each host's
+/// session keeps its own owner's MCP scope, across thread switches, and a host made for a parked
+/// owner by an agent call gets that owner's scope too.
 #[cfg(feature = "panel-mcp")]
 #[gpui_kit::test]
 async fn every_bridged_host_keeps_its_owners_mcp_scope_shown_or_parked(cx: &mut TestAppContext) {
+    use conn_panel_browser::panel_service::McpEditorScope;
     use conn_state::RightPanelTab;
 
     cx.executor().allow_parking();
@@ -289,6 +241,7 @@ async fn every_bridged_host_keeps_its_owners_mcp_scope_shown_or_parked(cx: &mut 
     let _user = crate::panels::addons::set_test_panels_dir(user);
     let _store = conn_mcp_client::disk::set_test_store_path(temp.path().join("mcp.json"));
 
+    let service = install_service(cx);
     let (window, app) = mount_two_thread_app(cx);
     let tab = RightPanelTab::Addon("bridge-fixture".to_owned());
     cx.update(|cx| {
@@ -299,6 +252,7 @@ async fn every_bridged_host_keeps_its_owners_mcp_scope_shown_or_parked(cx: &mut 
         });
     });
     render_frames(cx, window);
+    cx.run_until_parked();
     let selected = cx.read(|cx| app.read(cx).panel_owner_for_test("thread-selected"));
     let other = cx.read(|cx| app.read(cx).panel_owner_for_test("thread-other"));
     let host_of = |cx: &mut TestAppContext, owner: &conn_state::PanelOwner| {
@@ -307,23 +261,20 @@ async fn every_bridged_host_keeps_its_owners_mcp_scope_shown_or_parked(cx: &mut 
                 .right_panel_for_test()
                 .read(cx)
                 .owner_addon_host_for_test(owner, "bridge-fixture")
-                .and_then(|host| host.read(cx).bridge_for_test())
         })
     };
-    let selected_bridge = host_of(cx, &selected).expect("the shown owner's bridged host");
-    let (selected_key, other_key) = ("env-a:proj-parity", "env-a:proj-other");
-    let check = |bridge: (String, String), own: &'static str, foreign: &'static str| async move {
-        let own_answer = mcp_servers(&bridge, own).await;
-        assert!(own_answer["error"].is_null(), "{own}: {own_answer}");
-        let foreign_answer = mcp_servers(&bridge, foreign).await;
-        assert!(
-            foreign_answer["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("no longer bound")),
-            "{own} host refuses {foreign}: {foreign_answer}"
+    let check = |cx: &mut TestAppContext, owner: &conn_state::PanelOwner, own: &str| {
+        let host = host_of(cx, owner).expect("the owner's bridged host");
+        let context = session_mcp(&service, cx, &host).expect("a bound MCP context");
+        assert_eq!(
+            context.scope,
+            McpEditorScope::Project(own.to_owned()),
+            "{own}"
         );
+        cx.read(|cx| host.read(cx).session_id())
     };
-    check(selected_bridge.clone(), selected_key, other_key).await;
+    let (selected_key, other_key) = ("env-a:proj-parity", "env-a:proj-other");
+    let selected_session = check(cx, &selected, selected_key);
 
     // An agent call for the other, hidden owner makes its own parked host with its scope.
     let _pending = cx.update(|cx| {
@@ -340,12 +291,15 @@ async fn every_bridged_host_keeps_its_owners_mcp_scope_shown_or_parked(cx: &mut 
         })
     });
     render_frames(cx, window);
-    let other_bridge = host_of(cx, &other).expect("the parked owner's bridged host");
-    assert_ne!(other_bridge, selected_bridge, "each owner has its own host");
-    check(other_bridge.clone(), other_key, selected_key).await;
-    check(selected_bridge.clone(), selected_key, other_key).await;
+    cx.run_until_parked();
+    let other_session = check(cx, &other, other_key);
+    assert_ne!(
+        other_session, selected_session,
+        "each owner has its own session"
+    );
+    assert_eq!(check(cx, &selected, selected_key), selected_session);
 
-    // Switch to the other owner and back: each host keeps its own scope.
+    // Switch to the other owner and back: each host keeps its own scope and session.
     for thread in ["thread-other", "thread-selected", "thread-other"] {
         cx.update(|cx| {
             app.update(cx, |app, cx| {
@@ -354,9 +308,8 @@ async fn every_bridged_host_keeps_its_owners_mcp_scope_shown_or_parked(cx: &mut 
             });
         });
         render_frames(cx, window);
-        let shown_selected = host_of(cx, &selected).expect("selected host kept");
-        let shown_other = host_of(cx, &other).expect("other host kept");
-        check(shown_selected, selected_key, other_key).await;
-        check(shown_other, other_key, selected_key).await;
+        cx.run_until_parked();
+        assert_eq!(check(cx, &selected, selected_key), selected_session);
+        assert_eq!(check(cx, &other, other_key), other_session);
     }
 }

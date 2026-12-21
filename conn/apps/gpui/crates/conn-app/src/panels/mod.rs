@@ -1909,6 +1909,7 @@ impl RightPanel {
                     &self.mcp_editor_scope,
                     self.linked_environment.is_some(),
                     self.owner.as_ref().map(|o| o.environment.as_str()),
+                    cx,
                 );
             });
         }
@@ -2080,6 +2081,7 @@ impl RightPanel {
                 &self.mcp_editor_scope,
                 self.linked_environment.is_some(),
                 self.owner.as_ref().map(|o| o.environment.as_str()),
+                cx,
             );
             if let Some(environment_id) = environment_id {
                 panel.set_environment(environment_id, cx);
@@ -2344,8 +2346,8 @@ impl RightPanel {
         // Every bridged host takes its MCP scope from its owner, whatever its panel id. The
         // owner's local folder is already filtered out of `context.mcp` for a linked owner.
         #[cfg(feature = "panel-mcp")]
-        host.update(cx, |host, _| {
-            host.bind_mcp_editor(&scope, false, Some(&owner.environment))
+        host.update(cx, |host, cx| {
+            host.bind_mcp_editor(&scope, false, Some(&owner.environment), cx);
         });
         host.update(cx, |page, _| page.last_used = std::time::Instant::now());
         // The caller starts its tool or preview operation in this same update.
@@ -3103,7 +3105,7 @@ impl RightPanel {
         self.project_id = project_id;
         self.web_panel_connection = files_connection.clone();
         for host in self.addon_hosts.values() {
-            host.update(cx, |p, _| p.set_connection(files_connection.clone()));
+            host.update(cx, |p, cx| p.set_connection(files_connection.clone(), cx));
         }
         self.files.update(cx, |files, cx| {
             files.set_source(files_connection, workspace_root.clone(), cx);
@@ -5074,24 +5076,9 @@ mod right_panel_bridge_tests {
                     .insert(addons::API_CLIENT_ADDON_ID.into(), host);
                 panel
             });
-            // The page reads its saved requests, so its close waits for its last write.
-            let (bridge_url, bridge_token) = panel.read_with(cx, |panel, cx| {
-                panel.addon_hosts[addons::API_CLIENT_ADDON_ID]
-                    .read(cx)
-                    .bridge_for_test()
-                    .expect("api bridge")
-            });
-            conn_ui::RT.block_on(async {
-                reqwest::Client::new()
-                    .get(format!("{bridge_url}/api/requests"))
-                    .bearer_auth(&bridge_token)
-                    .header("Origin", "https://api-addon.orbit.test")
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await
-                    .and_then(reqwest::Response::error_for_status)
-                    .expect("saved requests read");
-            });
+            // The panel holds a saved-requests store, so the service reports its page used it
+            // (`RequestsCloseBegun { used: true }`): its close waits for its last write.
+            cx.run_until_parked();
             let surface = panel.update(cx, |panel, cx| {
                 let surface = panel.addon_hosts[addons::API_CLIENT_ADDON_ID]
                     .read(cx)
@@ -5126,6 +5113,7 @@ mod right_panel_bridge_tests {
     fn closing_orbit_revokes_nodes_but_switching_tabs_preserves_selection(
         cx: &mut gpui_kit::TestAppContext,
     ) {
+        use conn_panel_browser::panel_service::ShellToService;
         use conn_state::PanelSurface;
 
         let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
@@ -5134,6 +5122,14 @@ mod right_panel_bridge_tests {
             conn_ui::theme::apply_kit_theme(&tokens, cx);
         });
         for shell_close in [false, true] {
+            let service = conn_panel_browser::panel_session::AutoService::new();
+            cx.update(|cx| {
+                conn_panel_browser::panel_session::PanelSessions::install(
+                    service.clone(),
+                    None,
+                    cx,
+                );
+            });
             let (panel, _) = cx.add_window_view(|window, cx| {
                 let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
                 let context = panel.web_panel_context();
@@ -5152,6 +5148,7 @@ mod right_panel_bridge_tests {
                                 project_id: 31,
                                 instance_id: 502,
                             }),
+                            identity: Default::default(),
                         },
                         tokens.clone(),
                         context,
@@ -5163,27 +5160,28 @@ mod right_panel_bridge_tests {
                 panel.addon_hosts.insert("fleet-tools".into(), host);
                 panel
             });
-            let relay = panel.read_with(cx, |panel, cx| {
+            cx.run_until_parked();
+            let session_id = panel.read_with(cx, |panel, cx| {
                 panel.addon_hosts["fleet-tools"]
                     .read(cx)
-                    .nodes_relay_for_test()
-                    .unwrap()
+                    .session_id()
+                    .expect("the bridged panel holds a service session")
             });
             let orbit = PanelSurface::Kind(RightPanelTab::Addon("fleet-tools".into()));
             panel.update(cx, |panel, cx| panel.set_surface(&orbit, cx));
-            relay.user_input();
-            let selected = relay
-                .command(
-                    "/api/desktop-nodes/select",
-                    br#"{"projectId":31,"instanceId":502}"#,
-                    "http://127.0.0.1:12345",
-                )
-                .unwrap();
+            let before = service.sent().len();
             panel.update(cx, |panel, cx| panel.set_tab(RightPanelTab::Files, cx));
-            assert_eq!(
-                serde_json::to_value(relay.status()).unwrap()["state"],
-                "awaitingBrowser"
+            cx.run_until_parked();
+            let revoked = |sent: &[ShellToService]| {
+                sent.iter().any(|command| {
+                    matches!(command, ShellToService::RevokeNodes { session_id: id, .. } if *id == session_id)
+                })
+            };
+            assert!(
+                !revoked(&service.sent()[before..]),
+                "switching tabs keeps the Nodes selection"
             );
+            assert!(service.session(session_id).is_some(), "and the session");
             panel.update(cx, |panel, cx| {
                 if shell_close {
                     panel.close_surface(&orbit, cx);
@@ -5192,21 +5190,18 @@ mod right_panel_bridge_tests {
                 }
                 assert!(!panel.addon_hosts.contains_key("fleet-tools"));
             });
-            let status = serde_json::to_value(relay.status()).unwrap();
-            assert_eq!(status["state"], "detached");
-            assert_eq!(status["reason"], "Panel closed");
-            let pair = serde_json::to_vec(&json!({
-                "selectionId": serde_json::to_value(selected).unwrap()["selectionId"],
-                "browserId": uuid::Uuid::new_v4()
-            }))
-            .unwrap();
-            assert_eq!(
-                relay
-                    .command("/api/desktop-nodes/pair", &pair, "http://127.0.0.1:12345")
-                    .err()
-                    .unwrap()
-                    .0,
-                409
+            cx.run_until_parked();
+            let sent = service.sent()[before..].to_vec();
+            assert!(
+                sent.iter().any(|command| matches!(
+                    command,
+                    ShellToService::RevokeNodes { session_id: id, reason } if *id == session_id && reason == "Panel closed"
+                )),
+                "closing the tab revokes Nodes: {sent:?}"
+            );
+            assert!(
+                service.session(session_id).is_none(),
+                "and closes the session"
             );
         }
     }
@@ -5328,12 +5323,12 @@ mod right_panel_bridge_tests {
     fn same_thread_late_requests_scope_propagates_to_mounted_api_panel(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use std::time::Duration;
-
         let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("theme"));
+        let service = conn_panel_browser::panel_session::AutoService::new();
         cx.update(|cx| {
             gpui_kit::init(cx);
             conn_ui::theme::apply_kit_theme(&tokens, cx);
+            conn_panel_browser::panel_session::PanelSessions::install(service.clone(), None, cx);
         });
         let store = tempfile::tempdir().expect("tempdir");
         let (panel, _) = cx.add_window_view(|window, cx| {
@@ -5363,36 +5358,22 @@ mod right_panel_bridge_tests {
                 .insert(addons::API_CLIENT_ADDON_ID.into(), host);
             panel
         });
-        let (bridge_url, bridge_token) = panel.read_with(cx, |panel, cx| {
+        cx.run_until_parked();
+        let session = panel.read_with(cx, |panel, cx| {
             panel.addon_hosts[addons::API_CLIENT_ADDON_ID]
                 .read(cx)
-                .bridge_for_test()
-                .expect("api bridge")
+                .session_id()
+                .expect("api session")
         });
-
-        let fetch_scope = || -> serde_json::Value {
-            conn_ui::RT.block_on(async {
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(2))
-                    .build()
-                    .expect("reqwest client");
-                client
-                    .get(format!("{bridge_url}/api/requests"))
-                    .bearer_auth(&bridge_token)
-                    .header("Origin", "https://api-addon.orbit.test")
-                    .send()
-                    .await
-                    .expect("requests get")
-                    .error_for_status()
-                    .expect("requests status")
-                    .json::<serde_json::Value>()
-                    .await
-                    .expect("requests json")
-            })
+        let fetch_scope = || {
+            service
+                .session(session)
+                .expect("the session")
+                .config
+                .requests_scope
         };
-
         assert!(
-            fetch_scope()["scope"].is_null(),
+            fetch_scope().is_none(),
             "mounted API bridge should start without a requests scope"
         );
 
@@ -5402,9 +5383,14 @@ mod right_panel_bridge_tests {
             sync_same_thread(panel, cx);
         });
         cx.run_until_parked();
+        let scope = fetch_scope().expect("a scope");
         assert_eq!(
-            fetch_scope()["scope"],
-            json!("proj-a"),
+            (
+                scope.environment.as_str(),
+                scope.project.as_str(),
+                scope.primary
+            ),
+            ("env-a", "proj-a", true),
             "late requests scope must propagate to the mounted API panel on the same thread"
         );
     }

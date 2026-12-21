@@ -796,7 +796,9 @@ impl EmbeddedDocumentCard {
             // Only web panels hold their surface to an origin.
             SurfaceEvent::OpenTab(_)
             | SurfaceEvent::AddressChanged { .. }
-            | SurfaceEvent::LoadFailed(_) => {}
+            | SurfaceEvent::LoadFailed(_)
+            | SurfaceEvent::Reattached(_)
+            | SurfaceEvent::ReattachFailed => {}
         }
     }
 

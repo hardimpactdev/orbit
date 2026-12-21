@@ -1,15 +1,11 @@
 //! Collaborative Browser panel, declarative native-chrome browser, isolated web surfaces,
-//! bundled/Orbit web-panel host (`WebPanelHost`, `WebBridge`, `web_host_bridge`),
+//! bundled/Orbit web-panel host (`WebPanelHost` on the persistent panel service, `web_host_bridge`),
 //! preview-host driver wiring, and Annotator surface hit-testing for Conn Desktop.
 
 pub mod addons;
 mod address;
 pub mod agent_calls;
 pub mod annotator_surfaces;
-#[cfg(feature = "panel-api")]
-pub mod api_send_guard;
-#[cfg(all(test, feature = "panel-api", feature = "panel-mcp"))]
-mod bridge_switch_tests;
 pub mod browser;
 mod browser_context_menu;
 pub mod browser_inline_logins;
@@ -20,10 +16,9 @@ mod input;
 pub mod isolated_surface;
 pub mod load_error_view;
 pub mod local_page;
-#[cfg(feature = "panel-api")]
-pub mod nodes_relay;
 pub mod orbit_tasks;
 pub mod panel_service;
+pub mod panel_session;
 pub mod preview_host;
 pub mod runtime_warmup;
 mod screen_anchor;

@@ -1,7 +1,7 @@
 //! Agent panel requests: `panel_open` and the file, preview, database and MCP calls agents make.
 
 use conn_state::{PanelOwner, PanelSurface};
-use gpui_kit::Context;
+use gpui_kit::{Context, Window};
 
 use super::{ConnApp, PanelOrigin, PanelReply, agent_panel_tab};
 
@@ -1080,6 +1080,41 @@ impl ConnApp {
 }
 
 /// Thread and project context from the requesting environment.
+impl ConnApp {
+    /// Mounts the panels whose service sessions a recovery pass found (owner keys
+    /// `"<environment>:<thread>\u{1f}<panel id>"`): the shown owner's in the foreground, every
+    /// other owner's parked, each with its owner's real context so the recorded session still
+    /// fits. A panel no longer registered, or an owner no longer known, is skipped, and its
+    /// session is closed once its claim window ends.
+    pub(crate) fn mount_recovered_panels(
+        &mut self,
+        owners: &std::collections::BTreeSet<String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        for key in owners {
+            let Some((owner_key, addon_id)) = key.split_once('\u{1f}') else {
+                continue;
+            };
+            let Some((environment, thread)) = owner_key.split_once(':') else {
+                continue;
+            };
+            let owner = PanelOwner::new(environment, thread);
+            let Ok(target) = self.owner_panel_target(&owner, addon_id) else {
+                continue;
+            };
+            let tab = conn_state::RightPanelTab::Addon(addon_id.to_owned());
+            self.right_panel.update(cx, |panel, cx| {
+                if let Ok(host) =
+                    panel.ensure_owner_web_panel(&owner, &tab, target.context, window, cx)
+                {
+                    host.update(cx, |host, _| host.set_tab_open(true));
+                }
+            });
+        }
+    }
+}
+
 pub(super) struct OwnerPanelTarget {
     pub(super) context: crate::panels::web_panel::WebPanelContext,
     has_project: bool,

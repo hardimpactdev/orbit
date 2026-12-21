@@ -25,7 +25,8 @@
 
 use conn_panel_service::client::{ClientError, ClientOptions, PanelServiceClient};
 pub use conn_panel_service_proto::{
-    BridgeSessionId, CefHostIncarnation, ServiceToShell, SessionConfig, ShellToService,
+    BridgeSessionId, CefHostIncarnation, McpContextConfig, McpEditorScope, ServiceToShell,
+    SessionConfig, ShellToService,
 };
 use conn_web::AppChannel;
 use conn_web::ipc::ReadLimit;
@@ -277,6 +278,25 @@ pub fn dev_socket_dir(executable: &Path, profile: &Path, uid: u32) -> Result<Pat
 // The runtime
 // ---------------------------------------------------------------------------------------------
 
+/// What the runtime tells its listeners.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuntimeEvent {
+    /// A service is connected: one this process started (`recovered == false`), or one an
+    /// earlier Commander left running that a recovery pass found (`recovered == true`).
+    Connected {
+        /// Whether a recovery pass found it.
+        recovered: bool,
+    },
+    /// A recovery pass found no service: nothing is left to reattach.
+    NothingToRecover,
+    /// The connection ended (the service died or exited): every session is gone.
+    Lost,
+    /// A message from the service.
+    Message(ServiceToShell),
+}
+
+type Listener = Arc<dyn Fn(&RuntimeEvent) + Send + Sync>;
+
 /// How this process leaves the service when it quits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceQuit {
@@ -317,8 +337,8 @@ pub struct PanelServiceRuntime {
     spawn_attempts: AtomicU64,
     /// How many recovery passes were begun.
     recovery_attempts: AtomicU64,
-    /// Receivers of every message from the service.
-    subscribers: Mutex<Vec<mpsc::Sender<ServiceToShell>>>,
+    /// Listeners of every runtime event.
+    listeners: Mutex<Vec<Listener>>,
 }
 
 impl std::fmt::Debug for PanelServiceRuntime {
@@ -363,7 +383,7 @@ impl PanelServiceRuntime {
             recovery_generation: AtomicU64::new(0),
             spawn_attempts: AtomicU64::new(0),
             recovery_attempts: AtomicU64::new(0),
-            subscribers: Mutex::new(Vec::new()),
+            listeners: Mutex::new(Vec::new()),
         }
     }
 
@@ -445,8 +465,25 @@ impl PanelServiceRuntime {
     /// A receiver of every message the service sends from now on.
     pub fn subscribe(&self) -> mpsc::Receiver<ServiceToShell> {
         let (tx, rx) = mpsc::channel();
-        lock(&self.subscribers).push(tx);
+        let tx = Mutex::new(tx);
+        self.listen(move |event| {
+            if let RuntimeEvent::Message(message) = event {
+                let _ = lock(&tx).send(message.clone());
+            }
+        });
         rx
+    }
+
+    /// Calls `listener` with every runtime event from now on, on the runtime's threads.
+    pub fn listen(&self, listener: impl Fn(&RuntimeEvent) + Send + Sync + 'static) {
+        lock(&self.listeners).push(Arc::new(listener));
+    }
+
+    fn emit(&self, event: &RuntimeEvent) {
+        let listeners: Vec<Listener> = lock(&self.listeners).clone();
+        for listener in listeners {
+            listener(event);
+        }
     }
 
     /// Queues `command` for the service.
@@ -589,6 +626,7 @@ impl PanelServiceRuntime {
         let mut state = lock(&self.state);
         let quitting = state.quitting;
         let upgrade = !spawning && std::mem::take(&mut state.wanted);
+        let mut event = None;
         let outcome = match result {
             Ok(Some(link)) if quitting.is_some() => {
                 state.phase = Phase::Failed("the panel service was quit".into());
@@ -606,20 +644,30 @@ impl PanelServiceRuntime {
                 if !spawning {
                     self.recovery_generation.fetch_add(1, Ordering::AcqRel);
                 }
+                event = Some(RuntimeEvent::Connected {
+                    recovered: !spawning,
+                });
                 None
             }
             Ok(None) => {
                 state.phase = Phase::Idle;
+                event = Some(RuntimeEvent::NothingToRecover);
                 upgrade.then_some(())
             }
             Err(why) => {
                 log::warn!("the panel service is unavailable: {why}");
                 state.phase = Phase::Failed(why);
+                if !spawning {
+                    event = Some(RuntimeEvent::NothingToRecover);
+                }
                 upgrade.then_some(())
             }
         };
         drop(state);
         self.changed.notify_all();
+        if let Some(event) = event {
+            self.emit(&event);
+        }
         if outcome.is_some() {
             // A panel asked while the recovery look ran and found nothing: start one now.
             self.request();
@@ -634,13 +682,17 @@ impl PanelServiceRuntime {
         {
             log::warn!("the panel service connection ended: {why}");
             state.phase = Phase::Failed(why.to_owned());
+            drop(state);
+            self.changed.notify_all();
+            self.emit(&RuntimeEvent::Lost);
+            return;
         }
         drop(state);
         self.changed.notify_all();
     }
 
-    fn deliver(&self, message: &ServiceToShell) {
-        lock(&self.subscribers).retain(|tx| tx.send(message.clone()).is_ok());
+    fn deliver(&self, message: ServiceToShell) {
+        self.emit(&RuntimeEvent::Message(message));
     }
 
     /// For an update restart or a completed handover: lets go of the service and leaves it
@@ -748,7 +800,7 @@ impl Live {
                 match link.recv(LINK_POLL) {
                     Ok(message) => {
                         drop(guard);
-                        runtime.deliver(&message);
+                        runtime.deliver(message);
                         continue;
                     }
                     Err(LinkError::Timeout) => {}
@@ -941,16 +993,22 @@ impl HostCompatInputs {
     /// The inputs of `addon` mounted at `bridge_origin` (the bridge's `http://127.0.0.1:<port>`).
     #[must_use]
     pub fn for_addon(addon: &crate::addons::PanelAddon, bridge_origin: Option<&str>) -> Self {
-        let config = crate::web_panel::WebPanelConfig::for_addon(addon);
-        let mut registered_origins: Vec<String> = addon.registered_origins().into_iter().collect();
+        Self::for_config(
+            &crate::web_panel::WebPanelConfig::for_addon(addon),
+            bridge_origin,
+        )
+    }
+
+    /// The inputs of a mounted panel's `config` at `bridge_origin`.
+    #[must_use]
+    pub fn for_config(
+        config: &crate::web_panel::WebPanelConfig,
+        bridge_origin: Option<&str>,
+    ) -> Self {
+        let mut registered_origins: Vec<String> =
+            config.registered_origins.iter().cloned().collect();
         registered_origins.sort();
-        let api_send = match config.external_url.as_deref() {
-            None => addon
-                .bridge_capabilities()
-                .iter()
-                .any(|cap| cap == crate::web_bridge::CAPABILITY_API_SEND),
-            Some(external) => !config.effective_capabilities(external).is_empty(),
-        };
+        let bridge = config.bridge_config();
         let entry_url = match (&config.external_url, &config.static_root) {
             (Some(external), _) => Some(external.clone()),
             (None, Some(root)) => bridge_origin
@@ -958,21 +1016,23 @@ impl HostCompatInputs {
             (None, None) => None,
         };
         Self {
-            registration_id: addon.manifest.id.clone(),
-            bundled: addon.bundled,
-            synced: addon.synced,
-            placeholder: addon.placeholder.as_ref().map(|p| format!("{p:?}")),
-            settings: addon
-                .manifest
-                .settings
-                .as_ref()
-                .and_then(|settings| serde_json::to_string(settings).ok()),
+            registration_id: config.id.clone(),
+            bundled: config.identity.bundled,
+            synced: config.identity.synced,
+            placeholder: config.identity.placeholder.clone(),
+            settings: config.identity.settings.clone(),
             registered_origins,
             mounted_origin: config.credential_origin(bridge_origin),
             entry_url,
-            static_root: addon.root_dir.clone(),
-            entry_rel_path: addon.entry_rel_path.clone(),
-            api_send,
+            static_root: config
+                .static_root
+                .as_ref()
+                .map(|root| root.root_dir.clone()),
+            entry_rel_path: config
+                .static_root
+                .as_ref()
+                .map(|root| root.entry_rel_path.clone()),
+            api_send: crate::web_host_bridge::bridge_enabled(&bridge.capabilities),
             nodes_route: config
                 .orbit_route
                 .map(|route| (route.project_id, route.instance_id)),

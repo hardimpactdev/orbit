@@ -1,49 +1,36 @@
-//! Host RPC, pull-request diff, SSE event stream, and host-action endpoints for
-//! [`super::web_bridge::WebBridge`].
+//! The shell's half of a bridged panel's `/conn/*` surface. The persistent panel service serves
+//! the endpoints and checks their requests; Commander performs what only it can and streams what
+//! only it sees:
 //!
-//! Security model:
-//! - A panel whose registration enables the bridge (`api.send`, at an origin that registration
-//!   names) may use every endpoint here. No panel id and no install location takes part; older
-//!   capability names grant nothing.
-//! - Every `/conn/*` endpoint requires the session's 256-bit bearer token, serves only requests
-//!   without an `Origin` or from the panel's mounted registered origin (the bridge's own loopback
-//!   origin for static files), and keeps its safety checks: the allowed Conn calls and the
-//!   commands that may be dispatched, typed parsing and size limits, and URL validation on host
-//!   actions.
-//! - Server RPCs and streams route through the owning thread's live `conn_client::Connection`
-//!   (primary or linked environment automatically), so server bearer tokens never enter CEF.
+//! - **Forwarded requests.** A page's allowed Conn call or pull-request diff runs on the owning
+//!   thread's live `conn_client::Connection` (primary or linked environment), so server bearer
+//!   tokens never enter CEF or the service; a host action goes to the app. Each answer is a
+//!   [`ForwardOutcome`], rendered by the service exactly as the in-process bridge rendered it.
+//! - **Events.** The owner's server refreshes and shell updates, and the app's Orbit Tasks feed,
+//!   go to the session's `/conn/events` streams ([`upstream_pump`]).
+//!
+//! The request types and their checks are the wire protocol's (`conn-panel-service-proto`): one
+//! definition for the service and the shell.
 
 use std::collections::HashSet;
-use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
-use conn_client::{ClientError, Connection, StreamId};
+use conn_client::{ClientError, Connection};
 use conn_desktop::orbit::OrbitRealtimeEvent;
 use conn_desktop::orbit::client::TasksInvalidation;
 use conn_desktop::orbit::realtime::TasksLiveStatus;
+use conn_panel_service_proto::{
+    BridgeSessionId, ForwardOutcome, ShellToService, SseEvent, SseEventName,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use super::web_bridge::{build_http_response, json_error_body, read_exact_body_bytes};
-use crate::orbit_tasks::OrbitTasksRuntime;
-
-/// Maximum request body accepted by `/conn/rpc`, `/conn/pull-requests/diff`, and `/conn/host-action`.
-const MAX_HOST_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum UTF-8 byte length of a prompt submitted through `HostPanelAction::SendPrompt`.
-const MAX_PROMPT_BYTES: usize = 256 * 1024;
-/// Maximum concurrent `GET /conn/events` SSE clients per bridge instance.
-const MAX_SSE_CLIENTS: usize = 8;
-/// Interval between SSE keepalive comments so dropped sockets are detected promptly.
-const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
-/// Upper bound for writing one SSE frame so a stalled client cannot block bridge shutdown.
-const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub use conn_panel_service_proto::MAX_PROMPT_BYTES;
 
 use super::web_bridge::CAPABILITY_API_SEND;
+use crate::orbit_tasks::OrbitTasksRuntime;
+use crate::panel_session::ServiceTransport;
 
 /// Whether `capabilities` holds the bridge switch: the whole bridge, or nothing.
 #[must_use]
@@ -306,67 +293,6 @@ impl PullRequestCodeTarget {
     }
 }
 
-/// Live host handles wired into [`super::web_bridge::WebBridge`] for bridged panels.
-#[derive(Clone, Default)]
-pub struct HostBridgeRuntime {
-    /// Dynamic owning thread [`Connection`] (`primary` or linked environment).
-    pub connection: Option<watch::Receiver<Option<Connection>>>,
-    /// App-owned Orbit Tasks NATS runtime for the `orbit_tasks` events.
-    pub orbit_tasks: Option<Arc<OrbitTasksRuntime>>,
-    /// Channel delivering validated [`HostPanelAction`] intents to `WebPanelHost`.
-    pub host_action_tx: Option<mpsc::Sender<HostPanelAction>>,
-}
-
-impl fmt::Debug for HostBridgeRuntime {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HostBridgeRuntime")
-            .field("has_connection", &self.connection.is_some())
-            .field("has_orbit_tasks", &self.orbit_tasks.is_some())
-            .field("has_host_action_tx", &self.host_action_tx.is_some())
-            .finish()
-    }
-}
-
-/// Shared state held inside `BridgeState` for `/conn/*` endpoints.
-#[derive(Debug)]
-pub struct HostBridgeState {
-    /// The registered origin the panel is mounted at (the bridge's own origin for static files);
-    /// `None` serves no page origin.
-    pub mounted_origin: Option<String>,
-    pub runtime: HostBridgeRuntime,
-    active_sse: Arc<AtomicUsize>,
-}
-
-impl HostBridgeState {
-    pub fn new(mounted_origin: Option<String>, runtime: HostBridgeRuntime) -> Self {
-        Self {
-            mounted_origin,
-            runtime,
-            active_sse: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    /// The bridge-wide origin rule, re-checked here: no `Origin`, or the mounted origin.
-    fn origin_allowed(&self, origin: Option<&str>) -> bool {
-        origin.is_none_or(|origin| self.mounted_origin.as_deref() == Some(origin))
-    }
-
-    fn current_connection(&self) -> Option<Connection> {
-        self.runtime
-            .connection
-            .as_ref()
-            .and_then(|rx| rx.borrow().clone())
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConnRpcRequest {
-    method: String,
-    #[serde(default)]
-    payload: Value,
-}
-
 /// Checks whether a bridged panel may call `method` (and for `orchestration.dispatchCommand`,
 /// its `payload.type`): the allowed Conn calls, the same list for every bridged panel.
 #[must_use]
@@ -467,1542 +393,247 @@ pub fn validate_host_action(
     }
 }
 
-fn client_error_response(err: ClientError, cors: &str) -> Vec<u8> {
-    let json_ct = Some("application/json; charset=utf-8");
-    match err {
-        ClientError::Rpc(rpc_err) => {
-            let body = serde_json::to_vec(&json!({
-                "ok": false,
-                "kind": "rpc",
-                "error": rpc_err,
-            }))
-            .unwrap_or_else(|_| json_error_body("RPC failed"));
-            build_http_response(200, "OK", json_ct, cors, &body)
-        }
-        other => {
-            let body = serde_json::to_vec(&json!({
-                "ok": false,
-                "kind": "connection",
-                "error": other.to_string(),
-            }))
-            .unwrap_or_else(|_| json_error_body("Server connection error"));
-            build_http_response(502, "Bad Gateway", json_ct, cors, &body)
-        }
-    }
+/// The app's form of a host action the service forwarded: the same JSON on both sides.
+#[must_use]
+pub fn host_action_from_wire(
+    action: &conn_panel_service_proto::HostPanelAction,
+) -> Option<HostPanelAction> {
+    serde_json::to_value(action)
+        .ok()
+        .and_then(|value| serde_json::from_value(value).ok())
 }
 
-/// Handles `POST /conn/rpc`.
-pub async fn handle_conn_rpc(
-    stream: &mut TcpStream,
-    origin: Option<&str>,
-    body_prefix: Vec<u8>,
-    content_length: usize,
-    capabilities: &HashSet<String>,
-    host: &HostBridgeState,
-    cors: &str,
-) -> Vec<u8> {
-    let json_ct = Some("application/json; charset=utf-8");
-    if !host.origin_allowed(origin) {
-        return build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Origin not allowed"),
-        );
-    }
-    if !bridge_enabled(capabilities) {
-        return build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Missing capability: api.send"),
-        );
-    }
-    if content_length > MAX_HOST_JSON_BODY_BYTES {
-        return build_http_response(
-            413,
-            "Payload Too Large",
-            json_ct,
-            cors,
-            &json_error_body("Request payload too large"),
-        );
-    }
-    let Some(raw) = read_exact_body_bytes(stream, body_prefix, content_length).await else {
-        return build_http_response(
-            400,
-            "Bad Request",
-            json_ct,
-            cors,
-            &json_error_body("Incomplete request body"),
-        );
-    };
-    let req = match serde_json::from_slice::<ConnRpcRequest>(&raw) {
-        Ok(req) => req,
-        Err(err) => {
-            return build_http_response(
-                400,
-                "Bad Request",
-                json_ct,
-                cors,
-                &json_error_body(&format!("Invalid RPC payload: {err}")),
-            );
-        }
-    };
-    let payload = if req.payload.is_null() {
-        json!({})
-    } else {
-        req.payload
-    };
-    if !is_conn_rpc_allowed(capabilities, &req.method, &payload) {
-        return build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Method not allowed for panels"),
-        );
-    }
-    let Some(conn) = host.current_connection() else {
-        let body = serde_json::to_vec(&json!({
-            "ok": false,
-            "kind": "no_connection",
-            "error": "Not connected to a Conn server",
-        }))
-        .unwrap_or_else(|_| json_error_body("Not connected to a Conn server"));
-        return build_http_response(503, "Service Unavailable", json_ct, cors, &body);
-    };
-    match conn.call_json(&req.method, payload).await {
-        Ok(result) => {
-            let body = serde_json::to_vec(&json!({ "ok": true, "result": result }))
-                .unwrap_or_else(|_| json_error_body("Failed to serialize RPC response"));
-            build_http_response(200, "OK", json_ct, cors, &body)
-        }
-        Err(err) => client_error_response(err, cors),
-    }
-}
-
-/// Handles `POST /conn/pull-requests/diff`, proxying `conn.pull_request_diff_page(...)`.
-pub async fn handle_conn_pull_request_diff(
-    stream: &mut TcpStream,
-    origin: Option<&str>,
-    body_prefix: Vec<u8>,
-    content_length: usize,
-    capabilities: &HashSet<String>,
-    host: &HostBridgeState,
-    cors: &str,
-) -> Vec<u8> {
-    let json_ct = Some("application/json; charset=utf-8");
-    if !host.origin_allowed(origin) {
-        return build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Origin not allowed"),
-        );
-    }
-    if !bridge_enabled(capabilities) {
-        return build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Missing capability: api.send"),
-        );
-    }
-    if content_length > MAX_HOST_JSON_BODY_BYTES {
-        return build_http_response(
-            413,
-            "Payload Too Large",
-            json_ct,
-            cors,
-            &json_error_body("Request payload too large"),
-        );
-    }
-    let Some(raw) = read_exact_body_bytes(stream, body_prefix, content_length).await else {
-        return build_http_response(
-            400,
-            "Bad Request",
-            json_ct,
-            cors,
-            &json_error_body("Incomplete request body"),
-        );
-    };
-    let input = match serde_json::from_slice::<conn_contract::PullRequestDiffInput>(&raw) {
-        Ok(input) => input,
-        Err(err) => {
-            return build_http_response(
-                400,
-                "Bad Request",
-                json_ct,
-                cors,
-                &json_error_body(&format!("Invalid pull request diff input: {err}")),
-            );
-        }
-    };
-    let Some(conn) = host.current_connection() else {
-        let body = serde_json::to_vec(&json!({
-            "ok": false,
-            "kind": "no_connection",
-            "error": "Not connected to a Conn server",
-        }))
-        .unwrap_or_else(|_| json_error_body("Not connected to a Conn server"));
-        return build_http_response(503, "Service Unavailable", json_ct, cors, &body);
-    };
-    match conn.pull_request_diff_page(input).await {
-        Ok(result) => {
-            let body = serde_json::to_vec(&json!({ "ok": true, "result": result }))
-                .unwrap_or_else(|_| json_error_body("Failed to serialize diff response"));
-            build_http_response(200, "OK", json_ct, cors, &body)
-        }
-        Err(err) => client_error_response(err, cors),
-    }
-}
-
-/// Handles `POST /conn/host-action`.
-pub async fn handle_conn_host_action(
-    stream: &mut TcpStream,
-    origin: Option<&str>,
-    body_prefix: Vec<u8>,
-    content_length: usize,
-    capabilities: &HashSet<String>,
-    host: &HostBridgeState,
-    cors: &str,
-) -> Vec<u8> {
-    let json_ct = Some("application/json; charset=utf-8");
-    if !host.origin_allowed(origin) {
-        return build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Origin not allowed"),
-        );
-    }
-    if !bridge_enabled(capabilities) {
-        return build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Missing capability: api.send"),
-        );
-    }
-    if content_length > MAX_HOST_JSON_BODY_BYTES {
-        return build_http_response(
-            413,
-            "Payload Too Large",
-            json_ct,
-            cors,
-            &json_error_body("Request payload too large"),
-        );
-    }
-    let Some(raw) = read_exact_body_bytes(stream, body_prefix, content_length).await else {
-        return build_http_response(
-            400,
-            "Bad Request",
-            json_ct,
-            cors,
-            &json_error_body("Incomplete request body"),
-        );
-    };
-    let action = match serde_json::from_slice::<HostPanelAction>(&raw) {
-        Ok(action) => action,
-        Err(err) => {
-            return build_http_response(
-                400,
-                "Bad Request",
-                json_ct,
-                cors,
-                &json_error_body(&format!("Invalid host action: {err}")),
-            );
-        }
-    };
-    if let Err((status, msg)) = validate_host_action(capabilities, &action) {
-        let reason = if status == 403 {
-            "Forbidden"
-        } else {
-            "Bad Request"
-        };
-        return build_http_response(status, reason, json_ct, cors, &json_error_body(msg));
-    }
-    let Some(tx) = &host.runtime.host_action_tx else {
-        return build_http_response(
-            503,
-            "Service Unavailable",
-            json_ct,
-            cors,
-            &json_error_body("Host action channel is unavailable"),
-        );
-    };
-    match tx.try_send(action) {
-        Ok(()) => build_http_response(200, "OK", json_ct, cors, br#"{"ok":true}"#),
-        Err(mpsc::error::TrySendError::Full(_)) => build_http_response(
-            429,
-            "Too Many Requests",
-            json_ct,
-            cors,
-            &json_error_body("Host action queue is full"),
-        ),
-        Err(mpsc::error::TrySendError::Closed(_)) => build_http_response(
-            503,
-            "Service Unavailable",
-            json_ct,
-            cors,
-            &json_error_body("Host action receiver closed"),
-        ),
-    }
-}
-
-struct SseClientGuard(Arc<AtomicUsize>);
-
-impl Drop for SseClientGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-fn try_acquire_sse_slot(counter: &Arc<AtomicUsize>) -> Option<SseClientGuard> {
-    let mut current = counter.load(Ordering::Relaxed);
-    loop {
-        if current >= MAX_SSE_CLIENTS {
-            return None;
-        }
-        match counter.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return Some(SseClientGuard(Arc::clone(counter))),
-            Err(next) => current = next,
-        }
+/// The outcome of a forwarded Conn call: its result, the server's domain error, or a failed
+/// connection.
+#[must_use]
+pub fn client_outcome(result: Result<Value, ClientError>) -> ForwardOutcome {
+    match result {
+        Ok(result) => ForwardOutcome::Ok { result },
+        Err(ClientError::Rpc(error)) => ForwardOutcome::RpcDomainError { error },
+        Err(other) => ForwardOutcome::UpstreamConnectionError {
+            error: other.to_string(),
+        },
     }
 }
 
 fn live_status_str(status: TasksLiveStatus) -> &'static str {
     match status {
-        TasksLiveStatus::Connecting => "connecting",
         TasksLiveStatus::Live => "live",
-        TasksLiveStatus::Polling => "polling",
+        TasksLiveStatus::Connecting => "connecting",
+        _ => "polling",
     }
 }
 
-fn format_sse_event(event: &str, data: &Value) -> Vec<u8> {
-    let payload = serde_json::to_string(data).unwrap_or_else(|_| "null".to_owned());
-    format!("event: {event}\ndata: {payload}\n\n").into_bytes()
-}
+/// The server streams a bridged page subscribes to, with their event names.
+const SERVER_STREAMS: [(&str, SseEventName); 3] = [
+    (
+        "pullRequests.subscribeLinkedThreadRefreshes",
+        SseEventName::PullRequestsLinkedThreadRefresh,
+    ),
+    (
+        "pullRequests.subscribeRefreshes",
+        SseEventName::PullRequestsRefresh,
+    ),
+    (
+        "orchestration.subscribeShell",
+        SseEventName::OrchestrationShell,
+    ),
+];
 
-async fn write_sse_with_timeout(
-    write_half: &mut tokio::net::tcp::WriteHalf<'_>,
-    bytes: &[u8],
-) -> Result<(), ()> {
-    match tokio::time::timeout(SSE_WRITE_TIMEOUT, write_half.write_all(bytes)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) | Err(_) => Err(()),
-    }
-}
-
-enum ServerStreamMsg {
-    Event(&'static str, Value),
-    /// A forwarded `conn-client` stream ended unexpectedly (for example, on WS reconnect), so the
-    /// SSE response should close and let the panel's `EventSource` reconnect and re-subscribe.
-    Ended,
-}
-
-struct ActiveServerStreams {
-    connection: Option<Connection>,
-    stream_ids: Vec<StreamId>,
-    forward_tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-impl ActiveServerStreams {
-    fn empty() -> Self {
-        Self {
-            connection: None,
-            stream_ids: Vec::new(),
-            forward_tasks: Vec::new(),
-        }
-    }
-
-    fn has_active(&self) -> bool {
-        !self.forward_tasks.is_empty()
-    }
-
-    fn cancel_all(&mut self) {
-        for task in self.forward_tasks.drain(..) {
-            task.abort();
-        }
-        if let Some(conn) = self.connection.take() {
-            for id in self.stream_ids.drain(..) {
-                conn.cancel_stream(id);
-            }
-        } else {
-            self.stream_ids.clear();
-        }
-    }
-
-    fn open_for(
-        &mut self,
-        conn: Option<Connection>,
-        capabilities: &HashSet<String>,
-        out_tx: &mpsc::Sender<ServerStreamMsg>,
-    ) {
-        self.cancel_all();
-        let Some(conn) = conn else {
-            return;
-        };
-        if !bridge_enabled(capabilities) {
-            return;
-        }
-        let subs: [(&'static str, &'static str); 3] = [
-            (
-                "pullRequests.subscribeLinkedThreadRefreshes",
-                "pullRequests.linkedThreadRefresh",
-            ),
-            ("pullRequests.subscribeRefreshes", "pullRequests.refresh"),
-            ("orchestration.subscribeShell", "orchestration.shell"),
-        ];
-        for (rpc_tag, sse_event) in subs {
-            let (stream_id, mut rx) = conn.stream_json(rpc_tag, json!({}));
-            self.stream_ids.push(stream_id);
-            let tx = out_tx.clone();
-            let handle = tokio::spawn(async move {
-                while let Some(item) = rx.recv().await {
-                    if tx
-                        .send(ServerStreamMsg::Event(sse_event, item))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                // Only reached when `conn-client` drops the stream (e.g., WS disconnect/reconnect),
-                // not when `cancel_all()` aborts this task.
-                let _ = tx.send(ServerStreamMsg::Ended).await;
-            });
-            self.forward_tasks.push(handle);
-        }
-        self.connection = Some(conn);
-    }
-}
-
-impl Drop for ActiveServerStreams {
-    fn drop(&mut self) {
-        self.cancel_all();
-    }
-}
-
-/// Streams SSE events for `GET /conn/events`, handling auth/origin/capability checks, live
-/// `Connection` swaps, Orbit Tasks NATS updates, and clean cancellation on disconnect or shutdown.
-pub async fn handle_conn_events_sse(
-    stream: &mut TcpStream,
-    origin: Option<&str>,
-    capabilities: &HashSet<String>,
-    host: &HostBridgeState,
-    mut shutdown_rx: watch::Receiver<bool>,
-    cors: &str,
+/// Relays the owner's server streams and the Orbit Tasks feed to `session_id`'s `/conn/events`
+/// streams until it is aborted. A new connection (or none) re-subscribes the server streams; the
+/// `connection` event itself comes from the session's configuration.
+pub async fn upstream_pump(
+    session_id: BridgeSessionId,
+    transport: std::sync::Weak<dyn ServiceTransport>,
+    mut connection: watch::Receiver<Option<Connection>>,
+    orbit_tasks: Option<Arc<OrbitTasksRuntime>>,
 ) {
-    let json_ct = Some("application/json; charset=utf-8");
-    if !host.origin_allowed(origin) {
-        let resp = build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Origin not allowed"),
-        );
-        let _ = stream.write_all(&resp).await;
-        let _ = stream.shutdown().await;
-        return;
-    }
-    if !bridge_enabled(capabilities) {
-        let resp = build_http_response(
-            403,
-            "Forbidden",
-            json_ct,
-            cors,
-            &json_error_body("Missing capability: api.send"),
-        );
-        let _ = stream.write_all(&resp).await;
-        let _ = stream.shutdown().await;
-        return;
-    }
-    let Some(_sse_guard) = try_acquire_sse_slot(&host.active_sse) else {
-        let resp = build_http_response(
-            429,
-            "Too Many Requests",
-            json_ct,
-            cors,
-            &json_error_body("Too many concurrent event streams"),
-        );
-        let _ = stream.write_all(&resp).await;
-        let _ = stream.shutdown().await;
-        return;
+    // Held weakly: the app owns the transport, and this task never outlives it by holding it.
+    let push = |name: SseEventName, data: Value| {
+        if let Some(transport) = transport.upgrade() {
+            let _ = transport.send(ShellToService::PushSseEvent {
+                session_id,
+                event: SseEvent { name, data },
+            });
+        }
     };
-
-    let (mut read_half, mut write_half) = stream.split();
-
-    let head = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: text/event-stream; charset=utf-8\r\n\
-         Cache-Control: no-cache, no-transform\r\n\
-         Connection: close\r\n\
-         {cors}\r\n"
-    );
-    if write_sse_with_timeout(&mut write_half, head.as_bytes())
-        .await
-        .is_err()
-    {
-        return;
-    }
-
-    // The bridge switch subscribes to every stream: the owner's server refreshes and shell
-    // updates, and the app's Orbit Tasks feed.
-    let (mut server_tx, mut server_rx) = mpsc::channel::<ServerStreamMsg>(128);
-    let mut server_streams = ActiveServerStreams::empty();
-    let mut conn_rx = host.runtime.connection.clone();
-    let initial_conn = conn_rx
-        .as_mut()
-        .and_then(|rx| rx.borrow_and_update().clone());
-    let connected = initial_conn.is_some();
-    if write_sse_with_timeout(
-        &mut write_half,
-        &format_sse_event("connection", &json!({ "connected": connected })),
-    )
-    .await
-    .is_err()
-    {
-        return;
-    }
-    server_streams.open_for(initial_conn, capabilities, &server_tx);
-
-    let mut orbit_status_rx = host
-        .runtime
-        .orbit_tasks
-        .as_ref()
-        .and_then(|rt| rt.live_status());
-    let mut orbit_inv_rx = host
-        .runtime
-        .orbit_tasks
+    let mut orbit_status = orbit_tasks.as_ref().and_then(|rt| rt.live_status());
+    let mut invalidations = orbit_tasks
         .as_ref()
         .and_then(|rt| rt.subscribe_task_invalidations());
-    let mut orbit_events_rx = host
-        .runtime
-        .orbit_tasks
+    let mut orbit_events = orbit_tasks
         .as_ref()
         .and_then(|rt| rt.subscribe_orbit_events());
-    let initial_status = orbit_status_rx
-        .as_mut()
-        .map_or("polling", |rx| live_status_str(*rx.borrow_and_update()));
-    if write_sse_with_timeout(
-        &mut write_half,
-        &format_sse_event("orbit.tasks.status", &json!({ "status": initial_status })),
-    )
-    .await
-    .is_err()
-    {
-        return;
+    if let Some(rx) = orbit_status.as_mut() {
+        let status = live_status_str(*rx.borrow_and_update());
+        push(SseEventName::OrbitTasksStatus, json!({ "status": status }));
     }
-
-    let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip the immediate first tick so we don't emit a redundant keepalive on connect.
-    keepalive.tick().await;
-    let mut eof_buf = [0u8; 64];
-
     loop {
-        if *shutdown_rx.borrow() {
-            break;
+        let current = connection.borrow_and_update().clone();
+        let (tx, mut rx) = mpsc::channel::<(SseEventName, Value)>(128);
+        let mut forwards = Vec::new();
+        let mut streams = Vec::new();
+        if let Some(conn) = &current {
+            for (tag, name) in SERVER_STREAMS {
+                let (stream_id, mut items) = conn.stream_json(tag, json!({}));
+                streams.push(stream_id);
+                let tx = tx.clone();
+                forwards.push(tokio::spawn(async move {
+                    while let Some(item) = items.recv().await {
+                        if tx.send((name, item)).await.is_err() {
+                            return;
+                        }
+                    }
+                }));
+            }
         }
-        tokio::select! {
-            res = shutdown_rx.changed() => {
-                if res.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            read_res = read_half.read(&mut eof_buf) => {
-                if matches!(read_res, Ok(0) | Err(_)) {
-                    break;
-                }
-            }
-            _ = keepalive.tick() => {
-                if write_sse_with_timeout(&mut write_half, b": keepalive\n\n").await.is_err() {
-                    break;
-                }
-            }
-            Some(msg) = server_rx.recv() => {
-                match msg {
-                    ServerStreamMsg::Event(event_name, item) => {
-                        if write_sse_with_timeout(&mut write_half, &format_sse_event(event_name, &item))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+        drop(tx);
+        let reconnect = loop {
+            tokio::select! {
+                changed = connection.changed() => {
+                    if changed.is_err() {
+                        break false;
                     }
-                    ServerStreamMsg::Ended => {
-                        if server_streams.has_active() {
-                            break;
-                        }
+                    break true;
+                }
+                Some((name, item)) = rx.recv() => push(name, item),
+                status = async {
+                    match orbit_status.as_mut() {
+                        Some(rx) => rx.changed().await.is_ok(),
+                        None => std::future::pending::<bool>().await,
                     }
-                }
-            }
-            changed = async {
-                match conn_rx.as_mut() {
-                    Some(rx) => rx.changed().await.is_ok(),
-                    None => std::future::pending::<bool>().await,
-                }
-            } => {
-                if !changed {
-                    conn_rx = None;
-                    continue;
-                }
-                let next_conn = conn_rx
-                    .as_mut()
-                    .and_then(|rx| rx.borrow_and_update().clone());
-                server_streams.cancel_all();
-                let (next_tx, next_rx) = mpsc::channel::<ServerStreamMsg>(128);
-                server_tx = next_tx;
-                server_rx = next_rx;
-                let connected = next_conn.is_some();
-                if write_sse_with_timeout(
-                    &mut write_half,
-                    &format_sse_event("connection", &json!({ "connected": connected })),
-                )
-                .await
-                .is_err()
-                {
-                    break;
-                }
-                server_streams.open_for(next_conn, capabilities, &server_tx);
-            }
-            status_changed = async {
-                match orbit_status_rx.as_mut() {
-                    Some(rx) => rx.changed().await.is_ok(),
-                    None => std::future::pending::<bool>().await,
-                }
-            } => {
-                if !status_changed {
-                    orbit_status_rx = None;
-                    continue;
-                }
-                if let Some(rx) = orbit_status_rx.as_mut() {
-                    let status = live_status_str(*rx.borrow_and_update());
-                    if write_sse_with_timeout(
-                        &mut write_half,
-                        &format_sse_event("orbit.tasks.status", &json!({ "status": status })),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            inv = async {
-                match orbit_inv_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let target = match inv {
-                    Ok(target) => target,
-                    Err(broadcast::error::RecvError::Lagged(_)) => TasksInvalidation::List,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        orbit_inv_rx = None;
+                } => {
+                    if !status {
+                        orbit_status = None;
                         continue;
                     }
-                };
-                let data = match target {
-                    TasksInvalidation::List => json!({ "kind": "list" }),
-                    TasksInvalidation::Task(task_id) => json!({ "kind": "task", "taskId": task_id }),
-                };
-                if write_sse_with_timeout(
-                    &mut write_half,
-                    &format_sse_event("orbit.tasks.invalidation", &data),
-                )
-                .await
-                .is_err()
-                {
-                    break;
+                    if let Some(rx) = orbit_status.as_mut() {
+                        let status = live_status_str(*rx.borrow_and_update());
+                        push(SseEventName::OrbitTasksStatus, json!({ "status": status }));
+                    }
+                }
+                invalidation = async {
+                    match invalidations.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let target = match invalidation {
+                        Ok(target) => target,
+                        Err(broadcast::error::RecvError::Lagged(_)) => TasksInvalidation::List,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            invalidations = None;
+                            continue;
+                        }
+                    };
+                    let data = match target {
+                        TasksInvalidation::List => json!({ "kind": "list" }),
+                        TasksInvalidation::Task(task_id) => {
+                            json!({ "kind": "task", "taskId": task_id })
+                        }
+                    };
+                    push(SseEventName::OrbitTasksInvalidation, data);
+                }
+                event = async {
+                    match orbit_events.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let invalidate = match event {
+                        Ok(OrbitRealtimeEvent::PullRequestsInvalidated)
+                        | Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Ok(_) => false,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            orbit_events = None;
+                            false
+                        }
+                    };
+                    if invalidate {
+                        push(
+                            SseEventName::OrbitPullRequestsInvalidation,
+                            json!({ "kind": "list" }),
+                        );
+                    }
                 }
             }
-            orbit_ev = async {
-                match orbit_events_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let invalidate_prs = match orbit_ev {
-                    Ok(OrbitRealtimeEvent::PullRequestsInvalidated)
-                    | Err(broadcast::error::RecvError::Lagged(_)) => true,
-                    Ok(_) => false,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        orbit_events_rx = None;
-                        false
-                    }
-                };
-                if invalidate_prs
-                    && write_sse_with_timeout(
-                        &mut write_half,
-                        &format_sse_event(
-                            "orbit.pull_requests.invalidation",
-                            &json!({ "kind": "list" }),
-                        ),
-                    )
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+        };
+        for forward in forwards {
+            forward.abort();
+        }
+        if let Some(conn) = &current {
+            for id in streams {
+                conn.cancel_stream(id);
             }
         }
+        if !reconnect {
+            return;
+        }
     }
-
-    server_streams.cancel_all();
-    let _ = write_half.shutdown().await;
 }
 
 #[cfg(test)]
 mod tests {
-    use conn_desktop::orbit::client::OrbitTasksClient;
-    use conn_desktop::orbit::fixtures::{FixtureScenario, FixtureTransport};
-
     use super::*;
-    use crate::web_bridge::{WebBridge, WebBridgeConfig};
-
-    /// Ceiling (not a sleep) for SSE reads in tests: generous enough for heavily parallel
-    /// test runs, while EOF and deadline-expiry assertions still fail fast on real bugs.
-    const SSE_TEST_DEADLINE: Duration = Duration::from_secs(15);
 
     fn bridged() -> HashSet<String> {
         HashSet::from([CAPABILITY_API_SEND.to_owned()])
     }
 
-    /// The older capability names a registration may still carry. They grant nothing.
-    fn older_names() -> HashSet<String> {
-        [
-            "conn.rpc.linked_items",
-            "conn.rpc.pull_requests",
-            "conn.events.linked_items",
-            "conn.events.orbit_tasks",
-            "conn.events.pull_requests",
-            "conn.host.actions",
-            "mcp.servers",
-            "mcp.connect",
-            "mcp.call",
-            "mcp.configure",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-    }
-
     #[test]
-    fn the_switch_alone_enables_the_bridge() {
-        assert!(bridge_enabled(&bridged()));
-        assert!(!bridge_enabled(&older_names()));
-        assert!(!bridge_enabled(&HashSet::new()));
-        let mut both = older_names();
-        both.extend(bridged());
-        assert!(bridge_enabled(&both));
-    }
-
-    #[test]
-    fn conn_rpc_allowlist_is_one_list_for_every_bridged_panel() {
-        let bridged = bridged();
-        for method in LINKED_ITEMS_RPC_METHODS
-            .iter()
-            .chain(PULL_REQUESTS_RPC_METHODS)
-        {
-            assert!(
-                is_conn_rpc_allowed(&bridged, method, &json!({})),
-                "{method}"
-            );
-            assert!(
-                !is_conn_rpc_allowed(&older_names(), method, &json!({})),
-                "older names alone: {method}"
-            );
-        }
-        for command in LINKED_ITEMS_DISPATCH_COMMANDS {
-            assert!(is_conn_rpc_allowed(
-                &bridged,
-                "orchestration.dispatchCommand",
-                &json!({ "type": command })
-            ));
-        }
-        // The safety checks still refuse what they refused before: other commands, a missing
-        // command type, and calls outside the list.
-        for payload in [
-            json!({ "type": "thread.turn.start" }),
-            json!({ "type": "thread.delete" }),
-            json!({}),
-            json!({ "type": 7 }),
-        ] {
-            assert!(
-                !is_conn_rpc_allowed(&bridged, "orchestration.dispatchCommand", &payload),
-                "{payload}"
-            );
-        }
-        for method in [
-            "testLogins.reveal",
-            "orchestration.dispatchCommands",
-            "server.setConfig",
-            "",
-        ] {
-            assert!(
-                !is_conn_rpc_allowed(&bridged, method, &json!({})),
-                "{method}"
-            );
-        }
-    }
-
-    #[test]
-    fn any_bridged_panel_may_call_any_host_action_with_the_same_validation() {
-        let bridged = bridged();
-        let valid = [
-            HostPanelAction::OpenPullRequest {
-                project_id: Some("p1".to_owned()),
-                host: "github.com".to_owned(),
-                repository: "nckrtl/conn".to_owned(),
-                number: 1,
-                url: "https://github.com/nckrtl/conn/pull/1".to_owned(),
-            },
-            HostPanelAction::OpenPullRequestsInbox,
-            HostPanelAction::OpenIssue {
-                project_id: "p1".to_owned(),
-                tracker: "github".to_owned(),
-                host: "github.com".to_owned(),
-                scope: "nckrtl/conn".to_owned(),
-                key: "1".to_owned(),
-                display_key: "#1".to_owned(),
-                url: "https://github.com/nckrtl/conn/issues/1".to_owned(),
-            },
-            HostPanelAction::OpenExternal {
-                url: "https://github.com/nckrtl/conn/pull/1".to_owned(),
-            },
-            HostPanelAction::SendPrompt {
-                prompt: "Fix CI".to_owned(),
-            },
-            HostPanelAction::OpenTaskAgent {
-                environment_id: "e1".to_owned(),
-                thread_id: "t1".to_owned(),
-                task_id: Some(7),
-                agent_label: None,
-                agent_role: None,
-            },
-            HostPanelAction::CloseTaskAgent,
-            HostPanelAction::OpenTab {
-                url: "https://example.com".to_owned(),
-                background: true,
-            },
-        ];
-        for action in &valid {
-            assert_eq!(validate_host_action(&bridged, action), Ok(()), "{action:?}");
-            assert_eq!(
-                validate_host_action(&older_names(), action),
-                Err((403, "Missing capability: api.send")),
-                "older names alone: {action:?}"
-            );
-        }
-
-        // URL validation and payload limits refuse what they refused before.
-        let refused = [
-            HostPanelAction::OpenExternal {
-                url: "javascript:alert(1)".to_owned(),
-            },
-            HostPanelAction::OpenTab {
-                url: "file:///etc/passwd".to_owned(),
-                background: false,
-            },
-            HostPanelAction::OpenIssue {
-                project_id: "p1".to_owned(),
-                tracker: "github".to_owned(),
-                host: "github.com".to_owned(),
-                scope: "nckrtl/conn".to_owned(),
-                key: "1".to_owned(),
-                display_key: "#1".to_owned(),
-                url: "file:///etc/passwd".to_owned(),
-            },
-            HostPanelAction::OpenPullRequest {
-                project_id: None,
-                host: "github.com".to_owned(),
-                repository: "nckrtl/conn".to_owned(),
-                number: 0,
-                url: "https://github.com/nckrtl/conn/pull/1".to_owned(),
-            },
-            HostPanelAction::SendPrompt {
-                prompt: "   ".to_owned(),
-            },
-            HostPanelAction::OpenTaskAgent {
-                environment_id: " ".to_owned(),
-                thread_id: "t1".to_owned(),
-                task_id: None,
-                agent_label: None,
-                agent_role: None,
-            },
-        ];
-        for action in &refused {
-            assert!(
-                matches!(validate_host_action(&bridged, action), Err((400, _))),
-                "{action:?}"
-            );
-        }
-    }
-
-    async fn raw_http(
-        port: u16,
-        method: &str,
-        path: &str,
-        token: &str,
-        origin: Option<&str>,
-        body: Option<&str>,
-    ) -> String {
-        let mut stream = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .expect("connect");
-        let payload = body.unwrap_or("");
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
-        );
-        if let Some(o) = origin {
-            req.push_str(&format!("Origin: {o}\r\n"));
-        }
-        if body.is_some() {
-            req.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                payload.len()
-            ));
-        }
-        req.push_str("\r\n");
-        req.push_str(payload);
-        stream.write_all(req.as_bytes()).await.expect("write");
-        let mut resp = Vec::new();
-        stream.read_to_end(&mut resp).await.expect("read");
-        String::from_utf8_lossy(&resp).into_owned()
-    }
-
-    #[tokio::test]
-    async fn bridge_enforces_origin_allowlist_host_actions_and_orbit_sse() {
-        let client =
-            OrbitTasksClient::new(Arc::new(FixtureTransport::new(FixtureScenario::Default)));
-        let orbit_tasks = Arc::new(OrbitTasksRuntime::for_test_client(client.clone()));
-        let (_conn_tx, conn_rx) = watch::channel(None);
-        let (action_tx, mut action_rx) = mpsc::channel(8);
-
-        let capabilities = bridged();
-
-        let bridge = WebBridge::start_with_config(WebBridgeConfig {
-            capabilities,
-            host_runtime: Some(HostBridgeRuntime {
-                connection: Some(conn_rx),
-                orbit_tasks: Some(orbit_tasks),
-                host_action_tx: Some(action_tx),
-            }),
-            ..WebBridgeConfig::default()
-        })
-        .expect("start bridge");
-
-        let port = bridge.port();
-        let token = bridge.token().to_owned();
-        let good_origin = bridge.url();
-
-        // Foreign origin is rejected on /conn/rpc.
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/rpc",
-            &token,
-            Some("http://127.0.0.1:9999"),
-            Some(r#"{"method":"server.getConfig","payload":{}}"#),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 403"), "foreign origin: {resp}");
-
-        // Disallowed RPC method is rejected with 403.
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/rpc",
-            &token,
-            Some(&good_origin),
-            Some(r#"{"method":"testLogins.reveal","payload":{}}"#),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 403"), "disallowed rpc: {resp}");
-
-        // Allowed RPC without an active Connection returns 503 no_connection.
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/rpc",
-            &token,
-            Some(&good_origin),
-            Some(r#"{"method":"server.getConfig","payload":{}}"#),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 503"), "no connection: {resp}");
-        assert!(resp.contains("no_connection"), "body: {resp}");
-
-        // Valid host action reaches host_action_rx.
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/host-action",
-            &token,
-            Some(&good_origin),
-            Some(r#"{"action":"openExternal","url":"https://github.com/nckrtl/conn/pull/702"}"#),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 200"), "host action: {resp}");
-        assert_eq!(
-            action_rx.try_recv().ok(),
-            Some(HostPanelAction::OpenExternal {
-                url: "https://github.com/nckrtl/conn/pull/702".to_owned(),
-            })
-        );
-
-        // SSE stream delivers initial status and subsequent Orbit task invalidations.
-        let mut sse = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .expect("connect sse");
-        let req = format!(
-            "GET /conn/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: {good_origin}\r\n\r\n"
-        );
-        sse.write_all(req.as_bytes()).await.expect("write sse");
-
-        async fn read_until_contains(stream: &mut TcpStream, accum: &mut String, needle: &str) {
-            let mut chunk = [0u8; 4096];
-            let deadline = tokio::time::Instant::now() + SSE_TEST_DEADLINE;
-            while !accum.contains(needle) {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                assert!(
-                    !remaining.is_zero(),
-                    "timed out waiting for `{needle}` in `{accum}`"
-                );
-                let n = tokio::time::timeout(remaining, stream.read(&mut chunk))
-                    .await
-                    .expect("sse read timeout")
-                    .expect("read sse");
-                assert!(n > 0, "sse closed before `{needle}` in `{accum}`");
-                accum.push_str(&String::from_utf8_lossy(&chunk[..n]));
-            }
-        }
-
-        let mut sse_buf = String::new();
-        read_until_contains(&mut sse, &mut sse_buf, "event: orbit.tasks.status").await;
-        assert!(
-            sse_buf.contains("text/event-stream"),
-            "initial SSE head: {sse_buf}"
-        );
-
-        client.invalidate(TasksInvalidation::Task(42));
-        read_until_contains(&mut sse, &mut sse_buf, "\"taskId\":42").await;
-        assert!(
-            sse_buf.contains("event: orbit.tasks.invalidation"),
-            "invalidation SSE frame: {sse_buf}"
-        );
-
-        drop(bridge);
-    }
-
-    #[test]
-    fn the_retired_open_fleet_instance_action_no_longer_decodes() {
-        assert!(
-            serde_json::from_str::<HostPanelAction>(
-                r#"{"action":"openFleetInstance","instanceId":42}"#
-            )
-            .is_err(),
-            "Mission Control's native Fleet view is gone"
-        );
-    }
-
-    fn pull_request_code_body() -> Value {
-        json!({
-            "action": "openPullRequestCode",
-            "environmentId": "env-a",
-            "projectId": "proj-1",
-            "host": "github.com",
-            "expectedAccountId": "acct-1",
-            "repository": "nckrtl/conn",
-            "number": 715,
-            "baseSha": "a".repeat(40),
-            "headSha": "B".repeat(64),
-            "file": {
-                "changeType": "rename-changed",
-                "oldPath": "src/old.rs",
-                "newPath": "src/new.rs",
-            },
-            "line": 12,
-            "scrollTop": 480,
-        })
-    }
-
-    fn with(edit: impl FnOnce(&mut Value)) -> Value {
-        let mut body = pull_request_code_body();
-        edit(&mut body);
-        body
-    }
-
-    #[test]
-    fn open_pull_request_code_wire_shape_is_one_self_contained_target() {
-        let action: HostPanelAction =
-            serde_json::from_value(pull_request_code_body()).expect("decodes");
-        let HostPanelAction::OpenPullRequestCode(target) = &action else {
-            panic!("openPullRequestCode decodes to its own action: {action:?}");
-        };
-        assert_eq!(target.environment_id, "env-a");
-        assert_eq!(target.project_id, "proj-1");
-        assert_eq!(target.expected_account_id.as_deref(), Some("acct-1"));
-        assert_eq!(
-            target.file.change_type,
-            conn_contract::ReviewDiffChangeType::RenameChanged
-        );
-        assert_eq!(target.file.selected_path(), "src/new.rs");
-        assert_eq!((target.line, target.scroll_top), (Some(12), Some(480)));
-        assert!(!target.file.binary);
-        // It encodes back to the same canonical shape, `binary` and `null`s aside.
-        let encoded = serde_json::to_value(&action).expect("encodes");
-        assert_eq!(encoded["action"], "openPullRequestCode");
-        assert_eq!(encoded["file"]["newPath"], "src/new.rs");
-        assert_eq!(encoded["baseSha"], "a".repeat(40));
-        assert_eq!(validate_host_action(&bridged(), &action), Ok(()));
-        assert_eq!(
-            validate_host_action(&older_names(), &action),
-            Err((403, "Missing capability: api.send"))
-        );
-
-        // Optional fields may be left out; nothing else may be.
-        let minimal = with(|b| {
-            let o = b.as_object_mut().expect("object");
-            o.remove("expectedAccountId");
-            o.remove("line");
-            o.remove("scrollTop");
-        });
-        let action: HostPanelAction = serde_json::from_value(minimal).expect("minimal decodes");
-        assert_eq!(validate_host_action(&bridged(), &action), Ok(()));
-        for field in [
-            "environmentId",
-            "projectId",
-            "host",
-            "repository",
-            "number",
-            "baseSha",
-            "headSha",
-            "file",
-        ] {
-            let body = with(|b| {
-                b.as_object_mut().expect("object").remove(field);
-            });
-            assert!(
-                serde_json::from_value::<HostPanelAction>(body).is_err(),
-                "missing {field} is refused"
-            );
-        }
-        // Unknown or misspelled fields are refused rather than ignored.
-        for body in [
-            with(|b| b["threadId"] = json!("thread-1")),
-            with(|b| b["base_sha"] = json!("a".repeat(40))),
-            with(|b| b["file"]["path"] = json!("src/new.rs")),
-            with(|b| b["number"] = json!("715")),
-            with(|b| b["file"]["changeType"] = json!("modified")),
-            with(|b| b["line"] = json!(-1)),
-        ] {
-            assert!(
-                serde_json::from_value::<HostPanelAction>(body.clone()).is_err(),
-                "refused: {body}"
-            );
-        }
-    }
-
-    #[test]
-    fn open_pull_request_code_validation_requires_full_revisions_and_consistent_paths() {
-        let check = |body: Value| {
-            let action: HostPanelAction = serde_json::from_value(body).expect("decodes");
-            validate_host_action(&bridged(), &action)
-        };
-        let full_pair = "baseSha and headSha must be full 40- or 64-character commit hashes";
-        for (body, expected) in [
-            (with(|b| b["headSha"] = json!("abc1234")), full_pair),
-            (with(|b| b["baseSha"] = json!("")), full_pair),
-            (with(|b| b["baseSha"] = json!("g".repeat(40))), full_pair),
-            (with(|b| b["headSha"] = json!("a".repeat(41))), full_pair),
-            (
-                with(|b| b["number"] = json!(0)),
-                "number must be a positive pull request number",
-            ),
-            (
-                with(|b| b["number"] = json!(-4)),
-                "number must be a positive pull request number",
-            ),
-            (
-                with(|b| b["repository"] = json!("conn")),
-                "repository must be owner/name",
-            ),
-            (
-                with(|b| b["repository"] = json!("a/b/c")),
-                "repository must be owner/name",
-            ),
-            (
-                with(|b| b["repository"] = json!("a/ b")),
-                "repository must be owner/name",
-            ),
-            (
-                with(|b| b["projectId"] = json!(" ")),
-                "environmentId and projectId are required",
-            ),
-            (
-                with(|b| b["environmentId"] = json!("")),
-                "environmentId and projectId are required",
-            ),
-            (
-                with(|b| b["host"] = json!("github.com\n")),
-                "Invalid pull request host",
-            ),
-            (
-                with(|b| b["expectedAccountId"] = json!("")),
-                "Invalid expectedAccountId",
-            ),
-            (with(|b| b["line"] = json!(0)), "line is 1-based"),
-            (
-                with(|b| b["file"]["newPath"] = json!("src/old.rs")),
-                "file paths do not match the change type",
-            ),
-            (
-                with(|b| b["file"]["oldPath"] = json!("../etc/passwd")),
-                "file paths do not match the change type",
-            ),
-            (
-                with(|b| b["file"]["newPath"] = json!("/abs/new.rs")),
-                "file paths do not match the change type",
-            ),
-            (
-                with(|b| {
-                    b["file"] = json!({"changeType": "deleted", "oldPath": "a", "newPath": "b"})
-                }),
-                "file paths do not match the change type",
-            ),
-            (
-                with(|b| b["file"] = json!({"changeType": "new", "oldPath": "a", "newPath": "b"})),
-                "file paths do not match the change type",
-            ),
-        ] {
-            assert_eq!(check(body.clone()), Err((400, expected)), "{body}");
-        }
-        for file in [
-            json!({"changeType": "change", "oldPath": "a.rs", "newPath": "a.rs"}),
-            json!({"changeType": "rename-pure", "oldPath": "a.rs", "newPath": "b.rs"}),
-            json!({"changeType": "new", "newPath": "b.rs"}),
-            json!({"changeType": "deleted", "oldPath": "a.rs"}),
-            json!({"changeType": "change", "oldPath": "img.png", "newPath": "img.png", "binary": true}),
-        ] {
-            assert_eq!(check(with(|b| b["file"] = file.clone())), Ok(()), "{file}");
-        }
-    }
-
-    #[tokio::test]
-    async fn open_pull_request_code_reaches_the_host_only_when_valid_from_the_mounted_origin() {
-        let (action_tx, mut action_rx) = mpsc::channel(8);
-        let bridge = WebBridge::start_with_config(WebBridgeConfig {
-            capabilities: bridged(),
-            host_runtime: Some(HostBridgeRuntime {
-                connection: None,
-                orbit_tasks: None,
-                host_action_tx: Some(action_tx),
-            }),
-            ..WebBridgeConfig::default()
-        })
-        .expect("start bridge");
-        let port = bridge.port();
-        let token = bridge.token().to_owned();
-        let good_origin = bridge.url();
-        let body = pull_request_code_body().to_string();
-        let abbreviated = with(|b| b["headSha"] = json!("abc1234")).to_string();
-
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/host-action",
-            &token,
-            Some("http://127.0.0.1:9999"),
-            Some(&body),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 403"), "foreign origin: {resp}");
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/host-action",
-            "wrong",
-            Some(&good_origin),
-            Some(&body),
-        )
-        .await;
-        assert!(!resp.starts_with("HTTP/1.1 200"), "bad token: {resp}");
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/host-action",
-            &token,
-            Some(&good_origin),
-            Some(&abbreviated),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 400"), "abbreviated head: {resp}");
-        assert!(action_rx.try_recv().is_err(), "nothing refused is queued");
-
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/host-action",
-            &token,
-            Some(&good_origin),
-            Some(&body),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 200"), "mounted origin: {resp}");
-        let Some(HostPanelAction::OpenPullRequestCode(target)) = action_rx.recv().await else {
-            panic!("the valid request is queued");
-        };
-        assert_eq!(
-            (target.repository.as_str(), target.number),
-            ("nckrtl/conn", 715)
-        );
-        drop(bridge);
-    }
-
-    #[test]
-    fn url_validation_rejects_whitespace_and_control_chars_and_empty_project_id() {
-        assert!(is_http_or_https_url(
-            "https://github.com/nckrtl/conn/pull/1"
+    fn the_switch_alone_grants_conn_calls_and_host_actions() {
+        let payload = json!({});
+        assert!(is_conn_rpc_allowed(
+            &bridged(),
+            "pullRequests.list",
+            &payload
         ));
-        assert!(is_http_or_https_url("http://localhost:3000/test"));
-        assert!(!is_http_or_https_url(" https://github.com/nckrtl/conn"));
-        assert!(!is_http_or_https_url("https://github.com/nckrtl/conn "));
-        assert!(!is_http_or_https_url("ht\ttp://example.com"));
-        assert!(!is_http_or_https_url("https://example.com/a\nb"));
-        assert!(!is_http_or_https_url("https://example.com/a\rb"));
-        assert!(!is_http_or_https_url("file:///etc/passwd"));
-        assert!(!is_http_or_https_url("javascript:alert(1)"));
-
-        let pr_caps = bridged();
+        assert!(!is_conn_rpc_allowed(
+            &HashSet::new(),
+            "pullRequests.list",
+            &payload
+        ));
+        assert!(!is_conn_rpc_allowed(
+            &HashSet::from(["conn.rpc.pull_requests".to_owned()]),
+            "pullRequests.list",
+            &payload
+        ));
+        assert!(!is_conn_rpc_allowed(&bridged(), "threads.delete", &payload));
+        let action = HostPanelAction::OpenExternal {
+            url: "https://example.test/".into(),
+        };
+        assert_eq!(validate_host_action(&bridged(), &action), Ok(()));
         assert_eq!(
-            validate_host_action(
-                &pr_caps,
-                &HostPanelAction::OpenPullRequest {
-                    project_id: Some("   ".to_owned()),
-                    host: "github.com".to_owned(),
-                    repository: "nckrtl/conn".to_owned(),
-                    number: 1,
-                    url: "https://github.com/nckrtl/conn/pull/1".to_owned(),
-                },
-            ),
-            Err((400, "Invalid pull request projectId"))
+            validate_host_action(&HashSet::new(), &action).map_err(|(status, _)| status),
+            Err(403)
         );
+        let bad = HostPanelAction::OpenExternal {
+            url: "javascript:alert(1)".into(),
+        };
         assert_eq!(
-            validate_host_action(
-                &pr_caps,
-                &HostPanelAction::SendPrompt {
-                    prompt: "a".repeat(MAX_PROMPT_BYTES + 1),
-                },
-            ),
-            Err((400, "Invalid prompt payload"))
+            validate_host_action(&bridged(), &bad).map_err(|(status, _)| status),
+            Err(400)
         );
     }
 
-    #[tokio::test]
-    async fn pull_request_diff_auth_limits_and_sse_capacity_and_connection_watch() {
-        // Pre-seed the watch channel with a send so its version is > 0 before the SSE client
-        // subscribes; borrow_and_update() must prevent duplicate initial `connection` frames.
-        let (conn_tx, conn_rx) = watch::channel(None);
-        let _ = conn_tx.send(None);
-
-        let capabilities = bridged();
-
-        let bridge = WebBridge::start_with_config(WebBridgeConfig {
-            capabilities,
-            host_runtime: Some(HostBridgeRuntime {
-                connection: Some(conn_rx),
-                orbit_tasks: None,
-                host_action_tx: None,
-            }),
-            ..WebBridgeConfig::default()
-        })
-        .expect("start bridge");
-
-        let port = bridge.port();
-        let token = bridge.token().to_owned();
-        let good_origin = bridge.url();
-
-        // Missing/wrong bearer token returns 401 on /conn/*.
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/pull-requests/diff",
-            "wrong-token",
-            Some(&good_origin),
-            Some("{}"),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 401"), "wrong bearer: {resp}");
-
-        // Foreign origin is rejected on /conn/pull-requests/diff.
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/pull-requests/diff",
-            &token,
-            Some("http://127.0.0.1:9999"),
-            Some("{}"),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 403"), "foreign origin: {resp}");
-
-        // A host action is parsed as its type: anything else is refused.
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/host-action",
-            &token,
-            Some(&good_origin),
-            Some("not-even-json"),
-        )
-        .await;
-        assert!(
-            resp.starts_with("HTTP/1.1 400"),
-            "untyped host action: {resp}"
-        );
-
-        // Invalid diff payload returns 400.
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/pull-requests/diff",
-            &token,
-            Some(&good_origin),
-            Some(r#"{"bad":true}"#),
-        )
-        .await;
-        assert!(
-            resp.starts_with("HTTP/1.1 400"),
-            "invalid diff input: {resp}"
-        );
-
-        // Valid diff payload without Connection returns 503 no_connection.
-        let diff_req = json!({
-            "projectId": "p1",
-            "host": "github.com",
-            "repository": "nckrtl/conn",
-            "number": 715,
-            "page": 0,
-            "pageSize": 25
-        })
-        .to_string();
-        let resp = raw_http(
-            port,
-            "POST",
-            "/conn/pull-requests/diff",
-            &token,
-            Some(&good_origin),
-            Some(&diff_req),
-        )
-        .await;
-        assert!(
-            resp.starts_with("HTTP/1.1 503"),
-            "diff no_connection: {resp}"
-        );
-        assert!(resp.contains("no_connection"), "body: {resp}");
-
-        async fn read_sse_until(stream: &mut TcpStream, buf: &mut String, needle: &str) {
-            let deadline = tokio::time::Instant::now() + SSE_TEST_DEADLINE;
-            let mut chunk = [0u8; 1024];
-            while !buf.contains(needle) {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                assert!(
-                    !remaining.is_zero(),
-                    "timed out waiting for `{needle}` in SSE stream: {buf}"
-                );
-                let n = tokio::time::timeout(remaining, stream.read(&mut chunk))
-                    .await
-                    .expect("sse read timeout")
-                    .expect("sse read");
-                assert!(n > 0, "unexpected EOF waiting for `{needle}`: {buf}");
-                buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    #[test]
+    fn forwarded_call_errors_keep_the_in_process_envelopes() {
+        assert_eq!(
+            client_outcome(Ok(json!({"a": 1}))),
+            ForwardOutcome::Ok {
+                result: json!({"a": 1})
             }
-        }
-
-        // Open MAX_SSE_CLIENTS concurrent SSE streams; verify each gets exactly ONE initial
-        // `connection` frame (no duplicate from the pre-bumped watch version).
-        let mut streams = Vec::with_capacity(MAX_SSE_CLIENTS);
-        let sse_req = format!(
-            "GET /conn/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: {good_origin}\r\n\r\n"
         );
-        for _ in 0..MAX_SSE_CLIENTS {
-            let mut s = TcpStream::connect(("127.0.0.1", port))
-                .await
-                .expect("connect sse");
-            s.write_all(sse_req.as_bytes()).await.expect("write sse");
-            let mut text = String::new();
-            read_sse_until(&mut s, &mut text, "event: connection\n").await;
-            let mut extra = [0u8; 512];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(30), s.read(&mut extra)).await
-            {
-                text.push_str(&String::from_utf8_lossy(&extra[..n]));
+        assert_eq!(
+            client_outcome(Err(ClientError::Rpc(json!({"_tag": "NotFound"})))),
+            ForwardOutcome::RpcDomainError {
+                error: json!({"_tag": "NotFound"})
             }
-            assert_eq!(
-                text.matches("event: connection").count(),
-                1,
-                "must not emit duplicate initial connection event: {text}"
-            );
-            streams.push(s);
-        }
-
-        // 9th concurrent stream hits 429 Too Many Requests.
-        let overflow = raw_http(
-            port,
-            "GET",
-            "/conn/events",
-            &token,
-            Some(&good_origin),
-            None,
-        )
-        .await;
-        assert!(
-            overflow.starts_with("HTTP/1.1 429"),
-            "9th SSE stream must return 429: {overflow}"
         );
-
-        // Dropping one client releases its slot immediately via read_half EOF detection.
-        drop(streams.pop());
-        let mut reacquired = false;
-        for _ in 0..20 {
-            let mut s = TcpStream::connect(("127.0.0.1", port))
-                .await
-                .expect("connect sse after drop");
-            s.write_all(sse_req.as_bytes()).await.expect("write sse");
-            let mut text = String::new();
-            read_sse_until(&mut s, &mut text, "\r\n\r\n").await;
-            if text.starts_with("HTTP/1.1 200") {
-                read_sse_until(&mut s, &mut text, "event: connection\n").await;
-                // Verify live watch update delivers a fresh `connection` frame.
-                let _ = conn_tx.send(None);
-                let mut next = String::new();
-                read_sse_until(&mut s, &mut next, "event: connection\n").await;
-                reacquired = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            reacquired,
-            "closing a peer SSE socket must promptly release its slot"
-        );
-
-        drop(streams);
-        drop(bridge);
+        assert!(matches!(
+            client_outcome(Err(ClientError::Connection("down".into()))),
+            ForwardOutcome::UpstreamConnectionError { .. }
+        ));
     }
 }

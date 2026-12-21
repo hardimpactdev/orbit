@@ -2,8 +2,10 @@
 //!
 //! Composes [`IsolatedSurface`] to share all offscreen CEF painting, resize/DPI, mouse/scroll,
 //! keyboard/clipboard, Annotator DOM hit-testing, and `run_js` machinery without duplicating
-//! `BrowserView` wiring. Owns an authenticated [`WebBridge`] loopback server (which also serves
-//! offline add-on static assets) and pushes theme tokens + active thread/project context live via
+//! `BrowserView` wiring. A panel that needs a bridge gets an authenticated loopback bridge session
+//! (which also serves offline add-on static assets) from the persistent panel service
+//! ([`crate::panel_session`]), so the bridge, its Nodes lease and its MCP servers outlive a
+//! Commander restart; the host pushes theme tokens + active thread/project context live via
 //! `window.__connPanel` without reloading the page.
 
 #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
@@ -31,9 +33,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 
 use super::addons::{PanelAddon, PanelAddonTool};
-use super::web_bridge::{CAPABILITY_API_SEND, StaticAddonRoot, WebBridge, WebBridgeConfig};
+use super::web_bridge::{CAPABILITY_API_SEND, StaticAddonRoot, WebBridgeConfig};
+use super::web_host_bridge::{client_outcome, upstream_pump};
 use crate::isolated_surface::{IsolatedSurface, SurfaceEvent};
 use crate::preview_host::{BrowserHandle, PageFacts};
+use conn_panel_service_proto::{BridgeSessionId, SessionConfig, SessionSnapshot, ShellToService};
 
 /// Default timeout for a live `window.__connPanel.handleToolCall(tool, args)` evaluation.
 pub const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -73,11 +77,11 @@ pub struct WebPanelConfig {
     /// Human-readable surface label for accessibility and Annotator surfaces.
     pub label: String,
     /// Active profile or loopback URL. When `None`,
-    /// `static_root` is served via this host's loopback [`WebBridge`].
+    /// `static_root` is served via the panel's bridge session.
     pub external_url: Option<String>,
     /// An explicit preview route overrides the panel's canonical source.
     pub is_preview_route: bool,
-    /// Optional local static directory served under `/panels/<id>/...` on [`WebBridge`].
+    /// Optional local static directory served under `/panels/<id>/...` on the bridge.
     pub static_root: Option<StaticAddonRoot>,
     /// Bridge capabilities granted to this web panel (e.g. `["api.send"]`).
     pub capabilities: Vec<String>,
@@ -92,6 +96,23 @@ pub struct WebPanelConfig {
     /// bridge switch at the registered origin it enables the desktop Nodes relay for that route
     /// only. The host sets it from the registration, never from a manifest file or the page.
     pub orbit_route: Option<super::addons::OrbitRoute>,
+    /// The rest of the registration's identity that decides whether its page can be kept across
+    /// a Commander restart.
+    pub identity: AddonIdentity,
+}
+
+/// What of a registration, beyond its page and bridge, decides whether a mounted host still
+/// fits it ([`crate::addons::PanelAddon::same_host`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddonIdentity {
+    /// Loaded from a packaged copy.
+    pub bundled: bool,
+    /// Loaded from the Orbit profile.
+    pub synced: bool,
+    /// The placeholder, if the entry is one.
+    pub placeholder: Option<String>,
+    /// The manifest settings, serialized.
+    pub settings: Option<String>,
 }
 
 impl WebPanelConfig {
@@ -118,6 +139,16 @@ impl WebPanelConfig {
                 .manifest
                 .orbit_route
                 .filter(|_| addon.synced && addon.placeholder.is_none()),
+            identity: AddonIdentity {
+                bundled: addon.bundled,
+                synced: addon.synced,
+                placeholder: addon.placeholder.as_ref().map(|p| format!("{p:?}")),
+                settings: addon
+                    .manifest
+                    .settings
+                    .as_ref()
+                    .and_then(|settings| serde_json::to_string(settings).ok()),
+            },
         }
     }
 
@@ -164,8 +195,9 @@ impl WebPanelConfig {
             .collect()
     }
 
-    /// True when this panel needs a local loopback [`WebBridge`] started (either to serve local
-    /// static `entry` files or to expose granted capabilities to a registered origin).
+    /// True when this panel needs a bridge session (either to serve local static `entry` files
+    /// or to expose granted capabilities to a registered origin). Only such a panel starts the
+    /// persistent panel service.
     #[must_use]
     pub fn needs_bridge(&self) -> bool {
         match &self.external_url {
@@ -244,15 +276,10 @@ impl WebPanelConfig {
             allowed_origins,
             requests_store,
             requests_origin: self.credential_origin(None),
-            #[cfg(feature = "panel-api")]
-            api_response_tx: None,
-            host_runtime: None,
-            #[cfg(feature = "panel-api")]
-            hub: std::sync::Arc::default(),
         }
     }
 
-    /// True when the local [`WebBridge`] URL + bearer token may be exposed to `base_url`.
+    /// True when the bridge URL + bearer token may be exposed to `base_url`.
     #[must_use]
     pub fn should_attach_bridge_credentials(&self, base_url: &str) -> bool {
         !self.effective_capabilities(base_url).is_empty()
@@ -784,6 +811,10 @@ fn build_webmcp_bootstrap_js(
             }} catch (_) {{}}\
             defineProp(window, invokeKey, nullDesc(async function(toolName, args) {{\
                 if (location.origin !== expectedOrigin) return {{ handled: false, hasTools: false }};\
+                if (toolName === undefined) {{\
+                    scheduleNotifyTools();\
+                    return {{ handled: false, hasTools: mapSize.call(registry) > 0 }};\
+                }}\
                 const entry = mapGet.call(registry, toolName);\
                 if (!entry) return {{ handled: false, hasTools: mapSize.call(registry) > 0 }};\
                 let active = true;\
@@ -808,6 +839,13 @@ fn build_webmcp_bootstrap_js(
 }
 
 /// Validates and parses a `webmcp:tools_changed` console message payload from a panel surface.
+/// Asks a reattached page's WebMCP bootstrap, through its secret invoke key, to report its tool
+/// catalog again (the host that recorded it is gone).
+fn build_webmcp_reannounce_js(invoke_key: &str) -> String {
+    let key = serde_json::to_string(invoke_key).unwrap_or_else(|_| "\"\"".to_owned());
+    format!("void (typeof window[{key}] === \"function\" && window[{key}]());")
+}
+
 fn parse_webmcp_tools_message(value: &Value) -> Option<Vec<PanelAddonTool>> {
     let serialized_len = serde_json::to_vec(value).ok()?.len();
     if serialized_len > MAX_WEBMCP_CATALOG_BYTES {
@@ -1108,8 +1146,36 @@ pub struct WebPanelHost {
     /// What reached the page, in order: `"bridge"`, `"theme"`, `"context"`.
     #[cfg(any(test, feature = "test-support"))]
     deliveries_for_test: std::cell::RefCell<Vec<&'static str>>,
+    /// How many times the page's view was replaced (a new session, a lost service).
+    #[cfg(any(test, feature = "test-support"))]
+    views_for_test: usize,
     _surface_sub: Subscription,
-    bridge: Option<WebBridge>,
+    /// The panel's configuration, kept to rebuild its view for a new session.
+    config: WebPanelConfig,
+    card_clip: conn_ui::chrome::CardClip,
+    /// The device scale the view was last made at.
+    scale: f32,
+    /// Whether the panel needs a bridge session at all (`WebPanelConfig::needs_bridge`).
+    wants_session: bool,
+    /// The panel's bridge session in the persistent panel service, once it has one.
+    session: Option<SessionSnapshot>,
+    /// Raised each time the host asks for a new session, so a late answer to an older request
+    /// is dropped.
+    session_generation: u64,
+    /// The session's configuration as the service last recorded it, for a session recovered
+    /// from an earlier Commander, until its page was taken over or replaced.
+    recovered: Option<SessionConfig>,
+    /// The key this panel's sessions are recorded under: its owner and its id.
+    owner_panel_key: String,
+    /// The transport, for `Drop`.
+    transport: Option<Arc<dyn crate::panel_session::ServiceTransport>>,
+    /// The upstream streams the session's `/conn/events` relay: the owner's server refreshes
+    /// and shell updates, and the Orbit Tasks feed.
+    upstream_pump: Option<tokio::task::JoinHandle<()>>,
+    orbit_tasks: Option<Arc<crate::orbit_tasks::OrbitTasksRuntime>>,
+    /// The MCP context the session was last given, and whether its editor is on screen.
+    mcp_context: Option<conn_panel_service_proto::McpContextConfig>,
+    mcp_visible: bool,
     attach_bridge_credentials: bool,
     /// Set for remote panels: credentials go only to documents of this exact origin.
     bridge_origin: Option<String>,
@@ -1147,6 +1213,8 @@ pub struct WebPanelHost {
     /// The desktop tab whose thread the shared page shows now. Agents of other threads holding
     /// this panel are refused while it shows someone else's.
     serving: tokio::sync::watch::Sender<Option<BrowserTabId>>,
+    /// The console prefix the page's WebMCP bootstrap reports through.
+    webmcp_console_prefix: String,
     /// Per-host secret window property name used by CDP `Runtime.evaluate` to dispatch WebMCP
     /// tools stored in the bootstrap script's private closure registry.
     webmcp_invoke_key: String,
@@ -1156,18 +1224,9 @@ pub struct WebPanelHost {
     /// Waiters awaiting initial WebMCP tool discovery for a cold-booted panel.
     next_tools_waiter_id: u64,
     pending_tools_waiters: Vec<(u64, oneshot::Sender<Option<Vec<PanelAddonTool>>>)>,
-    /// Live `Connection` handle forwarded to this panel's bundled host bridge (for primary or
+    /// Live `Connection` handle the panel's forwarded Conn calls and streams use (for primary or
     /// linked environments).
     connection_tx: tokio::sync::watch::Sender<Option<conn_client::Connection>>,
-    /// Task draining validated `HostPanelAction` intents from the bundled host bridge.
-    _host_action_task: Option<gpui_kit::Task<()>>,
-    /// The host's own sender on the host action channel. The bridge's sender drops on the bridge
-    /// runtime's thread when the bridge shuts down, and a Tokio receiver is woken only when its
-    /// last sender drops: while the host lives, that runtime drop wakes no waiting host action
-    /// task (GPUI's test scheduler rejects a UI wake from another thread). When the host goes, the
-    /// task above is cancelled first, so whichever sender drops last finds no waiting receiver to
-    /// wake.
-    _host_action_tx: Option<tokio::sync::mpsc::Sender<super::web_host_bridge::HostPanelAction>>,
     /// Docked native debug toolbar for a panel that holds the bridge switch.
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     laravel_toolbar: Option<Entity<WebToolbar>>,
@@ -1177,17 +1236,6 @@ pub struct WebPanelHost {
     toolbar_area: Option<Rc<Cell<Option<conn_web::Rect>>>>,
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     _toolbar_subs: Vec<Subscription>,
-    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-    _toolbar_task: Option<gpui_kit::Task<()>>,
-    /// The host's own sender on the toolbar's API response channel. The bridge's sender drops on
-    /// the bridge runtime's thread when the bridge shuts down, and a Tokio receiver is woken only
-    /// when its last sender drops: while the host lives, that runtime drop wakes no waiting toolbar
-    /// task (GPUI's test scheduler rejects a UI wake from another thread). When the host goes, the
-    /// toolbar task above is cancelled first, so whichever sender drops last finds no waiting
-    /// receiver to wake.
-    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-    _api_response_tx:
-        Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
 }
 
 impl EventEmitter<WebPanelEvent> for WebPanelHost {}
@@ -1195,14 +1243,27 @@ impl EventEmitter<WebPanelEvent> for WebPanelHost {}
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
         self.detach_preview();
+        if let Some(pump) = self.upstream_pump.take() {
+            pump.abort();
+        }
+        // A panel that goes without its tab closing (its owner went, the app quit) ends its
+        // session, unless this Commander detached for the next one, which reattaches to it.
+        if let (Some(session), Some(transport)) = (self.session.take(), self.transport.take())
+            && !transport.detaching()
+        {
+            let _ = transport.send(ShellToService::CloseSession {
+                request_id: conn_panel_service_proto::RequestId(0),
+                session_id: session.session_id,
+            });
+        }
     }
 }
 
 impl fmt::Debug for WebPanelHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebPanelHost")
-            .field("bridge", &self.bridge)
-            .field("context", &self.context)
+            .field("panel_id", &self.panel_id)
+            .field("session", &self.session.as_ref().map(|s| s.session_id))
             .field("page_loaded", &self.page_loaded)
             .finish_non_exhaustive()
     }
@@ -1215,8 +1276,18 @@ pub enum ToolCallContextScope {
     Bound,
 }
 
+/// What a page's view is made from.
+struct ViewPlan {
+    target_url: String,
+    attach_bridge_credentials: bool,
+    bridge_origin: Option<String>,
+    bridge_url: Option<String>,
+    bridge_token: Option<String>,
+}
+
 impl WebPanelHost {
-    /// Lazily starts the loopback [`WebBridge`] and mounts the offscreen CEF surface for `config`.
+    /// Mounts the offscreen CEF surface for `config`; a panel that needs a bridge gets its
+    /// session from the persistent panel service first.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(
         config: WebPanelConfig,
@@ -1229,8 +1300,10 @@ impl WebPanelHost {
         Self::new_with_host_runtime(config, tokens, context, None, None, card_clip, window, cx)
     }
 
-    /// Lazily starts the loopback [`WebBridge`] with optional live `Connection` and app-level
-    /// [`crate::orbit_tasks::OrbitTasksRuntime`] handles for trusted bundled panels.
+    /// Mounts the panel with its owner's live `Connection` and the app's
+    /// [`crate::orbit_tasks::OrbitTasksRuntime`]. A panel that needs a bridge
+    /// ([`WebPanelConfig::needs_bridge`]) starts the persistent panel service if none runs, and
+    /// shows its page once its session is there; any other panel starts nothing.
     #[expect(
         clippy::too_many_arguments,
         reason = "mounts web panel with host config, theme, context, live connection, and Orbit runtime"
@@ -1245,68 +1318,12 @@ impl WebPanelHost {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let (connection_tx, connection_rx) = tokio::sync::watch::channel(connection);
-        let mut host_action_rx = None;
-        let mut host_action_tx = None;
+        let (connection_tx, _) = tokio::sync::watch::channel(connection);
+        let wants_session = config.needs_bridge();
+        let switch = super::web_host_bridge::bridge_enabled(&config.switch());
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-        let mut api_response_rx = None;
-        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-        let mut api_response_tx = None;
-        let bridge = if config.needs_bridge() {
-            // Only a panel that needs a bridge may start the persistent panel service.
-            crate::panel_service::request();
-            let mut bridge_config = config.bridge_config();
-            // The toolbar's response feed follows the bridge grant, like saved requests.
-            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-            if super::web_host_bridge::bridge_enabled(&bridge_config.capabilities) {
-                let (tx, rx) = tokio::sync::mpsc::channel(32);
-                api_response_tx = Some(tx.clone());
-                bridge_config.api_response_tx = Some(tx);
-                api_response_rx = Some(rx);
-            }
-            // The bridge switch wires the whole host side: the owner's connection for Conn calls
-            // and streams, the Orbit Tasks feed, and the host action channel.
-            if super::web_host_bridge::bridge_enabled(&bridge_config.capabilities) {
-                let (action_tx, action_rx) = tokio::sync::mpsc::channel(32);
-                host_action_tx = Some(action_tx.clone());
-                host_action_rx = Some(action_rx);
-                bridge_config.host_runtime = Some(super::web_host_bridge::HostBridgeRuntime {
-                    connection: Some(connection_rx),
-                    orbit_tasks,
-                    host_action_tx: Some(action_tx),
-                });
-            }
-            match WebBridge::start_with_config(bridge_config) {
-                Ok(bridge) => Some(bridge),
-                Err(err) => {
-                    log::warn!("could not start web panel loopback bridge: {err}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let _host_action_task = if bridge.is_some() {
-            host_action_rx.map(|mut rx| {
-                cx.spawn(async move |this, cx| {
-                    while let Some(action) = rx.recv().await {
-                        if this
-                            .update(cx, |_, cx| cx.emit(WebPanelEvent::HostAction(action)))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-            })
-        } else {
-            None
-        };
-        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-        let (laravel_toolbar, toolbar_visible, toolbar_area, _toolbar_subs, _toolbar_task) =
-            if bridge.is_some()
-                && let Some(mut rx) = api_response_rx
-            {
+        let (laravel_toolbar, toolbar_visible, toolbar_area, _toolbar_subs) =
+            if wants_session && switch {
                 let area = Rc::new(Cell::new(None));
                 let tab_key = api_toolbar_tab_key(&context);
                 let root = context.workspace_root.clone().map(std::path::PathBuf::from);
@@ -1343,150 +1360,50 @@ impl WebPanelHost {
                         cx.notify();
                     }
                 });
-                let task = cx.spawn(async move |this, cx| {
-                    while let Some((method, url, response)) = rx.recv().await {
-                        let Ok(()) = this.update(cx, |host, cx| {
-                            if let Some(toolbar) = &host.laravel_toolbar {
-                                toolbar.update(cx, |bar, cx| {
-                                    bar.receive_http_response(&method, &url, &response, cx);
-                                });
-                                let visible = toolbar.read(cx).is_visible();
-                                if host.toolbar_visible != visible {
-                                    host.toolbar_visible = visible;
-                                    cx.notify();
-                                }
-                            }
-                        }) else {
-                            break;
-                        };
-                    }
-                });
                 (
                     Some(toolbar),
                     initial_visible,
                     Some(area),
                     vec![event_sub, observe_sub],
-                    Some(task),
                 )
             } else {
-                (None, false, None, Vec::new(), None)
+                (None, false, None, Vec::new())
             };
-        #[cfg(feature = "panel-api")]
-        if let Some(bridge) = &bridge {
-            bridge.set_requests_scope(context.requests_scope.as_ref());
-        }
-        let bridge_url_owned = bridge.as_ref().map(WebBridge::url);
-        let bridge_parts = bridge
-            .as_ref()
-            .zip(bridge_url_owned.as_deref())
-            .map(|(bridge, url)| (url, bridge.token()));
-        let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
-        let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
-        // The page reaches its exact mounted origin and its own bridge, and nothing else: Chromium
-        // refuses every other request before it leaves.
-        let panel_policy = PanelNetworkPolicy::for_panel(&config, bridge_url_owned.as_deref());
-        let profile = panel_profile(&panel_policy, &config.id);
-        let network_policy: Arc<dyn conn_web::RequestPolicy> = Arc::new(panel_policy);
-        let ax_id = format!("web-panel-{}", config.id);
+        #[cfg(not(all(feature = "panel-api", feature = "panel-web-toolbar")))]
+        let _ = switch;
         let panel_id = config.id.clone();
-        let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
-        let label = config.label;
-        let panel_label = label.clone();
+        let label = config.label.clone();
         let preview_title = format!("{label} (panel)");
-        let surface_url = target_url.clone();
-        let surface_url_origin = target_url.clone();
+        let owner_panel_key = format!("{}\u{1f}{}", context.owner_key, config.id);
         let webmcp_console_prefix = format!("__conn_webmcp_{}:", uuid::Uuid::new_v4().simple());
         let webmcp_invoke_key = format!("__connWebMcpInvoke_{}", uuid::Uuid::new_v4().simple());
-        let expected_origin = super::addons::origin_of_url(&surface_url_origin);
-        let bootstrap_origin = expected_origin.clone();
-        let bootstrap_prefix = webmcp_console_prefix.clone();
-        let bootstrap_invoke_key = webmcp_invoke_key.clone();
-        let surface = cx.new(|cx| {
-            // Every host of this panel id shares the panel's own profile, but a static page its
-            // own bridge serves gets one of its own; no other page uses either.
-            let mut surface = IsolatedSurface::new_url(
-                surface_url,
-                profile,
-                ax_id,
-                label.clone(),
-                card_clip,
-                tokens.clone(),
-                window,
-                cx,
-            );
-            // A page that does not load shows why, and is never treated as loaded.
-            surface.report_load_failures();
-            // An open panel out of sight (another tab, another thread, behind the task agent)
-            // keeps its timers, streams and bridge running; it only stops painting.
-            surface.keep_running_while_hidden();
-            surface.set_annotator_surface(
-                annotator_id,
-                label,
-                crate::annotator_surfaces::SurfaceState::web_panel(
-                    config.id,
-                    config.is_preview_route,
-                    bridge.as_ref().map(WebBridge::token),
-                ),
-            );
-            // The panel never leaves the origin it was made with, whatever it clicks or follows,
-            // and its page loads nothing beyond that origin and its bridge.
-            surface.set_navigation_origin(expected_origin);
-            surface.set_request_policy(network_policy);
-            surface.set_console_prefix(webmcp_console_prefix);
-            // The WebMCP bootstrap runs before the page's own scripts in documents of exactly the
-            // panel's origin, and nowhere else.
-            if let Some(origin) = bootstrap_origin {
-                let source =
-                    build_webmcp_bootstrap_js(&origin, &bootstrap_prefix, &bootstrap_invoke_key);
-                surface.set_document_start_script(origin, source);
-            }
-            surface
-        });
-        let surface_sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
-            #[cfg(feature = "panel-api")]
-            if let Some(nodes) = this.bridge.as_ref().and_then(|b| b.nodes.as_ref()) {
-                match event {
-                    SurfaceEvent::UserInput => nodes.user_input(),
-                    SurfaceEvent::PageLoaded { .. } | SurfaceEvent::LoadFailed(_) => {
-                        nodes.revoke("Panel navigated");
-                    }
-                    _ => {}
-                }
-            }
-            match event {
-                SurfaceEvent::PageLoaded { url } => {
-                    this.page_loaded = true;
-                    this.load_failure = None;
-                    this.address = Some(url.clone());
-                    let expected = super::addons::origin_of_url(&this.target_url);
-                    if expected.is_some() && super::addons::origin_of_url(url) != expected {
-                        this.live_tools = None;
-                    }
-                    this.push_bridge(url, cx);
-                    this.push_theme(cx);
-                    this.push_context(cx);
-                    this.flush_pending_tool_calls(cx);
-                    this.flush_pending_notices(cx);
-                    this.sync_preview_handles(cx);
-                    this.schedule_tools_waiter_flush(cx);
-                    cx.emit(WebPanelEvent::PageChanged);
-                }
-                SurfaceEvent::LoadFailed(failure) => this.load_failed(failure.clone(), cx),
-                SurfaceEvent::AddressChanged { url } => this.address_changed(url, cx),
-                SurfaceEvent::OpenTab(request) => cx.emit(WebPanelEvent::OpenTab {
-                    url: request.url.clone(),
-                    background: request.background,
-                }),
-                SurfaceEvent::Message(value) => this.handle_surface_message(value, cx),
-                SurfaceEvent::UserInput => {}
-            }
+        let scale = window.scale_factor();
+        // A panel without a bridge shows its page now; one with a bridge shows none until its
+        // session is there.
+        let plan = (!wants_session).then(|| Self::plan_view(&config, None));
+        let (surface, surface_sub) = Self::make_surface(
+            &config,
+            plan.as_ref(),
+            &webmcp_console_prefix,
+            &webmcp_invoke_key,
+            &card_clip,
+            &tokens,
+            scale,
+            cx,
+        );
+        let plan = plan.unwrap_or(ViewPlan {
+            target_url: String::new(),
+            attach_bridge_credentials: false,
+            bridge_origin: None,
+            bridge_url: None,
+            bridge_token: None,
         });
 
         #[cfg(any(test, feature = "test-support"))]
         let test_page = cx
             .try_global::<TestPanelPages>()
             .map(|pages| (pages.make_page)(&context));
-        Self {
+        let mut host = Self {
             #[cfg(any(test, feature = "test-support"))]
             page_loaded: cx
                 .try_global::<TestPanelPages>()
@@ -1499,17 +1416,31 @@ impl WebPanelHost {
             reloads_for_test: 0,
             #[cfg(any(test, feature = "test-support"))]
             deliveries_for_test: std::cell::RefCell::new(Vec::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            views_for_test: 1,
             surface,
             _surface_sub: surface_sub,
-            bridge,
-            attach_bridge_credentials,
-            bridge_origin: config_bridge_origin,
+            config,
+            card_clip,
+            scale,
+            wants_session,
+            session: None,
+            session_generation: 0,
+            recovered: None,
+            owner_panel_key,
+            transport: None,
+            upstream_pump: None,
+            orbit_tasks,
+            mcp_context: None,
+            mcp_visible: false,
+            attach_bridge_credentials: plan.attach_bridge_credentials,
+            bridge_origin: plan.bridge_origin,
             tokens,
             context,
             #[cfg(not(any(test, feature = "test-support")))]
             page_loaded: false,
             panel_id,
-            label: panel_label,
+            label,
             load_failure: None,
             retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             next_tool_call_id: 1,
@@ -1518,19 +1449,18 @@ impl WebPanelHost {
             tab_open: false,
             pending_tool_calls: Vec::new(),
             pending_notices: Vec::new(),
-            target_url,
+            target_url: plan.target_url,
             address: None,
             preview_title,
             preview_handles: Vec::new(),
             control_attached: false,
             serving: tokio::sync::watch::Sender::new(None),
+            webmcp_console_prefix,
             webmcp_invoke_key,
             live_tools: None,
             next_tools_waiter_id: 1,
             pending_tools_waiters: Vec::new(),
             connection_tx,
-            _host_action_task,
-            _host_action_tx: host_action_tx,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             laravel_toolbar,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
@@ -1539,18 +1469,757 @@ impl WebPanelHost {
             toolbar_area,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             _toolbar_subs,
-            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-            _toolbar_task,
-            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-            _api_response_tx: api_response_tx,
+        };
+        if host.wants_session {
+            host.transport = Some(crate::panel_session::PanelSessions::transport(cx));
+            host.open_session(cx);
+        }
+        host
+    }
+
+    /// The address, credentials and origins of the page for `session` (`None`: no bridge).
+    fn plan_view(config: &WebPanelConfig, session: Option<&SessionSnapshot>) -> ViewPlan {
+        let bridge_url = session.map(SessionSnapshot::base_url);
+        let parts = session
+            .zip(bridge_url.as_deref())
+            .map(|(session, url)| (url, session.bearer_token.as_str()));
+        let (target_url, attach_bridge_credentials) = config.resolve_target_url(parts);
+        ViewPlan {
+            target_url,
+            attach_bridge_credentials,
+            bridge_origin: config.credential_origin(bridge_url.as_deref()),
+            bridge_url,
+            bridge_token: session.map(|session| session.bearer_token.clone()),
         }
     }
 
-    /// Updates the live `Connection` routed by this panel's bundled host bridge, avoiding
-    /// redundant notifications (and SSE stream churn) when the handle points to the same server
-    /// connection.
-    pub fn set_connection(&mut self, connection: Option<conn_client::Connection>) {
-        self.connection_tx.send_if_modified(|current| {
+    /// Makes the page's surface for `plan` (`None`: no page yet), with the panel's network
+    /// policy, origin pin, console prefix and WebMCP bootstrap, and subscribes to it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "everything a panel view is made of"
+    )]
+    fn make_surface(
+        config: &WebPanelConfig,
+        plan: Option<&ViewPlan>,
+        webmcp_console_prefix: &str,
+        webmcp_invoke_key: &str,
+        card_clip: &conn_ui::chrome::CardClip,
+        tokens: &Tokens,
+        scale: f32,
+        cx: &mut Context<'_, Self>,
+    ) -> (Entity<IsolatedSurface>, Subscription) {
+        let target_url = plan.map(|plan| plan.target_url.clone()).unwrap_or_default();
+        let bridge_url = plan.and_then(|plan| plan.bridge_url.clone());
+        // The page reaches its exact mounted origin and its own bridge, and nothing else: Chromium
+        // refuses every other request before it leaves.
+        let panel_policy = PanelNetworkPolicy::for_panel(config, bridge_url.as_deref());
+        let profile = panel_profile(&panel_policy, &config.id);
+        let network_policy: Arc<dyn conn_web::RequestPolicy> = Arc::new(panel_policy);
+        let ax_id = format!("web-panel-{}", config.id);
+        let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
+        let label = config.label.clone();
+        let expected_origin = super::addons::origin_of_url(&target_url);
+        let bootstrap_origin = expected_origin.clone();
+        let bootstrap_prefix = webmcp_console_prefix.to_owned();
+        let bootstrap_invoke_key = webmcp_invoke_key.to_owned();
+        let console_prefix = webmcp_console_prefix.to_owned();
+        let token = plan.and_then(|plan| plan.bridge_token.clone());
+        let panel_id = config.id.clone();
+        let is_preview_route = config.is_preview_route;
+        let card_clip = card_clip.clone();
+        let tokens = tokens.clone();
+        let surface = cx.new(|cx| {
+            // Every host of this panel id shares the panel's own profile, but a static page its
+            // own bridge serves gets one of its own; no other page uses either.
+            let mut surface = IsolatedSurface::new_url_scaled(
+                target_url,
+                profile,
+                ax_id,
+                label.clone(),
+                card_clip,
+                tokens,
+                scale,
+                cx,
+            );
+            // A page that does not load shows why, and is never treated as loaded.
+            surface.report_load_failures();
+            // An open panel out of sight (another tab, another thread, behind the task agent)
+            // keeps its timers, streams and bridge running; it only stops painting.
+            surface.keep_running_while_hidden();
+            surface.set_annotator_surface(
+                annotator_id,
+                label,
+                crate::annotator_surfaces::SurfaceState::web_panel(
+                    panel_id,
+                    is_preview_route,
+                    token.as_deref(),
+                ),
+            );
+            // The panel never leaves the origin it was made with, whatever it clicks or follows,
+            // and its page loads nothing beyond that origin and its bridge.
+            surface.set_navigation_origin(expected_origin);
+            surface.set_request_policy(network_policy);
+            surface.set_console_prefix(console_prefix);
+            // The WebMCP bootstrap runs before the page's own scripts in documents of exactly the
+            // panel's origin, and nowhere else.
+            if let Some(origin) = bootstrap_origin {
+                let source =
+                    build_webmcp_bootstrap_js(&origin, &bootstrap_prefix, &bootstrap_invoke_key);
+                surface.set_document_start_script(origin, source);
+            }
+            surface
+        });
+        let sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
+            this.surface_event(event, cx);
+        });
+        (surface, sub)
+    }
+
+    fn surface_event(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
+        match event {
+            SurfaceEvent::UserInput => self.notify_nodes_input(cx),
+            SurfaceEvent::PageLoaded { .. } | SurfaceEvent::LoadFailed(_) => {
+                // A new document, or none: the old document's Nodes selection ends.
+                self.revoke_nodes("Panel navigated", cx);
+            }
+            _ => {}
+        }
+        match event {
+            SurfaceEvent::PageLoaded { url } => {
+                self.page_loaded = true;
+                self.load_failure = None;
+                self.address = Some(url.clone());
+                let expected = super::addons::origin_of_url(&self.target_url);
+                if expected.is_some() && super::addons::origin_of_url(url) != expected {
+                    self.live_tools = None;
+                }
+                self.push_bridge(url, cx);
+                self.push_theme(cx);
+                self.push_context(cx);
+                self.flush_pending_tool_calls(cx);
+                self.flush_pending_notices(cx);
+                self.sync_preview_handles(cx);
+                self.schedule_tools_waiter_flush(cx);
+                self.record_page(cx);
+                cx.emit(WebPanelEvent::PageChanged);
+            }
+            SurfaceEvent::LoadFailed(failure) => {
+                self.load_failed(failure.clone(), cx);
+                self.record_page(cx);
+            }
+            SurfaceEvent::AddressChanged { url } => self.address_changed(url, cx),
+            SurfaceEvent::OpenTab(request) => cx.emit(WebPanelEvent::OpenTab {
+                url: request.url.clone(),
+                background: request.background,
+            }),
+            SurfaceEvent::Message(value) => self.handle_surface_message(value, cx),
+            SurfaceEvent::Reattached(record) => self.page_reattached(*record, cx),
+            SurfaceEvent::ReattachFailed => {
+                // A new page: nothing the old document was granted survives.
+                self.recovered = None;
+                self.revoke_nodes("Panel navigated", cx);
+                self.live_tools = None;
+            }
+            SurfaceEvent::UserInput => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The bridge session
+    // -----------------------------------------------------------------------------------------
+
+    /// The session configuration this panel wants now, with its page's record.
+    fn session_config(&self, cx: &gpui_kit::App) -> SessionConfig {
+        let bridge_origin = self.session.as_ref().map(SessionSnapshot::base_url);
+        let bridge = self.config.bridge_config();
+        let api_send = super::web_host_bridge::bridge_enabled(&bridge.capabilities);
+        let record = self.surface.read(cx).page_record();
+        let fingerprint = self.host_fingerprint(bridge_origin.as_deref());
+        SessionConfig {
+            panel_id: self.config.id.clone(),
+            registration_id: Some(self.config.id.clone()),
+            is_remote: self
+                .config
+                .external_url
+                .as_deref()
+                .is_some_and(|url| !super::addons::is_loopback_url(url)),
+            mounted_origin: bridge.allowed_origins.iter().next().cloned(),
+            static_root: bridge
+                .static_roots
+                .get(&self.config.id)
+                .map(|root| root.root_dir.clone()),
+            entry_rel_path: bridge
+                .static_roots
+                .get(&self.config.id)
+                .map(|root| root.entry_rel_path.clone()),
+            capabilities: conn_panel_service_proto::SessionCapabilities { api_send },
+            context_key: Some(self.context_key()),
+            upstream_key: Some(self.upstream_key()),
+            upstream_connected: self.connection_tx.borrow().is_some(),
+            orbit_tasks_status: self.orbit_status(),
+            observe_api_responses: self.observes_api_responses(),
+            requests_store_trusted: bridge.requests_store.is_some(),
+            requests_store_root: bridge
+                .requests_store
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(|dir| {
+                    if dir.file_name().is_some_and(|name| name == "panel-requests") {
+                        dir.parent().map_or_else(|| dir.to_path_buf(), Into::into)
+                    } else {
+                        dir.to_path_buf()
+                    }
+                }),
+            requests_origin: bridge.requests_origin.clone(),
+            requests_scope: self.requests_scope_config(),
+            mcp_store_path: None,
+            mcp_context: self.mcp_context.clone(),
+            mcp_editor_visible: self.mcp_visible,
+            nodes_route: bridge.nodes.as_ref().and_then(|nodes| {
+                conn_panel_service_proto::OrbitRoute::new(
+                    nodes.route.project_id,
+                    nodes.route.instance_id,
+                )
+            }),
+            owner_panel_key: Some(self.owner_panel_key.clone()),
+            host_compat_fingerprint: Some(fingerprint),
+            cef_page_id: record.map(|record| record.page.0),
+            cef_document_id: record.and_then(|record| record.document.map(|document| document.0)),
+            cef_nav_seq: record.map(|record| record.nav_seq),
+            cef_host_incarnation: record
+                .and_then(|record| record.incarnation)
+                .map(crate::panel_service::cef_incarnation),
+            webmcp_console_prefix: Some(self.webmcp_console_prefix.clone()),
+            webmcp_invocation_key: Some(conn_panel_service_proto::WebMcpInvocationKey(
+                self.webmcp_invoke_key.clone(),
+            )),
+        }
+    }
+
+    /// The host compatibility fingerprint of this panel mounted at `bridge_origin`.
+    fn host_fingerprint(&self, bridge_origin: Option<&str>) -> String {
+        crate::panel_service::HostCompatInputs::for_config(&self.config, bridge_origin)
+            .fingerprint()
+    }
+
+    fn context_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.context.owner_key,
+            self.context.thread_id.as_deref().unwrap_or_default(),
+            self.context.project_id.as_deref().unwrap_or_default()
+        )
+    }
+
+    /// The upstream the panel relays to: its owner's environment, stable across restarts.
+    fn upstream_key(&self) -> String {
+        self.context
+            .environment_id
+            .clone()
+            .unwrap_or_else(|| self.context.owner_key.clone())
+    }
+
+    fn orbit_status(&self) -> conn_panel_service_proto::OrbitTasksStatus {
+        use conn_desktop::orbit::realtime::TasksLiveStatus;
+        match self
+            .orbit_tasks
+            .as_ref()
+            .and_then(|runtime| runtime.live_status())
+            .map(|rx| *rx.borrow())
+        {
+            Some(TasksLiveStatus::Live) => conn_panel_service_proto::OrbitTasksStatus::Live,
+            Some(TasksLiveStatus::Connecting) => {
+                conn_panel_service_proto::OrbitTasksStatus::Connecting
+            }
+            _ => conn_panel_service_proto::OrbitTasksStatus::Polling,
+        }
+    }
+
+    fn observes_api_responses(&self) -> bool {
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+        return self.laravel_toolbar.is_some();
+        #[cfg(not(all(feature = "panel-api", feature = "panel-web-toolbar")))]
+        false
+    }
+
+    fn requests_scope_config(&self) -> Option<conn_panel_service_proto::RequestsScopeConfig> {
+        #[cfg(feature = "panel-api")]
+        return self
+            .context
+            .requests_scope
+            .as_ref()
+            .and_then(requests_scope_config);
+        #[cfg(not(feature = "panel-api"))]
+        None
+    }
+
+    /// Asks for this panel's session: the one an earlier Commander left (recovered after the
+    /// coalesced recovery pass) or a new one. The page is made when it is there.
+    fn open_session(&mut self, cx: &mut Context<'_, Self>) {
+        self.session_generation += 1;
+        let generation = self.session_generation;
+        let config = self.session_config(cx);
+        let host = cx.entity().downgrade();
+        crate::panel_session::PanelSessions::open(
+            config,
+            host.clone(),
+            move |result, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if host.session_generation != generation {
+                        // Superseded: a newer request answers for this host.
+                        if let Ok((snapshot, _)) = result {
+                            crate::panel_session::PanelSessions::close(snapshot.session_id, cx);
+                        }
+                        return;
+                    }
+                    match result {
+                        Ok((snapshot, recovered)) => host.session_ready(snapshot, recovered, cx),
+                        Err(why) => {
+                            log::warn!("the panel's bridge session could not open: {why}");
+                        }
+                    }
+                });
+            },
+            cx,
+        );
+    }
+
+    /// The session is there: a recovered one keeps its page when its host still fits, a new one
+    /// gets a new view.
+    fn session_ready(
+        &mut self,
+        snapshot: SessionSnapshot,
+        recovered: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if recovered {
+            let fits = snapshot.config.host_compat_fingerprint.as_deref()
+                == Some(self.host_fingerprint(Some(&snapshot.base_url())).as_str());
+            if !fits {
+                // The panel's host changed since: the session (and the page it served) end.
+                if let (Some(incarnation), Some(page)) = (
+                    snapshot.config.cef_host_incarnation,
+                    snapshot.config.cef_page_id,
+                ) {
+                    close_recorded_page(incarnation, page, cx);
+                }
+                crate::panel_session::PanelSessions::close(snapshot.session_id, cx);
+                self.open_session(cx);
+                return;
+            }
+            crate::panel_session::PanelSessions::adopt(
+                snapshot.session_id,
+                Some(&self.owner_panel_key),
+                cx,
+            );
+            // The page's WebMCP bootstrap was made with these: keep them.
+            if let Some(prefix) = snapshot.config.webmcp_console_prefix.clone() {
+                self.webmcp_console_prefix = prefix;
+            }
+            if let Some(key) = snapshot.config.webmcp_invocation_key.clone() {
+                self.webmcp_invoke_key = key.0;
+            }
+            self.recovered = Some(snapshot.config.clone());
+        }
+        self.session = Some(snapshot);
+        self.replace_view(cx);
+        // The service holds this Commander's configuration now (keeping the recorded page until
+        // the view decides).
+        self.update_session(cx);
+        self.start_upstream_pump(cx);
+    }
+
+    /// Rebuilds the page's view for the current session: the static URL and request policy,
+    /// loopback query credentials, or a remote origin's `setBridge` and WebMCP bootstrap. A
+    /// recovered session's view takes over the recorded page instead of loading.
+    fn replace_view(&mut self, cx: &mut Context<'_, Self>) {
+        let plan = Self::plan_view(&self.config, self.session.as_ref());
+        let (surface, sub) = Self::make_surface(
+            &self.config,
+            Some(&plan),
+            &self.webmcp_console_prefix,
+            &self.webmcp_invoke_key,
+            &self.card_clip,
+            &self.tokens,
+            self.scale,
+            cx,
+        );
+        if let Some(recorded) = &self.recovered
+            && let (Some(incarnation), Some(page)) =
+                (recorded.cef_host_incarnation, recorded.cef_page_id)
+        {
+            let incarnation = conn_web::ipc::ProcessIncarnation {
+                pid: incarnation.pid,
+                start_time_us: incarnation.start_time_us,
+            };
+            surface.update(cx, |surface, _| {
+                surface.reattach_page(incarnation, conn_web_proto::PageId(page));
+            });
+        }
+        let visible = self.surface.read(cx).is_visible();
+        surface.update(cx, |surface, cx| surface.set_visible(visible, cx));
+        // The placeholder a panel shows until its first session had no page: nothing of it is
+        // reset. Replacing a view that had one starts its page over.
+        let had_page = !self.target_url.is_empty();
+        self.attach_bridge_credentials = plan.attach_bridge_credentials;
+        self.bridge_origin = plan.bridge_origin;
+        self.target_url = plan.target_url;
+        self.surface = surface;
+        self._surface_sub = sub;
+        if had_page {
+            self.page_loaded = false;
+            self.load_failure = None;
+            self.address = None;
+            self.control_attached = false;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(pages) = cx.try_global::<TestPanelPages>() {
+                self.page_loaded = pages.loaded;
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.views_for_test += 1;
+        }
+        self.sync_preview_handles(cx);
+        cx.notify();
+    }
+
+    /// The recovered page was taken over: grants continue only when it still shows the
+    /// document recorded.
+    fn page_reattached(
+        &mut self,
+        record: crate::isolated_surface::PageRecord,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(recorded) = self.recovered.take() else {
+            return;
+        };
+        let live = crate::panel_service::LivePage {
+            document: record.document.map(|document| document.0),
+            nav_seq: record.nav_seq,
+        };
+        let continuity = crate::panel_service::page_continuity(
+            &recorded,
+            record
+                .incarnation
+                .map(crate::panel_service::cef_incarnation),
+            Some(live),
+        );
+        self.page_loaded = true;
+        self.load_failure = None;
+        let url = self.target_url.clone();
+        self.address = Some(url.clone());
+        match continuity {
+            crate::panel_service::PageContinuity::Unchanged => {
+                // The same document: Nodes stays live, WebMCP keeps its key and reports its
+                // catalog again, and the page gets theme and context again with no synthesized
+                // load.
+                self.surface
+                    .read(cx)
+                    .run_js(&build_webmcp_reannounce_js(&self.webmcp_invoke_key));
+                self.push_theme(cx);
+                self.push_context(cx);
+            }
+            crate::panel_service::PageContinuity::Navigated
+            | crate::panel_service::PageContinuity::Replace => {
+                self.revoke_nodes("Panel navigated", cx);
+                self.live_tools = None;
+                self.push_bridge(&url, cx);
+                self.push_theme(cx);
+                self.push_context(cx);
+            }
+        }
+        self.flush_pending_tool_calls(cx);
+        self.flush_pending_notices(cx);
+        self.schedule_tools_waiter_flush(cx);
+        self.sync_preview_handles(cx);
+        self.record_page(cx);
+        cx.emit(WebPanelEvent::PageChanged);
+    }
+
+    /// Records the page, its document and navigation in the session; a change of what was
+    /// recorded revokes the old document's Nodes lease in the service in the same step.
+    fn record_page(&mut self, cx: &mut Context<'_, Self>) {
+        self.update_session(cx);
+    }
+
+    /// Sends the configuration the panel wants now.
+    fn update_session(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(session_id) = self.session.as_ref().map(|s| s.session_id) else {
+            return;
+        };
+        let mut config = self.session_config(cx);
+        if let Some(recorded) = &self.recovered {
+            // Until the view decides, the page recorded stays recorded.
+            config.cef_page_id = recorded.cef_page_id;
+            config.cef_document_id = recorded.cef_document_id;
+            config.cef_nav_seq = recorded.cef_nav_seq;
+            config.cef_host_incarnation = recorded.cef_host_incarnation;
+        }
+        let host = cx.entity().downgrade();
+        crate::panel_session::PanelSessions::request(
+            move |request_id| ShellToService::UpdateSession {
+                request_id,
+                session_id,
+                config,
+            },
+            move |reply, cx| {
+                let _ = host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
+            },
+            cx,
+        );
+    }
+
+    /// An answer to an update: the configuration the service holds, or why it refused it.
+    fn session_reply(
+        &mut self,
+        session_id: BridgeSessionId,
+        reply: crate::panel_session::Reply,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.session.as_ref().map(|s| s.session_id) != Some(session_id) {
+            return;
+        }
+        match reply {
+            crate::panel_session::Reply::Session(snapshot) => self.session = Some(snapshot),
+            crate::panel_session::Reply::Error {
+                code: Some(conn_panel_service_proto::ErrorCode::RequestsScopeAmbiguous),
+                ..
+            } => self.replace_session(cx),
+            crate::panel_session::Reply::Error {
+                code: Some(conn_panel_service_proto::ErrorCode::UnknownSession),
+                ..
+            } => self.session_lost(cx),
+            _ => {}
+        }
+    }
+
+    /// The session holds the project under another environment: only this panel gets a new
+    /// session (a new bearer) and a new view.
+    fn replace_session(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(session) = self.session.take() {
+            crate::panel_session::PanelSessions::close(session.session_id, cx);
+        }
+        self.stop_upstream_pump();
+        self.recovered = None;
+        self.open_session(cx);
+    }
+
+    /// The service died or ended the session: only this bridge-backed panel replaces its view,
+    /// on a new session (starting the service again).
+    pub(crate) fn session_lost(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.wants_session {
+            return;
+        }
+        if let Some(session) = self.session.take() {
+            crate::panel_session::PanelSessions::forget_session(session.session_id, cx);
+        }
+        self.stop_upstream_pump();
+        self.recovered = None;
+        self.live_tools = None;
+        self.open_session(cx);
+    }
+
+    /// The session's id, while it has one.
+    #[must_use]
+    pub fn session_id(&self) -> Option<BridgeSessionId> {
+        self.session.as_ref().map(|session| session.session_id)
+    }
+
+    /// Performs a page's forwarded `/conn/*` request. A host action is the app's; Conn calls run
+    /// on the owner's connection. The answer goes back to the service.
+    pub(crate) fn forward(
+        &mut self,
+        forward_id: conn_panel_service_proto::ForwardedRequestId,
+        request: conn_panel_service_proto::ForwardKind,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use conn_panel_service_proto::{ForwardKind, ForwardOutcome};
+        let reply =
+            move |outcome: ForwardOutcome,
+                  transport: &Arc<dyn crate::panel_session::ServiceTransport>| {
+                let _ = transport.send(ShellToService::ForwardReply {
+                    forward_id,
+                    outcome,
+                });
+            };
+        let transport = crate::panel_session::PanelSessions::transport(cx);
+        let capabilities = self.config.bridge_config().capabilities;
+        match request {
+            ForwardKind::HostAction { action } => {
+                let Some(action) = super::web_host_bridge::host_action_from_wire(&action) else {
+                    reply(
+                        ForwardOutcome::BadRequest {
+                            message: "Invalid host action".into(),
+                        },
+                        &transport,
+                    );
+                    return;
+                };
+                let outcome =
+                    match super::web_host_bridge::validate_host_action(&capabilities, &action) {
+                        Ok(()) => {
+                            cx.emit(WebPanelEvent::HostAction(action));
+                            ForwardOutcome::Ok {
+                                result: Value::Null,
+                            }
+                        }
+                        Err((403, message)) => ForwardOutcome::Forbidden {
+                            message: message.to_owned(),
+                        },
+                        Err((_, message)) => ForwardOutcome::BadRequest {
+                            message: message.to_owned(),
+                        },
+                    };
+                reply(outcome, &transport);
+            }
+            ForwardKind::Rpc { method, payload } => {
+                if !super::web_host_bridge::is_conn_rpc_allowed(&capabilities, &method, &payload) {
+                    reply(
+                        ForwardOutcome::Forbidden {
+                            message: "Method not allowed for panels".into(),
+                        },
+                        &transport,
+                    );
+                    return;
+                }
+                let Some(connection) = self.connection_tx.borrow().clone() else {
+                    reply(ForwardOutcome::NoConnection, &transport);
+                    return;
+                };
+                let transport = Arc::downgrade(&transport);
+                conn_ui::RT.spawn(async move {
+                    let outcome = client_outcome(connection.call_json(&method, payload).await);
+                    if let Some(transport) = transport.upgrade() {
+                        reply(outcome, &transport);
+                    }
+                });
+            }
+            ForwardKind::PullRequestDiff { input } => {
+                let input = match serde_json::to_value(&input)
+                    .and_then(serde_json::from_value::<conn_contract::PullRequestDiffInput>)
+                {
+                    Ok(input) => input,
+                    Err(err) => {
+                        reply(
+                            ForwardOutcome::BadRequest {
+                                message: format!("Invalid pull request diff input: {err}"),
+                            },
+                            &transport,
+                        );
+                        return;
+                    }
+                };
+                let Some(connection) = self.connection_tx.borrow().clone() else {
+                    reply(ForwardOutcome::NoConnection, &transport);
+                    return;
+                };
+                let transport = Arc::downgrade(&transport);
+                conn_ui::RT.spawn(async move {
+                    let outcome =
+                        client_outcome(connection.pull_request_diff_page(input).await.and_then(
+                            |page| {
+                                serde_json::to_value(page).map_err(conn_client::ClientError::from)
+                            },
+                        ));
+                    if let Some(transport) = transport.upgrade() {
+                        reply(outcome, &transport);
+                    }
+                });
+            }
+        }
+    }
+
+    /// An `/api/send` response the session observed, for the docked toolbar.
+    pub(crate) fn api_response_observed(
+        &mut self,
+        method: String,
+        url: String,
+        response: conn_panel_service_proto::ApiResponse,
+        cx: &mut Context<'_, Self>,
+    ) {
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+        if let Some(toolbar) = &self.laravel_toolbar
+            && let Some(response) = api_response(response)
+        {
+            toolbar.update(cx, |bar, cx| {
+                bar.receive_http_response(&method, &url, &response, cx)
+            });
+            let visible = toolbar.read(cx).is_visible();
+            if self.toolbar_visible != visible {
+                self.toolbar_visible = visible;
+                cx.notify();
+            }
+        }
+        #[cfg(not(all(feature = "panel-api", feature = "panel-web-toolbar")))]
+        let _ = (method, url, response, cx);
+    }
+
+    /// Relays the owner's server refreshes and shell updates and the Orbit Tasks feed to the
+    /// session's `/conn/events` streams, for a panel holding the bridge switch.
+    fn start_upstream_pump(&mut self, cx: &mut Context<'_, Self>) {
+        self.stop_upstream_pump();
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        if !super::web_host_bridge::bridge_enabled(&self.config.bridge_config().capabilities) {
+            return;
+        }
+        // Nothing to relay without the owner's connection or the Orbit Tasks feed.
+        if self.connection_tx.borrow().is_none() && self.orbit_tasks.is_none() {
+            return;
+        }
+        let transport = Arc::downgrade(&crate::panel_session::PanelSessions::transport(cx));
+        let connection = self.connection_tx.subscribe();
+        let orbit_tasks = self.orbit_tasks.clone();
+        self.upstream_pump = Some(conn_ui::RT.spawn(upstream_pump(
+            session_id,
+            transport,
+            connection,
+            orbit_tasks,
+        )));
+    }
+
+    fn stop_upstream_pump(&mut self) {
+        if let Some(pump) = self.upstream_pump.take() {
+            pump.abort();
+        }
+    }
+
+    fn notify_nodes_input(&self, cx: &mut Context<'_, Self>) {
+        if let Some(session_id) = self.session_id() {
+            crate::panel_session::PanelSessions::send(
+                ShellToService::NotifyNodesUserInput {
+                    session_id,
+                    input_monotonic_ms: conn_web::monotonic_clock_ms(),
+                },
+                cx,
+            );
+        }
+    }
+
+    fn revoke_nodes(&self, reason: &str, cx: &mut Context<'_, Self>) {
+        if let Some(session_id) = self.session_id() {
+            crate::panel_session::PanelSessions::send(
+                ShellToService::RevokeNodes {
+                    session_id,
+                    reason: reason.to_owned(),
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Updates the owner's live `Connection`: the session learns whether it is connected (its
+    /// pages get a `connection` event), forwarded calls and streams use the new one, and a
+    /// parked panel keeps its own owner's connection.
+    pub fn set_connection(
+        &mut self,
+        connection: Option<conn_client::Connection>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let changed = self.connection_tx.send_if_modified(|current| {
             let unchanged = match (current.as_ref(), connection.as_ref()) {
                 (Some(a), Some(b)) => a.same_connection(b),
                 (None, None) => true,
@@ -1563,6 +2232,12 @@ impl WebPanelHost {
                 true
             }
         });
+        if changed {
+            self.update_session(cx);
+            if self.upstream_pump.is_none() {
+                self.start_upstream_pump(cx);
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1995,13 +2670,7 @@ impl WebPanelHost {
             return;
         }
         #[cfg(feature = "panel-api")]
-        if let Some(nodes) = self.bridge.as_ref().and_then(|b| b.nodes.as_ref()) {
-            nodes.revoke("Panel context changed");
-        }
-        #[cfg(feature = "panel-api")]
-        if let Some(bridge) = &self.bridge {
-            bridge.set_requests_scope(context.requests_scope.as_ref());
-        }
+        let scope_changed = self.context.requests_scope != context.requests_scope;
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let Some(toolbar) = &self.laravel_toolbar {
             let tab_key = api_toolbar_tab_key(&context);
@@ -2023,6 +2692,42 @@ impl WebPanelHost {
         if self.page_loaded {
             self.push_context(cx);
         }
+        // A new context key revokes the Nodes selection in the service; a new project there
+        // goes through `UpdateRequestsScope`, which may need a new session.
+        #[cfg(feature = "panel-api")]
+        if scope_changed {
+            self.update_requests_scope(cx);
+        }
+        self.update_session(cx);
+    }
+
+    /// Moves the session's saved requests to the context's project. A session holding the same
+    /// project id under another environment refuses (`RequestsScopeAmbiguous`): only this panel
+    /// then gets a new session and view.
+    #[cfg(feature = "panel-api")]
+    fn update_requests_scope(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        if let Some(scope) = &self.context.requests_scope
+            && let Some(path) = self.config.bridge_config().requests_store
+            && let Err(error) = scope.migrate_legacy(&path)
+        {
+            log::warn!("could not migrate saved API requests: {error}");
+        }
+        let scope = self.requests_scope_config();
+        let host = cx.entity().downgrade();
+        crate::panel_session::PanelSessions::request(
+            move |request_id| ShellToService::UpdateRequestsScope {
+                request_id,
+                session_id,
+                scope,
+            },
+            move |reply, cx| {
+                let _ = host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
+            },
+            cx,
+        );
     }
 
     /// The context the page last received (or will receive) in `setContext`.
@@ -2034,9 +2739,27 @@ impl WebPanelHost {
     /// The bridge address and token, as the page receives them in `setBridge`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn bridge_for_test(&self) -> Option<(String, String)> {
-        self.bridge
+        self.session
             .as_ref()
-            .map(|bridge| (bridge.url(), bridge.token().to_owned()))
+            .map(|session| (session.base_url(), session.bearer_token.clone()))
+    }
+
+    /// How many views the panel has had: one, plus one per session it got.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn views_for_test(&self) -> usize {
+        self.views_for_test
+    }
+
+    /// The session configuration the panel would send now.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn session_config_for_test(&self, cx: &gpui_kit::App) -> SessionConfig {
+        self.session_config(cx)
+    }
+
+    /// Delivers a surface event as the page's surface would.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn surface_event_for_test(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
+        self.surface_event(event, cx);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2049,45 +2772,77 @@ impl WebPanelHost {
         self.surface.downgrade()
     }
 
-    #[cfg(all(any(test, feature = "test-support"), feature = "panel-api"))]
-    pub fn nodes_relay_for_test(&self) -> Option<crate::nodes_relay::Relay> {
-        self.bridge.as_ref().and_then(|b| b.nodes.clone())
-    }
-
-    /// Remove agent control immediately. Only a page that has used its saved requests keeps its
-    /// surface and bridge until it acknowledges its last write; other panels close at once.
+    /// The panel's tab closed: agent control goes at once, and the panel takes its session
+    /// for itself, so nothing else closes or reuses it. The service holds a page that used its
+    /// saved requests (`BeginRequestsClose` -> `RequestsCloseBegun { used }`); such a page keeps
+    /// its surface until it acknowledges its last write (at most 2 s), and only then does the
+    /// session close. Any other panel's session closes at once.
     pub fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
         self.tab_open = false;
         self.detach_preview();
-        let Some(bridge) = self.bridge.take() else {
+        self.stop_upstream_pump();
+        let Some(session) = self.session.take() else {
             return;
         };
-        #[cfg(feature = "panel-api")]
-        if let Some(closing) = bridge.begin_requests_close()
-            && let Some(cdp) = self.tool_cdp(cx)
-        {
-            let flush = cdp.send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": "window.__connPanel?.flushSavedRequests?.()",
-                    "awaitPromise": true,
-                    "returnByValue": true
-                }),
-            );
-            let surface = self.surface.clone();
-            let timeout = cx.background_executor().timer(Duration::from_secs(2));
-            cx.spawn(async move |_, _| {
-                match futures::future::select(flush, timeout).await {
-                    futures::future::Either::Left((Ok(reply), _))
-                        if reply.pointer("/result/value") == Some(&Value::Bool(true)) => {}
-                    _ => log::warn!("panel closed without acknowledging its saved requests"),
-                }
-                drop((surface, bridge, closing));
-            })
-            .detach();
-        }
-        #[cfg(not(feature = "panel-api"))]
-        let _ = (bridge, cx);
+        let session_id = session.session_id;
+        self.session_generation += 1;
+        self.revoke_nodes_for(session_id, "Panel closed", cx);
+        let surface = self.surface.clone();
+        let cdp = self.tool_cdp(cx);
+        crate::panel_session::PanelSessions::request(
+            move |request_id| ShellToService::BeginRequestsClose {
+                request_id,
+                session_id,
+            },
+            move |reply, cx| {
+                let used = matches!(
+                    reply,
+                    crate::panel_session::Reply::CloseBegun { used: true }
+                );
+                let Some(cdp) = cdp.filter(|_| used) else {
+                    crate::panel_session::PanelSessions::close(session_id, cx);
+                    drop(surface);
+                    return;
+                };
+                let flush = cdp.send(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "window.__connPanel?.flushSavedRequests?.()",
+                        "awaitPromise": true,
+                        "returnByValue": true
+                    }),
+                );
+                let timeout = cx.background_executor().timer(Duration::from_secs(2));
+                cx.spawn(async move |cx| {
+                    match futures::future::select(flush, timeout).await {
+                        futures::future::Either::Left((Ok(reply), _))
+                            if reply.pointer("/result/value") == Some(&Value::Bool(true)) => {}
+                        _ => log::warn!("panel closed without acknowledging its saved requests"),
+                    }
+                    let _ = cx.update(|cx| {
+                        crate::panel_session::PanelSessions::close(session_id, cx);
+                        drop(surface);
+                    });
+                })
+                .detach();
+            },
+            cx,
+        );
+    }
+
+    fn revoke_nodes_for(
+        &self,
+        session_id: BridgeSessionId,
+        reason: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        crate::panel_session::PanelSessions::send(
+            ShellToService::RevokeNodes {
+                session_id,
+                reason: reason.to_owned(),
+            },
+            cx,
+        );
     }
 
     fn detach_preview(&mut self) {
@@ -2098,16 +2853,41 @@ impl WebPanelHost {
         }
     }
 
-    #[cfg(feature = "panel-mcp")]
+    /// Binds the session's MCP editor to the owner's scope. A linked environment's project
+    /// must carry that environment's prefix; only a primary project thread binds its folder.
     pub fn bind_mcp_editor(
-        &self,
+        &mut self,
         scope: &super::web_bridge::McpEditorScope,
         linked: bool,
         owner_environment: Option<&str>,
+        cx: &mut Context<'_, Self>,
     ) {
-        if let Some(bridge) = &self.bridge {
-            bridge.set_mcp_context(&self.context, scope, linked, owner_environment);
+        let context = mcp_context(&self.context, scope, linked, owner_environment);
+        if self.mcp_context == context {
+            return;
         }
+        self.mcp_context = context.clone();
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        let host = cx.entity().downgrade();
+        crate::panel_session::PanelSessions::request(
+            move |request_id| ShellToService::SetMcpContext {
+                request_id,
+                session_id,
+                context,
+            },
+            move |reply, cx| {
+                let _ = host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
+            },
+            cx,
+        );
+    }
+
+    /// The MCP context the session holds, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mcp_context_for_test(&self) -> Option<&conn_panel_service_proto::McpContextConfig> {
+        self.mcp_context.as_ref()
     }
 
     /// Whether the panel's page is shown.
@@ -2117,9 +2897,23 @@ impl WebPanelHost {
     }
 
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
-        #[cfg(feature = "panel-mcp")]
-        if let Some(bridge) = &self.bridge {
-            bridge.set_mcp_editor_visible(visible);
+        if self.mcp_visible != visible {
+            self.mcp_visible = visible;
+            if let Some(session_id) = self.session_id() {
+                let host = cx.entity().downgrade();
+                crate::panel_session::PanelSessions::request(
+                    move |request_id| ShellToService::SetMcpEditorVisible {
+                        request_id,
+                        session_id,
+                        visible,
+                    },
+                    move |reply, cx| {
+                        let _ =
+                            host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
+                    },
+                    cx,
+                );
+            }
         }
         if visible {
             self.last_used = std::time::Instant::now();
@@ -2298,9 +3092,9 @@ impl WebPanelHost {
 
     fn deliver_tool_error(&self, tool: &str, message: &str, cx: &Context<'_, Self>) {
         let local_origin = self
-            .bridge
+            .session
             .as_ref()
-            .and_then(|bridge| super::addons::origin_of_url(&bridge.url()));
+            .and_then(|session| super::addons::origin_of_url(&session.base_url()));
         let Some(loaded_url) = self.address.as_deref() else {
             return;
         };
@@ -2384,12 +3178,12 @@ impl WebPanelHost {
         if !self.attach_bridge_credentials {
             return;
         }
-        let Some(bridge) = self.bridge.as_ref() else {
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let payload = json!({
-            "url": bridge.url(),
-            "token": bridge.token(),
+            "url": session.base_url(),
+            "token": session.bearer_token,
         });
         if let Some(code) =
             build_bridge_delivery_js(self.bridge_origin.as_deref(), loaded_url, &payload)
@@ -2426,6 +3220,97 @@ fn api_toolbar_tab_key(context: &WebPanelContext) -> String {
         .or(context.project_id.as_deref())
         .unwrap_or(context.owner_key.as_str());
     format!("api:{key}")
+}
+
+/// The service's saved-requests scope for the context's project: the environment and primary
+/// flag read back from the store key the scope was made with.
+#[cfg(feature = "panel-api")]
+fn requests_scope_config(
+    scope: &conn_api_client::store::ApiProjectScope,
+) -> Option<conn_panel_service_proto::RequestsScopeConfig> {
+    let rest = scope.key().strip_prefix("env/")?;
+    let (len, rest) = rest.split_once('/')?;
+    let len: usize = len.parse().ok()?;
+    let environment = rest.get(..len)?.to_owned();
+    let primary = conn_api_client::store::ApiProjectScope::new(&environment, &scope.project, true)
+        .as_ref()
+        == Some(scope);
+    Some(conn_panel_service_proto::RequestsScopeConfig {
+        environment,
+        project: scope.project.clone(),
+        primary,
+    })
+}
+
+/// The owner's MCP context for the session. Unresolved ownership binds no editor; a linked
+/// environment's project must carry that environment's prefix; only a primary project thread
+/// binds its folder (`folder_bound`).
+fn mcp_context(
+    context: &WebPanelContext,
+    scope: &super::web_bridge::McpEditorScope,
+    linked: bool,
+    owner_environment: Option<&str>,
+) -> Option<conn_panel_service_proto::McpContextConfig> {
+    use super::web_bridge::McpEditorScope;
+    match scope {
+        McpEditorScope::Unresolved => return None,
+        McpEditorScope::Project(key) | McpEditorScope::Scratch(key)
+            if linked
+                && !owner_environment.is_some_and(|env| {
+                    key.strip_prefix(env)
+                        .is_some_and(|rest| rest.starts_with(':'))
+                }) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    let workspace_root = context
+        .mcp
+        .workspace_root
+        .clone()
+        .filter(|_| !linked && matches!(scope, McpEditorScope::Project(_)));
+    Some(conn_panel_service_proto::McpContextConfig {
+        owner_key: context.owner_key.clone(),
+        environment_id: context.environment_id.clone(),
+        thread_id: context.thread_id.clone(),
+        project_id: context.project_id.clone(),
+        folder_bound: workspace_root.is_some(),
+        workspace_root: workspace_root.map(std::path::PathBuf::from),
+        scope: scope.clone(),
+        linked,
+        owner_environment: owner_environment.map(str::to_owned),
+    })
+}
+
+/// The toolbar's form of an observed `/api/send` response.
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+fn api_response(
+    response: conn_panel_service_proto::ApiResponse,
+) -> Option<conn_api_client::ApiResponse> {
+    let mut value = serde_json::to_value(&response).ok()?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("body".into(), Value::String(response.body));
+    }
+    serde_json::from_value(value).ok()
+}
+
+/// Closes the page a recovered session recorded, when it still lives in that host process.
+fn close_recorded_page(
+    incarnation: conn_panel_service_proto::CefHostIncarnation,
+    page: u64,
+    cx: &mut gpui_kit::App,
+) {
+    let incarnation = conn_web::ipc::ProcessIncarnation {
+        pid: incarnation.pid,
+        start_time_us: incarnation.start_time_us,
+    };
+    cx.background_executor()
+        .spawn(async move {
+            let _ = conn_web::host_runtime::HostRuntime::global()
+                .close_page_for_incarnation(incarnation, conn_web_proto::PageId(page));
+        })
+        .detach();
 }
 
 impl Render for WebPanelHost {
@@ -2476,11 +3361,11 @@ impl Render for WebPanelHost {
 
 #[path = "web_panel_network_policy.rs"]
 pub mod network_policy;
-pub use network_policy::{PanelNetworkPolicy, PanelRequestKind};
 
-#[cfg(all(test, feature = "panel-api", feature = "panel-web-toolbar"))]
-#[path = "web_panel_requests_tests.rs"]
-mod requests_toolbar_tests;
+#[cfg(test)]
+#[path = "web_panel_session_tests.rs"]
+mod session_tests;
+pub use network_policy::{PanelNetworkPolicy, PanelRequestKind};
 
 #[cfg(test)]
 mod tests {
@@ -2558,6 +3443,7 @@ mod tests {
                 registered_origins: HashSet::new(),
                 requests_store: None,
                 orbit_route: None,
+                identity: Default::default(),
             };
             let context = WebPanelContext {
                 #[cfg(feature = "panel-api")]
@@ -2638,6 +3524,7 @@ mod tests {
                 registered_origins: HashSet::new(),
                 requests_store: None,
                 orbit_route: None,
+                identity: Default::default(),
             };
             WebPanelHost::new(
                 config,
@@ -2734,6 +3621,7 @@ mod tests {
                     registered_origins: HashSet::new(),
                     requests_store: None,
                     orbit_route: None,
+                    identity: Default::default(),
                 };
                 WebPanelHost::new(
                     config,
@@ -3119,6 +4007,7 @@ mod tests {
         )
         .expect("call_wrong_origin");
 
+        let reannounce = build_webmcp_reannounce_js("__connWebMcpInvoke_test");
         let harness = format!(
             r#"
 const assert = (cond, msg) => {{ if (!cond) throw new Error("ASSERT FAILED: " + msg); }};
@@ -3217,6 +4106,15 @@ mc.registerTool({{
   const afterAbortLogs = logs.filter((l) => l.includes("webmcp:tools_changed"));
   const afterSnap = JSON.parse(afterAbortLogs[afterAbortLogs.length - 1].slice("__conn_webmcp_test:".length));
   assert(afterSnap.tools.length === 1 && afterSnap.tools[0].name === "beta", "abort removed alpha");
+
+  // A reattached host asks for the catalog again through the secret key, with no load.
+  const before = logs.filter((l) => l.includes("webmcp:tools_changed")).length;
+  {reannounce}
+  await Promise.resolve();
+  await Promise.resolve();
+  const again = logs.filter((l) => l.includes("webmcp:tools_changed"));
+  assert(again.length === before + 1, "the catalog is reported again");
+  assert(JSON.parse(again[again.length - 1].slice("__conn_webmcp_test:".length)).tools[0].name === "beta", "the same catalog");
 
   delete Object.prototype.annotations;
 }})().catch((err) => {{
@@ -3394,6 +4292,7 @@ mc.registerTool({{
             registered_origins: HashSet::from(["https://example.com".to_owned()]),
             requests_store: None,
             orbit_route: None,
+            identity: Default::default(),
         };
         assert!(
             public_cfg.needs_bridge(),
@@ -3435,6 +4334,7 @@ mc.registerTool({{
             registered_origins: HashSet::new(),
             requests_store: None,
             orbit_route: None,
+            identity: Default::default(),
         };
 
         let remote = config(Some("https://orbit-panel.test")).bridge_config();
@@ -3483,6 +4383,7 @@ mc.registerTool({{
             registered_origins: HashSet::new(),
             requests_store: None,
             orbit_route: None,
+            identity: Default::default(),
         };
         let older = [
             "mcp.call",
@@ -3567,6 +4468,7 @@ mc.registerTool({{
                         registered_origins: HashSet::new(),
                         requests_store: Some(store.clone()),
                         orbit_route,
+                        identity: Default::default(),
                     }
                     .bridge_config();
                     // The panel id never matters: the switch, the registered mounted origin and
@@ -3633,24 +4535,11 @@ mc.registerTool({{
                 },
             })
         );
-        let bridge = WebBridge::start_with_config(config).expect("bridge");
-        let relay = bridge
-            .nodes
-            .as_ref()
-            .expect("relay for a bridged registration");
+        // The service starts the relay at that origin's endpoint.
         assert_eq!(
-            relay.endpoint(),
-            "wss://fleet-tools.example.test:8443/__conn/nodes-v1"
-        );
-        relay.user_input();
-        assert!(
-            relay
-                .command(
-                    "/api/desktop-nodes/select",
-                    br#"{"projectId":31,"instanceId":502}"#,
-                    &bridge.url(),
-                )
-                .is_ok()
+            super::super::web_bridge::nodes_endpoint_for("https://fleet-tools.example.test:8443")
+                .as_deref(),
+            Some("wss://fleet-tools.example.test:8443/__conn/nodes-v1")
         );
 
         // Unbridged, at a wrong (preview) origin, or without both route ids: no relay.
@@ -3683,8 +4572,6 @@ mc.registerTool({{
         ] {
             let config = WebPanelConfig::for_addon(&addon).bridge_config();
             assert!(config.nodes.is_none(), "{why}");
-            let bridge = WebBridge::start_with_config(config).expect("bridge");
-            assert!(bridge.nodes.is_none(), "{why}");
         }
 
         // A local manifest never binds a route, even when one is set on it.
@@ -3755,6 +4642,7 @@ mc.registerTool({{
                 registered_origins: HashSet::new(),
                 requests_store: None,
                 orbit_route: None,
+                identity: Default::default(),
             }
             .remote_bridge_origin(),
             None
@@ -3815,6 +4703,7 @@ mc.registerTool({{
             registered_origins: HashSet::new(),
             requests_store: None,
             orbit_route: None,
+            identity: Default::default(),
         };
         assert!(loopback_dev.needs_bridge());
         let (dev_url, dev_attach) =
@@ -3833,6 +4722,7 @@ mc.registerTool({{
             registered_origins: HashSet::new(),
             requests_store: None,
             orbit_route: None,
+            identity: Default::default(),
         };
         assert!(!loopback_no_caps.needs_bridge());
         let (no_caps_url, no_caps_attach) =
@@ -3853,6 +4743,7 @@ mc.registerTool({{
             registered_origins: HashSet::new(),
             requests_store: Some(std::path::PathBuf::from("/tmp/api-requests.json")),
             orbit_route: None,
+            identity: Default::default(),
         };
         let origin = dev.credential_origin(Some("http://127.0.0.1:40000"));
         assert_eq!(origin.as_deref(), Some("http://127.0.0.1:5181"));
@@ -3881,292 +4772,6 @@ mc.registerTool({{
                 .as_deref(),
             Some("http://127.0.0.1:40000")
         );
-    }
-
-    /// Hosted run 49083316964: the API panel's bridge shuts down on its runtime thread
-    /// (`conn-client`), and the last API response sender dropped there woke the waiting toolbar
-    /// task, which GPUI's test scheduler reports as nondeterminism. Here the toolbar task is parked
-    /// in `recv` first, then the bridge goes while the host stays, and the test waits until the
-    /// runtime has really dropped the bridge's sender: that drop must wake no waiting receiver.
-    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-    #[gpui_kit::test]
-    fn an_api_bridge_shutting_down_never_wakes_the_toolbar_from_its_runtime(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::{AppContext as _, WindowOptions};
-
-        struct DummyCdp;
-        impl Cdp for DummyCdp {
-            fn send(&self, _: &str, _: Value) -> conn_preview_driver::CdpFuture {
-                Box::pin(async { Ok(json!({})) })
-            }
-            fn on_event(
-                &self,
-                _: conn_preview_driver::EventListener,
-            ) -> conn_preview_driver::Subscription {
-                conn_preview_driver::Subscription::new(|| {})
-            }
-        }
-
-        let store = tempfile::tempdir().expect("temp dir");
-        let requests = store.path().join("api-requests.json");
-        let (_window, host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(TestPanelPages {
-                make_page: |_| Arc::new(DummyCdp),
-                loaded: false,
-            });
-            let theme = conn_theme::theme_by_id("dark-ocean").expect("theme");
-            let tokens = conn_theme::Tokens::derive(&theme);
-            let (window, host) =
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let config = WebPanelConfig {
-                        id: "api".to_owned(),
-                        label: "API".to_owned(),
-                        external_url: Some("http://127.0.0.1:5199".to_owned()),
-                        is_preview_route: false,
-                        static_root: None,
-                        capabilities: vec![CAPABILITY_API_SEND.to_owned()],
-                        registered_origins: HashSet::new(),
-                        requests_store: Some(requests),
-                        orbit_route: None,
-                    };
-                    let ctx = WebPanelContext {
-                        requests_scope: None,
-                        owner_key: "env:thread".to_owned(),
-                        environment_id: None,
-                        thread_id: Some("thread".to_owned()),
-                        project_id: None,
-                        workspace_root: None,
-                        settings: None,
-                        mcp: Default::default(),
-                    };
-                    cx.new(|cx| {
-                        WebPanelHost::new(
-                            config,
-                            tokens,
-                            ctx,
-                            conn_ui::chrome::CardClip::default(),
-                            window,
-                            cx,
-                        )
-                    })
-                })
-                .expect("window");
-            (window, host)
-        });
-
-        let (sender, listening) = host.read_with(cx, |host, _| {
-            (
-                host._api_response_tx
-                    .as_ref()
-                    .map(tokio::sync::mpsc::Sender::downgrade),
-                host.bridge.is_some() && host._toolbar_task.is_some(),
-            )
-        });
-        let sender = sender.expect("the API panel keeps its own response sender");
-        assert!(
-            listening,
-            "the API panel runs its bridge and its toolbar task"
-        );
-        // `cx.update` only queues spawned tasks: drain the foreground scheduler so the toolbar task
-        // runs and parks in `recv`, its waker registered, before the bridge shuts down.
-        cx.run_until_parked();
-        let waiting = |cx: &mut gpui_kit::TestAppContext| {
-            host.read_with(cx, |host, _| {
-                host._toolbar_task
-                    .as_ref()
-                    .is_some_and(|task| !task.is_ready())
-            })
-        };
-        assert!(waiting(cx), "the toolbar task waits for responses");
-        assert_eq!(
-            sender.strong_count(),
-            2,
-            "the host's sender and the bridge's"
-        );
-
-        // The bridge shuts down; wait until its runtime has dropped the bridge's sender.
-        host.update(cx, |host, _| drop(host.bridge.take()));
-        conn_ui::RT.block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while sender.strong_count() > 1 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the bridge's runtime released its sender");
-        });
-        assert_eq!(sender.strong_count(), 1, "only the host's sender is left");
-        // The runtime's drop woke no waiting receiver: the scheduler saw no activity from another
-        // thread, and the toolbar task still waits until the host goes.
-        cx.run_until_parked();
-        assert!(waiting(cx), "the toolbar task still waits");
-    }
-
-    /// Hosted run 49216376346: a bridged panel's bridge shuts down on its runtime thread
-    /// (`conn-client`), and the last host action sender dropped there woke the waiting host action
-    /// task, which GPUI's test scheduler reports as nondeterminism. Here the host action task is
-    /// parked in `recv` first and still dispatches, then the bridge goes while the host stays, and
-    /// the test waits until the runtime has really dropped the bridge's sender: that drop must wake
-    /// no waiting receiver. When the host goes, no sender is left behind.
-    #[gpui_kit::test]
-    fn a_host_action_bridge_shutting_down_never_wakes_the_host_from_its_runtime(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use super::super::web_host_bridge::HostPanelAction;
-        use gpui_kit::{AppContext as _, WindowOptions};
-
-        struct DummyCdp;
-        impl Cdp for DummyCdp {
-            fn send(&self, _: &str, _: Value) -> conn_preview_driver::CdpFuture {
-                Box::pin(async { Ok(json!({})) })
-            }
-            fn on_event(
-                &self,
-                _: conn_preview_driver::EventListener,
-            ) -> conn_preview_driver::Subscription {
-                conn_preview_driver::Subscription::new(|| {})
-            }
-        }
-
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let panel_dir = temp.path().join("registered-panel");
-        std::fs::create_dir_all(panel_dir.join("dist")).expect("panel dir");
-        let config = WebPanelConfig {
-            id: "registered-panel".to_owned(),
-            label: "Registered panel".to_owned(),
-            external_url: None,
-            is_preview_route: false,
-            static_root: Some(StaticAddonRoot {
-                root_dir: panel_dir,
-                entry_rel_path: "dist/index.html".to_owned(),
-            }),
-            capabilities: vec![CAPABILITY_API_SEND.to_owned()],
-            registered_origins: HashSet::new(),
-            requests_store: None,
-            orbit_route: None,
-        };
-        assert!(
-            super::super::web_host_bridge::bridge_enabled(&config.bridge_config().capabilities),
-            "the panel holds the bridge, host actions included"
-        );
-
-        let actions = std::rc::Rc::new(std::cell::Cell::new(0_usize));
-        let actions_seen = std::rc::Rc::clone(&actions);
-        let (window, host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(TestPanelPages {
-                make_page: |_| Arc::new(DummyCdp),
-                loaded: false,
-            });
-            let theme = conn_theme::theme_by_id("dark-ocean").expect("theme");
-            let tokens = conn_theme::Tokens::derive(&theme);
-            let (window, host) =
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let ctx = WebPanelContext {
-                        #[cfg(feature = "panel-api")]
-                        requests_scope: None,
-                        owner_key: "env:thread".to_owned(),
-                        environment_id: None,
-                        thread_id: Some("thread".to_owned()),
-                        project_id: None,
-                        workspace_root: None,
-                        settings: None,
-                        mcp: Default::default(),
-                    };
-                    cx.new(|cx| {
-                        WebPanelHost::new(
-                            config,
-                            tokens,
-                            ctx,
-                            conn_ui::chrome::CardClip::default(),
-                            window,
-                            cx,
-                        )
-                    })
-                })
-                .expect("window");
-            cx.subscribe(&host, move |_, event: &WebPanelEvent, _| {
-                if matches!(
-                    event,
-                    WebPanelEvent::HostAction(HostPanelAction::OpenPullRequestsInbox)
-                ) {
-                    actions_seen.set(actions_seen.get() + 1);
-                }
-            })
-            .detach();
-            (window, host)
-        });
-
-        let (sender, listening) = host.read_with(cx, |host, _| {
-            (
-                host._host_action_tx
-                    .as_ref()
-                    .map(tokio::sync::mpsc::Sender::downgrade),
-                host.bridge.is_some() && host._host_action_task.is_some(),
-            )
-        });
-        let sender = sender.expect("the panel keeps its own host action sender");
-        assert!(
-            listening,
-            "the panel runs its bridge and its host action task"
-        );
-        // `cx.update` only queues spawned tasks: drain the foreground scheduler so the host action
-        // task runs and parks in `recv`, its waker registered, before the bridge shuts down.
-        cx.run_until_parked();
-        let waiting = |cx: &mut gpui_kit::TestAppContext| {
-            host.read_with(cx, |host, _| {
-                host._host_action_task
-                    .as_ref()
-                    .is_some_and(|task| !task.is_ready())
-            })
-        };
-        assert!(waiting(cx), "the host action task waits for actions");
-        assert_eq!(
-            sender.strong_count(),
-            2,
-            "the host's sender and the bridge's"
-        );
-
-        // A validated action still reaches the host and its subscribers.
-        sender
-            .upgrade()
-            .expect("sender alive")
-            .try_send(HostPanelAction::OpenPullRequestsInbox)
-            .expect("queue a host action");
-        cx.run_until_parked();
-        assert_eq!(actions.get(), 1, "the host emits the action once");
-        assert!(waiting(cx), "the host action task waits again");
-
-        // The bridge shuts down; wait until its runtime has dropped the bridge's sender.
-        host.update(cx, |host, _| drop(host.bridge.take()));
-        let released = |count: usize| {
-            conn_ui::RT.block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while sender.strong_count() > count {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .is_ok()
-            })
-        };
-        assert!(released(1), "the bridge's runtime released its sender");
-        assert_eq!(sender.strong_count(), 1, "only the host's sender is left");
-        // The runtime's drop woke no waiting receiver: the scheduler saw no activity from another
-        // thread, and the host action task still waits until the host goes.
-        cx.run_until_parked();
-        assert!(waiting(cx), "the host action task still waits");
-        assert_eq!(actions.get(), 1, "the shutdown emits no action");
-
-        // The host goes: its task is cancelled and its sender dropped, leaving none behind.
-        drop(host);
-        window
-            .update(cx, |_, window, _| window.remove_window())
-            .expect("close window");
-        cx.run_until_parked();
-        assert!(released(0), "the host released its sender");
     }
 
     #[gpui_kit::test]
@@ -4210,6 +4815,7 @@ mc.registerTool({{
                         registered_origins: HashSet::new(),
                         requests_store: None,
                         orbit_route: None,
+                        identity: Default::default(),
                     };
                     let ctx = WebPanelContext {
                         #[cfg(feature = "panel-api")]
