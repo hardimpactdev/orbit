@@ -5,6 +5,10 @@
 //! store takes.
 
 #![cfg(unix)]
+#![expect(
+    clippy::expect_used,
+    reason = "the helpers that start processes and threads panic as test assertions"
+)]
 
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
