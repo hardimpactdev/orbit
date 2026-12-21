@@ -483,6 +483,16 @@ impl IpcServer {
         self.accept()
     }
 
+    /// [`IpcServer::accept_raw`], waiting at most `timeout` for a client, so a caller can look
+    /// at a stop flag between waits without connecting to its own socket.
+    ///
+    /// # Errors
+    ///
+    /// As [`IpcServer::accept_timeout`].
+    pub fn accept_raw_timeout(&self, timeout: Duration) -> Result<Connection, IpcError> {
+        self.accept_timeout(timeout)
+    }
+
     /// [`IpcServer::accept`], waiting at most `timeout` for a client.
     ///
     /// # Errors

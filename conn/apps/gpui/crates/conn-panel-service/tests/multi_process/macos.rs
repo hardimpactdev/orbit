@@ -81,6 +81,10 @@ const SCENARIOS: &[(&str, fn())] = &[
         "close_session_then_the_idle_exit",
         close_session_then_the_idle_exit,
     ),
+    (
+        "a_service_whose_directory_was_removed_still_exits",
+        a_service_whose_directory_was_removed_still_exits,
+    ),
 ];
 
 pub(crate) fn main() {
@@ -768,4 +772,39 @@ fn close_session_then_the_idle_exit() {
     );
     drop(client);
     wait_gone(pid, Duration::from_secs(10));
+}
+
+/// Removing the socket directory must not keep a service from exiting: nothing can connect to
+/// the socket path then, so the acceptor must stop on its own.
+fn a_service_whose_directory_was_removed_still_exits() {
+    // The idle exit.
+    let dir = scratch();
+    let mut idle = start_direct(
+        Path::new(SERVICE),
+        &service_args(dir.path(), &["--idle-exit-ms", "500"]),
+    );
+    std::fs::remove_dir_all(dir.path().join("ns")).expect("rm");
+    let status = idle
+        .wait_timeout(Duration::from_secs(10))
+        .expect("wait")
+        .expect("the idle service exited without its directory");
+    assert!(status.success(), "cleanly: {status}");
+
+    // `SIGTERM`.
+    let dir = scratch();
+    let mut terminated = start_direct(
+        Path::new(SERVICE),
+        &service_args(dir.path(), &["--idle-exit-ms", "0"]),
+    );
+    std::fs::remove_dir_all(dir.path().join("ns")).expect("rm");
+    let status = Command::new("/bin/kill")
+        .args(["-TERM", &terminated.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(status.success(), "signalled");
+    let status = terminated
+        .wait_timeout(Duration::from_secs(10))
+        .expect("wait")
+        .expect("the terminated service exited without its directory");
+    assert!(status.success(), "cleanly: {status}");
 }

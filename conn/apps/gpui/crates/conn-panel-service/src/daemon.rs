@@ -28,7 +28,6 @@ use conn_web::AppChannel;
 use conn_web::ipc::ShutdownHandle;
 use conn_web::ipc::{Connection, HostLock, IpcError, IpcServer, PeerRequirement, ReadLimit};
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, SyncSender, TrySendError};
@@ -47,6 +46,10 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const OUTBOUND_QUEUE: usize = 256;
 /// How long a new connection may take to send its first frame and read the answer.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often the acceptor looks at the stop flag while no client arrives.
+const ACCEPT_POLL: Duration = Duration::from_millis(100);
+/// How long the exit waits for the acceptor: a poll, plus one admission's handshake.
+const ACCEPTOR_JOIN_BUDGET: Duration = Duration::from_secs(3);
 /// Events waiting for the core.
 const EVENT_QUEUE: usize = 1024;
 /// How often the core looks at its timers.
@@ -145,7 +148,6 @@ pub fn run(
     ready: impl FnOnce(),
 ) -> Result<ExitReason, DaemonError> {
     let server = Arc::new(IpcServer::bind_with_lock(lock, config.requirement.clone())?);
-    let socket = server.path().to_path_buf();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("cps-runtime")
@@ -165,13 +167,26 @@ pub fn run(
     ready();
     let reason = runtime.block_on(Core::new(config, events_tx).run(events_rx));
     stopping.store(true, Ordering::Release);
-    // Wakes the acceptor if it waits in `accept`; it sees the flag and stops.
-    drop(UnixStream::connect(&socket));
-    let _ = acceptor.join();
+    // The acceptor polls the flag every `ACCEPT_POLL`, whether or not the socket path still
+    // exists, so it ends on its own; the join is bounded all the same, and an acceptor still
+    // admitting a client past it is left behind rather than holding the lock.
+    join_bounded(acceptor, ACCEPTOR_JOIN_BUDGET);
     runtime.shutdown_timeout(Duration::from_secs(1));
     // The last reference: the socket file goes now, before the caller lets the lock go.
     drop(server);
     Ok(reason)
+}
+
+/// Joins `thread` if it ends within `budget`; otherwise leaves it running detached.
+fn join_bounded(thread: JoinHandle<()>, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = thread.join();
 }
 
 /// What a new connection's first frame turned out to be.
@@ -188,8 +203,11 @@ fn accept_loop(
     stopping: &AtomicBool,
 ) {
     while !stopping.load(Ordering::Acquire) {
-        let connection = match server.accept_raw() {
+        // Never a blocking `accept`: waking one needs a connect to the socket path, which may be
+        // gone (its directory removed), and the exit would then wait forever under the lock.
+        let connection = match server.accept_raw_timeout(ACCEPT_POLL) {
             Ok(connection) => connection,
+            Err(IpcError::Io(err)) if err.kind() == io::ErrorKind::TimedOut => continue,
             // An impostor was disconnected; keep listening.
             Err(IpcError::PeerRejected(_)) => continue,
             Err(_) => {

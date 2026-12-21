@@ -242,6 +242,14 @@ fn check_identity(
     // What the kernel runs, not what the file says now: a rebuild at the same path changes the
     // file under a service still running the old build.
     let Some(theirs) = connection.peer_running_cdhash() else {
+        // A service that exited (or let its lock go) since it was authenticated has no running
+        // code to ask about: an exiting service, typically one being replaced, is contention.
+        // Only a live lock holder without a hash is refused.
+        if !alive(peer.pid) || ipc::host_lock_holder_pid(&options.socket_dir)? != Some(peer_pid) {
+            return Ok(Identity::Transient(format!(
+                "the service {peer_pid} is exiting"
+            )));
+        }
         return Err(ClientError::Untrusted(
             "the service has no code directory hash".into(),
         ));
