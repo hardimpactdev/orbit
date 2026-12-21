@@ -2056,6 +2056,160 @@ mod tests {
     }
 
     #[test]
+    fn remote_initiated_handshake_at_probe_start_promotes_both_sides_and_keeps_hub_stats() {
+        let (hub_b64, hub_key) = key_b64(1);
+        let (nick_b64, nick_key) = key_b64(10);
+        let (studio_b64, studio_key) = key_b64(11);
+        let static_keys = BTreeSet::from([hub_key]);
+        let empty_set = BTreeSet::new();
+        let empty_routes = BTreeMap::new();
+
+        let nick_desired = validate_order(&WireGuardLanPeers {
+            listen_port: Some(51820),
+            lan_peers: vec![lan_peer(
+                "studio",
+                11,
+                "192.168.6.50:51820",
+                "10.44.0.18/32",
+            )],
+        })
+        .unwrap();
+        let studio_desired = validate_order(&WireGuardLanPeers {
+            listen_port: Some(51820),
+            lan_peers: vec![lan_peer("nick", 10, "192.168.6.30:51820", "10.44.0.6/32")],
+        })
+        .unwrap();
+
+        let nick_route = route(4, Some("192.168.6.30"));
+        let studio_route = route(4, Some("192.168.6.50"));
+        let nick_routes = BTreeMap::from([(studio_key, Some(nick_route.clone()))]);
+        let studio_routes = BTreeMap::from([(nick_key, Some(studio_route.clone()))]);
+
+        let nick_probe = plan_lan_peers(
+            &PlanInput {
+                desired: &nick_desired,
+                static_keys: &static_keys,
+                own_public_key: Some(nick_key),
+                live: &[],
+                installed_lan_routes: &empty_set,
+                recorded_routes: &empty_routes,
+                probing_routes: &empty_routes,
+                current_routes: &nick_routes,
+            },
+            LanPhase::Probe,
+        );
+        let studio_probe = plan_lan_peers(
+            &PlanInput {
+                desired: &studio_desired,
+                static_keys: &static_keys,
+                own_public_key: Some(studio_key),
+                live: &[],
+                installed_lan_routes: &empty_set,
+                recorded_routes: &empty_routes,
+                probing_routes: &empty_routes,
+                current_routes: &studio_routes,
+            },
+            LanPhase::Probe,
+        );
+
+        // studio initiates so the handshake completes right at nick's `probe_started_at` (because
+        // nick recorded `probe_started_at` before adding studio) and after studio's `probe_started_at`.
+        let nick_live = vec![LiveLanPeer {
+            public_key: studio_key,
+            endpoint: Some("192.168.6.50:51820".parse().unwrap()),
+            promoted_ip: None,
+            time_since_last_handshake: Some(Duration::from_secs(10)),
+            probe_started_at: Duration::from_secs(5),
+            last_handshake_monotonic: Some(Duration::from_secs(5)),
+        }];
+        let studio_live = vec![LiveLanPeer {
+            public_key: nick_key,
+            endpoint: Some("192.168.6.30:51820".parse().unwrap()),
+            promoted_ip: None,
+            time_since_last_handshake: Some(Duration::from_secs(9)),
+            probe_started_at: Duration::from_secs(4),
+            last_handshake_monotonic: Some(Duration::from_secs(5)),
+        }];
+
+        let nick_settle = plan_lan_peers(
+            &PlanInput {
+                desired: &nick_desired,
+                static_keys: &static_keys,
+                own_public_key: Some(nick_key),
+                live: &nick_live,
+                installed_lan_routes: &empty_set,
+                recorded_routes: &empty_routes,
+                probing_routes: &nick_probe.probing_routes,
+                current_routes: &nick_routes,
+            },
+            LanPhase::Settle,
+        );
+        let studio_settle = plan_lan_peers(
+            &PlanInput {
+                desired: &studio_desired,
+                static_keys: &static_keys,
+                own_public_key: Some(studio_key),
+                live: &studio_live,
+                installed_lan_routes: &empty_set,
+                recorded_routes: &empty_routes,
+                probing_routes: &studio_probe.probing_routes,
+                current_routes: &studio_routes,
+            },
+            LanPhase::Settle,
+        );
+
+        assert_eq!(nick_settle.peers.len(), 1);
+        assert_eq!(
+            nick_settle.peers[0].allowed_ip,
+            Some(Ipv4Addr::new(10, 44, 0, 18))
+        );
+        assert_eq!(nick_settle.routes.get(&studio_b64), Some(&nick_route));
+
+        assert_eq!(studio_settle.peers.len(), 1);
+        assert_eq!(
+            studio_settle.peers[0].allowed_ip,
+            Some(Ipv4Addr::new(10, 44, 0, 6))
+        );
+        assert_eq!(studio_settle.routes.get(&nick_b64), Some(&studio_route));
+
+        // Hub peer stats remain untouched (path: None, rx/tx exact).
+        let now = DateTime::parse_from_rfc3339("2026-12-21T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let obs = build_wireguard_observation(
+            "utun4",
+            &[
+                LivePeerStats {
+                    public_key_b64: hub_b64.clone(),
+                    last_handshake_at: Some(now),
+                    rx_bytes: 1234,
+                    tx_bytes: 5678,
+                    promoted_ip: None,
+                },
+                LivePeerStats {
+                    public_key_b64: studio_b64.clone(),
+                    last_handshake_at: Some(now),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    promoted_ip: Some(Ipv4Addr::new(10, 44, 0, 18)),
+                },
+            ],
+            &[lan_peer(
+                "studio",
+                11,
+                "192.168.6.50:51820",
+                "10.44.0.18/32",
+            )],
+            now,
+        );
+        let peers = obs.peers.unwrap();
+        let hub_obs = peers.iter().find(|p| p.public_key == hub_b64).unwrap();
+        assert_eq!(hub_obs.path, None);
+        assert_eq!(hub_obs.rx_bytes, Some(1234));
+        assert_eq!(hub_obs.tx_bytes, Some(5678));
+    }
+
+    #[test]
     fn apply_order_clears_peers_and_keeps_previous_port_when_rebind_fails() {
         let previous = WireGuardLanPeers {
             listen_port: Some(51820),

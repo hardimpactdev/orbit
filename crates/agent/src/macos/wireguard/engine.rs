@@ -288,8 +288,9 @@ impl Engine {
     }
 
     /// Rebinds the UDP socket in place when the desired fixed port changed, keeping every peer's
-    /// `Tunn` session intact and sending an immediate keepalive to static peers so the hub follows
-    /// the new source port without dropping the tunnel.
+    /// `Tunn` session intact, sending an immediate keepalive to static peers so the hub follows
+    /// the new source port without dropping the tunnel, and re-initiating probing dynamic peers
+    /// that have never completed a handshake from the new port.
     async fn rebind_port(&mut self, port: Option<u16>, out: &mut [u8]) -> Result<u16, String> {
         let target_port = port.or(self.config_listen_port);
         let current_port = self.udp.socket.local_addr().ok().map(|a| a.port());
@@ -310,14 +311,24 @@ impl Engine {
         self.bound_fixed_port = target_port;
 
         // Send an immediate encrypted keepalive from the new source port to static (hub) peers so
-        // the hub learns the new source port on the next packet without waiting 25 s.
+        // the hub learns the new source port on the next packet without waiting 25 s, and
+        // re-initiate probing dynamic peers that have never completed a handshake so their probe
+        // originates from the rebound port.
         for peer in &mut self.peers {
+            let Some(endpoint) = peer.endpoint else {
+                continue;
+            };
             if peer.is_dynamic {
+                if peer.allowed_ips.is_empty()
+                    && peer.tunn.time_since_last_handshake().is_none()
+                    && let TunnResult::WriteToNetwork(datagram) =
+                        peer.tunn.format_handshake_initiation(out, true)
+                {
+                    self.udp.send(datagram, endpoint).await;
+                }
                 continue;
             }
-            if let Some(endpoint) = peer.endpoint
-                && let TunnResult::WriteToNetwork(datagram) = peer.tunn.encapsulate(&[], out)
-            {
+            if let TunnResult::WriteToNetwork(datagram) = peer.tunn.encapsulate(&[], out) {
                 self.udp.send(datagram, endpoint).await;
             }
         }
@@ -398,6 +409,10 @@ impl Engine {
             .collect();
         let own_key = *self.static_public.as_bytes();
 
+        // Record probe start BEFORE removing/resetting or adding any peers so a handshake
+        // initiated by the remote side during this probe window counts.
+        let probe_started_at = self.started_at.elapsed();
+
         // Never remove or reset static (hub) peers.
         self.peers.retain(|p| {
             !p.is_dynamic
@@ -423,12 +438,16 @@ impl Engine {
                 .iter_mut()
                 .find(|p| p.is_dynamic && p.public_key == d.public_key)
             {
+                let was_promoted = !existing.allowed_ips.is_empty();
                 existing.endpoint = Some(d.endpoint);
                 existing.allowed_ips = new_allowed;
-                if existing.allowed_ips.is_empty()
-                    && existing.tunn.time_since_last_handshake().is_none()
-                {
-                    needs_probe.push(existing.peer_idx);
+                if existing.allowed_ips.is_empty() {
+                    if was_promoted {
+                        existing.probe_started_at = probe_started_at;
+                    }
+                    if existing.tunn.time_since_last_handshake().is_none() {
+                        needs_probe.push(existing.peer_idx);
+                    }
                 }
             } else {
                 let peer_idx = self.alloc_peer_idx();
@@ -441,7 +460,6 @@ impl Engine {
                     Some(Arc::clone(&self.rate_limiter)),
                 );
                 let probing = new_allowed.is_empty();
-                let probe_started_at = self.started_at.elapsed();
                 self.peers.push(Peer {
                     tunn,
                     peer_idx,
@@ -902,5 +920,214 @@ mod tests {
         )
         .await;
         assert_eq!(&out_rx.try_recv().unwrap()[4..], legit.as_slice());
+    }
+
+    #[tokio::test]
+    async fn rebind_port_reinitiates_only_probing_unhandshook_dynamic_peers_and_keeps_hub_unchanged()
+     {
+        let hub_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_udp.local_addr().unwrap();
+        let probing_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let probing_addr = probing_udp.local_addr().unwrap();
+        let handshook_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let handshook_addr = handshook_udp.local_addr().unwrap();
+        let engine_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let cfg = parse_config(&format!(
+            "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/32\n\
+             [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.0/24\nEndpoint = {hub_addr}\nPersistentKeepalive = 25\n",
+            public_b64(KEY_B),
+        ))
+        .unwrap();
+        let (tun, _in_tx, mut out_rx) = channel_tun();
+        let mut engine = Engine::new(&cfg, &[Some(hub_addr)], tun, engine_udp);
+
+        // Complete an in-memory handshake + IPv4 packet with the static hub peer so it has an
+        // established session and non-zero rx_bytes/tx_bytes.
+        let my_pub = PublicKey::from(&StaticSecret::from(decode_key(KEY_A)));
+        let mut hub_tunn = Tunn::new(
+            StaticSecret::from(decode_key(KEY_B)),
+            my_pub,
+            None,
+            None,
+            0,
+            None,
+        );
+        let mut buf = vec![0u8; BUF_SIZE];
+        let mut out = vec![0u8; BUF_SIZE];
+        let init = match engine.peers[0]
+            .tunn
+            .format_handshake_initiation(&mut buf, false)
+        {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected hub HandshakeInit, got {other:?}"),
+        };
+        let resp = match hub_tunn.decapsulate(None, &init, &mut buf) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected hub HandshakeResponse, got {other:?}"),
+        };
+        engine.inbound(&resp, hub_addr, &mut out).await;
+        // Drain the keepalive sent to hub_udp and feed it to hub_tunn to finish hub's responder session.
+        let mut recv_buf = vec![0u8; BUF_SIZE];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), hub_udp.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = hub_tunn.decapsulate(None, &recv_buf[..n], &mut buf);
+
+        // Exchange one real IPv4 payload each way with hub so stats have non-zero rx/tx bytes.
+        let hub_to_mac = ipv4_packet([10, 44, 0, 1], [10, 44, 0, 6], b"hub-rx");
+        let enc_hub = match hub_tunn.encapsulate(&hub_to_mac, &mut buf) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected hub data packet, got {other:?}"),
+        };
+        engine.inbound(&enc_hub, hub_addr, &mut out).await;
+        assert_eq!(&out_rx.try_recv().unwrap()[4..], hub_to_mac.as_slice());
+
+        let mac_to_hub = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"hub-tx");
+        engine.outbound(&mac_to_hub, &mut out).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), hub_udp.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let hub_stats_before = engine
+            .snapshot()
+            .all_peers
+            .into_iter()
+            .find(|p| p.public_key_b64 == public_b64(KEY_B))
+            .unwrap();
+        assert!(hub_stats_before.rx_bytes > 0);
+        assert!(hub_stats_before.tx_bytes > 0);
+
+        // Add two dynamic peers: one probing without a handshake, and one that completes a handshake.
+        let probing_pub = *PublicKey::from(&StaticSecret::from(decode_key(KEY_C))).as_bytes();
+        let handshook_priv = StaticSecret::from([0x42u8; 32]);
+        let handshook_pub = *PublicKey::from(&handshook_priv).as_bytes();
+        let before_apply = engine.started_at.elapsed();
+        engine
+            .apply_lan_peers(
+                &[
+                    DesiredDynamicPeer {
+                        public_key: probing_pub,
+                        endpoint: probing_addr,
+                        keepalive: 25,
+                        allowed_ip: None,
+                    },
+                    DesiredDynamicPeer {
+                        public_key: handshook_pub,
+                        endpoint: handshook_addr,
+                        keepalive: 25,
+                        allowed_ip: None,
+                    },
+                ],
+                &BTreeSet::new(),
+                &mut out,
+            )
+            .await;
+        let after_apply = engine.started_at.elapsed();
+
+        // Both new peers recorded probe_started_at before being added (within [before_apply, after_apply]).
+        for key in [probing_pub, handshook_pub] {
+            let p = engine.peers.iter().find(|p| p.public_key == key).unwrap();
+            assert!(p.probe_started_at >= before_apply && p.probe_started_at <= after_apply);
+        }
+
+        // Drain the initial HandshakeInits from the old ephemeral port.
+        let (n1, _) =
+            tokio::time::timeout(Duration::from_secs(2), probing_udp.recv_from(&mut recv_buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&recv_buf[..n1]),
+            Ok(Packet::HandshakeInit(_))
+        ));
+        let (n2, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            handshook_udp.recv_from(&mut recv_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let handshook_init = recv_buf[..n2].to_vec();
+
+        // Complete the handshake for `handshook_pub` so it has an established session.
+        let mut handshook_tunn = Tunn::new(handshook_priv, my_pub, None, None, 1, None);
+        let handshook_resp = match handshook_tunn.decapsulate(None, &handshook_init, &mut buf) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected dynamic HandshakeResponse, got {other:?}"),
+        };
+        engine
+            .inbound(&handshook_resp, handshook_addr, &mut out)
+            .await;
+        // Drain the keepalive sent to handshook_udp on handshake completion.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            handshook_udp.recv_from(&mut recv_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Rebind to a new fixed port.
+        let new_port = {
+            let probe_sock = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
+                .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
+                .unwrap();
+            probe_sock.local_addr().unwrap().port()
+        };
+        let bound = engine.rebind_port(Some(new_port), &mut out).await.unwrap();
+        assert_eq!(bound, new_port);
+
+        // 1. Static hub peer receives an encrypted keepalive (PacketData), NOT a HandshakeInit,
+        //    and its reported stats stay unchanged.
+        let (hn, hfrom) =
+            tokio::time::timeout(Duration::from_secs(2), hub_udp.recv_from(&mut recv_buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(canonical(hfrom).port(), new_port);
+        assert!(
+            matches!(
+                Tunn::parse_incoming_packet(&recv_buf[..hn]),
+                Ok(Packet::PacketData(_))
+            ),
+            "hub peer must receive a keepalive data packet on rebind, never a forced HandshakeInit"
+        );
+        let hub_stats_after = engine
+            .snapshot()
+            .all_peers
+            .into_iter()
+            .find(|p| p.public_key_b64 == public_b64(KEY_B))
+            .unwrap();
+        assert_eq!(hub_stats_after.rx_bytes, hub_stats_before.rx_bytes);
+        assert_eq!(hub_stats_after.tx_bytes, hub_stats_before.tx_bytes);
+
+        // 2. Probing unhandshook dynamic peer receives a fresh HandshakeInit from `new_port`.
+        let (pn, pfrom) =
+            tokio::time::timeout(Duration::from_secs(2), probing_udp.recv_from(&mut recv_buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(canonical(pfrom).port(), new_port);
+        assert!(
+            matches!(
+                Tunn::parse_incoming_packet(&recv_buf[..pn]),
+                Ok(Packet::HandshakeInit(_))
+            ),
+            "probing unhandshook dynamic peer must be re-initiated from the rebound port"
+        );
+
+        // 3. Dynamic peer that already completed a handshake is NOT re-initiated.
+        let extra = tokio::time::timeout(
+            Duration::from_millis(75),
+            handshook_udp.recv_from(&mut recv_buf),
+        )
+        .await;
+        assert!(
+            extra.is_err(),
+            "dynamic peer with an existing handshake must not be re-initiated on rebind"
+        );
     }
 }
