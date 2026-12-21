@@ -1459,7 +1459,7 @@ class StationPublisherTests(unittest.TestCase):
 
     def test_lock_waits_for_another_run_and_frees_stale_locks(self):
         release = FakeRelease()
-        release.add(github.STATION_LOCK, b"x", label="800-1-publish", created_at="2026-12-16T00:00:00Z")
+        release.add(github.STATION_LOCK, b"800-1-publish\n", label="800-1-publish")
         start = github.calendar.timegm((2026, 12, 16, 0, 0, 0))
         clock = [start + 10]
         sleeps = []
@@ -1476,7 +1476,7 @@ class StationPublisherTests(unittest.TestCase):
             self.assertIn(("lock", "900-1-publish"), release.writes)
             # A lock held past every job's timeout is a dead job's: freed, not waited on.
             release = FakeRelease()
-            release.add(github.STATION_LOCK, b"x", label="800-1-prune", created_at="2026-12-16T00:00:00Z")
+            release.add(github.STATION_LOCK, b"800-1-prune\n", label="800-1-prune")
         with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
             github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish",
                                         sleep=lambda s: self.fail("waited on a stale lock"),
@@ -1484,12 +1484,81 @@ class StationPublisherTests(unittest.TestCase):
             self.assertEqual(release.writes[0], ("delete", github.STATION_LOCK))
             # A live lock past the wait refuses, and the holder's lock stays.
             release = FakeRelease()
-            release.add(github.STATION_LOCK, b"x", label="800-1-prune", created_at="2026-12-16T00:00:00Z")
+            release.add(github.STATION_LOCK, b"800-1-prune\n", label="800-1-prune")
         with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
             with self.assertRaisesRegex(github.StationError, "held the lock"):
                 github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish", wait=0,
                                             sleep=lambda s: None, now=lambda: start + 5)
             self.assertEqual(release.writes, [])
+
+    def test_invalid_lock_blocks_publication_and_cleanup_without_writes(self):
+        folder, _ = self.stage()
+        own, foreign = "900-1-publish", "800-1-prune"
+        expired = "2020-01-01T00:00:00Z"
+        for label, body, changes in (
+            (foreign, b"800-1-prune\n", {"created_at": "synthetic-secret"}),
+            (own, b"900-1-publish\n", {"created_at": "2026-02-30T00:00:00Z"}),
+            (own, b"900-1-publish", {}),
+            (own, b"900-1-publish\n", {"digest": None}),
+            (own, b"900-1-publish\n", {"size": 0}),
+            (foreign, b"synthetic-secret", {}),
+            (foreign, b"900-1-publish\n", {}),
+            ("", b"\n", {}),
+            ("800-1-unknown", b"800-1-unknown\n", {}),
+            (foreign, b"800-1-prune\n", {"state": "unknown"}),
+            (foreign, b"", {"state": "starter"}),
+            (own, b"900-1-publish\n", {"state": "starter"}),
+            (own, b"900-1-publish\n", {"id": None}),
+        ):
+            with self.subTest(label=label, changes=changes):
+                release = FakeRelease()
+                release.add(github.STATION_LOCK, body, label=label, created_at=expired)
+                release.rows[0].update(changes)
+                with self.assertRaises(github.StationError) as error:
+                    self.run_publish(release, folder)
+                self.assertNotIn("synthetic-secret", str(error.exception))
+                with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
+                    with self.assertRaises(github.StationError):
+                        github.release_station_lock("hardimpactdev/orbit", 7, own)
+                self.assertEqual(release.writes, [])
+
+    def test_duplicate_locks_refuse_before_deleting_even_our_own(self):
+        release = FakeRelease()
+        release.add(github.STATION_LOCK, b"900-1-publish\n", label="900-1-publish")
+        release.add(github.STATION_LOCK, b"800-1-prune\n", label="800-1-prune")
+        with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
+            for operation in (github.acquire_station_lock, github.release_station_lock):
+                with self.assertRaises(github.StationError):
+                    operation("hardimpactdev/orbit", 7, "900-1-publish")
+                self.assertEqual(release.writes, [])
+
+    def test_corruption_after_acquisition_blocks_upload_and_cleanup(self):
+        folder, _ = self.stage()
+        release = FakeRelease()
+        list_assets = release.assets
+
+        def assets(release_id):
+            if release.rows:
+                release.rows[0]["digest"] = None
+            return list_assets(release_id)
+
+        with patch.object(release, "assets", assets), self.assertRaises(github.StationError):
+            self.run_publish(release, folder)
+        self.assertEqual(release.writes, [("lock", "900-1-publish")])
+
+    def test_wait_revalidates_lock_before_recovery(self):
+        release = FakeRelease()
+        release.add(github.STATION_LOCK, b"800-1-prune\n", label="800-1-prune")
+        start = github.calendar.timegm((2026, 12, 16, 0, 0, 0))
+
+        def sleep(seconds):
+            release.rows[0]["label"] = "900-1-publish"
+
+        with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
+            with self.assertRaises(github.StationError):
+                github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish",
+                                            sleep=sleep, now=lambda: start)
+        self.assertEqual(release.writes, [])
 
     def test_acquire_station_lock_uploads_real_temp_file_and_cleans_up(self):
         seen = []
@@ -1536,7 +1605,7 @@ class StationPublisherTests(unittest.TestCase):
         release = FakeRelease()
         first, _ = self.stage(b"first")
         other = "6" * 40
-        release.add(github.STATION_LOCK, b"x", label="899-1-prune", created_at="2026-12-16T00:00:00Z")
+        release.add(github.STATION_LOCK, b"899-1-prune\n", label="899-1-prune")
         waits = []
 
         def sleep(seconds):
