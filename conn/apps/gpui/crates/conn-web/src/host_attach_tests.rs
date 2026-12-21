@@ -176,7 +176,7 @@ fn a_release_peer_that_fails_both_requirements_is_an_imposter() {
         tried.borrow_mut().push(requirement.clone());
         Err(rejected())
     };
-    let Err(err) = authenticate_with(&command, &options, &connect) else {
+    let Err(err) = authenticate_with(&command, &options, None, &connect) else {
         panic!("an imposter must be refused");
     };
     assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
@@ -209,7 +209,7 @@ fn a_release_peer_of_another_build_is_a_mismatch_and_the_pinned_one_a_match() {
             real(requirement)
         }
     };
-    match authenticate_with(&command, &options, &other_build) {
+    match authenticate_with(&command, &options, None, &other_build) {
         Ok(Some(Auth::Mismatch(..))) => {}
         Ok(Some(Auth::Match(_))) => panic!("another build must not match"),
         Ok(None) => panic!("the host is there"),
@@ -217,7 +217,7 @@ fn a_release_peer_of_another_build_is_a_mismatch_and_the_pinned_one_a_match() {
     }
     assert_eq!(*attempts.borrow(), 2);
     let _ = server.accept_timeout(Duration::from_secs(1));
-    match authenticate_with(&command, &options, &real) {
+    match authenticate_with(&command, &options, None, &real) {
         Ok(Some(Auth::Match(_))) => {}
         _ => panic!("the pinned build matches"),
     }
@@ -225,7 +225,7 @@ fn a_release_peer_of_another_build_is_a_mismatch_and_the_pinned_one_a_match() {
     drop(server);
     let absent = |requirement: &PeerRequirement| ipc::connect(&dir, requirement);
     assert!(matches!(
-        authenticate_with(&command, &options, &absent),
+        authenticate_with(&command, &options, None, &absent),
         Ok(None)
     ));
 }
@@ -247,7 +247,7 @@ fn a_development_peer_that_is_not_the_host_is_refused_and_never_replaced() {
             .expect("timeout");
         conn.recv().err()
     });
-    let Err(err) = authenticate(&command, &options) else {
+    let Err(err) = authenticate(&command, &options, None) else {
         panic!("refused");
     };
     assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
@@ -256,4 +256,25 @@ fn a_development_peer_that_is_not_the_host_is_refused_and_never_replaced() {
         matches!(read, Some(IpcError::Disconnected)),
         "the client closed without a frame (no `Replaced`): {read:?}"
     );
+}
+
+#[cfg(not(conn_web_official_release))]
+#[test]
+fn a_leaving_host_that_fails_a_proof_is_absent_and_anyone_else_an_imposter() {
+    // This test process serves the socket: not the command's executable, and no profile.
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("ns");
+    let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
+    let command = HostCommand::development(root.path().join("conn-cef-host"));
+    let options = HostOptions::new(dir, root.path().join("profile"));
+    let own = i32::try_from(std::process::id()).expect("pid");
+    assert!(
+        matches!(authenticate(&command, &options, Some(own)), Ok(None)),
+        "the host sent `Replaced`, letting go"
+    );
+    let Err(err) = authenticate(&command, &options, Some(own.wrapping_add(1))) else {
+        panic!("another process is refused");
+    };
+    assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
+    drop(server);
 }

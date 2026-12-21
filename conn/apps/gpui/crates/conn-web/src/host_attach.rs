@@ -123,8 +123,13 @@ fn staged_exe(command: &HostCommand, options: &HostOptions) -> Option<PathBuf> {
 
 /// Connects to the socket and authenticates and classifies the peer (see the module docs).
 /// `Ok(None)`: nobody serves it.
-fn authenticate(command: &HostCommand, options: &HostOptions) -> Result<Option<Auth>, LaunchError> {
-    authenticate_with(command, options, &|requirement| {
+/// `leaving` is a host already sent `Replaced` (see [`authenticate_with`]).
+fn authenticate(
+    command: &HostCommand,
+    options: &HostOptions,
+    leaving: Option<i32>,
+) -> Result<Option<Auth>, LaunchError> {
+    authenticate_with(command, options, leaving, &|requirement| {
         ipc::connect(&options.socket_dir, requirement)
     })
 }
@@ -133,9 +138,16 @@ fn authenticate(command: &HostCommand, options: &HostOptions) -> Result<Option<A
 type Connector<'a> = dyn Fn(&PeerRequirement) -> Result<Connection, IpcError> + 'a;
 
 /// [`authenticate`] with the connection attempts injected.
+///
+/// `leaving` is the process id of a host this Commander already authenticated and sent
+/// `Replaced`. While it leaves it lets go of its socket, profile and lock in turn, so a
+/// connection that reached it just before it stopped accepting can find it no longer holding
+/// the profile (or already gone): a development peer with that pid that fails a proof is that
+/// host leaving, reported as absent, never an imposter and never attached to.
 fn authenticate_with(
     command: &HostCommand,
     options: &HostOptions,
+    leaving: Option<i32>,
     connect: &Connector<'_>,
 ) -> Result<Option<Auth>, LaunchError> {
     match command.channel {
@@ -177,6 +189,7 @@ fn authenticate_with(
             match facts.verdict() {
                 Ok(DevVerdict::Match) => Ok(Some(Auth::Match(conn))),
                 Ok(DevVerdict::Mismatch(why)) => Ok(Some(Auth::Mismatch(conn, why.to_owned()))),
+                Err(_) if leaving == Some(conn.peer().pid) => Ok(None),
                 Err(why) => Err(integrity(why)),
             }
         }
@@ -293,12 +306,17 @@ fn is_build_mismatch(reason: ShutdownReason) -> bool {
     )
 }
 
-/// Looks at the socket once.
-fn probe(command: &HostCommand, options: &HostOptions) -> Result<Probe, LaunchError> {
+/// Looks at the socket once. `leaving` is a host already sent `Replaced` (see
+/// [`authenticate_with`]).
+fn probe(
+    command: &HostCommand,
+    options: &HostOptions,
+    leaving: Option<i32>,
+) -> Result<Probe, LaunchError> {
     if options.cancelled() {
         return Err(LaunchError::cancelled());
     }
-    let mut conn = match authenticate(command, options)? {
+    let mut conn = match authenticate(command, options, leaving)? {
         None => return Ok(Probe::Absent),
         Some(Auth::Mismatch(conn, why)) => {
             return Ok(Probe::Mismatch {
@@ -348,7 +366,7 @@ fn reboot(
     budget: Instant,
 ) -> Result<Reboot, LaunchError> {
     // A fresh connection: is it still the same mismatched host?
-    match authenticate(command, options)? {
+    match authenticate(command, options, None)? {
         None => {}
         Some(Auth::Mismatch(conn, _) | Auth::Match(conn)) if conn.peer().pid != target => {
             // Someone else serves now: look at it afresh.
@@ -402,7 +420,7 @@ fn wait_for_exit(
     budget: Instant,
 ) -> Result<Reboot, LaunchError> {
     loop {
-        match probe(command, options)? {
+        match probe(command, options, Some(target))? {
             Probe::Attached(session) => return Ok(Reboot::Attached(session)),
             Probe::Mismatch { pid, .. } if pid != target => return Ok(Reboot::Again),
             Probe::Absent | Probe::Busy(_) | Probe::Mismatch { .. } => {}
@@ -439,7 +457,7 @@ pub(super) fn connect_or_start(
             return Err(LaunchError::cancelled());
         }
         ipc::ensure_private_dir(&options.socket_dir).map_err(ipc_error)?;
-        match probe(command, options)? {
+        match probe(command, options, None)? {
             Probe::Attached(session) => {
                 progress(WebRuntimeState::Running);
                 return Ok(session);
