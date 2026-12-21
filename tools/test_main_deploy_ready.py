@@ -110,6 +110,21 @@ class PlannerTests(unittest.TestCase):
                                          {} if compatible else {AGENT: 2})
                     self.assertNotIn("synthetic-secret", log.getvalue())
 
+    def test_unverified_layout_bindings_reject_both_historical_pairs(self):
+        alias = b"from os import X_OK as PLANNER_LAYOUT_VERSION"
+        for target in [
+            alias,
+            b"from surfaces import PLANNER_LAYOUT_VERSION",
+            b"PLANNER_LAYOUT_VERSION = 0\n" + alias,
+            b"from surfaces import *",
+            b"def PLANNER_LAYOUT_VERSION(): pass",
+        ]:
+            with self.subTest(target=target), fake_git({OLD: planner([])}, target=target):
+                gate.releases.cache_clear()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline),
+                                     {GATEWAY: 2, AGENT: 2})
+
     def test_crashed_or_timed_out_planner_makes_both_binaries_incompatible(self):
         planners = {OLD: CRASHING_PLANNER, PARENT: b"raise SystemExit(3)", HEAD: planner([])}
         with fake_git(planners, timeouts={HEAD}):

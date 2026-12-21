@@ -842,6 +842,16 @@ mod tests {
             (bumped, legacy),
             (legacy, ""),
             (legacy, "PLANNER_LAYOUT_VERSION = True"),
+            (legacy, "from surfaces import PLANNER_LAYOUT_VERSION"),
+            (legacy, "from os import X_OK as PLANNER_LAYOUT_VERSION"),
+            (
+                legacy,
+                "PLANNER_LAYOUT_VERSION = 0\nfrom os import X_OK as PLANNER_LAYOUT_VERSION",
+            ),
+            (
+                "from os import X_OK as PLANNER_LAYOUT_VERSION\nprint('releases=[]')",
+                legacy,
+            ),
             ("PLANNER_LAYOUT_VERSION = '0'\nprint('releases=[]')", legacy),
         ] {
             let error = run_planner(COMMIT, base, target).unwrap_err();
