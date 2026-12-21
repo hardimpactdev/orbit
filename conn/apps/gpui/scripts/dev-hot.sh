@@ -127,6 +127,12 @@ CEF_HOST_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 [[ "$CEF_HOST_TARGET" == /* ]] || CEF_HOST_TARGET="$ROOT/$CEF_HOST_TARGET"
 export CONN_CEF_HOST_BIN="$CEF_HOST_TARGET/debug/conn-cef-host"
 [[ -x "$CONN_CEF_HOST_BIN" ]] || { echo "error: missing $CONN_CEF_HOST_BIN after building it" >&2; exit 1; }
+# The persistent web-panel service: the development app starts this build (CONN_PANEL_SERVICE_BIN,
+# honored by development builds only), and the codesign wrapper installs a signed copy in the
+# bundle's Contents/MacOS.
+(cd "$ROOT" && cargo build -p conn-panel-service --bin conn-panel-service)
+export CONN_PANEL_SERVICE_BIN="$CEF_HOST_TARGET/debug/conn-panel-service"
+[[ -x "$CONN_PANEL_SERVICE_BIN" ]] || { echo "error: missing $CONN_PANEL_SERVICE_BIN after building it" >&2; exit 1; }
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   # Vault Mac is App-Sandboxed and verifies the parent's code signature on disk, so in live mode
   # place the signed dev bundle in `/Applications` (matching `scripts/bundle-app.sh --install`)

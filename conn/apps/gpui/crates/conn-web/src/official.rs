@@ -1419,7 +1419,7 @@ fn check_signed_executable_file(exe_path: &Path) -> Result<(), WebError> {
 /// The persistent web-panel service, in Commander's own `Contents/MacOS/`.
 pub const OFFICIAL_PANEL_SERVICE_BIN_NAME: &str = "conn-panel-service";
 /// Code-signing identifier of `Contents/MacOS/conn-panel-service` (zero entitlements).
-pub const OFFICIAL_PANEL_SERVICE_SIGNING_ID: &str = "com.nckrtl.conn.panel-service";
+pub const OFFICIAL_PANEL_SERVICE_SIGNING_ID: &str = crate::ipc::PANEL_SERVICE_SIGNING_ID;
 
 /// What Commander's own `Contents/MacOS` may hold: `conn-app` (required) and these.
 /// `conn-panel-service` is optional, so an older bundle without it stays valid (rollback).

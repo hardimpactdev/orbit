@@ -60,6 +60,7 @@ case " $* " in
   *" -p conn-app "*) package=conn-app; outs=(conn-app) ;;
   *" -p conn-browser-panel -p conn-database "*) package=helpers; outs=(conn-browser-panel conn-database-helper) ;;
   *" -p conn-cef-host "*) package=conn-cef-host; outs=(conn-cef-host) ;;
+  *" -p conn-panel-service "*) package=conn-panel-service; outs=(conn-panel-service) ;;
   *) exit 2 ;;
 esac
 [[ "${STUB_CARGO_FAIL:-}" != "$package" ]] || exit 101
@@ -162,7 +163,7 @@ else
   [[ -d "$dest" && ! -L "$dest" ]] || fail "install: $dest is not a real folder"
   [[ "$(tail -n 1 "$repo/out.log")" == "$dest" ]] || fail "install: last line is not the bundle path"
   for file in MacOS/conn-app MacOS/conn-browser-panel MacOS/conn-database-helper \
-    Resources/icon.icns Info.plist; do
+    MacOS/conn-panel-service Resources/icon.icns Info.plist; do
     [[ -f "$dest/Contents/$file" ]] || fail "install: missing Contents/$file"
   done
   [[ ! -e "$dest/Contents/Resources/panels" ]] \
@@ -197,7 +198,8 @@ else
     || fail "install: the bundle does not verify: $(cat "$repo/verify.log")"
   signed_id="$(codesign -dv "$dest" 2>&1 | sed -n 's/^Identifier=//p' || true)"
   [[ "$signed_id" == "com.nckrtl.conn.dev" ]] || fail "install: signed as '$signed_id'"
-  for pair in conn-browser-panel:browser-panel conn-database-helper:database-helper; do
+  for pair in conn-browser-panel:browser-panel conn-database-helper:database-helper \
+    conn-panel-service:panel-service; do
     signed_id="$(codesign -dv "$dest/Contents/MacOS/${pair%%:*}" 2>&1 | sed -n 's/^Identifier=//p' || true)"
     [[ "$signed_id" == "com.nckrtl.conn.dev.${pair#*:}" ]] \
       || fail "install: ${pair%%:*} signed as '$signed_id'"
@@ -206,8 +208,12 @@ else
   # The scratch tree is no git checkout, so there is no commit to pass to the build.
   want="$repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-app
 $repo|unset|unset|build --profile dev-daily -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper
-$repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-cef-host --bin conn-cef-host"
+$repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-cef-host --bin conn-cef-host
+$repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-panel-service --bin conn-panel-service"
   [[ "$(cat "$repo/cargo.log")" == "$want" ]] || fail "install: unexpected cargo calls: $(cat "$repo/cargo.log")"
+  # The panel service carries no entitlements.
+  [[ -z "$(codesign -d --entitlements - "$dest/Contents/MacOS/conn-panel-service" 2>/dev/null)" ]] \
+    || fail "install: conn-panel-service carries entitlements"
   # The persistent CEF host is nested, an agent app of its own, and signed before Commander.
   host="$dest/Contents/Helpers/Commander CEF Host.app"
   [[ -x "$host/Contents/MacOS/conn-cef-host" ]] || fail "install: conn-cef-host is not nested"

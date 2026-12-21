@@ -41,7 +41,9 @@
 #     `OrbitSourceCommit` and `OrbitCef*` pins, no URL schemes) holding `conn-cef-host` and the
 #     CEF helpers `conn-cef-helper` and `conn-cef-renderer`, staged byte-identically from
 #     `-p conn-web --features cef --bin conn-cef-helper`; Commander's own `Contents/MacOS` holds
-#     exactly `conn-app`, `conn-browser-panel` and `conn-database-helper`, and links no CEF;
+#     exactly `conn-app`, `conn-browser-panel`, `conn-database-helper` and the persistent
+#     web-panel service `conn-panel-service` (built with `CONN_WEB_OFFICIAL_RELEASE=1`, signed
+#     later as `com.nckrtl.conn.panel-service` with no entitlements), and links no CEF;
 #   - never runs `codesign` or `security` and guarantees no `Contents/_CodeSignature`;
 #   - normalizes Unix modes (`0755` dirs and approved executables, `0644` all other files) and
 #     rejects symlinks, AppleDouble/resource-fork entries, any nested bundle but the CEF host, and
@@ -397,6 +399,15 @@ if [[ "$UNSIGNED" == "1" ]]; then
     echo "failed to build release CEF helper (conn-cef-helper): ${CEF_HELPER_BUILD[*]}" >&2
     exit 1
   }
+  # The persistent web-panel service, an official build: it refuses development overrides.
+  PANEL_SERVICE_BUILD=(
+    cargo build --locked --release
+    -p conn-panel-service --bin conn-panel-service
+  )
+  (cd "$ROOT" && CONN_WEB_OFFICIAL_RELEASE=1 "${PANEL_SERVICE_BUILD[@]}") || {
+    echo "failed to build release panel service (conn-panel-service): ${PANEL_SERVICE_BUILD[*]}" >&2
+    exit 1
+  }
 
   BROWSER_PANEL_BIN="$(find_helper_bin conn-browser-panel "$REPO_ROOT")" || {
     echo "missing conn-browser-panel (release) after building it" >&2
@@ -414,6 +425,10 @@ if [[ "$UNSIGNED" == "1" ]]; then
     echo "missing conn-cef-helper (release) after building it" >&2
     exit 1
   }
+  PANEL_SERVICE_BIN="$(find_helper_bin conn-panel-service "$ROOT")" || {
+    echo "missing conn-panel-service (release) after building it" >&2
+    exit 1
+  }
 
   STAGE_APP="$STAGE_WORK/$BUNDLE_NAME"
   STAGE_HOST="$STAGE_APP/Contents/Helpers/$HOST_APP_NAME"
@@ -421,6 +436,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
   cp "$BIN" "$STAGE_APP/Contents/MacOS/conn-app"
   cp "$BROWSER_PANEL_BIN" "$STAGE_APP/Contents/MacOS/conn-browser-panel"
   cp "$DATABASE_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-database-helper"
+  cp "$PANEL_SERVICE_BIN" "$STAGE_APP/Contents/MacOS/conn-panel-service"
   cp "$CEF_HOST_BIN" "$STAGE_HOST/Contents/MacOS/conn-cef-host"
   cp "$CEF_HELPER_BIN" "$STAGE_HOST/Contents/MacOS/conn-cef-helper"
   cp "$CEF_HELPER_BIN" "$STAGE_HOST/Contents/MacOS/conn-cef-renderer"
@@ -457,10 +473,10 @@ if [[ "$UNSIGNED" == "1" ]]; then
   bad_shlib="$(find "$STAGE_APP" -type f \( -iname '*.dylib' -o -iname '*.so' \) -print -quit)"
   [[ -z "$bad_shlib" ]] || die "unsigned release bundle contains disallowed shared library: $bad_shlib"
   macos_entries="$(find "$STAGE_APP/Contents/MacOS" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')"
-  [[ "$macos_entries" == "conn-app conn-browser-panel conn-database-helper " ]] \
+  [[ "$macos_entries" == "conn-app conn-browser-panel conn-database-helper conn-panel-service " ]] \
     || die "unexpected Contents/MacOS entries: $macos_entries"
 
-  # Normalize Unix permissions for macos.app_sign: 0755 dirs and the 6 approved executables only;
+  # Normalize Unix permissions for macos.app_sign: 0755 dirs and the 7 approved executables only;
   # every other regular file is 0644 (world-readable, non-writable by group/other, non-executable).
   find "$STAGE_APP" -type d -exec chmod 755 {} +
   find "$STAGE_APP" -type f -exec chmod 644 {} +
@@ -468,6 +484,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
     "$STAGE_APP/Contents/MacOS/conn-app" \
     "$STAGE_APP/Contents/MacOS/conn-browser-panel" \
     "$STAGE_APP/Contents/MacOS/conn-database-helper" \
+    "$STAGE_APP/Contents/MacOS/conn-panel-service" \
     "$STAGE_HOST/Contents/MacOS/conn-cef-host" \
     "$STAGE_HOST/Contents/MacOS/conn-cef-helper" \
     "$STAGE_HOST/Contents/MacOS/conn-cef-renderer"
@@ -548,8 +565,28 @@ CEF_HOST_BIN="$(find_helper_bin conn-cef-host "$ROOT")" || {
   echo "missing conn-cef-host ($PROFILE) after building it" >&2
   exit 1
 }
+# The persistent web-panel service (a development build). Commander starts it on demand.
+PANEL_SERVICE_BUILD=(cargo build -p conn-panel-service --bin conn-panel-service)
+if [[ "$PROFILE" == "release" ]]; then
+  PANEL_SERVICE_BUILD+=(--release)
+fi
+(cd "$ROOT" && "${PANEL_SERVICE_BUILD[@]}") || {
+  echo "failed to build conn-panel-service ($PROFILE): ${PANEL_SERVICE_BUILD[*]}" >&2
+  exit 1
+}
+PANEL_SERVICE_BIN="$(find_helper_bin conn-panel-service "$ROOT")" || {
+  echo "missing conn-panel-service ($PROFILE) after building it" >&2
+  exit 1
+}
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/conn-app"
+# A running service keeps executing the file it started from: never rewrite it in place (that
+# would invalidate its signed pages under it). Copy beside it and rename over it atomically; the
+# old inode lives on until the old service exits.
+PANEL_SERVICE_TMP="$APP/Contents/MacOS/.conn-panel-service.$$"
+rm -f "$PANEL_SERVICE_TMP"
+cp "$PANEL_SERVICE_BIN" "$PANEL_SERVICE_TMP"
+chmod 755 "$PANEL_SERVICE_TMP"
 HELPER_BIN=""
 for candidate in \
   ${CARGO_TARGET_DIR:+"$CARGO_TARGET_DIR/$PROFILE/conn-database-helper"} \
@@ -599,6 +636,9 @@ IDENTITY="$(pick_signing_identity)"
 codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.cef-host" --timestamp=none "$HOST_APP/Contents/MacOS/conn-cef-host"
 codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.cef-host" --timestamp=none "$HOST_APP"
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP/Contents/MacOS/conn-app"
+# The panel service is signed in its temporary file, then moved into place (unlink + rename).
+codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.panel-service" --timestamp=none "$PANEL_SERVICE_TMP"
+mv -f "$PANEL_SERVICE_TMP" "$APP/Contents/MacOS/conn-panel-service"
 if [[ -x "$APP/Contents/MacOS/conn-database-helper" ]]; then
   codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.database-helper" --timestamp=none "$APP/Contents/MacOS/conn-database-helper"
 fi
