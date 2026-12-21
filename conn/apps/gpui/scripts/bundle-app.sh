@@ -260,6 +260,9 @@ find_helper_bin() {
   return 1
 }
 
+# The one minimum macOS entry both the app and its nested CEF host declare.
+MIN_MACOS_ENTRY='  <key>LSMinimumSystemVersion</key><string>27.0</string>'
+
 write_info_plist() {
   local app_dir="$1"
   local short_version="0.1.0"
@@ -292,7 +295,7 @@ write_info_plist() {
   <key>CFBundleIconFile</key><string>Conn</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${short_version}</string>
-${commit_entry}${cef_entries}  <key>LSMinimumSystemVersion</key><string>27.0</string>
+${commit_entry}${cef_entries}${MIN_MACOS_ENTRY}
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>CFBundleURLTypes</key>
@@ -343,7 +346,7 @@ write_host_info_plist() {
   <key>CFBundleName</key><string>Commander CEF Host</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${short_version}</string>
-${commit_entry}${cef_entries}  <key>LSMinimumSystemVersion</key><string>27.0</string>
+${commit_entry}${cef_entries}${MIN_MACOS_ENTRY}
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

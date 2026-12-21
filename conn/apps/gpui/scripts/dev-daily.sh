@@ -264,6 +264,8 @@ cp "$BIN" "$APP/Contents/MacOS/conn-app"
 cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
 cp "$DATABASE_HELPER_BIN" "$APP/Contents/MacOS/conn-database-helper"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/icon.icns"
+# The one minimum macOS entry both the app and its nested CEF host declare.
+MIN_MACOS_ENTRY='  <key>LSMinimumSystemVersion</key><string>27.0</string>'
 HOST_APP="$APP/Contents/Helpers/Commander CEF Host.app"
 mkdir -p "$HOST_APP/Contents/MacOS"
 cp "$CEF_HOST_BIN" "$HOST_APP/Contents/MacOS/conn-cef-host"
@@ -280,7 +282,7 @@ cat > "$HOST_APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>0.1.0</string>
-  <key>LSMinimumSystemVersion</key><string>27.0</string>
+${MIN_MACOS_ENTRY}
   <key>LSUIElement</key><true/>
 </dict>
 </plist>
@@ -309,7 +311,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>0.1.0</string>
-  <key>LSMinimumSystemVersion</key><string>27.0</string>
+${MIN_MACOS_ENTRY}
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
