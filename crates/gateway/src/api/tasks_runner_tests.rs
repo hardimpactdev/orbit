@@ -331,13 +331,17 @@ async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: A
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(code(&body), "node.unavailable");
 
-    let (status, body) = create(
-        &s,
-        json!({
-            "project_id": project, "title": "Fix", "brief": super::READY, "deliverables": command(),
-        }),
-    )
-    .await;
+    // POST checks the declared runner even before a new task's first brief approval.
+    let mut draft = json!({
+        "project_id": project, "title": "Fix", "brief": super::READY, "deliverables": command(),
+        "status": "todo",
+    });
+    let (status, body) = call(&s, Method::POST, T, Some(draft.clone())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(code(&body), "node.unavailable");
+    assert_eq!(count("SELECT COUNT(*) FROM tasks").await, 1);
+    draft["status"] = json!("backlog");
+    let (status, body) = create(&s, draft).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = &body["data"]["id"];
     super::approve(&s, id).await;
@@ -493,6 +497,84 @@ async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(ap
             Some(template)
         );
     }
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_web_lab_releases_obsolete_mac_queue_reservations(app: Application) {
+    let s = super::state(&app).await;
+    let (default, project) = super::waiting_fixture(&s, "shop", 81200).await;
+    db::set_nats_key("dev", "nats-dev").await.unwrap();
+    db::record_seal_key("dev", &s.bus.agent().unwrap().seal_key("dev"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    node(&s, MAC, "macos", true).await;
+    let mac = runner(MAC, "base");
+    let (status, body) =
+        placement(&s, json!({"task_execution":"mac_runner","task_runner":mac})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let settings = format!("/api/v1/nodes/{MAC}/settings");
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &settings,
+        Some(json!({"max_concurrent_vms":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let holder = super::todo_task(&s, project).await;
+    super::wake_bind_on(MAC, project, &holder, "running", "active", "awake").await;
+    db::sql("UPDATE task_instances SET host = ?1, slot_taken_at = ?2 WHERE task_id = ?3")
+        .unwrap()
+        .bind(MAC)
+        .bind(Utc::now().to_rfc3339())
+        .bind(holder.as_i64().unwrap())
+        .statement()
+        .await
+        .unwrap();
+
+    let own = todo(&s, project, json!({"runner":mac})).await;
+    let inherited = todo(&s, project, json!({})).await;
+    for task in [&own, &inherited] {
+        let result = super::start_task(&app, &s, &task["id"], None).await;
+        assert_eq!(
+            result["waiting"]["code"],
+            orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED
+        );
+    }
+    let name = reserved(&inherited["id"]).await.unwrap();
+    let (status, body) = placement(&s, json!({"task_execution":"web_lab"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Only one slot opens. The conflicting override must return it and wake the next start.
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &settings,
+        Some(json!({"max_concurrent_vms":2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    crate::extensions::settle_background().await;
+    task_settled(&app, &own["id"]).await;
+    assert_eq!(reserved(&own["id"]).await, None);
+    assert_eq!(
+        show(&s, &own["id"]).await["attention"]["reason"],
+        "start_failed"
+    );
+    let (status, body) = update(&s, &own["id"], json!({"runner":null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    created(&s, 1).await;
+    let copy = db::instances::by_name(project, &name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.node, "dev");
+    assert_eq!(copy.source_instance_id, Some(default));
+    assert_eq!(count("SELECT COUNT(*) FROM task_instances WHERE host IS NOT NULL OR slot_taken_at IS NOT NULL OR queued_at IS NOT NULL").await, 1);
+    assert_eq!(show(&s, &inherited["id"]).await["runner"], Value::Null);
 }
 
 #[laravel::test(app = mac_app)]

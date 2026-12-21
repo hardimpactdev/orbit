@@ -851,6 +851,18 @@ pub(crate) async fn clear_wait(task: i64) -> Result<bool> {
         > 0)
 }
 
+/// Keep the fenced start and its policy while abandoning an obsolete Mac queue or slot.
+pub(crate) async fn clear_vm_placement(task: i64) -> Result<()> {
+    sql("UPDATE task_instances
+         SET host = NULL, slot_taken_at = NULL, queued_at = NULL,
+             waiting_code = NULL, waiting_message = NULL, waiting_since = NULL
+         WHERE task_id = ?1 AND instance_id IS NULL")?
+    .bind(task)
+    .statement()
+    .await?;
+    Ok(())
+}
+
 /// Parks a requested start on `code` in the caller's transaction: it stays requested (requested now if it was not) and
 /// waits with `code`, and gives up its host, VM slot and place in any start queue. Keeps `waiting_since` while the code
 /// stays the same. Answers the macOS host whose slot the start gave back, if any.

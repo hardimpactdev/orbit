@@ -1152,22 +1152,11 @@ async fn provision(
         Owner::Claimed(attempt) => Some(attempt.clone()),
         Owner::Unclaimed | Owner::Released => None,
     };
-    let (task, binding, target, attempt) = tasks::transaction(async {
+    let (task, binding, target, attempt, freed) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id)).await?;
-        // A task that already has its Instance keeps it, whatever its runner configuration says now.
-        let target = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
-            target(&**host, &task).await?
-        } else {
-            match crate::workflow::store::provisioned_runner(task.id).await? {
-                Some(runner) => Target::Mac(runner),
-                None => Target::Linux {
-                    interactive: task.mode.is_interactive(),
-                },
-            }
-        };
-        let (binding, attempt) = if let Some(binding) = binding {
+        let (mut binding, attempt) = if let Some(binding) = binding {
             // The attempt claimed the reservation before it began; a newer one may have taken it since.
             let attempt = match claimed {
                 Some(attempt) if store::fence(id, &attempt).await? => attempt,
@@ -1176,6 +1165,9 @@ async fn provision(
             };
             (binding, attempt)
         } else {
+            if claimed.is_some() {
+                return Err(superseded());
+            }
             let name = instance_name(id);
             store::reserve_instance(id, &name).await?;
             // A reservation made now is new: no earlier attempt's owner can match it.
@@ -1192,12 +1184,65 @@ async fn provision(
             };
             (binding, attempt)
         };
-        if requested && binding.instance_id.is_none() {
+        // A task that already has its Instance keeps it, whatever its runner configuration says now.
+        let target = if binding.instance_id.is_none() {
+            target(&**host, &task).await
+        } else {
+            Ok(
+                match crate::workflow::store::provisioned_runner(task.id).await? {
+                    Some(runner) => Target::Mac(runner),
+                    None => Target::Linux {
+                        interactive: task.mode.is_interactive(),
+                    },
+                },
+            )
+        };
+        // A queued start may have just taken a slot on a host the Project no longer selects.
+        // Only this attempt owns the reservation, and only an unused name can change placement.
+        let mut freed = None;
+        if binding.instance_id.is_none()
+            && let Some(node) = binding.host.as_deref()
+            && target
+                .as_ref()
+                .ok()
+                .and_then(Target::runner)
+                .map(|r| r.node.as_str())
+                != Some(node)
+        {
+            if let Err(error) = &target
+                && error.status >= 500
+            {
+                return Err(error.clone());
+            }
+            if host
+                .instance_named(task.project_id, &binding.name)
+                .await?
+                .is_some()
+            {
+                return Err(reserved_mismatch(&binding.name));
+            }
+            freed = binding.host.take();
+            if target.is_err() {
+                store::release_reservation(id).await?;
+            } else {
+                store::clear_vm_placement(id).await?;
+                binding.slot_held = false;
+                binding.waiting = None;
+            }
+            tasks::publish(tasks::UPDATED, id).await?;
+        } else if let Err(error) = target {
+            return Err(error);
+        }
+        if requested && binding.instance_id.is_none() && target.is_ok() {
             store::request_start(id, Utc::now()).await?;
         }
-        Ok((task, binding, target, attempt))
+        Ok((task, binding, target, attempt, freed))
     })
     .await?;
+    if let Some(node) = freed {
+        queue::wake(host, &node).await;
+    }
+    let target = target.inspect_err(|_| *owner = Owner::Released)?;
     let project = task.project_id;
     *owner = Owner::Claimed(attempt.clone());
     let runner = target.runner().cloned();
