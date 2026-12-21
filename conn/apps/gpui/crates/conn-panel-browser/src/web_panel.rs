@@ -1253,6 +1253,8 @@ impl WebPanelHost {
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         let mut api_response_tx = None;
         let bridge = if config.needs_bridge() {
+            // Only a panel that needs a bridge may start the persistent panel service.
+            crate::panel_service::request();
             let mut bridge_config = config.bridge_config();
             // The toolbar's response feed follows the bridge grant, like saved requests.
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]

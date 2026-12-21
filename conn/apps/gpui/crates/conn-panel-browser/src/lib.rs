@@ -23,6 +23,7 @@ pub mod local_page;
 #[cfg(feature = "panel-api")]
 pub mod nodes_relay;
 pub mod orbit_tasks;
+pub mod panel_service;
 pub mod preview_host;
 pub mod runtime_warmup;
 mod screen_anchor;

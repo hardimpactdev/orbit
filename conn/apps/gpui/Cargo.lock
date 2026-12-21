@@ -1530,6 +1530,8 @@ dependencies = [
  "conn-mcp-client",
  "conn-panel-browser",
  "conn-panel-proto",
+ "conn-panel-service",
+ "conn-panel-service-proto",
  "conn-panel-web-toolbar",
  "conn-preview-driver",
  "conn-process",
