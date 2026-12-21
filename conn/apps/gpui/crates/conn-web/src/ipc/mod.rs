@@ -1,10 +1,11 @@
 //! Desktop-private IPC between Commander and the persistent CEF host.
 //!
-//! - [`IpcServer`] / [`connect`]: a `0700` Unix socket with a single-server lock, stale-socket
-//!   recovery, and mutual peer authentication through `LOCAL_PEERTOKEN` and the Security
-//!   framework ([`PeerRequirement`]).
+//! - [`IpcServer`] / [`connect`]: a `0700` Unix socket with a single-server lock
+//!   ([`HostLock`], [`host_lock_is_held`]), stale-socket recovery, and mutual peer
+//!   authentication through `LOCAL_PEERTOKEN` and the Security framework ([`PeerRequirement`]).
 //! - [`Connection`]: length-framed `conn-web-proto` messages, each with at most one
-//!   `SCM_RIGHTS` descriptor, and the exact-match `HELLO` handshake.
+//!   `SCM_RIGHTS` descriptor, absolute send deadlines, and the exact-match `HELLO` handshake
+//!   (the server reads first: [`Connection::accept_preamble`]).
 //! - [`FrameRingWriter`] / [`FrameRingReader`]: a triple-buffered seqlock frame ring in
 //!   `shm_open` memory, shared by descriptor.
 //!
@@ -19,12 +20,13 @@ mod transport;
 pub(crate) use auth::own_euid;
 pub use auth::{
     CEF_HOST_SIGNING_ID, COMMANDER_SIGNING_ID, PeerIdentity, PeerRejection, PeerRequirement,
-    PeerRole, TEAM_ID, own_signing_identifier,
+    PeerRole, TEAM_ID, executable_cdhash, own_signing_identifier,
 };
 pub use ring::{FrameRingReader, FrameRingWriter, MAX_DIMENSION, ReadOutcome, RingGeometry, SLOTS};
+pub(crate) use transport::ensure_private_dir;
 pub use transport::{
-    Connection, IpcServer, LOCK_FILE, Received, SOCKET_FILE, connect, default_socket_dir,
-    send_raw_for_tests,
+    Connection, FirstFrame, HostLock, IpcServer, LOCK_FILE, Received, SOCKET_FILE, connect,
+    default_socket_dir, host_lock_is_held, send_raw_for_tests,
 };
 
 use thiserror::Error;

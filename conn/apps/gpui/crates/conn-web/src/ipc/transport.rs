@@ -1,8 +1,14 @@
 //! The private, authenticated Unix socket between Commander and the CEF host.
 //!
-//! - The socket lives in a directory of its own that must be `0700` and owned by this user.
-//! - A lock file beside it admits one server: a second `bind` fails with
-//!   [`IpcError::AlreadyRunning`] instead of stealing the socket.
+//! - The socket lives in a directory of its own that must be a real directory (never a symlink)
+//!   owned by this user with exactly mode `0700` (no special bits). A directory that is not is
+//!   refused, never repaired: by the server's bind, by [`connect`], by [`HostLock`] and by
+//!   [`host_lock_is_held`].
+//! - A lock file beside it ([`HostLock`], `host.lock`) admits one server: a second `bind` or
+//!   [`HostLock::acquire`] fails with [`IpcError::AlreadyRunning`] instead of stealing the
+//!   socket. The persistent host takes the lock before it starts Chromium and keeps it until
+//!   Chromium has shut down and released its profile, then binds with
+//!   [`IpcServer::bind_with_lock`].
 //! - A socket file left by a dead server is probed before it is removed: only a socket nobody
 //!   accepts on is stale. A regular file in its place is never removed.
 //! - Both ends authenticate the other (see [`super::auth`]) before any message is read.
@@ -12,10 +18,24 @@
 //!   header, or that carries any other control data, is refused, and every descriptor that came
 //!   with it is closed.
 //!
+//! - Every send can carry an absolute deadline ([`Connection::set_write_timeout`],
+//!   [`Connection::send_until`]). Before each write the time left is recomputed: `poll` waits
+//!   for room for at most that long, and the write is cut to the socket's send low-water mark,
+//!   which `POLLOUT` guarantees fits, so it never waits itself (`SO_SNDTIMEO`, set to the time
+//!   left, backs that up). `SO_SNDTIMEO` alone would not do: inside one call it restarts
+//!   whenever the peer drains a little, and xnu ignores `MSG_DONTWAIT` here, so a peer reading a
+//!   few bytes at a time could hold a frame forever. A send that runs out of time fails with
+//!   [`IpcError::Disconnected`]; the frame is then cut, so drop the connection.
+//! - The server reads the client's first frame before it says anything
+//!   ([`Connection::accept_preamble`]). A client's `HELLO` gets the server's `HELLO` back, as
+//!   before; a first-frame `SHUTDOWN` (`replaced`) is read even when its sender closed the
+//!   connection right after writing it.
+//!
 //! macOS has no `SOCK_CLOEXEC` or `MSG_CMSG_CLOEXEC`: the listener, accepted sockets and received
 //! descriptors get close-on-exec just after they are created, so a process spawned by another
-//! thread in that window inherits them. The host must bind before it spawns helper processes,
-//! or a helper could keep the socket alive (and the next host would see it as running).
+//! thread in that window inherits them. A helper that inherited the listener would keep the
+//! socket answering after its host died; the next server still holds [`HostLock`] and refuses
+//! such a socket as [`IpcError::AlreadyRunning`] rather than stealing it.
 
 use super::IpcError;
 use super::auth::{self, PeerIdentity, PeerRequirement};
@@ -28,7 +48,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The socket file inside the socket directory.
 pub const SOCKET_FILE: &str = "host.sock";
@@ -53,23 +73,17 @@ pub fn default_socket_dir() -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
-/// Creates `dir` as `0700`, or checks that an existing one is a real directory owned by this
-/// user with exactly mode `0700`.
-fn ensure_private_dir(dir: &Path) -> Result<(), IpcError> {
-    match DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(err.into()),
-    }
+/// Checks that `dir` is a real directory (not a symlink) owned by this user with exactly mode
+/// `0700`: no group or other bits and no special bits. Nothing is repaired.
+pub(crate) fn check_private_dir(dir: &Path) -> Result<(), IpcError> {
     let meta = fs::symlink_metadata(dir)?;
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
     if !meta.file_type().is_dir() {
         return Err(IpcError::InsecureDirectory(format!(
             "{} is not a directory",
             dir.display()
         )));
     }
+    let euid = auth::own_euid();
     if meta.uid() != euid {
         return Err(IpcError::InsecureDirectory(format!(
             "{} is owned by uid {}",
@@ -85,6 +99,135 @@ fn ensure_private_dir(dir: &Path) -> Result<(), IpcError> {
         )));
     }
     Ok(())
+}
+
+/// Creates `dir` (and any missing parent) as `0700` when it is absent, then checks it with
+/// [`check_private_dir`]. An existing directory is never repaired.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), IpcError> {
+    match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err.into()),
+    }
+    check_private_dir(dir)
+}
+
+/// Opens `host.lock` in `dir` without following a symlink, creating it when `create` is set,
+/// and requires a regular file.
+fn open_lock_file(dir: &Path, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    if create {
+        options
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600);
+    }
+    let file = options
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(dir.join(LOCK_FILE))?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", dir.join(LOCK_FILE).display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// The server's exclusive hold on a socket directory (`host.lock`, `LOCK_EX | LOCK_NB`).
+///
+/// The persistent host takes it before anything else that could collide with another host
+/// (Chromium's profile above all), binds its socket under it with [`IpcServer::bind_with_lock`],
+/// and drops it last, after its socket is gone and Chromium released its profile. The lock file
+/// is opened `O_CLOEXEC`, so no helper process ever holds it.
+#[derive(Debug)]
+pub struct HostLock {
+    file: File,
+    dir: PathBuf,
+    id: (u64, u64),
+}
+
+impl HostLock {
+    /// Takes the lock of `dir`, creating `dir` as `0700` when it is absent.
+    ///
+    /// # Errors
+    ///
+    /// [`IpcError::AlreadyRunning`] when another process holds it,
+    /// [`IpcError::InsecureDirectory`] for a directory that is not private to this user, or the
+    /// I/O error.
+    pub fn acquire(dir: &Path) -> Result<Self, IpcError> {
+        ensure_private_dir(dir)?;
+        let file = open_lock_file(dir, true)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(IpcError::AlreadyRunning),
+            Err(TryLockError::Error(err)) => return Err(err.into()),
+        }
+        let meta = file.metadata()?;
+        Ok(Self {
+            file,
+            dir: dir.to_path_buf(),
+            id: (meta.dev(), meta.ino()),
+        })
+    }
+
+    /// The socket directory this lock holds.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Checks that the directory is still private and that its `host.lock` is still the file
+    /// this lock holds.
+    fn verify(&self) -> Result<(), IpcError> {
+        check_private_dir(&self.dir)?;
+        let meta = fs::symlink_metadata(self.dir.join(LOCK_FILE))?;
+        if (meta.dev(), meta.ino()) != self.id {
+            return Err(IpcError::InsecureDirectory(format!(
+                "{} was replaced",
+                self.dir.join(LOCK_FILE).display()
+            )));
+        }
+        // The descriptor stays open (and the lock held) for as long as `self` lives.
+        let _ = &self.file;
+        Ok(())
+    }
+}
+
+/// Whether a server holds the lock of `dir`, without creating or changing anything: `false`
+/// when the directory or its lock file does not exist. It takes a shared lock for an instant,
+/// so an [`HostLock::acquire`] racing with it may see [`IpcError::AlreadyRunning`].
+///
+/// # Errors
+///
+/// [`IpcError::InsecureDirectory`] for an existing directory that is not private to this user,
+/// or the I/O error.
+pub fn host_lock_is_held(dir: &Path) -> Result<bool, IpcError> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => check_private_dir(dir)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let file = match open_lock_file(dir, false) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    match file.try_lock_shared() {
+        // Dropping `file` releases the shared lock at once.
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+/// Whether a socket option failed only because the connection is shut down both ways: macOS
+/// refuses `setsockopt` with `EINVAL` then. Reads on such a socket return what is buffered and
+/// then end of stream, and writes fail, so no timeout is needed.
+fn is_shut_down_both_ways(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EINVAL)
 }
 
 fn set_nosigpipe(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -106,15 +249,16 @@ fn set_nosigpipe(fd: BorrowedFd<'_>) -> io::Result<()> {
     }
 }
 
-/// The host's listening socket. Dropping it removes the socket file (when it is still the one
-/// this server bound) and releases the lock.
+/// The host's listening socket. Dropping it stops accepting and removes the socket file (when
+/// it is still the one this server bound), then releases the lock it took itself, if any.
 #[derive(Debug)]
 pub struct IpcServer {
     listener: UnixListener,
     path: PathBuf,
     socket_id: (u64, u64),
     requirement: PeerRequirement,
-    _lock: File,
+    /// The lock [`IpcServer::bind`] took; `None` under [`IpcServer::bind_with_lock`].
+    lock: Option<HostLock>,
 }
 
 impl IpcServer {
@@ -126,21 +270,27 @@ impl IpcServer {
     /// socket, [`IpcError::InsecureDirectory`] for a directory another user could reach or a
     /// non-socket file at the socket path, or the I/O error.
     pub fn bind(dir: &Path, requirement: PeerRequirement) -> Result<Self, IpcError> {
-        ensure_private_dir(dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(dir.join(LOCK_FILE))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(IpcError::AlreadyRunning),
-            Err(TryLockError::Error(err)) => return Err(err.into()),
-        }
+        let lock = HostLock::acquire(dir)?;
+        Self::bind_in(dir, requirement, Some(lock))
+    }
 
+    /// Binds the socket in the directory `lock` holds. The lock stays the caller's: drop this
+    /// server first (it removes the socket), then the lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`IpcServer::bind`]; [`IpcError::InsecureDirectory`] also when the directory is no
+    /// longer private or its `host.lock` is no longer the locked file.
+    pub fn bind_with_lock(lock: &HostLock, requirement: PeerRequirement) -> Result<Self, IpcError> {
+        lock.verify()?;
+        Self::bind_in(lock.dir(), requirement, None)
+    }
+
+    fn bind_in(
+        dir: &Path,
+        requirement: PeerRequirement,
+        lock: Option<HostLock>,
+    ) -> Result<Self, IpcError> {
         let path = dir.join(SOCKET_FILE);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() => {
@@ -180,7 +330,7 @@ impl IpcServer {
             path,
             socket_id: (meta.dev(), meta.ino()),
             requirement,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -240,6 +390,8 @@ impl Drop for IpcServer {
         {
             let _ = fs::remove_file(&self.path);
         }
+        // Only then may another server take the directory.
+        drop(self.lock.take());
     }
 }
 
@@ -250,15 +402,7 @@ impl Drop for IpcServer {
 /// [`IpcError::InsecureDirectory`] when `dir` is not a private directory of this user,
 /// [`IpcError::PeerRejected`] when the server fails authentication, or the I/O error.
 pub fn connect(dir: &Path, requirement: &PeerRequirement) -> Result<Connection, IpcError> {
-    let meta = fs::symlink_metadata(dir)?;
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if !meta.file_type().is_dir() || meta.uid() != euid || meta.mode() & 0o077 != 0 {
-        return Err(IpcError::InsecureDirectory(format!(
-            "{} is not a private directory of this user",
-            dir.display()
-        )));
-    }
+    check_private_dir(dir)?;
     let stream = UnixStream::connect(dir.join(SOCKET_FILE))?;
     Connection::authenticated(stream, requirement)
 }
@@ -287,13 +431,36 @@ impl std::fmt::Debug for Received {
 pub struct Connection {
     stream: UnixStream,
     peer: PeerIdentity,
+    /// The time each send may take, end to end; `None` waits forever.
+    write_timeout: Option<Duration>,
+    /// `SO_SNDTIMEO` may be set on the socket (the option is shared with every clone).
+    send_timeout_set: bool,
+}
+
+/// What a client's first frame asked of the server ([`Connection::accept_preamble`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstFrame {
+    /// A matching `HELLO`: the server answered with its own and control messages may flow.
+    Hello,
+    /// A `SHUTDOWN` instead of a `HELLO`, with its reason; the server said nothing back.
+    Shutdown(ShutdownReason),
 }
 
 impl Connection {
     fn authenticated(stream: UnixStream, requirement: &PeerRequirement) -> Result<Self, IpcError> {
-        set_nosigpipe(stream.as_fd())?;
+        match set_nosigpipe(stream.as_fd()) {
+            // A peer that already left: every write fails with `EPIPE` before it could raise
+            // `SIGPIPE`, which Rust programs (and the host, explicitly) ignore anyway.
+            Err(err) if is_shut_down_both_ways(&err) => {}
+            result => result?,
+        }
         let peer = auth::authenticate(stream.as_fd(), requirement)?;
-        Ok(Self { stream, peer })
+        Ok(Self {
+            stream,
+            peer,
+            write_timeout: None,
+            send_timeout_set: false,
+        })
     }
 
     /// The authenticated peer.
@@ -311,6 +478,9 @@ impl Connection {
         Ok(Self {
             stream: self.stream.try_clone()?,
             peer: self.peer.clone(),
+            write_timeout: self.write_timeout,
+            // The option is shared: the clone cannot know whether it is set.
+            send_timeout_set: true,
         })
     }
 
@@ -320,7 +490,18 @@ impl Connection {
     ///
     /// The I/O error from `setsockopt`.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), IpcError> {
-        Ok(self.stream.set_read_timeout(timeout)?)
+        match self.stream.set_read_timeout(timeout) {
+            // A read can no longer block.
+            Err(err) if is_shut_down_both_ways(&err) => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
+    /// Sets how long each [`Connection::send`] may take in all, from its first write to its
+    /// last; `None` waits forever. A send that runs out of time fails with
+    /// [`IpcError::Disconnected`] and leaves the stream cut mid-frame: drop the connection.
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        self.write_timeout = timeout;
     }
 
     /// Closes both directions; the peer's next `recv` reports [`IpcError::Disconnected`].
@@ -335,6 +516,24 @@ impl Connection {
     /// [`IpcError::Codec`] for a payload over the size limit, [`IpcError::Disconnected`] when the
     /// peer is gone, or the I/O error.
     pub fn send(&mut self, payload: &[u8], fd: Option<BorrowedFd<'_>>) -> Result<(), IpcError> {
+        let deadline = self.write_timeout.map(|timeout| Instant::now() + timeout);
+        self.send_until(payload, fd, deadline)
+    }
+
+    /// [`Connection::send`] that must finish by `deadline` (`None`: no deadline). The deadline
+    /// is absolute: each write waits for room only for the time left, so partial writes cannot
+    /// extend it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send`]; [`IpcError::Disconnected`] also when the deadline passes before
+    /// the whole frame is written (the stream is then cut mid-frame: drop the connection).
+    pub fn send_until(
+        &mut self,
+        payload: &[u8],
+        fd: Option<BorrowedFd<'_>>,
+        deadline: Option<Instant>,
+    ) -> Result<(), IpcError> {
         if payload.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::Codec(conn_web_proto::CodecError::TooLarge(
                 payload.len(),
@@ -345,7 +544,16 @@ impl Connection {
         header[..4].copy_from_slice(&len.to_le_bytes());
         header[4] = u8::from(fd.is_some());
         let raw_fd = fd.map(|fd| fd.as_raw_fd());
-        send_frame(self.stream.as_fd(), &header, payload, raw_fd)
+        match deadline {
+            None if self.send_timeout_set => {
+                // A send without a deadline waits as long as it takes.
+                set_or_disconnected(self.stream.set_write_timeout(None))?;
+                self.send_timeout_set = false;
+            }
+            None => {}
+            Some(_) => self.send_timeout_set = true,
+        }
+        send_frame(&self.stream, &header, payload, raw_fd, deadline)
     }
 
     /// Receives the next message.
@@ -408,6 +616,32 @@ impl Connection {
         self.send(&bytes, fd)
     }
 
+    /// Encodes and sends `message` by `deadline` ([`Connection::send_until`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_until`], or [`IpcError::Codec`] when encoding fails.
+    pub fn send_message_until<T: Serialize>(
+        &mut self,
+        message: &T,
+        fd: Option<BorrowedFd<'_>>,
+        deadline: Instant,
+    ) -> Result<(), IpcError> {
+        let bytes = conn_web_proto::encode(message)?;
+        self.send_until(&bytes, fd, Some(deadline))
+    }
+
+    /// Sends the preamble's `SHUTDOWN` with `reason` and keeps the connection open. A client
+    /// that replaces a host sends `SHUTDOWN` (`replaced`) as its first frame instead of a
+    /// `HELLO` ([`Connection::accept_preamble`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send`].
+    pub fn send_shutdown(&mut self, reason: ShutdownReason) -> Result<(), IpcError> {
+        self.send_message(&Preamble::Shutdown { reason }, None)
+    }
+
     /// Receives and decodes the next message.
     ///
     /// # Errors
@@ -446,9 +680,64 @@ impl Connection {
         Err(IpcError::Handshake(reason))
     }
 
+    /// The server's side of the handshake: reads the client's first frame, waiting at most
+    /// `timeout`, before it sends anything, so a client that writes one frame and closes at
+    /// once is still heard.
+    ///
+    /// - A `HELLO` gets this server's `HELLO` back (what [`Connection::handshake`] expects). On
+    ///   a mismatch, or a first frame that is no preamble or carries a descriptor, the `HELLO`
+    ///   is followed by `SHUTDOWN` with the reason and this fails.
+    /// - A `SHUTDOWN` is returned as [`FirstFrame::Shutdown`] with nothing sent back; the caller
+    ///   decides (the host acknowledges `replaced` with its own `SHUTDOWN`).
+    ///
+    /// The replies must be written within `timeout` of the call too. The read timeout is
+    /// cleared again before this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`IpcError::Handshake`] on a refused first frame, or the transport error (a client that
+    /// sent nothing in time as an [`io::ErrorKind::WouldBlock`] I/O error).
+    pub fn accept_preamble(
+        &mut self,
+        local: &Hello,
+        timeout: Duration,
+    ) -> Result<FirstFrame, IpcError> {
+        let deadline = Instant::now() + timeout;
+        self.set_read_timeout(Some(timeout))?;
+        let received = self.recv();
+        self.set_read_timeout(None)?;
+        let received = received?;
+        let verdict = if received.fd.is_some() {
+            Err(ShutdownReason::MalformedHello)
+        } else {
+            match conn_web_proto::decode::<Preamble>(&received.payload) {
+                Ok(Preamble::Hello(remote)) => conn_web_proto::negotiate(local, &remote),
+                Ok(Preamble::Shutdown { reason }) => return Ok(FirstFrame::Shutdown(reason)),
+                Err(_) => Err(ShutdownReason::MalformedHello),
+            }
+        };
+        self.send_message_until(&Preamble::Hello(local.clone()), None, deadline)?;
+        match verdict {
+            Ok(()) => Ok(FirstFrame::Hello),
+            Err(reason) => {
+                let _ = self.send_message_until(&Preamble::Shutdown { reason }, None, deadline);
+                Err(IpcError::Handshake(reason))
+            }
+        }
+    }
+
     /// Sends `SHUTDOWN` and closes the connection.
     pub fn close(mut self, reason: ShutdownReason) {
         let _ = self.send_message(&Preamble::Shutdown { reason }, None);
+        self.shutdown();
+    }
+
+    /// Sends `SHUTDOWN` if it can be written by `deadline`, then closes the connection either
+    /// way. A deadline already past closes at once without writing.
+    pub fn close_until(mut self, reason: ShutdownReason, deadline: Instant) {
+        if Instant::now() < deadline {
+            let _ = self.send_message_until(&Preamble::Shutdown { reason }, None, deadline);
+        }
         self.shutdown();
     }
 }
@@ -466,17 +755,97 @@ fn cmsg_space(count: usize) -> usize {
     usize::try_from(unsafe { libc::CMSG_SPACE(bytes) }).unwrap_or(usize::MAX)
 }
 
+/// Waits until `socket` has room to write or `deadline` passes; `false` when it passed.
+fn wait_writable(socket: BorrowedFd<'_>, deadline: Instant) -> Result<bool, IpcError> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        // Rounded up, so the wait never ends just before the deadline and spins.
+        let millis = libc::c_int::try_from(left.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+        let mut poll = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid `pollfd` for an open descriptor.
+        let rc = unsafe { libc::poll(&raw mut poll, 1, millis) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if rc > 0 {
+            // Writable, or hung up: the next write says which.
+            return Ok(true);
+        }
+    }
+}
+
+/// A socket option result, with a connection shut down both ways as [`IpcError::Disconnected`].
+fn set_or_disconnected(result: io::Result<()>) -> Result<(), IpcError> {
+    match result {
+        Err(err) if is_shut_down_both_ways(&err) => Err(IpcError::Disconnected),
+        result => Ok(result?),
+    }
+}
+
+/// The socket's send low-water mark: `POLLOUT` means at least this much fits without waiting.
+fn send_low_water(socket: BorrowedFd<'_>) -> usize {
+    let mut value: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>()).unwrap_or(4);
+    // SAFETY: `socket` is open; `value` is writable for `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDLOWAT,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    };
+    // One byte always fits after `POLLOUT`; the default mark is 2048.
+    if rc == 0 {
+        usize::try_from(value).unwrap_or(1).max(1)
+    } else {
+        1
+    }
+}
+
 fn send_frame(
-    socket: BorrowedFd<'_>,
+    stream: &UnixStream,
     header: &[u8; HEADER_LEN],
     payload: &[u8],
     fd: Option<RawFd>,
+    deadline: Option<Instant>,
 ) -> Result<(), IpcError> {
+    let socket = stream.as_fd();
+    // With a deadline, each write is cut to what `POLLOUT` promises fits.
+    let chunk = if deadline.is_some() {
+        send_low_water(socket)
+    } else {
+        usize::MAX
+    };
     // `u64` storage keeps the control buffer aligned for `cmsghdr`.
     let mut control = [0u64; 4];
     let total = HEADER_LEN + payload.len();
     let mut sent = 0usize;
     while sent < total {
+        if let Some(deadline) = deadline {
+            // Absolute: whatever earlier writes took comes out of what is left.
+            if !wait_writable(socket, deadline)? {
+                return Err(IpcError::Disconnected);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(IpcError::Disconnected);
+            }
+            set_or_disconnected(stream.set_write_timeout(Some(left)))?;
+        }
+        let mut budget = chunk;
         let mut iov = [
             libc::iovec {
                 iov_base: std::ptr::null_mut(),
@@ -489,17 +858,19 @@ fn send_frame(
         ];
         let mut iov_count = 0usize;
         if sent < HEADER_LEN {
+            let len = (HEADER_LEN - sent).min(budget);
             iov[0] = libc::iovec {
                 iov_base: header[sent..].as_ptr().cast_mut().cast(),
-                iov_len: HEADER_LEN - sent,
+                iov_len: len,
             };
+            budget -= len;
             iov_count = 1;
         }
         let payload_start = sent.saturating_sub(HEADER_LEN);
-        if payload_start < payload.len() {
+        if payload_start < payload.len() && budget > 0 {
             iov[iov_count] = libc::iovec {
                 iov_base: payload[payload_start..].as_ptr().cast_mut().cast(),
-                iov_len: payload.len() - payload_start,
+                iov_len: (payload.len() - payload_start).min(budget),
             };
             iov_count += 1;
         }
@@ -528,7 +899,11 @@ fn send_frame(
             let err = io::Error::last_os_error();
             match err.kind() {
                 io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
+                // `EAGAIN` is the `SO_SNDTIMEO` backstop: the time is up.
+                io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut => {
                     return Err(IpcError::Disconnected);
                 }
                 _ => return Err(err.into()),

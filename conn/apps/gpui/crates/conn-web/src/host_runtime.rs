@@ -113,6 +113,10 @@ pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), Arc<AtomicBool>)
 /// process's own and the channel's staging directory ([`AppChannel::staged_host_dir`]), where the
 /// start stages a bundled host before it runs it. Computing these touches nothing on disk.
 ///
+/// The host's idle exit is off (`--idle-exit-ms 0`): this runtime turns a host that exits on its
+/// own into a failure, so a host must not leave a Commander with no page on purpose until the
+/// runtime knows that exit as idle.
+///
 /// # Errors
 ///
 /// As [`HostCommand::for_commander`], [`AppChannel::profile_dir`],
@@ -124,6 +128,7 @@ pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebErr
     let socket_dir = commander_socket_dir(channel, &std::env::temp_dir(), std::process::id())?;
     let mut options = HostOptions::new(socket_dir, profile);
     options.stage_dir = Some(channel.staged_host_dir()?);
+    options.idle_exit_ms = Some(0);
     Ok((command, options))
 }
 

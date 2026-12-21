@@ -1,40 +1,100 @@
-//! The host's I/O: the authenticated socket, one reader thread per client, and the registry loop.
+//! The host's I/O: the authenticated socket, one reader thread per client, the registry loop and
+//! the host's own lifetime.
 //!
-//! - An accept thread takes authenticated connections from [`IpcServer`] and runs each `HELLO`
-//!   handshake on a thread of its own, so a slow or hostile client cannot stall the others. A
-//!   mismatched `HELLO` gets the preamble's `SHUTDOWN` and is dropped.
-//! - Each accepted client gets a reader thread that decodes [`ClientToHost`] messages.
-//! - One loop owns the [`Registry`] and every client's send half: it applies messages in arrival
-//!   order, drains backend events, paints frames, and sends what the registry queued. A client
-//!   whose connection fails is detached from its pages; the pages live on.
-//! - `ShutdownHost` closes every page, sends every client `SHUTDOWN` (`host_exiting`), and returns.
+//! - **Socket.** [`run`] binds under the caller's [`HostLock`], which the caller took before
+//!   Chromium started and drops only after Chromium released its profile. On every way out,
+//!   [`run`] stops accepting and removes the socket (only the one it bound) before it returns.
+//! - **Handshakes.** An accept thread takes authenticated connections and reads each client's
+//!   first frame on a thread of its own, so a slow or hostile client cannot stall the others. The
+//!   host reads before it says anything ([`Connection::accept_preamble`]): a matching `HELLO`
+//!   gets the host's `HELLO`, a mismatched one also the preamble's `SHUTDOWN`. A first-frame
+//!   `SHUTDOWN` (`replaced`) from an authenticated client is acknowledged with `SHUTDOWN`
+//!   (`host_exiting`, best effort) and shuts the host down, even when its sender already left.
+//! - **Loop.** Each accepted client gets a reader thread that decodes [`ClientToHost`] messages.
+//!   One loop owns the [`Registry`] and every client's send half: it applies messages in arrival
+//!   order, drains backend events, paints frames, runs the timers and sends what the registry
+//!   queued. A client whose connection fails is detached from its pages; the pages live on.
+//! - **Bounded sends.** Every send has an absolute deadline ([`WRITE_TIMEOUT`]) and one pass sends
+//!   for at most [`FLUSH_BUDGET`]. A client whose send fails is dropped at its first failure, so a
+//!   stalled client can hold up neither the others, nor a shutdown, nor the timers. On the way out
+//!   the last messages and every `SHUTDOWN` share [`EXIT_BUDGET`]; clients left when it runs out
+//!   are closed without one. Chromium's close then fits well inside Commander's shutdown grace.
+//! - **Ways out** ([`Exit`]), each with every page closed and the backend returned for its clean
+//!   shutdown: `ShutdownHost`, a replacing client, `SIGTERM` ([`DaemonConfig::terminate_requested`]),
+//!   the disconnect grace with no client, and the idle exit with clients but no page.
+//! - **Timers.**
+//!   - *Disconnect grace* ([`DaemonConfig::disconnect_grace`]): from the start until the first
+//!     client and whenever the last client leaves; a client cancels it. While no client is
+//!     connected the idle exit is off.
+//!   - *Orphaned pages*: while clients are connected, a page with neither controller nor observer
+//!     for the disconnect grace is closed ([`Registry::evict_orphans`]). The clock starts when the
+//!     first client is back, so a returning client has the whole grace to attach.
+//!   - *Idle exit* ([`DaemonConfig::idle_exit`]): clients connected and no page for that long.
 
 use crate::backend::PageBackend;
 use crate::registry::{ConnId, Registry};
-use conn_web::ipc::{Connection, IpcError, IpcServer, PeerRequirement};
+use conn_web::ipc::{
+    Connection, FirstFrame, HostLock, IpcError, IpcServer, PeerRequirement,
+};
 use conn_web_proto::{ClientToHost, Hello, HostToClient, RejectReason, ShutdownReason};
 use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// The disconnect grace when the command line names none.
+pub const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(20);
+/// The idle exit when the command line names none.
+pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(60);
+/// The longest one message may take to send to one client, end to end.
+pub const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+/// The longest one pass of the loop spends sending.
+pub const FLUSH_BUDGET: Duration = Duration::from_millis(500);
+/// The longest the way out spends on its last messages and every client's `SHUTDOWN`, in all.
+pub const EXIT_BUDGET: Duration = Duration::from_millis(400);
+/// Each send gets at least this long, even late in a pass: a client with room in its socket
+/// buffer never waits, and one without fails within it.
+const MIN_WRITE: Duration = Duration::from_millis(5);
+
 /// How the daemon runs.
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
-    /// The private socket directory.
-    pub socket_dir: PathBuf,
     /// What a client must prove.
     pub requirement: PeerRequirement,
     /// This host's `HELLO`.
     pub hello: Hello,
     /// The time between paint passes.
     pub frame_interval: Duration,
-    /// How long a client may take to send its `HELLO`.
+    /// How long a client may take to send its first frame.
     pub handshake_timeout: Duration,
+    /// How long the host lives with no client, and how long a page may stay unattached while
+    /// clients are connected. `None` disables both.
+    pub disconnect_grace: Option<Duration>,
+    /// How long the host lives with clients connected but no page. `None` disables it.
+    pub idle_exit: Option<Duration>,
+    /// Polled on every pass; `true` shuts the host down as [`Exit::Terminated`] (the host's
+    /// `SIGTERM` flag).
+    pub terminate_requested: fn() -> bool,
+}
+
+impl DaemonConfig {
+    /// A configuration with the default timers, a 16 ms frame interval, a 10 s handshake
+    /// timeout and no termination flag.
+    #[must_use]
+    pub fn new(requirement: PeerRequirement, hello: Hello) -> Self {
+        Self {
+            requirement,
+            hello,
+            frame_interval: Duration::from_millis(16),
+            handshake_timeout: Duration::from_secs(10),
+            disconnect_grace: Some(DEFAULT_DISCONNECT_GRACE),
+            idle_exit: Some(DEFAULT_IDLE_EXIT),
+            terminate_requested: || false,
+        }
+    }
 }
 
 /// Why the daemon stopped.
@@ -48,38 +108,95 @@ pub enum DaemonError {
     Spawn(#[source] std::io::Error),
 }
 
+/// Why the daemon shut the host down. Every way out closes every page first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// A client sent `ShutdownHost`.
+    ShutdownHost,
+    /// A client replaced this host (a first-frame `SHUTDOWN`, `replaced`).
+    Replaced,
+    /// `SIGTERM` ([`DaemonConfig::terminate_requested`]).
+    Terminated,
+    /// No client for the disconnect grace.
+    Orphaned,
+    /// Clients but no page for the idle exit.
+    Idle,
+}
+
+impl Exit {
+    /// The `SHUTDOWN` reason the remaining clients get.
+    fn reason(self) -> ShutdownReason {
+        match self {
+            Self::Replaced => ShutdownReason::Replaced,
+            Self::ShutdownHost | Self::Terminated | Self::Orphaned | Self::Idle => {
+                ShutdownReason::HostExiting
+            }
+        }
+    }
+}
+
+/// What [`run`] hands back: the backend, every page closed, for its own shutdown, and how the
+/// daemon ended.
+#[derive(Debug)]
+pub struct Stopped<B> {
+    /// The backend.
+    pub backend: B,
+    /// Why the daemon stopped, or why it never served.
+    pub result: Result<Exit, DaemonError>,
+}
+
 enum Event {
     Connected(Connection),
     Message(ConnId, ClientToHost),
     Malformed(ConnId),
     Gone(ConnId),
+    Replaced,
 }
 
-/// Binds the socket and serves clients until one sends `ShutdownHost`. `ready` runs once the
-/// socket accepts connections. Returns the backend, every page closed, for its own shutdown.
-///
-/// # Errors
-///
-/// [`DaemonError::Bind`] when another host serves the directory or it is not private.
+/// Binds the socket under `lock` and serves clients until one of the ways out ([`Exit`]).
+/// `ready` runs once the socket accepts connections. Before it returns, the socket is closed and
+/// removed; the lock stays the caller's, to drop after the backend shut down. The backend comes
+/// back on every path, also when binding failed.
 pub fn run<B: PageBackend>(
     config: &DaemonConfig,
+    lock: &HostLock,
     backend: B,
     ready: impl FnOnce(),
-) -> Result<B, DaemonError> {
-    let server = IpcServer::bind(&config.socket_dir, config.requirement.clone())
-        .map_err(DaemonError::Bind)?;
+) -> Stopped<B> {
+    let server = match IpcServer::bind_with_lock(lock, config.requirement.clone()) {
+        Ok(server) => server,
+        Err(err) => {
+            return Stopped {
+                backend,
+                result: Err(DaemonError::Bind(err)),
+            };
+        }
+    };
     let (tx, rx) = mpsc::channel::<Event>();
     let stop = Arc::new(AtomicBool::new(false));
-    let acceptor = spawn_acceptor(server, config, tx.clone(), Arc::clone(&stop))?;
+    let acceptor = match spawn_acceptor(server, config, tx.clone(), Arc::clone(&stop)) {
+        Ok(acceptor) => acceptor,
+        // The server went down with the thread that never started: its socket is gone.
+        Err(err) => {
+            return Stopped {
+                backend,
+                result: Err(err),
+            };
+        }
+    };
     ready();
 
     let mut registry = Registry::new(backend);
     let mut clients: BTreeMap<ConnId, Connection> = BTreeMap::new();
+    let mut timers = Timers::new(config, Instant::now());
     let mut next_conn: ConnId = 1;
     let mut next_paint = Instant::now();
-    while !registry.is_shutting_down() {
-        let wait = next_paint.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(wait) {
+    let exit = loop {
+        let wait_until = timers
+            .next_deadline(&registry, clients.len())
+            .map_or(next_paint, |deadline| deadline.min(next_paint));
+        let mut exit = None;
+        match rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
             Ok(Event::Connected(conn)) => {
                 let id = next_conn;
                 next_conn += 1;
@@ -97,15 +214,16 @@ pub fn run<B: PageBackend>(
                 }
             }
             Ok(Event::Malformed(id)) => {
-                if let Some(conn) = clients.get_mut(&id) {
-                    let _ = conn.send_message(
-                        &HostToClient::Rejected {
-                            request: None,
-                            page: None,
-                            reason: RejectReason::InvalidArgument,
-                        },
-                        None,
-                    );
+                let rejected = HostToClient::Rejected {
+                    request: None,
+                    page: None,
+                    reason: RejectReason::InvalidArgument,
+                };
+                let deadline = Instant::now() + WRITE_TIMEOUT;
+                if let Some(conn) = clients.get_mut(&id)
+                    && conn.send_message_until(&rejected, None, deadline).is_err()
+                {
+                    evict(&mut registry, &mut clients, id);
                 }
             }
             Ok(Event::Gone(id)) => {
@@ -113,46 +231,170 @@ pub fn run<B: PageBackend>(
                     registry.disconnected(id);
                 }
             }
+            Ok(Event::Replaced) => exit = Some(Exit::Replaced),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            // The loop itself holds a sender: this cannot happen, but it would mean no client
+            // can ever reach the host again.
+            Err(RecvTimeoutError::Disconnected) => exit = Some(Exit::Terminated),
+        }
+        if (config.terminate_requested)() {
+            exit = exit.or(Some(Exit::Terminated));
         }
         registry.pump_backend();
         if Instant::now() >= next_paint {
             registry.paint();
             next_paint = Instant::now() + config.frame_interval;
         }
-        flush(&mut registry, &mut clients);
-    }
+        if let Some(fired) = timers.tick(&mut registry, clients.len(), Instant::now()) {
+            exit = exit.or(Some(fired));
+        }
+        if registry.is_shutting_down() {
+            exit = exit.or(Some(Exit::ShutdownHost));
+        }
+        if let Some(exit) = exit {
+            break exit;
+        }
+        flush(
+            &mut registry,
+            &mut clients,
+            Instant::now() + FLUSH_BUDGET,
+        );
+    };
 
+    // No new client from here on; the acceptor notices within its poll interval.
     stop.store(true, Ordering::Release);
-    for (_, conn) in std::mem::take(&mut clients) {
-        conn.close(ShutdownReason::HostExiting);
+    if !registry.is_shutting_down() {
+        registry.shut_down();
     }
+    let deadline = Instant::now() + EXIT_BUDGET;
+    flush(&mut registry, &mut clients, deadline);
+    for (_, conn) in std::mem::take(&mut clients) {
+        // Sequential, one budget for all: once it is spent the rest close without a word.
+        let left = deadline.min(Instant::now() + WRITE_TIMEOUT);
+        conn.close_until(exit.reason(), left);
+    }
+    // Dropping the server stops accepting and removes the socket, under the caller's lock.
     let _ = acceptor.join();
-    Ok(registry.into_backend())
+    Stopped {
+        backend: registry.into_backend(),
+        result: Ok(exit),
+    }
 }
 
-/// Sends what the registry queued; a client that cannot be reached is detached.
-fn flush<B: PageBackend>(registry: &mut Registry<B>, clients: &mut BTreeMap<ConnId, Connection>) {
+/// The host's timers (see the module docs).
+#[derive(Debug)]
+struct Timers {
+    grace: Option<Duration>,
+    idle: Option<Duration>,
+    /// Since when no client is connected; `None` while one is.
+    alone_since: Option<Instant>,
+    /// Since when clients are connected but no page exists.
+    idle_since: Option<Instant>,
+}
+
+impl Timers {
+    fn new(config: &DaemonConfig, started: Instant) -> Self {
+        Self {
+            grace: config.disconnect_grace.filter(|d| !d.is_zero()),
+            idle: config.idle_exit.filter(|d| !d.is_zero()),
+            alone_since: Some(started),
+            idle_since: None,
+        }
+    }
+
+    /// Advances the timers to `now`: closes orphaned pages and returns the exit that is due.
+    fn tick<B: PageBackend>(
+        &mut self,
+        registry: &mut Registry<B>,
+        clients: usize,
+        now: Instant,
+    ) -> Option<Exit> {
+        if clients == 0 {
+            let since = *self.alone_since.get_or_insert(now);
+            // Nobody can attach a page now: its clock waits for the next client, and with it
+            // the idle exit.
+            self.idle_since = None;
+            registry.reset_orphan_clocks();
+            return self
+                .grace
+                .is_some_and(|grace| now.duration_since(since) >= grace)
+                .then_some(Exit::Orphaned);
+        }
+        self.alone_since = None;
+        if let Some(grace) = self.grace {
+            for page in registry.evict_orphans(now, grace) {
+                eprintln!(
+                    "conn-cef-host: page {} was unattached for {grace:?}; closed",
+                    page.0
+                );
+            }
+        }
+        if registry.page_count() > 0 {
+            self.idle_since = None;
+            return None;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        self.idle
+            .is_some_and(|idle| now.duration_since(since) >= idle)
+            .then_some(Exit::Idle)
+    }
+
+    /// When the next timer is due, if one runs.
+    fn next_deadline<B: PageBackend>(
+        &self,
+        registry: &Registry<B>,
+        clients: usize,
+    ) -> Option<Instant> {
+        if clients == 0 {
+            return self.alone_since.zip(self.grace).map(|(since, grace)| since + grace);
+        }
+        let orphan = self
+            .grace
+            .and_then(|grace| registry.next_orphan_deadline(grace));
+        let idle = self.idle_since.zip(self.idle).map(|(since, idle)| since + idle);
+        match (orphan, idle) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Drops client `id` at once: closes its connection (its reader then ends) and detaches it from
+/// its pages.
+fn evict<B: PageBackend>(
+    registry: &mut Registry<B>,
+    clients: &mut BTreeMap<ConnId, Connection>,
+    id: ConnId,
+) {
+    if let Some(conn) = clients.remove(&id) {
+        conn.shutdown();
+        registry.disconnected(id);
+    }
+}
+
+/// Sends what the registry queued, by `deadline` in all. A client whose send fails is dropped at
+/// its first failure, and nothing more is sent to it.
+fn flush<B: PageBackend>(
+    registry: &mut Registry<B>,
+    clients: &mut BTreeMap<ConnId, Connection>,
+    deadline: Instant,
+) {
     loop {
         let outbound = registry.take_outbound();
         if outbound.is_empty() {
             return;
         }
-        let mut gone = Vec::new();
         for message in outbound {
             let Some(conn) = clients.get_mut(&message.to) else {
                 continue;
             };
+            let now = Instant::now();
+            let left = deadline.saturating_duration_since(now);
+            let until = now + left.clamp(MIN_WRITE, WRITE_TIMEOUT);
             let fd = message.fd.as_ref().map(|fd| fd.as_fd());
-            if conn.send_message(&message.message, fd).is_err() {
-                gone.push(message.to);
-            }
-        }
-        for id in gone {
-            if let Some(conn) = clients.remove(&id) {
-                conn.shutdown();
-                registry.disconnected(id);
+            if conn.send_message_until(&message.message, fd, until).is_err() {
+                // What the detach queues for the others goes out in the next round.
+                evict(registry, clients, message.to);
             }
         }
     }
@@ -170,7 +412,7 @@ fn spawn_acceptor(
         .name("conn-cef-host-accept".into())
         .spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                match server.accept_timeout(Duration::from_millis(100)) {
+                match server.accept_timeout(Duration::from_millis(50)) {
                     Ok(conn) => {
                         let (tx, hello) = (tx.clone(), hello.clone());
                         std::thread::spawn(move || handshake(conn, &hello, timeout, &tx));
@@ -179,21 +421,29 @@ fn spawn_acceptor(
                     Err(err) => eprintln!("conn-cef-host: refused a client: {err}"),
                 }
             }
-            // Dropping the server removes the socket file and releases the lock.
+            // Dropping the server stops accepting and removes the socket file.
         })
         .map_err(DaemonError::Spawn)
 }
 
 fn handshake(mut conn: Connection, hello: &Hello, timeout: Duration, tx: &Sender<Event>) {
     let pid = conn.peer().pid;
-    if conn.set_read_timeout(Some(timeout)).is_err() {
-        return;
-    }
-    match conn.handshake(hello) {
-        Ok(()) => {
-            if conn.set_read_timeout(None).is_ok() {
-                let _ = tx.send(Event::Connected(conn));
-            }
+    match conn.accept_preamble(hello, timeout) {
+        Ok(FirstFrame::Hello) => {
+            let _ = tx.send(Event::Connected(conn));
+        }
+        Ok(FirstFrame::Shutdown(ShutdownReason::Replaced)) => {
+            eprintln!("conn-cef-host: pid {pid} replaces this host");
+            // Best effort: the sender may be gone already.
+            conn.close_until(
+                ShutdownReason::HostExiting,
+                Instant::now() + WRITE_TIMEOUT,
+            );
+            let _ = tx.send(Event::Replaced);
+        }
+        Ok(FirstFrame::Shutdown(reason)) => {
+            eprintln!("conn-cef-host: pid {pid} sent SHUTDOWN ({reason:?}) instead of HELLO");
+            conn.shutdown();
         }
         Err(err) => {
             eprintln!("conn-cef-host: handshake with pid {pid} failed: {err}");
