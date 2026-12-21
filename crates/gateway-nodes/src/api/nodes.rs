@@ -1823,7 +1823,7 @@ mod tests {
         .await
         .unwrap();
         crate::db::access::insert_operator_node(
-            "polar",
+            "tablet-1",
             &phone_ip.to_string(),
             "ipados",
             chrono::Utc::now(),
@@ -1857,7 +1857,7 @@ mod tests {
         let refused: serde_json::Value = refused.json();
         assert_eq!(refused["error"]["code"], "validation.failed");
         assert!(
-            crate::db::get_node("polar")
+            crate::db::get_node("tablet-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -1887,37 +1887,42 @@ mod tests {
         use std::net::Ipv4Addr;
 
         let now = chrono::Utc::now();
-        let agent_ip = Ipv4Addr::new(10, 44, 0, 17);
-        let polar_ip = Ipv4Addr::new(10, 44, 0, 8);
-        crate::db::access::insert_operator_node("agent", &agent_ip.to_string(), "linux", now)
-            .await
-            .unwrap();
-        crate::db::access::insert_operator_node("polar", &polar_ip.to_string(), "ipados", now)
+        let worker_ip = Ipv4Addr::new(10, 44, 0, 50);
+        let tablet_ip = Ipv4Addr::new(10, 44, 0, 51);
+        crate::db::access::insert_operator_node(
+            "linux-worker",
+            &worker_ip.to_string(),
+            "linux",
+            now,
+        )
+        .await
+        .unwrap();
+        crate::db::access::insert_operator_node("tablet-1", &tablet_ip.to_string(), "ipados", now)
             .await
             .unwrap();
         crate::db::node_settings::set_wireguard_key(
-            "agent",
+            "linux-worker",
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         )
         .await
         .unwrap();
-        crate::db::node_settings::set_lan_ip("agent", Some(Ipv4Addr::new(10, 0, 0, 9)))
+        crate::db::node_settings::set_lan_ip("linux-worker", Some(Ipv4Addr::new(10, 0, 0, 20)))
             .await
             .unwrap();
-        crate::db::set_role("agent", "app-dev", "active", now)
+        crate::db::set_role("linux-worker", "app-dev", "active", now)
             .await
             .unwrap();
-        crate::db::access::add_grant("polar", "agent", now)
+        crate::db::access::add_grant("tablet-1", "linux-worker", now)
             .await
             .unwrap();
-        crate::db::access::add_grant("agent", SERVING_NODE, now)
+        crate::db::access::add_grant("linux-worker", SERVING_NODE, now)
             .await
             .unwrap();
         crate::db::conn::upsert_node_env(
-            "agent",
-            "env-agent",
-            "agent",
-            "http://10.44.0.17:3000",
+            "linux-worker",
+            "env-linux-worker",
+            "linux-worker",
+            "http://10.44.0.50:3000",
             "admin-session",
             None,
             Some(true),
@@ -1926,9 +1931,9 @@ mod tests {
         .await
         .unwrap();
         let session_id = crate::db::conn::insert_node_issuing(
-            "agent",
-            "polar",
-            "polar-on-agent",
+            "linux-worker",
+            "tablet-1",
+            "tablet-on-worker",
             "orbit-held-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             now,
         )
@@ -1943,9 +1948,9 @@ mod tests {
         let add = app
             .post("/api/v1/nodes")
             .json(json!({
-                "name": "agent",
-                "host": "10.0.0.9",
-                "wireguard_ip": "10.44.0.17",
+                "name": "linux-worker",
+                "host": "10.0.0.20",
+                "wireguard_ip": "10.44.0.50",
                 "ssh_host_fingerprint": FP,
             }))
             .await;
@@ -1955,12 +1960,12 @@ mod tests {
 
         let enrolled = app
             .post("/api/v1/nodes/whoami/enroll")
-            .with_ip(agent_ip)
+            .with_ip(worker_ip)
             .await;
         enrolled.assert_ok();
         let enrolled: serde_json::Value = enrolled.json();
-        assert_eq!(enrolled["data"]["node"], "agent");
-        assert_eq!(enrolled["data"]["ip"], "10.44.0.17");
+        assert_eq!(enrolled["data"]["node"], "linux-worker");
+        assert_eq!(enrolled["data"]["ip"], "10.44.0.50");
         assert_eq!(enrolled["data"]["platform"], "linux");
         assert_eq!(enrolled["data"]["agent"], true);
         assert!(
@@ -1970,16 +1975,16 @@ mod tests {
                 .starts_with("SU")
         );
 
-        let stored = crate::db::get_node("agent").await.unwrap().unwrap();
+        let stored = crate::db::get_node("linux-worker").await.unwrap().unwrap();
         assert!(stored.agent);
         assert!(stored.nats_key.is_some());
-        assert_eq!(stored.host, "10.44.0.17");
-        assert_eq!(stored.wireguard_ip.as_deref(), Some("10.44.0.17"));
+        assert_eq!(stored.host, "10.44.0.50");
+        assert_eq!(stored.wireguard_ip.as_deref(), Some("10.44.0.50"));
         assert_eq!(
             stored.wireguard_public_key.as_deref(),
             Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
         );
-        assert_eq!(stored.lan_ip.as_deref(), Some("10.0.0.9"));
+        assert_eq!(stored.lan_ip.as_deref(), Some("10.0.0.20"));
         assert!(
             stored
                 .roles
@@ -1988,20 +1993,24 @@ mod tests {
             "roles stay: {:?}",
             stored.roles
         );
-        let (can_access, accessible_by) = crate::db::access::grants_of("agent").await.unwrap();
+        let (can_access, accessible_by) =
+            crate::db::access::grants_of("linux-worker").await.unwrap();
         assert_eq!(can_access, vec![SERVING_NODE]);
-        assert_eq!(accessible_by, vec!["polar"]);
-        let env = crate::db::conn::node_env("agent").await.unwrap().unwrap();
-        assert_eq!(env.environment_id, "env-agent");
+        assert_eq!(accessible_by, vec!["tablet-1"]);
+        let env = crate::db::conn::node_env("linux-worker")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(env.environment_id, "env-linux-worker");
         assert!(env.is_primary_agent);
-        let sessions = crate::db::conn::all_node_sessions_for_serving("agent")
+        let sessions = crate::db::conn::all_node_sessions_for_serving("linux-worker")
             .await
             .unwrap();
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].consumer, "polar");
+        assert_eq!(sessions[0].consumer, "tablet-1");
         assert_eq!(sessions[0].status, "held");
         assert_eq!(sessions[0].session_id.as_deref(), Some("sess-1"));
-        let tool = crate::db::tools::find("agent", "agent", "orbit-agent")
+        let tool = crate::db::tools::find("linux-worker", "agent", "orbit-agent")
             .await
             .unwrap();
         assert!(tool.is_some());
@@ -2012,16 +2021,21 @@ mod tests {
                 .is_empty()
         );
 
-        crate::db::record_version("agent", "1.0.0").await.unwrap();
+        crate::db::record_version("linux-worker", "1.0.0")
+            .await
+            .unwrap();
         let refused = app
             .post("/api/v1/nodes/whoami/enroll")
-            .with_ip(agent_ip)
+            .with_ip(worker_ip)
             .await;
         refused.assert_status(StatusCode::CONFLICT);
         let refused: serde_json::Value = refused.json();
         assert_eq!(refused["error"]["code"], "node.already_enrolled");
         assert!(refused.get("credentials").is_none());
-        let env = crate::db::conn::node_env("agent").await.unwrap().unwrap();
+        let env = crate::db::conn::node_env("linux-worker")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(env.is_primary_agent, "a refused re-enroll keeps Conn state");
     }
 
