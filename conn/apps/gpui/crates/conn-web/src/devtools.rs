@@ -23,6 +23,12 @@
 //!   sessions it attached and its auto-attach. A page is never left paused or swallowing clicks
 //!   for want of a frontend.
 //!
+//! - **Confinement.** The frontend reaches the inspected page's own target and nothing else: a
+//!   request on a session the bridge did not see attached for it, `Browser.*`, every `Target.*`
+//!   but self-scoped auto-attach, detaching its own child sessions and its own target info, and
+//!   any request naming a `targetId` or `browserContextId` is answered with an error by the
+//!   bridge itself and never reaches the session ([`leaves_the_page`]).
+//!
 //! The frontend and automation share the page's one session, so emulation the frontend sets
 //! (`Emulation.*`, the device toolbar) outlives its controller unless reset: the bridge remembers
 //! it ([`DevToolsBridge::emulation_overridden`]) for the host's takeover cleanup.
@@ -469,6 +475,41 @@ impl Drop for DevToolsBridge {
     }
 }
 
+/// The error a confined request gets.
+const CONFINED: &str = "conn: DevTools is confined to the inspected page";
+
+/// Whether a frontend request would reach beyond the inspected page's own target: a session the
+/// bridge has not seen attached (`sessions`), `Browser.*`, a `Target.*` method other than
+/// auto-attach, detaching one of `sessions` or reading its own target info, or any request that
+/// names a `targetId` or `browserContextId`.
+#[must_use]
+pub fn leaves_the_page(sessions: &BTreeSet<String>, method: &str, envelope: &Value) -> bool {
+    let own = |session: Option<&Value>| {
+        session
+            .and_then(Value::as_str)
+            .is_some_and(|session| sessions.contains(session))
+    };
+    if envelope.get("sessionId").is_some() && !own(envelope.get("sessionId")) {
+        return true;
+    }
+    let params = envelope.get("params");
+    let names = |key: &str| params.is_some_and(|p| p.get(key).is_some());
+    if method.starts_with("Browser.") {
+        return true;
+    }
+    if let Some(target) = method.strip_prefix("Target.") {
+        return match target {
+            "setAutoAttach" => names("targetId") || names("browserContextId"),
+            "detachFromTarget" => {
+                names("targetId") || !own(params.and_then(|p| p.get("sessionId")))
+            }
+            "getTargetInfo" => names("targetId"),
+            _ => true,
+        };
+    }
+    names("targetId") || names("browserContextId")
+}
+
 fn from_frontend(inner: &Arc<Inner>, message: &str) {
     let Ok(envelope) = serde_json::from_str::<Value>(message) else {
         return;
@@ -484,6 +525,37 @@ fn from_frontend(inner: &Arc<Inner>, message: &str) {
             return;
         }
         state.stats.requests += 1;
+        if leaves_the_page(&state.left.sessions, &method, &envelope) {
+            state.next_seq += 1;
+            let seq = state.next_seq;
+            if state.records.len() == MAX_RECORDS {
+                state.records.pop_front();
+            }
+            state.records.push_back(BridgeRecord {
+                seq,
+                method,
+                frontend_id: envelope.get("id").cloned().unwrap_or(Value::Null),
+                upstream_id: None,
+                session: envelope
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                outcome: Some(BridgeOutcome::Error {
+                    code: -32000,
+                    message: CONFINED.to_owned(),
+                }),
+            });
+            drop(state);
+            let mut refusal = serde_json::json!({
+                "id": envelope.get("id").cloned().unwrap_or(Value::Null),
+                "error": { "code": -32000, "message": CONFINED },
+            });
+            if let Some(session) = envelope.get("sessionId") {
+                refusal["sessionId"] = session.clone();
+            }
+            inner.forward(&refusal);
+            return;
+        }
         if method.starts_with("Emulation.") {
             state.emulation.insert(method.clone());
         }
@@ -718,6 +790,10 @@ mod tests {
     fn errors_and_sessions_reach_the_frontend_whole() {
         let rig = rig();
         let inbound = rig.bridge.inbound();
+        rig.core.lock().expect("lock").on_message(
+            br#"{"method":"Target.attachedToTarget","params":{"sessionId":"S","targetInfo":{}}}"#,
+        );
+        rig.frontend.lock().expect("lock").clear();
         inbound(r#"{"id":9,"sessionId":"S","method":"Runtime.evaluate","params":{}}"#);
         let upstream = upstream_id(&rig, "Runtime.evaluate");
         rig.core.lock().expect("lock").on_message(
@@ -742,6 +818,51 @@ mod tests {
         assert_eq!(
             rig.frontend.lock().expect("lock")[1],
             json!({"method": "Overlay.inspectNodeRequested", "params": {"backendNodeId": 42}})
+        );
+    }
+
+    #[test]
+    fn the_frontend_never_reaches_another_target() {
+        let rig = rig();
+        let inbound = rig.bridge.inbound();
+        for message in [
+            r#"{"id":1,"method":"Target.attachToTarget","params":{"targetId":"OTHER","flatten":true}}"#,
+            r#"{"id":2,"method":"Target.getTargets"}"#,
+            r#"{"id":3,"method":"Target.setDiscoverTargets","params":{"discover":true}}"#,
+            r#"{"id":4,"method":"Browser.getVersion"}"#,
+            r#"{"id":5,"sessionId":"FORGED","method":"Runtime.evaluate","params":{"expression":"1"}}"#,
+            r#"{"id":6,"method":"Target.detachFromTarget","params":{"sessionId":"FORGED"}}"#,
+            r#"{"id":7,"method":"Storage.getCookies","params":{"browserContextId":"X"}}"#,
+            r#"{"id":8,"method":"Target.getTargetInfo","params":{"targetId":"OTHER"}}"#,
+        ] {
+            inbound(message);
+        }
+        assert!(
+            rig.sent.lock().expect("lock").is_empty(),
+            "nothing reached the session"
+        );
+        let refused = rig.frontend.lock().expect("lock").clone();
+        assert_eq!(refused.len(), 8);
+        assert!(refused.iter().all(|r| r["error"]["message"] == CONFINED));
+        assert_eq!(refused[4]["sessionId"], "FORGED");
+
+        inbound(
+            r#"{"id":9,"method":"Target.setAutoAttach","params":{"autoAttach":true,"flatten":true}}"#,
+        );
+        inbound(r#"{"id":10,"method":"Target.getTargetInfo"}"#);
+        rig.core.lock().expect("lock").on_message(
+            br#"{"method":"Target.attachedToTarget","params":{"sessionId":"kid","targetInfo":{}}}"#,
+        );
+        inbound(r#"{"id":11,"sessionId":"kid","method":"Runtime.enable"}"#);
+        inbound(r#"{"id":12,"method":"Target.detachFromTarget","params":{"sessionId":"kid"}}"#);
+        assert_eq!(
+            methods(&rig, 0),
+            [
+                "Target.setAutoAttach",
+                "Target.getTargetInfo",
+                "Runtime.enable",
+                "Target.detachFromTarget"
+            ]
         );
     }
 

@@ -65,6 +65,7 @@ fn snapshot(revision: u64, title: &str, generation: u64) -> PageSnapshot {
         devtools_open: false,
         devtools: None,
         devtools_parent: None,
+        credential_locked: false,
     }
 }
 
@@ -754,5 +755,105 @@ fn typed_page_commands_carry_the_controller_epoch() {
             epoch,
             domains: vec!["Network".into()],
         }
+    );
+}
+
+#[test]
+fn a_fill_waits_for_its_own_pages_result_and_the_lock_is_read_from_the_snapshot() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    assert!(!page.credential_locked());
+    let fill = |fx: &mut Fixture, reply_page: PageId, outcome| {
+        std::thread::scope(|scope| {
+            let host = &mut fx.host;
+            let responder = scope.spawn(move || {
+                let ClientToHost::FillCredential(request) = recv(host) else {
+                    panic!("expected FillCredential");
+                };
+                assert_eq!(request.page, PAGE);
+                assert_eq!(request.epoch, ControllerEpoch(1));
+                assert_eq!(request.value.expose(), "pa55-\u{e9}");
+                assert!(!format!("{request:?}").contains("pa55"));
+                let mut locked = snapshot(2, "one", 1);
+                locked.credential_locked = true;
+                host.send_message(&HostToClient::Snapshot(locked), None)
+                    .expect("snapshot");
+                host.send_message(
+                    &HostToClient::FillCredentialResult {
+                        req_id: request.req_id,
+                        page: reply_page,
+                        outcome,
+                    },
+                    None,
+                )
+                .expect("result");
+            });
+            let result = page.fill_credential(
+                DocumentId(1),
+                "https://panel.test",
+                CredentialField::Password,
+                CredentialTarget::Auto {
+                    prefer_focused: true,
+                },
+                CredentialSecret::new("pa55-\u{e9}"),
+                true,
+            );
+            responder.join().expect("host thread");
+            result
+        })
+    };
+    let filled = fill(
+        &mut fx,
+        PAGE,
+        FillCredentialOutcome::Filled { locked: true },
+    );
+    assert!(
+        matches!(filled, Ok(FillCredentialOutcome::Filled { locked: true })),
+        "{filled:?}"
+    );
+    assert!(page.credential_locked(), "the snapshot before the result");
+    let foreign = fill(&mut fx, PageId(99), FillCredentialOutcome::Busy);
+    assert!(
+        matches!(foreign, Err(ProxyError::UnexpectedReply)),
+        "a result for another page is refused: {foreign:?}"
+    );
+}
+
+#[test]
+fn a_locked_page_refusal_surfaces_as_rejected() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    let result = std::thread::scope(|scope| {
+        let host = &mut fx.host;
+        let responder = scope.spawn(move || {
+            let ClientToHost::ExecuteJs(request) = recv(host) else {
+                panic!("expected ExecuteJs");
+            };
+            host.send_message(
+                &HostToClient::Rejected {
+                    request: Some(request.request),
+                    page: Some(PAGE),
+                    reason: RejectReason::CredentialLocked,
+                },
+                None,
+            )
+            .expect("reject");
+        });
+        let result = page.execute_js(
+            DocumentId(1),
+            "https://panel.test",
+            ScriptWorld::Main,
+            "1",
+            100,
+        );
+        responder.join().expect("host thread");
+        result
+    });
+    assert!(
+        matches!(
+            result,
+            Err(ProxyError::Rejected(RejectReason::CredentialLocked))
+        ),
+        "{result:?}"
     );
 }

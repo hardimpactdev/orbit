@@ -71,24 +71,176 @@
 //! Requests still pending when their page closes are answered at once (`DocumentChanged`, or a
 //! CDP error), so no client waits forever.
 //!
+//! **Credential lock.** A `FillCredential` with `lock_document` (any field but `Username`) that
+//! passes the registry's checks (epoch, document, an `http`/`https` `expected_origin` equal to the
+//! committed origin) locks the page's document *before* the credential leaves the host:
+//!
+//! 1. The page enters `Provisional { ticket, document, epoch }` and its snapshot says
+//!    `credential_locked` before anything else is answered. Its menus are cancelled, its DevTools
+//!    closes, and every `ExecuteJs` and CDP request still pending for it is refused
+//!    (`CredentialLocked`).
+//! 2. The backend seals the page asynchronously ([`PageBackend::begin_credential_lock`]); only a
+//!    confirmed seal sends the credential to the renderer. A failed seal locks without writing.
+//! 3. The renderer's answer releases the lock (`Unlocked`, published before the result) only
+//!    when nothing was written (`DocumentChanged`, `OriginMismatch`, `FieldNotFound`,
+//!    `IncompatibleField`) and the page still has the same ticket, document and epoch. Anything
+//!    else (written, a partial write, a timeout, a disconnect or takeover in between) leaves it
+//!    `Locked { document }`. A late answer never touches another document.
+//!
+//! Only one fill runs per page; another is `Busy`. While a document is locked (provisionally or
+//! not) the host refuses `ExecuteJs` in either world, `OpenDevTools`, Inspect, right-click menus,
+//! the `ConnHost` hooks and every CDP method but `Page.enable`, `Page.stopLoading`,
+//! `Page.getLayoutMetrics` and a top-level `Page.navigate`; `Navigate` and `Page.navigate` take
+//! only exact, already-normalized `http`/`https` URLs ([`locked_navigation_url`]). Console
+//! messages reach no one, dialog text is withheld, and CDP events are dropped but for
+//! `Page.domContentEventFired` and `Page.loadEventFired`. Input, frames, resizing and a follow-up
+//! fill of the same document keep working. The lock ends only when a new top-level document
+//! commits (a Chromium error page after a failed load keeps it).
+//!
+//! At all times, automation's CDP is confined to the page's own target: `Target.*`, `Browser.*`
+//! and commands that name another target, session or browser context are refused.
+//!
 //! The registry does no I/O. [`Registry::handle`] and friends queue [`Outbound`] messages for the
 //! daemon to send; frame ring announcements carry a duplicate of the ring's descriptor.
 
-use crate::backend::{ArmedScript, BackendEvent, PageBackend, PageSpec, Ticket};
+use crate::backend::{
+    ArmedScript, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
+};
 use crate::panel::PanelRules;
 use conn_web::ipc::{FrameRingWriter, MAX_DIMENSION};
 use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
-    ContextMenuEntry, ContextMenuReply, ContextMenuRequest, ControllerEpoch, Cursor, DialogId,
-    DialogKind, DialogReply, DialogRequest, DocumentBlob, DocumentCommitted, DocumentId, ExecuteJs,
+    ContextMenuEntry, ContextMenuReply, ContextMenuRequest, ControllerEpoch, CredentialField,
+    CredentialSecret, CredentialTarget, Cursor, DialogId, DialogKind, DialogReply, DialogRequest,
+    DocumentBlob, DocumentCommitted, DocumentId, ExecuteJs, FillCredential, FillCredentialOutcome,
     FrameGeometry, FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, InputEnvelope,
-    InputSeq, JsOutcome, LoadingState, MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE, MenuId,
-    NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerMode, PickerReply,
-    PickerRequest, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate,
+    InputSeq, JsOutcome, LoadingState, MAX_CREDENTIAL_SELECTOR_BYTES, MAX_DOCUMENT_BLOB_BYTES,
+    MAX_FRAME_RATE, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId,
+    PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, RequestId, Role,
+    ScriptTokenTemplate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
+use std::time::Duration;
+
+/// How long a renderer may take to answer a credential fill.
+pub const FILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// CDP methods a credential-locked page still takes (`Page.navigate` only with a checked URL).
+const LOCKED_CDP_METHODS: &[&str] = &[
+    "Page.enable",
+    "Page.navigate",
+    "Page.stopLoading",
+    "Page.getLayoutMetrics",
+];
+
+/// CDP events a credential-locked page still reports.
+const LOCKED_CDP_EVENTS: &[&str] = &["Page.domContentEventFired", "Page.loadEventFired"];
+
+/// A page's credential lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialLock {
+    Unlocked,
+    /// A locking fill was accepted and the page is being sealed, or the fill is in flight.
+    Provisional {
+        ticket: Ticket,
+        document: DocumentId,
+        epoch: ControllerEpoch,
+    },
+    /// Locked until a new top-level document commits.
+    Locked {
+        document: DocumentId,
+    },
+}
+
+/// A credential fill accepted for a page.
+struct PendingFill {
+    ticket: Ticket,
+    conn: ConnId,
+    req_id: RequestId,
+    document: DocumentId,
+    origin: String,
+    field: CredentialField,
+    target: CredentialTarget,
+    /// The credential, until it is handed to the backend.
+    value: Option<CredentialSecret>,
+    /// Make the page's lock flag fixed before writing.
+    lock: bool,
+}
+
+/// `raw` when a credential-locked page may navigate to it: an absolute `http` or `https` URL with
+/// a host and no userinfo, already in the parser's normalized form (so no other parser reads it
+/// differently), without whitespace, control characters or backslashes. Everything else
+/// (`javascript:`, `data:`, `blob:`, `file:`, `devtools:`, malformed or non-normalized URLs) is
+/// refused.
+#[must_use]
+pub fn locked_navigation_url(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > 8192
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    let web = matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none();
+    (web && url.as_str() == raw).then(|| url.as_str().to_owned())
+}
+
+/// The serialized origin `raw`, when it is exactly an `http` or `https` tuple origin.
+fn web_origin(raw: &str) -> Option<&str> {
+    let url = url::Url::parse(raw).ok()?;
+    let origin = url.origin();
+    (matches!(url.scheme(), "http" | "https")
+        && origin.is_tuple()
+        && origin.ascii_serialization() == raw)
+        .then_some(raw)
+}
+
+/// Whether a CDP command addresses something other than the page's own target.
+fn crosses_targets(method: &str, params: &serde_json::Value) -> bool {
+    method.starts_with("Target.")
+        || method.starts_with("Browser.")
+        || ["targetId", "sessionId", "browserContextId"]
+            .iter()
+            .any(|key| params.get(key).is_some())
+}
+
+/// The checked parameters of `Page.navigate` on a credential-locked page: a top-level navigation
+/// to a [`locked_navigation_url`], nothing else.
+fn locked_page_navigate(params: &serde_json::Value) -> Option<serde_json::Value> {
+    let object = params.as_object()?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "url" | "transitionType"))
+    {
+        return None;
+    }
+    let url = locked_navigation_url(object.get("url")?.as_str()?)?;
+    let mut checked = serde_json::Map::new();
+    checked.insert("url".into(), serde_json::Value::String(url));
+    if let Some(transition) = object.get("transitionType") {
+        checked.insert("transitionType".into(), transition.as_str()?.into());
+    }
+    Some(serde_json::Value::Object(checked))
+}
+
+fn fill_outcome(report: FillReport, locked: bool) -> FillCredentialOutcome {
+    match report {
+        FillReport::Filled => FillCredentialOutcome::Filled { locked },
+        FillReport::DocumentChanged => FillCredentialOutcome::DocumentChanged,
+        FillReport::OriginMismatch => FillCredentialOutcome::OriginMismatch,
+        FillReport::FieldNotFound => FillCredentialOutcome::FieldNotFound,
+        FillReport::IncompatibleField => FillCredentialOutcome::IncompatibleField,
+        FillReport::InsertFailed => FillCredentialOutcome::InsertFailed,
+        FillReport::TimedOut => FillCredentialOutcome::TimedOut,
+    }
+}
 
 /// A connection, as the daemon numbers them. Never reused within one host.
 pub type ConnId = u64;
@@ -200,9 +352,17 @@ struct Page {
     parent: Option<PageId>,
     /// The cursor the page last asked for.
     cursor: Cursor,
+    /// The committed document's credential lock.
+    credential: CredentialLock,
+    /// The credential fill in progress, if any.
+    fill: Option<PendingFill>,
 }
 
 impl Page {
+    fn credential_locked(&self) -> bool {
+        self.credential != CredentialLock::Unlocked
+    }
+
     fn snapshot(&self) -> PageSnapshot {
         let ring = self.ring.geometry();
         PageSnapshot {
@@ -225,6 +385,7 @@ impl Page {
             devtools_open: self.devtools_open,
             devtools: self.devtools,
             devtools_parent: self.parent,
+            credential_locked: self.credential_locked(),
         }
     }
 
@@ -284,6 +445,7 @@ pub struct Registry<B> {
     tokens: TokenSource,
     out: Vec<Outbound>,
     shutting_down: bool,
+    fill_timeout: Duration,
 }
 
 impl<B> std::fmt::Debug for Registry<B> {
@@ -428,7 +590,22 @@ impl<B: PageBackend> Registry<B> {
             tokens,
             out: Vec::new(),
             shutting_down: false,
+            fill_timeout: FILL_TIMEOUT,
         }
+    }
+
+    /// How long the backend may take to answer a credential fill (tests shorten it).
+    pub fn set_fill_timeout(&mut self, timeout: Duration) {
+        self.fill_timeout = timeout;
+    }
+
+    /// Whether `page`'s document is credential-locked (provisionally or not).
+    pub fn credential_locked(&self, page: PageId) -> bool {
+        self.pages.get(&page).is_some_and(Page::credential_locked)
+    }
+
+    fn locked(&self, page: PageId) -> bool {
+        self.credential_locked(page)
     }
 
     /// The backend.
@@ -544,6 +721,11 @@ impl<B: PageBackend> Registry<B> {
         let p = self.pages.get_mut(&page)?;
         let previous = p.controller.take();
         p.emulation.clear();
+        // The epoch that asked for a provisional lock is over: the lock can no longer be released
+        // early.
+        if let CredentialLock::Provisional { document, .. } = p.credential {
+            p.credential = CredentialLock::Locked { document };
+        }
         if dirty {
             self.backend.reset_emulation(page);
         }
@@ -663,9 +845,21 @@ impl<B: PageBackend> Registry<B> {
             }
             ClientToHost::ShutdownHost { request: _ } => self.shutdown(),
             ClientToHost::Navigate { page, epoch, url } => {
-                if self.authorized(conn, None, page, epoch).is_some()
-                    && let Err(err) = self.backend.navigate(page, &url)
-                {
+                if self.authorized(conn, None, page, epoch).is_none() {
+                    return;
+                }
+                let url = if self.locked(page) {
+                    match locked_navigation_url(&url) {
+                        Some(url) => url,
+                        None => {
+                            self.reject(conn, None, Some(page), RejectReason::CredentialLocked);
+                            return;
+                        }
+                    }
+                } else {
+                    url
+                };
+                if let Err(err) = self.backend.navigate(page, &url) {
                     self.backend_failed(conn, None, page, &err);
                 }
             }
@@ -778,7 +972,11 @@ impl<B: PageBackend> Registry<B> {
                 if inspect_at.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) {
                     self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
                 } else if self.authorized(conn, None, page, epoch).is_some() {
-                    self.open_devtools(conn, page, inspect_at);
+                    if self.locked(page) {
+                        self.reject(conn, None, Some(page), RejectReason::CredentialLocked);
+                    } else {
+                        self.open_devtools(conn, page, inspect_at);
+                    }
                 }
             }
             ClientToHost::CloseDevTools { page, epoch } => {
@@ -817,6 +1015,7 @@ impl<B: PageBackend> Registry<B> {
                     self.arm(page);
                 }
             }
+            ClientToHost::FillCredential(request) => self.fill_credential(conn, request),
         }
     }
 
@@ -905,6 +1104,8 @@ impl<B: PageBackend> Registry<B> {
             devtools: None,
             parent: None,
             cursor: Cursor::Default,
+            credential: CredentialLock::Unlocked,
+            fill: None,
         };
         let snapshot = page.snapshot();
         self.pages.insert(id, page);
@@ -1139,6 +1340,16 @@ impl<B: PageBackend> Registry<B> {
             parent_page.devtools_open = false;
             self.publish(parent);
         }
+        if let Some(fill) = p.fill.as_ref() {
+            self.send(
+                fill.conn,
+                HostToClient::FillCredentialResult {
+                    req_id: fill.req_id,
+                    page,
+                    outcome: FillCredentialOutcome::DocumentChanged,
+                },
+            );
+        }
         // Nothing more can run in this page: fail its pending requests closed.
         let orphaned: Vec<Ticket> = self
             .pending
@@ -1267,6 +1478,10 @@ impl<B: PageBackend> Registry<B> {
         let Some(p) = self.authorized(conn, Some(id), page, epoch) else {
             return;
         };
+        if p.credential_locked() {
+            self.reject(conn, Some(id), Some(page), RejectReason::CredentialLocked);
+            return;
+        }
         // The registry's view first; the backend then re-checks document and origin in the
         // renderer, immediately before it runs the script, because a commit the registry has not
         // seen yet may already be on its way.
@@ -1505,6 +1720,8 @@ impl<B: PageBackend> Registry<B> {
                 devtools: None,
                 parent: Some(parent),
                 cursor: Cursor::Default,
+                credential: CredentialLock::Unlocked,
+                fill: None,
             },
         );
         if let Some(p) = self.pages.get_mut(&parent) {
@@ -1524,10 +1741,13 @@ impl<B: PageBackend> Registry<B> {
     ) {
         let held = self.pages.get(&page).and_then(|p| {
             let controller = p.controller.as_ref()?;
+            // A locked document offers no menu: no Inspect, copy or cut.
+            (!p.credential_locked()).then_some(())?;
             Some((p.document?, controller.conn, controller.epoch))
         });
         let Some((document, conn, epoch)) = held else {
-            // No document to hold it, or no controller to answer it: cancel it at once.
+            // No document to hold it, no controller to answer it, or a locked document: cancel
+            // it at once.
             self.backend.answer_context_menu(page, menu, None);
             return;
         };
@@ -1613,6 +1833,33 @@ impl<B: PageBackend> Registry<B> {
             params,
         } = request;
         let Some(p) = self.authorized(conn, Some(id), page, epoch) else {
+            return;
+        };
+        let locked = p.credential_locked();
+        // Automation's CDP never leaves the page's own target.
+        if crosses_targets(&method, &params) {
+            let reason = if locked {
+                RejectReason::CredentialLocked
+            } else {
+                RejectReason::InvalidArgument
+            };
+            self.reject(conn, Some(id), Some(page), reason);
+            return;
+        }
+        let params = if !locked {
+            params
+        } else if method == "Page.navigate" {
+            match locked_page_navigate(&params) {
+                Some(params) => params,
+                None => {
+                    self.reject(conn, Some(id), Some(page), RejectReason::CredentialLocked);
+                    return;
+                }
+            }
+        } else if LOCKED_CDP_METHODS.contains(&method.as_str()) {
+            params
+        } else {
+            self.reject(conn, Some(id), Some(page), RejectReason::CredentialLocked);
             return;
         };
         if method.starts_with("Emulation.") {
@@ -1769,6 +2016,9 @@ impl<B: PageBackend> Registry<B> {
                 let Some(p) = self.pages.get(&page) else {
                     return;
                 };
+                if p.credential_locked() && !LOCKED_CDP_EVENTS.contains(&method.as_str()) {
+                    return;
+                }
                 let domain = method.split('.').next().unwrap_or_default();
                 if let Some(controller) = p.controller.as_ref()
                     && controller.cdp_domains.contains(domain)
@@ -1829,6 +2079,12 @@ impl<B: PageBackend> Registry<B> {
             BackendEvent::Crashed { page } => self.close(page, CloseReason::Crashed),
             BackendEvent::JsCompleted { ticket, outcome } => self.js_completed(ticket, outcome),
             BackendEvent::CdpCompleted { ticket, outcome } => self.cdp_completed(ticket, outcome),
+            BackendEvent::CredentialLockReady {
+                page,
+                ticket,
+                sealed,
+            } => self.credential_lock_ready(page, ticket, sealed),
+            BackendEvent::FillCompleted { ticket, report } => self.fill_completed(ticket, report),
         }
     }
 
@@ -1871,6 +2127,23 @@ impl<B: PageBackend> Registry<B> {
         // Dialogs, pickers and menus of the old document can no longer be answered: cancel them.
         self.cancel_pending(page);
         self.cancel_menus(page);
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        // Only a new top-level document ends a credential lock; Chromium's error page after a
+        // failed load keeps it (and can no longer release it early).
+        let error_page = url.starts_with("chrome-error:");
+        match p.credential {
+            CredentialLock::Unlocked => {}
+            CredentialLock::Provisional { document, .. } if error_page => {
+                p.credential = CredentialLock::Locked { document };
+            }
+            CredentialLock::Locked { .. } if error_page => {}
+            CredentialLock::Provisional { .. } | CredentialLock::Locked { .. } => {
+                p.credential = CredentialLock::Unlocked;
+                self.backend.end_credential_lock(page);
+            }
+        }
         let Some(p) = self.pages.get_mut(&page) else {
             return;
         };
@@ -1934,6 +2207,25 @@ impl<B: PageBackend> Registry<B> {
             self.backend.answer_dialog(page, dialog, false, None);
             return;
         };
+        // A locked document's dialog text could carry its credential: the controller gets the
+        // dialog without it.
+        let kind = if p.credential_locked() {
+            match kind {
+                DialogKind::Alert { .. } => DialogKind::Alert {
+                    message: String::new(),
+                },
+                DialogKind::Confirm { .. } => DialogKind::Confirm {
+                    message: String::new(),
+                },
+                DialogKind::Prompt { .. } => DialogKind::Prompt {
+                    message: String::new(),
+                    default_text: String::new(),
+                },
+                other @ DialogKind::BeforeUnload { .. } => other,
+            }
+        } else {
+            kind
+        };
         let request = DialogRequest {
             id: dialog,
             page,
@@ -1994,6 +2286,10 @@ impl<B: PageBackend> Registry<B> {
         let Some(document) = p.document else {
             return;
         };
+        // A locked document's console reaches no one, whatever the rules say.
+        if p.credential_locked() {
+            return;
+        }
         let message = match console_verdict(&p.policy.console, level, p.origin.as_deref(), message)
         {
             ConsoleAction::Drop => return,
@@ -2012,6 +2308,214 @@ impl<B: PageBackend> Registry<B> {
                 },
             );
         }
+    }
+
+    fn fill_result(
+        &mut self,
+        conn: ConnId,
+        req_id: RequestId,
+        page: PageId,
+        outcome: FillCredentialOutcome,
+    ) {
+        self.send(
+            conn,
+            HostToClient::FillCredentialResult {
+                req_id,
+                page,
+                outcome,
+            },
+        );
+    }
+
+    fn fill_credential(&mut self, conn: ConnId, request: FillCredential) {
+        let FillCredential {
+            req_id,
+            page,
+            epoch,
+            document,
+            expected_origin,
+            field,
+            target,
+            value,
+            lock_document,
+        } = request;
+        let Some(p) = self.authorized(conn, Some(req_id), page, epoch) else {
+            return;
+        };
+        let reject = |reason| FillCredentialOutcome::Rejected { reason };
+        let selector_ok = match &target {
+            CredentialTarget::Selector(css) => {
+                (1..=MAX_CREDENTIAL_SELECTOR_BYTES).contains(&css.len()) && !css.contains('\0')
+            }
+            CredentialTarget::Auto { .. } => true,
+        };
+        let early = if p.parent.is_some() || !selector_ok || !value.is_acceptable() {
+            Some(reject(RejectReason::InvalidArgument))
+        } else if p.fill.is_some() {
+            Some(FillCredentialOutcome::Busy)
+        } else if p.document != Some(document) {
+            Some(FillCredentialOutcome::DocumentChanged)
+        } else if web_origin(&expected_origin).is_none()
+            || p.origin.as_deref() != Some(expected_origin.as_str())
+        {
+            Some(FillCredentialOutcome::OriginMismatch)
+        } else {
+            None
+        };
+        if let Some(outcome) = early {
+            self.fill_result(conn, req_id, page, outcome);
+            return;
+        }
+        let wants_lock = lock_document && field != CredentialField::Username;
+        let starts_lock = wants_lock && p.credential == CredentialLock::Unlocked;
+        let ticket = self.ticket();
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        p.fill = Some(PendingFill {
+            ticket,
+            conn,
+            req_id,
+            document,
+            origin: expected_origin,
+            field,
+            target,
+            value: Some(value),
+            lock: wants_lock,
+        });
+        if starts_lock {
+            p.credential = CredentialLock::Provisional {
+                ticket,
+                document,
+                epoch,
+            };
+            self.seal(page);
+            self.backend.begin_credential_lock(page, document, ticket);
+        } else {
+            self.dispatch_fill(page);
+        }
+    }
+
+    /// Takes everything that could reach a newly locked document off it, and publishes the lock
+    /// before anything else is answered.
+    fn seal(&mut self, page: PageId) {
+        self.publish(page);
+        self.cancel_menus(page);
+        self.close_devtools(page);
+        let cancelled: Vec<Ticket> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.page == page)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in cancelled {
+            if let Some(pending) = self.pending.remove(&ticket) {
+                self.reject(
+                    pending.conn,
+                    Some(pending.request),
+                    Some(page),
+                    RejectReason::CredentialLocked,
+                );
+            }
+        }
+    }
+
+    /// Hands the page's accepted fill to the backend.
+    fn dispatch_fill(&mut self, page: PageId) {
+        let timeout = self.fill_timeout;
+        let Some(fill) = self.pages.get_mut(&page).and_then(|p| p.fill.as_mut()) else {
+            return;
+        };
+        let Some(value) = fill.value.take() else {
+            return;
+        };
+        let ticket = fill.ticket;
+        let spec = FillSpec {
+            page,
+            document: fill.document,
+            origin: &fill.origin,
+            field: fill.field,
+            target: &fill.target,
+            value: &value,
+            lock: fill.lock,
+        };
+        if let Some(report) = self.backend.fill_credential(ticket, spec, timeout) {
+            self.fill_completed(ticket, report);
+        }
+    }
+
+    fn credential_lock_ready(&mut self, page: PageId, ticket: Ticket, sealed: bool) {
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        let Some(fill) = p.fill.as_ref().filter(|fill| fill.ticket == ticket) else {
+            return;
+        };
+        let (conn, req_id, document) = (fill.conn, fill.req_id, fill.document);
+        let current = matches!(
+            p.credential,
+            CredentialLock::Provisional { ticket: t, document: d, epoch }
+                if t == ticket
+                    && d == document
+                    && p.document == Some(document)
+                    && p.controller.as_ref().is_some_and(|c| c.conn == conn && c.epoch == epoch)
+        );
+        if current && sealed {
+            self.dispatch_fill(page);
+            return;
+        }
+        // Nothing was sent: the document moved on, control moved, or the seal failed. The lock
+        // holds (a new document already cleared it).
+        p.fill = None;
+        if let CredentialLock::Provisional { document, .. } = p.credential {
+            p.credential = CredentialLock::Locked { document };
+            self.publish(page);
+        }
+        let outcome = if !current {
+            match self.pages.get(&page) {
+                Some(p) if p.document != Some(document) => FillCredentialOutcome::DocumentChanged,
+                _ => FillCredentialOutcome::Rejected {
+                    reason: RejectReason::StaleEpoch,
+                },
+            }
+        } else {
+            FillCredentialOutcome::InsertFailed
+        };
+        self.fill_result(conn, req_id, page, outcome);
+    }
+
+    fn fill_completed(&mut self, ticket: Ticket, report: FillReport) {
+        let Some((page, fill)) = self.pages.iter_mut().find_map(|(id, p)| {
+            p.fill
+                .as_ref()
+                .is_some_and(|fill| fill.ticket == ticket)
+                .then(|| p.fill.take().map(|fill| (*id, fill)))
+                .flatten()
+        }) else {
+            return;
+        };
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        if let CredentialLock::Provisional {
+            ticket: t,
+            document,
+            epoch,
+        } = p.credential
+            && t == ticket
+        {
+            let same = p.document == Some(document)
+                && p.controller.as_ref().is_some_and(|c| c.epoch == epoch);
+            if report.before_exposure() && same {
+                p.credential = CredentialLock::Unlocked;
+                self.backend.end_credential_lock(page);
+            } else {
+                p.credential = CredentialLock::Locked { document };
+            }
+            self.publish(page);
+        }
+        let locked = self.locked(page);
+        self.fill_result(fill.conn, fill.req_id, page, fill_outcome(report, locked));
     }
 
     /// Paints every visible page that someone watches and has a new frame into its ring.

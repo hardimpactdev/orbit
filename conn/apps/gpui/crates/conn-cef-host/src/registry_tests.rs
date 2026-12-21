@@ -1080,6 +1080,20 @@ impl PageBackend for Deferring {
         events.append(&mut self.extra);
         events
     }
+    fn begin_credential_lock(&mut self, page: PageId, document: DocumentId, ticket: Ticket) {
+        self.stub.begin_credential_lock(page, document, ticket);
+    }
+    fn end_credential_lock(&mut self, page: PageId) {
+        self.stub.end_credential_lock(page);
+    }
+    fn fill_credential(
+        &mut self,
+        ticket: Ticket,
+        spec: FillSpec<'_>,
+        timeout: Duration,
+    ) -> Option<FillReport> {
+        self.stub.fill_credential(ticket, spec, timeout)
+    }
 }
 
 fn deferring() -> Registry<Deferring> {
@@ -2262,4 +2276,849 @@ fn a_companion_cannot_set_a_navigation_origin() {
         rejections(&drain(&mut r), A),
         vec![RejectReason::InvalidArgument]
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Credential lock and atomic FillCredential
+// ---------------------------------------------------------------------------------------------
+
+const LOGIN: &str = "https://login.test/";
+const LOGIN_ORIGIN: &str = "https://login.test";
+
+/// Pumps until the backend has nothing more to say (seal, then the renderer's answer).
+fn settle(r: &mut Registry<StubBackend>) -> Vec<(ConnId, HostToClient)> {
+    let mut out = Vec::new();
+    for _ in 0..4 {
+        out.extend(drain(r));
+    }
+    out
+}
+
+fn fill_request(
+    page: PageId,
+    epoch: u64,
+    document: DocumentId,
+    field: CredentialField,
+    lock: bool,
+) -> ClientToHost {
+    ClientToHost::FillCredential(FillCredential {
+        req_id: RequestId(700),
+        page,
+        epoch: ControllerEpoch(epoch),
+        document,
+        expected_origin: LOGIN_ORIGIN.into(),
+        field,
+        target: CredentialTarget::Auto {
+            prefer_focused: true,
+        },
+        value: CredentialSecret::new("correct horse \u{1F40E}"),
+        lock_document: lock,
+    })
+}
+
+fn fill_results(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<FillCredentialOutcome> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::FillCredentialResult { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Index of the first message to `to` matching `pick`.
+fn position(
+    out: &[(ConnId, HostToClient)],
+    to: ConnId,
+    pick: impl Fn(&HostToClient) -> bool,
+) -> usize {
+    out.iter()
+        .position(|(c, m)| *c == to && pick(m))
+        .expect("message present")
+}
+
+fn locked_snapshot(m: &HostToClient, locked: bool) -> bool {
+    matches!(m, HostToClient::Snapshot(s) if s.credential_locked == locked)
+}
+
+fn cdp(page: PageId, epoch: u64, method: &str, params: Value) -> ClientToHost {
+    ClientToHost::Cdp(CdpRequest {
+        request: RequestId(800),
+        page,
+        epoch: ControllerEpoch(epoch),
+        method: method.into(),
+        params,
+    })
+}
+
+fn login_page(r: &mut Registry<StubBackend>) -> (PageId, DocumentId) {
+    let page = create(r, A, LOGIN);
+    drain(r);
+    let doc = document(r, page);
+    (page, doc)
+}
+
+fn lock_page(r: &mut Registry<StubBackend>, page: PageId, doc: DocumentId) {
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    let out = settle(r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Filled { locked: true }]
+    );
+}
+
+#[test]
+fn a_locking_fill_publishes_the_lock_before_its_result_and_writes_once() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    attach(&mut r, B, page, Role::Observer);
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    let first = r.take_outbound();
+    assert!(
+        first
+            .iter()
+            .any(|o| o.to == A && locked_snapshot(&o.message, true)),
+        "provisional lock published at once, before the seal"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|o| o.to == B && locked_snapshot(&o.message, true)),
+        "observers see it too"
+    );
+    assert!(r.credential_locked(page));
+    assert!(
+        r.backend().pending_fills().is_empty(),
+        "nothing goes to the renderer before the seal"
+    );
+    let out = settle(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Filled { locked: true }]
+    );
+    assert!(fill_results(&out, B).is_empty(), "only the sender hears it");
+    assert_eq!(r.backend().locks_begun(page), 1);
+    let state = r.backend_mut_for_tests().fills_for_tests(page);
+    assert_eq!(
+        state,
+        json!([{"document": doc.0, "field": "password", "target": "auto", "lock": true,
+                "value_len": "correct horse \u{1F40E}".len()}])
+    );
+    let debug = format!("{r:?} {:?}", r.backend());
+    assert!(!debug.contains("horse"), "{debug}");
+}
+
+#[test]
+fn a_locked_document_refuses_every_exposure_and_keeps_input_working() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    attach(&mut r, B, page, Role::Observer);
+    r.handle(
+        A,
+        ClientToHost::CdpSubscribe {
+            page,
+            epoch: ControllerEpoch(1),
+            domains: vec!["Page".into(), "Network".into(), "Runtime".into()],
+        },
+    );
+    drain(&mut r);
+    lock_page(&mut r, page, doc);
+
+    r.handle(
+        A,
+        ClientToHost::ExecuteJs(ExecuteJs {
+            request: RequestId(9),
+            page,
+            epoch: ControllerEpoch(1),
+            document: doc,
+            expected_origin: LOGIN_ORIGIN.into(),
+            world: ScriptWorld::Main,
+            source: "document.querySelector('input').value".into(),
+            timeout_ms: 1000,
+        }),
+    );
+    r.handle(
+        A,
+        ClientToHost::ExecuteJs(ExecuteJs {
+            request: RequestId(10),
+            page,
+            epoch: ControllerEpoch(1),
+            document: doc,
+            expected_origin: LOGIN_ORIGIN.into(),
+            world: ScriptWorld::Isolated {
+                name: "probe".into(),
+            },
+            source: "1".into(),
+            timeout_ms: 1000,
+        }),
+    );
+    for method in [
+        "Runtime.evaluate",
+        "Page.captureScreenshot",
+        "Network.enable",
+        "Debugger.enable",
+        "DOM.getDocument",
+        "Stub.state",
+        "ConnHost.state",
+    ] {
+        r.handle(A, cdp(page, 1, method, json!({})));
+    }
+    r.handle(
+        A,
+        ClientToHost::OpenDevTools {
+            page,
+            epoch: ControllerEpoch(1),
+            inspect_at: None,
+        },
+    );
+    r.handle(
+        A,
+        ClientToHost::OpenDevTools {
+            page,
+            epoch: ControllerEpoch(1),
+            inspect_at: Some((1.0, 2.0)),
+        },
+    );
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, A),
+        vec![RejectReason::CredentialLocked; 11],
+        "scripts in both worlds, CDP, hooks, DevTools and Inspect"
+    );
+    assert!(!r.snapshot(page).is_some_and(|s| s.devtools_open));
+
+    for method in ["Page.enable", "Page.stopLoading", "Page.getLayoutMetrics"] {
+        r.handle(A, cdp(page, 1, method, json!({})));
+    }
+    let out = drain(&mut r);
+    assert!(rejections(&out, A).is_empty(), "{out:?}");
+    assert_eq!(
+        out.iter()
+            .filter(|(_, m)| matches!(m, HostToClient::CdpResult { .. }))
+            .count(),
+        3
+    );
+
+    // Raw channels: console, dialog text, CDP events, menus.
+    let stub = r.backend_mut_for_tests();
+    stub.emit(BackendEvent::Console {
+        page,
+        level: ConsoleLevel::Error,
+        message: "pw=correct horse".into(),
+    });
+    stub.emit(BackendEvent::CdpEvent {
+        page,
+        method: "Network.requestWillBeSent".into(),
+        params: json!({"request": {"postData": "pw=correct horse"}}),
+    });
+    stub.emit(BackendEvent::CdpEvent {
+        page,
+        method: "Runtime.consoleAPICalled".into(),
+        params: json!({}),
+    });
+    stub.emit(BackendEvent::CdpEvent {
+        page,
+        method: "Page.frameNavigated".into(),
+        params: json!({}),
+    });
+    stub.emit(BackendEvent::CdpEvent {
+        page,
+        method: "Page.loadEventFired".into(),
+        params: json!({}),
+    });
+    stub.open_dialog(
+        page,
+        DialogKind::Prompt {
+            message: "pw=correct horse".into(),
+            default_text: "correct horse".into(),
+        },
+    );
+    stub.open_menu(page, 3.0, 4.0);
+    let out = drain(&mut r);
+    let shown = format!("{out:?}");
+    assert!(!shown.contains("horse"), "{shown}");
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::Console { .. }))
+    );
+    let events: Vec<&str> = out
+        .iter()
+        .filter_map(|(_, m)| match m {
+            HostToClient::CdpEvent { method, .. } => Some(method.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events, ["Page.loadEventFired"]);
+    assert!(out.iter().any(|(c, m)| *c == A
+        && matches!(m, HostToClient::Dialog(d) if d.kind == DialogKind::Prompt {
+            message: String::new(),
+            default_text: String::new(),
+        })));
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::ContextMenu(_))),
+        "no menu: no Inspect, copy or cut"
+    );
+    assert!(
+        r.backend()
+            .answers()
+            .iter()
+            .any(|a| matches!(a, StubAnswer::Menu { command: None, .. })),
+        "the menu was cancelled engine-side"
+    );
+
+    r.handle(
+        A,
+        ClientToHost::Input(conn_web_proto::InputEnvelope {
+            page,
+            epoch: ControllerEpoch(1),
+            seq: conn_web_proto::InputSeq(1),
+            event: InputEvent::Focus { focused: true },
+        }),
+    );
+    let out = drain(&mut r);
+    assert!(
+        out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::InputAck { .. }))
+    );
+
+    // A follow-up fill of the same document needs no new seal.
+    r.handle(A, fill_request(page, 1, doc, CredentialField::Otp, true));
+    let out = settle(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Filled { locked: true }]
+    );
+    assert_eq!(r.backend().locks_begun(page), 1);
+}
+
+#[test]
+fn a_locked_page_navigates_only_to_exact_web_urls() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    lock_page(&mut r, page, doc);
+    for url in [
+        "javascript:alert(document.cookie)",
+        "JAVASCRIPT:1",
+        " javascript:1",
+        "java\tscript:1",
+        "data:text/html,<script>1</script>",
+        "blob:https://login.test/x",
+        "file:///etc/passwd",
+        "devtools://devtools/bundled/devtools_app.html",
+        "about:blank",
+        "https://user:pw@login.test/",
+        "https://LOGIN.test/",
+        "https://login.test",
+        "https:\\\\login.test/",
+        "https://login.test/a b",
+        "not a url",
+        "",
+    ] {
+        r.handle(A, navigate(page, 1, url));
+        assert_eq!(
+            rejections(&drain(&mut r), A),
+            vec![RejectReason::CredentialLocked],
+            "Navigate {url:?}"
+        );
+    }
+    for params in [
+        json!({"url": "javascript:1"}),
+        json!({"url": "data:text/html,x"}),
+        json!({"url": "https://next.test/", "frameId": "F"}),
+        json!({"url": 7}),
+        json!({}),
+        json!("https://next.test/"),
+    ] {
+        r.handle(A, cdp(page, 1, "Page.navigate", params.clone()));
+        assert_eq!(
+            rejections(&drain(&mut r), A),
+            vec![RejectReason::CredentialLocked],
+            "Page.navigate {params}"
+        );
+    }
+    assert!(r.credential_locked(page), "nothing navigated");
+    r.handle(
+        A,
+        cdp(
+            page,
+            1,
+            "Page.navigate",
+            json!({"url": "https://next.test/home", "transitionType": "typed"}),
+        ),
+    );
+    let out = drain(&mut r);
+    assert!(rejections(&out, A).is_empty(), "{out:?}");
+    assert_eq!(
+        locked_navigation_url("https://next.test/home").as_deref(),
+        Some("https://next.test/home")
+    );
+}
+
+#[test]
+fn a_new_top_level_document_ends_the_lock_and_nothing_else_does() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    lock_page(&mut r, page, doc);
+    // SPA route changes, titles, load failures and Chromium's error page keep it.
+    let stub = r.backend_mut_for_tests();
+    stub.emit(BackendEvent::TitleChanged {
+        page,
+        title: "/#/two".into(),
+    });
+    stub.emit(BackendEvent::Load(LoadEvent::Error {
+        page,
+        url: "https://login.test/submit".into(),
+        code: -105,
+        text: "ERR_NAME_NOT_RESOLVED".into(),
+        main_frame: true,
+    }));
+    drain(&mut r);
+    assert!(r.credential_locked(page));
+    r.backend_mut_for_tests()
+        .navigate(page, "chrome-error://chromewebdata/")
+        .expect("error page");
+    drain(&mut r);
+    assert_ne!(document(&r, page), doc, "the error page is a new document");
+    assert!(r.credential_locked(page), "an error page keeps the lock");
+
+    r.handle(A, navigate(page, 1, "https://login.test/welcome"));
+    let out = drain(&mut r);
+    let commit = position(&out, A, |m| matches!(m, HostToClient::DocumentCommitted(_)));
+    let unlocked = position(&out, A, |m| locked_snapshot(m, false));
+    assert!(commit < unlocked);
+    assert!(!r.credential_locked(page));
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["gated"],
+        json!(false),
+        "the backend's event gate opened"
+    );
+}
+
+#[test]
+fn only_a_failure_before_exposure_releases_a_provisional_lock() {
+    for (answer, released) in [
+        (FillReport::FieldNotFound, true),
+        (FillReport::IncompatibleField, true),
+        (FillReport::OriginMismatch, true),
+        (FillReport::DocumentChanged, true),
+        (FillReport::InsertFailed, false),
+        (FillReport::Filled, false),
+    ] {
+        let mut r = registry();
+        let (page, doc) = login_page(&mut r);
+        r.backend_mut_for_tests().fill_answer = Some(answer);
+        r.handle(
+            A,
+            fill_request(page, 1, doc, CredentialField::Password, true),
+        );
+        let out = settle(&mut r);
+        let result = position(&out, A, |m| {
+            matches!(m, HostToClient::FillCredentialResult { .. })
+        });
+        assert_eq!(r.credential_locked(page), !released, "{answer:?}");
+        if released {
+            let unlocked = position(&out, A, |m| locked_snapshot(m, false));
+            assert!(unlocked < result, "{answer:?}: snapshot before the result");
+            assert_eq!(stub_state(&mut r, A, page, 1)["gated"], json!(false));
+        }
+        let expected = fill_outcome(answer, !released);
+        assert_eq!(fill_results(&out, A), vec![expected], "{answer:?}");
+    }
+}
+
+#[test]
+fn a_timed_out_or_unsealed_fill_stays_locked() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.set_fill_timeout(Duration::from_millis(1));
+    r.backend_mut_for_tests().hold_fills = true;
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    drain(&mut r);
+    std::thread::sleep(Duration::from_millis(5));
+    let out = settle(&mut r);
+    assert_eq!(fill_results(&out, A), vec![FillCredentialOutcome::TimedOut]);
+    assert!(r.credential_locked(page), "a dropped answer keeps the lock");
+
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.backend_mut_for_tests().fail_locks = true;
+    r.handle(A, fill_request(page, 1, doc, CredentialField::Otp, true));
+    let out = settle(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::InsertFailed]
+    );
+    assert!(
+        r.credential_locked(page),
+        "a failed seal locks without writing"
+    );
+    assert!(
+        r.backend_mut_for_tests()
+            .fills_for_tests(page)
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "nothing reached the renderer"
+    );
+}
+
+#[test]
+fn concurrent_fills_are_busy_and_never_queued() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.backend_mut_for_tests().hold_locks = true;
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Username, false),
+    );
+    let out = drain(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Busy, FillCredentialOutcome::Busy]
+    );
+    r.backend_mut_for_tests().hold_locks = false;
+    let out = settle(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Filled { locked: true }]
+    );
+    assert_eq!(
+        r.backend_mut_for_tests()
+            .fills_for_tests(page)
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "the busy fills never ran"
+    );
+}
+
+#[test]
+fn a_takeover_makes_the_lock_sticky_and_late_answers_touch_nothing() {
+    // Before the seal finished: the fill is never sent.
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.backend_mut_for_tests().hold_locks = true;
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    drain(&mut r);
+    attach(&mut r, B, page, Role::Controller);
+    r.backend_mut_for_tests().hold_locks = false;
+    let out = settle(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Rejected {
+            reason: RejectReason::StaleEpoch
+        }]
+    );
+    assert!(r.credential_locked(page));
+    assert!(
+        r.backend_mut_for_tests()
+            .fills_for_tests(page)
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    r.handle(B, cdp(page, 2, "Runtime.evaluate", json!({})));
+    assert_eq!(
+        rejections(&drain(&mut r), B),
+        vec![RejectReason::CredentialLocked],
+        "the new controller inherits the lock"
+    );
+
+    // After it was sent: a pre-exposure answer arriving late cannot release it.
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.backend_mut_for_tests().hold_fills = true;
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    settle(&mut r);
+    let tickets = r.backend().pending_fills();
+    assert_eq!(tickets.len(), 1);
+    r.handle(A, ClientToHost::Detach { page });
+    drain(&mut r);
+    r.backend_mut_for_tests().emit(BackendEvent::FillCompleted {
+        ticket: tickets[0],
+        report: FillReport::FieldNotFound,
+    });
+    let out = drain(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::FieldNotFound]
+    );
+    assert!(r.credential_locked(page), "a disconnect made it sticky");
+
+    // An answer for a replaced document never reaches the new one.
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.backend_mut_for_tests().hold_fills = true;
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    settle(&mut r);
+    let ticket = r.backend().pending_fills()[0];
+    r.handle(A, navigate(page, 1, "https://login.test/next"));
+    drain(&mut r);
+    assert!(!r.credential_locked(page), "the new document is not locked");
+    r.backend_mut_for_tests().emit(BackendEvent::FillCompleted {
+        ticket,
+        report: FillReport::Filled,
+    });
+    let out = drain(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Filled { locked: false }]
+    );
+    assert!(
+        !r.credential_locked(page),
+        "a late answer locks nothing new"
+    );
+    r.backend_mut_for_tests().emit(BackendEvent::FillCompleted {
+        ticket,
+        report: FillReport::Filled,
+    });
+    assert!(fill_results(&drain(&mut r), A).is_empty(), "answered once");
+}
+
+#[test]
+fn a_username_or_unlocking_fill_never_locks() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Username, true),
+    );
+    let out = settle(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Filled { locked: false }]
+    );
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, false),
+    );
+    let out = settle(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Filled { locked: false }]
+    );
+    assert!(!r.credential_locked(page));
+    assert_eq!(r.backend().locks_begun(page), 0);
+    let fills = r.backend_mut_for_tests().fills_for_tests(page);
+    assert_eq!(fills[0]["lock"], json!(false));
+    assert_eq!(fills[1]["lock"], json!(false));
+}
+
+#[test]
+fn fills_are_checked_before_anything_happens() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    attach(&mut r, B, page, Role::Observer);
+    let with = |edit: &dyn Fn(&mut FillCredential)| {
+        let ClientToHost::FillCredential(mut fill) =
+            fill_request(page, 1, doc, CredentialField::Password, true)
+        else {
+            unreachable!()
+        };
+        edit(&mut fill);
+        ClientToHost::FillCredential(fill)
+    };
+    let invalid = FillCredentialOutcome::Rejected {
+        reason: RejectReason::InvalidArgument,
+    };
+    let cases: Vec<(ClientToHost, FillCredentialOutcome)> = vec![
+        (
+            with(&|f| f.value = CredentialSecret::new("x".repeat(4097))),
+            invalid,
+        ),
+        (with(&|f| f.value = CredentialSecret::new("a\0b")), invalid),
+        (with(&|f| f.value = CredentialSecret::new("")), invalid),
+        (
+            with(&|f| f.target = CredentialTarget::Selector("i".repeat(1025))),
+            invalid,
+        ),
+        (
+            with(&|f| f.target = CredentialTarget::Selector(String::new())),
+            invalid,
+        ),
+        (
+            with(&|f| f.document = DocumentId(9999)),
+            FillCredentialOutcome::DocumentChanged,
+        ),
+        (
+            with(&|f| f.expected_origin = "https://evil.test".into()),
+            FillCredentialOutcome::OriginMismatch,
+        ),
+        (
+            with(&|f| f.expected_origin = "https://login.test/".into()),
+            FillCredentialOutcome::OriginMismatch,
+        ),
+        (
+            with(&|f| f.expected_origin = "null".into()),
+            FillCredentialOutcome::OriginMismatch,
+        ),
+    ];
+    for (request, want) in cases {
+        r.handle(A, request);
+        assert_eq!(fill_results(&drain(&mut r), A), vec![want]);
+    }
+    r.handle(
+        B,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    r.handle(
+        A,
+        fill_request(page, 0, doc, CredentialField::Password, true),
+    );
+    let out = drain(&mut r);
+    assert_eq!(rejections(&out, B), vec![RejectReason::WrongConnection]);
+    assert_eq!(rejections(&out, A), vec![RejectReason::StaleEpoch]);
+    assert!(!r.credential_locked(page), "nothing locked");
+    assert_eq!(r.backend().locks_begun(page), 0);
+
+    // A file: document is never filled.
+    let file = create(&mut r, A, "file:///tmp/login.html");
+    drain(&mut r);
+    let file_doc = document(&r, file);
+    let ClientToHost::FillCredential(mut fill) =
+        fill_request(file, 1, file_doc, CredentialField::Password, true)
+    else {
+        unreachable!()
+    };
+    fill.expected_origin = "null".into();
+    r.handle(A, ClientToHost::FillCredential(fill));
+    assert_eq!(
+        fill_results(&drain(&mut r), A),
+        vec![FillCredentialOutcome::OriginMismatch]
+    );
+}
+
+#[test]
+fn automation_cdp_never_reaches_another_target() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    drain(&mut r);
+    for (method, params) in [
+        (
+            "Target.attachToTarget",
+            json!({"targetId": "OTHER", "flatten": true}),
+        ),
+        ("Target.getTargets", json!({})),
+        ("Target.setAutoAttach", json!({"autoAttach": true})),
+        ("Target.sendMessageToTarget", json!({"message": "{}"})),
+        ("Browser.getVersion", json!({})),
+        ("Storage.getCookies", json!({"browserContextId": "X"})),
+        (
+            "Runtime.evaluate",
+            json!({"expression": "1", "sessionId": "S"}),
+        ),
+    ] {
+        r.handle(A, cdp(page, 1, method, params));
+    }
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::InvalidArgument; 7]
+    );
+}
+
+#[test]
+fn closing_a_page_answers_its_fill() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.backend_mut_for_tests().hold_fills = true;
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    settle(&mut r);
+    r.handle(
+        A,
+        ClientToHost::ClosePage {
+            page,
+            epoch: ControllerEpoch(1),
+        },
+    );
+    assert_eq!(
+        fill_results(&drain(&mut r), A),
+        vec![FillCredentialOutcome::DocumentChanged]
+    );
+}
+
+#[test]
+fn a_lock_refuses_every_script_and_cdp_request_still_pending() {
+    let mut r = deferring();
+    let (page, doc) = deferred_page(&mut r);
+    run_js(&mut r, page, doc, 31);
+    r.handle(
+        A,
+        cdp(page, 1, "Runtime.evaluate", json!({"expression": "1"})),
+    );
+    pump(&mut r);
+    let (js, cdp_ticket) = (r.backend().js[0], r.backend().cdp[0]);
+    let ClientToHost::FillCredential(mut fill) =
+        fill_request(page, 1, doc, CredentialField::Password, true)
+    else {
+        unreachable!()
+    };
+    fill.expected_origin = "https://a.test".into();
+    r.handle(A, ClientToHost::FillCredential(fill));
+    let out = pump(&mut r);
+    let refused: Vec<(Option<RequestId>, RejectReason)> = out
+        .iter()
+        .filter_map(|(_, m)| match m {
+            HostToClient::Rejected {
+                request, reason, ..
+            } => Some((*request, *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        vec![
+            (Some(RequestId(31)), RejectReason::CredentialLocked),
+            (Some(RequestId(800)), RejectReason::CredentialLocked),
+        ]
+    );
+    let locked = position(&out, A, |m| locked_snapshot(m, true));
+    let first_refusal = position(&out, A, |m| matches!(m, HostToClient::Rejected { .. }));
+    assert!(locked < first_refusal, "the lock is published first");
+    // Their late answers reach no one.
+    r.backend_mut_for_tests()
+        .extra
+        .push(BackendEvent::JsCompleted {
+            ticket: js,
+            outcome: JsOutcome::Value {
+                json: "\"leak\"".into(),
+            },
+        });
+    r.backend_mut_for_tests()
+        .extra
+        .push(BackendEvent::CdpCompleted {
+            ticket: cdp_ticket,
+            outcome: conn_web_proto::CdpOutcome::Ok {
+                result: json!({"leak": true}),
+            },
+        });
+    let out = pump(&mut r);
+    assert!(!format!("{out:?}").contains("leak"), "{out:?}");
 }

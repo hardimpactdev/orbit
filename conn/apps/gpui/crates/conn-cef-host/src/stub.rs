@@ -25,10 +25,17 @@
 //! A DevTools companion ([`PageBackend::open_devtools`]) is a stub page on the frontend URL that
 //! remembers its parent; `Stub.state` of the parent lists every point inspected (`inspected`).
 //!
+//! Credential locks seal at the next poll ([`StubBackend::lock_seals`]) unless held
+//! ([`StubBackend::hold_locks`]); fills answer [`StubBackend::fill_answer`] at the next poll
+//! unless held ([`StubBackend::hold_fills`]), in which case they time out. The stub never keeps a
+//! credential: `Stub.state` lists each fill's field, target kind, lock flag and value length.
+//!
 //! `Emulation.set*` methods record an override that `Emulation.clear*` or
 //! [`PageBackend::reset_emulation`] removes.
 
-use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
+use crate::backend::{
+    ArmedScript, BackendError, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
+};
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, Cursor, DialogId, DialogKind,
     DocumentId, HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadEvent, LoadingState,
@@ -36,6 +43,7 @@ use conn_web_proto::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 /// The stub menu's Reload command.
 pub const STUB_RELOAD_COMMAND: i32 = 103;
@@ -67,6 +75,12 @@ struct StubPage {
     devtools_of: Option<PageId>,
     /// Points inspected in this page's DevTools.
     inspected: Vec<(f32, f32)>,
+    /// Credential locks begun on the page.
+    locks_begun: u64,
+    /// Whether the page's CDP event gate is closed.
+    gated: bool,
+    /// Every fill: field, selector or auto, lock flag and value length (never the value).
+    fills: Vec<Value>,
 }
 
 /// One answer the registry gave the backend.
@@ -116,6 +130,18 @@ pub struct StubBackend {
     frontend_emulation: BTreeSet<PageId>,
     /// Pages whose first document commits at the next poll, after the registry armed it.
     initial: Vec<PageId>,
+    /// Credential locks to report at the next poll.
+    pending_locks: Vec<(PageId, Ticket)>,
+    /// Fills waiting for their answer, with their deadline.
+    pending_fills: Vec<(Ticket, Instant)>,
+    /// Report a failed seal instead of a sealed page.
+    pub fail_locks: bool,
+    /// Never report a lock as sealed or failed.
+    pub hold_locks: bool,
+    /// Never answer a fill: it times out.
+    pub hold_fills: bool,
+    /// What a fill reports; `None` reports [`FillReport::Filled`].
+    pub fill_answer: Option<FillReport>,
 }
 
 fn origin_of(url: &str) -> String {
@@ -251,6 +277,29 @@ impl StubBackend {
         menu
     }
 
+    /// Tickets of fills still waiting for their answer.
+    #[must_use]
+    pub fn pending_fills(&self) -> Vec<Ticket> {
+        self.pending_fills
+            .iter()
+            .map(|(ticket, _)| *ticket)
+            .collect()
+    }
+
+    /// What the stub recorded of `page`'s fills (never a value).
+    #[must_use]
+    pub fn fills_for_tests(&self, page: PageId) -> Value {
+        self.pages
+            .get(&page)
+            .map_or(Value::Null, |p| Value::Array(p.fills.clone()))
+    }
+
+    /// Credential locks begun on `page`.
+    #[must_use]
+    pub fn locks_begun(&self, page: PageId) -> u64 {
+        self.pages.get(&page).map_or(0, |p| p.locks_begun)
+    }
+
     /// Dismisses an open dialog engine-side (as CEF's dialog reset does), unanswered.
     pub fn dismiss_dialog(&mut self, page: PageId, dialog: DialogId) {
         self.events
@@ -307,6 +356,9 @@ impl StubBackend {
             "answered_pickers": p.answered_pickers,
             "devtools_of": p.devtools_of.map(|parent| parent.0),
             "inspected": p.inspected.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>(),
+            "locks_begun": p.locks_begun,
+            "gated": p.gated,
+            "fills": p.fills,
             "frontend_emulation": self.frontend_emulation.contains(&page),
             "answers": self.answers_json(),
         })
@@ -709,6 +761,72 @@ impl PageBackend for StubBackend {
         for page in std::mem::take(&mut self.initial) {
             self.commit(page);
         }
+        if !self.hold_locks {
+            for (page, ticket) in std::mem::take(&mut self.pending_locks) {
+                self.events.push(BackendEvent::CredentialLockReady {
+                    page,
+                    ticket,
+                    sealed: !self.fail_locks,
+                });
+            }
+        }
+        let now = Instant::now();
+        let answer = self.fill_answer.unwrap_or(FillReport::Filled);
+        let hold = self.hold_fills;
+        let mut kept = Vec::new();
+        for (ticket, deadline) in std::mem::take(&mut self.pending_fills) {
+            let report = if !hold {
+                Some(answer)
+            } else if deadline <= now {
+                Some(FillReport::TimedOut)
+            } else {
+                None
+            };
+            match report {
+                Some(report) => self
+                    .events
+                    .push(BackendEvent::FillCompleted { ticket, report }),
+                None => kept.push((ticket, deadline)),
+            }
+        }
+        self.pending_fills = kept;
         std::mem::take(&mut self.events)
+    }
+
+    fn begin_credential_lock(&mut self, page: PageId, _document: DocumentId, ticket: Ticket) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.locks_begun += 1;
+            p.gated = true;
+        }
+        self.pending_locks.push((page, ticket));
+    }
+
+    fn end_credential_lock(&mut self, page: PageId) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.gated = false;
+        }
+    }
+
+    fn fill_credential(
+        &mut self,
+        ticket: Ticket,
+        spec: FillSpec<'_>,
+        timeout: Duration,
+    ) -> Option<FillReport> {
+        let Some(p) = self.pages.get_mut(&spec.page) else {
+            return Some(FillReport::DocumentChanged);
+        };
+        p.fills.push(json!({
+            "document": spec.document.0,
+            "field": spec.field,
+            "target": match spec.target {
+                conn_web_proto::CredentialTarget::Selector(_) => "selector",
+                conn_web_proto::CredentialTarget::Auto { .. } => "auto",
+            },
+            "lock": spec.lock,
+            "value_len": spec.value.expose().len(),
+        }));
+        self.pending_fills.push((ticket, Instant::now() + timeout));
+        None
     }
 }
