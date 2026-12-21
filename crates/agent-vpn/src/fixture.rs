@@ -6,12 +6,14 @@
 use std::{
     collections::BTreeMap,
     fs, io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
+
+use orbit_proto::lan_route::EndpointRoute;
 
 use super::host::Host;
 use super::kernel::{DeviceConfig, DeviceState, IpNet, KernelWg, Key, Link, PeerState, Route};
@@ -76,6 +78,7 @@ struct State {
     log: Vec<String>,
     failures: Vec<String>,
     cascade_delete_secondaries: bool,
+    endpoint_routes: BTreeMap<IpAddr, Option<EndpointRoute>>,
 }
 
 /// An in-memory kernel.
@@ -106,6 +109,16 @@ impl FakeKernel {
     /// also drops any later IPv4 addresses in that same subnet on the link.
     pub fn cascade_delete_secondaries(&self, enabled: bool) {
         self.state().cascade_delete_secondaries = enabled;
+    }
+
+    /// Sets the OS route lookup (`RTM_GETROUTE`) result for `dst`. `None` simulates no route.
+    pub fn set_endpoint_route(&self, dst: IpAddr, route: Option<EndpointRoute>) {
+        self.state().endpoint_routes.insert(dst, route);
+    }
+
+    /// Simulates withdrawing the OS route to `dst` (`ENETUNREACH` / no route).
+    pub fn withdraw_endpoint_route(&self, dst: IpAddr) {
+        self.set_endpoint_route(dst, None);
     }
 
     /// Marks an existing link administratively down (`IFF_UP` cleared).
@@ -456,6 +469,17 @@ impl KernelWg for FakeKernel {
             .routes
             .retain(|r| r.destination != route.destination);
         Ok(())
+    }
+
+    fn endpoint_route(&self, dst: IpAddr) -> io::Result<Option<EndpointRoute>> {
+        self.read_check("endpoint_route")?;
+        if let Some(route) = self.state().endpoint_routes.get(&dst) {
+            return Ok(route.clone());
+        }
+        Ok(Some(EndpointRoute {
+            out_interface: 1,
+            source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 6, 1))),
+        }))
     }
 
     fn device(&self, name: &str) -> io::Result<Option<DeviceState>> {

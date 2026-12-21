@@ -175,6 +175,8 @@ async fn the_implementer_prompt_carries_the_context_and_one_receipt_reminder(_ap
         "{prompt}"
     );
     assert!(prompt.contains("task_check is null"), "{prompt}");
+    assert!(prompt.contains("run them yourself"), "{prompt}");
+    assert!(!prompt.contains("Do not run the full"), "{prompt}");
 
     check::set_command(1, &json!("cargo test")).await.unwrap();
     let interactive = queue(
@@ -191,7 +193,34 @@ async fn the_implementer_prompt_carries_the_context_and_one_receipt_reminder(_ap
     assert_eq!(prompt.matches("Write your receipt").count(), 1, "{prompt}");
     // The handoff ID and the receipt command are added as the turn is dispatched, under its request ID.
     assert!(!prompt.contains("orbit-receipt"), "{prompt}");
-    assert!(prompt.contains("task_check `cargo test`"), "{prompt}");
+    for expected in [
+        "task_check `cargo test`",
+        "Run targeted checks for your changes and deliverables",
+        "Do not run the full Project task_check yourself",
+        "once on your delivered commit at handoff as the authoritative check",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+}
+
+#[test]
+fn multiline_checks_give_local_verification_instructions_only_to_implementers() {
+    let mut facts = Facts {
+        task_check: Some("cargo fmt --check\ncargo test".into()),
+        ..Facts::default()
+    };
+    let prompt = context::render(&facts);
+    for expected in [
+        "    cargo fmt --check\n    cargo test\n",
+        "Do not run the full Project task_check",
+        "reproduce and verify the failing steps locally",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+
+    facts.candidate = Some(commit(CANDIDATE));
+    let review = context::render(&facts);
+    assert!(!review.contains("Do not run the full"), "{review}");
 }
 
 #[laravel::test(app = app)]

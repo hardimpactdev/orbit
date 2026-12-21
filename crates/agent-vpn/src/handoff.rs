@@ -37,12 +37,12 @@ pub fn snapshot(host: &Host) -> Result<WireGuardConfig, String> {
     })
 }
 
-/// Whether a side's file is a hub's: it has a listener.
+/// Whether a side's file is a hub's: it has a listener and only inbound peers (no hub endpoint).
 pub fn is_hub(side: &WireGuardConfig) -> bool {
     side.config
         .as_deref()
         .and_then(|text| config::parse(text).ok())
-        .is_some_and(|stored| stored.listen_port.is_some())
+        .is_some_and(|stored| stored.is_hub())
 }
 
 /// Whether a relocation fenced this node's hub.
@@ -80,7 +80,7 @@ pub fn render_peer_switch(
         .iter()
         .find_map(v4)
         .ok_or_else(|| invalid("the interface file has no IPv4 address"))?;
-    let allowed_ips = if stored.listen_port.is_some() {
+    let allowed_ips = if stored.is_hub() {
         // A hub's address carries the VPN subnet.
         peer::network(address)
     } else {
@@ -179,7 +179,7 @@ pub fn apply_switch(host: &Host, side: &WireGuardConfig) -> Result<Value, String
 fn apply_file(host: &Host, text: &str, forwarding: bool) -> Result<Value, String> {
     let stored =
         config::parse(text).map_err(|error| format!("wireguard.config_invalid: {error}"))?;
-    if stored.listen_port.is_some() && is_fenced(host) {
+    if stored.is_hub() && is_fenced(host) {
         return Err(FENCED.into());
     }
     if forwarding {
@@ -213,7 +213,7 @@ fn apply_file(host: &Host, text: &str, forwarding: bool) -> Result<Value, String
     unit::ensure(host).map_err(|error| format!("wireguard.switch_unit_failed: {error}"))?;
     Ok(json!({
         "interface": host.interface,
-        "hub": stored.listen_port.is_some(),
+        "hub": stored.is_hub(),
         "listen_port": stored.listen_port,
         "created": applied.created,
         "address_changed": applied.addresses_changed(),
@@ -357,8 +357,8 @@ pub fn handshakes(host: &Host) -> Result<Value, String> {
             json!({
                 "public_key": peer.public_key,
                 "last_handshake": peer.last_handshake.map(|at| at.as_secs()),
-                "rx_bytes": peer.rx_bytes,
-                "tx_bytes": peer.tx_bytes,
+                "rx_bytes": peer.rx_bytes.unwrap_or(0),
+                "tx_bytes": peer.tx_bytes.unwrap_or(0),
             })
         })
         .collect();

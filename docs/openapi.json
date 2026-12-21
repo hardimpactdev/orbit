@@ -30955,9 +30955,28 @@
               "null"
             ],
             "description": "Bytes sent to the peer since the peer was configured."
+          },
+          "path": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WireGuardPeerPath"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Chosen path for a Cluster LAN peer (`lan` when direct LAN is active, `hub` when traffic uses the hub); omitted for non-LAN peers."
           }
         },
         "description": "One WireGuard peer and how its handshake reads."
+      },
+      "WireGuardPeerPath": {
+        "type": "string",
+        "enum": [
+          "lan",
+          "hub"
+        ],
+        "description": "The active transport path chosen for a Cluster LAN WireGuard peer."
       },
       "BrokerHealth": {
         "type": "object",
