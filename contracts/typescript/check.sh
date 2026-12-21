@@ -3,7 +3,7 @@
 #
 #   contracts/typescript/check.sh      # needs node 24 and `bun install --frozen-lockfile` here once
 #
-# 1. The export on disk is the export of docs/openapi.json (sha256 and bytes), and it exposes
+# 1. The export on disk is the export of docs/openapi.json (bytes), and it exposes
 #    exactly operation-show: the document's other operations that publish
 #    `"x-orbit-http-only": false` (instance-wake, a write, and conn-me) stay out through the
 #    allowlist, not through that flag.
@@ -13,7 +13,9 @@
 #    contracts/conn-session.json Operation answers decode; denied and unknown operations never
 #    send; incompatible answers are refused without echoing them.
 # 4. Negative, in temp copies (never in the checkout):
-#    a. any change to the document fails --check on the digest;
+#    a. nothing pins the whole document: an unrelated edit (a new path, another operation's
+#       summary) passes --check, and an edit to operation-show (its summary, or its answer's
+#       schema) fails it;
 #    b. retyping Operation.created_at to an integer, re-exported, fails tsc exactly on the two
 #       document examples in tests/types.ts (the shared conn.session_hold answers);
 #    c. an access_token in the Operation schema makes operation-show ineligible: the export refuses;
@@ -67,12 +69,28 @@ open(path, 'w').write(json.dumps(doc, indent=2, ensure_ascii=True) + '\n')
 }
 exporter() { node "$work/$1/export.mjs" --document "$work/$1/openapi.json" --out "$work/$1/gateway-bridge.export.ts" "$@"; }
 
-say "4a. a changed document fails the digest check"
-copy a
-edit a 'doc["info"]["version"] = "0.1.1"'
-if exporter a --check >"$work/a.log" 2>&1; then fail "a changed document passed --check"; fi
-grep -q "is not the export of the document" "$work/a.log" || { cat "$work/a.log"; fail "4a failed for another reason"; }
-echo "   refused: $(grep -o 'pinned [0-9a-f]*, document [0-9a-f]*' "$work/a.log")"
+say "4a. an unrelated edit passes --check; an edit to operation-show fails it"
+# The checked-in export is the baseline: each case edits a fresh copy of the document only.
+for case in 'a new path:doc["paths"]["/api/v1/unrelated-probe"] = {"get": {"operationId": "unrelated-probe", "responses": {"204": {"description": "No content."}}}}' \
+            'another operation:doc["paths"]["/api/v1/instances/{instance}/wake"]["post"]["summary"] = "An unrelated summary."'; do
+  copy a
+  edit a "${case#*:}"
+  cmp -s "$doc" "$work/a/openapi.json" && fail "4a (${case%%:*}) left the document unchanged"
+  exporter a --check >"$work/a.log" 2>&1 || { cat "$work/a.log"; fail "4a: an unrelated edit (${case%%:*}) failed --check"; }
+  echo "   passed (${case%%:*}): $(cat "$work/a.log")"
+  rm -rf "$work/a"
+done
+show='doc["paths"]["/api/v1/operations/{id}"]["get"]'
+for case in 'summary:'"$show"'["summary"] = "A changed summary."' \
+            'answer schema:doc["components"]["schemas"]["Operation"]["properties"]["created_at"] = {"type": "integer"}'; do
+  copy a
+  edit a "${case#*:}"
+  if exporter a --check >"$work/a.log" 2>&1; then fail "4a: an edit to operation-show (${case%%:*}) passed --check"; fi
+  grep -q "is not the export of .*: an exported operation or a component it references changed" "$work/a.log" ||
+    { cat "$work/a.log"; fail "4a (${case%%:*}) failed for another reason"; }
+  echo "   refused (${case%%:*}): $(cat "$work/a.log")"
+  rm -rf "$work/a"
+done
 
 say "4b. a retyped field fails type checking on the document's examples"
 copy b

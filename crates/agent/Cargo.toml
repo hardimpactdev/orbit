@@ -78,11 +78,11 @@ orbit-agent-tools = { path = "../agent-tools" }
 [dev-dependencies]
 axum.workspace = true
 regex.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
-tokio = { workspace = true, features = ["test-util"] }
 tokio-websockets = { version = "0.13.3", features = ["server"] }
 orbit-agent-vpn = { path = "../agent-vpn", features = ["test-util"] }
 orbit-caddy = { path = "../caddy", features = ["test-util"] }

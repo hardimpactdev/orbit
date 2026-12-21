@@ -4999,6 +4999,9 @@
         "description": "Lists the annotations one owner thread holds, by Project and number, with an opaque `meta.cursor`. Sent back as `cursor` with the same owner and filters, it answers only what changed in the thread's view since that read (`meta.mode` `changes`): each annotation created, changed, claimed, released, completed, given a screenshot or reassigned to the thread, as it is now, in `data`, and the ID of each that left the view, removed, reassigned to another thread, deleted with its Project or out of the status filter, in `meta.removed`. The cursor follows a change sequence the Hub advances in each change's own transaction and keeps for 7 days. A cursor that is malformed, written for another owner, filter or Hub, ahead of the sequence, older than the retained changes, read before the caller's reach to one of the thread's Projects changed, or behind a change that left a Project the thread no longer holds and the caller no longer reaches, is never answered with changes: the whole list comes back with `meta.full_refresh_required` `true`, and the client replaces what it holds. The cursor is separate from the realtime replay sequence. Needs the owner environment's direct access edge. Only the named thread's rows are read: another thread's annotations are never counted or named. A row in a Project the caller no longer reaches is left out, and no change in it is answered; naming such a Project in `project_id` is refused. `attempt_id` is shown only while its Tasks conversation row exists and Tasks is enabled. HTTP only, never an MCP tool.",
         "parameters": [
           {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
+          {
             "name": "environment_id",
             "in": "query",
             "required": true,
@@ -5112,7 +5115,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5142,13 +5145,16 @@
         "tags": [
           "Annotations"
         ],
-        "description": "Accepts one capture for an owner thread and numbers it in its destination Project. The destination is never the client's choice: `target` is resolved again with the `annotation:resolve-target` rules and access checks, in the same transaction that allocates the Project's next number, inserts the annotation and stores the request key. A refused or failed intake writes nothing and uses no number. Needs the direct access edge to the owner environment and, when it differs, the capture's environment. Intake is idempotent on two levels: an optional `Idempotency-Key` (scoped to the calling node) replays the same request and refuses another request; the capture's own `(environment_id, capture_id)` replays the same capture under any key, refuses other content under the same ID, and is never accepted again after removal. A replay reads the annotation as it is now, through the owner thread's visibility: a capture another thread holds now answers `annotation.capture_moved` and names nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding. HTTP only, never an MCP tool. Activity keeps no input.",
+        "description": "Accepts one capture for an owner thread and numbers it in its destination Project. An Instance caller files in its own Project and Instance. The required `target` records capture context only. For other callers the Gateway resolves `target` with the `annotation:resolve-target` rules and access checks, in the same transaction that allocates the Project's next number, inserts the annotation and stores the request key. A refused or failed intake writes nothing and uses no number. Needs the direct access edge to the owner environment and, when it differs, the capture's environment. Intake is idempotent on two levels: an optional `Idempotency-Key` (scoped to the calling Node and, for Instance callers, the Instance) replays the same request and refuses another request; the capture's own `(environment_id, capture_id)` replays the same capture under any key, refuses other content under the same ID, and is never accepted again after removal. A replay reads the annotation as it is now, through the owner thread's visibility: a capture another thread holds now answers `annotation.capture_moved` and names nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding. HTTP only, never an MCP tool. Activity keeps no input.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Optional request key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`), scoped to the calling node. The same key with the same request replays the annotation (HTTP 200, `meta.replayed`); with another request it is refused (`409 annotation.idempotency_conflict`). It is kept with the annotation store, not as an Operation key.",
+            "description": "Optional request key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`), scoped to the calling Node and, for Instance callers, the Instance. The same key with the same request replays the annotation (HTTP 200, `meta.replayed`); with another request it is refused (`409 annotation.idempotency_conflict`). It is kept with the annotation store, not as an Operation key.",
             "schema": {
               "type": "string",
               "minLength": 1,
@@ -5216,7 +5222,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5226,7 +5232,7 @@
             }
           },
           "404": {
-            "description": "Not found (`not_found`): no Instance or host Node registers a named environment, whoever asks.",
+            "description": "The named environment is unknown (`not_found`). An Instance caller gets the same response if its Conn environment is unknown or it names another environment.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5236,7 +5242,7 @@
             }
           },
           "409": {
-            "description": "Conflict: the target does not resolve to a destination the caller may annotate (`annotation.target_unavailable`, with `details.outcome` `unresolved`, `ambiguous`, `stale` or `unauthorized` and nothing else); the request key was used for another request (`annotation.idempotency_conflict`); the capture ID was used for other content (`annotation.capture_conflict`); another thread holds the capture now (`annotation.capture_moved`); the capture was removed (`annotation.capture_removed`); or `task_id` names an archived task or subtask (`annotations.task_archived`). None names another thread's annotation.",
+            "description": "Conflict: the target does not resolve to a destination the caller may annotate (`annotation.target_unavailable`, with `details.outcome` `unresolved`, `ambiguous`, `stale` or `unauthorized` and nothing else); the request key was used for another request (`annotation.idempotency_conflict`); the capture ID was used for other content (`annotation.capture_conflict`); another thread holds the capture now (`annotation.capture_moved`); the capture was removed (`annotation.capture_removed`); or `task_id` names an archived task or subtask (`annotations.task_archived`). None names another thread's annotation. `annotations.owner_required` means an Instance caller omitted the owner and no active task supplies a root thread. Send both `environment_id` and `thread_id`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5289,7 +5295,8 @@
             }
           },
           "403": {
-            "$ref": "#/components/responses/Forbidden"
+            "$ref": "#/components/responses/Forbidden",
+            "description": "Unknown WireGuard peer (`peer.identity_unknown`), forbidden cross-origin browser request (`peer.origin_forbidden`), or missing node access grant (`node_access.required`, with `details.consumer_node` and `details.serving_node`). This operation refuses any request with `X-Orbit-Instance` (`instance_caller.refused`)."
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -5306,6 +5313,9 @@
         ],
         "description": "Removes the owner thread's annotation and keeps a tombstone of its capture in one transaction. Its number and ID are never used again, and the same capture is never accepted again (`annotation.capture_removed`). Repeating the removal answers `removed: false`. Needs the owner environment's direct access edge; the Project is not checked, so an owner that lost the Project can still remove its own annotation. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5369,7 +5379,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5401,6 +5411,9 @@
         ],
         "description": "Replaces the owner thread's annotation comment with `comment`, trimmed, only while the annotation is still at `expected_revision` and not `done`. Its capture, status, claim, number and summary are kept, and its revision grows. A committed edit advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5475,7 +5488,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5519,6 +5532,9 @@
         ],
         "description": "Claims the owner thread's `todo` annotation for `claimant_thread_id` (the owner thread when left out) in one statement: it becomes `in_progress` and its revision grows. A retry by the thread that holds the claim answers the annotation unchanged. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5586,7 +5602,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5630,6 +5646,9 @@
         ],
         "description": "Finishes the owner thread's `in_progress` annotation in one statement: it becomes `done`, its claim ends, `completed_at` is set, `question` clears and its revision grows. A non-blank `summary`, trimmed, replaces the summary; otherwise the annotation keeps its own. A `done` annotation answers unchanged, whoever asks and whatever `summary` is sent, so a retry is safe. A committed completion advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5705,7 +5724,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5749,6 +5768,9 @@
         ],
         "description": "Gives the owner thread's `in_progress` annotation back in one statement: it becomes `todo`, its claim ends and its revision grows. A non-blank `summary`, trimmed, replaces the summary; otherwise the annotation keeps its own. `question: true` marks the summary as a question to answer before the work goes on, and needs a non-blank `summary` (the question); the next claim clears the question and its summary. A `todo` annotation answers unchanged; a `done` one is a conflict. A committed release advances the annotation change cursor and queues one `annotation.invalidated`. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5832,7 +5854,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5876,6 +5898,9 @@
         ],
         "description": "Moves the owner thread's annotation to the thread `to` names, with a new display binding, only while it is still at `expected_revision`. Its capture source, creator, Project, Instance and number are kept. A claim on it ends in the same statement: `in_progress` goes back to `todo`. Needs the direct access edge to both the current and the new environment, and the annotation's Project. A stale revision moves nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -5963,7 +5988,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6007,6 +6032,9 @@
         ],
         "description": "Answers the owner thread's annotation's screenshot as its bytes, so a consuming Station can keep a local copy; every other answer carries the screenshot's metadata only (`screenshot` on an annotation). Needs the owner environment's direct access edge and the annotation's Project; a removed annotation serves nothing. `ETag` is the quoted SHA-256 of the bytes. Hub backups hold the database, not screenshot files: a screenshot whose file is gone, such as after a database-only restore, answers `404 annotation_asset.unavailable` and its metadata stays as it is. HTTP only, never an MCP tool.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -6082,7 +6110,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6124,6 +6152,9 @@
         ],
         "description": "Streams the owner thread's annotation's one screenshot into the Hub's screenshot store, a directory beside the Gateway database (`<data_dir>/annotation-assets/`), never the expiring transfer object store. The body is the image itself, at most 8 MiB (8,388,608 bytes), read as it arrives and never buffered whole: the Gateway's 2 MiB request limit does not apply. `Content-Type` declares `image/png`, `image/jpeg` or `image/webp`; the Gateway reads the format and the dimensions from the image's own header (PNG `IHDR`, JPEG `SOFn`, WebP `VP8 `/`VP8L`/`VP8X`), refuses a declared type the bytes do not match, and refuses an image that ends before its trailer (PNG `IEND`, JPEG `EOI`, WebP `RIFF` length). A refused or cut upload leaves no file. The same access as reading the annotation is checked before the first byte is stored and again, with the annotation's ownership and removal, in the transaction that publishes it. An annotation holds one screenshot and it is never replaced: the same bytes again (the same SHA-256) answer the stored screenshot with `meta.replayed` and store nothing, so a retry needs no `Idempotency-Key` (a valid one is accepted and not stored); other bytes are `409 annotation_asset.conflict`. Once the annotation's task or subtask is archived (`task:archive`), its screenshot is gone and every upload, even of the same bytes, is `409 annotations.task_archived`. Hub backups hold the screenshot's metadata, not its file. HTTP only, never an MCP tool. Activity keeps no input.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
           {
             "name": "annotation",
             "in": "path",
@@ -6244,7 +6275,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`). The Gateway returns `instance_caller.refused` if it cannot verify the Instance header, the forwarding Node and its proof, or that the Instance runs on that Node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -29617,6 +29648,17 @@
           "type": "integer"
         }
       },
+      "OrbitInstance": {
+        "name": "X-Orbit-Instance",
+        "in": "header",
+        "required": false,
+        "description": "Send once with a single node proof in `X-Orbit-Model-Forwarder`, signed by the calling WireGuard Node. Use a positive decimal Instance ID without a sign or leading zeros. The Instance must be active and awake on that Node. The Node's access checks still apply. The caller can name only the Instance's own Conn environment and access only annotations filed for that Instance. Other environments and individual annotations outside that Instance return 404.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1
+        }
+      },
       "IdempotencyKey": {
         "name": "Idempotency-Key",
         "in": "header",
@@ -37618,6 +37660,424 @@
             },
             "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
             "title": "HubTaskState"
+          },
+          "delivery_revisions": {
+            "type": "array",
+            "description": "Only on `task:show` (`GET /api/v1/tasks/{task}`) and its MCP tool for a top-level task, never on a subtask, `task:list` rows or a broadcast. Each published revision of the task, oldest first, with its delivery stages; empty before the first publication. Read from the Gateway's records only.",
+            "items": {
+              "type": "object",
+              "required": [
+                "revision",
+                "commit",
+                "published_at",
+                "current",
+                "stages"
+              ],
+              "properties": {
+                "revision": {
+                  "type": "integer",
+                  "description": "The revision's number, from 1 for the first published revision, oldest first."
+                },
+                "commit": {
+                  "type": "string",
+                  "description": "The published commit, lowercase hex."
+                },
+                "published_at": {
+                  "type": "string",
+                  "description": "When this revision was published (RFC 3339)."
+                },
+                "current": {
+                  "type": "boolean",
+                  "description": "Whether this is the latest published revision. Only the latest has a live pull request, queue, merge, deployment, verification or preview."
+                },
+                "stages": {
+                  "type": "object",
+                  "required": [
+                    "review",
+                    "checks",
+                    "preview",
+                    "pr",
+                    "queue",
+                    "merge",
+                    "deployment",
+                    "verification"
+                  ],
+                  "properties": {
+                    "review": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The latest review receipt for the commit: `passed` (approved), `failed` (changes requested), `blocked`, or `not_applicable` when none was recorded."
+                    },
+                    "checks": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check the Gateway ran on the delivered commit (`passed`, `failed`, or `pending` while unverified)."
+                    },
+                    "preview": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`."
+                    },
+                    "pr": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The pull request: `active` while open, `passed` once merged, `failed` when closed unmerged or the task was cancelled, and `superseded` for an earlier revision."
+                    },
+                    "queue": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The merge queue: `pending`, `blocked` by a dequeue or an admission refusal, `passed` once merged, and `not_applicable` when the Project has `auto_merge` off or the task was cancelled."
+                    },
+                    "merge": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The merge: `pending` until merged, then `passed` with the merge commit as `detail`."
+                    },
+                    "deployment": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The deployment of the merge commit: `pending` until a deployment outcome is recorded (also when the Project has no production Instance), `passed` when verified, `failed` when failed or rolled back. `not_applicable` for an earlier revision, a cancelled task, or a merge recorded without its merge commit."
+                    },
+                    "verification": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The verification of the deployed release: `passed` only when a verified deployment settled, `failed` when it failed or was rolled back, otherwise `pending`; `not_applicable` as for `deployment`."
+                    }
+                  },
+                  "description": "Each delivery stage of this revision. Every stage is always present; one that does not apply says `not_applicable`."
+                }
+              },
+              "description": "One published revision of a top-level task, on `GET /api/v1/tasks/{task}` only: the first publication, a correction round or a conflict round that put a new commit on the task's pull request. Read from the Gateway's records only, so it never asks GitHub and never wakes the task instance.",
+              "title": "TaskDeliveryRevision"
+            }
           }
         }
       },
@@ -40188,21 +40648,25 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "environment_id",
-          "thread_id",
           "capture",
           "target"
         ],
-        "description": "One capture for an owner thread. The destination comes from `target` alone, resolved by the Gateway; a Project or Instance ID is never sent.",
+        "description": "Only Instance callers may omit the owner pair (`environment_id` and `thread_id`) or independently omit `capture.environment_id`. For these fields, null counts as omitted. Without an explicit owner, the Instance's active task supplies its root thread as owner and its task and attempt IDs replace any supplied binding. If no root thread is available, the Gateway returns `409 annotations.owner_required`.",
         "properties": {
           "environment_id": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "minLength": 1,
             "maxLength": 256,
             "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node."
           },
           "thread_id": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "minLength": 1,
             "maxLength": 256,
             "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed."
@@ -40211,17 +40675,19 @@
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "environment_id",
               "capture_id",
               "comment"
             ],
             "description": "What the client captured. Never changed after intake.",
             "properties": {
               "environment_id": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "minLength": 1,
                 "maxLength": 256,
-                "description": "The Conn environment the capture came from. The caller needs its direct access edge too when it is not the owner environment."
+                "description": "The capture's Conn environment. Defaults to the Instance's own environment for Instance callers. Other callers must supply it and have direct access to it."
               },
               "capture_id": {
                 "type": "string",
@@ -40262,7 +40728,33 @@
             "minimum": 1,
             "description": "The display binding's Task attempt (a Tasks conversation row). Needs `task_id`."
           }
-        }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "environment_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "environment_id",
+              "thread_id"
+            ]
+          },
+          {
+            "properties": {
+              "environment_id": {
+                "type": "null"
+              },
+              "thread_id": {
+                "type": "null"
+              }
+            }
+          }
+        ]
       },
       "Annotation": {
         "type": "object",

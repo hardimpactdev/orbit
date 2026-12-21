@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use conn_provider::Provider;
 use conn_provider_claude::{ClaudeConfig, ClaudeProvider, HelperCommand};
@@ -280,10 +280,7 @@ fn run_normalized_console(app: laravel::Application, args: Vec<String>) -> ExitC
 
     use laravel::testing::MakesConsoleRequests as _;
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match current_thread_runtime().build() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("conn-server: cannot start the runtime: {error}");
@@ -393,15 +390,56 @@ fn prescan_state_dir(raw: &[String]) -> Result<PathBuf, PrescanError> {
     conn_server::home::resolve_state_dir(state_dir, base_dir).map_err(PrescanError::Resolve)
 }
 
+/// Most `spawn_blocking` threads alive at once. Headroom over the engine's 12 SQLite readers
+/// (`READER_POOL_SIZE`) plus the writer and turn-store calls, far below Tokio's default of 512.
+const MAX_BLOCKING_THREADS: usize = 32;
+
+/// How long an idle blocking thread waits for work before it exits. Tokio's default of 10 s
+/// makes threads come and go; each new thread on glibc can claim a fresh allocator arena.
+const BLOCKING_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
+
+/// The one-thread runtime that every `conn-server` command uses, with a bounded blocking pool.
+fn current_thread_runtime() -> tokio::runtime::Builder {
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    builder
+        .enable_all()
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE);
+    builder
+}
+
+/// The startup warning for a glibc build, given the value of `MALLOC_ARENA_MAX`. glibc gives
+/// threads up to 8 x CPU arenas of 64 MiB each and does not trim them, so blocking threads
+/// can hold gigabytes. `None` when the variable sets a limit.
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+fn glibc_arena_warning(env_val: Option<&str>) -> Option<&'static str> {
+    match env_val {
+        Some(value) if !value.trim().is_empty() => None,
+        _ => Some(
+            "conn-server: warning: glibc build without MALLOC_ARENA_MAX; blocking threads can hold many 64 MiB malloc arenas. Use the static musl build or set MALLOC_ARENA_MAX=2.",
+        ),
+    }
+}
+
+/// Warns once on `stderr` when `serve` runs on a glibc build without an arena limit.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn warn_on_unbounded_glibc_arenas() {
+    let value = std::env::var_os("MALLOC_ARENA_MAX");
+    if let Some(warning) =
+        glibc_arena_warning(value.as_deref().map(|v| v.to_string_lossy()).as_deref())
+    {
+        eprintln!("{warning}");
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn warn_on_unbounded_glibc_arenas() {}
+
 fn run_server() {
     // One thread: a container serves a handful of clients, and each worker thread costs
     // stack and allocator arenas.
-    let runtime = conn_server::serve::or_exit(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build(),
-        "cannot start the runtime",
-    );
+    let runtime =
+        conn_server::serve::or_exit(current_thread_runtime().build(), "cannot start the runtime");
     // Runs and exits for every command but `serve`. For `serve`: SIGHUP asks for a reload
     // (`reload.rs`), and its default action stops the process. A handler stays for the life
     // of the process, so registering it before the bootstrap read covers all of startup.
@@ -409,6 +447,7 @@ fn run_server() {
         let _runtime = runtime.enter();
         let _handler =
             conn_server::serve::or_exit(conn_server::reload::hangup(), "cannot handle SIGHUP");
+        warn_on_unbounded_glibc_arenas();
     });
     // `fixPath`: the login shell's PATH for every child and every program lookup, read before
     // the providers are detected (Codex looks for its binary on that PATH). Blocking is fine:
@@ -614,6 +653,54 @@ fn run_compact_storage(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_bounds_the_blocking_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert_eq!(MAX_BLOCKING_THREADS, 32);
+        assert_eq!(BLOCKING_THREAD_KEEP_ALIVE, Duration::from_secs(60));
+        let runtime = current_thread_runtime()
+            .build()
+            .expect("the runtime builds");
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async {
+            let tasks: Vec<_> = (0..MAX_BLOCKING_THREADS + 8)
+                .map(|_| {
+                    let running = Arc::clone(&running);
+                    let peak = Arc::clone(&peak);
+                    tokio::task::spawn_blocking(move || {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            for task in tasks {
+                task.await.expect("the blocking task finishes");
+            }
+        });
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            (1..=MAX_BLOCKING_THREADS).contains(&peak),
+            "peak blocking threads {peak}"
+        );
+    }
+
+    #[test]
+    fn glibc_arena_warning_needs_a_populated_limit() {
+        for unset in [None, Some(""), Some("   "), Some("\t\n")] {
+            let warning = glibc_arena_warning(unset).expect("warns without a limit");
+            assert!(!warning.contains('\n'), "one line");
+            assert!(warning.contains("MALLOC_ARENA_MAX=2"));
+            assert!(warning.contains("musl"));
+        }
+        for set in ["2", " 4 ", "1"] {
+            assert_eq!(glibc_arena_warning(Some(set)), None, "{set:?}");
+        }
+    }
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| (*i).to_owned()).collect()

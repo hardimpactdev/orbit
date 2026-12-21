@@ -30,6 +30,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
 use orbit_agent::conn_guest::{
     self, DEFERRED_STATION_SWEEP_INTERVAL, DeferredSweepStep, ENVIRONMENT_PATH, IssueParams,
     MAX_ANSWER, RevokeParams, TurnActivity, http, issue, run_deferred_station_sweep_with,
@@ -158,87 +159,22 @@ pub struct Conn {
 /// `instance.env`, the dev servers' `EnvironmentFile`: the two never merge.
 pub(crate) const ORBIT_INSTANCE_PATH: &str = "/etc/orbit/instance";
 
-/// A value Conn Server takes verbatim: one line of printable characters without leading or trailing blanks or quote.
-fn plain_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 255
-        && value.trim() == value
-        && !value.starts_with('"')
-        && value.chars().all(|c| !c.is_control())
-}
-
-/// `ORBIT_PROJECT_NAME` quoted as Conn Server's `orbit_project_name` reads it: `\`, `"` and `$` escaped, newlines as
-/// `\n` and `\r`, nothing expanded. `None` for a name Conn Server would drop (blank or with other controls).
-fn quoted_project_name(name: &str) -> Option<String> {
-    if name.trim().is_empty()
-        || name
-            .chars()
-            .any(|c| c.is_control() && c != '\n' && c != '\r')
-    {
-        return None;
-    }
-    let mut out = String::with_capacity(name.len() + 2);
-    out.push('"');
-    for c in name.chars() {
-        match c {
-            '\\' | '"' | '$' => {
-                out.push('\\');
-                out.push(c);
-            }
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    Some(out)
-}
-
-/// An `http`/`https` URL of printable characters without blanks.
-fn orbit_url(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://"))
-        && url.len() <= 2048
-        && url.bytes().all(|b| b.is_ascii_graphic())
-}
-
-/// Replaces the `ORBIT_URL` line of a rendered `/etc/orbit/instance` with `url`'s, or drops it for none. Every other
-/// line stays as it was.
-pub(crate) fn with_orbit_url(file: &str, url: Option<&str>) -> String {
-    let mut out: String = file
-        .lines()
-        .filter(|line| {
-            line.split_once('=')
-                .is_none_or(|(key, _)| key.trim() != "ORBIT_URL")
-        })
-        .flat_map(|line| [line, "\n"])
-        .collect();
-    if let Some(url) = url.filter(|u| orbit_url(u)) {
-        out.push_str(&format!("ORBIT_URL={url}\n"));
-    }
-    out
-}
+pub(crate) use orbit_agent::conn_guest::orbit_instance::with_orbit_url;
 
 impl Conn {
     /// The container's `/etc/orbit/instance`, or `None` for an order without the Instance's ids (an older Gateway). The
     /// ids are positive decimals without leading zeros; an optional fact Conn Server would refuse is left out.
     pub fn orbit_instance_file(&self) -> Option<String> {
-        let project_id = self.project_id.filter(|id| *id > 0)?;
-        let instance_id = self.instance_id.filter(|id| *id > 0)?;
-        let mut out = format!(
-            "# Managed by Orbit.\nORBIT_PROJECT_ID={project_id}\nORBIT_INSTANCE_ID={instance_id}\n"
-        );
-        let plain = |key: &str, value: &Option<String>, out: &mut String| {
-            if let Some(value) = value.as_deref().filter(|v| plain_value(v)) {
-                out.push_str(&format!("{key}={value}\n"));
-            }
-        };
-        plain("ORBIT_PROJECT", &self.project_slug, &mut out);
-        if let Some(name) = quoted_project_name(&self.title) {
-            out.push_str(&format!("ORBIT_PROJECT_NAME={name}\n"));
+        OrbitInstance {
+            project_id: self.project_id,
+            instance_id: self.instance_id,
+            project_slug: self.project_slug.as_deref(),
+            project_name: &self.title,
+            instance_name: self.instance_name.as_deref(),
+            node_name: self.node_name.as_deref(),
+            url: self.url.as_deref(),
         }
-        plain("ORBIT_INSTANCE", &self.instance_name, &mut out);
-        plain("ORBIT_NODE", &self.node_name, &mut out);
-        Some(with_orbit_url(&out, self.url.as_deref()))
+        .file()
     }
 }
 

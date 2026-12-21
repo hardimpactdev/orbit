@@ -4,6 +4,7 @@
 //! A read is strictly passive. It reads stored records only, so a completed, cancelled or torn-down task answers the
 //! same evidence it recorded, without a Station session, a wake, a metrics pull or a workflow step.
 
+pub(crate) mod delivery;
 pub(crate) mod history;
 
 use orbit_extension::HostResult;

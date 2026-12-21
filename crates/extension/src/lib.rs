@@ -55,6 +55,21 @@ pub struct RegisteredPanel {
     /// The source Project's numeric ID, when the panel names one.
     pub project_id: Option<i64>,
 }
+
+/// The default owner thread of an annotation an Instance files: its active task's first implementer conversation, in
+/// the Conn environment it ran in, with the task and attempt (the conversation row) it binds to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationRootThread {
+    /// The Conn environment the conversation ran in.
+    pub environment_id: String,
+    /// The conversation's thread.
+    pub thread_id: String,
+    /// The Instance's active task.
+    pub task_id: i64,
+    /// The conversation row (`task_agent_conversations`), the annotation's attempt.
+    pub attempt_id: i64,
+}
+
 pub use api::{Api, Operation, ToolInput};
 pub mod ci_places;
 pub mod deployment;
@@ -332,6 +347,16 @@ pub trait Extension: Send + Sync + 'static {
         _attempt_id: i64,
     ) -> BoxFuture<'_, HostResult<bool>> {
         Box::pin(async { Ok(false) })
+    }
+
+    /// The thread that owns an annotation an Instance files without naming an owner: the first implementer conversation
+    /// of the Instance's active task, with that task and attempt as its display binding. `None` when the Instance runs
+    /// no active task, or this extension keeps no tasks.
+    fn annotation_root_thread(
+        &self,
+        _instance_id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<AnnotationRootThread>>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Receives a Conn observation from a node that serves the Instance.

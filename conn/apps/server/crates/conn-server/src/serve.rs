@@ -296,12 +296,23 @@ pub async fn serve_with_instances(
     )));
     let vcs = VcsShared::default();
     let terminals = crate::methods::terminal::manager(Some(&environment));
-    let host = Arc::new(Host::new(
-        environment.clone(),
-        files.clone(),
-        vcs.clone(),
-        terminals.clone(),
-    ));
+    // One port scanner for the `localServers` methods and the idle session reaper, so the
+    // reaper reuses its socket and owner caches.
+    let provider_status = crate::methods::provider::ProviderStatus::with_notifier(status_notifier);
+    let local_servers = crate::methods::local_servers::scanner(
+        Some(terminals.clone()),
+        provider_status.clone(),
+        Some(environment.clone()),
+    );
+    let host = Arc::new(
+        Host::new(
+            environment.clone(),
+            files.clone(),
+            vcs.clone(),
+            terminals.clone(),
+        )
+        .with_local_servers(local_servers.clone()),
+    );
 
     // A state folder the T3 server used: its threads and projects, once (`t3_import.rs`).
     // It takes minutes on a large T3 home and the server listens only after it, as the T3
@@ -474,7 +485,8 @@ pub async fn serve_with_instances(
             crate::peers::PeerLinks::with_orbit(environment.clone(), engine.clone(), orbit)
         }),
         thread_filings,
-        provider_status: crate::methods::provider::ProviderStatus::with_notifier(status_notifier),
+        provider_status,
+        local_servers: Some(local_servers),
         laravel_app: Some(laravel_app.clone()),
         shutdown: Some(shutdown.clone()),
         screen: Some(crate::routes::screen::ScreenHub::from_env()),

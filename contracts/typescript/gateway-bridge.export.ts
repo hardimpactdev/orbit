@@ -1,10 +1,9 @@
 // Exported from docs/openapi.json by contracts/typescript/export.mjs. Do not edit: run
 // `node contracts/typescript/export.mjs` after the document changes.
 
-/** The exported document and its sha256, as on disk when this file was written. */
+/** The exported document, as on disk when this file was written. */
 export const source = {
   "document": "docs/openapi.json",
-  "sha256": "df145937213ab6be51f7e306498b9fbf8602a5f66e7d2ba699a82abfb5d3568b",
   "openapi": "3.1.0",
   "version": "0.1.0"
 } as const;
