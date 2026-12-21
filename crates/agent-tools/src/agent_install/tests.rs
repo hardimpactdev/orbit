@@ -554,10 +554,84 @@ fn record_of(b: &Box_) -> InstallRecord {
 }
 
 #[test]
+fn startup_recovers_a_plan_without_a_swapping_record_only_after_the_swap_stops() {
+    let b = Box_::new();
+    let plan = plan_for(&b, "v2");
+    let file = plan_path(&b.node.state, plan.id);
+    write_json(&file, &plan).unwrap();
+    let receipt = record_path(&b.node.state);
+
+    assert_eq!(recover_with(&b.node, Some("v1"), || true), None);
+    assert!(file.exists());
+    assert!(!receipt.exists());
+
+    // A failed recovery write must leave the plan for the next startup.
+    let failed = recover_with(&b.node, Some("v1"), || {
+        fs::create_dir(&receipt).unwrap();
+        false
+    });
+    assert_eq!(failed, None);
+    assert!(file.exists());
+    fs::remove_dir(&receipt).unwrap();
+
+    let settled = recover_with(&b.node, Some("v1"), || false).unwrap();
+    assert_eq!(settled.id, plan.id);
+    assert_eq!(settled.version, plan.version);
+    assert_eq!(settled.outcome, InstallOutcome::RolledBack);
+    assert_eq!(settled.error_code.as_deref(), Some(INTERRUPTED));
+    assert_eq!(record_of(&b), settled);
+    assert!(!file.exists());
+}
+
+#[test]
+fn only_a_newer_plan_can_supersede_a_terminal_receipt() {
+    let b = Box_::new();
+    let mut previous = swapping(&b, "v2");
+    previous.outcome = InstallOutcome::RolledBack;
+    let receipt = record_path(&b.node.state);
+    write_json(&receipt, &previous).unwrap();
+    let plan = swap::Plan {
+        previous: "v2".into(),
+        ..plan_for(&b, "v1")
+    };
+    let file = plan_path(&b.node.state, plan.id);
+    write_json(&file, &plan).unwrap();
+    let backdate = |path: &Path| {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    };
+    backdate(&file);
+    assert_eq!(recover_with(&b.node, Some("v1"), || false), None);
+    assert_eq!(record_of(&b), previous);
+
+    backdate(&receipt);
+    write_json(&file, &plan).unwrap();
+    let settled = recover_with(&b.node, Some("v1"), || false).unwrap();
+    assert_eq!(settled.id, plan.id);
+    assert_eq!(settled.outcome, InstallOutcome::Installed);
+    assert_eq!(record_of(&b), settled);
+    assert!(!file.exists());
+}
+
+#[test]
 fn an_interrupted_swap_whose_version_runs_is_installed_on_startup() {
     let b = Box_::new();
     let record = swapping(&b, "v1");
+    let file = plan_path(&b.node.state, record.id);
+    write_json(
+        &file,
+        &swap::Plan {
+            id: record.id,
+            ..plan_for(&b, "v1")
+        },
+    )
+    .unwrap();
     let settled = recover_with(&b.node, Some("v1"), || false).unwrap();
+    assert!(!file.exists());
     assert_eq!(settled.outcome, InstallOutcome::Installed);
     assert_eq!((settled.id, settled.error.as_deref()), (record.id, None));
     assert_eq!(record_of(&b), settled);
@@ -752,7 +826,7 @@ fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_fir
         running: Some("v1".into()),
         restarts: Vec::new(),
     };
-    let record = swap::run(&plan, &mut host);
+    let record = swap::run(&plan, &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::RolledBack);
     assert_eq!(
         record.error_code.as_deref(),
@@ -1059,7 +1133,7 @@ fn macos_fixed_path_two_step_migration_preserves_pre_migration_recovery_and_is_i
         &["S1"],
         &["signed S1"],
     );
-    let record = swap::run(&plan, &mut host);
+    let record = swap::run(&plan, &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::Installed, "{record:?}");
     assert_eq!(
         runtime::current(b.root()).unwrap().as_deref(),
@@ -1131,7 +1205,7 @@ fn macos_fixed_path_migration_step2_failure_rolls_back_to_version_path() {
     );
     host.live_boot_fails = true;
 
-    let record = swap::run(&plan, &mut host);
+    let record = swap::run(&plan, &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::RolledBack, "{record:?}");
     assert_eq!(
         record.error_code.as_deref(),
@@ -1179,7 +1253,9 @@ fn macos_fixed_path_second_real_version_swap_replaces_inode_and_prunes_safely() 
         &["signed S1", "signed S2"],
     );
     assert_eq!(
-        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host).outcome,
+        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host)
+            .unwrap()
+            .outcome,
         InstallOutcome::Installed
     );
 
@@ -1208,7 +1284,7 @@ fn macos_fixed_path_second_real_version_swap_replaces_inode_and_prunes_safely() 
 
     host.running_exes
         .push(runtime::agent(b.root(), "v0-running"));
-    let record = swap::run(&plan_from_staged(&b.node, "S2", staged_s2), &mut host);
+    let record = swap::run(&plan_from_staged(&b.node, "S2", staged_s2), &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::Installed, "{record:?}");
     assert_eq!(
         runtime::current(b.root()).unwrap().as_deref(),
@@ -1264,7 +1340,9 @@ fn macos_fixed_path_failure_rolls_back_to_live_previous_and_blocks_unsigned_down
         &["signed S1", "signed S2"],
     );
     assert_eq!(
-        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host).outcome,
+        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host)
+            .unwrap()
+            .outcome,
         InstallOutcome::Installed
     );
 
@@ -1285,7 +1363,7 @@ fn macos_fixed_path_failure_rolls_back_to_live_previous_and_blocks_unsigned_down
         },
     )
     .unwrap();
-    let record = swap::run(&plan_from_staged(&b.node, "S2", staged_s2), &mut host);
+    let record = swap::run(&plan_from_staged(&b.node, "S2", staged_s2), &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::RolledBack, "{record:?}");
     assert_eq!(
         runtime::current(b.root()).unwrap().as_deref(),
@@ -1332,7 +1410,7 @@ fn macos_fixed_path_failure_rolls_back_to_live_previous_and_blocks_unsigned_down
         previous_binary_sha256: runtime::sha256_file(&runtime::agent(b.root(), "S1")).ok(),
         recovery_version: None,
     };
-    let bad_swap = swap::run(&bad_plan, &mut host);
+    let bad_swap = swap::run(&bad_plan, &mut host).unwrap();
     assert_eq!(bad_swap.outcome, InstallOutcome::RolledBack);
     assert_eq!(
         bad_swap.error_code.as_deref(),
@@ -1556,7 +1634,7 @@ fn macos_fixed_path_rejects_wrong_signed_digest_wrong_path_and_reserved_aliases(
         &["signed S1", "signed S2"],
     );
     wrong_path.override_exe = Some(runtime::agent(b.root(), "S2"));
-    let res = swap::run(&plan, &mut wrong_path);
+    let res = swap::run(&plan, &mut wrong_path).unwrap();
     assert_ne!(res.outcome, InstallOutcome::Installed);
     assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
 
@@ -1570,7 +1648,7 @@ fn macos_fixed_path_rejects_wrong_signed_digest_wrong_path_and_reserved_aliases(
         &["signed S1", "signed S2"],
     );
     wrong_digest.override_health_sha256 = Some("f".repeat(64));
-    let res = swap::run(&plan, &mut wrong_digest);
+    let res = swap::run(&plan, &mut wrong_digest).unwrap();
     assert_ne!(res.outcome, InstallOutcome::Installed);
     assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
 
@@ -1584,7 +1662,7 @@ fn macos_fixed_path_rejects_wrong_signed_digest_wrong_path_and_reserved_aliases(
         &["signed S1", "signed S2"],
     );
     same_pid.pid_stays_same = true;
-    let res = swap::run(&plan, &mut same_pid);
+    let res = swap::run(&plan, &mut same_pid).unwrap();
     assert_ne!(res.outcome, InstallOutcome::Installed);
     assert_eq!(runtime::live_version(b.root()).as_deref(), Some("S1"));
 }
@@ -1744,7 +1822,9 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         &["signed S1", "signed B1", "signed B2"],
     );
     assert_eq!(
-        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host).outcome,
+        swap::run(&plan_from_staged(&b.node, "S1", step2), &mut host)
+            .unwrap()
+            .outcome,
         InstallOutcome::Installed
     );
     assert!(!runtime::live_has_app_bundle(b.root()));
@@ -1778,7 +1858,7 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         "signed B1 app binary"
     );
 
-    let record_b1 = swap::run(&plan_from_staged(&b.node, "B1", staged_b1), &mut host);
+    let record_b1 = swap::run(&plan_from_staged(&b.node, "B1", staged_b1), &mut host).unwrap();
     assert_eq!(
         record_b1.outcome,
         InstallOutcome::Installed,
@@ -1817,7 +1897,7 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         },
     )
     .unwrap();
-    let record_b2 = swap::run(&plan_from_staged(&b.node, "B2", staged_b2), &mut host);
+    let record_b2 = swap::run(&plan_from_staged(&b.node, "B2", staged_b2), &mut host).unwrap();
     assert_eq!(
         record_b2.outcome,
         InstallOutcome::Installed,
@@ -1857,7 +1937,9 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         &["signed S1", "signed B3"],
     );
     assert_eq!(
-        swap::run(&plan_from_staged(&b_rb.node, "S1", s1_step), &mut host_rb).outcome,
+        swap::run(&plan_from_staged(&b_rb.node, "S1", s1_step), &mut host_rb)
+            .unwrap()
+            .outcome,
         InstallOutcome::Installed
     );
 
@@ -1878,7 +1960,8 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         },
     )
     .unwrap();
-    let rb_record = swap::run(&plan_from_staged(&b_rb.node, "B3", staged_b3), &mut host_rb);
+    let rb_record =
+        swap::run(&plan_from_staged(&b_rb.node, "B3", staged_b3), &mut host_rb).unwrap();
     assert_eq!(
         rb_record.outcome,
         InstallOutcome::RolledBack,
