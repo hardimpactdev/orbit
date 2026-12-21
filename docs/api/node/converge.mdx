@@ -68,6 +68,8 @@ All roles of one converge run as one run on the node, so a change one role makes
 
 When the agent Tool differs on more than one node, Orbit converges one of those nodes first and waits until it runs the new agent and passes its checks. Only then do the other nodes get the agent change. If the first node fails, the others that need an agent change are not converged, and each fails with `not converged: the agent change failed on node <name> first`. Each held node's result records `held_by` with the first node's name, `error_code` and `busy_reason`, taken from that node's outcome in the same Operation. Nodes that need no agent change converge in parallel as usual.
 
+The Gateway's serving host is always converged alone last, after every other node in the batch (including any broker host) has succeeded. If any other node fails, the serving host is held with `node.converge_held` and `held_by` naming that failing node, without starting work on the serving host.
+
 ## Result
 
 The Operation's `result.nodes` has one entry per node, and `result.duration_ms` is the time of the whole run. Each `result.nodes.<node>` describes the node:
