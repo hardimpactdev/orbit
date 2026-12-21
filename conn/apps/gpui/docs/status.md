@@ -48,6 +48,11 @@ Commander no longer launches one host per process and kills it with the session.
   - **Shutdown:** `Cmd+Q`, the Quit menu, the last window, and a cancelled or refused handover (`quit_with_host`).
 
   `scripts/dev-hot.sh` lets a live `conn-cef-host` hold `conn-app.lock` and still stops on any other holder.
+- **Fair, bounded host sends** (`conn-cef-host` `daemon.rs`). The `stalled_clients_hold_up_neither_others_nor_the_exit` flake (no frames in a 200 ms window, also seen on `main`) came from a `Malformed` reply. It was sent inline with its own 250 ms `WRITE_TIMEOUT`, outside `FLUSH_BUDGET` and ahead of `paint()`. Three flooding clients could stall the loop that long, once per stalled reply.
+  - Replies now wait in one FIFO queue per client. The registry's messages join them, so each client's order holds. After the pass has applied its one message, pumped the backend and painted, `flush` sends one message per client in turn.
+  - Each send gets the whole `WRITE_TIMEOUT`. Once less than that is left of `FLUSH_BUDGET`, the pass stops and the untouched messages, eviction notices included, wait for the next pass, which follows at once. A short remainder no longer evicts a healthy client.
+  - On the way out, `drain_for_exit` and the `SHUTDOWN`s share one `EXIT_BUDGET`. Each send gets at most 50 ms (`EXIT_WRITE_CAP`) and nothing goes out past the deadline, so a healthy client still gets `PageClosed` before `SHUTDOWN`.
+  - The scenario now checks that every staller really sent and times the ten navigations alone. It reads frames for 1.2 s (over `FLUSH_BUDGET + WRITE_TIMEOUT`) and requires frames, none torn, with a size. Its exit clock starts before `SIGTERM`. Two daemon unit tests cover the deferral (no healthy eviction, within the budget, order kept) and the exit drain with stalled clients. The scenario passed 20 runs in a row on `studio-vm`.
 - **Proof** (`studio-vm`).
   - **`conn-web --no-default-features` unit tests.**
     - The 16-hex, pre-creation Dev socket: symlinked and `..` spellings, unchanged once created, `/tmp` fallback.

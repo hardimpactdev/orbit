@@ -12,6 +12,7 @@
     reason = "the harness and client roles panic as assertions"
 )]
 
+use conn_cef_host::daemon::{FLUSH_BUDGET, WRITE_TIMEOUT};
 use conn_cef_host::stub::frame_is_whole;
 use conn_web::ipc::{self, IpcError, PeerRequirement};
 use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
@@ -1409,29 +1410,41 @@ fn stalled_clients_hold_up_neither_others_nor_the_exit() {
         healthy.ok(json!({"op": "navigate", "page": page, "url": url}));
         healthy.wait("document_committed", json!({"url": url}));
     }
-    let seen = healthy.ok(json!({"op": "frames", "page": page, "ms": 200}));
-    assert!(seen["frames"].as_u64() > Some(0), "frames flow: {seen}");
+    let navigated = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "ten round trips took {:?}",
-        started.elapsed()
+        navigated < Duration::from_secs(4),
+        "ten round trips took {navigated:?}"
+    );
+    // Longer than one pass's sends and one stalled send together: frames flow past both.
+    let window = FLUSH_BUDGET + WRITE_TIMEOUT + Duration::from_millis(450);
+    let seen = healthy.ok(json!({"op": "frames", "page": page, "ms": window.as_millis()}));
+    assert!(seen["frames"].as_u64() > Some(0), "frames flow: {seen}");
+    assert_eq!(seen["torn"], json!(0), "no torn frames: {seen}");
+    assert!(
+        seen["width"].as_u64() > Some(0) && seen["height"].as_u64() > Some(0),
+        "frames have a size: {seen}"
     );
     for staller in &mut stallers {
         let flooded = staller.reply();
         assert_eq!(flooded["ok"], json!(true), "flooded: {flooded}");
+        assert!(flooded["sent"].as_u64() > Some(0), "it flooded: {flooded}");
     }
     // A fresh staller whose replies never drain, right before the exit.
     let mut late = daemon.client();
-    late.ok(json!({"op": "flood", "count": 300}));
+    let flooded = late.ok(json!({"op": "flood", "count": 300}));
+    assert!(flooded["sent"].as_u64() > Some(0), "it flooded: {flooded}");
     assert!(daemon.running(), "the host survived its stalled clients");
 
+    // The clock starts before the signal, so the exit's whole length counts.
+    let exiting = Instant::now();
     daemon.terminate();
     healthy.wait(
         "page_closed",
         json!({"page": page, "reason": "host_shutdown"}),
     );
     wait_closed(&mut healthy, "host_exiting");
-    let (status, took) = daemon.wait_exit_within(Duration::from_secs(3));
+    let (status, _) = daemon.wait_exit_within(Duration::from_secs(3));
+    let took = exiting.elapsed();
     assert!(status.success(), "a clean exit: {status}");
     assert!(
         took < Duration::from_millis(1500),
