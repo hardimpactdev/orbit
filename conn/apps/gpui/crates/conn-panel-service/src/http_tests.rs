@@ -45,6 +45,10 @@ fn config(root: Option<&std::path::Path>) -> SessionConfig {
         requests_store_root: None,
         requests_origin: None,
         requests_scope: None,
+        mcp_store_path: None,
+        mcp_context: None,
+        mcp_editor_visible: false,
+        nodes_route: None,
     }
 }
 
@@ -164,14 +168,21 @@ async fn preflights_admit_loopback_and_the_mounted_origin_only() {
 }
 
 #[tokio::test]
-async fn later_relays_answer_501_and_others_404() {
+async fn ungranted_mcp_and_nodes_answer_403_and_others_404() {
     let server = start(&config(None), HttpLimits::default()).await;
     let bearer = format!("Authorization: Bearer {}\r\n", server.bearer_token());
-    for (method, path) in [("POST", "/mcp"), ("GET", "/api/desktop-nodes/status")] {
+    for (method, path, error) in [
+        ("POST", "/mcp", "Missing capability: api.send"),
+        (
+            "GET",
+            "/api/desktop-nodes/status",
+            "Nodes relay grant required",
+        ),
+    ] {
         let request = format!("{method} {path} HTTP/1.1\r\n{bearer}Content-Length: 2\r\n\r\n{{}}");
         let (status, _, body) = send(server.port(), request.as_bytes()).await;
-        assert_eq!(status, 501, "{method} {path}");
-        assert!(body.contains("error"), "a JSON error");
+        assert_eq!(status, 403, "{method} {path}");
+        assert!(body.contains(error), "{body}");
     }
     for (method, path) in [
         ("POST", "/api/send"),
@@ -921,3 +932,6 @@ async fn forwarded_requests_are_checked_then_answered_with_the_bridge_envelopes(
         assert_eq!((got, json_of(&body)), (status, envelope), "{outcome:?}");
     }
 }
+
+#[path = "mcp_nodes_tests.rs"]
+mod mcp_nodes;

@@ -3,6 +3,8 @@
 //! `POST /conn/rpc`, `/conn/pull-requests/diff` and `/conn/host-action`.
 
 use crate::http::{JSON, Served, SessionShared, json_error, response};
+use crate::mcp::{self, Refusal};
+use crate::nodes::{self, Relay};
 use crate::relay::{Capture, ForwardFailure, ForwardResult, RelayEvent};
 use crate::sse;
 use conn_api_client::store::{ApiProjectRequests, read_project_from_file, write_project_to_file};
@@ -20,6 +22,9 @@ use tokio::sync::oneshot;
 /// Cap on a forwarded request's body.
 pub(crate) const MAX_FORWARD_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MISSING_SWITCH: &str = "Missing capability: api.send";
+/// The refusal of a legacy assignment no shell can confirm.
+pub(crate) const ASSIGN_DETACHED: &str =
+    "Reopen the MCP panel: no window holds it, so the assignment was not run.";
 
 /// One admitted request: its session, what the session serves, its `Origin` and CORS headers.
 pub(crate) struct Request<'a> {
@@ -312,4 +317,77 @@ pub(crate) async fn forward(request: &Request<'_>, route: ForwardRoute, body: &[
         ForwardResult::Failed(failure) => failure_body(failure),
     };
     request.json(status, &body)
+}
+
+/// `POST /mcp`: one [`conn_mcp_client::bridge::McpBridgeAction`], answered with its reply.
+/// `403` without the bridge switch, `400` for an action that does not parse, `410` when the
+/// session's host is torn down while the action runs. A legacy assignment needs a shell to hold
+/// the session: the user confirms it in that shell's window.
+pub(crate) async fn mcp(request: &Request<'_>, body: &[u8]) -> Vec<u8> {
+    let host = request.shared.mcp().filter(|_| request.api_send_enabled());
+    let Some(host) = host else {
+        return request.error(403, MISSING_SWITCH);
+    };
+    let Ok(action) = serde_json::from_slice::<conn_mcp_client::bridge::McpBridgeAction>(body)
+    else {
+        return request.error(400, "Invalid MCP action");
+    };
+    let reply = if matches!(
+        action,
+        conn_mcp_client::bridge::McpBridgeAction::AssignLegacyServers { .. }
+    ) && !request.shared.attached()
+    {
+        mcp::failed(ASSIGN_DETACHED)
+    } else {
+        match host.dispatch(action).await {
+            Ok(reply) => reply,
+            Err(Refusal::Revoked) => return request.error(410, "The MCP host was closed"),
+        }
+    };
+    match serde_json::to_vec(&reply) {
+        Ok(bytes) => response(200, Some(JSON), request.cors, &bytes),
+        Err(_) => request.error(500, "Failed to serialize response"),
+    }
+}
+
+/// The Nodes relay's gate: the relay a trusted route started, and a page at exactly the
+/// mounted origin. Stricter than the bridge-wide rule, it refuses a request with no `Origin`.
+pub(crate) fn nodes_gate(
+    shared: &SessionShared,
+    served: &Served,
+    origin: Option<&str>,
+) -> Result<Relay, nodes::Rejection> {
+    let relay = shared
+        .nodes()
+        .filter(|_| served.config.capabilities.api_send)
+        .ok_or((403, "Nodes relay grant required"))?;
+    if origin != Some(served.mounted_origin.as_str()) {
+        return Err((403, "Mounted panel origin required"));
+    }
+    Ok(relay)
+}
+
+/// `GET /api/desktop-nodes/status` and `POST /api/desktop-nodes/{detach,select,pair}` past
+/// [`nodes_gate`]; a control body is at most 512 bytes.
+pub(crate) fn nodes(
+    request: &Request<'_>,
+    method: &str,
+    path: &str,
+    content_length: usize,
+    gate: Result<Relay, nodes::Rejection>,
+    body: &[u8],
+) -> Vec<u8> {
+    let result = gate.and_then(|relay| match (method, path) {
+        ("GET", "/api/desktop-nodes/status") => Ok(relay.status()),
+        ("POST", _) if content_length <= nodes::MAX_CONTROL_BYTES => relay.command(path, body),
+        ("POST", _) => Err((413, "Request too large")),
+        _ => Err((404, "Unknown Nodes relay control")),
+    });
+    match result {
+        Ok(status) => match serde_json::to_vec(&status) {
+            Ok(bytes) => response(200, Some("application/json"), request.cors, &bytes),
+            Err(_) => request.error(500, "Failed to serialize status"),
+        },
+        Err((status, message)) => request.error(status, message),
+    }
 }

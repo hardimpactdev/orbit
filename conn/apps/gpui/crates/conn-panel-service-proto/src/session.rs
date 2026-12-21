@@ -84,6 +84,94 @@ pub struct SessionConfig {
     /// The project whose saved requests the panel reaches now.
     #[serde(default)]
     pub requests_scope: Option<RequestsScopeConfig>,
+    /// The saved MCP servers file the panel's MCP host reads and edits. Only a development
+    /// build honors it; a release service refuses the session and uses the desktop's store.
+    #[serde(default)]
+    pub mcp_store_path: Option<PathBuf>,
+    /// The panel owner's MCP context; `None` binds no editor.
+    #[serde(default)]
+    pub mcp_context: Option<McpContextConfig>,
+    /// Whether the panel's MCP editor is on screen, so its settings may be edited.
+    #[serde(default)]
+    pub mcp_editor_visible: bool,
+    /// The Orbit route a trusted registration binds; with the bridge switch and a mounted
+    /// origin it starts the desktop Nodes relay. Never from a manifest or a page.
+    #[serde(default)]
+    pub nodes_route: Option<OrbitRoute>,
+}
+
+/// The Orbit Project and Instance a registration binds: both positive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OrbitRoute {
+    /// The Orbit Project id.
+    pub project_id: u64,
+    /// The Orbit Instance id.
+    pub instance_id: u64,
+}
+
+impl OrbitRoute {
+    /// The route of two ids, when each is positive.
+    #[must_use]
+    pub fn new(project_id: u64, instance_id: u64) -> Option<Self> {
+        let route = Self {
+            project_id,
+            instance_id,
+        };
+        route.is_valid().then_some(route)
+    }
+
+    /// Whether both ids are positive.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.project_id >= 1 && self.instance_id >= 1
+    }
+}
+
+/// The MCP storage scope of the shown thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "key", rename_all = "snake_case")]
+pub enum McpEditorScope {
+    /// Ownership is not established: no editor is bound.
+    #[default]
+    Unresolved,
+    /// An authenticated owner without a project: the `default` bucket, no folder.
+    General,
+    /// An owner-qualified project bucket (`<env>:<project>`).
+    Project(String),
+    /// A scratch project bucket: never a folder.
+    Scratch(String),
+}
+
+/// The panel owner's MCP context, as the shell resolved it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpContextConfig {
+    /// The opaque key of the panel's owner.
+    pub owner_key: String,
+    /// The Station environment of the owner, when known.
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    /// The shown thread.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// The shown project.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// The project's local folder.
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
+    /// Whether `workspace_root` is this project's own folder MCP programs may start in;
+    /// without it no folder is bound.
+    #[serde(default)]
+    pub folder_bound: bool,
+    /// The storage scope.
+    #[serde(default)]
+    pub scope: McpEditorScope,
+    /// Whether the thread belongs to a linked environment.
+    #[serde(default)]
+    pub linked: bool,
+    /// The linked environment's id, which a linked project's key must start with.
+    #[serde(default)]
+    pub owner_environment: Option<String>,
 }
 
 /// The project whose saved requests a panel reaches: its raw project id, as the page sees it,
@@ -247,6 +335,40 @@ pub enum ShellToService {
         forward_id: ForwardedRequestId,
         /// Its outcome.
         outcome: ForwardOutcome,
+    },
+    /// Sets an attached session's MCP context; answered with `SessionAttached` or `Error`.
+    SetMcpContext {
+        /// Echoed in the answer.
+        request_id: RequestId,
+        /// The session.
+        session_id: BridgeSessionId,
+        /// The context; `None` binds no editor.
+        context: Option<McpContextConfig>,
+    },
+    /// Shows or hides an attached session's MCP editor; answered with `SessionAttached` or
+    /// `Error`.
+    SetMcpEditorVisible {
+        /// Echoed in the answer.
+        request_id: RequestId,
+        /// The session.
+        session_id: BridgeSessionId,
+        /// Whether it is on screen.
+        visible: bool,
+    },
+    /// The user gave the panel input at `input_monotonic_ms` (`CLOCK_MONOTONIC`): one Nodes
+    /// target selection within 5 s of it is authorized. Unanswered.
+    NotifyNodesUserInput {
+        /// The session.
+        session_id: BridgeSessionId,
+        /// When the input happened.
+        input_monotonic_ms: u64,
+    },
+    /// Ends the session's Nodes selection and pairing. Unanswered.
+    RevokeNodes {
+        /// The session.
+        session_id: BridgeSessionId,
+        /// Why, as the page's status reports it.
+        reason: String,
     },
 }
 

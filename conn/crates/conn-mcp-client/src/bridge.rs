@@ -792,14 +792,15 @@ impl McpBridge {
         for opener in &pending {
             let _ = opener.cancel.send(true);
         }
-        for mut opener in pending {
+        crate::manager::join_all(pending.into_iter().map(|mut opener| async move {
             self.sessions.disconnect(&opener.live_id).await;
             while !*opener.done.borrow() {
                 if opener.done.changed().await.is_err() {
                     break;
                 }
             }
-        }
+        }))
+        .await;
     }
 
     /// Ends every session this bridge opened, revoking and awaiting any in-flight connects.
@@ -821,8 +822,8 @@ impl McpBridge {
         for opener in &pending {
             let _ = opener.cancel.send(true);
         }
-        self.sessions.disconnect_all().await;
-        self.abort_pending(pending).await;
+        // Both in parallel, every session in parallel within each.
+        tokio::join!(self.sessions.disconnect_all(), self.abort_pending(pending));
     }
 
     fn state(&self) -> MutexGuard<'_, BridgeState> {

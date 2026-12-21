@@ -14,7 +14,9 @@
 //!   under `/panels/<id>/`, the authenticated `/health`, and the relays: `/api/send`,
 //!   `/api/requests` ([`requests`]), the `/conn/events` stream, and `/conn/rpc`,
 //!   `/conn/pull-requests/diff` and `/conn/host-action`, which the shell performs
-//!   ([`relay`]). `/mcp` and the Nodes relay answer `501` for now.
+//!   ([`relay`]), `POST /mcp` (each session's MCP host) and the desktop Nodes relay
+//!   ([`nodes`]), whose stdio servers and broker connections outlive Commander too.
+//! - [`overrides`]: the test overrides a development build takes and a release build refuses.
 //! - [`client`]: Commander's side: [`client::PanelServiceClient::connect_or_start`] attaches to
 //!   the running service, or starts one, replacing a service of another protocol or build.
 //! - [`channel`]: the build channel and the socket directory it implies.
@@ -32,6 +34,12 @@ pub mod client;
 pub mod daemon;
 #[cfg(target_os = "macos")]
 pub mod http;
+#[cfg(target_os = "macos")]
+mod mcp;
+#[cfg(target_os = "macos")]
+pub mod nodes;
+#[cfg(target_os = "macos")]
+pub mod overrides;
 #[cfg(target_os = "macos")]
 pub mod relay;
 #[cfg(target_os = "macos")]
