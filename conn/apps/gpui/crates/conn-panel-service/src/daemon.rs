@@ -23,7 +23,9 @@
 //! - **MCP and Nodes.** A session holding the bridge switch gets an MCP host; one whose trusted
 //!   registration binds an Orbit route at a mounted origin also gets the Nodes relay. Both
 //!   follow the configuration: losing the switch, the store, the route or the origin tears them
-//!   down, and a new context or upstream key revokes the Nodes selection. When no shell holds a
+//!   down, and a new context or upstream key, or new navigation metadata (page, document,
+//!   navigation sequence or host incarnation) revokes the Nodes selection in the same handler
+//!   that records it. When no shell holds a
 //!   session its MCP editor is hidden and a previewed legacy assignment is forgotten; the
 //!   attaching shell's configuration is authoritative again. MCP servers and a paired broker
 //!   connection otherwise outlive the shell. Closing a session (`CloseSession`, its grace
@@ -685,9 +687,14 @@ impl Core {
         let keys_changed = old.is_some_and(|old| {
             old.context_key != config.context_key || old.upstream_key != config.upstream_key
         });
+        // A new page, document, navigation or host incarnation ends whatever the old document
+        // was granted, in this same handler: no lease outlives the metadata that admitted it.
+        let navigated = old.is_some_and(|old| old.navigation_changed(config));
         match (current, wanted) {
             (Some(relay), Some((route, origin))) if relay.serves(origin, route, &own) => {
-                if keys_changed {
+                if navigated {
+                    relay.revoke("Panel navigated");
+                } else if keys_changed {
                     relay.revoke("Panel context changed");
                 }
             }

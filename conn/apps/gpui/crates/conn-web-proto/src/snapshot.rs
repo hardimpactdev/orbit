@@ -11,6 +11,12 @@ pub struct PageSnapshot {
     pub page: PageId,
     /// Raised by one on every change of the page.
     pub revision: u64,
+    /// Raised by one on every committed navigation and every main-frame load failure, whether
+    /// or not anyone is attached. A peer that reattaches to a page compares it, with
+    /// [`document`](Self::document), against what it recorded to tell whether the page still
+    /// shows the document it knew.
+    #[serde(default)]
+    pub nav_seq: u64,
     /// The committed document, once one has committed.
     pub document: Option<DocumentId>,
     /// The committed URL.

@@ -48,6 +48,7 @@ fn snapshot(revision: u64, title: &str, generation: u64) -> PageSnapshot {
     PageSnapshot {
         page: PAGE,
         revision,
+        nav_seq: 1,
         document: Some(DocumentId(1)),
         url: "https://panel.test/".into(),
         origin: Some("https://panel.test".into()),

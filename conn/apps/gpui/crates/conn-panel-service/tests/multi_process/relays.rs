@@ -383,13 +383,13 @@ fn store_config(root: &Path, environment: &str, project: &str) -> SessionConfig 
 // Scenarios
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn v1_and_v2_services_are_replaced_by_a_v3_client() {
+pub(super) fn v1_to_v3_services_are_replaced_by_a_v4_client() {
     assert_eq!(
         conn_panel_service_proto::PANEL_SERVICE_PROTOCOL_VERSION,
-        3,
-        "this client speaks v3"
+        4,
+        "this client speaks v4"
     );
-    for version in ["1", "2"] {
+    for version in ["1", "2", "3"] {
         let dir = scratch();
         let mut old = start_direct(
             Path::new(SERVICE),
@@ -400,7 +400,7 @@ pub(super) fn v1_and_v2_services_are_replaced_by_a_v3_client() {
         assert_ne!(
             client.service_pid(),
             old_pid,
-            "a v3 service replaces v{version}"
+            "a v4 service replaces v{version}"
         );
         let status = old
             .wait_timeout(Duration::from_secs(10))

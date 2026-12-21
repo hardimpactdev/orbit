@@ -94,8 +94,8 @@ const SCENARIOS: &[(&str, fn())] = &[
         a_service_whose_directory_was_removed_still_exits,
     ),
     (
-        "v1_and_v2_services_are_replaced_by_a_v3_client",
-        relays::v1_and_v2_services_are_replaced_by_a_v3_client,
+        "v1_to_v3_services_are_replaced_by_a_v4_client",
+        relays::v1_to_v3_services_are_replaced_by_a_v4_client,
     ),
     (
         "api_send_survives_a_killed_shell_and_observations_follow_their_owner",
@@ -140,6 +140,10 @@ const SCENARIOS: &[(&str, fn())] = &[
     (
         "the_nodes_relay_pairs_keeps_its_lease_across_a_killed_shell_and_is_revoked",
         mcp_nodes::the_nodes_relay_pairs_keeps_its_lease_across_a_killed_shell_and_is_revoked,
+    ),
+    (
+        "an_update_that_records_a_navigation_revokes_the_nodes_lease_atomically",
+        mcp_nodes::an_update_that_records_a_navigation_revokes_the_nodes_lease_atomically,
     ),
     (
         "the_nodes_relay_dials_wss_for_an_https_origin",
@@ -234,6 +238,14 @@ fn config(root: Option<&Path>) -> SessionConfig {
         mcp_context: None,
         mcp_editor_visible: false,
         nodes_route: None,
+        owner_panel_key: None,
+        host_compat_fingerprint: None,
+        cef_page_id: None,
+        cef_document_id: None,
+        cef_nav_seq: None,
+        cef_host_incarnation: None,
+        webmcp_console_prefix: None,
+        webmcp_invocation_key: None,
     }
 }
 

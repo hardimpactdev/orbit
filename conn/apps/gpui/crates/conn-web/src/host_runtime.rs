@@ -26,6 +26,7 @@
 
 use crate::cdp::{CdpEventSink, CdpHandle, CdpReply};
 use crate::host_client::{HostCommand, HostOptions, HostSession, LaunchError};
+use crate::ipc::{ProcessIncarnation, process_incarnation};
 use crate::proxy::{PageClient, PageHandle, PageRequest, ProxyError};
 use crate::{
     AppChannel, BrowserProfile, ContextMenuEvent, ContextMenuReply, ContextMenuRequest, CursorKind,
@@ -535,6 +536,75 @@ impl HostRuntime {
         let live = self.live().ok_or(WebError::NotRunning)?;
         HostView::create(&live, request)
     }
+
+    /// The host process of the running session: its pid and start time.
+    #[must_use]
+    pub fn incarnation(&self) -> Option<ProcessIncarnation> {
+        self.live().and_then(|live| live.incarnation)
+    }
+
+    /// Takes control of the page `page` that a previous Commander left in the host and makes a
+    /// view of it, only when the running session's host is the process `expected`. The check and
+    /// the attach use one captured session, so a host restarted meanwhile (whose page ids start
+    /// again at 1) is never attached to. Blocking: call it off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// [`ReattachError::NotRunning`] without a session, [`ReattachError::IncarnationChanged`]
+    /// for another host process, [`ReattachError::UnknownPage`] when the host no longer holds the
+    /// page, else [`ReattachError::Failed`].
+    pub fn attach_view_for_incarnation(
+        &self,
+        expected: ProcessIncarnation,
+        page: PageId,
+        bounds: crate::Rect,
+        scale: f32,
+    ) -> Result<HostView, ReattachError> {
+        let live = self.live().ok_or(ReattachError::NotRunning)?;
+        HostView::attach(&live, expected, page, bounds, scale)
+    }
+
+    /// Closes the page `page` a previous Commander left in the host, only when the running
+    /// session's host is the process `expected` (checked on the same captured session).
+    /// Blocking: call it off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostRuntime::attach_view_for_incarnation`].
+    pub fn close_page_for_incarnation(
+        &self,
+        expected: ProcessIncarnation,
+        page: PageId,
+    ) -> Result<(), ReattachError> {
+        let live = self.live().ok_or(ReattachError::NotRunning)?;
+        live.close_page_for_incarnation(expected, page)
+    }
+}
+
+/// Why a page could not be reattached or closed by incarnation.
+#[derive(Debug, thiserror::Error)]
+pub enum ReattachError {
+    /// No session runs.
+    #[error("the CEF host is not running")]
+    NotRunning,
+    /// The running host is another process than the one the page was recorded in.
+    #[error("the CEF host was replaced")]
+    IncarnationChanged,
+    /// The host holds no such page.
+    #[error("the CEF host no longer holds the page")]
+    UnknownPage,
+    /// Anything else.
+    #[error(transparent)]
+    Failed(WebError),
+}
+
+impl From<ProxyError> for ReattachError {
+    fn from(err: ProxyError) -> Self {
+        match err {
+            ProxyError::Rejected(conn_web_proto::RejectReason::UnknownPage) => Self::UnknownPage,
+            other => Self::Failed(proxy_error(other)),
+        }
+    }
 }
 
 /// What [`HostRuntime::create_view`] makes.
@@ -610,6 +680,8 @@ pub fn persistent_profile_name(id: &str) -> String {
 /// A running session: the host, its router and its threads.
 struct Live {
     generation: u64,
+    /// The host process this session talks to, read once when the session started.
+    incarnation: Option<ProcessIncarnation>,
     proxy: crate::proxy::HostProxy,
     /// The launched host; tests drive a proxy on an in-process host instead.
     session: Option<HostSession>,
@@ -618,9 +690,31 @@ struct Live {
 }
 
 impl Live {
+    /// Refuses a session whose host is not the process `expected`.
+    fn check_incarnation(&self, expected: ProcessIncarnation) -> Result<(), ReattachError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(ReattachError::NotRunning);
+        }
+        if self.incarnation != Some(expected) {
+            return Err(ReattachError::IncarnationChanged);
+        }
+        Ok(())
+    }
+
+    fn close_page_for_incarnation(
+        &self,
+        expected: ProcessIncarnation,
+        page: PageId,
+    ) -> Result<(), ReattachError> {
+        self.check_incarnation(expected)?;
+        let handle = self.proxy.attach(page, conn_web_proto::Role::Controller)?;
+        handle.close().map_err(ReattachError::from)
+    }
+
     fn start(session: HostSession, generation: u64) -> Arc<Self> {
         Arc::new(Self {
             generation,
+            incarnation: process_incarnation(session.pid()),
             proxy: session.proxy().clone(),
             session: Some(session),
             router: Arc::new(Router::default()),
@@ -1384,6 +1478,28 @@ impl HostView {
                 scale_milli: scale_milli(scale),
             })
             .map_err(proxy_error)?;
+        Ok(Self::from_handle(live, handle, request.bounds, scale))
+    }
+
+    /// A view of the existing page `page`, controlled by this client, when `live`'s host is the
+    /// process `expected`. The view takes the page's current size.
+    fn attach(
+        live: &Arc<Live>,
+        expected: ProcessIncarnation,
+        page: PageId,
+        bounds: crate::Rect,
+        scale: f32,
+    ) -> Result<Self, ReattachError> {
+        live.check_incarnation(expected)?;
+        let scale = scale.max(1.0);
+        let handle = live.proxy.attach(page, conn_web_proto::Role::Controller)?;
+        let view = Self::from_handle(live, handle, bounds, scale);
+        view.set_size(bounds.width, bounds.height, scale);
+        Ok(view)
+    }
+
+    fn from_handle(live: &Arc<Live>, handle: PageHandle, bounds: crate::Rect, scale: f32) -> Self {
+        let request = (bounds, scale);
         let client = handle.client();
         let transport_client = client.clone();
         let (cdp, cdp_events) = CdpHandle::with_transport(Arc::new(
@@ -1425,9 +1541,9 @@ impl HostView {
             tokens: Mutex::new(HashMap::new()),
             closed: Mutex::new(None),
             size: Mutex::new((
-                request.bounds.width.round() as i32,
-                request.bounds.height.round() as i32,
-                scale,
+                request.0.width.round() as i32,
+                request.0.height.round() as i32,
+                request.1,
             )),
         });
         if let Some(snapshot) = sink.client.snapshot() {
@@ -1438,11 +1554,11 @@ impl HostView {
             };
         }
         live.router.register(&sink);
-        Ok(Self {
+        Self {
             sink,
             live: Arc::downgrade(live),
             detach: false,
-        })
+        }
     }
 
     /// The page.
@@ -1455,6 +1571,20 @@ impl HostView {
     #[must_use]
     pub fn host_generation(&self) -> u64 {
         self.sink.generation
+    }
+
+    /// The host process the page lives in, while its session runs.
+    #[must_use]
+    pub fn host_incarnation(&self) -> Option<ProcessIncarnation> {
+        self.live.upgrade().and_then(|live| live.incarnation)
+    }
+
+    /// The page's committed document and navigation sequence as last reported: the pair a later
+    /// Commander compares to tell whether the page still shows the document it knew.
+    #[must_use]
+    pub fn navigation(&self) -> Option<(Option<DocumentId>, u64)> {
+        self.snapshot()
+            .map(|snapshot| (snapshot.document, snapshot.nav_seq))
     }
 
     /// A cloneable handle on the page's commands.

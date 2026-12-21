@@ -3836,3 +3836,64 @@ fn shut_down_closes_every_page_and_refuses_new_ones() {
     assert!(r.is_shutting_down());
     assert_eq!(r.page_count(), 0);
 }
+
+#[test]
+fn nav_seq_counts_commits_and_main_frame_failures_even_while_detached() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let nav_seq = |r: &Registry<StubBackend>| r.snapshot(page).expect("snapshot").nav_seq;
+    let start = nav_seq(&r);
+    r.handle(A, navigate(page, 1, "https://a.test/next"));
+    drain(&mut r);
+    assert_eq!(nav_seq(&r), start + 1, "a committed navigation");
+    // Nobody is attached now: the page still counts.
+    r.disconnected(A);
+    drain(&mut r);
+    r.backend_mut_for_tests()
+        .emit(BackendEvent::Load(LoadEvent::Error {
+            page,
+            url: "https://a.test/frame".into(),
+            code: -105,
+            text: "net::ERR_NAME_NOT_RESOLVED".into(),
+            main_frame: false,
+        }));
+    drain(&mut r);
+    assert_eq!(
+        nav_seq(&r),
+        start + 1,
+        "a subframe failure is no navigation"
+    );
+    r.backend_mut_for_tests()
+        .emit(BackendEvent::Load(LoadEvent::Error {
+            page,
+            url: "https://a.test/gone".into(),
+            code: -105,
+            text: "net::ERR_NAME_NOT_RESOLVED".into(),
+            main_frame: true,
+        }));
+    drain(&mut r);
+    assert_eq!(nav_seq(&r), start + 2, "a detached main-frame LoadFailed");
+    r.backend_mut_for_tests()
+        .emit(BackendEvent::LoadingChanged {
+            page,
+            loading: LoadingState::Failed { error_code: -105 },
+        });
+    drain(&mut r);
+    assert_eq!(nav_seq(&r), start + 3, "a failed load state");
+    r.backend_mut_for_tests().emit(BackendEvent::TitleChanged {
+        page,
+        title: "same document".into(),
+    });
+    drain(&mut r);
+    assert_eq!(nav_seq(&r), start + 3, "a title is no navigation");
+    // A reattaching client sees the count in its snapshot.
+    let out = attach(&mut r, B, page, Role::Controller);
+    let seen = out
+        .iter()
+        .find_map(|(_, m)| match m {
+            HostToClient::Attached { snapshot, .. } => Some(snapshot.nav_seq),
+            _ => None,
+        })
+        .expect("attached");
+    assert_eq!(seen, start + 3);
+}
