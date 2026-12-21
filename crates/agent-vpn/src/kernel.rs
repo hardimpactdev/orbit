@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use orbit_proto::lan_route::EndpointRoute;
 use zeroize::Zeroizing;
 
 /// A Curve25519 key: 32 bytes.
@@ -267,6 +268,9 @@ pub trait KernelWg: Send + Sync {
     fn routes(&self, index: u32) -> io::Result<Vec<Route>>;
     fn add_route(&self, index: u32, route: &Route) -> io::Result<()>;
     fn delete_route(&self, index: u32, route: &Route) -> io::Result<()>;
+    /// Looks up the active OS route to `dst` (`RTM_GETROUTE`, like `ip route get <dst>`).
+    /// Returns `Ok(None)` when no usable unicast route exists.
+    fn endpoint_route(&self, dst: IpAddr) -> io::Result<Option<EndpointRoute>>;
     /// The device named `name`, or `None` when no WireGuard device has the name.
     fn device(&self, name: &str) -> io::Result<Option<DeviceState>>;
     /// Applies one change to the device.

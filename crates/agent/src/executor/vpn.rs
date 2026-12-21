@@ -47,7 +47,9 @@ pub fn node_converge(ctx: &Context, params: &Value) -> Result<Value, String> {
         );
     }
     let host = host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)?;
-    apply_peer(&host, &input, params)
+    let out = apply_peer(&host, &input, params)?;
+    ctx.lan_peers_trigger.notify_one();
+    Ok(out)
 }
 
 fn apply_peer(host: &Host, input: &PeerInput, params: &Value) -> Result<Value, String> {
