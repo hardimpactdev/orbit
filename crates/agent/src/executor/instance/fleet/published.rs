@@ -36,25 +36,56 @@ pub enum Binary {
     Agent,
 }
 
+/// Cargo, the release planner, the installed runtime and CI publication can rename independently.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BinaryNames {
+    pub role: Binary,
+    pub cargo_package: &'static str,
+    pub release_token: &'static str,
+    pub executable: &'static str,
+    pub asset_stem: &'static str,
+}
+
 impl Binary {
     pub const ALL: [Self; 2] = [Self::Gateway, Self::Agent];
 
-    /// Its Cargo package and binary name, as `plan.py` names it in `releases`.
-    #[must_use]
-    pub fn package(self) -> &'static str {
+    pub(super) const fn names(self) -> BinaryNames {
         match self {
-            Self::Gateway => "orbit-gateway",
-            Self::Agent => "orbit-agent",
+            Self::Gateway => BinaryNames {
+                role: self,
+                cargo_package: "orbit-gateway",
+                release_token: "orbit-gateway",
+                executable: "orbit-gateway",
+                asset_stem: "orbit-gateway",
+            },
+            Self::Agent => BinaryNames {
+                role: self,
+                cargo_package: "orbit-agent",
+                release_token: "orbit-agent",
+                executable: "orbit-agent",
+                asset_stem: "orbit-agent",
+            },
         }
     }
 
-    /// Its asset on [`TAG`] for `commit`: the Gateway as a bare executable, the agent as a one-file tarball.
+    /// Its asset on [`TAG`] for `commit`.
     #[must_use]
     pub fn asset(self, commit: &str) -> String {
-        match self {
-            Self::Gateway => format!("orbit-gateway-{commit}-linux-{ARCH}"),
-            Self::Agent => format!("orbit-agent-{commit}-linux-{ARCH}.tar.gz"),
-        }
+        self.names().asset(commit)
+    }
+}
+
+impl BinaryNames {
+    pub(super) fn changed_in(self, releases: &[String]) -> bool {
+        releases.iter().any(|token| token == self.release_token)
+    }
+
+    pub(super) fn asset(self, commit: &str) -> String {
+        let suffix = match self.role {
+            Binary::Gateway => "",
+            Binary::Agent => ".tar.gz",
+        };
+        format!("{}-{commit}-linux-{ARCH}{suffix}", self.asset_stem)
     }
 }
 
@@ -430,6 +461,15 @@ fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, String> {
 }
 
 #[cfg(test)]
+pub(super) const DIVERGENT: BinaryNames = BinaryNames {
+    role: Binary::Gateway,
+    cargo_package: "build-package",
+    release_token: "planner-token",
+    executable: "installed-bin",
+    asset_stem: "published-file",
+};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -457,6 +497,24 @@ mod tests {
             Binary::Agent.asset(&c),
             format!("orbit-agent-{c}-linux-x86_64.tar.gz")
         );
+    }
+
+    #[test]
+    fn only_the_published_name_identifies_the_checksum() {
+        let name = DIVERGENT.asset("main");
+        let mut assets = HashMap::from([
+            asset(&name, 10),
+            asset("installed-bin-main-linux-x86_64.sha256", 100),
+        ]);
+        assert!(complete_pair(&assets, &name).is_none());
+        assets.extend([asset("published-file-main-linux-x86_64.sha256", 100)]);
+        let (file, _) = complete_pair(&assets, &name).unwrap();
+        let digest = "b".repeat(64);
+        let wrong = format!("{digest}  installed-bin-main-linux-x86_64");
+        assert!(parse_checksum(wrong.as_bytes(), &file.name).is_err());
+        let checksum = format!("{digest}  published-file-main-linux-x86_64");
+        let wanted = parse_checksum(checksum.as_bytes(), &file.name).unwrap();
+        assert!(verified(&file.name, &"c".repeat(64), &wanted).is_err());
     }
 
     /// A binary counts only with its checksum, each within its bound; CI publishes each binary on its own.
@@ -519,7 +577,7 @@ mod tests {
             let mut bodies = Vec::new();
             for binary in Binary::ALL {
                 let name = binary.asset("main");
-                let bytes = binary.package();
+                let bytes = binary.names().executable;
                 let digest = format!("{:x}", Sha256::digest(bytes));
                 let checksum = format!("{digest}  {name}");
                 for (key, body) in [
@@ -577,11 +635,11 @@ mod tests {
                         let fetched = result.unwrap();
                         assert_eq!(
                             std::fs::read_to_string(fetched.path).unwrap(),
-                            binary.package()
+                            binary.names().executable
                         );
                         assert_eq!(
                             fetched.sha256,
-                            format!("{:x}", Sha256::digest(binary.package()))
+                            format!("{:x}", Sha256::digest(binary.names().executable))
                         );
                     }
                 }
