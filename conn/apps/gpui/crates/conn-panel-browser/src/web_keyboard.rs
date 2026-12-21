@@ -11,9 +11,8 @@
 //! delivers both the exact DOM `KeyboardEvent` and the matching Blink editing `commands` in a
 //! single ordered stream, while respecting page `keydown` `preventDefault()`.
 
-use conn_web::{
-    BrowserView, EditCommand, KeyEvent as WebKeyEvent, KeyEventKind, Modifiers as WebModifiers,
-};
+use conn_web::host_runtime::HostView as BrowserView;
+use conn_web::{EditCommand, KeyEvent as WebKeyEvent, KeyEventKind, Modifiers as WebModifiers};
 use gpui_kit::{Keystroke, Modifiers as GpuiModifiers};
 use serde_json::{Map, Value};
 
@@ -35,7 +34,7 @@ pub(crate) fn standard_edit_command(ks: &Keystroke) -> Option<EditCommand> {
     }
 }
 
-/// Dispatches a GPUI `KeyDownEvent` keystroke into a CEF [`BrowserView`].
+/// Dispatches a GPUI `KeyDownEvent` keystroke into a host page ([`BrowserView`]).
 pub(crate) fn dispatch_key_down(view: &BrowserView, ks: &Keystroke, is_held: bool) {
     let params = cdp_key_down_params(ks, is_held);
     if view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", params) {
@@ -46,7 +45,7 @@ pub(crate) fn dispatch_key_down(view: &BrowserView, ks: &Keystroke, is_held: boo
     }
 }
 
-/// Dispatches a GPUI `KeyUpEvent` keystroke into a CEF [`BrowserView`].
+/// Dispatches a GPUI `KeyUpEvent` keystroke into a host page ([`BrowserView`]).
 pub(crate) fn dispatch_key_up(view: &BrowserView, ks: &Keystroke) {
     let params = cdp_key_up_params(ks);
     if view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", params) {

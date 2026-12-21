@@ -327,7 +327,6 @@ test("bridge loads cleanly with no in-page annotation UI while keeping toolbar, 
     assert.equal(globals.hasBridge, true);
     assert.deepEqual(globals.bridgeKeys, [
       "dismissCredentialInline",
-      "fillCredential",
       "previewCall",
       "previewEval",
     ]);
@@ -340,17 +339,6 @@ test("bridge loads cleanly with no in-page annotation UI while keeping toolbar, 
     assert.equal(globals.hasOverlayHostEl, false);
     assert.equal(globals.markerCount, 0);
     assert.equal(globals.laravelHost, "Conn");
-
-    // Vault autofill still works with origin check.
-    const fill = await page.evaluate(
-      `window.__CONN_GPUI_OVERLAY_BRIDGE__.fillCredential("username", ${JSON.stringify(origin)}, "nick@example.test")`,
-    );
-    assert.deepEqual(fill, { ok: true, status: "filled" });
-    assert.equal(await page.evaluate('document.getElementById("email").value'), "nick@example.test");
-    const wrongOrigin = await page.evaluate(
-      `window.__CONN_GPUI_OVERLAY_BRIDGE__.fillCredential("username", "https://other.example", "bad")`,
-    );
-    assert.deepEqual(wrongOrigin, { ok: false, status: "origin_mismatch" });
 
     // previewCall snapshot still replies over the suppressed console channel.
     await page.evaluate('window.__CONN_GPUI_OVERLAY_BRIDGE__.previewCall("p1", "snapshot", {})');

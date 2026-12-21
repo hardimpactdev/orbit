@@ -3345,7 +3345,7 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
     let origin = session.site_a.clone();
     let (other, other_doc) = session.create(&format!("{}/plain?neighbour", session.site_b));
     let url = format!("{origin}/cred/login?alert=1");
-    let (mut page, document) = session.create(&url);
+    let (page, document) = session.create(&url);
     let id = page.id();
     page.cdp_subscribe(["Network", "Runtime", "Page", "Log", "Debugger"])
         .expect("subscribe");

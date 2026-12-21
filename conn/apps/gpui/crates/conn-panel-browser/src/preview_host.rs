@@ -41,7 +41,9 @@ use conn_preview_driver::{
     PagePolicy, PageTarget, Subscription,
 };
 use conn_state::{BrowserTabId, PanelOwner};
-use conn_web::{CdpHandle, PageControl};
+use conn_web::CdpHandle;
+use conn_web::host_runtime::HostPageControl as PageControl;
+use conn_web_proto::{CredentialField, CredentialSecret, CredentialTarget, FillCredentialOutcome};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -138,7 +140,7 @@ pub struct PageFacts {
 /// The page a tab's handle drives: its Chromium view's, or a scripted one in tests.
 #[derive(Clone)]
 enum Page {
-    Cef(PageControl),
+    Host(PageControl),
     #[cfg(any(test, feature = "test-support"))]
     Scripted(Arc<dyn Cdp>),
 }
@@ -146,7 +148,7 @@ enum Page {
 impl Page {
     fn cdp(&self) -> Arc<dyn Cdp> {
         match self {
-            Self::Cef(control) => Arc::new(CefCdp(control.cdp())),
+            Self::Host(control) => Arc::new(CefCdp(control.cdp())),
             #[cfg(any(test, feature = "test-support"))]
             Self::Scripted(cdp) => cdp.clone(),
         }
@@ -155,7 +157,7 @@ impl Page {
     /// The Chromium view's controls: its dialogs and file pickers. A scripted page has none.
     fn control(&self) -> Option<&PageControl> {
         match self {
-            Self::Cef(control) => Some(control),
+            Self::Host(control) => Some(control),
             #[cfg(any(test, feature = "test-support"))]
             Self::Scripted(_) => None,
         }
@@ -255,7 +257,7 @@ impl BrowserHandle {
 
     /// The Chromium page came or went.
     pub fn set_control(&self, control: Option<PageControl>) {
-        self.set_page(control.map(Page::Cef));
+        self.set_page(control.map(Page::Host));
     }
 
     /// A scripted page came or went, as a Chromium page does in the app.
@@ -470,6 +472,27 @@ impl PageTarget for BrowserHandle {
     fn on_dialog_change(&self, callback: Arc<dyn Fn() + Send + Sync>) {
         // The page's own callback forwards to this slot, whether the page exists yet or not.
         *locked(&self.dialog_listener) = Some(callback);
+    }
+
+    fn host_backed(&self) -> bool {
+        matches!(self.driven_page(), Some(Page::Host(_)))
+    }
+
+    fn credential_locked(&self) -> Option<bool> {
+        self.driven_page()?.control()?.credential_locked()
+    }
+
+    fn fill_credential(
+        &self,
+        expected_origin: &str,
+        field: CredentialField,
+        target: CredentialTarget,
+        value: CredentialSecret,
+        lock_document: bool,
+    ) -> Option<Result<FillCredentialOutcome, String>> {
+        let page = self.driven_page()?;
+        let control = page.control()?;
+        Some(control.fill_credential(expected_origin, field, target, value, lock_document))
     }
 }
 

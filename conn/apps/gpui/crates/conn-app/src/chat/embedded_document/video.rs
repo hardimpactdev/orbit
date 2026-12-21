@@ -328,7 +328,8 @@ impl EmbeddedVideoCard {
         self.page_loaded = false;
         self.src = None;
         self.applied = false;
-        self.surface.update(cx, |surface, _| surface.reload_page());
+        self.surface
+            .update(cx, |surface, cx| surface.reload_page(cx));
         self.start_mint(cx);
         cx.notify();
     }

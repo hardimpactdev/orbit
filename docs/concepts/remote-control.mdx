@@ -1,0 +1,89 @@
+---
+title: "Remote Control tokens"
+description: "How the Hub approves a viewer's connection to a macOS VM's screen and input with a short-lived signed token the guest checks offline."
+---
+
+Remote Control shows a macOS VM Instance's screen and sends it keyboard, mouse and clipboard input. Before a viewer connects, it asks the Hub for a connect token. The guest accepts the connection only with a valid token, which it checks with the Hub's public key and never by calling the Hub. The guest holds no secret.
+
+<Note>Revoking open connections is being built.</Note>
+
+<div className="flow-at" data-chart="remote-control/token"></div>
+
+## Issue a token
+
+Send `POST /api/v1/instances/{instance}/remote-control/token` with no body over HTTP from the viewer's Node. There is no MCP tool, so a token never appears in a transcript.
+
+```sh
+curl -X POST https://gateway.orbit/api/v1/instances/263/remote-control/token
+```
+
+```json
+{"data": {"token": "eyJ2IjoxLCJpbnN0YW5jZV9pZCI6MjYzLC4uLn0.q1f8...", "expires_at": 1766000060, "url": "http://10.44.0.20:3801"}}
+```
+
+The answer carries `Cache-Control: no-store`. `expires_at` is in Unix seconds, 60 seconds after the token was issued. `url` is where the viewer connects: the Instance's Remote Control route on its Node's private address.
+
+The Hub issues a token only when all of these hold:
+
+- the calling Node has a grant to the Instance's Node, or has Gateway authority
+- the Instance is a macOS VMPal Instance, one cloned from a VM template
+- the Instance has its own Remote Control port
+- the Instance is `active` and `awake`
+
+A grant to the Instance's Node means full control: the viewer may watch, type and share the clipboard. There is no watch-only token.
+
+| Status | Code | When |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden` | The caller is not a registered WireGuard peer, or the request comes from a browser origin. |
+| `403` | `node_access.required` | The caller has no grant to the Instance's Node. Without Gateway authority an unknown Instance is refused this way too. |
+| `404` | `not_found` | No Instance has this ID. |
+| `409` | `node.unsupported_platform` | The Instance is not a macOS VMPal Instance. |
+| `409` | `remote_control.unavailable` | The VM was created before Remote Control had its own port. Create it again to use Remote Control. |
+| `409` | `instance.lifecycle_conflict` | The Instance is not `active`, or is `asleep`. |
+
+Issuing a token starts no Operation, contacts no Node and stores nothing.
+
+## Route and guest files
+
+Each new macOS VM Instance gets two ports on its Node: one for its Conn Server and one for Remote Control. The Node forwards the Remote Control port to the guest's port 3780 and publishes it on the Node's private address, beside the Conn Server's route. The guest's Remote Control accepts connections only from that route.
+
+When the VM is created, the Node writes two files into the guest account's home:
+
+- `~/.orbit/remote-control/hub.pub`: the Hub's public key, unpadded base64url
+- `~/.orbit/remote-control/instance.json`: `{"instance_id": 263}`, the Instance the guest serves
+
+VMs created before Remote Control had its own port keep working as they are. They have no Remote Control until they are created again.
+
+## Token format
+
+A token is two unpadded base64url parts joined by a dot:
+
+```text
+base64url(claims JSON) "." base64url(ed25519 signature over the first part's ASCII bytes)
+```
+
+It is not a JWT: there is no header part. The claims are a JSON object with exactly these fields:
+
+| Claim | Type | Meaning |
+| --- | --- | --- |
+| `v` | integer | Claims version, `1`. |
+| `instance_id` | integer | The Instance the token connects to. |
+| `node` | string | The name of the Node the viewer connects from. |
+| `wireguard_ip` | string | That Node's registered WireGuard address. |
+| `scope` | string | `control`: watch, input and clipboard. |
+| `iat` | integer | When the Hub issued the token, Unix seconds. |
+| `exp` | integer | When it expires: `iat` + 60. |
+| `jti` | string | A random 128-bit nonce, unpadded base64url (22 characters). |
+
+The Hub signs with an ed25519 key it derives from its `ORBIT_NATS_SEED` with the label `orbit-remote-control:grant:v1`. This key is used for nothing else. Only its 32-byte public key leaves the Hub.
+
+## Verify a token
+
+The guest verifies with `orbit_proto::remote_control::verify` ([source](https://github.com/hardimpactdev/orbit/blob/main/crates/proto/src/remote_control.rs)), passing the token, the Hub's public key, the Instance it serves and the current time. It refuses a token when:
+
+- the signature does not verify, because the token was changed or another key signed it
+- `v` is not `1`, or `scope` is unknown
+- `instance_id` names another Instance
+- the current time is more than 5 seconds past `exp`
+
+The verifier keeps no state. The guest accepts each `jti` once and remembers it until its `exp` plus 5 seconds has passed, so a token cannot be replayed.

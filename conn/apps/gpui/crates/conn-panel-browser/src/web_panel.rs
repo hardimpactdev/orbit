@@ -978,6 +978,21 @@ fn evaluate_tool_call_on_cdp(
 }
 
 /// The size a hidden panel's page gets until the panel is laid out.
+/// The browser profile of a panel page held to `policy`: a static page its own bridge serves
+/// (`mounted_origin == bridge_origin`) gets a memory-only profile of its own, so static panels
+/// open side by side in several threads, or parked, never share cookies or storage; every other
+/// panel (a stable origin, or one not mounted yet) keeps its persistent profile by panel id.
+fn panel_profile(policy: &PanelNetworkPolicy, panel_id: &str) -> conn_web::BrowserProfile {
+    static NEXT_EPHEMERAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if policy.is_bridge_served() {
+        conn_web::BrowserProfile::Ephemeral(
+            NEXT_EPHEMERAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+    } else {
+        conn_web::BrowserProfile::panel(panel_id)
+    }
+}
+
 const HIDDEN_PAGE_BOUNDS: conn_web::Rect = conn_web::Rect {
     x: 0.0,
     y: 0.0,
@@ -1367,9 +1382,9 @@ impl WebPanelHost {
         let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
         // The page reaches its exact mounted origin and its own bridge, and nothing else: Chromium
         // refuses every other request before it leaves.
-        let network_policy: Arc<dyn conn_web::RequestPolicy> = Arc::new(
-            PanelNetworkPolicy::for_panel(&config, bridge_url_owned.as_deref()),
-        );
+        let panel_policy = PanelNetworkPolicy::for_panel(&config, bridge_url_owned.as_deref());
+        let profile = panel_profile(&panel_policy, &config.id);
+        let network_policy: Arc<dyn conn_web::RequestPolicy> = Arc::new(panel_policy);
         let ax_id = format!("web-panel-{}", config.id);
         let panel_id = config.id.clone();
         let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
@@ -1385,10 +1400,11 @@ impl WebPanelHost {
         let bootstrap_prefix = webmcp_console_prefix.clone();
         let bootstrap_invoke_key = webmcp_invoke_key.clone();
         let surface = cx.new(|cx| {
-            // Every host of this panel id shares the panel's own profile; no other page uses it.
+            // Every host of this panel id shares the panel's own profile, but a static page its
+            // own bridge serves gets one of its own; no other page uses either.
             let mut surface = IsolatedSurface::new_url(
                 surface_url,
-                conn_web::BrowserProfile::panel(panel_id.clone()),
+                profile,
                 ax_id,
                 label.clone(),
                 card_clip,
@@ -1415,17 +1431,13 @@ impl WebPanelHost {
             surface.set_navigation_origin(expected_origin);
             surface.set_request_policy(network_policy);
             surface.set_console_prefix(webmcp_console_prefix);
-            surface.set_document_start_script(move |url| {
-                let origin = bootstrap_origin.as_deref()?;
-                if super::addons::origin_of_url(url).as_deref() != Some(origin) {
-                    return None;
-                }
-                Some(build_webmcp_bootstrap_js(
-                    origin,
-                    &bootstrap_prefix,
-                    &bootstrap_invoke_key,
-                ))
-            });
+            // The WebMCP bootstrap runs before the page's own scripts in documents of exactly the
+            // panel's origin, and nowhere else.
+            if let Some(origin) = bootstrap_origin {
+                let source =
+                    build_webmcp_bootstrap_js(&origin, &bootstrap_prefix, &bootstrap_invoke_key);
+                surface.set_document_start_script(origin, source);
+            }
             surface
         });
         let surface_sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
@@ -2124,7 +2136,8 @@ impl WebPanelHost {
         }
         self.page_loaded = false;
         self.live_tools = None;
-        self.surface.update(cx, |surface, _| surface.reload_page());
+        self.surface
+            .update(cx, |surface, cx| surface.reload_page(cx));
     }
 
     /// Invokes `window.__connPanel.handleToolCall(tool, args)` via CDP `Runtime.evaluate`
@@ -2470,6 +2483,44 @@ mod requests_toolbar_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Static panels its own bridge serves open in several threads at once, or stay parked, each
+    /// in a memory-only profile of its own; a panel at a stable origin, or not mounted yet
+    /// (`None == None` is no static page), keeps its persistent profile by id.
+    #[test]
+    fn static_panels_never_share_a_profile_across_threads() {
+        use conn_web::host_runtime::profile_selector;
+        use conn_web_proto::ProfileSelector;
+        let bridge = "http://127.0.0.1:4310/";
+        let served = PanelNetworkPolicy::new(Some(bridge), Some(bridge));
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| panel_profile(&served, "notes"));
+            let b = scope.spawn(|| panel_profile(&served, "notes"));
+            (a.join().expect("a"), b.join().expect("b"))
+        });
+        let parked = panel_profile(&served, "notes");
+        assert!(matches!(first, conn_web::BrowserProfile::Ephemeral(_)));
+        assert_ne!(first, second, "concurrent static panels");
+        assert_ne!(first, parked, "a parked static panel");
+        assert_ne!(second, parked);
+        for profile in [&first, &second, &parked] {
+            assert_eq!(profile_selector(profile), ProfileSelector::Ephemeral);
+        }
+        let stable = PanelNetworkPolicy::new(Some("https://orbit.test"), Some(bridge));
+        let unmounted = PanelNetworkPolicy::new(None, None);
+        for policy in [&stable, &unmounted] {
+            assert_eq!(
+                panel_profile(policy, "orbit"),
+                conn_web::BrowserProfile::panel("orbit")
+            );
+            assert_eq!(
+                profile_selector(&panel_profile(policy, "orbit")),
+                ProfileSelector::Persistent {
+                    name: "orbit".into()
+                }
+            );
+        }
+    }
 
     /// A panel whose own browser profile cannot be made shows why, and no view is asked for in
     /// any other profile, the shared Browser profile included. Chromium is a stand-in here: it

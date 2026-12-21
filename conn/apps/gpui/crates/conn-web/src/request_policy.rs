@@ -59,6 +59,12 @@ pub trait RequestPolicy: Send + Sync + fmt::Debug {
         None
     }
 
+    /// The same policy as the persistent CEF host enforces it, which evaluates plain data in its
+    /// own process. `None` admits everything there, as an ordinary tab.
+    fn host_network_policy(&self) -> Option<conn_web_proto::NetworkPolicy> {
+        None
+    }
+
     /// The policy the page's profile holds its service and shared workers to: their requests
     /// carry no browser, so the view's own hooks never see them, and one profile's workers serve
     /// every page in it. `None` holds them to this policy itself. A page whose own policy admits

@@ -7,9 +7,10 @@ use orbit_gateway_openapi::{
 };
 use orbit_gateway_operations::{
     Access, Auth, Body, ConnMe, ErrorBody, HeldSession, InstanceResolution, KernelObservation,
-    Method, OPERATIONS, Operation, OperationRecord, ProjectDestination, Response, Schema,
-    conn_environment_session as session, conn_me, instance_resolve as resolve,
+    Method, OPERATIONS, Operation, OperationRecord, ProjectDestination, RemoteControlToken,
+    Response, Schema, conn_environment_session as session, conn_me, instance_resolve as resolve,
     instance_wake as wake, operation_show as show, project_destination_resolve as destination,
+    remote_control_token as remote_control,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -133,6 +134,7 @@ fn missing_duplicate_and_leftover_routes_are_refused() {
         &conn_me::OPERATION,
         &resolve::OPERATION,
         &destination::OPERATION,
+        &remote_control::OPERATION,
     ];
     let err = assemble(DOCUMENT, &without_show, &fixtures()).expect_err("orphan");
     assert_eq!(err, ExportError::Orphan(SHOW_PATH.into()));
@@ -238,6 +240,7 @@ fn http_only_is_explicit_on_every_derived_operation() {
         conn_me::OPERATION.auth,
         resolve::OPERATION.auth,
         destination::OPERATION.auth,
+        remote_control::OPERATION.auth,
     ];
     assert_eq!(
         auth,
@@ -265,6 +268,10 @@ fn http_only_is_explicit_on_every_derived_operation() {
             Auth {
                 access: Access::AnyNodeGrant,
                 http_only: false
+            },
+            Auth {
+                access: Access::ServingNodeGrant,
+                http_only: true
             }
         ],
         "access unchanged"
@@ -340,6 +347,10 @@ fn derived_schemas_agree_with_the_wire_types() {
         "ProjectDestination",
         &json!({ "project_id": 12, "project_slug": "ludix", "instance_id": 263, "effective_root": "public" }),
     );
+    agrees::<RemoteControlToken>(
+        "RemoteControlToken",
+        &json!({ "token": "eyJ2IjoxfQ.c2ln", "expires_at": 1766000060, "url": "http://10.44.0.20:3801" }),
+    );
     let derived = components();
     let names: Vec<&String> = derived.keys().collect();
     assert_eq!(
@@ -353,6 +364,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "ConnMe",
             "InstanceResolution",
             "ProjectDestination",
+            "RemoteControlToken",
             "KernelObservation",
             "TimeObservation",
             "TimeSourceKind",
@@ -651,6 +663,7 @@ fn every_example_decodes_with_its_operation() {
                     "project-destination-resolve" => {
                         destination::decode(r.status, &bytes).map(|_| ())
                     }
+                    "remote-control-token" => remote_control::decode(r.status, &bytes).map(|_| ()),
                     other => panic!("{other}: no reader"),
                 };
                 ok.unwrap_or_else(|err| panic!("{at}: {err}"));

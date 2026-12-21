@@ -1,0 +1,548 @@
+//! [`HostRuntime`] and [`HostView`] against a scripted host on a real socket in this process.
+
+#![expect(clippy::panic, reason = "test helpers panic as assertions")]
+
+use super::*;
+use crate::ipc::{Connection, IpcServer, PeerRequirement};
+use crate::proxy::HostProxy;
+use conn_web_proto::{
+    ClientToHost, ControllerEpoch, DialogId, DocumentCommitted, Hello, LoadingState, PickerId, Role,
+};
+use std::sync::mpsc;
+
+const ARCHIVE: &str = "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
+
+fn hello() -> Hello {
+    Hello::new(ARCHIVE, "dev")
+}
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    _server: IpcServer,
+    host: Connection,
+    live: Arc<Live>,
+}
+
+fn fixture(generation: u64) -> Fixture {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("ns");
+    let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
+    let (host, proxy) = std::thread::scope(|scope| {
+        let accept = scope.spawn(|| {
+            let mut host = server.accept().expect("accept");
+            host.handshake(&hello()).expect("host handshake");
+            host
+        });
+        let proxy =
+            HostProxy::connect(&dir, &PeerRequirement::SameUser, &hello()).expect("connect");
+        (accept.join().expect("accept thread"), proxy)
+    });
+    host.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let live = Arc::new(Live {
+        generation,
+        proxy,
+        session: None,
+        router: Arc::new(Router::default()),
+        stopped: AtomicBool::new(false),
+    });
+    Fixture {
+        _root: root,
+        _server: server,
+        host,
+        live,
+    }
+}
+
+fn snapshot(page: PageId, revision: u64, url: &str, title: &str, locked: bool) -> PageSnapshot {
+    PageSnapshot {
+        page,
+        revision,
+        document: Some(DocumentId(1)),
+        url: url.into(),
+        origin: Some("https://site.test".into()),
+        title: title.into(),
+        loading: LoadingState::Idle,
+        can_go_back: false,
+        can_go_forward: false,
+        controller_epoch: Some(ControllerEpoch(1)),
+        frame: None,
+        devtools_open: false,
+        devtools: None,
+        devtools_parent: None,
+        credential_locked: locked,
+    }
+}
+
+fn recv(host: &mut Connection) -> ClientToHost {
+    host.recv_message::<ClientToHost>().expect("host recv").0
+}
+
+fn push(host: &mut Connection, message: &HostToClient) {
+    host.send_message(message, None).expect("push");
+}
+
+/// Makes a view of page `page` while the host answers as controller with epoch 1.
+fn create(fx: &mut Fixture, page: PageId) -> HostView {
+    std::thread::scope(|scope| {
+        let live = &fx.live;
+        let pending = scope.spawn(move || {
+            HostView::create(
+                live,
+                ViewRequest::new(
+                    crate::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 32.0,
+                        height: 16.0,
+                    },
+                    2.0,
+                    "https://site.test/",
+                    &BrowserProfile::Shared,
+                ),
+            )
+        });
+        let ClientToHost::CreatePage { request, .. } = recv(&mut fx.host) else {
+            panic!("expected CreatePage");
+        };
+        push(
+            &mut fx.host,
+            &HostToClient::Attached {
+                request,
+                role: Role::Controller,
+                epoch: Some(ControllerEpoch(1)),
+                snapshot: snapshot(page, 1, "https://site.test/", "one", false),
+                document_blob: None,
+            },
+        );
+        pending.join().expect("create thread").expect("create")
+    })
+}
+
+/// Routes pushed messages the way the session pump does, until `done`.
+fn pump_until(fx: &Fixture, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out");
+        match fx.live.proxy.next_event(Duration::from_millis(20)) {
+            Ok(event) => fx.live.router.route(event),
+            Err(ProxyError::Timeout) => {}
+            Err(err) => panic!("pump: {err}"),
+        }
+    }
+}
+
+fn picker(page: PageId, id: u64, mode: PickerMode) -> HostToClient {
+    HostToClient::Picker(PickerRequest {
+        id: PickerId(id),
+        page,
+        mode,
+        accept_types: vec![".png".into()],
+        default_name: (mode == PickerMode::Save).then(|| "report.pdf".into()),
+    })
+}
+
+#[test]
+fn socket_paths_fit_sun_path() {
+    let long = PathBuf::from(format!("/var/folders/{}", "x".repeat(120)));
+    for channel in [AppChannel::Release, AppChannel::Dev] {
+        let dir = commander_socket_dir(channel, &std::env::temp_dir(), u32::MAX).expect("dir");
+        assert!(socket_path_fits(&dir), "{}", dir.display());
+        assert!(
+            dir.join(crate::ipc::SOCKET_FILE).as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
+            "{}",
+            dir.display()
+        );
+        let fallback = commander_socket_dir(channel, &long, u32::MAX).expect("fallback");
+        assert!(fallback.starts_with("/tmp"), "{}", fallback.display());
+        assert!(socket_path_fits(&fallback));
+    }
+    let release = commander_socket_dir(AppChannel::Release, Path::new("/t"), 42).expect("r");
+    let dev = commander_socket_dir(AppChannel::Dev, Path::new("/t"), 42).expect("d");
+    assert_ne!(
+        release, dev,
+        "the development channel has its own namespace"
+    );
+    assert!(dev.to_string_lossy().contains("dev"));
+}
+
+#[test]
+fn profiles_map_to_host_selectors() {
+    assert_eq!(
+        profile_selector(&BrowserProfile::Shared),
+        ProfileSelector::Shared
+    );
+    assert_eq!(
+        profile_selector(&BrowserProfile::Ephemeral(3)),
+        ProfileSelector::Ephemeral
+    );
+    assert_eq!(
+        profile_selector(&BrowserProfile::panel("orbit")),
+        ProfileSelector::Persistent {
+            name: "orbit".into()
+        }
+    );
+    let hashed = persistent_profile_name("a panel/with spaces");
+    assert!(hashed.starts_with("p-") && hashed.len() <= 64, "{hashed}");
+    assert_eq!(hashed, persistent_profile_name("a panel/with spaces"));
+    assert_ne!(hashed, persistent_profile_name("another"));
+    assert!(persistent_profile_name("..").starts_with("p-"));
+    assert!(persistent_profile_name(&"x".repeat(65)).starts_with("p-"));
+}
+
+#[test]
+fn keys_map_to_sequenced_input() {
+    let down = key_input(&KeyEvent {
+        kind: KeyEventKind::RawKeyDown,
+        windows_key_code: 65,
+        character: u16::from(b'a'),
+        ..KeyEvent::default()
+    });
+    assert_eq!(
+        down,
+        InputEvent::Key {
+            phase: KeyPhase::Down,
+            key_code: 65,
+            text: Some("a".into()),
+            modifiers: conn_web_proto::Modifiers::default(),
+        }
+    );
+    // A control character is no text; a key up carries none.
+    let enter = key_input(&KeyEvent {
+        kind: KeyEventKind::Char,
+        windows_key_code: 13,
+        character: 13,
+        ..KeyEvent::default()
+    });
+    assert!(matches!(enter, InputEvent::Key { text: None, .. }));
+    let up = key_input(&KeyEvent {
+        kind: KeyEventKind::KeyUp,
+        character: u16::from(b'a'),
+        ..KeyEvent::default()
+    });
+    assert!(matches!(
+        up,
+        InputEvent::Key {
+            phase: KeyPhase::Up,
+            text: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn events_wait_for_the_view_and_its_callbacks() {
+    let mut fx = fixture(1);
+    let page = PageId(4);
+    // Pushed before the view exists: kept for it.
+    push(
+        &mut fx.host,
+        &HostToClient::Load(LoadEvent::Start {
+            page,
+            url: "https://site.test/early".into(),
+        }),
+    );
+    // Make sure the proxy queued it before the page registers.
+    let early = fx
+        .live
+        .proxy
+        .next_event(Duration::from_secs(5))
+        .expect("early");
+    fx.live.router.route(early);
+    let view = create(&mut fx, page);
+    let (tx, rx) = mpsc::channel();
+    let start_tx = tx.clone();
+    view.on_load_start(move |url| {
+        let _ = start_tx.send(format!("start {url}"));
+    });
+    view.on_load_end(move |url, status| {
+        let _ = tx.send(format!("end {url} {status}"));
+    });
+    push(
+        &mut fx.host,
+        &HostToClient::Load(LoadEvent::End {
+            page,
+            url: "https://site.test/early".into(),
+            status: 200,
+        }),
+    );
+    pump_until(&fx, || {
+        view.sink
+            .paused
+            .lock()
+            .map_or(0, |p| p.as_ref().map_or(0, VecDeque::len))
+            == 2
+    });
+    assert!(rx.try_recv().is_err(), "nothing before resume");
+    view.resume_events();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)).expect("start"),
+        "start https://site.test/early"
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)).expect("end"),
+        "end https://site.test/early 200"
+    );
+    assert_eq!(view.load_count(), 1);
+}
+
+#[test]
+fn a_save_picker_never_reaches_the_agents_interception() {
+    let mut fx = fixture(1);
+    let page = PageId(5);
+    let view = create(&mut fx, page);
+    let (tx, rx) = mpsc::channel();
+    view.on_picker(move |picker| {
+        let _ = tx.send(picker);
+    });
+    view.resume_events();
+    let control = view.control().expect("control");
+    control.set_intercept_file_dialogs(true);
+
+    push(&mut fx.host, &picker(page, 1, PickerMode::Save));
+    let save = {
+        let mut got = None;
+        pump_until(&fx, || {
+            if let Ok(picker) = rx.try_recv() {
+                got = Some(picker);
+            }
+            got.is_some()
+        });
+        got.expect("save picker")
+    };
+    assert_eq!(save.mode, PickerMode::Save, "downloads go to the owner");
+    assert_eq!(control.pending_file_chooser(), None);
+
+    for (id, mode) in [
+        (2, PickerMode::Open),
+        (3, PickerMode::OpenMultiple),
+        (4, PickerMode::OpenFolder),
+    ] {
+        push(&mut fx.host, &picker(page, id, mode));
+        pump_until(&fx, || control.pending_file_chooser().is_some());
+        assert_eq!(
+            control.pending_file_chooser().map(|p| p.multiple),
+            Some(mode == PickerMode::OpenMultiple)
+        );
+        assert!(rx.try_recv().is_err(), "uploads are held for the agent");
+        assert!(control.resolve_file_chooser(&["/tmp/a.png".into()]));
+        let ClientToHost::PickerReply(reply) = recv(&mut fx.host) else {
+            panic!("expected a picker reply");
+        };
+        assert_eq!(reply.id, PickerId(id));
+        assert_eq!(reply.paths, vec!["/tmp/a.png".to_owned()]);
+    }
+}
+
+#[test]
+fn unanswered_dialogs_and_pickers_are_cancelled() {
+    let mut fx = fixture(1);
+    let page = PageId(6);
+    let view = create(&mut fx, page);
+    view.resume_events();
+    push(
+        &mut fx.host,
+        &HostToClient::Dialog(DialogRequest {
+            id: DialogId(9),
+            page,
+            document: DocumentId(1),
+            origin: "https://site.test".into(),
+            kind: DialogKind::Confirm {
+                message: "sure?".into(),
+            },
+        }),
+    );
+    push(&mut fx.host, &picker(page, 10, PickerMode::Save));
+    let mut replies = Vec::new();
+    std::thread::scope(|scope| {
+        let host = &mut fx.host;
+        let reader = scope.spawn(move || {
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                got.push(recv(host));
+            }
+            got
+        });
+        let live = &fx.live;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !reader.is_finished() && Instant::now() < deadline {
+            if let Ok(event) = live.proxy.next_event(Duration::from_millis(20)) {
+                live.router.route(event);
+            }
+        }
+        replies = reader.join().expect("reader");
+    });
+    assert!(replies.iter().any(|m| matches!(
+        m,
+        ClientToHost::DialogReply(r) if r.id == DialogId(9) && !r.accept
+    )));
+    assert!(replies.iter().any(|m| matches!(
+        m,
+        ClientToHost::PickerReply(r) if r.id == PickerId(10) && r.paths.is_empty()
+    )));
+}
+
+#[test]
+fn intercepted_dialogs_go_to_the_agent_and_back_to_the_user() {
+    let mut fx = fixture(1);
+    let page = PageId(8);
+    let view = create(&mut fx, page);
+    let (tx, rx) = mpsc::channel();
+    view.on_dialog(move |dialog| {
+        let _ = tx.send(dialog.id);
+    });
+    view.resume_events();
+    let control = view.control().expect("control");
+    control.set_intercept_dialogs(true);
+    push(
+        &mut fx.host,
+        &HostToClient::Dialog(DialogRequest {
+            id: DialogId(1),
+            page,
+            document: DocumentId(1),
+            origin: "https://site.test".into(),
+            kind: DialogKind::Prompt {
+                message: "name".into(),
+                default_text: "x".into(),
+            },
+        }),
+    );
+    pump_until(&fx, || control.pending_js_dialog().is_some());
+    let info = control.pending_js_dialog().expect("held");
+    assert_eq!(info.dialog_type, "prompt");
+    assert_eq!(info.default_value, "x");
+    // Interception ends: the held dialog goes to the user.
+    control.set_intercept_dialogs(false);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("to the user"),
+        DialogId(1)
+    );
+    assert_eq!(control.pending_js_dialog(), None);
+}
+
+#[test]
+fn the_lock_and_document_come_from_the_snapshot() {
+    let mut fx = fixture(3);
+    let page = PageId(2);
+    let view = create(&mut fx, page);
+    view.resume_events();
+    let control = view.control().expect("control");
+    assert_eq!(control.credential_locked(), Some(false));
+    assert_eq!(control.host_generation(), 3);
+    assert_eq!(
+        view.document(),
+        Some((DocumentId(1), "https://site.test".to_owned()))
+    );
+    push(
+        &mut fx.host,
+        &HostToClient::Snapshot(snapshot(page, 2, "https://site.test/x", "t", true)),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while control.credential_locked() != Some(true) {
+        assert!(Instant::now() < deadline, "lock never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(view.credential_locked());
+    // A closed page has no lock state: callers fail closed.
+    push(
+        &mut fx.host,
+        &HostToClient::PageClosed {
+            page,
+            reason: CloseReason::Crashed,
+        },
+    );
+    pump_until(&fx, || view.closed().is_some());
+    assert_eq!(control.credential_locked(), None);
+    assert!(view.cdp().is_none());
+}
+
+#[test]
+fn a_new_document_commit_is_reported_with_a_rising_serial() {
+    let mut fx = fixture(1);
+    let page = PageId(3);
+    let view = create(&mut fx, page);
+    let (tx, rx) = mpsc::channel();
+    view.on_document_commit(move |serial, url| {
+        let _ = tx.send((serial, url.to_owned()));
+    });
+    view.resume_events();
+    for (doc, url) in [(2, "https://a.test/"), (3, "http://b.test/")] {
+        push(
+            &mut fx.host,
+            &HostToClient::DocumentCommitted(DocumentCommitted {
+                page,
+                document: DocumentId(doc),
+                url: url.into(),
+                origin: url.trim_end_matches('/').into(),
+            }),
+        );
+    }
+    pump_until(&fx, || {
+        view.sink.document_serial.load(Ordering::Acquire) == 2
+    });
+    assert_eq!(rx.recv().expect("one"), (1, "https://a.test/".to_owned()));
+    assert_eq!(rx.recv().expect("two"), (2, "http://b.test/".to_owned()));
+}
+
+#[test]
+fn dropping_a_view_closes_its_page_and_detach_keeps_it() {
+    let mut fx = fixture(1);
+    let view = create(&mut fx, PageId(11));
+    drop(view);
+    assert!(matches!(
+        recv(&mut fx.host),
+        ClientToHost::ClosePage {
+            page: PageId(11),
+            ..
+        }
+    ));
+    let view = create(&mut fx, PageId(12));
+    view.detach();
+    assert!(matches!(
+        recv(&mut fx.host),
+        ClientToHost::Detach { page: PageId(12) }
+    ));
+}
+
+#[test]
+fn a_stopped_session_fails_its_pages() {
+    let mut fx = fixture(1);
+    let view = create(&mut fx, PageId(13));
+    let (tx, rx) = mpsc::channel();
+    view.on_closed(move |reason| {
+        let _ = tx.send(reason);
+    });
+    view.resume_events();
+    fx.live.stop(CloseReason::Crashed);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)),
+        Ok(CloseReason::Crashed)
+    );
+    assert_eq!(view.closed(), Some(CloseReason::Crashed));
+}
+
+#[test]
+fn a_shutdown_during_a_start_cancels_it() {
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    let (entered_tx, entered) = mpsc::channel();
+    let start = std::thread::spawn(move || {
+        runtime.start(Box::new(move |_progress, cancel: Arc<AtomicBool>| {
+            let _ = entered_tx.send(());
+            while !cancel.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(LaunchError::cancelled_for_test())
+        }))
+    });
+    entered.recv().expect("start entered");
+    assert!(runtime.is_starting());
+    runtime.shutdown();
+    assert!(!runtime.is_starting(), "shutdown waited for the start");
+    assert!(start.join().expect("start").is_err());
+    assert!(runtime.is_quitting());
+    assert!(matches!(
+        runtime.start(Box::new(|_, _| Err(LaunchError::cancelled_for_test()))),
+        Err(WebError::NotRunning)
+    ));
+}

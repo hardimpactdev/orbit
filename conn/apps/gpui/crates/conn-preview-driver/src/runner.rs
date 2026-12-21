@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use conn_web_proto::{CredentialField, CredentialSecret, CredentialTarget, FillCredentialOutcome};
+
 use crate::PageError;
 use crate::cdp::Cdp;
 use crate::page;
@@ -63,6 +65,89 @@ pub trait PageTarget: Send + Sync + 'static {
     fn on_dialog_change(&self, callback: Arc<dyn Fn() + Send + Sync>);
     /// Whether an agent action is running on the page (for the host's indicators).
     fn set_agent_active(&self, _active: bool) {}
+    /// Whether the page lives in the persistent CEF host, which holds its credential lock and
+    /// fills credentials atomically. A scripted page does not.
+    fn host_backed(&self) -> bool {
+        false
+    }
+    /// The host's credential lock of the committed document, read from its snapshot (never by
+    /// running a script). `None` for a scripted page, and for a host page whose state is not
+    /// known (closed, or no state yet): callers then fail closed.
+    fn credential_locked(&self) -> Option<bool> {
+        None
+    }
+    /// Writes a credential through the host's atomic fill into the document committed at
+    /// `expected_origin`. `None` for a scripted page.
+    fn fill_credential(
+        &self,
+        _expected_origin: &str,
+        _field: CredentialField,
+        _target: CredentialTarget,
+        _value: CredentialSecret,
+        _lock_document: bool,
+    ) -> Option<Result<FillCredentialOutcome, String>> {
+        None
+    }
+}
+
+/// The error for a document whose saved credentials block an operation.
+fn credential_lock_error(what: &str) -> OperationError {
+    OperationError::new(
+        "PreviewAutomationCredentialLockError",
+        format!("Saved credentials block {what} in this document."),
+        None,
+    )
+}
+
+/// The error for a host page whose lock state is unknown: nothing that could expose the document
+/// runs.
+fn lock_unavailable() -> OperationError {
+    OperationError::new(
+        "PreviewAutomationCredentialLockError",
+        "The page's credential lock state is unavailable. Try again.",
+        None,
+    )
+}
+
+/// The host's field for a `credentialFill` request's `field`.
+fn credential_field(field: &Value) -> Option<CredentialField> {
+    match field.as_str()? {
+        "username" | "email" => Some(CredentialField::Username),
+        "password" => Some(CredentialField::Password),
+        "otp" | "totp" | "oneTimeCode" | "one_time_code" => Some(CredentialField::Otp),
+        _ => None,
+    }
+}
+
+/// The input a `credentialFill` request targets: its `selector`, else the one input of the
+/// field's kind (never the focused one: the agent did not focus it).
+fn credential_target(input: &Value) -> CredentialTarget {
+    match input
+        .get("selector")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(selector) => CredentialTarget::Selector(selector.to_owned()),
+        None => CredentialTarget::Auto {
+            prefer_focused: false,
+        },
+    }
+}
+
+/// A host fill's outcome as the agent's `status`.
+fn fill_status(outcome: FillCredentialOutcome) -> &'static str {
+    match outcome {
+        FillCredentialOutcome::Filled { .. } => "filled",
+        FillCredentialOutcome::OriginMismatch | FillCredentialOutcome::DocumentChanged => {
+            "origin_mismatch"
+        }
+        FillCredentialOutcome::FieldNotFound => "field_not_found",
+        FillCredentialOutcome::IncompatibleField => "not_editable",
+        FillCredentialOutcome::Busy
+        | FillCredentialOutcome::InsertFailed
+        | FillCredentialOutcome::TimedOut
+        | FillCredentialOutcome::Rejected { .. } => "insert_failed",
+    }
 }
 
 /// Limits on what agents may do on a page, such as a Conn web panel.
@@ -603,8 +688,17 @@ impl DesktopTabRunner {
         Ok(())
     }
 
+    /// The credential lock: the host's for a host page (failing closed when it is unknown), the
+    /// page's own flag otherwise.
+    async fn locked(&self) -> Result<bool, OperationError> {
+        if self.target.host_backed() {
+            return self.target.credential_locked().ok_or_else(lock_unavailable);
+        }
+        Ok(page::credential_locked(&*self.cdp()?).await?)
+    }
+
     async fn assert_script_allowed(&self) -> Result<(), OperationError> {
-        if page::credential_locked(&*self.cdp()?).await? {
+        if self.locked().await? {
             return Err(OperationError::new(
                 "PreviewAutomationCredentialLockError",
                 "Saved credentials block scripts in this document.",
@@ -652,7 +746,7 @@ impl DesktopTabRunner {
             PreviewAutomationOperation::Status => self.status().await,
             PreviewAutomationOperation::CredentialLock => Ok(json!({
                 "tabId": self.binding.tab_id,
-                "locked": page::credential_locked(&*self.cdp()?).await?,
+                "locked": self.locked().await?,
                 "available": true,
             })),
             PreviewAutomationOperation::Snapshot => {
@@ -669,7 +763,12 @@ impl DesktopTabRunner {
                         "A browser dialog is pending. Read preview_status and use preview_dialog first.",
                     ));
                 }
-                self.refresh_secrets().await?;
+                // A credential fill reads no inputs first (the value goes in through the host),
+                // and nothing reads a locked document's inputs.
+                let fill = request.operation == PreviewAutomationOperation::CredentialFill;
+                if !fill && !(self.target.host_backed() && self.locked().await?) {
+                    self.refresh_secrets().await?;
+                }
                 let _acting = Acting::start(self);
                 self.act(request, deadline).await
             }
@@ -677,6 +776,9 @@ impl DesktopTabRunner {
     }
 
     async fn status(&self) -> OpResult {
+        if self.target.host_backed() {
+            return self.host_status().await;
+        }
         let dialog = self.target.pending_dialog();
         let (title, viewport) = if dialog.is_some() {
             (self.target.title(), self.lock().last_viewport)
@@ -740,7 +842,113 @@ impl DesktopTabRunner {
         Ok(result)
     }
 
+    /// `status` of a host page, from the host's snapshot alone: no script runs in the page. While
+    /// the document is credential-locked its title (page-controlled, and possibly showing what
+    /// was filled) is blank, the cached one included, the viewport is the last one read, and its
+    /// inputs are not read; its address stays, so an agent can fill the next field.
+    async fn host_status(&self) -> OpResult {
+        let locked = self
+            .target
+            .credential_locked()
+            .ok_or_else(lock_unavailable)?;
+        let dialog = self.target.pending_dialog();
+        let title = if locked {
+            String::new()
+        } else {
+            self.target.title()
+        };
+        let viewport = if locked || dialog.is_some() {
+            self.lock().last_viewport
+        } else {
+            Some(self.viewport().await?)
+        };
+        // The lock may have landed while the viewport was read.
+        let locked = locked || self.target.credential_locked() != Some(false);
+        let title = if locked { String::new() } else { title };
+        let url = self.target.url();
+        let owner = if self.acting.load(Ordering::Acquire) {
+            "agent"
+        } else {
+            "unclaimed"
+        };
+        let setting = self.lock().setting.clone();
+        let mut result = json!({
+            "available": true,
+            "visible": true,
+            "tabId": self.binding.tab_id,
+            "url": url,
+            "title": title,
+            "loading": false,
+            "credentialLocked": locked,
+            "viewportSetting": setting,
+            "viewport": viewport.map(|(width, height)| json!({"width": width, "height": height})),
+            "dialog": dialog.map(|d| json!({
+                "type": d.dialog_type,
+                "message": d.message,
+                "defaultValue": d.default_value,
+            })),
+            "fileChooser": self.target.pending_file_chooser().map(|c| json!({
+                "multiple": c.multiple,
+                "accept": c.accept,
+            })),
+            "control": {"owner": owner, "ownedByCaller": true, "generation": 0},
+            "tabs": [{
+                "tabId": self.binding.tab_id,
+                "url": url,
+                "host": self.binding.device_name,
+                "runtime": "desktop",
+                "owner": owner,
+            }],
+        });
+        if !locked && self.target.pending_dialog().is_none() {
+            self.refresh_secrets().await?;
+        }
+        page::redact(&mut result, &self.lock().secrets.clone());
+        Ok(result)
+    }
+
+    /// `credentialFill` on a host page: the host checks the document and origin and inserts the
+    /// value in one step; no script of the agent's or the page's sees it. A password or code
+    /// locks the document; a username does not, so the next field can still be filled.
+    fn host_fill(&self, input: &Value) -> OpResult {
+        let status = |status: &str| Ok(json!({ "status": status }));
+        let expected = input
+            .get("expectedOrigin")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if origin_of(&self.target.url()).as_deref() != Some(expected) {
+            return status("origin_mismatch");
+        }
+        let field = credential_field(input.get("field").unwrap_or(&Value::Null))
+            .ok_or_else(|| OperationError::execution("Unknown credential field."))?;
+        let value = input
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| OperationError::execution("The credential has no value."))?;
+        if field != CredentialField::Username {
+            let mut state = self.lock();
+            if !state.secrets.iter().any(|held| held == value) {
+                state.secrets.push(value.to_owned());
+            }
+        }
+        let outcome = self
+            .target
+            .fill_credential(
+                expected,
+                field,
+                credential_target(input),
+                CredentialSecret::new(value),
+                field != CredentialField::Username,
+            )
+            .ok_or_else(lock_unavailable)?
+            .map_err(OperationError::execution)?;
+        status(fill_status(outcome))
+    }
+
     async fn snapshot(&self, input: &Value) -> OpResult {
+        if self.target.host_backed() && self.locked().await? {
+            return Err(credential_lock_error("snapshots"));
+        }
         if self.target.pending_dialog().is_some() {
             return Err(OperationError::interrupted(
                 "dialogPending",
@@ -927,6 +1135,9 @@ impl DesktopTabRunner {
                     self.target.resolve_file_chooser(&paths);
                 }
                 Ok(json!({}))
+            }
+            PreviewAutomationOperation::CredentialFill if self.target.host_backed() => {
+                self.host_fill(input)
             }
             PreviewAutomationOperation::CredentialFill => {
                 self.assert_script_allowed().await?;

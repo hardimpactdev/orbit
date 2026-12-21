@@ -268,11 +268,12 @@ pub(super) enum Seen {
 }
 
 /// How a loopback server answers `orchestration.dispatchCommand`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum DispatchReply {
     Accept,
-    /// A refusal, after `delay`.
-    Refuse(Duration),
+    /// A refusal, sent once the test signals the gate (`notify_one`), so a test controls
+    /// exactly when it arrives.
+    RefuseWhen(std::sync::Arc<tokio::sync::Notify>),
 }
 
 /// How a loopback server answers `annotations.create`, `.claim`, `.release` and `.complete`.
@@ -311,6 +312,7 @@ fn spawn_server(
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let seen = seen_tx.clone();
+                let reply = reply.clone();
                 tokio::spawn(async move {
                     let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
                         return;
@@ -369,14 +371,15 @@ fn spawn_server(
                             match req.tag.as_str() {
                                 "orchestration.dispatchCommand" => {
                                     let _ = seen.send(Seen::Dispatch(req.payload));
-                                    match reply {
+                                    match &reply {
                                         DispatchReply::Accept => {
                                             let _ = out_tx.send(ok(req.id, json!({"sequence": 1})));
                                         }
-                                        DispatchReply::Refuse(delay) => {
+                                        DispatchReply::RefuseWhen(gate) => {
                                             let out_tx = out_tx.clone();
+                                            let gate = std::sync::Arc::clone(gate);
                                             tokio::spawn(async move {
-                                                tokio::time::sleep(delay).await;
+                                                gate.notified().await;
                                                 let _ = out_tx.send(conn_ws::FromServer::Exit {
                                                     request_id: req.id,
                                                     exit: conn_ws::Exit::fail(json!({

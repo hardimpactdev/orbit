@@ -39,11 +39,13 @@ pub const LIFETIME_SECS: i64 = 3600;
 const REALTIME_GRANT_SECS: i64 = 15 * 60;
 
 /// The Gateway's NATS keys, all derived from `ORBIT_NATS_SEED`: the callout issuer (an account
-/// key), the Gateway's own user, and the realtime grant signing key.
+/// key), the Gateway's own user, the realtime grant signing key and the Remote Control connect token
+/// signing key ([`crate::remote_control`]).
 pub struct Keys {
     issuer: KeyPair,
     gateway: KeyPair,
     realtime_grant: [u8; 32],
+    pub(crate) remote_control: ed25519_dalek::SigningKey,
 }
 
 impl std::fmt::Debug for Keys {
@@ -72,6 +74,9 @@ impl Keys {
             issuer: nkey("orbit-nats-account:issuer", KeyPairType::Account)?,
             gateway: nkey("orbit-nats-user:gateway", KeyPairType::User)?,
             realtime_grant: derive("orbit-nats-realtime:grant:v1"),
+            remote_control: ed25519_dalek::SigningKey::from_bytes(&derive(
+                crate::remote_control::KEY_LABEL,
+            )),
         })
     }
 
@@ -877,7 +882,7 @@ pub mod tests {
             );
         }
     }
-    pub(super) const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    pub(crate) const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
     #[test]
     fn server_config_renders_through_orbit_proto_byte_for_byte() {

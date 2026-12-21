@@ -36,7 +36,8 @@ fn answering(
     create: fn() -> Result<Value, ActionError>,
     destroy: fn() -> Result<Value, ActionError>,
 ) {
-    state.conn_ports = (3800, 3800);
+    // Room for one VM: its Conn port and its Remote Control port.
+    state.conn_ports = (3800, 3801);
     let agent = Agent::new(move |kind, _| match kind {
         action::INSTANCE_CREATE => create(),
         action::INSTANCE_DESTROY => destroy(),
@@ -234,6 +235,14 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
     );
     assert_eq!(order.params["conn"]["title"], "shop");
     assert_eq!(order.params["conn"]["port"], 3800);
+    // The second port and the Hub's key, for the guest's Remote Control.
+    let remote_control: orbit_proto::remote_control::CreateParam =
+        serde_json::from_value(order.params["remote_control"].clone()).unwrap();
+    assert_eq!(remote_control.port, 3801);
+    assert_eq!(
+        remote_control.public_key(),
+        Some(s.nats_keys.remote_control_public_key())
+    );
     // The VM clones a template: the order names no default, no seed and no checkout of its own.
     for linux_only in [
         "source",
@@ -264,7 +273,10 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
         idb::vm_template(id).await.unwrap().as_deref(),
         Some("mac-base")
     );
-    assert!(cdb::get(id).await.unwrap().is_some());
+    assert_eq!(
+        cdb::get(id).await.unwrap().unwrap().remote_control_port,
+        Some(3801)
+    );
     assert_eq!(
         cdb::get(id)
             .await
@@ -387,7 +399,7 @@ async fn a_macos_node_without_a_free_conn_port_refuses_at_once(app: Application)
     let s = state(&app).await;
     mac_node(&s, NODE, "macos", true).await;
     let project = project().await;
-    // The node's one Conn port is another Instance's.
+    // The node's first port is another Instance's, so the VM finds a Conn port but no Remote Control port.
     let other =
         crate::api::instances::tests::instance_on(NODE, "blog", "laravel-app", "active").await;
     cdb::reserve(other, NODE, "10.44.0.20", s.conn_ports, Utc::now())

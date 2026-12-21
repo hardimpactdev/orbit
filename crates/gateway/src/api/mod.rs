@@ -29,6 +29,7 @@ pub use orbit_gateway_processes::api::processes;
 pub use orbit_gateway_projects::api::projects;
 pub use orbit_gateway_projects::api::pull_requests;
 mod realtime;
+pub(crate) mod remote_control;
 pub use orbit_gateway_instances::api::seed_archives;
 pub use orbit_gateway_nodes::api::vpn;
 pub use orbit_gateway_routes::api::routes;
@@ -54,6 +55,8 @@ mod conn_thread_filings_tests;
 mod idempotency_tests;
 #[cfg(test)]
 mod node_fifo_tests;
+#[cfg(test)]
+mod remote_control_tests;
 #[cfg(test)]
 mod resolve_tests;
 #[cfg(test)]
@@ -155,6 +158,7 @@ pub fn routes(route: &mut Router) {
             node_relocate::routes(route);
             firewall_rules::routes(route);
             conn::routes(route);
+            remote_control::routes(route);
             converge::routes(route);
             operations::routes(route);
             processes::routes(route);

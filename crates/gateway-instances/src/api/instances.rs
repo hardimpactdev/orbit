@@ -1518,6 +1518,20 @@ async fn create_instance(
                 ),
             ));
         }
+        // A macOS VM also gets a second node port from the same range, for its guest's Remote Control.
+        if c.runner.is_some()
+            && cdb::reserve_remote_control(instance.id, state.conn_ports, Utc::now())
+                .await?
+                .is_none()
+        {
+            return Err(ApiError::conflict(
+                "conn.port_unavailable",
+                format!(
+                    "node {} has no free Remote Control port in {}-{}",
+                    node.name, state.conn_ports.0, state.conn_ports.1
+                ),
+            ));
+        }
         if let Some(domain) = &c.domain {
             ensure_create_route(state, instance.id, &instance.node, domain, &[]).await?;
         }

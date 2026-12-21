@@ -59,6 +59,7 @@ target="${CARGO_TARGET_DIR:-$PWD/target}"
 case " $* " in
   *" -p conn-app "*) package=conn-app; outs=(conn-app) ;;
   *" -p conn-browser-panel -p conn-database "*) package=helpers; outs=(conn-browser-panel conn-database-helper) ;;
+  *" -p conn-cef-host "*) package=conn-cef-host; outs=(conn-cef-host) ;;
   *) exit 2 ;;
 esac
 [[ "${STUB_CARGO_FAIL:-}" != "$package" ]] || exit 101
@@ -204,8 +205,23 @@ else
   [[ -z "$(leftovers "$repo/out")" ]] || fail "install: staging folder left behind"
   # The scratch tree is no git checkout, so there is no commit to pass to the build.
   want="$repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-app
-$repo|unset|unset|build --profile dev-daily -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper"
+$repo|unset|unset|build --profile dev-daily -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper
+$repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-cef-host --bin conn-cef-host"
   [[ "$(cat "$repo/cargo.log")" == "$want" ]] || fail "install: unexpected cargo calls: $(cat "$repo/cargo.log")"
+  # The persistent CEF host is nested, an agent app of its own, and signed before Commander.
+  host="$dest/Contents/Helpers/Commander CEF Host.app"
+  [[ -x "$host/Contents/MacOS/conn-cef-host" ]] || fail "install: conn-cef-host is not nested"
+  [[ ! -e "$dest/Contents/MacOS/conn-cef-helper" ]] || fail "install: a flat CEF helper ships"
+  hplist() { /usr/libexec/PlistBuddy -c "Print :$1" "$host/Contents/Info.plist" 2>/dev/null; }
+  [[ "$(hplist CFBundleIdentifier)" == "com.nckrtl.conn.dev.cef-host" ]] || fail "install: wrong host bundle id"
+  [[ "$(hplist CFBundleExecutable)" == "conn-cef-host" ]] || fail "install: wrong host executable"
+  [[ "$(hplist LSUIElement)" == "true" ]] || fail "install: the host is not an agent app"
+  [[ -z "$(hplist CFBundleURLTypes)" ]] || fail "install: the host declares URL schemes"
+  plutil -convert xml1 -o - "$host/Contents/Info.plist" | cmp -s - "$host/Contents/Info.plist" \
+    || fail "install: the host's Info.plist is not in canonical XML form"
+  codesign --verify --strict "$host" 2> /dev/null || fail "install: the nested host does not verify"
+  signed_id="$(codesign -dv "$host" 2>&1 | sed -n 's/^Identifier=//p' || true)"
+  [[ "$signed_id" == "com.nckrtl.conn.dev.cef-host" ]] || fail "install: host signed as '$signed_id'"
 
   # A second install replaces the bundle whole: nothing of the old one stays.
   : > "$dest/Contents/Resources/stale"

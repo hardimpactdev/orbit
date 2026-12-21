@@ -1,0 +1,59 @@
+# Swamp proof cases for `remote-control:token`.
+# POST /api/v1/instances/{instance}/remote-control/token issues a 60-second ed25519 connect token for a macOS VMPal
+# Instance to a caller with a grant to the Instance's node or Gateway authority. A read of records only: no Operation,
+# node contact or record.
+#
+# The Linux fan-out fleet has no macOS VMPal node, so these cases prove admission and the typed refusals there. The
+# 200 answer with its `url`, `409 remote_control.unavailable` for a VM created before Remote Control had its own port,
+# and the offline verification are proved by the Gateway's HTTP tests (`cargo test -p orbit-gateway remote_control`),
+# the Hub's (`cargo test -p orbit-gateway-core remote_control`) and the verifier's (`cargo test -p orbit-proto
+# remote_control`); a fleet with a macOS node adds those cases.
+command: remote-control:token
+chart: remote-control/token
+target: app-dev
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refusals-without-a-macos-instance
+    batch: no-grant
+    exclusive: true
+    timeout: 1200
+    covers: [refused, not-found, unsupported-platform, current-grant, no-operation]
+    summary: >-
+      An unknown Instance answers 404 not_found for Gateway authority. A Linux Instance on app-dev answers
+      409 node.unsupported_platform, for Gateway authority and for app-prod once it holds a grant to app-dev; without
+      that grant app-prod is refused 403 node_access.required. Nothing starts and no token is issued.
+    setup:
+      - project_fixture: {as: shop, type: laravel-app, root: public}
+      - instance_fixture: {as: linux, project: "${shop.slug}", node: app-dev, name: default}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: instances/999999999/remote-control/token
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: POST
+              path: "instances/${linux.id}/remote-control/token"
+              expect: {status: 409, code: node.unsupported_platform, request: none}
+          - api:
+              method: POST
+              path: "instances/${linux.id}/remote-control/token"
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+          - api: {method: PUT, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: POST
+              path: "instances/${linux.id}/remote-control/token"
+              as: app-prod
+              expect: {status: 409, code: node.unsupported_platform, request: none}
+          - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: POST
+              path: "instances/${linux.id}/remote-control/token"
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
