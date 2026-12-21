@@ -50,6 +50,8 @@ pub trait ServiceTransport: Send + Sync {
     fn connected(&self) -> bool;
     /// Whether this process detached from the service for the next Commander.
     fn detaching(&self) -> bool;
+    /// The connected service process, when one is connected.
+    fn service_identity(&self) -> Option<crate::panel_service::ServiceIdentity>;
 }
 
 /// The process's runtime.
@@ -79,6 +81,12 @@ impl ServiceTransport for RuntimeTransport {
     fn detaching(&self) -> bool {
         crate::panel_service::runtime().quit_mode()
             == Some(crate::panel_service::ServiceQuit::Detach)
+    }
+
+    fn service_identity(&self) -> Option<crate::panel_service::ServiceIdentity> {
+        crate::panel_service::runtime()
+            .service_pid()
+            .and_then(crate::panel_service::ServiceIdentity::of_pid)
     }
 }
 
@@ -281,18 +289,19 @@ impl PanelSessions {
     ) {
         let owner = config.owner_panel_key.clone().unwrap_or_default();
         let recorded = Self::with(cx, |hub| hub.ledger.sessions.get(&owner).copied());
-        let Some(session_id) = recorded else {
+        if recorded.is_none() {
             Self::create(config, host, then, cx);
             return;
-        };
+        }
         let attach = move |cx: &mut App| {
             let connected = Self::with(cx, |hub| hub.transport.connected());
-            if !connected {
-                // No service was left: the recorded session is gone with it.
-                Self::forget_owner(&owner, cx);
+            // Read again: the ledger is dropped when the connected service is not the one it
+            // was recorded with.
+            let recorded = Self::with(cx, |hub| hub.ledger.sessions.get(&owner).copied());
+            let Some(session_id) = recorded.filter(|_| connected) else {
                 Self::create(config, host, then, cx);
                 return;
-            }
+            };
             Self::with(cx, |hub| {
                 hub.unclaimed.remove(&owner);
             });
@@ -315,10 +324,10 @@ impl PanelSessions {
                         });
                         then(Ok((snapshot, true)), cx);
                     }
-                    Reply::Session(snapshot) => {
-                        // Another owner's session: never take it over.
-                        Self::with(cx, |hub| hub.ledger.sessions.remove(&owner_for_reply));
-                        Self::close_detached(snapshot.session_id, cx);
+                    Reply::Session(_) => {
+                        // Another owner's session (a stale record): never take it over, and never
+                        // close it, it is someone else's. Only the record goes.
+                        Self::forget_owner(&owner_for_reply, cx);
                         Self::create(retry_config, retry_host, then, cx);
                     }
                     _ => {
@@ -417,6 +426,24 @@ impl PanelSessions {
         });
     }
 
+    /// Keeps the ledger only when it was recorded with the service connected now; any other
+    /// service's session ids would name its own, unrelated sessions.
+    fn reconcile_ledger(&mut self) {
+        let current = self.transport.service_identity();
+        if self.ledger.service != current || current.is_none() {
+            self.ledger.sessions.clear();
+            self.unclaimed.clear();
+        }
+        self.ledger.service = current;
+        self.save_ledger();
+    }
+
+    fn drop_ledger(&mut self) {
+        self.ledger = SessionLedger::default();
+        self.unclaimed.clear();
+        self.save_ledger();
+    }
+
     fn save_ledger(&self) {
         if let Some(path) = &self.ledger_path
             && let Err(err) = self.ledger.save(path)
@@ -432,6 +459,7 @@ impl PanelSessions {
             RuntimeEvent::Connected { recovered } => {
                 let (queued, awaiting, owners, observers) =
                     cx.update_global::<Self, _>(|hub, _| {
+                        hub.reconcile_ledger();
                         let queued = std::mem::take(&mut hub.queued);
                         let awaiting = if recovered || !hub.recovery_settled {
                             hub.recovery_settled = true;
@@ -469,6 +497,8 @@ impl PanelSessions {
             }
             RuntimeEvent::NothingToRecover => {
                 let awaiting = cx.update_global::<Self, _>(|hub, _| {
+                    // No service was left: every recorded session went with it.
+                    hub.drop_ledger();
                     hub.recovery_settled = true;
                     std::mem::take(&mut hub.awaiting_recovery)
                 });
@@ -572,9 +602,19 @@ impl PanelSessions {
                 session_id,
                 ..
             } => {
+                let host = Self::host(session_id, cx);
                 Self::forget_session(session_id, cx);
                 if let Some(waiter) = Self::take_waiter(request_id, cx) {
                     waiter(Reply::Closed, cx);
+                }
+                // A host closing its own session gave it up first; one that still holds it lost
+                // it, and gets a new session and view.
+                if let Some(host) = host {
+                    let _ = host.update(cx, |host, cx| {
+                        if host.session_id() == Some(session_id) {
+                            host.session_lost(cx);
+                        }
+                    });
                 }
             }
             ServiceToShell::SessionClosed {
@@ -663,6 +703,9 @@ struct AutoState {
     recoveries: usize,
     /// What a recovery pass finds.
     left_running: bool,
+    /// Which run of the service this is: a fresh start is a new one, whose session ids start
+    /// again at 1.
+    incarnation: u64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -714,6 +757,15 @@ impl AutoService {
         }
     }
 
+    /// The identity of the service process as it runs now.
+    #[must_use]
+    pub fn identity(&self) -> crate::panel_service::ServiceIdentity {
+        crate::panel_service::ServiceIdentity {
+            pid: 4_000,
+            start_time_us: self.lock().incarnation,
+        }
+    }
+
     /// Marks this process as detaching (an update restart or handover).
     pub fn set_detaching(&self, detaching: bool) {
         self.lock().detaching = detaching;
@@ -724,6 +776,7 @@ impl AutoService {
         if matches!(event, RuntimeEvent::Lost) {
             let mut state = self.lock();
             state.connected = false;
+            state.left_running = false;
             state.sessions.clear();
         }
         self.emit(event);
@@ -910,6 +963,13 @@ impl ServiceTransport for AutoService {
                 return;
             }
             state.connected = true;
+            if !state.left_running {
+                // A fresh service: a new process, numbering its sessions from 1 again.
+                state.incarnation += 1;
+                state.sessions.clear();
+                state.next_session = 0;
+            }
+            state.left_running = false;
         }
         self.emit(&RuntimeEvent::Connected { recovered: false });
     }
@@ -939,5 +999,15 @@ impl ServiceTransport for AutoService {
 
     fn detaching(&self) -> bool {
         self.lock().detaching
+    }
+
+    fn service_identity(&self) -> Option<crate::panel_service::ServiceIdentity> {
+        let state = self.lock();
+        state
+            .connected
+            .then_some(crate::panel_service::ServiceIdentity {
+                pid: 4_000,
+                start_time_us: state.incarnation,
+            })
     }
 }

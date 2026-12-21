@@ -508,10 +508,17 @@ fn left_session(
     snapshot
 }
 
-fn ledger_for(sessions: &[(&str, BridgeSessionId)]) -> (tempfile::TempDir, std::path::PathBuf) {
+/// A ledger recorded with `service` (`None`: with no service at all, as a stale file is).
+fn ledger_for(
+    service: Option<&AutoService>,
+    sessions: &[(&str, BridgeSessionId)],
+) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("tempdir: {err}"));
     let path = dir.path().join("panel-sessions.json");
-    let mut ledger = crate::panel_service::SessionLedger::default();
+    let mut ledger = crate::panel_service::SessionLedger {
+        service: service.map(AutoService::identity),
+        ..Default::default()
+    };
     for (owner, session) in sessions {
         ledger.sessions.insert((*owner).to_owned(), *session);
     }
@@ -540,7 +547,7 @@ fn a_recovered_page_with_the_same_document_keeps_nodes_and_webmcp(cx: &mut TestA
     let prefix = snapshot.config.webmcp_console_prefix.clone();
     let service = AutoService::new();
     service.leave_running(vec![snapshot]);
-    let (_dir, ledger) = ledger_for(&[("env:a\u{1f}orbit", session)]);
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
     install(cx, &service, Some(ledger));
     let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
     assert_eq!(
@@ -586,7 +593,7 @@ fn a_recovered_page_that_navigated_or_failed_while_detached_revokes_nodes_and_re
         let session = snapshot.session_id;
         let service = AutoService::new();
         service.leave_running(vec![snapshot]);
-        let (_dir, ledger) = ledger_for(&[("env:a\u{1f}orbit", session)]);
+        let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
         install(cx, &service, Some(ledger));
         let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
         let from = service.sent().len();
@@ -613,7 +620,7 @@ fn a_recovered_session_whose_host_no_longer_fits_is_closed_and_replaced(cx: &mut
     let session = snapshot.session_id;
     let service = AutoService::new();
     service.leave_running(vec![snapshot]);
-    let (_dir, ledger) = ledger_for(&[("env:a\u{1f}orbit", session)]);
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
     install(cx, &service, Some(ledger));
     let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
     let sent = service.sent();
@@ -643,11 +650,14 @@ fn recovery_is_one_coalesced_pass_for_open_and_parked_panels_and_closes_the_uncl
     orphan.session_id = BridgeSessionId(ids.0.0 + 200);
     let service = AutoService::new();
     service.leave_running(vec![open.clone(), parked.clone(), orphan.clone()]);
-    let (_dir, ledger) = ledger_for(&[
-        ("env:a\u{1f}orbit", open.session_id),
-        ("env:b\u{1f}notes", parked.session_id),
-        ("env:c\u{1f}dev-panel", orphan.session_id),
-    ]);
+    let (_dir, ledger) = ledger_for(
+        Some(&service),
+        &[
+            ("env:a\u{1f}orbit", open.session_id),
+            ("env:b\u{1f}notes", parked.session_id),
+            ("env:c\u{1f}dev-panel", orphan.session_id),
+        ],
+    );
     install(cx, &service, Some(ledger));
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = Arc::clone(&seen);
@@ -720,5 +730,112 @@ fn a_page_load_records_its_navigation_in_the_session(cx: &mut TestAppContext) {
     assert!(
         sent.iter().any(|command| matches!(command, ShellToService::UpdateSession { session_id, .. } if *session_id == session)),
         "the new navigation is recorded: {sent:?}"
+    );
+}
+
+fn ledger_on_disk(path: &std::path::Path) -> crate::panel_service::SessionLedger {
+    crate::panel_service::SessionLedger::load(path)
+}
+
+/// The reviewer's case: Cmd+Q left panel A's record (session 1) behind; the next Commander
+/// starts a fresh service, panel B opens first and gets session 1 again. Opening A must never
+/// attach to, or close, B's session: the stale record is dropped with the old service.
+#[gpui_kit::test]
+fn a_stale_record_never_closes_another_panels_session_after_a_fresh_start(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    // Recorded with a service that is gone: nothing is left running.
+    let (_dir, ledger) = ledger_for(None, &[("env:a\u{1f}orbit", BridgeSessionId(1))]);
+    install(cx, &service, Some(ledger.clone()));
+    let (_window, b) = mount(cx, vec![(static_panel(), context("env:b"))]);
+    let b_session = b[0]
+        .read_with(cx, |host, _| host.session_id())
+        .unwrap_or_else(|| panic!("B's session"));
+    assert_eq!(
+        b_session,
+        BridgeSessionId(1),
+        "a fresh service numbers from 1 again"
+    );
+    let b_views = b[0].read_with(cx, |host, _| host.views_for_test());
+    let (_window, a) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let sent = service.sent();
+    assert!(
+        !sent.iter().any(|command| matches!(
+            command,
+            ShellToService::AttachSession { session_id, .. } | ShellToService::CloseSession { session_id, .. }
+                if *session_id == b_session
+        )),
+        "nothing touches B's session: {sent:?}"
+    );
+    assert!(service.session(b_session).is_some(), "B's bridge is open");
+    assert_eq!(
+        b[0].read_with(cx, |host, _| (host.session_id(), host.views_for_test())),
+        (Some(b_session), b_views),
+        "B keeps its session and view"
+    );
+    let a_session = a[0].read_with(cx, |host, _| host.session_id());
+    assert!(
+        a_session.is_some() && a_session != Some(b_session),
+        "A gets its own"
+    );
+    let on_disk = ledger_on_disk(&ledger);
+    assert_eq!(
+        on_disk.service,
+        Some(service.identity()),
+        "the ledger is the new service's"
+    );
+    assert_eq!(on_disk.sessions.get("env:b\u{1f}notes"), Some(&b_session));
+}
+
+/// A recovery pass that finds no service drops every record: none of those sessions exists.
+#[gpui_kit::test]
+fn a_recovery_pass_that_finds_no_service_drops_the_ledger(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", BridgeSessionId(1))]);
+    install(cx, &service, Some(ledger.clone()));
+    // A recorded panel opens: it waits for the recovery pass, which finds nothing.
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    assert_eq!(service.recoveries(), 1);
+    let sent = service.sent();
+    assert!(
+        !sent
+            .iter()
+            .any(|command| matches!(command, ShellToService::AttachSession { .. })),
+        "nothing to attach to: {sent:?}"
+    );
+    assert!(
+        hosts[0]
+            .read_with(cx, |host, _| host.session_id())
+            .is_some(),
+        "a new session"
+    );
+    let on_disk = ledger_on_disk(&ledger);
+    assert_eq!(
+        on_disk.sessions.len(),
+        1,
+        "only the new session is recorded"
+    );
+    assert_eq!(on_disk.service, Some(service.identity()));
+}
+
+/// A record whose session another owner holds now is forgotten, and that session is left alone.
+#[gpui_kit::test]
+fn a_record_naming_another_owners_session_is_forgotten_not_closed(cx: &mut TestAppContext) {
+    let snapshot = left_session(cx, static_panel(), "env:b", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    // A's record wrongly names B's session (written by the same service).
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
+    install(cx, &service, Some(ledger));
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let sent = service.sent();
+    assert!(
+        !sent.iter().any(|command| matches!(command, ShellToService::CloseSession { session_id, .. } if *session_id == session)),
+        "B's session is never closed: {sent:?}"
+    );
+    assert!(service.session(session).is_some());
+    assert_ne!(
+        hosts[0].read_with(cx, |host, _| host.session_id()),
+        Some(session)
     );
 }

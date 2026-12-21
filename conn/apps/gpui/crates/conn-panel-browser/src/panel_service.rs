@@ -917,8 +917,32 @@ pub fn shutdown_if_started() {
 /// holds no secret: the service hands an attaching shell the session's port and token.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionLedger {
+    /// The service process the sessions belong to. Session ids mean nothing to any other: a new
+    /// service numbers its sessions from 1 again.
+    #[serde(default)]
+    pub service: Option<ServiceIdentity>,
     /// Session ids by owner panel key.
     pub sessions: BTreeMap<String, BridgeSessionId>,
+}
+
+/// One run of the service process: its pid and start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ServiceIdentity {
+    /// The process id.
+    pub pid: u32,
+    /// When it started, in microseconds since the Unix epoch.
+    pub start_time_us: u64,
+}
+
+impl ServiceIdentity {
+    /// The identity of the running process `pid`, when it can be read.
+    #[must_use]
+    pub fn of_pid(pid: u32) -> Option<Self> {
+        conn_web::ipc::process_incarnation(pid).map(|incarnation| Self {
+            pid: incarnation.pid,
+            start_time_us: incarnation.start_time_us,
+        })
+    }
 }
 
 impl SessionLedger {
