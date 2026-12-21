@@ -2790,6 +2790,7 @@ Internal requirements count=1 size=180
     }
 
     #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
     fn a_tampered_linked_entitled_or_foreign_panel_service_is_refused() -> Result<(), WebError> {
         type Tamper = fn(&Path, &Path) -> std::io::Result<()>;
         let cases: [(&str, Tamper); 6] = [

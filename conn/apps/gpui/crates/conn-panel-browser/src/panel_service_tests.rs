@@ -443,7 +443,7 @@ fn the_fingerprint_covers_every_same_host_axis_and_the_bridge_origin() {
     assert_eq!(fingerprint.len(), 64);
     assert_eq!(
         fingerprint,
-        HostCompatInputs::for_addon(&base.clone(), origin).fingerprint(),
+        HostCompatInputs::for_addon(&base, origin).fingerprint(),
         "stable"
     );
     let differs = |changed: &crate::addons::PanelAddon, origin: Option<&str>| {
@@ -472,12 +472,12 @@ fn the_fingerprint_covers_every_same_host_axis_and_the_bridge_origin() {
     let mut changed = base.clone();
     changed.entry_rel_path = Some("index.html".into());
     assert!(differs(&changed, origin), "entry");
-    let mut changed = base.clone();
+    let mut changed = base;
     changed.manifest.id = "orbit-2".into();
     assert!(differs(&changed, origin), "registration");
     let remote = addon(Some("https://fleet.example.test/"), &["api.send"]);
     let remote_fingerprint = HostCompatInputs::for_addon(&remote, origin).fingerprint();
-    let mut routed = remote.clone();
+    let mut routed = remote;
     routed.manifest.orbit_route = Some(crate::addons::OrbitRoute {
         project_id: 1,
         instance_id: 2,

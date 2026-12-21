@@ -737,7 +737,7 @@ fn connect_existing_never_starts_or_replaces_a_service() {
     // `connect_or_start` replaces it; then `connect_existing` attaches to the new one.
     let started = connect(&options);
     let pid = started.service_pid();
-    assert_ne!(pid, old_pid);
+    assert_ne!(pid, old_pid, "a new service replaced the old one");
     let _ = old.wait_timeout(Duration::from_secs(10));
     started.detach();
     let attached = PanelServiceClient::connect_existing(&options, within(5))

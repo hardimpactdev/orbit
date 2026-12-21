@@ -1081,7 +1081,7 @@ pub(super) fn an_update_that_records_a_navigation_revokes_the_nodes_lease_atomic
     );
 
     // The page navigated: the shell records it and is killed before any `RevokeNodes`.
-    let mut navigated = config.clone();
+    let mut navigated = config;
     navigated.cef_document_id = Some(6);
     navigated.cef_nav_seq = Some(2);
     tell(
@@ -1089,7 +1089,7 @@ pub(super) fn an_update_that_records_a_navigation_revokes_the_nodes_lease_atomic
         &ShellToService::UpdateSession {
             request_id: RequestId(71),
             session_id: id,
-            config: navigated.clone(),
+            config: navigated,
         },
     );
     std::thread::sleep(Duration::from_millis(300));
@@ -1104,8 +1104,8 @@ pub(super) fn an_update_that_records_a_navigation_revokes_the_nodes_lease_atomic
     let mut client = connect(&options(dir.path()));
     assert_eq!(client.service_pid(), service_pid, "the same service");
     let attached = attach_with(&mut client, id, None);
-    assert_eq!(attached.config.cef_document_id, Some(6));
-    assert_eq!(attached.config.cef_nav_seq, Some(2));
+    assert_eq!(attached.config.cef_document_id, Some(6), "the new document");
+    assert_eq!(attached.config.cef_nav_seq, Some(2), "the new navigation");
     shutdown(client);
 }
 
