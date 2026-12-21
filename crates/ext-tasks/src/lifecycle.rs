@@ -342,15 +342,15 @@ pub(crate) async fn serves_web(host: &dyn Host, project: i64) -> HostResult<bool
 
 /// Queues the start of top-level task `task` as it enters `todo`, in the caller's transaction, so no one has to press
 /// `task:start`. A move no wait fixes is refused: an interactive task with neither a macOS runner nor a web-serving
-/// Project, or a runner on an unknown or non-macOS node or in a Project without a `default_branch`. An offline runner
-/// node is no refusal here. The start begins once the transaction commits, as a resumed start: full slots, a full Linux
+/// Project, or a runner on an unknown or non-macOS node or in a Project without a `default_branch`. Only an undeclared
+/// Project can enter todo with an offline runner. The start begins once the transaction commits, as a resumed start: full slots, a full Linux
 /// fleet or a refreshing default make it wait, and any other failure flags `start_failed`.
 pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
     let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
         .await
         .map_err(crate::database_error)?
         .into();
-    check_startable(&*host, task).await?;
+    admit_start(&*host, task, StartAdmission::Todo).await?;
     // Only an approved brief version enters the start queue; a later edit makes a version the start does not run.
     brief_review::require(task.id).await?;
     queue_start(task.id).await?;
@@ -375,11 +375,27 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
     .map_err(crate::database_error)
 }
 
-/// Refuses a task no wait can start (see [`enter_todo`]); an offline runner node is no refusal.
-async fn check_startable(host: &dyn Host, task: &Row) -> HostResult<()> {
-    if let Target::Mac(runner) = target(host, task).await? {
+pub(crate) enum StartAdmission {
+    Todo,
+    Start,
+    Recovery,
+}
+
+/// Undeclared Projects may queue an offline Mac. Recovery keeps existing queued work retryable.
+pub(crate) async fn admit_start(
+    host: &dyn Host,
+    task: &Row,
+    admission: StartAdmission,
+) -> HostResult<()> {
+    let project = runner::project(task.project_id).await?;
+    if let Target::Mac(runner) = project_target(host, task, &project).await? {
+        let may_wait = match admission {
+            StartAdmission::Todo => project.execution.is_none(),
+            StartAdmission::Start => false,
+            StartAdmission::Recovery => true,
+        };
         match runner::admit(host, &runner, task.project_id).await {
-            Err(refusal) if refusal.code == runner::NODE_UNAVAILABLE => {}
+            Err(refusal) if may_wait && refusal.code == runner::NODE_UNAVAILABLE => {}
             admitted => admitted?,
         }
     }
@@ -439,7 +455,7 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
             if !brief_review::state(task).await?.approved() {
                 continue;
             }
-            match check_startable(host, &row).await {
+            match admit_start(host, &row, StartAdmission::Recovery).await {
                 Ok(()) => queue_start(task).await?,
                 Err(refusal) if refusal.status < 500 => {
                     if let Some(binding) = store::task_instance(task).await? {
@@ -464,8 +480,16 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
 
 /// The task's target before it has an Instance.
 pub(crate) async fn target(host: &dyn Host, task: &Row) -> HostResult<Target> {
+    project_target(host, task, &runner::project(task.project_id).await?).await
+}
+
+async fn project_target(
+    host: &dyn Host,
+    task: &Row,
+    project: &runner::Project,
+) -> HostResult<Target> {
     let interactive = task.mode.is_interactive();
-    if let Some(runner) = runner::effective(task).await? {
+    if let Some(runner) = project.resolve(task.runner.as_ref())? {
         return Ok(Target::Mac(runner));
     }
     if interactive && !serves_web(host, task.project_id).await? {
@@ -496,10 +520,8 @@ pub(crate) async fn start(
         start.policy(&crate::roles::required_models(id, task.project_id).await?)?;
     }
     // A task that already has its Instance no longer needs its runner node to take a new one.
-    if instance.is_none()
-        && let Target::Mac(runner) = target(&*host, &task).await?
-    {
-        runner::admit(&*host, &runner, task.project_id).await?;
+    if instance.is_none() {
+        admit_start(&*host, &task, StartAdmission::Start).await?;
     }
     // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows, and
     // starts with its own policy, not one a failed automatic attempt kept.
@@ -1138,7 +1160,7 @@ async fn provision(
         let target = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
             target(&**host, &task).await?
         } else {
-            match runner::effective(&task).await? {
+            match crate::workflow::store::provisioned_runner(task.id).await? {
                 Some(runner) => Target::Mac(runner),
                 None => Target::Linux {
                     interactive: task.mode.is_interactive(),

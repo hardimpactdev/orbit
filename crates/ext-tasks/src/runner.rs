@@ -2,8 +2,8 @@
 //! the Project's Linux `default` on an `app-dev` node.
 //!
 //! A Project names one runner (`task_runner`, with `project:update`), and a task can name its own (`runner`, with
-//! `task:create` and `task:update`). Both are `{ "node": "<macOS node>", "vm_template": "<template>" }`, or null. A task's
-//! own runner wins; without one the Project's applies; without either the task runs on a Linux Instance as before.
+//! `task:create` and `task:update`). Both are `{ "node": "<macOS node>", "vm_template": "<template>" }`, or null. The
+//! Project's optional `task_execution` constrains both settings before a task obtains its Instance.
 //! The configuration is checked when it is set (`422 validation.failed`), and again when the task starts, because a node
 //! can go offline or change after it was configured.
 
@@ -12,8 +12,9 @@ use orbit_proto::instance::VmTemplate;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::store;
+use crate::{model::Execution, store};
 
+pub(crate) const EXECUTION: &str = "task_execution";
 pub(crate) const PROJECT_SETTING: &str = "task_runner";
 /// The longest node name a runner names; a node's name is its agent's NATS identity.
 const NODE_MAX: usize = 63;
@@ -170,43 +171,122 @@ pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> Hos
     Ok(())
 }
 
-/// A task's runner: its own, else its Project's; none runs a Linux Instance.
-pub(crate) async fn effective(task: &store::Row) -> HostResult<Option<Runner>> {
-    if let Some(runner) = &task.runner {
-        return Ok(Some(runner.clone()));
+#[derive(Debug)]
+pub(crate) struct Project {
+    pub execution: Option<Execution>,
+    pub runner: Option<Runner>,
+}
+
+impl Project {
+    pub(crate) fn resolve(&self, own: Option<&Runner>) -> HostResult<Option<Runner>> {
+        match self.execution {
+            Some(Execution::WebLab) if own.is_some() => Err(refusal(
+                "runner: a web_lab Project cannot use a task macOS runner",
+            )),
+            Some(Execution::WebLab) => Ok(None),
+            Some(Execution::MacRunner) if self.runner.is_none() => Err(refusal(
+                "task_execution: mac_runner requires a Project task_runner",
+            )),
+            _ => Ok(own.or(self.runner.as_ref()).cloned()),
+        }
     }
-    project(task.project_id).await
+}
+
+pub(crate) async fn effective(task: &store::Row) -> HostResult<Option<Runner>> {
+    project(task.project_id)
+        .await?
+        .resolve(task.runner.as_ref())
+}
+
+pub(crate) async fn check_override(project_id: i64, runner: &Runner) -> HostResult<()> {
+    project(project_id).await?.resolve(Some(runner))?;
+    check_set("runner", runner).await
 }
 
 pub(crate) fn view(runner: Option<&Runner>) -> Value {
     json!(runner)
 }
 
-pub(crate) async fn project(project: i64) -> HostResult<Option<Runner>> {
-    let Some(row) =
-        store::sql("SELECT node, vm_template FROM task_project_runners WHERE project_id = ?1")?
-            .bind(project)
-            .select_one()
-            .await
-            .map_err(crate::database_error)?
-    else {
-        return Ok(None);
-    };
-    Ok(Runner::from_columns(
-        row.try_get(0).map_err(crate::database_error)?,
-        row.try_get(1).map_err(crate::database_error)?,
-    ))
+pub(crate) async fn project(project: i64) -> HostResult<Project> {
+    let row = store::sql(
+        "SELECT e.execution, r.node, r.vm_template FROM (SELECT ?1 AS project_id) p
+         LEFT JOIN task_project_execution e USING (project_id)
+         LEFT JOIN task_project_runners r USING (project_id)",
+    )?
+    .bind(project)
+    .select_one()
+    .await
+    .map_err(crate::database_error)?
+    .ok_or_else(|| crate::database_error(laravel::Error::msg("missing task placement")))?;
+    let execution: Option<String> = row.try_get(0).map_err(crate::database_error)?;
+    Ok(Project {
+        execution: execution
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|e: String| crate::database_error(laravel::Error::msg(e)))?,
+        runner: Runner::from_columns(
+            row.try_get(1).map_err(crate::database_error)?,
+            row.try_get(2).map_err(crate::database_error)?,
+        ),
+    })
 }
 
-pub(crate) async fn set_project(project: i64, value: &Value) -> HostResult<()> {
-    match parse(PROJECT_SETTING, value)?.runner() {
+/// Validate the resulting pair before writing either field in project:update's transaction.
+pub(crate) async fn set_project(id: i64, changes: &Map<String, Value>) -> HostResult<()> {
+    let declaration = changes.get(EXECUTION);
+    let setting = changes.get(PROJECT_SETTING);
+    if declaration.is_none() && setting.is_none() {
+        return Ok(());
+    }
+    let mut next = project(id).await?;
+    if let Some(value) = declaration {
+        next.execution =
+            match value {
+                Value::Null => None,
+                _ => Some(value.as_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+                    refusal("task_execution: must be web_lab, mac_runner or null")
+                })?),
+            };
+    }
+    if let Some(value) = setting {
+        next.runner = parse(PROJECT_SETTING, value)?.runner();
+        if next.execution == Some(Execution::WebLab) && next.runner.is_some() {
+            return Err(refusal("task_runner: cannot be set for web_lab"));
+        }
+    }
+    if let Some(runner) = next.resolve(None)? {
+        check_set(PROJECT_SETTING, &runner).await?;
+    }
+    if declaration.is_some() {
+        if let Some(execution) = next.execution {
+            store::sql(
+                "INSERT INTO task_project_execution (project_id, execution) VALUES (?1, ?2)
+                 ON CONFLICT (project_id) DO UPDATE SET execution = excluded.execution",
+            )?
+            .bind(id)
+            .bind(execution.as_str())
+            .statement()
+            .await
+            .map_err(crate::database_error)?;
+        } else {
+            store::sql("DELETE FROM task_project_execution WHERE project_id = ?1")?
+                .bind(id)
+                .statement()
+                .await
+                .map_err(crate::database_error)?;
+        }
+    }
+    if setting.is_none() {
+        return Ok(());
+    }
+    match next.runner {
         Some(runner) => {
-            check_set(PROJECT_SETTING, &runner).await?;
             store::sql(
                 "INSERT INTO task_project_runners (project_id, node, vm_template) VALUES (?1, ?2, ?3)
                     ON CONFLICT (project_id) DO UPDATE SET node = excluded.node, vm_template = excluded.vm_template",
             )?
-            .bind(project)
+            .bind(id)
             .bind(runner.node)
             .bind(runner.vm_template)
             .statement()
@@ -215,7 +295,7 @@ pub(crate) async fn set_project(project: i64, value: &Value) -> HostResult<()> {
         }
         None => {
             store::sql("DELETE FROM task_project_runners WHERE project_id = ?1")?
-                .bind(project)
+                .bind(id)
                 .statement()
                 .await
                 .map_err(crate::database_error)?;
@@ -236,6 +316,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn execution_constrains_inheritance_and_task_overrides() {
+        let mac = Runner {
+            node: "nick".into(),
+            vm_template: "base".into(),
+        };
+        let mut project = Project {
+            execution: None,
+            runner: None,
+        };
+        assert_eq!(project.resolve(None).unwrap(), None);
+        assert_eq!(project.resolve(Some(&mac)).unwrap().as_ref(), Some(&mac));
+        project.execution = Some(Execution::MacRunner);
+        assert!(project.resolve(None).is_err());
+        assert!(project.resolve(Some(&mac)).is_err());
+        project.runner = Some(mac.clone());
+        assert_eq!(project.resolve(None).unwrap().as_ref(), Some(&mac));
+        project.execution = Some(Execution::WebLab);
+        assert_eq!(project.resolve(None).unwrap(), None);
+        assert!(project.resolve(Some(&mac)).is_err());
+        project.execution = None;
+        assert_eq!(project.resolve(None).unwrap(), Some(mac));
+    }
 
     #[test]
     fn a_runner_names_a_node_and_a_valid_template() {

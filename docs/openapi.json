@@ -4157,6 +4157,18 @@
                     "additionalProperties": false,
                     "description": "Requires the Tasks extension. The Project's role defaults: omitted roles keep their value, null clears a role back to the built-in default, and null clears both. A task's own selection comes first."
                   },
+                  "task_execution": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "web_lab",
+                      "mac_runner",
+                      null
+                    ],
+                    "description": "Requires the Tasks extension. web_lab ignores a stored task_runner and rejects a non-null task_runner in the update or a task runner override. mac_runner requires a stored or supplied task_runner and refuses admission when unavailable. Omit to keep the declaration or send null to infer placement from runner settings. Provisioned tasks keep their Instances."
+                  },
                   "task_runner": {
                     "oneOf": [
                       {
@@ -4166,7 +4178,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Requires the Tasks extension. The macOS runner the Project's tasks start on, checked when it is set (`422 validation.failed`: an unknown node, a node that is not macOS, or a template that is not a plain name). null clears it, so tasks clone the Project's default on a Linux node again."
+                    "description": "Requires the Tasks extension. The macOS runner the Project's tasks start on, checked when it is set (`422 validation.failed`: an unknown node, a node that is not macOS, or a template that is not a plain name). null clears it unless task_execution requires mac_runner."
                   },
                   "mail": {
                     "$ref": "#/components/schemas/DevelopmentMail"
@@ -23840,7 +23852,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "A macOS runner for this task, checked when it is set (`422 validation.failed`). Omit or send null to use the Project's `task_runner`."
+                    "description": "A macOS runner for this task, checked when it is set (`422 validation.failed`). web_lab rejects an override. Omit or send null to inherit Project placement."
                   },
                   "mode": {
                     "type": [
@@ -26124,7 +26136,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Changes the task's own macOS runner in backlog or todo (`409 tasks.runner_locked` after that). null clears it so the Project's `task_runner` applies."
+                    "description": "Changes the task's own macOS runner in backlog or todo (`409 tasks.runner_locked` after that). web_lab rejects an override. null restores Project placement."
                   },
                   "mode": {
                     "type": "string",
@@ -32072,6 +32084,18 @@
             ],
             "description": "Present on project:show and project:update while the Tasks extension is enabled."
           },
+          "task_execution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "web_lab",
+              "mac_runner",
+              null
+            ],
+            "description": "The Project's declared task placement while Tasks is enabled. null means a task uses its own runner, then the Project's runner, otherwise Linux."
+          },
           "task_runner": {
             "oneOf": [
               {
@@ -37389,7 +37413,7 @@
                 "type": "null"
               }
             ],
-            "description": "The macOS runner the task starts on: the task's own, else its Project's `task_runner`; null starts a Linux Instance as before."
+            "description": "The provisioned macOS runner or the runner selected by Project policy before provisioning. null means no Mac runner is selected and does not guarantee admission."
           },
           "mode": {
             "type": "string",
