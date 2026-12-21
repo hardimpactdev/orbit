@@ -78,7 +78,7 @@ One binary contains two modules:
   - `orbit-git` — slim typed Git client for repository mirrors, fetches, bundles, and checkouts with in-memory credentials.
   - `orbit-docker` — typed Docker Engine client built on `bollard` over `/var/run/docker.sock` for managed database servers (PostgreSQL, MySQL, Valkey), `docker` Processes, and `orbit-reverb`.
   - `orbit-firewall` — manages the node's nftables table directly over kernel netlink (plus a two-rule bridge coexistence shim when an external active `ufw` is present).
-  - `orbit-proxy` — standalone Rust HTTP/CONNECT egress proxy (`orbit-proxy.service`) on `<bridge-gw>:3128` enforcing socket-boundary IP and private-TLD checks for Instance containers.
+  - `orbit-proxy` — standalone Rust HTTP/CONNECT egress proxy (`orbit-proxy.service`) on `<bridge-gw>:3128` enforcing socket-boundary IP and private-TLD checks for Instance containers. It is the internet door of the host's [Orbit Proxy](/concepts/orbit-proxy); the model forwarder on `:8319` will join it as the Orbit-services door in one `orbit-agent proxy` service (planned).
   - `orbit-power` — freezes and wakes development Instance containers using swap-backed memory snapshots.
   - `orbit-redact` — provides the shared key sanitizer (deciding which keys are secret while preserving allowlisted public keys and numeric metrics) and secret-pattern text redaction for logs, Activity properties, and error outputs (shared with the Gateway).
 

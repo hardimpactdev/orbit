@@ -22,10 +22,10 @@
 #    `registered_routes_export_with_admission_and_idempotency` writes the real router's catalogue
 #    (every registered route with its access, audit, idempotency and MCP tool, extensions and test
 #    probes included) to another (ORBIT_ROUTE_EXPORT); `--keep-routes FILE` copies it out.
-# 2. Compare: the served bytes equal the fresh export and docs/openapi.json, and the header, the
-#    export's sha256, conn-gateway-api's pin (openapi.source) and the TypeScript bridge export's
-#    pin (contracts/typescript/gateway-bridge.export.ts) are one digest. The TypeScript check
-#    itself runs in CI's panels lane (`monorepo/check.py typescript`), not here.
+# 2. Compare: the served bytes equal the fresh export and docs/openapi.json, and the served
+#    X-Orbit-OpenAPI-SHA256 header is their sha256. No consumer pins the whole document: Conn's
+#    generated src/ is checked against it in step 4, and the TypeScript bridge export, which holds
+#    only the operations a panel may call, in CI's panels lane (`monorepo/check.py typescript`).
 #    2b. Join: contracts/gateway_inventory.py joins that catalogue, the document, the authored
 #    inventory (contracts/gateway-inventory/) and Conn's real callers (callers.py, required): every
 #    documented operation registered and every registered one documented or marked, each with its
@@ -57,16 +57,17 @@
 #    The iPhone app's Gateway mock (conn/apps/ios/scripts/thread-inventory-gateway.mjs) answers
 #    conn-session.json: its one comparison test runs on the node on PATH.
 # 5. Negative (in temp copies, never in the checkout):
-#    a. retyping PUT /conn/me/profile's profile (`settings_version` a string, `updated_at` an
-#       integer), a generated operation, fails the drift gate (`--check`: digest);
-#    b. the same edit, pinned and regenerated, reaches only the PUT's generated type and fails
+#    a. an unrelated edit to the document (a new path, another operation's summary) passes the
+#       drift gate (`--check`), and retyping PUT /conn/me/profile's profile (`settings_version` a
+#       string, `updated_at` an integer), a generated operation, fails it: src/types.rs is stale;
+#    b. the same edit, regenerated, reaches only the PUT's generated type and fails
 #       exactly one test, `conn_me_profile_put_decodes_the_bound_and_unbound_contract`, with its
 #       expected diagnostic: the untouched contracts/conn-me.json no longer decodes with
 #       ConnMeProfile. A compile error or any other failure fails this step;
 #    c. a document that drops a generated operation (conn-me-profile) fails the generator, and so
 #       does one that drops a `contract` operation (instance-wake);
-#    d. a document that drops the session's 502, pinned and regenerated, generates the same code
-#       (only the digest changes) and fails exactly
+#    d. a document that drops the session's 502, regenerated, generates the same src/ (byte for
+#       byte, and no whole-document pin) and fails exactly
 #       `published_conn_environment_session_matches_its_rust_definition` on the statuses;
 #    e. the decoder's 502 policy broken (src/held_session.rs maps 502 like any other status) fails
 #       exactly `session_failed_502_ends_the_read_as_upstream_failed`;
@@ -75,10 +76,10 @@
 #    g. contracts/gateway-openapi/check-shape.sh: a retyped or added wire field changes exactly
 #       its slots in the export (cases 0-5, including KernelObservation), and a definition removed from Rust
 #       stops the exporter;
-#    h. a document without the wake's 422, pinned and regenerated, generates the same code and
+#    h. a document without the wake's 422, regenerated, generates the same src/ and
 #       fails exactly `published_instance_wake_matches_its_rust_definition` on the statuses;
-#    i. a document whose ConnMe profile retypes `settings_version` to a string, pinned and
-#       regenerated, generates the same code and fails exactly
+#    i. a document whose ConnMe profile retypes `settings_version` to a string, regenerated,
+#       generates the same src/ and fails exactly
 #       `published_conn_me_schema_matches_the_rust_wire_type`: conn-me is read with the Rust type,
 #       so the untouched fixture still decodes and only the schema check catches the drift.
 #    Each of b, d-f, h and i: a compile error, any other failing test or a missing diagnostic fails
@@ -106,7 +107,6 @@ set -euo pipefail
 target="${CONN_GATEWAY_API_TARGET:-$repo/target/conn-gateway-api}"
 conn_target="${CONN_ROOT_TARGET:-$repo/target/conn-root}"
 contracts_target="${CONTRACTS_TARGET:-$repo/contracts/target}"
-ts_export="$repo/contracts/typescript/gateway-bridge.export.ts"
 
 negative=1
 keep_routes=
@@ -123,7 +123,6 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/check-gateway-api.XXXXXX")
 trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
-pin() { sed -n 's/^sha256 = "\(.*\)"$/\1/p' "$1/openapi.source"; }
 gen() { # gen <crate dir> <target> [generator args...]
   local dir=$1 tgt=$2
   shift 2
@@ -199,7 +198,7 @@ fresh="$work/export-1.json"
 cmp -s "$fresh" "$work/export-2.json" || fail "two exporter runs from the source base wrote different bytes"
 if ! cmp -s "$fresh" "$repo/docs/openapi.json"; then
   export_doc "$repo/docs/openapi.json" --check || true
-  fail "docs/openapi.json is not the exporter's output: (cd contracts && cargo run --locked -p orbit-gateway-openapi -- --write), then repin"
+  fail "docs/openapi.json is not the exporter's output: (cd contracts && cargo run --locked -p orbit-gateway-openapi -- --write), then dev/regenerate-gateway-api-pins.sh"
 fi
 # Running it on its own output changes nothing.
 export_doc "$fresh" --check >>"$work/export.log" 2>&1 || { cat "$work/export.log"; fail "the export is not a fixed point"; }
@@ -251,14 +250,11 @@ cmp "$served" "$fresh" || fail "the Gateway does not serve the exporter's output
 cmp "$served" "$repo/docs/openapi.json"
 header=$(tr -d '\n' <"$served.sha256")
 digest=$(sha "$fresh")
-pinned=$(pin "$crate")
-[ -f "$ts_export" ] || fail "$ts_export is missing"
-ts_pinned=$(sed -n 's/^  "sha256": "\([0-9a-f]\{64\}\)",$/\1/p' "$ts_export" | head -n1)
-printf '   served header  %s\n   served body    %s\n   fresh export   %s\n   docs/openapi   %s\n   conn pin       %s\n   typescript pin %s\n' \
-  "$header" "$(sha "$served")" "$digest" "$(sha "$repo/docs/openapi.json")" "$pinned" "$ts_pinned"
-for value in "$header" "$(sha "$served")" "$(sha "$repo/docs/openapi.json")" "$pinned" "$ts_pinned"; do
+printf '   served header  %s\n   served body    %s\n   fresh export   %s\n   docs/openapi   %s\n' \
+  "$header" "$(sha "$served")" "$digest" "$(sha "$repo/docs/openapi.json")"
+for value in "$header" "$(sha "$served")" "$(sha "$repo/docs/openapi.json")"; do
   [ "$value" = "$digest" ] ||
-    fail "the served document, the export, docs/openapi.json, conn-gateway-api's pin and the TypeScript export's pin differ. $repin_hint"
+    fail "the served document, its X-Orbit-OpenAPI-SHA256 header, the export and docs/openapi.json differ"
 done
 
 say "2b. join the router's catalogue, the document, the inventory and Conn's real callers"
@@ -320,7 +316,6 @@ echo "   conn-gateway-api src/ is generated from the served document"
 crate_tests "$crate" "$target" >"$work/gateway-api.log" 2>&1 ||
   { cat "$work/gateway-api.log"; fail "conn-gateway-api's tests failed"; }
 expect_ran "$work/gateway-api.log" \
-  digest_matches_orbits_document \
   every_release_2214_operation_is_generated_or_unsupported \
   builds_requests \
   every_route_authenticates_the_wireguard_peer \
@@ -439,38 +434,57 @@ copy() { # copy <name> -> the copied crate dir
     (cd "$root/conn/apps/server/crates" && tar -xmf -)
   printf '%s\n' "$root/$crate_rel"
 }
-repin() { sed -i "s/^sha256 = .*/sha256 = \"$(sha "$1/../../../../../docs/openapi.json")\"/" "$1/openapi.source"; }
 # One target per copy: the generator finds its crate through CARGO_MANIFEST_DIR, which a binary
 # built for another copy would point elsewhere. All under the ignored negative root, apart from
 # the checkout's own targets.
 negative_targets
 negative_target="$negative_root/conn-gateway-api"
 
-# only_digest_changed <step> <copy>: nothing is generated for a `contract` id, so the copy's
-# regenerated src/ is byte-identical to the checkout's and only tests/openapi.sha256 changes.
-only_digest_changed() {
-  python3 -I - "$crate" "$2" "$(sha "$repo/docs/openapi.json")" "$(sha "$2/../../../../../docs/openapi.json")" <<'EOF2' ||
+# src_unchanged <step> <copy>: nothing is generated for a `contract` id, so the copy's regenerated
+# src/ is byte-identical to the checkout's, and nothing pins the whole document.
+src_unchanged() {
+  python3 -I - "$crate" "$2" <<'EOF2' ||
 import os, sys
-before, after, old, new = sys.argv[1:5]
+before, after = sys.argv[1:3]
 before_src, after_src = os.path.join(before, "src"), os.path.join(after, "src")
 def files(root):
     return sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
 assert files(before_src) == files(after_src), "the regenerated src/ has other files"
 for name in files(before_src):
-    a = open(os.path.join(before_src, name), encoding="utf-8").read()
-    b = open(os.path.join(after_src, name), encoding="utf-8").read()
-    assert a == b, f"src/{name} changed when only the digest should have"
-pin_before = open(os.path.join(before, "tests", "openapi.sha256"), encoding="utf-8").read().strip()
-pin_after = open(os.path.join(after, "tests", "openapi.sha256"), encoding="utf-8").read().strip()
-assert pin_before == old and pin_after == new, f"tests/openapi.sha256 did not move from {old} to {new}"
+    a = open(os.path.join(before_src, name), "rb").read()
+    b = open(os.path.join(after_src, name), "rb").read()
+    assert a == b, f"src/{name} changed for an edit to a contract operation"
+for pin in ("openapi.source", os.path.join("tests", "openapi.sha256")):
+    assert not os.path.exists(os.path.join(after, pin)), f"the generator wrote {pin}"
 EOF2
-    fail "$1: regeneration changed generated code, not only the digest"
-  echo "   regenerated: only tests/openapi.sha256 changed"
+    fail "$1: regeneration changed generated code or wrote a whole-document pin"
+  echo "   regenerated: src/ byte-identical, no whole-document pin written"
 }
 
-say "5a. retyping PUT /conn/me/profile's profile (a generated operation) fails the drift gate"
+say "5a. an unrelated edit passes the drift gate; retyping PUT /conn/me/profile's profile (a generated operation) fails it"
 edited=$(copy edited)
-python3 -I - "$edited/../../../../../docs/openapi.json" <<'EOF'
+edited_doc="$edited/../../../../../docs/openapi.json"
+cp "$edited_doc" "$work/5a-original.json"
+# Unrelated: a new path, and the summary of an operation operations.txt does not list.
+python3 -I - "$edited_doc" "$edited/operations.txt" <<'EOF'
+import json, re, sys
+path, listed = sys.argv[1:3]
+doc = json.load(open(path))
+ids = set(re.findall(r"[a-z0-9][a-z0-9-]*", " ".join(l.split("#")[0] for l in open(listed))))
+health = doc["paths"]["/health"]["get"]
+assert health["operationId"] == "gateway-health" and "gateway-health" not in ids, "gateway-health is unrelated"
+health["summary"] = "An unrelated summary"
+assert "/api/v1/unrelated-probe" not in doc["paths"]
+doc["paths"]["/api/v1/unrelated-probe"] = {
+    "get": {"operationId": "unrelated-probe", "responses": {"204": {"description": "No content."}}}}
+open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
+EOF
+cmp -s "$edited_doc" "$work/5a-original.json" && fail "5a: the unrelated edit left the document unchanged"
+gen "$edited" "$negative_target-edited" --check >"$work/5a-unrelated.log" 2>&1 ||
+  { cat "$work/5a-unrelated.log"; fail "an unrelated edit to the document failed --check"; }
+echo "   passed (a new path and gateway-health's summary): $(tail -n1 "$work/5a-unrelated.log")"
+cp "$work/5a-original.json" "$edited_doc"
+python3 -I - "$edited_doc" <<'EOF'
 import json, sys
 path = sys.argv[1]
 doc = json.load(open(path))
@@ -484,13 +498,13 @@ profile["updated_at"] = {"type": "integer"}
 open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
 EOF
 if gen "$edited" "$negative_target-edited" --check >"$work/5a.log" 2>&1; then
-  fail "an edited document passed --check"
+  fail "a retyped generated operation passed --check"
 fi
-grep -q "the Gateway document changed" "$work/5a.log" || { cat "$work/5a.log"; fail "5a failed for another reason"; }
-echo "   refused: $(grep -o 'the Gateway document changed' "$work/5a.log")"
+grep -q "stale generation: $edited/src/types.rs\.\? " "$work/5a.log" && ! grep -q "src/ops.rs" "$work/5a.log" ||
+  { cat "$work/5a.log"; fail "5a failed for another reason than a stale src/types.rs"; }
+echo "   refused: stale generation: src/types.rs"
 
-say "5b. pinned and regenerated, the edit rejects the untouched bound fixture"
-repin "$edited"
+say "5b. regenerated, the edit rejects the untouched bound fixture"
 gen "$edited" "$negative_target-edited" >"$work/5b-gen.log" 2>&1 || { cat "$work/5b-gen.log"; fail "regeneration failed"; }
 types="$edited/src/types.rs"
 # The PUT type took the edit. GET /conn/me is read with the Rust definition: nothing is generated
@@ -528,7 +542,6 @@ if not doc["paths"][path]:
     del doc["paths"][path]
 open(file, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
 EOF
-  repin "$dir"
   if gen "$dir" "$negative_target-$name" >"$work/5c-$name.log" 2>&1; then
     cat "$work/5c-$name.log"; fail "a document without $method $path generated"
   fi
@@ -550,9 +563,8 @@ assert responses["502"], "the session documents a 502"
 del responses["502"]
 open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
 EOF2
-repin "$no502"
 gen "$no502" "$negative_target-no502" >"$work/5d-gen.log" 2>&1 || { cat "$work/5d-gen.log"; fail "regeneration failed"; }
-only_digest_changed 5d "$no502"
+src_unchanged 5d "$no502"
 if crate_tests "$no502" "$negative_target-no502" --no-fail-fast >"$work/5d.log" 2>&1; then
   fail "a document without the session's 502 passed the contract tests"
 fi
@@ -616,9 +628,8 @@ assert post["responses"]["422"], "the wake documents a 422"
 del post["responses"]["422"]
 open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
 EOF2
-repin "$no422"
 gen "$no422" "$negative_target-no422" >"$work/5h-gen.log" 2>&1 || { cat "$work/5h-gen.log"; fail "regeneration failed"; }
-only_digest_changed 5h "$no422"
+src_unchanged 5h "$no422"
 if crate_tests "$no422" "$negative_target-no422" --no-fail-fast >"$work/5h.log" 2>&1; then
   fail "a document without the wake's 422 passed the contract tests"
 fi
@@ -639,9 +650,8 @@ assert profile["settings_version"]["type"] == "integer"
 profile["settings_version"]["type"] = "string"
 open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
 EOF2
-repin "$retyped"
 gen "$retyped" "$negative_target-retyped" >"$work/5i-gen.log" 2>&1 || { cat "$work/5i-gen.log"; fail "regeneration failed"; }
-only_digest_changed 5i "$retyped"
+src_unchanged 5i "$retyped"
 if crate_tests "$retyped" "$negative_target-retyped" --no-fail-fast >"$work/5i.log" 2>&1; then
   fail "a document with a retyped ConnMe passed the contract tests"
 fi

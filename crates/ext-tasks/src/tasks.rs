@@ -402,7 +402,8 @@ pub(crate) fn task_id(value: &Value) -> Result<i64, Refusal> {
 // ---- show ----
 
 /// The authorized GET adds Hub state only to task groups.
-/// It also adds the task's recorded evidence, from stored records only.
+/// It also adds the task's recorded evidence and, for a task group, its published revisions with their delivery
+/// stages ([`crate::evidence::delivery`]), from stored records only.
 pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> {
     let row = find(id).await?;
     let (mut shown, evidence) = match row.parent_id {
@@ -413,6 +414,15 @@ pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> 
         ),
     };
     shown["evidence"] = evidence.await?;
+    // Only a top-level task's read shows its published revisions, from stored records only: never a subtask, a
+    // `task:list` row or a broadcast.
+    if row.parent_id.is_none() {
+        let preview = shown["interactive"]["preview"]["url"]
+            .as_str()
+            .map(str::to_owned);
+        let revisions = crate::evidence::delivery::revisions(reader.host, &row, preview).await?;
+        shown["delivery_revisions"] = json!(revisions);
+    }
     Ok(shown)
 }
 

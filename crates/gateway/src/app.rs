@@ -104,6 +104,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
 }
 
 /// Installs the application router for MCP dispatch after the HTTP routes are built.
+#[cfg(not(test))]
 pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
     let dispatch = mcp::Dispatch::default();
     let app = builder
@@ -118,6 +119,29 @@ pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, Start
         })
         .try_create()?;
     dispatch.install(&app);
+    Ok(app)
+}
+
+/// Keep the test router alive until the test thread exits. A singleton would form a cycle
+/// through the router back to the application, holding SQLite files open across tests.
+/// A transient binding upgrades the weak reference on whichever worker handles the request.
+#[cfg(test)]
+pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
+    thread_local! {
+        static ROUTERS: std::cell::RefCell<Vec<Arc<mcp::Dispatch>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let dispatch = Arc::new(mcp::Dispatch::default());
+    let weak = Arc::downgrade(&dispatch);
+    let app = builder
+        .with_services(move |services| {
+            services.bind_as(move |_| {
+                let router = weak.upgrade().expect("MCP test thread still running");
+                async move { Ok(router) }
+            });
+        })
+        .try_create()?;
+    dispatch.install(&app);
+    ROUTERS.with_borrow_mut(|routers| routers.push(dispatch));
     Ok(app)
 }
 
@@ -353,6 +377,13 @@ pub fn serve(
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
+            // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
+            // happened while the Gateway was down withdraws its direct peer; digest comparison
+            // suppresses delivery when nothing changed.
+            laravel::task::spawn({
+                let state = (*state).clone();
+                async move { crate::vpn::refresh_peers(&state).await }
+            });
             // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
             laravel::task::spawn(operations::clusters::resume_router_lan_changes(
                 (*state).clone(),
@@ -452,6 +483,10 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),
         refresh_vpn: Some(|state| Box::pin(crate::vpn::refresh(state))),
+        refresh_vpn_peers: Some(|state| Box::pin(crate::vpn::refresh_peers(state))),
+        sync_macos_lan_peers: Some(|state, node| {
+            Box::pin(crate::vpn::sync_macos_lan_peers_for(state, node))
+        }),
         settle_release: Some(|op, outcome| {
             Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))
         }),
@@ -543,7 +578,7 @@ fn private_test_dir() -> tempfile::TempDir {
 /// Each test owns a writable copy. Restarts reopen that same file until the directory drops.
 #[cfg(test)]
 pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
-    // Remove any directories still held by test applications when the test thread exits.
+    // Remove any directories still held by test routers when the test thread exits.
     thread_local! {
         static ROOT: tempfile::TempDir = private_test_dir();
     }
@@ -623,27 +658,10 @@ pub fn testing_mcp_with(
 
 #[cfg(test)]
 pub(crate) fn testing_mcp_from(builder: ApplicationBuilder) -> Application {
-    // Dispatch owns the router, which owns the application. A singleton in that application
-    // would keep its SQLite files open after the test. Let the test thread own dispatch instead.
-    thread_local! {
-        static DISPATCHES: std::cell::RefCell<Vec<Arc<mcp::Dispatch>>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let dispatch = Arc::new(mcp::Dispatch::default());
-    let weak = Arc::downgrade(&dispatch);
-    let app = builder
-        .with_middleware(|middleware, _| {
-            middleware.prepend(mcp_test_peer);
-        })
-        .with_services(move |services| {
-            services.bind_as(move |_| {
-                let dispatch = weak.upgrade().expect("MCP test thread is still running");
-                async move { Ok(dispatch) }
-            });
-        })
-        .create();
-    dispatch.install(&app);
-    DISPATCHES.with_borrow_mut(|dispatches| dispatches.push(dispatch));
-    app
+    let builder = builder.with_middleware(|middleware, _| {
+        middleware.prepend(mcp_test_peer);
+    });
+    with_mcp(builder).expect("build the MCP test Gateway")
 }
 
 /// Give Laravel's default in-process MCP test transport the serving fixture's peer address.
@@ -774,20 +792,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_test_thread_releases_the_application_services() {
-        let service = std::thread::spawn(|| {
-            struct Marker;
-            let marker = Arc::new(Marker);
-            let weak = Arc::downgrade(&marker);
-            let builder = testing_builder(|_| {}).with_services(move |services| {
-                services.instance_as(marker);
+    fn mcp_test_router_releases_application_services_at_thread_exit() {
+        struct Marker;
+        let marker = std::thread::spawn(|| {
+            let service = Arc::new(Marker);
+            let marker = Arc::downgrade(&service);
+            let app = testing_mcp_from(testing_builder(|_| {}).with_services(move |services| {
+                services.instance_as(service);
+            }));
+            laravel::testing::__run(async {
+                let _dispatch = app.resolve::<mcp::Dispatch>().await;
             });
-            let _app = testing_mcp_from(builder);
-            weak
+            marker
         })
         .join()
         .unwrap();
-        assert!(service.upgrade().is_none());
+        assert!(marker.upgrade().is_none(), "test application leaked");
     }
 
     /// The Gateway connects Tasks' publication hook to the Actions observer: a committed publication asks for exactly
@@ -1247,6 +1267,7 @@ mod tests {
             "DROP TABLE task_wake_requests".to_owned(),
             "DROP TABLE task_conflict_rounds".to_owned(),
             "DROP TABLE task_corrections".to_owned(),
+            "DROP TABLE task_published_revisions".to_owned(),
             "DROP TABLE task_publications".to_owned(),
             "DROP TABLE task_workflows".to_owned(),
             "DROP TABLE task_handoffs".to_owned(),
@@ -1761,6 +1782,8 @@ mod tests {
                 // A Gateway from before annotation screenshots.
                 "DROP TABLE annotation_assets",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_130000_annotation_assets'",
+                // A Gateway from before the Instance of annotation tombstones.
+                "DELETE FROM migrations WHERE migration = '2026_12_21_160000_annotation_tombstone_instances'",
                 // A Gateway from before canonical Hub annotations.
                 "DROP TABLE annotation_requests",
                 "DROP TABLE annotation_tombstones",

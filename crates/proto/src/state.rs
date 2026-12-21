@@ -6,7 +6,7 @@
 //! are package names and versions, which are not secret. See `dev/converge-contract.md`.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use chrono::{DateTime, Utc};
 pub use orbit_gateway_operations::{
@@ -152,6 +152,13 @@ pub struct NodeState {
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vm_templates: Vec<String>,
+    /// Current non-loopback LAN IPv4 addresses assigned to a macOS node's interfaces.
+    ///
+    /// Hub includes a macOS Cluster member in other members' `lan_peers` only while its latest
+    /// reported `lan_addresses` includes its recorded `lan_ip`. Linux nodes and older macOS agents
+    /// omit this field (empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_addresses: Vec<Ipv4Addr>,
     /// Facts about the running agent itself, matching [`crate::Heartbeat`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentState>,
@@ -373,6 +380,7 @@ mod tests {
             instance_power: BTreeMap::new(),
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
+            lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
             seq: 0,
@@ -874,6 +882,23 @@ mod tests {
         assert_eq!(report["agent"]["version"], "0.1.0");
         assert_eq!(report["agent"]["runtime_version"], "v42");
         assert_eq!(report["agent"]["seal_key"], "base64-seal-key");
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
+    }
+
+    #[test]
+    fn lan_addresses_are_optional_and_round_trip() {
+        let older = serde_json::to_value(state()).unwrap();
+        assert!(older.get("lan_addresses").is_none());
+        let decoded: NodeState = serde_json::from_value(older).unwrap();
+        assert!(decoded.lan_addresses.is_empty());
+
+        let mut s = state();
+        s.lan_addresses = vec!["192.168.6.50".parse().unwrap(), "10.0.0.5".parse().unwrap()];
+        let report = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            report["lan_addresses"],
+            serde_json::json!(["192.168.6.50", "10.0.0.5"])
+        );
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
     }
 }

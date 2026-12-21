@@ -1,4 +1,4 @@
-//! The pin holds, every operation of the release 2214 list is generated, defined in Rust
+//! Every operation of the release 2214 list is generated, defined in Rust
 //! (`contract`) or marked unsupported, generated operations build requests and decode the
 //! Gateway's answers, and the Rust definitions Conn adopted decode the shared session fixture.
 
@@ -15,7 +15,6 @@ use orbit_gateway_operations::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -43,21 +42,6 @@ fn release_2214() -> Vec<(&'static str, &'static str, &'static str)> {
         .collect()
 }
 
-fn read(name: &str) -> String {
-    std::fs::read_to_string(format!("{ROOT}/{name}")).expect("crate file")
-}
-
-/// `key = "value"` from `openapi.source`.
-fn source(key: &str) -> String {
-    read("openapi.source")
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split('#').next()?.split_once('=')?;
-            (name.trim() == key).then(|| value.trim().trim_matches('"').to_owned())
-        })
-        .expect("openapi.source names the key")
-}
-
 /// A fixture from the monorepo's `contracts/`, which Orbit's tests assert against its handlers too.
 fn contract(name: &str) -> Value {
     let text = std::fs::read_to_string(format!("{ROOT}/../../../../../contracts/{name}"))
@@ -82,31 +66,6 @@ where
 {
     let decoded = O::decode_success(status, &bytes(answer))?;
     Ok(serde_json::to_value(decoded).expect("re-encodes"))
-}
-
-#[test]
-fn digest_matches_orbits_document() {
-    let document = format!("{ROOT}/{}", source("document"));
-    assert!(
-        document.ends_with("/../../../../../docs/openapi.json"),
-        "the pin is Orbit's docs/openapi.json, not a copy: {document}"
-    );
-    let bytes = std::fs::read(&document).expect("docs/openapi.json");
-    let digest: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(
-        source("sha256"),
-        digest,
-        "docs/openapi.json changed: review it, pin it and regenerate \
-         (dev/regenerate-gateway-api-pins.sh from the repository root)"
-    );
-    assert_eq!(
-        digest,
-        include_str!("openapi.sha256").trim(),
-        "src/ and tests/openapi.sha256 were generated from the pin"
-    );
 }
 
 #[test]

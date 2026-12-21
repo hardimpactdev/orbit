@@ -1557,6 +1557,14 @@ mod tests {
         )
         .unwrap();
         fs::write(app.join("Contents/Resources/Orbit.icns"), b"icns-data").unwrap();
+        // The bundle must not be group- or world-writable, whatever the umask the test runs under (a task check runs
+        // with 002).
+        for dir in ["", "Contents", "Contents/MacOS", "Contents/Resources"] {
+            fs::set_permissions(app.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for file in ["Contents/Info.plist", "Contents/Resources/Orbit.icns"] {
+            fs::set_permissions(app.join(file), fs::Permissions::from_mode(0o644)).unwrap();
+        }
         app
     }
 

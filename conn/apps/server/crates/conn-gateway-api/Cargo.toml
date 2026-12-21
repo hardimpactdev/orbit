@@ -18,7 +18,7 @@ rust-version = "1.99"
 [features]
 # The generator (`cargo run --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- [--fetch <url>] [--check]`).
 # The generated code is checked in, so no app build needs these crates.
-gen = ["dep:typify", "dep:schemars", "dep:syn", "dep:prettyplease", "dep:sha2"]
+gen = ["dep:typify", "dep:schemars", "dep:syn", "dep:prettyplease"]
 
 [[bin]]
 name = "conn-gateway-api-gen"
@@ -35,10 +35,6 @@ typify = { version = "0.10.1", default-features = false, optional = true }
 schemars = { version = "0.8.22", default-features = false, optional = true }
 syn = { version = "3", default-features = false, features = ["full", "parsing", "printing"], optional = true }
 prettyplease = { version = "0.3", optional = true }
-sha2 = { version = "0.11", default-features = false, optional = true }
-
-[dev-dependencies]
-sha2 = { version = "0.11", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

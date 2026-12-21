@@ -3,7 +3,8 @@
 //!
 //! A project is managed when both hold:
 //!
-//! - `/etc/orbit/instance` names the Instance's Orbit Project (the descriptor's
+//! - the Orbit Instance file (`/etc/orbit/instance`, or the file `ORBIT_INSTANCE_FILE` names in
+//!   a Mac VM guest) names the Instance's Orbit Project (the descriptor's
 //!   `orbitInstance.projectId`, which [`Environment`] reads and reloads);
 //! - the project's folder ([`ProjectRoots::root`], which also knows rowless checkout projects,
 //!   7D-8c) is the folder this server serves, both with their links resolved.
@@ -12,6 +13,11 @@
 //! call that fails at the Hub fails: nothing falls back to SQLite. The owner's
 //! `environment_id` is this server's own id, never one a caller sends, and the owner's
 //! `thread_id` comes from the thread the call is about.
+//!
+//! Calls reach the Hub at the Gateway, or, with `ORBIT_SERVICES_URL` set (a Mac VM guest
+//! without WireGuard), through the host's Orbit-services door with `ORBIT_MODEL_KEY` as the
+//! bearer ([`HubAnnotationClient::for_server`]). A broken door fails the call: it never falls
+//! back to the Gateway.
 //!
 //! Hub ids are numbers; Station shows them as plain decimal strings. A managed call naming an
 //! id that is not a decimal number names no annotation.
@@ -47,7 +53,7 @@ const COMMENT_MAX: usize = 10_000;
 /// Hub's `target.app_bundle_id` limit, in bytes.
 const APP_BUNDLE_ID_MAX: usize = 255;
 
-/// The Orbit facts a managed call needs from `/etc/orbit/instance`.
+/// The Orbit facts a managed call needs from the Orbit Instance file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrbitFacts {
     pub(crate) project_id: i64,

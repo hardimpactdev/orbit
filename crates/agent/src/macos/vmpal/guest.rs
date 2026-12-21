@@ -24,7 +24,9 @@
 //! - No Git identity: `instance.create` sets `user.name` and `user.email` in the checkout's own Git configuration,
 //!   so the task agent's commits work. The host's Git calls in the guest use none of it.
 //! - Codex and the other model clients read `~/.codex/config.toml` and `~/.config/orbit/model.env`, which
-//!   `instance.create` writes; the template carries neither.
+//!   `instance.create` writes; the template carries neither. `model.env` also names the host's Orbit-services door
+//!   (`ORBIT_SERVICES_URL`) and, when the order names the Instance's Project, the Instance facts file
+//!   `~/.config/orbit/instance` by its absolute path (`ORBIT_INSTANCE_FILE`).
 //!
 //! These names are pinned here so the host and the template agree in one place.
 //!

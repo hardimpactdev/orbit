@@ -1,5 +1,5 @@
 //! Typed Orbit Gateway operations, generated from the Gateway's OpenAPI document: Orbit's
-//! `docs/openapi.json` in this monorepo, pinned by sha256 in `openapi.source`. Plan: nckrtl/conn#227.
+//! `docs/openapi.json` in this monorepo. Plan: nckrtl/conn#227.
 //!
 //! - [`types`]: serde types for every schema the operations in `operations.txt` use.
 //! - [`ops::UNSUPPORTED_OPERATION_IDS`]: the operations Conn used that the document no longer
