@@ -118,6 +118,14 @@ const SCENARIOS: &[(&str, fn())] = &[
         "an_unattached_page_is_evicted_while_clients_are_connected",
         an_unattached_page_is_evicted_while_clients_are_connected,
     ),
+    (
+        "a_read_only_client_only_observes_through_a_read_only_ring",
+        a_read_only_client_only_observes_through_a_read_only_ring,
+    ),
+    (
+        "a_sealed_handover_replays_each_input_once_across_a_crash",
+        a_sealed_handover_replays_each_input_once_across_a_crash,
+    ),
 ];
 
 /// Runs the client role when `CONN_CEF_HOST_TEST_CLIENT` is set, else every scenario whose name
@@ -499,6 +507,9 @@ fn run(state: &mut ClientState, command: &Value) -> Value {
     if op == "flood" {
         return flood(state, command["count"].as_u64().unwrap_or(4000));
     }
+    if op == "observe_raw" {
+        return observe_raw(&state.dir, page_arg(command));
+    }
     if op == "replace" {
         return replace(&state.dir, command["wait_ack"].as_bool().unwrap_or(false));
     }
@@ -557,6 +568,10 @@ fn run(state: &mut ClientState, command: &Value) -> Value {
                 Err(err) => error(&err),
             }
         }
+        "read_only" => match proxy.set_read_only(command["on"].as_bool().unwrap_or(true)) {
+            Ok(()) => json!({"ok": true}),
+            Err(err) => error(&err),
+        },
         "shutdown_host" => match proxy.shutdown_host() {
             Ok(()) => json!({"ok": true}),
             Err(err) => error(&err),
@@ -688,6 +703,33 @@ fn page_command(state: &mut ClientState, op: &str, command: &Value) -> Value {
             }
             Ok(json!({"last_seq": last}))
         }
+        "edit" => {
+            let command: conn_web_proto::EditCommand =
+                serde_json::from_value(command["command"].clone()).expect("edit command");
+            handle
+                .execute_edit_command(command)
+                .map(|seq| json!({"seq": seq.0}))
+        }
+        "replay_input" => handle
+            .replay_input(
+                conn_web_proto::InputEvent::Focus { focused: true },
+                conn_web_proto::ReplayId {
+                    handover_nonce: command["nonce"].as_u64().expect("nonce"),
+                    seq: command["seq"].as_u64().expect("seq"),
+                },
+            )
+            .map(|seq| json!({"seq": seq.0})),
+        "finalize" => handle
+            .finalize_handover_replay(command["nonce"].as_u64().expect("nonce"))
+            .map(|()| json!({"ok": true})),
+        "freeze" => handle
+            .freeze_and_seal_input(Duration::from_millis(
+                command["timeout_ms"].as_u64().unwrap_or(WAIT_MS),
+            ))
+            .map(|through| json!({"through": through.0})),
+        "promote" => handle
+            .promote_to_controller()
+            .map(|epoch| json!({"epoch": epoch.0})),
         "reply_dialog" => handle
             .reply_dialog(
                 DialogId(command["id"].as_u64().expect("id")),
@@ -796,6 +838,54 @@ fn flood(state: &mut ClientState, count: u64) -> Value {
 
 /// Replaces the host: `SHUTDOWN` (`replaced`) as the first frame. Without `wait_ack` the
 /// connection closes right after the write; with it, reports what the host answered.
+/// On a bare connection of this process: turns read-only, attaches to `page` as an observer, and
+/// reports what the ring descriptor it got allows.
+fn observe_raw(dir: &Path, page: u64) -> Value {
+    use std::os::fd::AsFd as _;
+    let mut conn = match ipc::connect(dir, &PeerRequirement::SameUser) {
+        Ok(conn) => conn,
+        Err(err) => return json!({"error": err.to_string()}),
+    };
+    conn.set_read_timeout(Some(Duration::from_millis(WAIT_MS)))
+        .expect("timeout");
+    if let Err(err) = conn.handshake(&hello(CHANNEL)) {
+        return json!({"error": err.to_string()});
+    }
+    let send = |conn: &mut ipc::Connection, message: &ClientToHost| {
+        conn.send_message(message, None).expect("send");
+    };
+    send(
+        &mut conn,
+        &ClientToHost::SetConnectionReadOnly {
+            request: conn_web_proto::RequestId(1),
+            read_only: true,
+        },
+    );
+    send(
+        &mut conn,
+        &ClientToHost::Attach {
+            request: conn_web_proto::RequestId(2),
+            page: PageId(page),
+            role: Role::Observer,
+        },
+    );
+    loop {
+        let (message, fd) = match conn.recv_message::<conn_web_proto::HostToClient>() {
+            Ok(received) => received,
+            Err(err) => return json!({"error": err.to_string()}),
+        };
+        if let (conn_web_proto::HostToClient::FrameRing(_), Some(fd)) = (message, fd) {
+            let read_only = ipc::descriptor_is_read_only(fd.as_fd()).expect("flags");
+            let errno = match ipc::probe_writable_mapping(fd.as_fd()) {
+                Ok(()) => Value::Null,
+                Err(IpcError::Io(err)) => json!(err.raw_os_error()),
+                Err(other) => json!(other.to_string()),
+            };
+            return json!({"read_only": read_only, "writable_map_errno": errno});
+        }
+    }
+}
+
 fn replace(dir: &Path, wait_ack: bool) -> Value {
     let mut conn = match ipc::connect(dir, &PeerRequirement::SameUser) {
         Ok(conn) => conn,
@@ -907,15 +997,25 @@ fn observer_stale_epoch_and_wrong_connection_mutations_are_rejected() {
     let mut observer = Client::connected(&daemon);
     observer.ok(json!({"op": "attach", "page": page, "role": "observer"}));
 
+    // An attached observer is refused as one, whatever epoch it names.
     observer.raw(&navigate(page, epoch, "https://evil.test/"));
-    observer.rejected("wrong_connection");
+    observer.rejected("not_controller");
     observer.raw(&navigate(page, 99, "https://evil.test/"));
     observer.rejected("not_controller");
     observer.raw(&ClientToHost::ClosePage {
         page: PageId(page),
         epoch: conn_web_proto::ControllerEpoch(epoch),
     });
-    observer.rejected("wrong_connection");
+    observer.rejected("not_controller");
+    // A connection not attached at all that names the current epoch is the wrong connection.
+    let mut stranger = Client::connected(&daemon);
+    stranger.raw(&navigate(page, epoch, "https://evil.test/"));
+    stranger.rejected("wrong_connection");
+    stranger.raw(&ClientToHost::ClosePage {
+        page: PageId(page),
+        epoch: conn_web_proto::ControllerEpoch(epoch),
+    });
+    stranger.rejected("wrong_connection");
     controller.raw(&navigate(page, 0, "https://evil.test/"));
     controller.rejected("stale_epoch");
 
@@ -1101,8 +1201,12 @@ fn replayed_and_out_of_order_input_is_rejected() {
             epoch: conn_web_proto::ControllerEpoch(epoch),
             seq: conn_web_proto::InputSeq(seq),
             event: conn_web_proto::InputEvent::Focus { focused: false },
+            replay_id: None,
         }));
-        controller.rejected("out_of_order_input");
+        controller.wait(
+            "input_rejected",
+            json!({"page": page, "seq": seq, "reason": "out_of_order_input"}),
+        );
     }
     assert_eq!(
         controller.stub_state(page)["inputs"],
@@ -1221,7 +1325,7 @@ fn execute_js_refuses_a_mismatched_document_or_origin() {
     }));
     observer.wait(
         "rejected",
-        json!({"request": 900, "reason": "wrong_connection"}),
+        json!({"request": 900, "reason": "not_controller"}),
     );
 }
 
@@ -1641,5 +1745,127 @@ fn an_unattached_page_is_evicted_while_clients_are_connected() {
         owner.snapshot(third)["url"],
         json!("https://a.test/third"),
         "reattached before the grace"
+    );
+}
+
+fn a_read_only_client_only_observes_through_a_read_only_ring() {
+    let daemon = Daemon::start();
+    let mut controller = Client::connected(&daemon);
+    let (page, _) = controller.create("https://a.test/");
+    let mut watcher = Client::connected(&daemon);
+    watcher.ok(json!({"op": "read_only", "on": true}));
+    let created = watcher.call(json!({"op": "create", "url": "https://b.test/"}));
+    assert_eq!(
+        created,
+        json!({"error": "rejected", "reason": "not_controller"}),
+        "no page creation"
+    );
+    let attached = watcher.call(json!({"op": "attach", "page": page, "role": "controller"}));
+    assert_eq!(
+        attached,
+        json!({"error": "rejected", "reason": "not_controller"}),
+        "no controller attach"
+    );
+    watcher.ok(json!({"op": "shutdown_host"}));
+    watcher.rejected("not_controller");
+    let attached = watcher.ok(json!({"op": "attach", "page": page, "role": "observer"}));
+    assert_eq!(attached["role"], json!("observer"));
+    let seen = watcher.ok(json!({"op": "frames", "page": page, "ms": 200}));
+    assert!(
+        seen["frames"].as_u64().unwrap_or(0) > 0,
+        "live frames: {seen}"
+    );
+    // Its own view of control: nothing to drive.
+    let promoted = watcher.call(json!({"op": "promote", "page": page}));
+    assert_eq!(
+        promoted,
+        json!({"error": "rejected", "reason": "not_controller"})
+    );
+    // Another process's raw observer gets an O_RDONLY descriptor it cannot map writable.
+    let mut raw = daemon.client();
+    let ring = raw.ok(json!({"op": "observe_raw", "page": page}));
+    assert_eq!(
+        ring["read_only"],
+        json!(true),
+        "an O_RDONLY descriptor: {ring}"
+    );
+    assert!(
+        access_denied(&ring["writable_map_errno"]),
+        "the ring cannot be mapped writable: {ring}"
+    );
+    assert_eq!(controller.snapshot(page)["controller_epoch"], json!(1));
+    // The host still runs and the controller still drives.
+    controller.ok(json!({"op": "navigate", "page": page, "url": "https://c.test/"}));
+    controller.wait("document_committed", json!({"url": "https://c.test/"}));
+}
+
+/// `EPERM` (1, what XNU's POSIX shared memory answers) or `EACCES` (13, POSIX's name for it).
+fn access_denied(errno: &Value) -> bool {
+    matches!(errno.as_i64(), Some(1 | 13))
+}
+
+fn a_sealed_handover_replays_each_input_once_across_a_crash() {
+    let daemon = Daemon::start();
+    let mut outgoing = Client::connected(&daemon);
+    let (page, _) = outgoing.create("https://a.test/");
+    outgoing.ok(json!({"op": "input", "page": page, "count": 2}));
+    let edit = outgoing.ok(json!({"op": "edit", "page": page, "command": "paste"}));
+    assert_eq!(
+        edit["seq"],
+        json!(3),
+        "edit commands share the input sequence"
+    );
+    // A frameless view refuses an edit with its sequence number, and nothing advances.
+    outgoing.ok(json!({
+        "op": "cdp", "page": page, "method": "Stub.setFrameless", "params": {"frameless": true}
+    }));
+    let failed = outgoing.ok(json!({"op": "edit", "page": page, "command": "undo"}));
+    outgoing.wait(
+        "input_rejected",
+        json!({"page": page, "seq": failed["seq"], "reason": "backend_failed"}),
+    );
+    outgoing.ok(json!({
+        "op": "cdp", "page": page, "method": "Stub.setFrameless", "params": {"frameless": false}
+    }));
+    let sealed = outgoing.ok(json!({"op": "freeze", "page": page, "timeout_ms": WAIT_MS}));
+    assert_eq!(sealed["through"], json!(3), "the last acknowledged input");
+    let frozen = outgoing.call(json!({"op": "input", "page": page, "count": 1}));
+    assert!(frozen["error"].is_string(), "frozen: {frozen}");
+
+    // The first successor replays two inputs and crashes before finalizing.
+    let mut first = Client::connected(&daemon);
+    let attached = first.ok(json!({"op": "attach", "page": page, "role": "controller"}));
+    assert_eq!(attached["epoch"], json!(2));
+    outgoing.wait("control_revoked", json!({"page": page, "epoch": 2}));
+    let state = first.stub_state(page);
+    assert_eq!(state["barriers"], json!([3]), "every applied input fenced");
+    assert_eq!(state["inputs"], json!(2));
+    for seq in 1..=2 {
+        first.ok(json!({"op": "replay_input", "page": page, "nonce": 5, "seq": seq}));
+    }
+    first.wait("input_ack", json!({"page": page, "seq": 2}));
+    assert_eq!(first.stub_state(page)["inputs"], json!(4));
+    first.kill();
+
+    // The second replays the whole handover: the two applied ids are no-ops.
+    let mut second = Client::connected(&daemon);
+    let attached = second.ok(json!({"op": "attach", "page": page, "role": "controller"}));
+    assert_eq!(attached["epoch"], json!(3));
+    for seq in 1..=3 {
+        second.ok(json!({"op": "replay_input", "page": page, "nonce": 5, "seq": seq}));
+    }
+    second.wait("input_ack", json!({"page": page, "seq": 3}));
+    assert_eq!(
+        second.stub_state(page)["inputs"],
+        json!(5),
+        "only the third replay reached the engine"
+    );
+    second.ok(json!({"op": "finalize", "page": page, "nonce": 5}));
+    second.ok(json!({"op": "replay_input", "page": page, "nonce": 5, "seq": 1}));
+    second.wait("input_ack", json!({"page": page, "seq": 4}));
+    assert_eq!(
+        second.stub_state(page)["inputs"],
+        json!(6),
+        "a finalized handover replays nothing away"
     );
 }

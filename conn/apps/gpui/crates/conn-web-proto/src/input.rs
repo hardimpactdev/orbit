@@ -15,6 +15,22 @@ pub struct InputEnvelope {
     pub seq: InputSeq,
     /// The event itself.
     pub event: InputEvent,
+    /// Set when a new controller replays input an outgoing controller sent during a handover:
+    /// the host applies each replay id at most once per page until
+    /// [`ClientToHost::FinalizeHandoverReplay`](crate::ClientToHost::FinalizeHandoverReplay).
+    #[serde(default)]
+    pub replay_id: Option<ReplayId>,
+}
+
+/// Identifies one replayed input across controller epochs: the handover it belongs to and the
+/// input's position within it. The host records every applied id until the handover is
+/// finalized or the page closes, so a replay retried after a crash applies at most once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReplayId {
+    /// The handover this replay belongs to.
+    pub handover_nonce: u64,
+    /// The input's position within the handover.
+    pub seq: u64,
 }
 
 /// An input event in view coordinates (logical points, origin top-left).

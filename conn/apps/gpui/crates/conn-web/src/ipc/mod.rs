@@ -24,7 +24,10 @@ pub use auth::{
     own_signing_identifier,
 };
 pub use process::{ProcessIncarnation, process_incarnation};
-pub use ring::{FrameRingReader, FrameRingWriter, MAX_DIMENSION, ReadOutcome, RingGeometry, SLOTS};
+pub use ring::{
+    FrameRingReader, FrameRingWriter, MAX_DIMENSION, ReadOutcome, RingGeometry, SLOTS,
+    descriptor_is_read_only, probe_writable_mapping,
+};
 pub use transport::{
     Connection, FirstFrame, HostLock, IpcServer, LOCK_FILE, MAX_LOCK_PID_BYTES, ReadLimit,
     Received, SOCKET_FILE, ShutdownHandle, connect, default_socket_dir, ensure_private_dir,

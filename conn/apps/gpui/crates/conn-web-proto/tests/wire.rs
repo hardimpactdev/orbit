@@ -18,7 +18,7 @@ use conn_web_proto::{
     Cursor, DocumentBlob, HiddenMode, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE,
     PanelNetworkPolicy, ToolbarResponse,
 };
-use conn_web_proto::{EditCommand, FaviconPng, MAX_FAVICON_PNG_BYTES};
+use conn_web_proto::{EditCommand, FaviconPng, MAX_FAVICON_PNG_BYTES, ReplayId};
 
 #[test]
 fn preamble_encoding_is_frozen() {
@@ -142,6 +142,7 @@ fn control_messages_round_trip() {
                 y: 2.5,
                 modifiers: Modifiers::default(),
             },
+            replay_id: None,
         }),
         ClientToHost::SetDocumentBlob {
             page: PageId(3),
@@ -606,7 +607,7 @@ fn snapshots_from_before_the_lock_decode_unlocked() {
     let snapshot: PageSnapshot = decode(json).expect("codec");
     assert!(!snapshot.credential_locked);
     assert_eq!(snapshot.nav_seq, 0);
-    assert_eq!(HOST_PROTOCOL_VERSION, 8);
+    assert_eq!(HOST_PROTOCOL_VERSION, 9);
 }
 
 #[test]
@@ -623,11 +624,15 @@ fn v6_edit_commands_round_trip_and_encode_stably() {
             page: PageId(4),
             epoch: ControllerEpoch(2),
             command,
+            seq: InputSeq(5),
+            replay_id: None,
         };
         let bytes = encode(&message).expect("encode");
         assert_eq!(
             String::from_utf8(bytes.clone()).expect("utf8"),
-            format!(r#"{{"type":"edit_command","page":4,"epoch":2,"command":"{name}"}}"#)
+            format!(
+                r#"{{"type":"edit_command","page":4,"epoch":2,"command":"{name}","seq":5,"replay_id":null}}"#
+            )
         );
         assert_eq!(decode::<ClientToHost>(&bytes).expect("decode"), message);
         assert_eq!(
@@ -636,8 +641,10 @@ fn v6_edit_commands_round_trip_and_encode_stably() {
         );
     }
     assert!(
-        decode::<ClientToHost>(br#"{"type":"edit_command","page":4,"epoch":2,"command":"print"}"#)
-            .is_err(),
+        decode::<ClientToHost>(
+            br#"{"type":"edit_command","page":4,"epoch":2,"command":"print","seq":1}"#
+        )
+        .is_err(),
         "an unknown command is refused"
     );
 }
@@ -749,4 +756,117 @@ fn v7_template_origins_and_ephemeral_profiles_encode_stably() {
     };
     let decoded: ClientToHost = decode(&encode(&create).expect("encode")).expect("decode");
     assert_eq!(decoded, create);
+}
+
+#[test]
+fn v9_handover_messages_round_trip_and_encode_stably() {
+    let replay = ReplayId {
+        handover_nonce: 77,
+        seq: 3,
+    };
+    let cases: Vec<(ClientToHost, &str)> = vec![
+        (
+            ClientToHost::SealInput {
+                request: RequestId(1),
+                page: PageId(2),
+                epoch: ControllerEpoch(3),
+                through: InputSeq(4),
+            },
+            r#"{"type":"seal_input","request":1,"page":2,"epoch":3,"through":4}"#,
+        ),
+        (
+            ClientToHost::SetConnectionReadOnly {
+                request: RequestId(5),
+                read_only: true,
+            },
+            r#"{"type":"set_connection_read_only","request":5,"read_only":true}"#,
+        ),
+        (
+            ClientToHost::FinalizeHandoverReplay {
+                request: RequestId(6),
+                page: PageId(2),
+                epoch: ControllerEpoch(3),
+                handover_nonce: 77,
+            },
+            r#"{"type":"finalize_handover_replay","request":6,"page":2,"epoch":3,"handover_nonce":77}"#,
+        ),
+        (
+            ClientToHost::EditCommand {
+                page: PageId(2),
+                epoch: ControllerEpoch(3),
+                command: EditCommand::Paste,
+                seq: InputSeq(8),
+                replay_id: Some(replay),
+            },
+            r#"{"type":"edit_command","page":2,"epoch":3,"command":"paste","seq":8,"replay_id":{"handover_nonce":77,"seq":3}}"#,
+        ),
+        (
+            ClientToHost::Input(InputEnvelope {
+                page: PageId(2),
+                epoch: ControllerEpoch(3),
+                seq: InputSeq(9),
+                event: InputEvent::Focus { focused: true },
+                replay_id: Some(replay),
+            }),
+            r#"{"type":"input","page":2,"epoch":3,"seq":9,"event":{"kind":"focus","focused":true},"replay_id":{"handover_nonce":77,"seq":3}}"#,
+        ),
+    ];
+    for (message, json) in cases {
+        let bytes = encode(&message).expect("encode");
+        assert_eq!(String::from_utf8(bytes.clone()).expect("utf8"), json);
+        assert_eq!(decode::<ClientToHost>(&bytes).expect("decode"), message);
+    }
+    let input: ClientToHost = decode(
+        br#"{"type":"input","page":2,"epoch":3,"seq":9,"event":{"kind":"focus","focused":true}}"#,
+    )
+    .expect("an input without a replay id decodes");
+    assert!(matches!(
+        input,
+        ClientToHost::Input(InputEnvelope {
+            replay_id: None,
+            ..
+        })
+    ));
+
+    let replies: Vec<(HostToClient, &str)> = vec![
+        (
+            HostToClient::InputSealed {
+                request: RequestId(1),
+                page: PageId(2),
+                epoch: ControllerEpoch(3),
+                through: InputSeq(4),
+            },
+            r#"{"type":"input_sealed","request":1,"page":2,"epoch":3,"through":4}"#,
+        ),
+        (
+            HostToClient::InputRejected {
+                page: PageId(2),
+                epoch: ControllerEpoch(3),
+                seq: InputSeq(4),
+                reason: RejectReason::InputSealed,
+                detail: "sealed".into(),
+            },
+            r#"{"type":"input_rejected","page":2,"epoch":3,"seq":4,"reason":"input_sealed","detail":"sealed"}"#,
+        ),
+        (
+            HostToClient::ConnectionReadOnlySet {
+                request: RequestId(5),
+                read_only: false,
+            },
+            r#"{"type":"connection_read_only_set","request":5,"read_only":false}"#,
+        ),
+        (
+            HostToClient::HandoverReplayFinalized {
+                request: RequestId(6),
+                page: PageId(2),
+                handover_nonce: 77,
+            },
+            r#"{"type":"handover_replay_finalized","request":6,"page":2,"handover_nonce":77}"#,
+        ),
+    ];
+    for (message, json) in replies {
+        let bytes = encode(&message).expect("encode");
+        assert_eq!(String::from_utf8(bytes.clone()).expect("utf8"), json);
+        assert_eq!(decode::<HostToClient>(&bytes).expect("decode"), message);
+    }
 }

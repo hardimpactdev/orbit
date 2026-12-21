@@ -65,6 +65,12 @@ pub const EXTRA_DEVTOOLS_FRONTEND: &str = "conn.host.devtools";
 /// Name of the DevTools bridge's process messages; the payload is one string argument holding
 /// one CDP envelope.
 pub const DEVTOOLS_MESSAGE_NAME: &str = "conn.devtools";
+/// Process message the browser sends a frame's renderer as an input fence; its one argument is
+/// the fence's number as decimal text.
+pub const SEAL_FENCE_NAME: &str = "conn.seal_fence";
+/// The renderer's answer to [`SEAL_FENCE_NAME`], sent once it has handled everything the
+/// browser sent it before the fence; it carries the same number.
+pub const SEAL_FENCE_ACK_NAME: &str = "conn.seal_fence_ack";
 /// The frontend a DevTools companion loads: Chromium's bundled DevTools, from the pinned CEF's
 /// own resources.
 pub const DEVTOOLS_FRONTEND_URL: &str = "devtools://devtools/bundled/devtools_app.html";
@@ -554,6 +560,11 @@ pub enum ConsoleSeverity {
 pub enum HostSignal {
     /// A message from the page's renderer.
     Renderer(RendererMessage),
+    /// A frame's renderer answered the input fence `fence` (see [`SEAL_FENCE_NAME`]).
+    SealFenceAck {
+        /// The fence's number.
+        fence: u64,
+    },
     /// The page's renderer process died.
     RendererGone,
     /// A console message.

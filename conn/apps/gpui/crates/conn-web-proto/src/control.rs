@@ -1,7 +1,9 @@
 //! Control messages exchanged after a matching `HELLO`.
 
-use crate::ids::{ControllerEpoch, DialogId, DocumentId, MenuId, PageId, PickerId, RequestId};
-use crate::input::InputEnvelope;
+use crate::ids::{
+    ControllerEpoch, DialogId, DocumentId, InputSeq, MenuId, PageId, PickerId, RequestId,
+};
+use crate::input::{InputEnvelope, ReplayId};
 use crate::policy::{ConsoleLevel, PagePolicy, ScriptTokenTemplate, ScriptWorld};
 use crate::snapshot::{FrameGeometry, PageSnapshot};
 use serde::{Deserialize, Serialize};
@@ -274,6 +276,48 @@ pub enum ClientToHost {
         epoch: ControllerEpoch,
         /// The command.
         command: EditCommand,
+        /// The command's position in the controller's input sequence, which it shares with
+        /// [`ClientToHost::Input`].
+        seq: InputSeq,
+        /// Set when a new controller replays the command during a handover (see [`ReplayId`]).
+        #[serde(default)]
+        replay_id: Option<ReplayId>,
+    },
+    /// Seals the controller's input at `through`: the host refuses every later `Input`,
+    /// `EditCommand` and `Cdp` of this epoch with [`RejectReason::InputSealed`], waits until every
+    /// input up to `through` and every direct CDP command of the epoch has reached the renderers
+    /// it targets, and answers [`HostToClient::InputSealed`]. `through` must not be above the
+    /// last applied input. A failed barrier answers `Rejected` and leaves the epoch sealed.
+    SealInput {
+        /// Correlates the reply.
+        request: RequestId,
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+        /// The last input the barrier covers.
+        through: InputSeq,
+    },
+    /// Makes this connection read-only, or lifts that. A read-only connection may only observe:
+    /// the host refuses `CreatePage`, `ShutdownHost`, controller attaches and every page mutation
+    /// with [`RejectReason::NotController`].
+    SetConnectionReadOnly {
+        /// Correlates the reply.
+        request: RequestId,
+        /// True for read-only.
+        read_only: bool,
+    },
+    /// Forgets the replay ids recorded for one handover of a page: no later input with that
+    /// handover's nonce is deduplicated.
+    FinalizeHandoverReplay {
+        /// Correlates the reply.
+        request: RequestId,
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+        /// The handover.
+        handover_nonce: u64,
     },
 }
 
@@ -919,6 +963,8 @@ pub enum RejectReason {
     BackendFailed,
     /// The page's document is credential-locked and the command could expose it.
     CredentialLocked,
+    /// The controller sealed its input for this epoch ([`ClientToHost::SealInput`]).
+    InputSealed,
 }
 
 /// A message from the host to a client.
@@ -964,7 +1010,7 @@ pub enum HostToClient {
         /// The page.
         page: PageId,
         /// The last applied sequence number.
-        seq: crate::ids::InputSeq,
+        seq: InputSeq,
     },
     /// A console message that passed the page's console rules.
     Console {
@@ -1083,5 +1129,47 @@ pub enum HostToClient {
         url: String,
         /// The icon.
         png: FaviconPng,
+    },
+    /// The answer to [`ClientToHost::SealInput`]: every input up to `through` and every direct
+    /// CDP command of the epoch reached its renderer; the epoch stays sealed.
+    InputSealed {
+        /// The request this answers.
+        request: RequestId,
+        /// The page.
+        page: PageId,
+        /// The sealed epoch.
+        epoch: ControllerEpoch,
+        /// The last input the barrier covers.
+        through: InputSeq,
+    },
+    /// One sequenced input or edit command was refused; the host's last applied input stays
+    /// where it was.
+    InputRejected {
+        /// The page.
+        page: PageId,
+        /// The epoch the input carried.
+        epoch: ControllerEpoch,
+        /// The refused input's sequence number.
+        seq: InputSeq,
+        /// Why.
+        reason: RejectReason,
+        /// What failed, for logs.
+        detail: String,
+    },
+    /// The answer to [`ClientToHost::SetConnectionReadOnly`].
+    ConnectionReadOnlySet {
+        /// The request this answers.
+        request: RequestId,
+        /// The connection's mode now.
+        read_only: bool,
+    },
+    /// The answer to [`ClientToHost::FinalizeHandoverReplay`].
+    HandoverReplayFinalized {
+        /// The request this answers.
+        request: RequestId,
+        /// The page.
+        page: PageId,
+        /// The finalized handover.
+        handover_nonce: u64,
     },
 }

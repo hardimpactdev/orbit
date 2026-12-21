@@ -4,13 +4,15 @@ use super::*;
 use crate::stub::{STUB_BACK_COMMAND, STUB_RELOAD_COMMAND, StubAnswer, StubBackend};
 use conn_web_proto::MAX_FAVICON_PNG_BYTES;
 use conn_web_proto::{
-    ConsoleRule, DialogReply, HiddenMode, InputEvent, LoadEvent, NetworkRule, PanelNetworkPolicy,
-    PickerReply, RuleNetworkPolicy, ScriptOrigins, ScriptWorld, ToolbarResponse, Verdict,
+    ConsoleRule, DialogReply, EditCommand, HiddenMode, InputEvent, LoadEvent, NetworkRule,
+    PanelNetworkPolicy, PickerReply, RuleNetworkPolicy, ScriptOrigins, ScriptWorld,
+    ToolbarResponse, Verdict,
 };
 use serde_json::{Value, json};
 
 const A: ConnId = 1;
 const B: ConnId = 2;
+const C: ConnId = 3;
 
 fn registry() -> Registry<StubBackend> {
     let mut n = 0u32;
@@ -35,7 +37,9 @@ fn rejections(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<RejectReason> {
     out.iter()
         .filter(|(c, _)| *c == to)
         .filter_map(|(_, m)| match m {
-            HostToClient::Rejected { reason, .. } => Some(*reason),
+            HostToClient::Rejected { reason, .. } | HostToClient::InputRejected { reason, .. } => {
+                Some(*reason)
+            }
             _ => None,
         })
         .collect()
@@ -128,13 +132,20 @@ fn every_mutation_needs_the_controlling_connection_and_the_current_epoch() {
 
     r.handle(B, navigate(page, 1, "https://x.test/"));
     r.handle(B, navigate(page, 7, "https://x.test/"));
+    r.handle(C, navigate(page, 1, "https://x.test/"));
+    r.handle(C, navigate(page, 7, "https://x.test/"));
     r.handle(A, navigate(page, 0, "https://x.test/"));
     r.handle(A, navigate(PageId(99), 1, "https://x.test/"));
     let out = drain(&mut r);
     assert_eq!(
         rejections(&out, B),
+        vec![RejectReason::NotController, RejectReason::NotController],
+        "an attached observer is refused as one, whatever epoch it names"
+    );
+    assert_eq!(
+        rejections(&out, C),
         vec![RejectReason::WrongConnection, RejectReason::NotController],
-        "observer refused, current epoch or not"
+        "an unattached connection naming the current epoch is the wrong connection"
     );
     assert_eq!(
         rejections(&out, A),
@@ -260,6 +271,7 @@ fn input_is_ordered_per_epoch() {
             epoch: ControllerEpoch(epoch),
             seq: InputSeq(seq),
             event: InputEvent::Focus { focused: true },
+            replay_id: None,
         })
     };
     r.handle(A, input(1, 1));
@@ -462,7 +474,7 @@ fn dialogs_and_pickers_reach_the_controller_and_stale_replies_are_refused() {
     let out = drain(&mut r);
     assert_eq!(
         rejections(&out, B),
-        vec![RejectReason::WrongConnection],
+        vec![RejectReason::NotController],
         "observer"
     );
     assert_eq!(
@@ -1104,6 +1116,14 @@ impl PageBackend for Deferring {
     ) -> Option<FillReport> {
         self.stub.fill_credential(ticket, spec, timeout)
     }
+    fn seal_barrier(
+        &mut self,
+        ticket: Ticket,
+        page: PageId,
+        timeout: Duration,
+    ) -> Option<Result<(), crate::backend::BackendError>> {
+        self.stub.seal_barrier(ticket, page, timeout)
+    }
 }
 
 fn deferring() -> Registry<Deferring> {
@@ -1595,10 +1615,7 @@ fn menus_route_to_the_controller_and_are_answered_exactly_once() {
     // An observer, a disabled command and an unknown one are refused.
     attach(&mut r, B, page, Role::Observer);
     r.handle(B, reply_menu(menu, 1, Some(STUB_RELOAD_COMMAND)));
-    assert_eq!(
-        rejections(&drain(&mut r), B),
-        [RejectReason::WrongConnection]
-    );
+    assert_eq!(rejections(&drain(&mut r), B), [RejectReason::NotController]);
     assert_eq!(r.pending_menus(), 1, "a refused sender consumes nothing");
     r.handle(A, reply_menu(menu, 1, Some(STUB_RELOAD_COMMAND)));
     r.handle(A, reply_menu(menu, 1, Some(STUB_RELOAD_COMMAND)));
@@ -2016,11 +2033,15 @@ fn new_mutations_need_the_controlling_connection_and_the_current_epoch() {
     for command in commands(1) {
         r.handle(B, command);
     }
+    for command in commands(1) {
+        r.handle(C, command);
+    }
     for command in commands(0) {
         r.handle(A, command);
     }
     let out = drain(&mut r);
-    assert_eq!(rejections(&out, B), vec![RejectReason::WrongConnection; n]);
+    assert_eq!(rejections(&out, B), vec![RejectReason::NotController; n]);
+    assert_eq!(rejections(&out, C), vec![RejectReason::WrongConnection; n]);
     assert_eq!(rejections(&out, A), vec![RejectReason::StaleEpoch; n]);
     let state = stub_state(&mut r, A, page, 1);
     assert_eq!(
@@ -2592,6 +2613,7 @@ fn a_locked_document_refuses_every_exposure_and_keeps_input_working() {
             epoch: ControllerEpoch(1),
             seq: conn_web_proto::InputSeq(1),
             event: InputEvent::Focus { focused: true },
+            replay_id: None,
         }),
     );
     let out = drain(&mut r);
@@ -3003,7 +3025,7 @@ fn fills_are_checked_before_anything_happens() {
         fill_request(page, 0, doc, CredentialField::Password, true),
     );
     let out = drain(&mut r);
-    assert_eq!(rejections(&out, B), vec![RejectReason::WrongConnection]);
+    assert_eq!(rejections(&out, B), vec![RejectReason::NotController]);
     assert_eq!(rejections(&out, A), vec![RejectReason::StaleEpoch]);
     assert!(!r.credential_locked(page), "nothing locked");
     assert_eq!(r.backend().locks_begun(page), 0);
@@ -3137,11 +3159,15 @@ fn a_lock_refuses_every_script_and_cdp_request_still_pending() {
 
 // --- v6: edit commands, favicons, unmounted panels ---
 
+/// An edit command with the next sequence number of this process: always above the last one.
 fn edit(page: PageId, epoch: u64, command: EditCommand) -> ClientToHost {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     ClientToHost::EditCommand {
         page,
         epoch: ControllerEpoch(epoch),
         command,
+        seq: InputSeq(SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+        replay_id: None,
     }
 }
 
@@ -3161,7 +3187,7 @@ fn edit_commands_need_control_and_a_lock_refuses_copy_and_cut() {
     r.handle(A, edit(page, 9, EditCommand::Paste));
     let out = drain(&mut r);
     assert_eq!(rejections(&out, A), [RejectReason::StaleEpoch]);
-    assert_eq!(rejections(&out, B), [RejectReason::WrongConnection]);
+    assert_eq!(rejections(&out, B), [RejectReason::NotController]);
     assert_eq!(
         edit_commands(&mut r, page),
         json!(["select_all", "copy", "undo"])
@@ -3896,4 +3922,661 @@ fn nav_seq_counts_commits_and_main_frame_failures_even_while_detached() {
         })
         .expect("attached");
     assert_eq!(seen, start + 3);
+}
+
+// --- v9: read-only connections, observer audit, sequenced edits, replay dedup, input seal ---
+
+fn input_msg(page: PageId, epoch: u64, seq: u64, replay: Option<ReplayId>) -> ClientToHost {
+    ClientToHost::Input(InputEnvelope {
+        page,
+        epoch: ControllerEpoch(epoch),
+        seq: InputSeq(seq),
+        event: InputEvent::Focus { focused: true },
+        replay_id: replay,
+    })
+}
+
+fn edit_seq(page: PageId, epoch: u64, seq: u64, command: EditCommand) -> ClientToHost {
+    ClientToHost::EditCommand {
+        page,
+        epoch: ControllerEpoch(epoch),
+        command,
+        seq: InputSeq(seq),
+        replay_id: None,
+    }
+}
+
+fn seal(page: PageId, epoch: u64, through: u64) -> ClientToHost {
+    ClientToHost::SealInput {
+        request: RequestId(900),
+        page,
+        epoch: ControllerEpoch(epoch),
+        through: InputSeq(through),
+    }
+}
+
+fn read_only(on: bool) -> ClientToHost {
+    ClientToHost::SetConnectionReadOnly {
+        request: RequestId(901),
+        read_only: on,
+    }
+}
+
+fn acks(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<u64> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::InputAck { seq, .. } => Some(seq.0),
+            _ => None,
+        })
+        .collect()
+}
+
+fn input_rejections(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<(u64, RejectReason)> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::InputRejected { seq, reason, .. } => Some((seq.0, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sealed(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<(ControllerEpoch, u64)> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::InputSealed { epoch, through, .. } => Some((*epoch, through.0)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stub_inputs(r: &mut Registry<StubBackend>, conn: ConnId, page: PageId, epoch: u64) -> Value {
+    stub_state(r, conn, page, epoch)["inputs"].clone()
+}
+
+#[test]
+fn a_read_only_connection_only_watches() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(C, read_only(true));
+    let out = drain(&mut r);
+    assert!(out.iter().any(|(c, m)| *c == C
+        && matches!(
+            m,
+            HostToClient::ConnectionReadOnlySet {
+                read_only: true,
+                ..
+            }
+        )));
+    assert!(r.is_read_only(C));
+
+    r.handle(
+        C,
+        ClientToHost::CreatePage {
+            request: RequestId(5),
+            url: "https://b.test/".into(),
+            profile: ProfileSelector::Shared,
+            policy: PagePolicy::default(),
+            width: 32,
+            height: 16,
+            scale_milli: 2000,
+        },
+    );
+    r.handle(
+        C,
+        ClientToHost::ShutdownHost {
+            request: RequestId(6),
+        },
+    );
+    r.handle(
+        C,
+        ClientToHost::Attach {
+            request: RequestId(7),
+            page,
+            role: Role::Controller,
+        },
+    );
+    let out = drain(&mut r);
+    let refused: Vec<(Option<RequestId>, RejectReason)> = out
+        .iter()
+        .filter_map(|(c, m)| match m {
+            HostToClient::Rejected {
+                request, reason, ..
+            } if *c == C => Some((*request, *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (Some(RequestId(5)), RejectReason::NotController),
+            (Some(RequestId(6)), RejectReason::NotController),
+            (Some(RequestId(7)), RejectReason::NotController),
+        ]
+    );
+    assert_eq!(r.page_ids(), [page], "no page was created");
+    assert!(!r.is_shutting_down(), "the host keeps running");
+    assert_eq!(
+        r.snapshot(page).and_then(|s| s.controller_epoch),
+        Some(ControllerEpoch(1)),
+        "control never moved"
+    );
+
+    // It may watch: snapshot, ring (read-only descriptor), cursor, never the blob.
+    r.handle(
+        C,
+        ClientToHost::Attach {
+            request: RequestId(8),
+            page,
+            role: Role::Observer,
+        },
+    );
+    let outbound = r.take_outbound();
+    assert!(outbound.iter().any(|o| o.to == C
+        && matches!(
+            o.message,
+            HostToClient::Attached {
+                role: Role::Observer,
+                epoch: None,
+                document_blob: None,
+                ..
+            }
+        )));
+    let ring = outbound
+        .iter()
+        .find(|o| o.to == C && matches!(o.message, HostToClient::FrameRing(_)))
+        .and_then(|o| o.fd.as_ref())
+        .expect("a ring descriptor");
+    use std::os::fd::AsFd as _;
+    assert!(conn_web::ipc::descriptor_is_read_only(ring.as_fd()).expect("flags"));
+    assert!(
+        conn_web::ipc::probe_writable_mapping(ring.as_fd()).is_err(),
+        "an observer cannot map its ring writable"
+    );
+    assert!(
+        outbound
+            .iter()
+            .any(|o| o.to == C && matches!(o.message, HostToClient::CursorChanged { .. }))
+    );
+
+    // Even naming the current epoch, every mutation is refused as not the controller's.
+    r.handle(C, navigate(page, 1, "https://x.test/"));
+    r.handle(C, input_msg(page, 1, 1, None));
+    r.handle(C, seal(page, 1, 0));
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, C),
+        [
+            RejectReason::NotController,
+            RejectReason::NotController,
+            RejectReason::NotController
+        ]
+    );
+    assert_eq!(stub_inputs(&mut r, A, page, 1), json!(0));
+
+    // Detach is allowed; lifting the mode makes it a normal connection again.
+    r.handle(C, ClientToHost::Detach { page });
+    r.handle(C, read_only(false));
+    drain(&mut r);
+    let out = attach(&mut r, C, page, Role::Controller);
+    assert!(out.iter().any(|(c, m)| *c == A
+        && matches!(m, HostToClient::ControlRevoked { epoch, .. } if *epoch == ControllerEpoch(2))));
+    // A connection's mode ends with it.
+    r.handle(B, read_only(true));
+    r.disconnected(B);
+    assert!(!r.is_read_only(B));
+}
+
+#[test]
+fn an_attached_observer_is_refused_every_mutation() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    attach(&mut r, B, page, Role::Observer);
+    let dialog = r.backend_mut_for_tests().open_dialog(
+        page,
+        DialogKind::Alert {
+            message: "hi".into(),
+        },
+    );
+    let picker = r
+        .backend_mut_for_tests()
+        .open_picker(page, PickerMode::Open);
+    let download = r
+        .backend_mut_for_tests()
+        .open_picker(page, PickerMode::Save);
+    let menu = r.backend_mut_for_tests().open_menu(page, 4.0, 4.0);
+    drain(&mut r);
+    let epoch = ControllerEpoch(1);
+    let mutations = vec![
+        input_msg(page, 1, 1, None),
+        seal(page, 1, 0),
+        edit_seq(page, 1, 1, EditCommand::Paste),
+        cdp(page, 1, "Runtime.evaluate", json!({"expression": "1"})),
+        ClientToHost::FinalizeHandoverReplay {
+            request: RequestId(10),
+            page,
+            epoch,
+            handover_nonce: 1,
+        },
+        navigate(page, 1, "https://x.test/"),
+        ClientToHost::History {
+            page,
+            epoch,
+            delta: 0,
+        },
+        ClientToHost::Resize {
+            page,
+            epoch,
+            width: 40,
+            height: 40,
+            scale_milli: 2000,
+        },
+        ClientToHost::SetVisible {
+            page,
+            epoch,
+            visible: false,
+            hidden_mode: HiddenMode::Suspend,
+        },
+        ClientToHost::SetFrameRate {
+            page,
+            epoch,
+            frames_per_second: 30,
+        },
+        ClientToHost::SetPolicy {
+            page,
+            epoch,
+            policy: PagePolicy::default(),
+        },
+        ClientToHost::ExecuteJs(ExecuteJs {
+            request: RequestId(11),
+            page,
+            epoch,
+            document: doc,
+            expected_origin: LOGIN_ORIGIN.into(),
+            world: ScriptWorld::Main,
+            source: "1".into(),
+            timeout_ms: 100,
+        }),
+        fill_request(page, 1, doc, CredentialField::Password, true),
+        ClientToHost::DialogReply(DialogReply {
+            id: dialog,
+            epoch,
+            accept: true,
+            text: None,
+        }),
+        ClientToHost::PickerReply(PickerReply {
+            id: picker,
+            epoch,
+            paths: vec!["/tmp/x".into()],
+        }),
+        ClientToHost::PickerReply(PickerReply {
+            id: download,
+            epoch,
+            paths: vec!["/tmp/x".into()],
+        }),
+        reply_menu(menu, 1, Some(STUB_RELOAD_COMMAND)),
+        ClientToHost::OpenDevTools {
+            page,
+            epoch,
+            inspect_at: None,
+        },
+        ClientToHost::ClosePage { page, epoch },
+        ClientToHost::EvictPage { page, epoch },
+    ];
+    let n = mutations.len();
+    for message in mutations {
+        r.handle(B, message);
+    }
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, B),
+        vec![RejectReason::NotController; n],
+        "{out:?}"
+    );
+    assert!(
+        !out.iter().any(|(c, m)| *c == B
+            && matches!(
+                m,
+                HostToClient::FillCredentialResult { .. }
+                    | HostToClient::JsResult { .. }
+                    | HostToClient::InputAck { .. }
+                    | HostToClient::InputSealed { .. }
+                    | HostToClient::CdpResult { .. }
+            )),
+        "nothing ran"
+    );
+    assert_eq!(r.page_ids(), [page], "the page lives on");
+    assert!(!r.credential_locked(page));
+    assert_eq!(
+        r.pending_menus(),
+        1,
+        "the menu still waits for its controller"
+    );
+    assert!(
+        r.backend().answers().is_empty(),
+        "no dialog or picker answered"
+    );
+    let state = stub_state(&mut r, A, page, 1);
+    assert_eq!(state["inputs"], json!(0));
+    assert_eq!(state["edit_commands"], json!([]));
+    assert_eq!(state["size"], json!([32, 16, 2000]));
+}
+
+#[test]
+fn a_failed_edit_command_is_refused_with_its_sequence_and_applies_nothing() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(A, input_msg(page, 1, 1, None));
+    r.backend_mut_for_tests().set_frameless(page, true);
+    let replay = ReplayId {
+        handover_nonce: 3,
+        seq: 1,
+    };
+    r.handle(
+        A,
+        ClientToHost::EditCommand {
+            page,
+            epoch: ControllerEpoch(1),
+            command: EditCommand::Paste,
+            seq: InputSeq(2),
+            replay_id: Some(replay),
+        },
+    );
+    let out = drain(&mut r);
+    assert_eq!(acks(&out, A), [1]);
+    assert_eq!(
+        input_rejections(&out, A),
+        [(2, RejectReason::BackendFailed)]
+    );
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::Rejected { .. })),
+        "never a requestless Rejected for sequenced input"
+    );
+    assert_eq!(r.last_input(page), Some(InputSeq(1)), "not advanced");
+    assert!(r.replay_ids(page, 3).is_empty(), "not recorded");
+
+    // The same sequence number applies once the view has its frame back.
+    r.backend_mut_for_tests().set_frameless(page, false);
+    r.handle(A, edit_seq(page, 1, 2, EditCommand::Paste));
+    let out = drain(&mut r);
+    assert_eq!(acks(&out, A), [2]);
+    assert_eq!(r.backend().edit_commands(page), [EditCommand::Paste]);
+    assert_eq!(r.last_input(page), Some(InputSeq(2)));
+
+    // Input and edit commands share one sequence.
+    r.handle(A, edit_seq(page, 1, 2, EditCommand::Undo));
+    r.handle(A, input_msg(page, 1, 2, None));
+    let out = drain(&mut r);
+    assert_eq!(
+        input_rejections(&out, A),
+        [
+            (2, RejectReason::OutOfOrderInput),
+            (2, RejectReason::OutOfOrderInput)
+        ]
+    );
+}
+
+#[test]
+fn replay_ids_survive_a_crash_mid_replay_until_finalized() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let id = |seq| {
+        Some(ReplayId {
+            handover_nonce: 77,
+            seq,
+        })
+    };
+    // The first new controller replays three inputs, then crashes before finalizing.
+    attach(&mut r, B, page, Role::Controller);
+    for seq in 1..=3 {
+        r.handle(B, input_msg(page, 2, seq, id(seq)));
+    }
+    // Live input never clears the ledger.
+    r.handle(B, input_msg(page, 2, 4, None));
+    let out = drain(&mut r);
+    assert_eq!(acks(&out, B), [1, 2, 3, 4]);
+    assert_eq!(stub_inputs(&mut r, B, page, 2), json!(4));
+    r.disconnected(B);
+    assert_eq!(r.replay_ids(page, 77), [1, 2, 3]);
+
+    // Its successor replays the whole handover: the applied ids are acknowledged no-ops.
+    attach(&mut r, C, page, Role::Controller);
+    for seq in 1..=5 {
+        r.handle(C, input_msg(page, 3, seq, id(seq)));
+    }
+    let out = drain(&mut r);
+    assert_eq!(acks(&out, C), [1, 2, 3, 4, 5], "every replay acknowledged");
+    assert_eq!(
+        stub_inputs(&mut r, C, page, 3),
+        json!(6),
+        "only replay ids 4 and 5 reached the engine"
+    );
+    assert_eq!(r.last_input(page), Some(InputSeq(5)), "no-ops advance too");
+    assert_eq!(r.replay_ids(page, 77), [1, 2, 3, 4, 5]);
+
+    // A ceiling refuses a new id instead of forgetting an old one.
+    r.set_replay_ceiling(5);
+    r.handle(C, input_msg(page, 3, 6, id(6)));
+    r.handle(C, input_msg(page, 3, 6, id(1)));
+    let out = drain(&mut r);
+    assert_eq!(
+        input_rejections(&out, C),
+        [(6, RejectReason::InvalidArgument)]
+    );
+    assert_eq!(acks(&out, C), [6], "a recorded id still replays as a no-op");
+    assert_eq!(r.replay_ids(page, 77), [1, 2, 3, 4, 5], "nothing evicted");
+
+    // Finalizing forgets the handover; only the controller may.
+    r.handle(
+        B,
+        ClientToHost::FinalizeHandoverReplay {
+            request: RequestId(20),
+            page,
+            epoch: ControllerEpoch(3),
+            handover_nonce: 77,
+        },
+    );
+    r.handle(
+        C,
+        ClientToHost::FinalizeHandoverReplay {
+            request: RequestId(21),
+            page,
+            epoch: ControllerEpoch(3),
+            handover_nonce: 77,
+        },
+    );
+    let out = drain(&mut r);
+    assert!(out.iter().any(|(c, m)| *c == C
+        && matches!(
+            m,
+            HostToClient::HandoverReplayFinalized {
+                request: RequestId(21),
+                handover_nonce: 77,
+                ..
+            }
+        )));
+    assert!(r.replay_ids(page, 77).is_empty());
+    r.handle(C, input_msg(page, 3, 7, id(1)));
+    drain(&mut r);
+    assert_eq!(stub_inputs(&mut r, C, page, 3), json!(7), "applies again");
+
+    // Closing the page forgets everything with it.
+    r.handle(
+        C,
+        ClientToHost::ClosePage {
+            page,
+            epoch: ControllerEpoch(3),
+        },
+    );
+    drain(&mut r);
+    assert!(r.replay_ids(page, 77).is_empty());
+}
+
+#[test]
+fn seal_input_checks_through_and_seals_the_epoch_at_once() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    // Nothing applied: an empty barrier answers at once.
+    r.handle(A, seal(page, 1, 1));
+    let out = drain(&mut r);
+    assert_eq!(rejections(&out, A), [RejectReason::OutOfOrderInput]);
+    r.handle(A, seal(page, 1, 0));
+    let out = r.take_outbound();
+    assert!(
+        out.iter()
+            .any(|o| matches!(o.message, HostToClient::InputSealed { .. })),
+        "answered without waiting for the backend"
+    );
+    assert!(r.backend().barriers(page).is_empty(), "no barrier needed");
+
+    // Sealed: input, edit commands and CDP of this epoch are refused.
+    r.handle(A, input_msg(page, 1, 1, None));
+    r.handle(A, edit_seq(page, 1, 2, EditCommand::Paste));
+    r.handle(A, cdp(page, 1, "Stub.state", json!({})));
+    let out = drain(&mut r);
+    assert_eq!(
+        input_rejections(&out, A),
+        [
+            (1, RejectReason::InputSealed),
+            (2, RejectReason::InputSealed)
+        ]
+    );
+    assert!(out.iter().any(|(_, m)| matches!(
+        m,
+        HostToClient::Rejected {
+            request: Some(RequestId(800)),
+            reason: RejectReason::InputSealed,
+            ..
+        }
+    )));
+    // Other commands still work, and the next epoch starts unsealed.
+    r.handle(A, navigate(page, 1, "https://b.test/"));
+    assert!(rejections(&drain(&mut r), A).is_empty());
+    attach(&mut r, A, page, Role::Controller);
+    r.handle(A, input_msg(page, 2, 1, None));
+    assert_eq!(acks(&drain(&mut r), A), [1]);
+}
+
+#[test]
+fn seal_input_waits_for_the_backend_barrier_over_every_input_and_edit() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(A, input_msg(page, 1, 1, None));
+    r.handle(A, edit_seq(page, 1, 2, EditCommand::Paste));
+    r.handle(A, input_msg(page, 1, 3, None));
+    drain(&mut r);
+    r.handle(A, seal(page, 1, 2));
+    let first = r.take_outbound();
+    assert!(
+        !first
+            .iter()
+            .any(|o| matches!(o.message, HostToClient::InputSealed { .. })),
+        "not before the barrier"
+    );
+    let out = drain(&mut r);
+    assert_eq!(sealed(&out, A), [(ControllerEpoch(1), 2)]);
+    assert_eq!(
+        r.backend().barriers(page),
+        [3],
+        "every input and edit fenced"
+    );
+
+    // A barrier that never settles fails within the timeout; the epoch stays sealed.
+    attach(&mut r, A, page, Role::Controller);
+    r.set_seal_timeout(Duration::from_millis(20));
+    r.backend_mut_for_tests().hold_barriers = true;
+    r.handle(A, input_msg(page, 2, 1, None));
+    r.handle(A, seal(page, 2, 1));
+    let early = drain(&mut r);
+    assert!(sealed(&early, A).is_empty());
+    std::thread::sleep(Duration::from_millis(40));
+    let out = drain(&mut r);
+    assert!(out.iter().any(|(_, m)| matches!(
+        m,
+        HostToClient::Rejected {
+            request: Some(RequestId(900)),
+            reason: RejectReason::BackendFailed,
+            ..
+        }
+    )));
+    r.handle(A, input_msg(page, 2, 2, None));
+    assert_eq!(
+        input_rejections(&drain(&mut r), A),
+        [(2, RejectReason::InputSealed)],
+        "still sealed after a failed barrier"
+    );
+
+    // A takeover mid-barrier answers the old epoch's seal as stale.
+    attach(&mut r, A, page, Role::Controller);
+    r.handle(A, input_msg(page, 3, 1, None));
+    r.handle(A, seal(page, 3, 1));
+    drain(&mut r);
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert!(out.iter().any(|(c, m)| *c == A
+        && matches!(
+            m,
+            HostToClient::Rejected {
+                request: Some(RequestId(900)),
+                reason: RejectReason::StaleEpoch,
+                ..
+            }
+        )));
+}
+
+#[test]
+fn seal_input_drains_direct_cdp_even_through_zero() {
+    let mut r = deferring();
+    let (page, _) = deferred_page(&mut r);
+    // A direct `Input.*` CDP command is in flight; nothing sequenced was applied.
+    r.handle(
+        A,
+        ClientToHost::Cdp(CdpRequest {
+            request: RequestId(30),
+            page,
+            epoch: ControllerEpoch(1),
+            method: "Input.dispatchKeyEvent".into(),
+            params: json!({"type": "keyDown"}),
+        }),
+    );
+    r.handle(
+        A,
+        ClientToHost::SealInput {
+            request: RequestId(31),
+            page,
+            epoch: ControllerEpoch(1),
+            through: InputSeq(0),
+        },
+    );
+    let out = pump(&mut r);
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::InputSealed { .. })),
+        "waits for the CDP command at through 0: {out:?}"
+    );
+    let out = pump(&mut r);
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::InputSealed { .. })),
+        "the backend's barrier alone is not enough"
+    );
+    let ticket = r.backend_mut_for_tests().cdp.pop().expect("deferred CDP");
+    r.backend_mut_for_tests()
+        .extra
+        .push(BackendEvent::CdpCompleted {
+            ticket,
+            outcome: CdpOutcome::Ok { result: json!({}) },
+        });
+    let out = pump(&mut r);
+    let order: Vec<&str> = out
+        .iter()
+        .filter_map(|(_, m)| match m {
+            HostToClient::CdpResult { .. } => Some("cdp"),
+            HostToClient::InputSealed { .. } => Some("sealed"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["cdp", "sealed"], "the reply first, then the seal");
 }

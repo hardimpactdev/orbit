@@ -220,6 +220,17 @@ pub enum EditCommand {
     Redo,
 }
 
+/// Why [`BrowserView::execute_edit_command`] could not run its command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EditCommandError {
+    /// The view is closed.
+    #[error("the view is closed")]
+    Closed,
+    /// The view has neither a focused nor a main frame.
+    #[error("the view has no frame to run the command in")]
+    NoFrame,
+}
+
 /// Cursor kind requested by the rendered web page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CursorKind {
@@ -1744,12 +1755,66 @@ impl BrowserView {
         }
     }
 
-    /// Executes a standard edit command on the focused frame.
-    pub fn execute_edit_command(&self, command: EditCommand) {
+    /// Executes a standard edit command on the focused frame (or the main frame) and returns
+    /// that frame's identifier.
+    ///
+    /// # Errors
+    ///
+    /// [`EditCommandError`] when the view is closed or has no frame to run it in.
+    pub fn execute_edit_command(&self, command: EditCommand) -> Result<String, EditCommandError> {
         #[cfg(target_os = "macos")]
-        self.inner.execute_edit_command(command);
+        {
+            self.inner.execute_edit_command(command)
+        }
         #[cfg(not(target_os = "macos"))]
-        let _ = command;
+        {
+            let _ = command;
+            Err(EditCommandError::Closed)
+        }
+    }
+
+    /// The identifiers of the frames input to the view reaches: the focused frame (a focused
+    /// cross-process iframe included) and the main frame. Call on the main (CEF UI) thread.
+    #[must_use]
+    pub fn input_target_frames(&self) -> Vec<String> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.input_target_frames()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Whether the frame `identifier` is still attached. Call on the main (CEF UI) thread.
+    #[must_use]
+    pub fn frame_attached(&self, identifier: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.frame_attached(identifier)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = identifier;
+            false
+        }
+    }
+
+    /// Sends frame `identifier`'s renderer an input fence, answered in that renderer's order
+    /// with [`host_page::HostSignal::SealFenceAck`]. Call on the main (CEF UI) thread. Returns
+    /// `false` when the view is closed or the frame is gone.
+    #[must_use]
+    pub fn send_seal_fence(&self, identifier: &str, fence: u64) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.send_seal_fence(identifier, fence)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (identifier, fence);
+            false
+        }
     }
 
     /// Returns a cloneable, thread-safe handle to this view's in-process CDP channel.

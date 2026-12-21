@@ -5,10 +5,12 @@
 //! reuse. Nothing blocks: the writer never waits for a reader, and a reader that a writer laps
 //! sees the slot's sequence number change and copies again, so it never returns a torn frame.
 //!
-//! - The object comes from `shm_open(O_CREAT | O_EXCL)`, is unlinked at once (only descriptors
-//!   reach it), and is sized with a single `ftruncate`: macOS refuses a second `ftruncate` with
+//! - The object comes from `shm_open(O_CREAT | O_EXCL)`, is opened a second time `O_RDONLY`
+//!   before it is unlinked (only descriptors reach it), and is sized with a single `ftruncate`: macOS refuses a second `ftruncate` with
 //!   `EINVAL`, even to the same size. A resize therefore allocates a fresh ring with a higher
 //!   generation and retires the old one; it never resizes an object in place.
+//! - The writer keeps both descriptors and hands readers only the `O_RDONLY` one, so no reader
+//!   (an observer included) can map the ring writable.
 //! - Each reader maps the object itself, from the descriptor it received, so its mapping stays
 //!   valid until the reader drops it, whatever the writer does with its own.
 //! - A reader copies the ring's geometry once at attach, checks it against the object's size,
@@ -180,7 +182,9 @@ fn layout(width: u32, height: u32) -> Result<(u32, usize, usize), IpcError> {
     Ok((stride, slot_bytes, total))
 }
 
-fn create_shm(len: usize) -> Result<OwnedFd, IpcError> {
+/// A fresh shared-memory object of `len` bytes: its read-write descriptor and a read-only one,
+/// both opened before the name is unlinked.
+fn create_shm(len: usize) -> Result<(OwnedFd, OwnedFd), IpcError> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let len_off =
         libc::off_t::try_from(len).map_err(|_| IpcError::Ring("ring too large".into()))?;
@@ -215,25 +219,76 @@ fn create_shm(len: usize) -> Result<OwnedFd, IpcError> {
         }
         // SAFETY: `raw` is a fresh descriptor this process owns.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // The readers' descriptor: the name is still linked, so this opens the same object.
+        // SAFETY: `name` is a valid NUL-terminated string; no mode is needed without `O_CREAT`.
+        let raw_reader = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY) };
+        let reader_err = (raw_reader < 0).then(std::io::Error::last_os_error);
         // SAFETY: `name` is valid; unlinking before `ftruncate` is allowed on macOS, and the
-        // object lives on through `fd`.
+        // object lives on through `fd` (and `raw_reader`).
         unsafe { libc::shm_unlink(name.as_ptr()) };
-        // SAFETY: `fd` is open; setting close-on-exec has no other effect.
-        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        if let Some(err) = reader_err {
+            return Err(err.into());
+        }
+        // SAFETY: `raw_reader` is a fresh descriptor this process owns.
+        let reader = unsafe { OwnedFd::from_raw_fd(raw_reader) };
+        for open in [&fd, &reader] {
+            // SAFETY: `open` is an open descriptor; setting close-on-exec has no other effect.
+            unsafe { libc::fcntl(open.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
         // SAFETY: `fd` is a fresh, never-sized shared-memory object: its one permitted
         // `ftruncate`.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), len_off) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        return Ok(fd);
+        return Ok((fd, reader));
     }
     Err(IpcError::Ring("could not pick a unique shm name".into()))
+}
+
+/// Whether `fd` was opened read-only (`O_RDONLY`), as every ring descriptor handed to a reader
+/// is.
+///
+/// # Errors
+///
+/// The I/O error from `fcntl`.
+pub fn descriptor_is_read_only(fd: BorrowedFd<'_>) -> Result<bool, IpcError> {
+    // SAFETY: `fcntl(F_GETFL)` only reads the flags of an open descriptor.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(flags & libc::O_ACCMODE == libc::O_RDONLY)
+}
+
+/// Tries to map the shared-memory object behind `fd` writable and shared
+/// (`PROT_READ | PROT_WRITE`, `MAP_SHARED`), unmapping it again at once: the proof that a reader
+/// cannot write a ring. A ring descriptor a reader got fails with an access error: `EPERM` from
+/// XNU's POSIX shared memory (`EACCES` elsewhere).
+///
+/// # Errors
+///
+/// The I/O error from `fstat` or `mmap`.
+pub fn probe_writable_mapping(fd: BorrowedFd<'_>) -> Result<(), IpcError> {
+    // SAFETY: `stat` is plain data; all-zero is valid before `fstat` fills it.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open and `stat` is writable.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let len = usize::try_from(stat.st_size)
+        .ok()
+        .filter(|len| *len > 0)
+        .ok_or_else(|| IpcError::Ring("an empty descriptor".into()))?;
+    Mapping::new(fd, len, true).map(drop)
 }
 
 /// The host's end of a ring.
 pub struct FrameRingWriter {
     map: Mapping,
+    /// `O_RDWR`: the writer's own.
     fd: OwnedFd,
+    /// `O_RDONLY`: the only descriptor readers ever get.
+    reader_fd: OwnedFd,
     geometry: RingGeometry,
     slot_bytes: usize,
     latest_slot: usize,
@@ -258,7 +313,7 @@ impl FrameRingWriter {
     /// `shm_open`, `ftruncate` or `mmap`.
     pub fn create(width: u32, height: u32, generation: u64) -> Result<Self, IpcError> {
         let (stride, slot_bytes, total) = layout(width, height)?;
-        let fd = create_shm(total)?;
+        let (fd, reader_fd) = create_shm(total)?;
         let map = Mapping::new(fd.as_fd(), total, true)?;
         let header = RingHeader {
             magic: MAGIC,
@@ -286,6 +341,7 @@ impl FrameRingWriter {
         Ok(Self {
             map,
             fd,
+            reader_fd,
             geometry: RingGeometry {
                 width,
                 height,
@@ -304,9 +360,16 @@ impl FrameRingWriter {
         self.geometry
     }
 
-    /// The descriptor to hand readers over `SCM_RIGHTS`.
+    /// The descriptor to hand readers over `SCM_RIGHTS`: opened `O_RDONLY`, so a reader can map
+    /// the ring only read-only.
     #[must_use]
     pub fn fd(&self) -> BorrowedFd<'_> {
+        self.reader_fd.as_fd()
+    }
+
+    /// The writer's own `O_RDWR` descriptor. Never hand it to a reader.
+    #[must_use]
+    pub fn writer_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 
@@ -705,7 +768,7 @@ mod tests {
         // SAFETY: test-only `ftruncate` on a descriptor this test owns.
         let rc = unsafe {
             libc::ftruncate(
-                writer.fd().as_raw_fd(),
+                writer.writer_fd().as_raw_fd(),
                 libc::off_t::try_from(total).unwrap_or(0),
             )
         };
@@ -723,7 +786,7 @@ mod tests {
         drop(write);
 
         // A shared-memory object of the right size with a garbage header.
-        let fd = create_shm(DATA_OFFSET * 4).expect("shm");
+        let (fd, _reader) = create_shm(DATA_OFFSET * 4).expect("shm");
         let err = FrameRingReader::attach(fd).expect_err("garbage header");
         assert!(matches!(err, IpcError::Ring(_)), "{err:?}");
 
@@ -732,6 +795,50 @@ mod tests {
             FrameRingWriter::create(MAX_DIMENSION + 1, 10, 1).is_err(),
             "oversized width"
         );
+    }
+
+    #[test]
+    fn readers_get_a_read_only_descriptor_that_cannot_map_writable() {
+        let mut writer = FrameRingWriter::create(16, 16, 1).expect("ring");
+        let fd = writer.fd();
+        // SAFETY: `fcntl(F_GETFL)` only reads the descriptor's flags.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            flags & libc::O_ACCMODE,
+            libc::O_RDONLY,
+            "readers get O_RDONLY"
+        );
+        assert!(descriptor_is_read_only(fd).expect("flags"));
+        assert!(!descriptor_is_read_only(writer.writer_fd()).expect("flags"));
+        let (_, _, total) = layout(16, 16).expect("layout");
+        assert!(total > 0);
+        let err = probe_writable_mapping(fd).expect_err("no writable mapping");
+        // POSIX names `EACCES`; XNU's POSIX shared memory refuses a writable mapping of a
+        // read-only descriptor with `EPERM` (`pshm_mmap`).
+        match err {
+            IpcError::Io(err) => assert!(
+                matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)),
+                "{err}"
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+        // SAFETY: `fcntl(F_GETFL)` only reads the descriptor's flags.
+        let writer_flags = unsafe { libc::fcntl(writer.writer_fd().as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            writer_flags & libc::O_ACCMODE,
+            libc::O_RDWR,
+            "the writer keeps O_RDWR"
+        );
+        // The read-only descriptor still reads what the writer publishes.
+        let mut reader = reader_for(&writer);
+        let len = writer.geometry().frame_len();
+        writer.write_frame(&frame(len, 9)).expect("write");
+        let mut buf = Vec::new();
+        assert!(matches!(
+            reader.read_latest(&mut buf),
+            ReadOutcome::Frame { .. }
+        ));
+        assert!(buf.iter().all(|&b| b == 9));
     }
 
     #[test]

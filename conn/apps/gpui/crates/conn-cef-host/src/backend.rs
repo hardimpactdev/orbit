@@ -33,6 +33,11 @@
 //!   (but for `Page.domContentEventFired` and `Page.loadEventFired`) until
 //!   [`PageBackend::end_credential_lock`], and never reports one from before a lock change after
 //!   it.
+//! - **Input seal.** [`PageBackend::seal_barrier`] confirms that every input the backend took
+//!   for a page since its last barrier reached the renderer it targeted: every sequenced CDP
+//!   input command was answered, and every frame keyboard, pointer or edit input reached (a
+//!   focused cross-process iframe included) answered a fence sent after it. It answers at once
+//!   or later with [`BackendEvent::SealBarrierDone`], within the timeout it is given.
 
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, CredentialField, CredentialSecret,
@@ -302,6 +307,13 @@ pub enum BackendEvent {
         /// Whether the page is sealed.
         sealed: bool,
     },
+    /// The answer to [`PageBackend::seal_barrier`].
+    SealBarrierDone {
+        /// The barrier's ticket.
+        ticket: Ticket,
+        /// `Err` with what failed or timed out.
+        outcome: Result<(), String>,
+    },
     /// A credential fill finished.
     FillCompleted {
         /// The request's ticket.
@@ -534,4 +546,13 @@ pub trait PageBackend {
         spec: FillSpec<'_>,
         timeout: std::time::Duration,
     ) -> Option<FillReport>;
+
+    /// Starts an input barrier for `page` (see the module docs): `Some` when it is already
+    /// settled, otherwise answered by [`BackendEvent::SealBarrierDone`] within `timeout`.
+    fn seal_barrier(
+        &mut self,
+        ticket: Ticket,
+        page: PageId,
+        timeout: std::time::Duration,
+    ) -> Option<Result<(), BackendError>>;
 }

@@ -733,6 +733,22 @@ impl HostSession {
         attach::connect_or_start(command, options, progress)
     }
 
+    /// Connects to the host that already serves `options.socket_dir` when it is exactly the
+    /// build `command` would launch, and returns `None` otherwise. It never launches, replaces
+    /// or shuts down a host, never creates the socket directory and never touches its lock:
+    /// what an observer that must not disturb a running host uses. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// [`WebError::Integrity`] (fail closed) for a peer on the socket that is not Commander's
+    /// host, or a cancelled probe.
+    pub fn connect_existing(
+        command: &HostCommand,
+        options: &HostOptions,
+    ) -> Result<Option<Self>, LaunchError> {
+        attach::connect_existing(command, options)
+    }
+
     /// Stages (when the command has a bundle and the options a staging directory), spawns the
     /// host detached, waits for its `READY` and connects. The socket directory is not checked
     /// here: a host that finds another one holding the directory's lock exits with

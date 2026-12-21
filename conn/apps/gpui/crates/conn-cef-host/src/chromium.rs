@@ -418,6 +418,21 @@ enum Arrival {
     InspectMetrics(PageId, u64, Result<Value, String>),
     /// `DOM.getNodeForLocation` for the Inspect run `.1` of page `.0`.
     InspectNode(PageId, u64, Result<Value, String>),
+    /// A sequenced CDP input command (`Input.dispatchKeyEvent`, `Input.insertText`) `.1` of
+    /// page `.0` was answered: the renderer handled it.
+    InputDelivered(PageId, u64),
+}
+
+/// An input barrier ([`PageBackend::seal_barrier`]) waiting for its page's renderers.
+struct InputBarrier {
+    page: PageId,
+    deadline: Instant,
+    /// Sequenced CDP input commands still unanswered.
+    inputs: BTreeSet<u64>,
+    /// Fences still unanswered, with the frame each was sent to.
+    fences: BTreeMap<u64, String>,
+    /// What the barrier fenced and waited for, for the test hooks.
+    log: Value,
 }
 
 /// One Inspect of a page, from view point to revealed node.
@@ -462,6 +477,11 @@ struct CefPage {
     gate: Arc<CdpGate>,
     /// Which bound document an icon belongs to.
     favicons: DocumentFavicons,
+    /// Frames that pointer, keyboard (without CDP) or edit input reached since the last input
+    /// barrier, by `Frame::identifier()`.
+    input_frames: BTreeSet<String>,
+    /// Sequenced CDP input commands sent and not answered yet.
+    inflight_inputs: BTreeSet<u64>,
 }
 
 /// The Chromium backend. Not `Send`: it lives on the main thread with CEF.
@@ -496,6 +516,14 @@ pub struct CefBackend {
     fills: HashMap<Ticket, PendingFill>,
     /// Each page's last seal, for the test hooks.
     last_seal: BTreeMap<PageId, Value>,
+    /// Input barriers in progress.
+    barriers: HashMap<Ticket, InputBarrier>,
+    /// Each page's last input barrier, for the test hooks.
+    last_barrier: BTreeMap<PageId, Value>,
+    /// The next sequenced CDP input's number.
+    next_input: u64,
+    /// The next input fence's number.
+    next_fence: u64,
     /// Each panel profile's worker rules.
     workers: HashMap<BrowserProfile, Arc<PanelWorkers>>,
 }
@@ -746,6 +774,10 @@ impl CefBackend {
             seals: HashMap::new(),
             fills: HashMap::new(),
             last_seal: BTreeMap::new(),
+            barriers: HashMap::new(),
+            last_barrier: BTreeMap::new(),
+            next_input: 1,
+            next_fence: 1,
             workers: HashMap::new(),
         })
     }
@@ -877,6 +909,14 @@ impl CefBackend {
                     "fills": self.fills.values().filter(|f| f.page == page).count(),
                 }),
             },
+            "ConnHost.inputBarrier" => CdpOutcome::Ok {
+                result: json!({
+                    "last": self.last_barrier.get(&page),
+                    "pending": self.barriers.values().filter(|b| b.page == page).count(),
+                    "unfenced_frames": self.pages.get(&page).map(|p| p.input_frames.len()),
+                    "inflight_inputs": self.pages.get(&page).map(|p| p.inflight_inputs.len()),
+                }),
+            },
             "ConnHost.state" => match self.pages.get(&page) {
                 Some(p) => CdpOutcome::Ok {
                     result: json!({
@@ -907,6 +947,19 @@ impl CefBackend {
 
     fn arrival(&mut self, arrival: Arrival) {
         match arrival {
+            Arrival::InputDelivered(page, input) => {
+                if let Some(p) = self.pages.get_mut(&page) {
+                    p.inflight_inputs.remove(&input);
+                }
+                for barrier in self.barriers.values_mut().filter(|b| b.page == page) {
+                    barrier.inputs.remove(&input);
+                }
+            }
+            Arrival::Signal(_, HostSignal::SealFenceAck { fence }) => {
+                for barrier in self.barriers.values_mut() {
+                    barrier.fences.remove(&fence);
+                }
+            }
             Arrival::Signal(page, signal) => self.signal(page, signal),
             Arrival::Cdp(ticket, outcome) => {
                 self.events
@@ -1249,6 +1302,11 @@ impl CefBackend {
                         ticket,
                         report: fill_report(outcome),
                     });
+                }
+            }
+            HostSignal::SealFenceAck { fence } => {
+                for barrier in self.barriers.values_mut() {
+                    barrier.fences.remove(&fence);
                 }
             }
             HostSignal::RendererGone => {
@@ -1602,6 +1660,8 @@ impl CefBackend {
                 cursor: CursorKind::Default,
                 gate,
                 favicons: DocumentFavicons::default(),
+                input_frames: BTreeSet::new(),
+                inflight_inputs: BTreeSet::new(),
             },
         );
         Ok(())
@@ -1775,12 +1835,43 @@ impl PageBackend for CefBackend {
             Wire::Undo => conn_web::EditCommand::Undo,
             Wire::Redo => conn_web::EditCommand::Redo,
         };
-        self.page(page)?.view.execute_edit_command(command);
+        let p = self
+            .pages
+            .get_mut(&page)
+            .ok_or_else(|| BackendError(format!("no page {}", page.0)))?;
+        let frame = p
+            .view
+            .execute_edit_command(command)
+            .map_err(|err| BackendError(format!("edit command: {err}")))?;
+        p.input_frames.insert(frame);
         Ok(())
     }
 
     fn input(&mut self, page: PageId, event: &InputEvent) -> Result<(), BackendError> {
-        let view = &self.page(page)?.view;
+        let input = self.next_input;
+        let arrivals = Arc::clone(&self.arrivals);
+        let p = self
+            .pages
+            .get_mut(&page)
+            .ok_or_else(|| BackendError(format!("no page {}", page.0)))?;
+        // A sequenced CDP input reports its answer to `arrivals`; the input barrier waits for it.
+        let sent = |p: &mut CefPage, method: &str, params: Value| -> bool {
+            let Some(cdp) = p.view.cdp() else {
+                return false;
+            };
+            p.inflight_inputs.insert(input);
+            let arrivals = Arc::clone(&arrivals);
+            cdp.send(
+                method,
+                params,
+                Box::new(move |_reply| {
+                    lock(&arrivals).push(Arrival::InputDelivered(page, input));
+                }),
+            );
+            true
+        };
+        let mut via_cdp = false;
+        let view = &p.view;
         match event {
             InputEvent::Pointer {
                 phase,
@@ -1838,7 +1929,9 @@ impl PageBackend for CefBackend {
                     params["text"] = Value::String(text.clone());
                     params["unmodifiedText"] = Value::String(text.clone());
                 }
-                if !view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", params) {
+                via_cdp = sent(p, "Input.dispatchKeyEvent", params);
+                let view = &p.view;
+                if !via_cdp {
                     let character = text
                         .as_deref()
                         .and_then(|t| t.encode_utf16().next())
@@ -1855,7 +1948,9 @@ impl PageBackend for CefBackend {
                 }
             }
             InputEvent::ImeCommit { text } => {
-                if !view.send_cdp_fire_and_forget("Input.insertText", json!({ "text": text })) {
+                via_cdp = sent(p, "Input.insertText", json!({ "text": text }));
+                let view = &p.view;
+                if !via_cdp {
                     for unit in text.encode_utf16() {
                         view.send_key_event(KeyEvent {
                             kind: KeyEventKind::Char,
@@ -1867,6 +1962,14 @@ impl PageBackend for CefBackend {
                 }
             }
             InputEvent::Focus { focused } => view.set_focus(*focused),
+        }
+        if via_cdp {
+            self.next_input += 1;
+        } else {
+            // Input that reached the view directly: the barrier fences every frame it may have
+            // reached, a focused cross-process iframe included.
+            let frames = p.view.input_target_frames();
+            p.input_frames.extend(frames);
         }
         Ok(())
     }
@@ -1976,6 +2079,8 @@ impl PageBackend for CefBackend {
                 cursor: CursorKind::Default,
                 gate: Arc::new(CdpGate::default()),
                 favicons: DocumentFavicons::default(),
+                input_frames: BTreeSet::new(),
+                inflight_inputs: BTreeSet::new(),
             },
         );
         Ok(())
@@ -2262,6 +2367,7 @@ impl PageBackend for CefBackend {
         }
         self.page_state();
         self.expire();
+        self.settle_barriers();
         self.drive_inspects();
         std::mem::take(&mut self.events)
     }
@@ -2388,6 +2494,100 @@ impl PageBackend for CefBackend {
             },
         );
         None
+    }
+
+    fn seal_barrier(
+        &mut self,
+        ticket: Ticket,
+        page: PageId,
+        timeout: Duration,
+    ) -> Option<Result<(), BackendError>> {
+        let Some(p) = self.pages.get_mut(&page) else {
+            return Some(Err(BackendError(format!("no page {}", page.0))));
+        };
+        let inputs = p.inflight_inputs.clone();
+        let mut fences = BTreeMap::new();
+        let mut fenced = Vec::new();
+        let mut gone = Vec::new();
+        for frame in std::mem::take(&mut p.input_frames) {
+            let fence = self.next_fence;
+            self.next_fence += 1;
+            // A frame that is gone has nothing left to handle.
+            if p.view.send_seal_fence(&frame, fence) {
+                fences.insert(fence, frame.clone());
+                fenced.push(frame);
+            } else {
+                gone.push(frame);
+            }
+        }
+        let log = json!({
+            "ticket": ticket.0,
+            "fenced_frames": fenced,
+            "gone_frames": gone,
+            "cdp_inputs": inputs.len(),
+        });
+        if inputs.is_empty() && fences.is_empty() {
+            let mut log = log;
+            log["outcome"] = json!("ok");
+            self.last_barrier.insert(page, log);
+            return Some(Ok(()));
+        }
+        self.barriers.insert(
+            ticket,
+            InputBarrier {
+                page,
+                deadline: Instant::now() + timeout,
+                inputs,
+                fences,
+                log,
+            },
+        );
+        None
+    }
+}
+
+impl CefBackend {
+    /// Answers every input barrier that drained, failed or timed out. A fence sent to a frame
+    /// that detached since resolves: nothing is left there to handle.
+    fn settle_barriers(&mut self) {
+        let now = Instant::now();
+        let tickets: Vec<Ticket> = self.barriers.keys().copied().collect();
+        for ticket in tickets {
+            let Some(barrier) = self.barriers.get_mut(&ticket) else {
+                continue;
+            };
+            let outcome = match self.pages.get(&barrier.page) {
+                None => Some(Err("the page closed".to_owned())),
+                Some(p) => {
+                    barrier
+                        .fences
+                        .retain(|_, frame| p.view.frame_attached(frame));
+                    if barrier.inputs.is_empty() && barrier.fences.is_empty() {
+                        Some(Ok(()))
+                    } else if barrier.deadline <= now {
+                        Some(Err(format!(
+                            "the input barrier timed out with {} CDP inputs and {} fences unanswered",
+                            barrier.inputs.len(),
+                            barrier.fences.len()
+                        )))
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            if let Some(mut barrier) = self.barriers.remove(&ticket) {
+                barrier.log["outcome"] = match &outcome {
+                    Ok(()) => json!("ok"),
+                    Err(err) => json!(err),
+                };
+                self.last_barrier.insert(barrier.page, barrier.log);
+            }
+            self.events
+                .push(BackendEvent::SealBarrierDone { ticket, outcome });
+        }
     }
 }
 

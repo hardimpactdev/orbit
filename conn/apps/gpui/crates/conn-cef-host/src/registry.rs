@@ -8,10 +8,32 @@
 //!
 //! | Sender | Epoch | Refusal |
 //! | --- | --- | --- |
-//! | not attached, or observer | the current one | `WrongConnection` |
-//! | not attached, or observer | any other | `NotController` |
+//! | a read-only connection | any | `NotController` |
+//! | anyone else, page without controller | any | `NoController` |
+//! | an observer of the page | any | `NotController` |
+//! | not attached | the current one | `WrongConnection` |
+//! | not attached | any other | `NotController` |
 //! | the controller | an older one | `StaleEpoch` |
-//! | anyone, page without controller | any | `NoController` |
+//!
+//! A **read-only connection** (`SetConnectionReadOnly`) may only watch: it may attach as an
+//! observer, detach and lift its mode, and nothing else (`CreatePage`, `ShutdownHost`, a
+//! controller attach and every page mutation are refused with `NotController`).
+//!
+//! **Sequenced input.** `Input` and `EditCommand` share the controller's `InputSeq`. The host
+//! advances the epoch's last applied input only after the engine took the input, and answers
+//! each one with exactly one `InputAck` or `InputRejected` (never a requestless `Rejected`). An
+//! input that carries a [`ReplayId`] is applied at most once per page: applied ids are recorded
+//! by handover nonce across controller epochs until `FinalizeHandoverReplay` or the page closes,
+//! never evicted (a full ledger refuses new ids instead); a replay of a recorded id is
+//! acknowledged without reaching the engine.
+//!
+//! **Input seal.** `SealInput` checks the epoch and that `through` is not above the last applied
+//! input, then seals the epoch at once: every later `Input`, `EditCommand` and `Cdp` of it is
+//! refused with `InputSealed`. The host answers `InputSealed` only once every direct CDP command
+//! of the epoch still in flight has been answered and the backend's barrier
+//! ([`PageBackend::seal_barrier`]) confirmed every renderer that input reached has handled it,
+//! within [`SEAL_TIMEOUT`]; otherwise `Rejected` (the epoch stays sealed). The next controller
+//! epoch starts unsealed.
 //!
 //! A new controller epoch starts clean: input ordering restarts, CDP subscriptions are dropped,
 //! and the previous epoch's emulation overrides are cleared from the view before the new
@@ -121,20 +143,27 @@ use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
     ContextMenuEntry, ContextMenuReply, ContextMenuRequest, ControllerEpoch, CredentialField,
     CredentialSecret, CredentialTarget, Cursor, DialogId, DialogKind, DialogReply, DialogRequest,
-    DocumentBlob, DocumentCommitted, DocumentId, EditCommand, ExecuteJs, FillCredential,
-    FillCredentialOutcome, FrameGeometry, FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID,
-    InputEnvelope, InputSeq, JsOutcome, LoadingState, MAX_CREDENTIAL_SELECTOR_BYTES,
-    MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy,
-    PageSnapshot, PickerId, PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason,
-    RequestId, Role, ScriptOrigins, ScriptTokenTemplate,
+    DocumentBlob, DocumentCommitted, DocumentId, ExecuteJs, FillCredential, FillCredentialOutcome,
+    FrameGeometry, FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, InputEnvelope,
+    InputSeq, JsOutcome, LoadingState, MAX_CREDENTIAL_SELECTOR_BYTES, MAX_DOCUMENT_BLOB_BYTES,
+    MAX_FRAME_RATE, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId,
+    PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, ReplayId, RequestId,
+    Role, ScriptOrigins, ScriptTokenTemplate,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
 /// How long a renderer may take to answer a credential fill.
 pub const FILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a `SealInput` barrier may take before it fails.
+pub const SEAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most replay ids a page records before it is finalized. A full ledger refuses a new
+/// replay id rather than forgetting one, which could let a replay apply twice.
+pub const MAX_REPLAY_IDS_PER_PAGE: usize = 65_536;
 
 /// CDP methods a credential-locked page still takes (`Page.navigate` only with a checked URL).
 const LOCKED_CDP_METHODS: &[&str] = &[
@@ -285,6 +314,33 @@ struct Controller {
     epoch: ControllerEpoch,
     last_input: Option<InputSeq>,
     cdp_domains: BTreeSet<String>,
+    /// `SealInput` sealed this epoch: later input, edit commands and CDP are refused.
+    sealed: bool,
+    /// The `SealInput` barrier in progress.
+    seal: Option<PendingSeal>,
+}
+
+impl Controller {
+    fn new(conn: ConnId, epoch: ControllerEpoch) -> Self {
+        Self {
+            conn,
+            epoch,
+            last_input: None,
+            cdp_domains: BTreeSet::new(),
+            sealed: false,
+            seal: None,
+        }
+    }
+}
+
+/// A `SealInput` barrier waiting for the epoch's direct CDP and the backend's barrier.
+struct PendingSeal {
+    request: RequestId,
+    through: InputSeq,
+    ticket: Ticket,
+    deadline: Instant,
+    /// The backend's barrier confirmed.
+    backend_done: bool,
 }
 
 struct PendingDialog {
@@ -318,6 +374,17 @@ struct PendingRequest {
     page: PageId,
     /// `ExecuteJs` (true) or CDP (false).
     js: bool,
+    /// The controller epoch that sent it.
+    epoch: ControllerEpoch,
+}
+
+/// One sequenced input (`Input` or `EditCommand`) as received.
+struct Sequenced {
+    conn: ConnId,
+    page: PageId,
+    epoch: ControllerEpoch,
+    seq: InputSeq,
+    replay: Option<ReplayId>,
 }
 
 /// A page's next document, as armed.
@@ -371,6 +438,8 @@ struct Page {
     /// Since when the page has had neither controller nor observer, as last seen by
     /// [`Registry::evict_orphans`]; `None` while attached.
     unattached_since: Option<Instant>,
+    /// Applied replay ids, by handover nonce, across controller epochs.
+    replays: HashMap<u64, HashSet<u64>>,
 }
 
 impl Page {
@@ -462,6 +531,11 @@ pub struct Registry<B> {
     out: Vec<Outbound>,
     shutting_down: bool,
     fill_timeout: Duration,
+    seal_timeout: Duration,
+    /// The most replay ids a page records ([`MAX_REPLAY_IDS_PER_PAGE`]; tests lower it).
+    replay_ceiling: usize,
+    /// Read-only connections.
+    read_only: BTreeSet<ConnId>,
 }
 
 impl<B> std::fmt::Debug for Registry<B> {
@@ -479,14 +553,24 @@ impl<B> std::fmt::Debug for Registry<B> {
 }
 
 /// Who may send a mutating command for a page.
-fn authorize(page: &Page, conn: ConnId, epoch: ControllerEpoch) -> Result<(), RejectReason> {
+fn authorize(
+    page: &Page,
+    conn: ConnId,
+    epoch: ControllerEpoch,
+    read_only: bool,
+) -> Result<(), RejectReason> {
+    if read_only {
+        return Err(RejectReason::NotController);
+    }
     match &page.controller {
         None => Err(RejectReason::NoController),
-        Some(controller) if controller.conn != conn => Err(if controller.epoch == epoch {
-            RejectReason::WrongConnection
-        } else {
-            RejectReason::NotController
-        }),
+        Some(controller) if controller.conn != conn => Err(
+            if page.observers.contains(&conn) || controller.epoch != epoch {
+                RejectReason::NotController
+            } else {
+                RejectReason::WrongConnection
+            },
+        ),
         Some(controller) if controller.epoch != epoch => Err(RejectReason::StaleEpoch),
         Some(_) => Ok(()),
     }
@@ -648,7 +732,48 @@ impl<B: PageBackend> Registry<B> {
             out: Vec::new(),
             shutting_down: false,
             fill_timeout: FILL_TIMEOUT,
+            seal_timeout: SEAL_TIMEOUT,
+            replay_ceiling: MAX_REPLAY_IDS_PER_PAGE,
+            read_only: BTreeSet::new(),
         }
+    }
+
+    /// How long a `SealInput` barrier may take (tests shorten it).
+    pub fn set_seal_timeout(&mut self, timeout: Duration) {
+        self.seal_timeout = timeout;
+    }
+
+    /// The most replay ids a page records before it is finalized (tests lower it).
+    pub fn set_replay_ceiling(&mut self, ceiling: usize) {
+        self.replay_ceiling = ceiling;
+    }
+
+    /// Whether `conn` is read-only.
+    #[must_use]
+    pub fn is_read_only(&self, conn: ConnId) -> bool {
+        self.read_only.contains(&conn)
+    }
+
+    /// The replay ids `page` holds for `handover_nonce`, sorted.
+    #[must_use]
+    pub fn replay_ids(&self, page: PageId, handover_nonce: u64) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .pages
+            .get(&page)
+            .and_then(|p| p.replays.get(&handover_nonce))
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The last input the page's current controller epoch applied.
+    #[must_use]
+    pub fn last_input(&self, page: PageId) -> Option<InputSeq> {
+        self.pages
+            .get(&page)
+            .and_then(|p| p.controller.as_ref())
+            .and_then(|c| c.last_input)
     }
 
     /// How long the backend may take to answer a credential fill (tests shorten it).
@@ -776,8 +901,12 @@ impl<B: PageBackend> Registry<B> {
         self.close_devtools(page);
         self.cancel_menus(page);
         let p = self.pages.get_mut(&page)?;
-        let previous = p.controller.take();
+        let mut previous = p.controller.take();
         p.emulation.clear();
+        // A barrier still waiting belongs to the epoch that just ended.
+        let unanswered = previous
+            .as_mut()
+            .and_then(|c| c.seal.take().map(|seal| (c.conn, seal.request)));
         // The epoch that asked for a provisional lock is over: the lock can no longer be released
         // early.
         if let CredentialLock::Provisional { document, .. } = p.credential {
@@ -785,6 +914,9 @@ impl<B: PageBackend> Registry<B> {
         }
         if dirty {
             self.backend.reset_emulation(page);
+        }
+        if let Some((conn, request)) = unanswered {
+            self.reject(conn, Some(request), Some(page), RejectReason::StaleEpoch);
         }
         previous
     }
@@ -826,10 +958,7 @@ impl<B: PageBackend> Registry<B> {
         page: PageId,
         epoch: ControllerEpoch,
     ) -> Option<&mut Page> {
-        let verdict = match self.pages.get(&page) {
-            None => Err(RejectReason::UnknownPage),
-            Some(p) => authorize(p, conn, epoch),
-        };
+        let verdict = self.verdict(conn, page, epoch);
         match verdict {
             Ok(()) => self.pages.get_mut(&page),
             Err(reason) => {
@@ -839,9 +968,70 @@ impl<B: PageBackend> Registry<B> {
         }
     }
 
+    /// Whether `conn` may mutate `page` under `epoch`.
+    fn verdict(
+        &self,
+        conn: ConnId,
+        page: PageId,
+        epoch: ControllerEpoch,
+    ) -> Result<(), RejectReason> {
+        match self.pages.get(&page) {
+            None => Err(RejectReason::UnknownPage),
+            Some(p) => authorize(p, conn, epoch, self.read_only.contains(&conn)),
+        }
+    }
+
     /// Handles one control message from `conn`.
     pub fn handle(&mut self, conn: ConnId, message: ClientToHost) {
+        let read_only = self.read_only.contains(&conn);
         match message {
+            ClientToHost::CreatePage { request, .. } | ClientToHost::ShutdownHost { request }
+                if read_only =>
+            {
+                self.reject(conn, Some(request), None, RejectReason::NotController);
+            }
+            ClientToHost::Attach {
+                request,
+                page,
+                role: Role::Controller,
+            } if read_only => {
+                self.reject(conn, Some(request), Some(page), RejectReason::NotController);
+            }
+            ClientToHost::SetConnectionReadOnly { request, read_only } => {
+                if read_only {
+                    self.read_only.insert(conn);
+                } else {
+                    self.read_only.remove(&conn);
+                }
+                self.send(
+                    conn,
+                    HostToClient::ConnectionReadOnlySet { request, read_only },
+                );
+            }
+            ClientToHost::SealInput {
+                request,
+                page,
+                epoch,
+                through,
+            } => self.seal_input(conn, request, page, epoch, through),
+            ClientToHost::FinalizeHandoverReplay {
+                request,
+                page,
+                epoch,
+                handover_nonce,
+            } => {
+                if let Some(p) = self.authorized(conn, Some(request), page, epoch) {
+                    p.replays.remove(&handover_nonce);
+                    self.send(
+                        conn,
+                        HostToClient::HandoverReplayFinalized {
+                            request,
+                            page,
+                            handover_nonce,
+                        },
+                    );
+                }
+            }
             ClientToHost::CreatePage {
                 request,
                 url,
@@ -1081,27 +1271,305 @@ impl<B: PageBackend> Registry<B> {
                 page,
                 epoch,
                 command,
-            } => self.edit_command(conn, page, epoch, command),
+                seq,
+                replay_id,
+            } => {
+                let input = Sequenced {
+                    conn,
+                    page,
+                    epoch,
+                    seq,
+                    replay: replay_id,
+                };
+                // Copy and Cut could carry a filled credential to the clipboard.
+                let locked = command.exposes_selection() && self.locked(page);
+                self.sequenced(input, locked, |backend| backend.edit_command(page, command));
+            }
         }
     }
 
-    fn edit_command(
+    fn input_rejected(&mut self, input: &Sequenced, reason: RejectReason, detail: String) {
+        self.send(
+            input.conn,
+            HostToClient::InputRejected {
+                page: input.page,
+                epoch: input.epoch,
+                seq: input.seq,
+                reason,
+                detail,
+            },
+        );
+    }
+
+    /// Applies one sequenced input (`Input` or `EditCommand`) through `apply`, answering exactly
+    /// one `InputAck` or `InputRejected`. The epoch's last applied input advances, and the
+    /// replay id is recorded, only once the backend took it; a replay of a recorded id is
+    /// acknowledged without reaching the backend.
+    fn sequenced(
+        &mut self,
+        input: Sequenced,
+        credential_locked: bool,
+        apply: impl FnOnce(&mut B) -> Result<(), crate::backend::BackendError>,
+    ) {
+        if let Err(reason) = self.verdict(input.conn, input.page, input.epoch) {
+            self.input_rejected(&input, reason, "not the page's controller".into());
+            return;
+        }
+        let Some(p) = self.pages.get(&input.page) else {
+            return;
+        };
+        let Some(controller) = p.controller.as_ref() else {
+            return;
+        };
+        let refusal = if controller.sealed {
+            Some((RejectReason::InputSealed, "the epoch's input is sealed"))
+        } else if controller.last_input.is_some_and(|last| input.seq <= last) {
+            Some((
+                RejectReason::OutOfOrderInput,
+                "not above the last applied input",
+            ))
+        } else if credential_locked {
+            Some((
+                RejectReason::CredentialLocked,
+                "the document is credential-locked",
+            ))
+        } else {
+            None
+        };
+        if let Some((reason, detail)) = refusal {
+            self.input_rejected(&input, reason, detail.into());
+            return;
+        }
+        let replayed = input.replay.is_some_and(
+            |ReplayId {
+                 handover_nonce,
+                 seq,
+             }| {
+                p.replays
+                    .get(&handover_nonce)
+                    .is_some_and(|ids| ids.contains(&seq))
+            },
+        );
+        let ceiling = self.replay_ceiling;
+        let ledger_full = input.replay.is_some()
+            && p.replays.values().map(HashSet::len).sum::<usize>() >= ceiling;
+        if !replayed && ledger_full {
+            self.input_rejected(
+                &input,
+                RejectReason::InvalidArgument,
+                format!("the page already holds {ceiling} unfinalized replay ids"),
+            );
+            return;
+        }
+        if !replayed && let Err(err) = apply(&mut self.backend) {
+            eprintln!(
+                "conn-cef-host: page {}: input {}: {err}",
+                input.page.0, input.seq.0
+            );
+            self.input_rejected(&input, RejectReason::BackendFailed, err.to_string());
+            return;
+        }
+        let Some(p) = self.pages.get_mut(&input.page) else {
+            return;
+        };
+        if let Some(ReplayId {
+            handover_nonce,
+            seq,
+        }) = input.replay
+        {
+            p.replays.entry(handover_nonce).or_default().insert(seq);
+        }
+        if let Some(controller) = p.controller.as_mut() {
+            controller.last_input = Some(input.seq);
+        }
+        self.send(
+            input.conn,
+            HostToClient::InputAck {
+                page: input.page,
+                seq: input.seq,
+            },
+        );
+    }
+
+    /// Seals the controller's input for its epoch, then answers once the epoch's direct CDP and
+    /// the backend's barrier have drained (see the module docs).
+    fn seal_input(
         &mut self,
         conn: ConnId,
+        request: RequestId,
         page: PageId,
         epoch: ControllerEpoch,
-        command: EditCommand,
+        through: InputSeq,
     ) {
-        if self.authorized(conn, None, page, epoch).is_none() {
+        let Some(p) = self.authorized(conn, Some(request), page, epoch) else {
+            return;
+        };
+        let Some(controller) = p.controller.as_mut() else {
+            return;
+        };
+        if controller.seal.is_some() {
+            // One barrier at a time.
+            self.reject(
+                conn,
+                Some(request),
+                Some(page),
+                RejectReason::InvalidArgument,
+            );
             return;
         }
-        // Copy and Cut could carry a filled credential to the clipboard.
-        if command.exposes_selection() && self.locked(page) {
-            self.reject(conn, None, Some(page), RejectReason::CredentialLocked);
+        let last = controller.last_input.unwrap_or(InputSeq(0));
+        if through > last {
+            self.reject(
+                conn,
+                Some(request),
+                Some(page),
+                RejectReason::OutOfOrderInput,
+            );
             return;
         }
-        if let Err(err) = self.backend.edit_command(page, command) {
-            self.backend_failed(conn, None, page, &err);
+        controller.sealed = true;
+        let cdp_pending = self.cdp_in_flight(page, epoch);
+        if through == InputSeq(0) && last == InputSeq(0) && !cdp_pending {
+            self.send(
+                conn,
+                HostToClient::InputSealed {
+                    request,
+                    page,
+                    epoch,
+                    through,
+                },
+            );
+            return;
+        }
+        let ticket = self.ticket();
+        let timeout = self.seal_timeout;
+        let backend_done = match self.backend.seal_barrier(ticket, page, timeout) {
+            None => false,
+            Some(Ok(())) => true,
+            Some(Err(err)) => {
+                self.backend_failed(conn, Some(request), page, &err);
+                return;
+            }
+        };
+        if let Some(controller) = self
+            .pages
+            .get_mut(&page)
+            .and_then(|p| p.controller.as_mut())
+        {
+            controller.seal = Some(PendingSeal {
+                request,
+                through,
+                ticket,
+                deadline: Instant::now() + timeout,
+                backend_done,
+            });
+        }
+        self.advance_seal(page);
+    }
+
+    /// Whether a direct CDP command of `(page, epoch)` still waits for its answer.
+    fn cdp_in_flight(&self, page: PageId, epoch: ControllerEpoch) -> bool {
+        self.pending
+            .values()
+            .any(|pending| !pending.js && pending.page == page && pending.epoch == epoch)
+    }
+
+    /// Answers the page's barrier once everything it waits for drained.
+    fn advance_seal(&mut self, page: PageId) {
+        let Some((conn, epoch)) = self
+            .pages
+            .get(&page)
+            .and_then(|p| p.controller.as_ref())
+            .filter(|c| c.seal.as_ref().is_some_and(|seal| seal.backend_done))
+            .map(|c| (c.conn, c.epoch))
+        else {
+            return;
+        };
+        if self.cdp_in_flight(page, epoch) {
+            return;
+        }
+        let Some(seal) = self
+            .pages
+            .get_mut(&page)
+            .and_then(|p| p.controller.as_mut())
+            .and_then(|c| c.seal.take())
+        else {
+            return;
+        };
+        self.send(
+            conn,
+            HostToClient::InputSealed {
+                request: seal.request,
+                page,
+                epoch,
+                through: seal.through,
+            },
+        );
+    }
+
+    fn seal_barrier_done(&mut self, ticket: Ticket, outcome: Result<(), String>) {
+        let Some(page) = self.pages.values().find_map(|p| {
+            p.controller
+                .as_ref()
+                .and_then(|c| c.seal.as_ref())
+                .filter(|seal| seal.ticket == ticket)
+                .map(|_| p.id)
+        }) else {
+            return;
+        };
+        match outcome {
+            Ok(()) => {
+                if let Some(seal) = self
+                    .pages
+                    .get_mut(&page)
+                    .and_then(|p| p.controller.as_mut())
+                    .and_then(|c| c.seal.as_mut())
+                {
+                    seal.backend_done = true;
+                }
+                self.advance_seal(page);
+            }
+            Err(err) => {
+                eprintln!("conn-cef-host: page {}: input seal: {err}", page.0);
+                self.fail_seal(page);
+            }
+        }
+    }
+
+    /// Refuses the page's barrier; the epoch stays sealed.
+    fn fail_seal(&mut self, page: PageId) {
+        let Some((conn, seal)) = self
+            .pages
+            .get_mut(&page)
+            .and_then(|p| p.controller.as_mut())
+            .and_then(|c| c.seal.take().map(|seal| (c.conn, seal)))
+        else {
+            return;
+        };
+        self.reject(
+            conn,
+            Some(seal.request),
+            Some(page),
+            RejectReason::BackendFailed,
+        );
+    }
+
+    /// Fails every barrier past its deadline.
+    fn expire_seals(&mut self, now: Instant) {
+        let due: Vec<PageId> = self
+            .pages
+            .values()
+            .filter(|p| {
+                p.controller
+                    .as_ref()
+                    .and_then(|c| c.seal.as_ref())
+                    .is_some_and(|seal| seal.deadline <= now)
+            })
+            .map(|p| p.id)
+            .collect();
+        for page in due {
+            eprintln!("conn-cef-host: page {}: input seal timed out", page.0);
+            self.fail_seal(page);
         }
     }
 
@@ -1172,12 +1640,7 @@ impl<B: PageBackend> Registry<B> {
             revision: 1,
             nav_seq: 0,
             last_epoch: 1,
-            controller: Some(Controller {
-                conn,
-                epoch: ControllerEpoch(1),
-                last_input: None,
-                cdp_domains: BTreeSet::new(),
-            }),
+            controller: Some(Controller::new(conn, ControllerEpoch(1))),
             observers: BTreeSet::new(),
             ring,
             scale_milli,
@@ -1194,6 +1657,7 @@ impl<B: PageBackend> Registry<B> {
             credential: CredentialLock::Unlocked,
             fill: None,
             unattached_since: None,
+            replays: HashMap::new(),
         };
         let snapshot = page.snapshot();
         self.pages.insert(id, page);
@@ -1268,12 +1732,7 @@ impl<B: PageBackend> Registry<B> {
                 p.last_epoch += 1;
                 let epoch = ControllerEpoch(p.last_epoch);
                 p.observers.remove(&conn);
-                p.controller = Some(Controller {
-                    conn,
-                    epoch,
-                    last_input: None,
-                    cdp_domains: BTreeSet::new(),
-                });
+                p.controller = Some(Controller::new(conn, epoch));
                 // The previous controller keeps watching as an observer.
                 if let Some(previous) = previous.as_ref().filter(|prev| prev.conn != conn) {
                     p.observers.insert(previous.conn);
@@ -1398,6 +1857,7 @@ impl<B: PageBackend> Registry<B> {
 
     /// Detaches `conn` from every page; the daemon calls this when a connection closes.
     pub fn disconnected(&mut self, conn: ConnId) {
+        self.read_only.remove(&conn);
         let pages: Vec<PageId> = self
             .pages
             .values()
@@ -1421,6 +1881,16 @@ impl<B: PageBackend> Registry<B> {
         let Some(p) = self.pages.remove(&page) else {
             return;
         };
+        if let Some(controller) = p.controller.as_ref()
+            && let Some(seal) = controller.seal.as_ref()
+        {
+            self.reject(
+                controller.conn,
+                Some(seal.request),
+                Some(page),
+                RejectReason::UnknownPage,
+            );
+        }
         self.backend.close_page(page, reason);
         p.ring.retire();
         if let Some(parent) = p.parent
@@ -1661,6 +2131,7 @@ impl<B: PageBackend> Registry<B> {
                         request: id,
                         page,
                         js: true,
+                        epoch,
                     },
                 );
             }
@@ -1707,6 +2178,7 @@ impl<B: PageBackend> Registry<B> {
                     outcome,
                 },
             );
+            self.advance_seal(pending.page);
         }
     }
 
@@ -1716,22 +2188,16 @@ impl<B: PageBackend> Registry<B> {
             epoch,
             seq,
             event,
+            replay_id,
         } = envelope;
-        let Some(p) = self.authorized(conn, None, page, epoch) else {
-            return;
+        let input = Sequenced {
+            conn,
+            page,
+            epoch,
+            seq,
+            replay: replay_id,
         };
-        let Some(controller) = p.controller.as_mut() else {
-            return;
-        };
-        if controller.last_input.is_some_and(|last| seq <= last) {
-            self.reject(conn, None, Some(page), RejectReason::OutOfOrderInput);
-            return;
-        }
-        controller.last_input = Some(seq);
-        match self.backend.input(page, &event) {
-            Ok(()) => self.send(conn, HostToClient::InputAck { page, seq }),
-            Err(err) => self.backend_failed(conn, None, page, &err),
-        }
+        self.sequenced(input, false, |backend| backend.input(page, &event));
     }
 
     fn resize(
@@ -1851,12 +2317,7 @@ impl<B: PageBackend> Registry<B> {
                 last_epoch: epoch.0,
                 // The parent's controller, under the parent's epoch: the companion's term is
                 // the parent's term, which closes it when it ends.
-                controller: Some(Controller {
-                    conn,
-                    epoch,
-                    last_input: None,
-                    cdp_domains: BTreeSet::new(),
-                }),
+                controller: Some(Controller::new(conn, epoch)),
                 observers: BTreeSet::new(),
                 ring,
                 scale_milli,
@@ -1873,6 +2334,7 @@ impl<B: PageBackend> Registry<B> {
                 credential: CredentialLock::Unlocked,
                 fill: None,
                 unattached_since: None,
+                replays: HashMap::new(),
             },
         );
         if let Some(p) = self.pages.get_mut(&parent) {
@@ -1986,6 +2448,13 @@ impl<B: PageBackend> Registry<B> {
         let Some(p) = self.authorized(conn, Some(id), page, epoch) else {
             return;
         };
+        if p.controller.as_ref().is_some_and(|c| c.sealed) {
+            self.reject(conn, Some(id), Some(page), RejectReason::InputSealed);
+            return;
+        }
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
         let locked = p.credential_locked();
         // Automation's CDP never leaves the page's own target.
         if crosses_targets(&method, &params) {
@@ -2034,6 +2503,7 @@ impl<B: PageBackend> Registry<B> {
                         request: id,
                         page,
                         js: false,
+                        epoch,
                     },
                 );
             }
@@ -2093,6 +2563,7 @@ impl<B: PageBackend> Registry<B> {
         for event in self.backend.poll_events() {
             self.backend_event(event);
         }
+        self.expire_seals(Instant::now());
     }
 
     fn backend_event(&mut self, event: BackendEvent) {
@@ -2279,6 +2750,9 @@ impl<B: PageBackend> Registry<B> {
                 sealed,
             } => self.credential_lock_ready(page, ticket, sealed),
             BackendEvent::FillCompleted { ticket, report } => self.fill_completed(ticket, report),
+            BackendEvent::SealBarrierDone { ticket, outcome } => {
+                self.seal_barrier_done(ticket, outcome);
+            }
         }
     }
 
@@ -2618,6 +3092,7 @@ impl<B: PageBackend> Registry<B> {
                 );
             }
         }
+        self.advance_seal(page);
     }
 
     /// Hands the page's accepted fill to the backend.
