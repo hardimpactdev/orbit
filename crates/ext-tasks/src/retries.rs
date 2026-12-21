@@ -46,6 +46,8 @@ pub(crate) enum RetryKind {
     TurnDispatch,
     /// A correction delivery's Project check that never started.
     CheckStart,
+    /// A stalled active turn flagged by the watchdog (`turn_failed`), retried once before parking for a person.
+    StalledTurn,
 }
 
 /// How often and how far apart one kind retries.
@@ -62,7 +64,7 @@ const fn secs(s: u64) -> Duration {
 }
 
 impl RetryKind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Start,
         Self::Wake,
         Self::Publish,
@@ -70,6 +72,7 @@ impl RetryKind {
         Self::Probe,
         Self::TurnDispatch,
         Self::CheckStart,
+        Self::StalledTurn,
     ];
 
     /// The stored word.
@@ -82,6 +85,7 @@ impl RetryKind {
             Self::Probe => "probe",
             Self::TurnDispatch => "turn_dispatch",
             Self::CheckStart => "check_start",
+            Self::StalledTurn => "stalled_turn",
         }
     }
 
@@ -92,6 +96,7 @@ impl RetryKind {
         const CLEANUP: &[Duration] = &[secs(60), secs(180), secs(600), secs(1800), secs(3600)];
         const PROBE: &[Duration] = &[secs(60)];
         const TURN: &[Duration] = &[secs(30), secs(120), secs(300)];
+        const STALLED: &[Duration] = &[secs(30)];
         match self {
             Self::Start => Policy {
                 max_attempts: 5,
@@ -112,6 +117,10 @@ impl RetryKind {
             Self::TurnDispatch | Self::CheckStart => Policy {
                 max_attempts: 3,
                 backoffs: TURN,
+            },
+            Self::StalledTurn => Policy {
+                max_attempts: 1,
+                backoffs: STALLED,
             },
         }
     }
@@ -297,6 +306,14 @@ pub(crate) async fn get(task: i64, kind: RetryKind) -> HostResult<Option<Retry>>
     read(task, kind, None).await
 }
 
+/// Whether `task` has an unspent automatic stall retry waiting to resend its turn, so parking must
+/// wait rather than freezing and thawing the instance before the retry runs.
+pub(crate) async fn pending_stalled_turn(task: i64) -> HostResult<bool> {
+    Ok(get(task, RetryKind::StalledTurn)
+        .await?
+        .is_some_and(|retry| retry.attempts < RetryKind::StalledTurn.policy().max_attempts))
+}
+
 /// `task`'s retry of `kind` when it is due at `now`.
 async fn due_row(task: i64, kind: RetryKind, now: DateTime<Utc>) -> HostResult<Option<Retry>> {
     read(task, kind, Some(now)).await
@@ -453,6 +470,13 @@ async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
                 && workflow::dispatch_pending(task.id).await?
         }
         RetryKind::CheckStart => reason.is_none() && workflow::check_start_pending(task.id).await?,
+        RetryKind::StalledTurn => match workflow::stalled_turn_state(task.id).await? {
+            workflow::StalledTurnState::Ready => reason == Some(AttentionReason::TurnFailed),
+            // Keep the spent row while the retried turn wakes, queues, or runs so a second stall
+            // on the same turn parks for a person instead of retrying again.
+            workflow::StalledTurnState::InFlight => return Ok(Verdict::Wait),
+            workflow::StalledTurnState::Done => false,
+        },
     };
     Ok(if retry { Verdict::Retry } else { Verdict::Drop })
 }
@@ -490,7 +514,12 @@ pub(crate) async fn run(
         return Ok(());
     }
     if retry.attempts >= policy.max_attempts {
-        return exhausted(&task, retry).await;
+        exhausted(&task, retry).await?;
+        drop(lock);
+        if retry.kind == RetryKind::StalledTurn {
+            crate::park::schedule(id).await;
+        }
+        return Ok(());
     }
     // Claimed before the attempt, so a failure that records again or another tick never runs it twice.
     if !claim(retry, now).await? {
@@ -530,6 +559,9 @@ pub(crate) async fn run(
                 return Err(error);
             }
             settle(id, retry.kind).await?;
+        }
+        RetryKind::StalledTurn => {
+            workflow::retry_stalled_turn(host, id).await?;
         }
     }
     Ok(())
@@ -779,6 +811,11 @@ mod tests {
         assert_eq!(RetryKind::Probe.policy().max_attempts, 4);
         assert_eq!(
             RetryKind::TurnDispatch.policy().backoff(0),
+            TimeDelta::seconds(30)
+        );
+        assert_eq!(RetryKind::StalledTurn.policy().max_attempts, 1);
+        assert_eq!(
+            RetryKind::StalledTurn.policy().backoff(0),
             TimeDelta::seconds(30)
         );
         assert!("park".parse::<RetryKind>().is_err());

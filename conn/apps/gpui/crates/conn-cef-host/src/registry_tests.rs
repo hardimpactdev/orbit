@@ -5,7 +5,7 @@ use crate::stub::{STUB_BACK_COMMAND, STUB_RELOAD_COMMAND, StubAnswer, StubBacken
 use conn_web_proto::MAX_FAVICON_PNG_BYTES;
 use conn_web_proto::{
     ConsoleRule, DialogReply, HiddenMode, InputEvent, LoadEvent, NetworkRule, PanelNetworkPolicy,
-    PickerReply, RuleNetworkPolicy, ScriptWorld, ToolbarResponse, Verdict,
+    PickerReply, RuleNetworkPolicy, ScriptOrigins, ScriptWorld, ToolbarResponse, Verdict,
 };
 use serde_json::{Value, json};
 
@@ -299,7 +299,9 @@ fn blobs_and_tokens_are_wiped_when_the_next_document_commits() {
                 source: "start(\"__T__\")".into(),
                 placeholder: "\"__T__\"".into(),
                 world: ScriptWorld::Main,
-                origins: vec!["https://a.test".into()],
+                origins: ScriptOrigins::Exact {
+                    origins: vec!["https://a.test".into()],
+                },
                 all_frames: false,
             },
         },
@@ -1280,7 +1282,9 @@ fn only_the_commit_that_claimed_the_arm_gets_its_id_and_tokens() {
                     source: "start(__T__)".into(),
                     placeholder: "__T__".into(),
                     world: ScriptWorld::Main,
-                    origins: vec![origin.into()],
+                    origins: ScriptOrigins::Exact {
+                        origins: vec![origin.into()],
+                    },
                     all_frames: false,
                 },
             },
@@ -3404,14 +3408,66 @@ fn an_unmounted_panel_mounts_once_one_way() {
 }
 
 #[test]
-fn pages_of_one_persistent_profile_hold_exactly_one_panel_policy() {
-    const BRIDGE: Option<&str> = Some("http://127.0.0.1:40000");
+fn pages_of_one_persistent_profile_share_one_mount_with_a_bridge_each() {
+    const MOUNT: &str = "https://a.test";
+    const BRIDGE_A: Option<&str> = Some("http://127.0.0.1:40000");
+    const BRIDGE_B: Option<&str> = Some("http://127.0.0.1:40001");
     let mut r = registry();
-    let first = try_create(&mut r, A, persistent("p"), unmounted(BRIDGE)).expect("first");
-    let second = try_create(&mut r, A, persistent("p"), unmounted(BRIDGE)).expect("same policy");
+    // Two pages start unmounted, each with its own bridge, and mount one by one at one origin.
+    let a = try_create(&mut r, A, persistent("p"), unmounted(BRIDGE_A)).expect("a");
+    let b = try_create(&mut r, A, persistent("p"), unmounted(BRIDGE_B)).expect("b");
+    r.handle(A, set_policy(a, 1, panel(MOUNT, BRIDGE_A)));
+    assert!(rejections(&drain(&mut r), A).is_empty(), "a mounts first");
+    // While `a` is mounted, `b` may mount only there.
+    r.handle(A, set_policy(b, 1, panel("https://b.test", BRIDGE_B)));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        [RejectReason::InvalidArgument],
+        "another mount would split the profile"
+    );
+    r.handle(A, set_policy(b, 1, panel("https://A.test:443/", BRIDGE_B)));
+    assert!(
+        rejections(&drain(&mut r), A).is_empty(),
+        "b mounts beside a"
+    );
+    for (page, bridge) in [(a, BRIDGE_A), (b, BRIDGE_B)] {
+        let state = stub_state(&mut r, A, page, 1);
+        assert_eq!(state["network"]["mounted_origin"], MOUNT);
+        assert_eq!(state["network"]["bridge_origin"], json!(bridge));
+    }
+    // Neither page may take the other's bridge, drop its own, or move.
+    for (page, next) in [
+        (a, panel(MOUNT, BRIDGE_B)),
+        (a, panel(MOUNT, None)),
+        (b, panel(MOUNT, BRIDGE_A)),
+        (b, panel("https://b.test", BRIDGE_B)),
+        (b, unmounted(BRIDGE_B)),
+    ] {
+        r.handle(A, set_policy(page, 1, next.clone()));
+        assert_eq!(
+            rejections(&drain(&mut r), A),
+            [RejectReason::InvalidArgument],
+            "{next:?}"
+        );
+    }
+    // More pages: the same mount with any (or no) bridge, or not mounted yet.
     for other in [
-        panel("https://a.test", BRIDGE),
+        panel(MOUNT, Some("http://127.0.0.1:40002")),
+        panel(MOUNT, BRIDGE_A),
+        panel(MOUNT, None),
         unmounted(None),
+        unmounted(Some("http://localhost:40003")),
+    ] {
+        assert!(
+            try_create(&mut r, A, persistent("p"), other.clone()).is_ok(),
+            "{other:?}"
+        );
+    }
+    // Never another mount, a page served by its bridge, or a page without a panel policy.
+    for other in [
+        panel("https://b.test", BRIDGE_A),
+        panel("http://127.0.0.1:40000", BRIDGE_A),
+        rules(MOUNT),
         PagePolicy::default(),
     ] {
         assert_eq!(
@@ -3420,26 +3476,291 @@ fn pages_of_one_persistent_profile_hold_exactly_one_panel_policy() {
             "{other:?}"
         );
     }
-    // Mounting one page alone would split the profile's policy.
-    r.handle(A, set_policy(first, 1, panel("https://a.test", BRIDGE)));
+}
+
+#[test]
+fn a_panel_served_by_its_bridge_shares_its_profile_only_with_its_exact_policy() {
+    const SERVED: &str = "http://127.0.0.1:40000";
+    let served = panel(SERVED, Some(SERVED));
+    let mut r = registry();
+    let first = try_create(&mut r, A, persistent("p"), served.clone()).expect("served");
+    assert!(
+        try_create(
+            &mut r,
+            A,
+            persistent("p"),
+            panel(
+                "http://127.0.0.1:40000/index.html",
+                Some("http://127.0.0.1:40000/x")
+            )
+        )
+        .is_ok(),
+        "exactly its policy, spelled otherwise"
+    );
+    for other in [
+        panel(SERVED, Some("http://127.0.0.1:40001")),
+        panel(SERVED, None),
+        panel("http://127.0.0.1:40001", Some("http://127.0.0.1:40001")),
+        panel("http://127.0.0.1:40001", Some(SERVED)),
+        unmounted(Some(SERVED)),
+        unmounted(None),
+        rules(SERVED),
+        PagePolicy::default(),
+    ] {
+        assert_eq!(
+            try_create(&mut r, A, persistent("p"), other.clone()),
+            Err(RejectReason::InvalidArgument),
+            "{other:?}"
+        );
+    }
+    assert_eq!(
+        stub_state(&mut r, A, first, 1)["network"]["bridge_origin"],
+        SERVED
+    );
+
+    // The other order: a page with a bridge of its own keeps a served page out.
+    let mut r = registry();
+    try_create(
+        &mut r,
+        A,
+        persistent("q"),
+        panel(SERVED, Some("http://127.0.0.1:40001")),
+    )
+    .expect("mounted with another bridge");
+    assert_eq!(
+        try_create(&mut r, A, persistent("q"), served.clone()),
+        Err(RejectReason::InvalidArgument)
+    );
+
+    // Two unmounted pages with different bridges: neither may mount at its own bridge.
+    let mut r = registry();
+    let a = try_create(&mut r, A, persistent("r"), unmounted(Some(SERVED))).expect("a");
+    try_create(
+        &mut r,
+        A,
+        persistent("r"),
+        unmounted(Some("http://127.0.0.1:40001")),
+    )
+    .expect("b");
+    r.handle(A, set_policy(a, 1, served));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        [RejectReason::InvalidArgument],
+        "its bridge would serve the other page's profile"
+    );
+    // Served panels run side by side in ephemeral profiles of their own.
+    for bridge in [SERVED, "http://127.0.0.1:40001", SERVED] {
+        assert!(
+            try_create(
+                &mut r,
+                A,
+                ProfileSelector::Ephemeral,
+                panel(bridge, Some(bridge))
+            )
+            .is_ok(),
+            "{bridge}"
+        );
+    }
+}
+
+#[test]
+fn ephemeral_profiles_are_each_pages_own() {
+    let mut r = registry();
+    let served = panel("http://127.0.0.1:40000", Some("http://127.0.0.1:40000"));
+    let first = try_create(&mut r, A, ProfileSelector::Ephemeral, served.clone()).expect("first");
+    let second = try_create(&mut r, A, ProfileSelector::Ephemeral, served).expect("second");
+    let other = try_create(
+        &mut r,
+        A,
+        ProfileSelector::Ephemeral,
+        panel("https://a.test", Some("http://127.0.0.1:40001")),
+    )
+    .expect("another panel");
+    let unmounted = try_create(&mut r, A, ProfileSelector::Ephemeral, unmounted(None))
+        .expect("an unmounted panel");
+    let plain = try_create(&mut r, A, ProfileSelector::Ephemeral, PagePolicy::default())
+        .expect("a page without a policy");
+    let ruled = try_create(
+        &mut r,
+        A,
+        ProfileSelector::Ephemeral,
+        rules("https://x.test"),
+    )
+    .expect("rules");
+    let mut profiles = std::collections::BTreeSet::new();
+    for page in [first, second, other, unmounted, plain, ruled] {
+        let profile = stub_state(&mut r, A, page, 1)["profile"].clone();
+        assert_eq!(profile, json!(format!("ephemeral:{}", page.0)));
+        assert!(profiles.insert(profile.to_string()), "one profile per page");
+    }
+    // An ephemeral panel mounts once like any other and keeps its bridge.
+    r.handle(A, set_policy(unmounted, 1, panel("https://a.test", None)));
+    r.handle(
+        A,
+        set_policy(
+            other,
+            1,
+            panel("https://a.test", Some("http://127.0.0.1:40002")),
+        ),
+    );
     assert_eq!(
         rejections(&drain(&mut r), A),
         [RejectReason::InvalidArgument]
     );
-    // Once it is the only page, it may mount.
+    // Closing one ends its page alone.
     r.handle(
         A,
         ClientToHost::ClosePage {
-            page: second,
+            page: first,
             epoch: ControllerEpoch(1),
         },
     );
     drain(&mut r);
-    r.handle(A, set_policy(first, 1, panel("https://a.test", BRIDGE)));
-    assert!(rejections(&drain(&mut r), A).is_empty());
-    assert!(try_create(&mut r, A, persistent("p"), panel("https://a.test/", BRIDGE)).is_ok());
+    r.handle(A, navigate(first, 1, "about:blank"));
     assert_eq!(
-        try_create(&mut r, A, persistent("p"), unmounted(BRIDGE)),
+        rejections(&drain(&mut r), A),
+        [RejectReason::UnknownPage],
+        "the closed page is gone"
+    );
+    assert_eq!(
+        stub_state(&mut r, A, second, 1)["profile"],
+        json!(format!("ephemeral:{}", second.0))
+    );
+    // The shared profile of Browser tabs still never holds a panel.
+    assert_eq!(
+        try_create(
+            &mut r,
+            A,
+            ProfileSelector::Shared,
+            panel("http://127.0.0.1:40000", Some("http://127.0.0.1:40000"))
+        ),
         Err(RejectReason::InvalidArgument)
     );
+}
+
+fn any_https(id: &str, all_frames: bool) -> ScriptTokenTemplate {
+    ScriptTokenTemplate {
+        id: id.into(),
+        source: "window.__token = \"__T__\"".into(),
+        placeholder: "\"__T__\"".into(),
+        world: ScriptWorld::Main,
+        origins: ScriptOrigins::AnyHttps,
+        all_frames,
+    }
+}
+
+fn tokens_to(out: &[(ConnId, HostToClient)], conn: ConnId) -> Vec<(DocumentId, String)> {
+    out.iter()
+        .filter(|(c, _)| *c == conn)
+        .filter_map(|(_, m)| match m {
+            HostToClient::DocumentToken {
+                document, template, ..
+            } => Some((*document, template.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_any_https_template_runs_only_in_https_main_documents() {
+    let mut r = registry();
+    let page = create(&mut r, A, "about:blank");
+    attach(&mut r, B, page, Role::Observer);
+    drain(&mut r);
+    r.handle(
+        A,
+        ClientToHost::RegisterScriptTemplate {
+            page,
+            epoch: ControllerEpoch(1),
+            template: any_https("passkeys", false),
+        },
+    );
+    assert!(rejections(&drain(&mut r), A).is_empty());
+    for (url, runs) in [
+        ("https://example.com/", true),
+        ("http://127.0.0.1:8080/", false),
+        ("https://example.com:8443/next?x#y", true),
+        (
+            "blob:https://example.com/0b6b7d1e-5b1c-4f43-9d2a-6c1f1c1c1c1c",
+            false,
+        ),
+        ("https://user:pass@example.com/", false),
+        ("https://127.0.0.1/", true),
+        ("data:text/html,<p>x</p>", false),
+        ("about:blank", false),
+        ("http://example.com/", false),
+    ] {
+        r.handle(A, navigate(page, 1, url));
+        let out = drain(&mut r);
+        let doc = document(&r, page);
+        let sent = tokens_to(&out, A);
+        let scripts = stub_state(&mut r, A, page, 1)["scripts"]
+            .as_array()
+            .map_or(0, Vec::len);
+        if runs {
+            assert_eq!(sent, [(doc, "passkeys".to_owned())], "{url}");
+            assert_eq!(scripts, 1, "{url}: injected before page scripts");
+            assert_eq!(r.token_count(page), 1, "{url}");
+        } else {
+            assert!(sent.is_empty(), "{url}: no token");
+            assert_eq!(scripts, 0, "{url}: nothing injected");
+            assert_eq!(r.token_count(page), 0, "{url}: the last token is gone");
+        }
+        assert!(tokens_to(&out, B).is_empty(), "{url}: never to an observer");
+    }
+    // A new controller gets the current document's token; the observer never does.
+    r.handle(A, navigate(page, 1, "https://example.com/again"));
+    drain(&mut r);
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert_eq!(tokens_to(&out, B).len(), 1, "the new controller");
+    assert!(tokens_to(&out, A).is_empty());
+}
+
+#[test]
+fn template_origins_must_run_somewhere_and_any_https_only_in_main_frames() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    drain(&mut r);
+    let empty = ScriptTokenTemplate {
+        origins: ScriptOrigins::Exact { origins: vec![] },
+        ..any_https("empty", false)
+    };
+    for template in [empty, any_https("frames", true)] {
+        r.handle(
+            A,
+            ClientToHost::RegisterScriptTemplate {
+                page,
+                epoch: ControllerEpoch(1),
+                template: template.clone(),
+            },
+        );
+        assert_eq!(
+            rejections(&drain(&mut r), A),
+            [RejectReason::InvalidArgument],
+            "{template:?}"
+        );
+    }
+    let exact = ScriptTokenTemplate {
+        origins: ScriptOrigins::Exact {
+            origins: vec!["https://a.test".into()],
+        },
+        all_frames: true,
+        ..any_https("exact", false)
+    };
+    for template in [exact, any_https("any", false)] {
+        r.handle(
+            A,
+            ClientToHost::RegisterScriptTemplate {
+                page,
+                epoch: ControllerEpoch(1),
+                template,
+            },
+        );
+    }
+    assert!(rejections(&drain(&mut r), A).is_empty());
+    // An exact list still matches a blob document of its origin; any-https does not.
+    r.handle(A, navigate(page, 1, "blob:https://a.test/0b6b7d1e"));
+    let out = drain(&mut r);
+    let sent: Vec<String> = tokens_to(&out, A).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(sent, ["exact"]);
 }

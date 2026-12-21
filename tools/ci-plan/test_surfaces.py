@@ -8,13 +8,12 @@ import unittest
 import surfaces
 from surfaces import Graphs, everything, select
 
-NATS = "async-nats 0.53.0 (git+https://github.com/nats-io/nats.rs?rev=5e70#5e70)"
 API = "conn/apps/server/crates/conn-gateway-api"
-# workspace -> {folder: (name, member, [(dependency folder or NATS, kind)])}
+# workspace -> {folder: (name, member, [(dependency folder, kind)])}
 LAYOUT = {
     "conn-core": {
         "conn/crates/conn-state": ("conn-state", True, [("conn/apps/server/crates/conn-ws", None)]),
-        "conn/crates/conn-orbit": ("conn-orbit", True, [(NATS, None), (API, None)]),
+        "conn/crates/conn-orbit": ("conn-orbit", True, [(API, None)]),
         "conn/crates/conn-ffi": ("conn-ffi", True, [("conn/crates/conn-state", None), ("conn/crates/conn-orbit", None)]),
         "conn/crates/conn-theme": ("conn-theme", True, []),
         "conn/crates/conn-testkit": ("conn-testkit", True, [("conn/crates/conn-theme", None)]),
@@ -26,13 +25,13 @@ LAYOUT = {
         "conn/apps/gpui/crates/conn-desktop": ("conn-desktop", True, [("conn/crates/conn-state", None), ("conn/crates/conn-orbit", None)]),
         "conn/apps/gpui/crates/conn-panel-browser": ("conn-panel-browser", True, []),
         "conn/crates/conn-state": ("conn-state", False, [("conn/apps/server/crates/conn-ws", None)]),
-        "conn/crates/conn-orbit": ("conn-orbit", False, [(NATS, None), (API, None)]),
+        "conn/crates/conn-orbit": ("conn-orbit", False, [(API, None)]),
         "conn/apps/server/crates/conn-ws": ("conn-ws", False, []),
         API: ("conn-gateway-api", False, []),
     },
     "conn-server": {
         "conn/apps/server/crates/conn-ws": ("conn-ws", True, []),
-        "conn/apps/server/crates/conn-server": ("conn-server", True, [("conn/apps/server/crates/conn-ws", None), (NATS, None), (API, None)]),
+        "conn/apps/server/crates/conn-server": ("conn-server", True, [("conn/apps/server/crates/conn-ws", None), (API, None)]),
         API: ("conn-gateway-api", False, []),
     },
     "conn-gateway-api": {
@@ -52,12 +51,9 @@ def documents(root):
         ids = {folder: f"path+file://{root}/{folder}#{name}" for folder, (name, _, _) in packages.items()}
         rows = [{"id": ids[f], "name": n, "source": None, "manifest_path": f"{root}/{f}/Cargo.toml"}
                 for f, (n, _, _) in packages.items()]
-        rows.append({"id": NATS, "name": "async-nats", "source": "git+https://github.com/nats-io/nats.rs",
-                     "manifest_path": "/cargo/git/async-nats/Cargo.toml"})
         nodes = [{"id": ids[f], "deps": [
-            {"pkg": NATS if dep == NATS else ids[dep], "dep_kinds": [{"kind": kind}]} for dep, kind in deps
+            {"pkg": ids[dep], "dep_kinds": [{"kind": kind}]} for dep, kind in deps
         ]} for f, (_, _, deps) in packages.items()]
-        nodes.append({"id": NATS, "deps": []})
         out[key] = {"packages": rows, "workspace_members": [ids[f] for f, (_, m, _) in packages.items() if m],
                     "resolve": {"nodes": nodes}}
     return out
@@ -424,13 +420,67 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(surfaces.negative_proof_reader(f"{orbit}/{name}"))
                 self.assertFalse(self.select(f"{orbit}/{name}").gateway_api)
 
-    def test_nats_wire_reaches_every_conn_nats_user(self):
-        for path in ("crates/proto/src/conn.rs", "crates/gateway-websockets/src/lib.rs"):
-            with self.subTest(path):
-                result = self.select(path)
-                self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
-                self.assertTrue(result.gpui and result.server)
-                self.assertIn(path, result.orbit_paths)
+    def test_orbit_proto_and_websockets_do_not_select_conn_gpui_or_ios(self):
+        # Hub/Technician-only crates under crates/proto/ and crates/gateway-websockets/ have no
+        # Cargo or file-read dependency from Conn; PR #794's diff must not select Conn GPUI or iOS.
+        pr_794_paths = (
+            "crates/agent/src/macos/mod.rs",
+            "crates/agent/src/observer/mod.rs",
+            "crates/agent/src/observer/state.rs",
+            "crates/gateway-core/database/migrations/2026_12_20_190000_node_offline_since.rs",
+            "crates/gateway-core/src/converge.rs",
+            "crates/gateway-core/src/db.rs",
+            "crates/gateway-core/src/nats_auth.rs",
+            "crates/gateway-core/src/presence.rs",
+            "crates/gateway-core/src/realtime.rs",
+            "crates/gateway-core/src/state.rs",
+            "crates/gateway-nodes/src/api/nodes.rs",
+            "crates/gateway-nodes/src/operations/clusters.rs",
+            "crates/gateway-tools/src/api/tools_tests.rs",
+            "crates/gateway-tools/src/operations/tools.rs",
+            "crates/gateway/src/api/resource_tests/tools.rs",
+            "crates/gateway/src/api/resource_tests/vpn.rs",
+            "crates/gateway/src/api/tasks_linux_placement_tests.rs",
+            "crates/gateway/src/api/tests.rs",
+            "crates/gateway/src/app.rs",
+            "crates/gateway/src/gateway_release/app_delivery.rs",
+            "crates/gateway/src/gateway_release/automation/fleet.rs",
+            "crates/gateway/src/gateway_release/automation/fleet/tests.rs",
+            "crates/gateway/src/gateway_release/macos_signing/auto.rs",
+            "crates/gateway/src/gateway_release/macos_signing/chromium.rs",
+            "crates/gateway/src/gateway_release/polar.rs",
+            "crates/gateway/src/node_maintenance.rs",
+            "crates/gateway/src/operations/converge.rs",
+            "crates/gateway/tests/support/metrics.rs",
+            "crates/proto/src/kv.rs",
+            "swamp/proof/node/show-restart.cases.yaml",
+            "swamp/proof/node/show.cases.yaml",
+            "swamp/proof/runner/runner.py",
+            "swamp/proof/slice5.txt",
+        )
+        for paths in (
+            ("crates/proto/src/kv.rs",),
+            ("crates/proto/src/conn.rs",),
+            ("crates/gateway-websockets/src/lib.rs",),
+            pr_794_paths,
+        ):
+            with self.subTest(paths=paths[0] if len(paths) == 1 else "pr_794"):
+                result = self.select(*paths)
+                self.assertEqual(result.core, set())
+                self.assertFalse(result.gpui or result.gpui_scripts or result.ios or result.server)
+                self.assertEqual(result.jobs(), {"tooling"})
+                self.assertTrue(result.gateway_inventory)
+                self.assertEqual(result.orbit_paths, set(paths))
+        self.assertEqual(self.loads, 0)
+
+        # Real GPUI dependencies still select conn-gpui (and conn-ios when conn-ffi builds them).
+        orbit_client = self.select("conn/crates/conn-orbit/src/realtime.rs")
+        self.assertEqual(orbit_client.core, {"conn-orbit", "conn-ffi"})
+        self.assertTrue(orbit_client.gpui and orbit_client.ios)
+        self.assertIn("conn-gpui", orbit_client.jobs())
+        desktop = self.select("conn/apps/gpui/crates/conn-desktop/src/main.rs")
+        self.assertTrue(desktop.gpui)
+        self.assertIn("conn-gpui", desktop.jobs())
 
     def test_sdk_host_panels_starter_overlay_and_docs(self):
         self.assertTrue(self.select("conn/apps/server/helpers/sdk-host/package-lock.json").server)
@@ -742,8 +792,9 @@ class SelectorTests(unittest.TestCase):
 
     def test_conn_ffi_inputs_select_ios_and_dev_only_users_do_not(self):
         self.assertIn("conn-ios", self.select("conn/crates/conn-ffi/src/lib.rs").jobs())
+        self.assertIn("conn-ios", self.select("conn/crates/conn-orbit/src/realtime.rs").jobs())
         self.assertIn("conn-ios", self.select("conn/Cargo.lock").jobs())
-        self.assertIn("conn-ios", self.select("crates/proto/src/conn.rs").jobs())
+        self.assertNotIn("conn-ios", self.select("crates/proto/src/conn.rs").jobs())
         # conn-testkit is only a dev dependency of conn-cache, and conn-theme is not in conn-ffi.
         self.assertNotIn("conn-ios", self.select("conn/crates/conn-theme/src/lib.rs").jobs())
         self.assertNotIn("conn-ios", self.select("conn/apps/gpui/crates/conn-panel-browser/src/a.rs").jobs())

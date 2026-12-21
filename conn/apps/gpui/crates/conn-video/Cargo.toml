@@ -14,6 +14,11 @@ rust-version.workspace = true
 # takes. Same versions GPUI already builds.
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
+# `distributed`: `NSDistributedNotificationCenter` for the Mac screen view's Annotator hand-off.
+# Same versions GPUI already builds.
+block2 = { version = "=0.6.2", default-features = false, features = ["std"] }
+objc2 = { version = "=0.6.3", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSDictionary", "NSDistributedNotificationCenter", "NSNotification", "NSObject", "NSOperation", "NSString", "NSValue"] }
 
 [lints]
 workspace = true

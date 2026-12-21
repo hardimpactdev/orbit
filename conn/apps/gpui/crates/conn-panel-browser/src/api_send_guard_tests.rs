@@ -22,7 +22,7 @@ const VAULT_TOKEN: &str = "synthetic-vault-token-77aa31";
 const SECRETS: [&str; 4] = [HUB_HELD_SESSION, STATION_BEARER, GITHUB_TOKEN, VAULT_TOKEN];
 
 /// Every listed endpoint by its documented method and path, so each one is named here.
-const NAMED: [(&str, &str, &str); 15] = [
+const NAMED: [(&str, &str, &str); 16] = [
     (
         "conn-environment-session",
         "GET",
@@ -61,6 +61,11 @@ const NAMED: [(&str, &str, &str); 15] = [
         "route-cache-token",
         "GET",
         "/api/v1/routes/{route}/cache/token",
+    ),
+    (
+        "remote-control-token",
+        "POST",
+        "/api/v1/instances/{instance}/remote-control/token",
     ),
 ];
 

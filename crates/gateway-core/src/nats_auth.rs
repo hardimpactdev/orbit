@@ -39,11 +39,13 @@ pub const LIFETIME_SECS: i64 = 3600;
 const REALTIME_GRANT_SECS: i64 = 15 * 60;
 
 /// The Gateway's NATS keys, all derived from `ORBIT_NATS_SEED`: the callout issuer (an account
-/// key), the Gateway's own user, and the realtime grant signing key.
+/// key), the Gateway's own user, the realtime grant signing key and the Remote Control connect token
+/// signing key ([`crate::remote_control`]).
 pub struct Keys {
     issuer: KeyPair,
     gateway: KeyPair,
     realtime_grant: [u8; 32],
+    pub(crate) remote_control: ed25519_dalek::SigningKey,
 }
 
 impl std::fmt::Debug for Keys {
@@ -72,6 +74,9 @@ impl Keys {
             issuer: nkey("orbit-nats-account:issuer", KeyPairType::Account)?,
             gateway: nkey("orbit-nats-user:gateway", KeyPairType::User)?,
             realtime_grant: derive("orbit-nats-realtime:grant:v1"),
+            remote_control: ed25519_dalek::SigningKey::from_bytes(&derive(
+                crate::remote_control::KEY_LABEL,
+            )),
         })
     }
 
@@ -877,7 +882,7 @@ pub mod tests {
             );
         }
     }
-    pub(super) const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    pub(crate) const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
     #[test]
     fn server_config_renders_through_orbit_proto_byte_for_byte() {
@@ -907,6 +912,8 @@ pub mod tests {
         pub websocket_url: String,
         pub gateway: async_nats::Client,
         pub log: std::path::PathBuf,
+        conf: std::path::PathBuf,
+        ports: std::path::PathBuf,
         _dir: tempfile::TempDir,
     }
 
@@ -919,8 +926,28 @@ pub mod tests {
             Self::with_websocket_roles(&roles).await
         }
 
+        pub async fn start_with_authorization(
+            nodes: &[(&str, &KeyPair)],
+            authorization: &str,
+        ) -> Self {
+            let roles = nodes
+                .iter()
+                .map(|(node, key)| (*node, *key, false))
+                .collect::<Vec<_>>();
+            Self::with_websocket_roles_and_authorization(&roles, authorization).await
+        }
+
         pub async fn with_websocket_roles(nodes: &[(&str, &KeyPair, bool)]) -> Self {
-            let live = Self::boot().await;
+            Self::with_websocket_roles_and_authorization(nodes, &keys().server_config()).await
+        }
+
+        async fn with_websocket_roles_and_authorization(
+            nodes: &[(&str, &KeyPair, bool)],
+            authorization: &str,
+        ) -> Self {
+            let live =
+                Self::boot_with_authorization(std::net::Ipv4Addr::LOCALHOST.into(), authorization)
+                    .await;
             let known: std::collections::HashMap<_, _> = nodes
                 .iter()
                 .map(|(node, key, websocket)| (key.public_key(), ((*node).to_owned(), *websocket)))
@@ -957,6 +984,10 @@ pub mod tests {
         }
 
         pub async fn boot_on(websocket_ip: IpAddr) -> Self {
+            Self::boot_with_authorization(websocket_ip, &keys().server_config()).await
+        }
+
+        async fn boot_with_authorization(websocket_ip: IpAddr, authorization: &str) -> Self {
             let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
                 .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
             let dir = tempfile::tempdir().expect("create the NATS fixture directory");
@@ -976,7 +1007,7 @@ pub mod tests {
                     quoted(&ports),
                     quoted(&log),
                     quoted(&dir.path().join("js")),
-                    keys().server_config()
+                    authorization
                 ),
             )
             .expect("write the NATS fixture configuration");
@@ -1013,8 +1044,40 @@ pub mod tests {
                 websocket_url,
                 gateway,
                 log,
+                conf,
+                ports,
                 _dir: dir,
             }
+        }
+
+        /// Rewrites `nats.conf` with `authorization` (keeping the bound listeners) and sends SIGHUP.
+        pub fn reload_authorization(&self, authorization: &str) {
+            let quoted = |p: &std::path::Path| Value::from(p.to_string_lossy()).to_string();
+            let listen = self
+                .url
+                .strip_prefix("nats://")
+                .expect("nats URL has nats:// scheme");
+            let ws_listen = self
+                .websocket_url
+                .strip_prefix("ws://")
+                .expect("websocket URL has ws:// scheme");
+            std::fs::write(
+                &self.conf,
+                format!(
+                    "listen: \"{listen}\"\nwebsocket {{ listen: \"{ws_listen}\", no_tls: true }}\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {} }}\n{}",
+                    quoted(&self.ports),
+                    quoted(&self.log),
+                    quoted(&self._dir.path().join("js")),
+                    authorization
+                ),
+            )
+            .expect("rewrite NATS fixture configuration");
+            let pid = self._server.id().expect("test NATS server has a PID");
+            let status = std::process::Command::new("kill")
+                .args(["-HUP", &pid.to_string()])
+                .status()
+                .expect("send SIGHUP to test NATS server");
+            assert!(status.success(), "kill -HUP {pid} failed: {status}");
         }
 
         /// A realtime subscriber with the same permissions as the HUD and Conn.

@@ -590,12 +590,12 @@ async fn prepare(
         agent_roles: state.node_states.known_roles(&target.node),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
-    let heartbeat = state.presence.online_heartbeat(&target.node);
+    let agent = state.presence.online_agent(&target.node);
     Ok(Prepared {
         started,
-        work: plan(&desired, observed.as_ref(), heartbeat.as_ref(), full),
+        work: plan(&desired, observed.as_ref(), agent.as_ref(), full),
         observed_at: observed.as_ref().map(|s| s.observed_at),
-        agent_already_current: full && agent_in_sync(&desired, heartbeat.as_ref()),
+        agent_already_current: full && agent_in_sync(&desired, agent.as_ref()),
     })
 }
 

@@ -1,19 +1,16 @@
-//! Node presence and node state live in two JetStream KV buckets the Gateway makes, one key per node:
+//! Node state lives in a JetStream KV bucket the Gateway makes, one key per node:
 //!
-//! - [`presence_bucket`] `<prefix>_presence`: the agent's [`crate::Heartbeat`], put every
-//!   [`crate::HEARTBEAT_INTERVAL_SECS`]. Its max age is [`PRESENCE_MAX_AGE_SECS`], so a node's key is gone 15 s after
-//!   its last put, and the node is offline.
 //! - [`node_state_bucket`] `<prefix>_node_state`: the observer's [`crate::state::NodeState`]. Its max age is
 //!   [`NODE_STATE_MAX_AGE_SECS`], so the bucket holds only states the Gateway trusts.
+//!
+//! Legacy agents still put [`crate::Heartbeat`] on [`presence_subject`]; the Gateway no longer creates or reads
+//! `<prefix>_presence`, and decides online state from NATS connection advisories instead.
 //!
 //! A node may only publish a raw KV put on its own key subject ([`presence_subject`], [`node_state_subject`]). It has
 //! no JetStream API, so it never reads a bucket: the server sends a read's answer to whatever reply subject a request
 //! names.
 
 use crate::state::STATE_FRESH_SECS;
-
-/// How long a presence put counts: a node is online while its key is in the bucket.
-pub const PRESENCE_MAX_AGE_SECS: u64 = 15;
 
 /// How long a node state counts.
 pub const NODE_STATE_MAX_AGE_SECS: u64 = STATE_FRESH_SECS.unsigned_abs();

@@ -1537,6 +1537,7 @@ dependencies = [
  "conn-theme",
  "conn-ui",
  "conn-web",
+ "conn-web-proto",
  "conn-ws",
  "core-graphics 0.24.0",
  "futures",
@@ -1681,6 +1682,7 @@ version = "0.1.0"
 dependencies = [
  "conn-client",
  "conn-contract",
+ "conn-web-proto",
  "futures",
  "reqwest",
  "serde",
@@ -1778,8 +1780,11 @@ dependencies = [
 name = "conn-video"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.3",
  "objc2-core-foundation",
  "objc2-core-video",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]

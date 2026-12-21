@@ -190,6 +190,26 @@ pub struct InstanceResolution {
     pub instance_id: i64,
 }
 
+/// A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are
+/// `orbit_proto::remote_control`'s.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RemoteControlToken {
+    /// The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use.
+    pub token: String,
+    /// When the token expires, Unix seconds: 60 seconds after it was issued.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for RemoteControlToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteControlToken")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// The Project and Instance that own a path in an Orbit Instance's Conn environment, as `project:destination:resolve`
 /// answers it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

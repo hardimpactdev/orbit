@@ -1689,6 +1689,7 @@ mod tests {
                 caddy_https_port: https,
                 ..Default::default()
             },
+            offline_since: None,
         }
     }
 

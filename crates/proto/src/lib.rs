@@ -48,6 +48,7 @@ pub mod object;
 pub mod pki;
 pub mod polar_release;
 pub mod production;
+pub mod remote_control;
 pub mod replica;
 pub mod role_settings;
 pub mod rpc;

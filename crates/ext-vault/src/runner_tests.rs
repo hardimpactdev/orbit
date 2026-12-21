@@ -30,7 +30,17 @@ impl Harness {
         let root = tempfile::tempdir().expect("create test fixture");
         let path = root.path().canonicalize().expect("resolve test fixture");
         let binary = path.join("bw");
-        fs::write(&binary, FAKE).expect("write fake bw fixture");
+        // Another test thread may fork while this one writes. A writable descriptor on `bw` inherited by that child
+        // makes exec'ing `bw` fail with ETXTBSY, so the executable's inode is written only by a `cp` child process.
+        let source = path.join("bw.src");
+        fs::write(&source, FAKE).expect("write fake bw source");
+        let copied = std::process::Command::new("cp")
+            .arg(&source)
+            .arg(&binary)
+            .status()
+            .expect("copy fake bw fixture");
+        assert!(copied.success(), "copy fake bw fixture: {copied}");
+        fs::remove_file(&source).expect("remove fake bw source");
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
             .expect("mark fake bw executable");
         fs::write(path.join("mode"), mode).expect("write fake bw mode");

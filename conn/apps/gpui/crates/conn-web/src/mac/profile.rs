@@ -7,9 +7,14 @@
 //! and keeps the profile in memory). A panel profile that cannot be made is an error: the view is
 //! never opened in the shared profile instead.
 //!
+//! An ephemeral profile is a memory-only context of one page's own (an empty `cache_path`): made
+//! on first use, it shares no cookies, storage or cache with any other context, writes nothing
+//! to disk, and is dropped by [`close`] once its page closes.
+//!
 //! A panel page's service and shared workers send their requests with no browser, so the view's
 //! own request handler never sees them. Once a view with a [`RequestPolicy`] opens in a panel's
-//! profile, the profile's context handler holds those browser-less requests to the same policy.
+//! or an ephemeral profile, the profile's context handler holds those browser-less requests to
+//! the view's worker policy ([`RequestPolicy::worker_policy`]).
 
 use crate::profile::{BrowserProfile, ProfileStatus, panel_profile_dir, prepare_panel_dir};
 use crate::{RequestPolicy, WebError};
@@ -36,9 +41,24 @@ struct PanelContext {
     prediction_off: bool,
 }
 
+impl PanelContext {
+    /// The context and whether it has loaded, turning network prediction off once it has.
+    fn current(&mut self) -> (RequestContext, bool) {
+        let ready = self.ready.load(Ordering::Acquire);
+        if ready && !self.prediction_off {
+            self.prediction_off = true;
+            disable_network_prediction(&self.context);
+        }
+        (self.context.clone(), ready)
+    }
+}
+
 thread_local! {
     /// Panel id to its request context. Only the main thread (CEF's UI thread) touches it.
     static PANEL_CONTEXTS: RefCell<HashMap<String, PanelContext>> =
+        RefCell::new(HashMap::new());
+    /// Ephemeral profile id to its memory-only request context. Main thread only.
+    static EPHEMERAL_CONTEXTS: RefCell<HashMap<u64, PanelContext>> =
         RefCell::new(HashMap::new());
 }
 
@@ -144,16 +164,26 @@ fn disable_network_prediction(context: &RequestContext) {
 /// Holds the browser-less requests of `profile`'s workers to `policy`. Only a panel's own
 /// profile is held; the shared profile's workers belong to Browser tabs and are never held.
 pub(crate) fn hold_workers_to(profile: &BrowserProfile, policy: Arc<dyn RequestPolicy>) {
-    let BrowserProfile::Panel(id) = profile else {
-        return;
-    };
-    PANEL_CONTEXTS.with(|contexts| {
-        if let Some(panel) = contexts.borrow().get(id)
-            && let Ok(mut slot) = panel.workers.lock()
+    let hold = |context: Option<&PanelContext>| {
+        if let Some(context) = context
+            && let Ok(mut slot) = context.workers.lock()
         {
-            *slot = Some(policy);
+            *slot = Some(policy.clone());
         }
-    });
+    };
+    match profile {
+        BrowserProfile::Shared => {}
+        BrowserProfile::Panel(id) => PANEL_CONTEXTS.with(|c| hold(c.borrow().get(id))),
+        BrowserProfile::Ephemeral(id) => EPHEMERAL_CONTEXTS.with(|c| hold(c.borrow().get(id))),
+    }
+}
+
+/// Drops an ephemeral profile's context; Chromium frees it with its last view. Other profiles
+/// are kept for the process's life.
+pub(crate) fn close(profile: &BrowserProfile) {
+    if let BrowserProfile::Ephemeral(id) = profile {
+        EPHEMERAL_CONTEXTS.with(|contexts| contexts.borrow_mut().remove(id));
+    }
 }
 
 /// Records the profile root `host::start` gives CEF.
@@ -170,6 +200,7 @@ fn root() -> Option<PathBuf> {
 /// Drops the cached panel contexts, ahead of CEF shutting down.
 pub(crate) fn forget_panel_contexts() {
     PANEL_CONTEXTS.with(|contexts| contexts.borrow_mut().clear());
+    EPHEMERAL_CONTEXTS.with(|contexts| contexts.borrow_mut().clear());
 }
 
 fn profile_error(why: impl std::fmt::Display) -> WebError {
@@ -181,14 +212,16 @@ fn profile_error(why: impl std::fmt::Display) -> WebError {
 pub(crate) fn open(profile: &BrowserProfile) -> Result<ProfileStatus, WebError> {
     match profile {
         BrowserProfile::Shared => Ok(ProfileStatus::Ready),
-        BrowserProfile::Panel(id) => {
-            let ready = panel_context(id)?.1;
-            Ok(if ready {
-                ProfileStatus::Ready
-            } else {
-                ProfileStatus::Opening
-            })
-        }
+        BrowserProfile::Panel(id) => Ok(status(panel_context(id)?.1)),
+        BrowserProfile::Ephemeral(id) => Ok(status(ephemeral_context(*id)?.1)),
+    }
+}
+
+fn status(ready: bool) -> ProfileStatus {
+    if ready {
+        ProfileStatus::Ready
+    } else {
+        ProfileStatus::Opening
     }
 }
 
@@ -197,13 +230,65 @@ pub(crate) fn request_context(profile: &BrowserProfile) -> Result<RequestContext
     match profile {
         BrowserProfile::Shared => request_context_get_global_context()
             .ok_or_else(|| WebError::Runtime("CEF has no global request context".into())),
-        BrowserProfile::Panel(id) => match panel_context(id)? {
-            (context, true) => Ok(context),
-            (_, false) => Err(profile_error(
-                "Chromium is still opening it; wait until WebRuntime::open_profile says Ready",
-            )),
-        },
+        BrowserProfile::Panel(id) => ready_context(panel_context(id)?),
+        BrowserProfile::Ephemeral(id) => ready_context(ephemeral_context(*id)?),
     }
+}
+
+fn ready_context((context, ready): (RequestContext, bool)) -> Result<RequestContext, WebError> {
+    if ready {
+        Ok(context)
+    } else {
+        Err(profile_error(
+            "Chromium is still opening it; wait until WebRuntime::open_profile says Ready",
+        ))
+    }
+}
+
+/// The ephemeral profile's memory-only context, made on first use, and whether it has loaded.
+fn ephemeral_context(id: u64) -> Result<(RequestContext, bool), WebError> {
+    if currently_on(ThreadId::UI) != 1 {
+        return Err(profile_error(
+            "ephemeral profiles are made on the main thread only",
+        ));
+    }
+    if let Some(cached) = EPHEMERAL_CONTEXTS.with(|contexts| {
+        contexts
+            .borrow_mut()
+            .get_mut(&id)
+            .map(PanelContext::current)
+    }) {
+        return Ok(cached);
+    }
+    // No cache path: Chromium keeps the whole profile in memory, apart from every other one.
+    let settings = RequestContextSettings {
+        persist_session_cookies: 0,
+        ..Default::default()
+    };
+    let ready = Arc::new(AtomicBool::new(false));
+    let workers: WorkerPolicySlot = Arc::new(Mutex::new(None));
+    let mut handler = ReadyHandler::new(ready.clone(), workers.clone());
+    let context = request_context_create_context(Some(&settings), Some(&mut handler))
+        .ok_or_else(|| profile_error("Chromium could not create the ephemeral profile"))?;
+    let cache_path = CefString::from(&context.cache_path()).to_string();
+    if context.is_global() == 1 || !cache_path.is_empty() {
+        return Err(profile_error(format!(
+            "Chromium would not keep the ephemeral profile in memory (it chose {cache_path:?})"
+        )));
+    }
+    let loaded = ready.load(Ordering::Acquire);
+    EPHEMERAL_CONTEXTS.with(|contexts| {
+        contexts.borrow_mut().insert(
+            id,
+            PanelContext {
+                context: context.clone(),
+                ready,
+                workers,
+                prediction_off: false,
+            },
+        );
+    });
+    Ok((context, loaded))
 }
 
 /// The panel's context, made on first use, and whether its profile has loaded.
@@ -216,17 +301,12 @@ fn panel_context(panel_id: &str) -> Result<(RequestContext, bool), WebError> {
             "panel profiles are made on the main thread only",
         ));
     }
-    let cached = PANEL_CONTEXTS.with(|contexts| {
-        let mut contexts = contexts.borrow_mut();
-        let panel = contexts.get_mut(panel_id)?;
-        let ready = panel.ready.load(Ordering::Acquire);
-        if ready && !panel.prediction_off {
-            panel.prediction_off = true;
-            disable_network_prediction(&panel.context);
-        }
-        Some((panel.context.clone(), ready))
-    });
-    if let Some(cached) = cached {
+    if let Some(cached) = PANEL_CONTEXTS.with(|contexts| {
+        contexts
+            .borrow_mut()
+            .get_mut(panel_id)
+            .map(PanelContext::current)
+    }) {
         return Ok(cached);
     }
     let root = root().ok_or_else(|| profile_error("Chromium has not started"))?;

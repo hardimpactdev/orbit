@@ -300,13 +300,12 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     tools::set_installed(current_tool.id, Some(AGENT), Some(DIGEST), Utc::now())
         .await
         .unwrap();
-    let mut heartbeat = gateway
-        .presence
-        .online_heartbeat("already-current")
-        .unwrap();
+    let mut heartbeat = gateway.presence.online_agent("already-current").unwrap();
     heartbeat.runtime_version = Some(AGENT.into());
     heartbeat.sha256 = Some(DIGEST.into());
-    gateway.presence.test_put(heartbeat, Utc::now());
+    gateway
+        .presence
+        .test_put_agent("already-current", heartbeat, Utc::now());
 
     let Work::Gateway(release) = check(&gateway, ORIGINAL, Some(GATEWAY), Some(AGENT)).await else {
         panic!("Gateway release must be first");
@@ -378,12 +377,11 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     let id = agent_only.operation.id;
     agent_only.start(&gateway);
     finish(&gateway, id, db::Status::Succeeded).await;
-    let mut heartbeat = gateway
-        .presence
-        .online_heartbeat("already-current")
-        .unwrap();
+    let mut heartbeat = gateway.presence.online_agent("already-current").unwrap();
     heartbeat.runtime_version = Some(NEXT.into());
-    gateway.presence.test_put(heartbeat, Utc::now());
+    gateway
+        .presence
+        .test_put_agent("already-current", heartbeat, Utc::now());
     assert!(!records::active().await.unwrap());
 
     let Work::Gateway(release) = check(&gateway, GATEWAY, Some(NEXT), None).await else {
@@ -1450,10 +1448,10 @@ async fn register_baseline_mac(gateway: &AppState, name: &str) {
     )
     .await
     .unwrap();
-    let mut hb = gateway.presence.online_heartbeat(name).unwrap();
+    let mut hb = gateway.presence.online_agent(name).unwrap();
     hb.runtime_version = Some(TRUSTED_BASELINE_SIGNER_COMMIT.into());
     hb.sha256 = Some(TRUSTED_BASELINE_SIGNER_BINARY_SHA256.into());
-    gateway.presence.test_put(hb, now);
+    gateway.presence.test_put_agent(name, hb, now);
 }
 
 fn darwin_not_ready_err(reason: &'static str, retryable: bool) -> crate::api::ApiError {
@@ -1747,7 +1745,7 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
             sim.fixed_live = true;
         }
         let mut hb = presence_for_agent
-            .online_heartbeat(node_name)
+            .online_agent(node_name)
             .expect("mac online");
         hb.runtime_version = Some(target_version.clone());
         hb.sha256 = Some(binary_sha256.into());
@@ -1761,7 +1759,7 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
             busy_reason: None,
             at: Utc::now(),
         });
-        presence_for_agent.test_put(hb, Utc::now());
+        presence_for_agent.test_put_agent(node_name, hb, Utc::now());
 
         Ok(json!({
             "package": tools::AGENT_PACKAGE,
@@ -1985,10 +1983,12 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
     tools::set_installed(nick_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
         .await
         .unwrap();
-    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    let mut nick_hb = gateway.presence.online_agent(CANARY_MAC_HOST).unwrap();
     nick_hb.runtime_version = Some(AGENT.into());
     nick_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
-    gateway.presence.test_put(nick_hb, now);
+    gateway
+        .presence
+        .test_put_agent(CANARY_MAC_HOST, nick_hb, now);
     let mut nick_mig_op = operations::record(
         CANARY_MAC_HOST,
         operations::tools::UPDATE,
@@ -2142,10 +2142,12 @@ async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks
     tools::set_installed(nick_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
         .await
         .unwrap();
-    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    let mut nick_hb = gateway.presence.online_agent(CANARY_MAC_HOST).unwrap();
     nick_hb.runtime_version = Some(AGENT.into());
     nick_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
-    gateway.presence.test_put(nick_hb, now);
+    gateway
+        .presence
+        .test_put_agent(CANARY_MAC_HOST, nick_hb, now);
     let mut nick_mig_op = operations::record(
         CANARY_MAC_HOST,
         operations::tools::UPDATE,
@@ -2251,7 +2253,7 @@ async fn macos_migration_handles_restart_unified_retry_budget_manual_bypass_and_
     tools::set_installed(nick_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
         .await
         .unwrap();
-    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    let mut nick_hb = gateway.presence.online_agent(CANARY_MAC_HOST).unwrap();
     nick_hb.runtime_version = Some(AGENT.into());
     nick_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
     nick_hb.install = Some(orbit_proto::InstallRecord {
@@ -2264,7 +2266,9 @@ async fn macos_migration_handles_restart_unified_retry_budget_manual_bypass_and_
         busy_reason: None,
         at: now,
     });
-    gateway.presence.test_put(nick_hb.clone(), now);
+    gateway
+        .presence
+        .test_put_agent(CANARY_MAC_HOST, nick_hb.clone(), now);
 
     // 1. Manual bypass guard: even if Pass 1 succeeded for an Ineligible pre-migration commit,
     //    automation MUST defer without dispatching Pass 2 or marking nick migrated.
@@ -2516,10 +2520,10 @@ async fn macos_migration_handles_restart_unified_retry_budget_manual_bypass_and_
     tools::set_installed(mini_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
         .await
         .unwrap();
-    let mut mini_hb = gateway.presence.online_heartbeat(SIGNING_HOST).unwrap();
+    let mut mini_hb = gateway.presence.online_agent(SIGNING_HOST).unwrap();
     mini_hb.runtime_version = Some(AGENT.into());
     mini_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
-    gateway.presence.test_put(mini_hb, now);
+    gateway.presence.test_put_agent(SIGNING_HOST, mini_hb, now);
 
     for code in ["tool.agent_swap_unconfirmed", "operation.interrupted"] {
         let mut mp2_fail = operations::record(
@@ -2645,7 +2649,7 @@ fn scripted(gateway: &AppState, scripts: &Scripts) -> AppState {
                 .and_then(std::collections::VecDeque::pop_front)
                 .unwrap_or(Swap::Install);
             let install_id = Uuid::new_v4();
-            let mut hb = presence.online_heartbeat(node_name).expect("node online");
+            let mut hb = presence.online_agent(node_name).expect("node online");
             let (outcome, code, reason) = match step {
                 Swap::Install => {
                     hb.runtime_version = Some(version.clone());
@@ -2663,7 +2667,7 @@ fn scripted(gateway: &AppState, scripts: &Scripts) -> AppState {
                 }))
                 .unwrap(),
             );
-            presence.test_put(hb, Utc::now());
+            presence.test_put_agent(node_name, hb, Utc::now());
             results.push(json!({
                 "id": tool["id"], "status": "swapping", "outcome": "applied",
                 "install_id": install_id, "installed_version": "old",
@@ -2762,10 +2766,10 @@ async fn runs_agent(gateway: &AppState, name: &str, sha: &str) {
     tools::set_installed(core.id, Some(sha), Some(DIGEST), Utc::now())
         .await
         .unwrap();
-    let mut heartbeat = gateway.presence.online_heartbeat(name).unwrap();
+    let mut heartbeat = gateway.presence.online_agent(name).unwrap();
     heartbeat.runtime_version = Some(sha.into());
     heartbeat.sha256 = Some(DIGEST.into());
-    gateway.presence.test_put(heartbeat, Utc::now());
+    gateway.presence.test_put_agent(name, heartbeat, Utc::now());
 }
 
 /// An owned apt Tool named `held` on `node`, which the scripted agent fails.
@@ -3611,10 +3615,10 @@ async fn a_held_node_never_retries_without_its_busy_canary(app: Application) {
     fleet_of_three(&gateway).await;
     defer_first(&gateway).await;
 
-    let heartbeat = gateway.presence.online_heartbeat("prod1").unwrap();
+    let heartbeat = gateway.presence.online_agent("prod1").unwrap();
     gateway
         .presence
-        .test_put(heartbeat, Utc::now() - TimeDelta::days(1));
+        .test_put_agent("prod1", heartbeat, Utc::now() - TimeDelta::days(1));
     assert!(!gateway.presence.is_online("prod1"));
     make_due().await;
     let work = agent_tick(&gateway, AGENT).await;
@@ -3978,9 +3982,11 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
     assert!(app_bundle_pin().is_app_bundle());
 
     let set_nick_running = |running_sha: &str| {
-        let mut hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+        let mut hb = gateway.presence.online_agent(CANARY_MAC_HOST).unwrap();
         hb.runtime_version = Some(running_sha.to_owned());
-        gateway.presence.test_put(hb, Utc::now());
+        gateway
+            .presence
+            .test_put_agent(CANARY_MAC_HOST, hb, Utc::now());
     };
 
     // 1. Pre-A1 Mac (`PRE_A1_COMMIT` -> Ineligible): blocked cleanly, 0 tool.update dispatched, not paused!
@@ -4117,10 +4123,12 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
     )
     .await
     .unwrap();
-    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    let mut nick_hb = gateway.presence.online_agent(CANARY_MAC_HOST).unwrap();
     nick_hb.runtime_version = Some(AGENT.into());
     nick_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
-    gateway.presence.test_put(nick_hb, Utc::now());
+    gateway
+        .presence
+        .test_put_agent(CANARY_MAC_HOST, nick_hb, Utc::now());
 
     register_baseline_mac(&gateway, SIGNING_HOST).await;
     let mut mini_mig_op = operations::record(
@@ -4141,9 +4149,11 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
     )
     .await
     .unwrap();
-    let mut mini_hb = gateway.presence.online_heartbeat(SIGNING_HOST).unwrap();
+    let mut mini_hb = gateway.presence.online_agent(SIGNING_HOST).unwrap();
     mini_hb.runtime_version = Some(POST_A1_DESCENDANT.into());
-    gateway.presence.test_put(mini_hb, Utc::now());
+    gateway
+        .presence
+        .test_put_agent(SIGNING_HOST, mini_hb, Utc::now());
 
     let w = tick_with_signing_gates(
         &gateway,
@@ -4208,9 +4218,11 @@ async fn fleet_macos_update_queues_in_fifo_behind_shared_reader_and_defers_pin_u
     )
     .await
     .unwrap();
-    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    let mut nick_hb = gateway.presence.online_agent(CANARY_MAC_HOST).unwrap();
     nick_hb.runtime_version = Some(DARWIN_APP_BUNDLE_CAPABLE_COMMIT.into());
-    gateway.presence.test_put(nick_hb, Utc::now());
+    gateway
+        .presence
+        .test_put_agent(CANARY_MAC_HOST, nick_hb, Utc::now());
 
     // Start an active Shared `instance.create` reader on `nick`.
     let shared_op = operations::record(

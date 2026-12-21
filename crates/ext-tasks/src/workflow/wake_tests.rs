@@ -137,6 +137,8 @@ pub(crate) struct Fake {
     pub(crate) annotation_purge_refusal: Mutex<Option<Refusal>>,
     pub(crate) annotation_drain_refusal: Mutex<Option<Refusal>>,
     pub(crate) instance_override: Mutex<Option<InstanceOverride>>,
+    /// How `Host::instance` refuses the next lookups, while set.
+    pub(crate) instance_refusal: Mutex<Option<Refusal>>,
     /// The Route core answers for a domain, while set: an interactive Linux task's private preview.
     pub(super) preview_route: Mutex<Option<RouteFacts>>,
     /// Projects `project_by_id` finds no longer, and each Conn environment's access; one not set is missing.
@@ -614,6 +616,9 @@ impl Host for Fake {
     }
 
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+        if let Some(refusal) = self.instance_refusal.lock().unwrap().clone() {
+            return Box::pin(async move { Err(refusal) });
+        }
         let power = self.power();
         let busy = *self.sleeping.lock().unwrap();
         let mut facts = InstanceFacts {
@@ -3051,7 +3056,9 @@ async fn reconcile_watchdog_flags_stalls_without_killing_active_or_waiting_turns
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_flags_zero_progress_turn_and_parks(_app: Application) {
-    // Zero-progress stall (`turns=0, turns_without_usage=1, output_tokens=0` past 25m).
+    // Zero-progress stall (`turns=0, turns_without_usage=1, output_tokens=0` past 25m):
+    // first stall records one automatic `stalled_turn` retry and stays awake; second stall
+    // after that retry exhausts the budget and parks for human attention.
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
@@ -3067,7 +3074,42 @@ async fn reconcile_watchdog_flags_zero_progress_turn_and_parks(_app: Application
     });
     fake.calls.lock().unwrap().clear();
 
-    reconcile_active_turns(&host, Utc::now() + TimeDelta::minutes(30))
+    // 1. First stall: flagged `TurnFailed`, one retry recorded, instance stays awake (not parked).
+    let first_stall = Utc::now() + TimeDelta::minutes(30);
+    reconcile_active_turns(&host, first_stall).await.unwrap();
+    crate::park::settled().await;
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("made no observable progress")
+    );
+    let waiting = crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+        .await
+        .unwrap()
+        .expect("first stall must record one stalled_turn retry");
+    assert_eq!(waiting.attempts, 0);
+    assert_eq!(fake.power(), "awake");
+    assert!(!fake.calls().contains(&"instance_sleep_frozen"));
+
+    // 2. Retry tick resends the turn and clears the attention flag.
+    crate::retries::tick_at(&host, first_stall + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    let spent = crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+        .await
+        .unwrap()
+        .expect("spent retry row stays while retried turn runs");
+    assert_eq!(spent.attempts, 1);
+
+    // 3. Second stall on the retried turn: budget spent -> parks for human attention.
+    reconcile_active_turns(&host, first_stall + TimeDelta::minutes(35))
         .await
         .unwrap();
     crate::park::settled().await;
@@ -3086,7 +3128,13 @@ async fn reconcile_watchdog_flags_zero_progress_turn_and_parks(_app: Application
             .message
             .as_deref()
             .unwrap_or("")
-            .contains("made no observable progress")
+            .contains(crate::retries::EXHAUSTED)
+    );
+    assert!(
+        crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+            .await
+            .unwrap()
+            .is_none()
     );
     assert_eq!(fake.power(), "asleep");
 }
@@ -3565,10 +3613,15 @@ async fn reconcile_watchdog_counts_the_settle_window_from_continuation_progress(
     );
 }
 
-/// #322: the run ended into a 16-minute background wait. Metrics stay flat, but Conn reports the
-/// thread's delegated work unsettled (or a live run), so the missing settle is expected. The
-/// inactivity bound still ends a wait that never finishes.
-async fn assert_settle_waits_while_conn_holds_work(live: orbit_proto::conn::ThreadActivity) {
+/// #322 / #767: the run ended into a background wait. Metrics stay flat, and Conn reports either
+/// unsettled background work (`UNSETTLED_WORK_STALL` = check timeout + settle margin) or a live
+/// continuation run (`INACTIVITY_STALL` = 45 m). Each waits through `wait_minutes` and stalls at
+/// `stall_at`.
+async fn assert_settle_waits_while_conn_holds_work(
+    live: orbit_proto::conn::ThreadActivity,
+    wait_minutes: &[i64],
+    stall_at: i64,
+) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
@@ -3582,7 +3635,7 @@ async fn assert_settle_waits_while_conn_holds_work(live: orbit_proto::conn::Thre
     assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
     mark_turn_ended(group.id, base).await;
 
-    for minutes in [10, 16, 20, 40] {
+    for &minutes in wait_minutes {
         assert!(
             !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(minutes))
                 .await
@@ -3593,7 +3646,7 @@ async fn assert_settle_waits_while_conn_holds_work(live: orbit_proto::conn::Thre
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
     assert!(
-        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(46))
+        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(stall_at))
             .await
             .unwrap()
     );
@@ -3612,30 +3665,30 @@ async fn assert_settle_waits_while_conn_holds_work(live: orbit_proto::conn::Thre
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_waits_for_a_settle_while_conn_holds_delegated_work(_app: Application) {
-    assert_settle_waits_while_conn_holds_work(activity(
-        1,
-        30,
-        "2026-12-17T22:47:19.000Z",
-        None,
-        Some(false),
-    ))
+    // Ended run + no live run + unsettled background work (e.g. Project task check):
+    // no stall at 46 m (or 74 m), stalls past `UNSETTLED_WORK_STALL` (check timeout 60 m + 15 m).
+    let check_bound = UNSETTLED_WORK_STALL.num_minutes();
+    assert_settle_waits_while_conn_holds_work(
+        activity(1, 30, "2026-12-17T22:47:19.000Z", None, Some(false)),
+        &[10, 16, 20, 40, 46, check_bound - 1],
+        check_bound + 1,
+    )
     .await;
 }
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_waits_for_a_settle_while_conn_reports_a_live_run(_app: Application) {
-    assert_settle_waits_while_conn_holds_work(activity(
-        2,
-        31,
-        "2026-12-17T22:47:19.000Z",
-        Some("run:2"),
-        None,
-    ))
+    // Live run with no items still stalls at 46 m (`INACTIVITY_STALL` = 45 m).
+    assert_settle_waits_while_conn_holds_work(
+        activity(2, 31, "2026-12-17T22:47:19.000Z", Some("run:2"), None),
+        &[10, 16, 20, 40],
+        46,
+    )
     .await;
 }
 
-/// A failed wait or activity read keeps Conn's last answer: work Conn said was pending stays
-/// pending, so the settle is still expected, until the inactivity bound.
+/// A failed wait or activity read keeps Conn's last answer: unsettled background work Conn
+/// reported stays unsettled until `UNSETTLED_WORK_STALL`.
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Application) {
     let group = task_with_instance().await;
@@ -3656,13 +3709,15 @@ async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Applic
     );
     assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
     mark_turn_ended(group.id, base).await;
+    let check_bound = UNSETTLED_WORK_STALL.num_minutes();
     for (minutes, live) in [
         (5, Some(activity(1, 30, stamp, None, Some(false)))),
         (10, Some(activity(1, 30, stamp, None, Some(false)))),
         // The wait fails; then the whole activity read fails.
         (16, Some(activity(1, 30, stamp, None, None))),
         (20, None),
-        (40, Some(activity(1, 30, stamp, None, None))),
+        (46, Some(activity(1, 30, stamp, None, None))),
+        (check_bound - 1, None),
     ] {
         turn_status(&fake, usage(), live);
         assert!(
@@ -3673,7 +3728,7 @@ async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Applic
         );
     }
     assert!(
-        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(46))
+        reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(check_bound + 1))
             .await
             .unwrap()
     );
@@ -3687,6 +3742,203 @@ async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Applic
             .unwrap_or("")
             .contains("stalled with no further progress")
     );
+}
+
+/// First watchdog stall records one `stalled_turn` retry, skips parking, wakes a sleeping
+/// instance when resending through `prepare_start`, and parks for human attention only if that
+/// single retry also stalls.
+#[laravel::test(app = app)]
+async fn stalled_turn_retries_once_waking_asleep_instance_then_parks_on_second_stall(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, group.id, None).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    let base = Utc::now();
+
+    // Seed progress on a live run, then stall at +46 m (`INACTIVITY_STALL`).
+    turn_status(
+        &fake,
+        sample_usage(&thread, 1, 0, 900),
+        Some(activity(
+            1,
+            10,
+            "2026-12-21T00:10:00.000Z",
+            Some("run:1"),
+            None,
+        )),
+    );
+    assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
+    fake.calls.lock().unwrap().clear();
+
+    let stall1 = base + TimeDelta::minutes(46);
+    reconcile_active_turns(&host, stall1).await.unwrap();
+    crate::park::settled().await;
+    // First stall: flagged `TurnFailed`, 1-attempt retry recorded, and NOT parked.
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+    let waiting = crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+        .await
+        .unwrap()
+        .expect("first stall must record a stalled_turn retry");
+    assert_eq!(waiting.attempts, 0);
+    assert!(!crate::park::consider(&host, group.id).await.unwrap());
+    assert_eq!(fake.power(), "awake");
+    assert!(!fake.calls().contains(&"instance_sleep_frozen"));
+
+    // Simulate an asleep task instance when the retry fires: the resend path must wake it first.
+    *fake.power.lock().unwrap() = "asleep";
+    fake.calls.lock().unwrap().clear();
+    crate::retries::tick_at(&host, stall1 + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    let sent = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(sent.contains("Retry the previous failed turn"), "{sent}");
+
+    // Another tick while the retried turn is in flight keeps the spent row without exhausting it.
+    crate::retries::tick_at(&host, stall1 + TimeDelta::minutes(4))
+        .await
+        .unwrap();
+    let claimed = crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+        .await
+        .unwrap()
+        .expect("spent retry row must remain while retried turn runs");
+    assert_eq!(claimed.attempts, 1);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+    // Second stall on that retried turn (zero-progress past 25 m): budget spent -> parks for attention.
+    fake.calls.lock().unwrap().clear();
+    reconcile_active_turns(&host, stall1 + TimeDelta::minutes(35))
+        .await
+        .unwrap();
+    crate::park::settled().await;
+    for _ in 0..400 {
+        if fake.power() == "asleep" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(crate::retries::EXHAUSTED)
+    );
+    assert!(
+        crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+}
+
+/// If a claimed `stalled_turn` resend fails before the turn is sent, the next tick takes the
+/// `exhausted()` path, keeps the `TurnFailed` attention flag (with the exhausted note), and
+/// schedules freeze-parking so the Linux instance does not stay awake indefinitely.
+#[laravel::test(app = app)]
+async fn stalled_turn_failed_resend_after_claim_exhausts_and_parks_on_next_tick(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, group.id, None).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    let base = Utc::now();
+
+    turn_status(
+        &fake,
+        sample_usage(&thread, 1, 0, 900),
+        Some(activity(
+            1,
+            10,
+            "2026-12-21T00:10:00.000Z",
+            Some("run:1"),
+            None,
+        )),
+    );
+    assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
+    fake.calls.lock().unwrap().clear();
+
+    // First stall records the 1-attempt `stalled_turn` retry and leaves the instance awake.
+    let stall1 = base + TimeDelta::minutes(46);
+    reconcile_active_turns(&host, stall1).await.unwrap();
+    crate::park::settled().await;
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+    assert_eq!(fake.power(), "awake");
+
+    // Simulate a transient `host.instance()` failure after `claim` during the retry tick.
+    *fake.instance_refusal.lock().unwrap() = Some(Refusal::new(
+        503,
+        "instance.unavailable",
+        "Transient instance lookup error.",
+    ));
+    crate::retries::tick_at(&host, stall1 + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    *fake.instance_refusal.lock().unwrap() = None;
+
+    let claimed = crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+        .await
+        .unwrap()
+        .expect("failed resend after claim must leave the spent row for the next tick");
+    assert_eq!(claimed.attempts, 1);
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(fake.power(), "awake");
+
+    // The next tick sees the budget is spent, exhausts the row, keeps `TurnFailed`, and parks.
+    crate::retries::tick_at(&host, stall1 + TimeDelta::minutes(4))
+        .await
+        .unwrap();
+    crate::park::settled().await;
+    for _ in 0..400 {
+        if fake.power() == "asleep" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(crate::retries::EXHAUSTED)
+    );
+    assert!(
+        crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
 }
 
 /// A line diff read that fails while usage reads keeps the last diff: flapping between a

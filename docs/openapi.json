@@ -20984,6 +20984,67 @@
         "x-orbit-http-only": false
       }
     },
+    "/api/v1/instances/{instance}/remote-control/token": {
+      "post": {
+        "operationId": "remote-control-token",
+        "summary": "Issue a Remote Control connect token",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Issues a connect token for a macOS `VMPal` Instance's Remote Control (`200 OK` with `Cache-Control: no-store`). A grant to the Instance's node, or Gateway authority, means full control: watch, input and clipboard. The token is `base64url(claims JSON).base64url(ed25519 signature)`, signed with the Hub's Remote Control key. Its claims are `v` (1), `instance_id`, the calling `node` and its `wireguard_ip`, `scope` (`control`), `iat`, `exp` (60 seconds after `iat`) and a random 128-bit `jti`. The guest verifies it offline and accepts each `jti` once. `409 node.unsupported_platform` when the Instance is not a macOS `VMPal` Instance, `409 instance.lifecycle_conflict` when it is not active and awake. No Operation, node contact or record.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The connect token and its expiry (`Cache-Control: no-store`).",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always `no-store`: the answer carries a connect token.",
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RemoteControlToken"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is not a macOS `VMPal` Instance (`node.unsupported_platform`), or is not active and awake (`instance.lifecycle_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "x-orbit-http-only": true
+      }
+    },
     "/api/v1/instances/{instance}/replicas": {
       "get": {
         "operationId": "instance-replica-list",
@@ -34483,6 +34544,24 @@
           }
         },
         "description": "The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else."
+      },
+      "RemoteControlToken": {
+        "type": "object",
+        "required": [
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use."
+          },
+          "expires_at": {
+            "type": "integer",
+            "description": "When the token expires, Unix seconds: 60 seconds after it was issued."
+          }
+        },
+        "description": "A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are `orbit_proto::remote_control`'s."
       },
       "ProjectDestination": {
         "type": "object",

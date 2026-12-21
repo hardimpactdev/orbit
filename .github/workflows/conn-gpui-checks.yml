@@ -616,7 +616,7 @@ jobs:
               fi
             fi
           fi
-          cargo run --locked -p conn-web --example ensure_cef
+          cargo run --locked -p conn-web --features cef --example ensure_cef
           if [[ "$RUNNER_ENV" != "github-hosted" && -n "$cef_version" && "$cef_sha" =~ ^[0-9a-f]{64}$ ]]; then
             src_dir="$CONN_GPUI_CEF_DIR/$cef_version"
             fw_rel="Conn Web.bundle/Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework"
@@ -646,7 +646,7 @@ jobs:
         working-directory: conn/apps/gpui
         env:
           CONN_GPUI_CEF_DIR: ${{ runner.environment == 'github-hosted' && format('{0}/conn-gpui-cef', runner.temp) || env.CONN_GPUI_CEF_DIR }}
-        run: cargo test --locked -p conn-web --test early_malloc_zone --test sqlite_across_cef
+        run: cargo test --locked -p conn-web --features cef --test early_malloc_zone --test sqlite_across_cef
 
       - name: Disk after the build
         if: always()

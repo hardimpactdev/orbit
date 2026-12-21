@@ -7,7 +7,8 @@
 //! derives the route's OpenAPI 3.1 operation from the same value.
 //!
 //! Only the routes migrated so far are here ([`conn_environment_session`], [`operation_show`],
-//! [`instance_wake`], [`conn_me`], [`instance_resolve`], [`project_destination_resolve`]);
+//! [`instance_wake`], [`conn_me`], [`instance_resolve`], [`project_destination_resolve`],
+//! [`remote_control_token`]);
 //! every other route is still written by hand in `docs/openapi.json`. The body schemas these
 //! routes name are derived from the wire types ([`schema`], with the `schema` feature) and
 //! published as that document's components, which the remaining routes share. Shared parameters
@@ -25,6 +26,7 @@ mod kernel;
 mod network;
 pub mod operation_show;
 pub mod project_destination_resolve;
+pub mod remote_control_token;
 #[cfg(feature = "schema")]
 pub mod schema;
 pub mod task;
@@ -43,7 +45,8 @@ pub use time::{
 };
 pub use wire::{
     BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, InstanceResolution,
-    OperationRecord, OperationStatus, ProgressPhase, ProjectDestination, Reply, TokenType,
+    OperationRecord, OperationStatus, ProgressPhase, ProjectDestination, RemoteControlToken, Reply,
+    TokenType,
 };
 
 /// The prefix the Gateway mounts every API route under.
@@ -57,6 +60,7 @@ pub const OPERATIONS: &[&Operation] = &[
     &conn_me::OPERATION,
     &instance_resolve::OPERATION,
     &project_destination_resolve::OPERATION,
+    &remote_control_token::OPERATION,
 ];
 
 /// An HTTP method.

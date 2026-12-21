@@ -892,17 +892,30 @@ fn with_release_agent() -> Application {
 
 async fn put_heartbeat(state: &TestState, heartbeat: &Heartbeat) {
     let now = Utc::now();
-    assert!(
-        crate::presence::take_put(
-            state,
-            &heartbeat.node,
-            &serde_json::to_vec(heartbeat).unwrap(),
-            now,
-            now,
-        )
-        .await
-        .is_some()
-    );
+    let mut observed: NodeState = state
+        .node_states
+        .newest(&heartbeat.node)
+        .map(|(obs, _)| (*obs).clone())
+        .unwrap_or_else(|| {
+            serde_json::from_value(json!({
+                "node": heartbeat.node,
+                "observed_at": now,
+                "roles": {},
+                "tools": {},
+                "settings": "s",
+            }))
+            .unwrap()
+        });
+    observed.observed_at = now;
+    observed.agent = Some(orbit_proto::state::AgentState {
+        version: heartbeat.version.clone(),
+        started_at: heartbeat.started_at,
+        runtime_version: heartbeat.runtime_version.clone(),
+        sha256: heartbeat.sha256.clone(),
+        install: heartbeat.install.clone(),
+        seal_key: heartbeat.seal_key.clone(),
+    });
+    assert!(crate::presence::test_node_state_put(state, observed, now, true).await);
 }
 
 async fn release_node(state: &TestState, name: &str, version: &str) -> Heartbeat {

@@ -35,9 +35,8 @@ cef = { workspace = true, optional = true }
 cef-dll-sys = { workspace = true, optional = true }
 
 [features]
-# Temporary: Commander still embeds CEF until it cuts over to `conn-cef-host` (#755 sets
-# `default = []`).
-default = ["cef"]
+# Commander links no Chromium: it drives the persistent `conn-cef-host`, which enables `cef`.
+default = []
 # The embedded Chromium runtime: `WebRuntime`, `BrowserView`, the CEF download and unpacking,
 # the AppKit shims and the helper binary. Without it the crate keeps the host IPC (`ipc`), the
 # client proxy (`proxy`), the wire helpers and official-build verification.

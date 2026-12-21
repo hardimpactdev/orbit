@@ -196,15 +196,8 @@ mod chat;
 mod panels;
 
 fn main() {
-    // Must run before spawning any threads (and before CEF subprocess dispatch) so lazy
-    // `dlopen("Chromium Embedded Framework")` on a worker thread never temporarily unregisters
-    // `DefaultMallocZone` from `malloc_zones[]`.
-    let early_zone_status = conn_web::register_early_malloc_zone();
-
-    if let Some(code) = conn_web::maybe_run_subprocess() {
-        std::process::exit(code);
-    }
-
+    // Commander links no Chromium: web pages live in the persistent CEF host
+    // (`runtime_warmup`), so there is no malloc-zone setup or helper dispatch here.
     stderr_log::install();
     panic_log::install();
     // An update handover's new copy tells the outgoing app it started (`handover.rs`).
@@ -221,14 +214,6 @@ fn main() {
     // Capture the canonical `.app` install path and launch-time commit SHA once at startup,
     // before Orbit's silent `macos.app_install` swap can rename the running bundle on disk.
     let running_bundle = update_check::RunningBundle::detect_at_launch();
-    #[cfg(target_os = "macos")]
-    if !early_zone_status.is_verified_at_slot_zero() {
-        log::warn!(
-            "early CEF malloc-zone registration was not verified at malloc_zones[0] ({early_zone_status}); background CEF dlopen will be refused"
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = early_zone_status;
     if conn_client::perf::enabled()
         && let Some(started) = process_start_epoch_ms()
     {

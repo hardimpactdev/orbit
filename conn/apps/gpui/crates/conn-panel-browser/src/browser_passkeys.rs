@@ -14,7 +14,6 @@
 //! - A page that is not HTTPS is refused with `SecurityError`.
 //! - A tab runs one ceremony at a time.
 
-use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 
 use conn_desktop::vault::{
@@ -25,6 +24,7 @@ use conn_desktop::vault::{
 const SHIM: &str = include_str!("browser_passkeys.js");
 /// The string literal the shim ends with, quoted so the comment that names it stays as written.
 const TOKEN_PLACEHOLDER: &str = "\"__CONN_PASSKEY_TOKEN__\"";
+#[cfg(any(test, feature = "test-support"))]
 const TOKEN_BYTES: usize = 16;
 const ID_MAX_CHARS: usize = 64;
 
@@ -32,8 +32,11 @@ const ID_MAX_CHARS: usize = 64;
 /// starts, and the panel reads it.
 pub(super) type SharedToken = Arc<Mutex<Option<String>>>;
 
-/// A random token, or `None` when the system gives none (then no shim is injected).
+/// A random token, or `None` when the system gives none (then no shim is injected). The host
+/// mints a page's real tokens; this stands in for it where there is no host (tests).
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn new_token() -> Option<String> {
+    use std::io::Read as _;
     let mut bytes = [0u8; TOKEN_BYTES];
     std::fs::File::open("/dev/urandom")
         .ok()?
@@ -50,6 +53,24 @@ fn valid_token(token: &str) -> bool {
     !token.is_empty() && token.len() <= 64 && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
+/// The id of the host's passkey template.
+pub(super) const TEMPLATE_ID: &str = "conn-passkeys";
+
+/// The passkey shim as the host injects it: in every HTTPS main-frame document before its own
+/// scripts, with a fresh token of that document's own in place of the placeholder. The host hands
+/// the token to Commander alone (`DocumentToken`) and forgets it at the next commit; a document
+/// that is not HTTPS gets neither shim nor token.
+pub(super) fn script_template() -> conn_web_proto::ScriptTokenTemplate {
+    conn_web_proto::ScriptTokenTemplate {
+        id: TEMPLATE_ID.to_owned(),
+        source: SHIM.to_owned(),
+        placeholder: TOKEN_PLACEHOLDER.to_owned(),
+        world: conn_web_proto::ScriptWorld::Main,
+        origins: conn_web_proto::ScriptOrigins::AnyHttps,
+        all_frames: false,
+    }
+}
+
 /// The shim for the page that holds `token`. `None` for a token that could not sit inside a script
 /// string safely.
 pub(super) fn shim_script(token: &str) -> Option<String> {
@@ -58,6 +79,7 @@ pub(super) fn shim_script(token: &str) -> Option<String> {
 
 /// Runs when the main frame starts a new document, on a browser thread. An HTTPS page gets a new
 /// token and the shim. Any other page clears the token, so nothing it sends is answered.
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn document_script(url: &str, slot: &SharedToken) -> Option<String> {
     let token = https_origin(url).and_then(|_| new_token());
     let script = token.as_deref().and_then(shim_script);
@@ -329,6 +351,23 @@ mod tests {
         for bad in ["", "a\"b", "a b", "a');alert(1);('", &"a".repeat(65)] {
             assert_eq!(shim_script(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_host_template_runs_in_https_main_frames_only() {
+        let template = script_template();
+        assert_eq!(template.id, TEMPLATE_ID);
+        assert_eq!(template.origins, conn_web_proto::ScriptOrigins::AnyHttps);
+        assert!(!template.all_frames, "main frames only");
+        assert_eq!(template.world, conn_web_proto::ScriptWorld::Main);
+        assert_eq!(
+            template
+                .source
+                .matches(template.placeholder.as_str())
+                .count(),
+            1,
+            "the host replaces exactly one placeholder"
+        );
     }
 
     #[test]

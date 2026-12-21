@@ -48,6 +48,10 @@ pub enum ProfileSelector {
         /// The profile's name: 1 to 64 ASCII letters, digits, `-`, `_` or `.`.
         name: String,
     },
+    /// A profile of the page's own, kept in memory only: no other page shares its cookies,
+    /// storage or cache, nothing of it reaches disk, and it ends when the page closes. Each
+    /// `CreatePage` with it makes a new one.
+    Ephemeral,
 }
 
 /// A message from Commander (or another client) to the host.
