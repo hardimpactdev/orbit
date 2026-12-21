@@ -2102,7 +2102,10 @@ fn dispatch_inner<'a>(
                         .await?
                         .filter(|pending| pending.operation.is_none())
                     {
-                        if let Some(arc) = arc_host {
+                        // A check waiting out its setup failure backoff starts from its own timer.
+                        if let Some(arc) = arc_host
+                            && !awaits_setup_recovery(task, pending.handoff_id).await?
+                        {
                             check::start(arc, task, pending).await?;
                         }
                         return Ok(Ok(first_accepted));
@@ -2288,7 +2291,10 @@ async fn observe_with(
         .await?
         .filter(|pending| pending.operation.is_none())
     {
-        check::start(&host, task, pending).await?;
+        // A check waiting out its setup failure backoff starts from its own timer, not from a late observation.
+        if !awaits_setup_recovery(task, pending.handoff_id).await? {
+            check::start(&host, task, pending).await?;
+        }
     } else if matches!(&workflow.step, Step::Agent(ActiveAgent {
         turn: Turn::Pending { event_id: Some(id), .. },
         ..
@@ -3262,18 +3268,29 @@ pub(crate) async fn same_active_turn(task: i64, agent: i64, run: &str) -> HostRe
     }))
 }
 
-/// Whether task `task`'s correction delivery waits for a Project check that never started ([`Recovery::Check`]).
+/// Whether task `task`'s correction delivery, or a delivery waiting for its setup recovery, waits for a Project check
+/// that never started ([`Recovery::Check`]).
 pub(crate) async fn check_start_pending(task: i64) -> HostResult<bool> {
-    Ok(store::workflow(task).await?.is_some_and(|workflow| {
-        workflow.correction.is_some()
-            && matches!(
-                workflow.step,
-                Step::Checking {
-                    operation: None,
-                    ..
-                }
-            )
-    }))
+    Ok(store::workflow(task)
+        .await?
+        .is_some_and(|workflow| check_waits_to_start(&workflow)))
+}
+
+/// Whether `workflow` waits in [`Step::Checking`] without an Operation for a check that starts by itself: a correction
+/// delivery's, or one a setup recovery of that delivery runs again.
+fn check_waits_to_start(workflow: &Workflow) -> bool {
+    let Step::Checking {
+        handoff,
+        operation: None,
+        ..
+    } = workflow.step
+    else {
+        return false;
+    };
+    workflow.correction.is_some()
+        || workflow
+            .setup_recoveries
+            .is_some_and(|recoveries| recoveries.handoff == handoff)
 }
 
 /// What [`reconcile`] does for one active workflow.
@@ -3333,9 +3350,10 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             AttentionReason::TurnFailed,
             "The interactive follow-up prompt was not acknowledged by Conn. Replay task:turn with the same request_id and prompt to reconcile it.",
         ),
+        // A setup recovery whose timer a restart cut off runs its pending check, without spending another recovery.
         Step::Checking {
             operation: None, ..
-        } if workflow.correction.is_some() && attention != Some(AttentionReason::CheckFailed) => {
+        } if check_waits_to_start(workflow) && attention != Some(AttentionReason::CheckFailed) => {
             return Ok(Recovery::Check);
         }
         Step::Checking { operation, .. } => (
@@ -4567,7 +4585,10 @@ fn recover_setup_failure(
                 tokio::time::sleep(delay).await;
             }
             let _lock = host.lock(SLUG, &task.to_string()).await?;
-            if !host.extension_enabled(SLUG).await? || !awaits_setup_recovery(task, handoff).await?
+            // Only this recovery's own attempt: a check restarted meanwhile that failed to set up again has its own
+            // timer, and a task cancelled, restarted or moved on is left alone.
+            if !host.extension_enabled(SLUG).await?
+                || setup_recovery_attempt(task, handoff).await? != Some(attempt)
             {
                 return Ok(());
             }

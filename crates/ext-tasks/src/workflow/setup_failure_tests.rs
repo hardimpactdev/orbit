@@ -312,3 +312,21 @@ async fn setup_recovery_attempt_ends_when_the_check_moves_on(_app: Application) 
     );
     assert!(!awaits_setup_recovery(group.id, handoff).await.unwrap());
 }
+
+#[laravel::test(app = app)]
+async fn setup_recovery_attempt_names_the_exact_recovery_a_timer_was_set_for(_app: Application) {
+    let group = group_task().await.id;
+    deliver(group, "deliver-1", &sha(1)).await;
+    let handoff = pending_check(group).await.unwrap().unwrap().handoff_id;
+    settle(group, setup_failure()).await.expect("a failure");
+    assert_eq!(
+        setup_recovery_attempt(group, handoff).await.unwrap(),
+        Some(1)
+    );
+
+    // A restarted check fails to set up again: the timer set for recovery 1 must not run recovery 2 early.
+    settle(group, setup_failure()).await.expect("a failure");
+    let attempt = setup_recovery_attempt(group, handoff).await.unwrap();
+    assert_eq!(attempt, Some(2));
+    assert_ne!(attempt, Some(1), "recovery 1's timer finds nothing to run");
+}

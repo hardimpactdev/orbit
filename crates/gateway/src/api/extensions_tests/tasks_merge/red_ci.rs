@@ -1208,3 +1208,44 @@ async fn a_real_failure_on_the_rerun_after_ci_infrastructure_starts_the_round_an
     })
     .await;
 }
+
+/// A rerun after CI infrastructure that settles with a real failure the task does not act on, here an interactive task
+/// still being edited, replaces the wait with admission's own refusal instead of keeping `ci_infra_failure`.
+#[tokio::test]
+async fn a_real_failure_the_task_ignores_after_ci_infrastructure_ends_the_wait() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+        github.lock().unwrap().actions = cancelled_contract_check();
+        tick().await;
+        crate::extensions::settle_background().await;
+        for &task in &tasks {
+            assert_eq!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
+            db::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1")
+                .unwrap()
+                .bind(task)
+                .statement()
+                .await
+                .unwrap();
+        }
+
+        github.lock().unwrap().actions = vec![
+            failure("Gateway API contract and decode-check"),
+            failure("Required checks"),
+        ];
+        tick().await;
+        crate::extensions::settle_background().await;
+        for &task in &tasks {
+            assert!(subtasks(&s, task).await.is_empty(), "task {task}");
+            assert_eq!(
+                admission_refusal(&s, task).await,
+                "tasks.pr_merge.ci_not_green"
+            );
+        }
+        assert!(operations("tasks.feedback_dispatch").await.is_empty());
+        assert!(github.lock().unwrap().enqueues.is_empty());
+    })
+    .await;
+}

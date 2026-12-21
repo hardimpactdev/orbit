@@ -578,16 +578,21 @@ async fn reconcile_task(
             Ok(Red::Not) => {}
             Err(error) => tracing::warn!(task, code = error.code, "Red CI round did not start"),
         }
-        // A task waiting for shared repairs, or for CI infrastructure to run its checks again, keeps that refusal
-        // through a read that settles nothing, such as a rerun still in progress.
-        if !acted
-            && (red.is_err() || !ci.green() || recorded.evicted_for_ci(&head))
-            && matches!(
-                reviews.admission_refusal(task).await?.as_deref(),
-                Some(super::repairs::MAIN_RED | super::red_ci::CI_INFRA_FAILURE)
-            )
-        {
-            return Ok(false);
+        // A task waiting for shared repairs keeps that refusal through a read that settles nothing. One waiting for CI
+        // infrastructure to run its checks again keeps it only while they still run or the read failed: settled red CI
+        // the task does not act on, ignored or past its rounds, is refused as admission says.
+        if !acted {
+            let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && !ci.green();
+            let keeps = match reviews.admission_refusal(task).await?.as_deref() {
+                Some(super::repairs::MAIN_RED) => {
+                    red.is_err() || !ci.green() || recorded.evicted_for_ci(&head)
+                }
+                Some(super::red_ci::CI_INFRA_FAILURE) => unsettled,
+                _ => false,
+            };
+            if keeps {
+                return Ok(false);
+            }
         }
     }
 
