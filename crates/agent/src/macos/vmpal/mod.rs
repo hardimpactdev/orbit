@@ -56,6 +56,7 @@ use guest::{HostSource, VmGuest};
 use lifecycle::Services;
 pub(crate) use lifecycle::{Host, ModelFiles};
 use ports::{MIN_PORT, Ports, Reservation};
+use route::Key;
 pub(crate) use route::Routes;
 pub(crate) use system::SystemHost;
 #[cfg(target_os = "macos")]
@@ -105,7 +106,9 @@ fn done(elapsed: Duration) -> Value {
 /// endpoint refuses the order before anything else runs. It refuses every connection until the create has shown that
 /// VMPal's forward reaches this clone's own Conn Server; only then does it forward, and the create answers only once
 /// the server answers through it. The clone's forward port, the endpoint and the server's environment id are then reserved, so the relay
-/// can reach the server and a restart can publish it again. A failed create leaves no VM, no route and no reservation.
+/// can reach the server and a restart can publish it again. An order with `remote_control.port` holds a second endpoint
+/// on the same address at that port the same way, forwarding to the guest's Remote Control, and it is reserved with the
+/// first. A failed create leaves no VM, no route and no reservation.
 pub(crate) fn create(
     run_as: Option<u32>,
     state_dir: &Path,
@@ -262,8 +265,16 @@ fn reserving(
         }
     };
     let hold = Instant::now();
-    let at = match endpoint(params).and_then(|at| hold_route(routes, instance, at).map(|()| at)) {
-        Ok(at) => at,
+    let held = endpoint(params).and_then(|at| {
+        hold_route(routes, instance, at)?;
+        let remote_control = remote_control_endpoint(params, at)?;
+        if let Some(rc) = remote_control {
+            hold_route(routes, Key::remote_control(instance), rc)?;
+        }
+        Ok((at, remote_control))
+    });
+    let (at, remote_control) = match held {
+        Ok(held) => held,
         Err(error) => return Err(abandon(error)),
     };
     let held = hold.elapsed();
@@ -278,6 +289,12 @@ fn reserving(
         .activate(instance)
         .and_then(|()| route::same_environment(at, &environment))
         .map_err(|e| format!("the advertised Conn endpoint {at} is not usable: {e}"))
+        .and_then(|()| match remote_control {
+            Some(rc) => routes
+                .activate(Key::remote_control(instance))
+                .map_err(|e| format!("the Remote Control endpoint {rc} is not usable: {e}")),
+            None => Ok(()),
+        })
         .and_then(|()| {
             created["phases"]["route"] = done(held + route.elapsed());
             let reserve = Instant::now();
@@ -285,6 +302,7 @@ fn reserving(
                 port: at.port(),
                 listen: *at.ip(),
                 environment,
+                remote_control: remote_control.map(|rc| rc.port()),
             };
             ports
                 .reserve(instance, &reservation)
@@ -332,9 +350,32 @@ fn endpoint(params: &Value) -> Result<SocketAddrV4, ActionError> {
     Ok(SocketAddrV4::new(listen, port))
 }
 
-/// Holds the Instance's endpoint. An unsafe address is the order's fault; anything else is the host's.
-fn hold_route(routes: &Routes, instance: u64, at: SocketAddrV4) -> Result<(), ActionError> {
-    routes.hold(instance, at).map_err(|error| {
+/// The private endpoint of the guest's Remote Control the order names: `conn.listen` at `remote_control.port`, or
+/// none when the order reserves no Remote Control.
+fn remote_control_endpoint(
+    params: &Value,
+    conn: SocketAddrV4,
+) -> Result<Option<SocketAddrV4>, ActionError> {
+    let remote_control = &params["remote_control"];
+    if remote_control.is_null() {
+        return Ok(None);
+    }
+    let port = remote_control["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port >= MIN_PORT && *port != conn.port())
+        .ok_or_else(|| {
+            ActionError::coded(
+                "validation.failed",
+                format!("remote_control.port must be {MIN_PORT} or higher and not conn.port"),
+            )
+        })?;
+    Ok(Some(SocketAddrV4::new(*conn.ip(), port)))
+}
+
+/// Holds one of the Instance's endpoints. An unsafe address is the order's fault; anything else is the host's.
+fn hold_route(routes: &Routes, key: impl Into<Key>, at: SocketAddrV4) -> Result<(), ActionError> {
+    routes.hold(key, at).map_err(|error| {
         if error.starts_with("conn.listen_unsafe") {
             ActionError::coded("validation.failed", error)
         } else {
@@ -379,10 +420,13 @@ fn recovering(host: &dyn Host, ports: &Ports, routes: &Routes) -> Result<Vec<u64
     routes.revalidate();
     let clones = lifecycle::clone_instances(host)?;
     for instance in routes.instances() {
-        if !clones.contains(&instance)
-            || ports.reservation(instance).is_none()
-            || ports.tearing_down(instance)
-        {
+        // An Instance's routes open and close together: one left without the other is closed and recovered whole.
+        let complete = ports.reservation(instance).is_some_and(|reservation| {
+            routes.at(instance).is_some()
+                && reservation.remote_control.is_none()
+                    == routes.at(Key::remote_control(instance)).is_none()
+        });
+        if !clones.contains(&instance) || !complete || ports.tearing_down(instance) {
             routes.close(instance);
         }
     }
@@ -425,9 +469,15 @@ fn recovering(host: &dyn Host, ports: &Ports, routes: &Routes) -> Result<Vec<u64
             })
             .and_then(|()| {
                 routes.recover(instance, reservation.private(), &reservation.environment)
+            })
+            .and_then(|()| match reservation.remote_control() {
+                // The Conn route proved the forwards are this clone's: `Configure` pinned both at once.
+                Some(rc) => routes.open(Key::remote_control(instance), rc),
+                None => Ok(()),
             });
         if let Err(error) = recovered {
-            tracing::warn!(instance, %error, "the Conn private route waits");
+            routes.close(instance);
+            tracing::warn!(instance, %error, "the private routes wait");
             waiting.push(instance);
         }
     }
@@ -624,7 +674,8 @@ mod tests {
             Some(Reservation {
                 port,
                 listen,
-                environment: "env-1".into()
+                environment: "env-1".into(),
+                remote_control: None,
             })
         );
         // The relay's own path is unchanged: VMPal's loopback forward.
@@ -649,6 +700,193 @@ mod tests {
         assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
         mac.destroy(7).unwrap();
         assert!(refused(at));
+    }
+
+    /// An order that also reserves Remote Control at `rc`.
+    fn remote_control_order(instance: u64, listen: Ipv4Addr, port: u16, rc: u16) -> Value {
+        let mut params = order_for(instance, listen, port);
+        params["remote_control"] = json!({
+            "port": rc,
+            "hub_public_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+        });
+        params
+    }
+
+    #[test]
+    fn remote_control_create_opens_a_second_route_and_a_destroy_closes_both() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let (_guest, claim) = claimed_guest(listen, "env-1", &[HELD]);
+        // A stand-in for the guest's Remote Control behind VMPal's second loopback forward.
+        let (_remote, rc_claim) = claimed_guest(listen, "env-rc", &[HELD]);
+        let (at, rc_at) = (claim.at, rc_claim.at);
+        let mac = Mac::new(listen);
+        mac.probe.set(Some(rc_at));
+        let created = mac
+            .create(&remote_control_order(7, listen, at.port(), rc_at.port()))
+            .unwrap();
+        assert_eq!(
+            *mac.refused_during.borrow(),
+            [true],
+            "the Remote Control endpoint forwards nothing while the clone is unverified"
+        );
+        assert_eq!(created["remote_control"], json!({"port": rc_at.port()}));
+        let configure = mac
+            .host
+            .runs
+            .borrow()
+            .iter()
+            .find(|run| matches!(run, VmpalCommand::Configure { .. }))
+            .unwrap()
+            .args();
+        assert!(
+            configure
+                .windows(2)
+                .any(|w| w == ["--forward", &format!("{}:3780", rc_at.port())])
+        );
+        assert_eq!(
+            mac.ports.reservation(7),
+            Some(Reservation {
+                port: at.port(),
+                listen,
+                environment: "env-1".into(),
+                remote_control: Some(rc_at.port()),
+            })
+        );
+        assert_eq!(mac.routes.at(Key::remote_control(7)), Some(rc_at));
+        assert_eq!(mac.routes.instances(), [7]);
+        // Both endpoints forward to their own loopback forward.
+        assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
+        let mut rc_stream = open_stream(rc_at, HELD);
+        assert_eq!(echo(&mut rc_stream, b"screen"), b"screen");
+
+        mac.destroy(7).unwrap();
+        assert!(
+            ended(&mut rc_stream),
+            "teardown ends Remote Control connections"
+        );
+        assert!(refused(at));
+        assert!(
+            refused(rc_at),
+            "teardown removes the Remote Control listener"
+        );
+        assert_eq!(mac.ports.reservation(7), None);
+        assert!(mac.routes.instances().is_empty());
+    }
+
+    #[test]
+    fn remote_control_a_failed_create_rolls_back_both_routes() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let conn_claim = claim(SocketAddrV4::new(listen, 0)).unwrap();
+        let rc_claim = claim(SocketAddrV4::new(listen, 0)).unwrap();
+        let (at, rc_at) = (conn_claim.at, rc_claim.at);
+        let mac = Mac::new(listen);
+        mac.host
+            .answer("start", super::lifecycle::fake::exit_error("boom"));
+        let error = mac
+            .create(&remote_control_order(7, listen, at.port(), rc_at.port()))
+            .unwrap_err();
+        assert_eq!(error.phase(), Some("start"));
+        assert!(refused(at));
+        assert!(refused(rc_at), "the Remote Control endpoint is released");
+        assert!(mac.routes.instances().is_empty());
+        assert_eq!(mac.ports.reservation(7), None);
+        assert!(!mac.host.has_vm("orbit-task-7"));
+        drop(bind_released(rc_at).expect("the Remote Control endpoint is free"));
+    }
+
+    #[test]
+    fn remote_control_an_unusable_port_refuses_before_any_clone_and_releases_the_conn_endpoint() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let port = unbound_port(listen);
+        let mac = Mac::new(listen);
+        for rc in [json!(port), json!(80), json!("x")] {
+            let mut params = order(listen, port);
+            params["remote_control"] = json!({"port": rc, "hub_public_key": "x"});
+            let error = mac.create(&params).unwrap_err();
+            assert_eq!(error.code(), "validation.failed", "{rc}");
+        }
+        // Another process holds the Remote Control endpoint.
+        let holder = TcpListener::bind((listen, 0)).unwrap();
+        let taken = holder.local_addr().unwrap().port();
+        let error = mac
+            .create(&remote_control_order(7, listen, port, taken))
+            .unwrap_err();
+        assert!(
+            error.message().contains("conn.listen_conflict"),
+            "{error:?}"
+        );
+        assert!(!mac.cloned(), "no clone for a refused endpoint");
+        assert!(mac.routes.instances().is_empty());
+        drop(bind_released(SocketAddrV4::new(listen, port)).expect("the Conn endpoint is free"));
+    }
+
+    #[test]
+    fn remote_control_routes_recover_at_agent_start_and_an_old_clone_gets_only_conn() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let (_guest7, claim7) = claimed_guest(listen, "env-7", &[HELD]);
+        let (_remote7, rc_claim7) = claimed_guest(listen, "env-rc", &[HELD]);
+        let (_guest8, claim8) = claimed_guest(listen, "env-7", &[HELD]);
+        let (at7, rc7, at8) = (claim7.at, rc_claim7.at, claim8.at);
+        let state = tempfile::tempdir().unwrap();
+        let ports = Ports::new(state.path());
+        ports
+            .reserve(
+                7,
+                &Reservation {
+                    port: at7.port(),
+                    listen,
+                    environment: "env-7".into(),
+                    remote_control: Some(rc7.port()),
+                },
+            )
+            .unwrap();
+        // A clone created before Remote Control had its own port: its record has three lines.
+        std::fs::create_dir_all(state.path().join("conn-ports")).unwrap();
+        std::fs::write(
+            state.path().join("conn-ports").join("8"),
+            format!("{}\n{listen}\nenv-7\n", at8.port()),
+        )
+        .unwrap();
+        let host = FakeHost::with_template("mac-base");
+        *host.guest_environment.borrow_mut() = Some(Ok("env-7".into()));
+        for clone in ["orbit-task-7", "orbit-task-8"] {
+            host.vms.borrow_mut().insert(clone.into());
+        }
+
+        let routes = routes_for(listen);
+        assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
+        assert_eq!(routes.instances(), [7, 8]);
+        assert_eq!(routes.at(Key::remote_control(7)), Some(rc7));
+        assert_eq!(routes.at(Key::remote_control(8)), None);
+        assert_eq!(status(at7, "/api/threads", Some(HELD)), 200);
+        assert_eq!(status(rc7, "/api/threads", Some(HELD)), 200);
+        assert_eq!(status(at8, "/api/threads", Some(HELD)), 200);
+
+        // A second pass changes nothing; a Remote Control route lost alone is recovered with its Conn route.
+        recovering(&host, &ports, &routes).unwrap();
+        assert_eq!(routes.instances(), [7, 8]);
+        routes.close(7);
+        routes.open(7, at7).unwrap();
+        assert_eq!(routes.at(Key::remote_control(7)), None);
+        assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
+        assert_eq!(routes.at(Key::remote_control(7)), Some(rc7));
+        assert_eq!(status(rc7, "/api/threads", Some(HELD)), 200);
+
+        // The clone vanishes: both routes close.
+        host.vms.borrow_mut().remove("orbit-task-7");
+        recovering(&host, &ports, &routes).unwrap();
+        assert!(refused(at7));
+        assert!(refused(rc7));
+        assert_eq!(routes.instances(), [8]);
+        routes.close(8);
     }
 
     #[test]
@@ -744,6 +982,7 @@ mod tests {
                     port,
                     listen,
                     environment: "env-1".into(),
+                    remote_control: None,
                 },
             )
             .unwrap();
@@ -875,6 +1114,7 @@ mod tests {
             port,
             listen,
             environment: environment.into(),
+            remote_control: None,
         };
         ports.reserve(7, &reservation(at7.port(), "env-7")).unwrap();
         // A port file with no clone behind it: a stale record, never published and never removed.
@@ -943,6 +1183,7 @@ mod tests {
                         port,
                         listen,
                         environment: "env-7".into(),
+                        remote_control: None,
                     },
                 )
                 .unwrap();
@@ -1223,6 +1464,7 @@ mod tests {
                     port: stale_port,
                     listen,
                     environment: "env-stale".into(),
+                    remote_control: None,
                 },
             )
             .unwrap();

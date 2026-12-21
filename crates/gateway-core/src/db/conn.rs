@@ -18,16 +18,34 @@ pub struct Environment {
     pub url: String,
     /// The id the server reported once it ran.
     pub environment_id: Option<String>,
+    /// The node port a macOS `VMPal` Instance's guest Remote Control is forwarded and published on. None for a Linux
+    /// Instance and for a VM created before Remote Control had its own port.
+    #[serde(skip)]
+    pub remote_control_port: Option<u16>,
+}
+
+impl Environment {
+    /// Where callers reach the guest's Remote Control: the node's private address, as in [`Environment::url`], and
+    /// the Remote Control port. None without a Remote Control port.
+    pub fn remote_control_url(&self) -> Option<String> {
+        let port = self.remote_control_port?;
+        let (host, _) = self.url.rsplit_once(':')?;
+        Some(format!("{host}:{port}"))
+    }
+}
+
+fn port_of(value: i64) -> Result<u16> {
+    u16::try_from(value).map_err(|_| laravel::Error::msg("stored Conn port out of range"))
 }
 
 fn environment(r: &Row) -> Result<Environment> {
     Ok(Environment {
         instance_id: r.try_get(0)?,
         node: r.try_get(1)?,
-        port: u16::try_from(r.try_get::<i64>(2)?)
-            .map_err(|_| laravel::Error::msg("stored Conn port out of range"))?,
+        port: port_of(r.try_get(2)?)?,
         url: r.try_get(3)?,
         environment_id: r.try_get(4)?,
+        remote_control_port: r.try_get::<Option<i64>>(5)?.map(port_of).transpose()?,
     })
 }
 
@@ -72,28 +90,56 @@ pub async fn reserve(
     get(instance_id).await
 }
 
+/// Reserves a second port on `node` for the Remote Control of the macOS `VMPal` Instance whose server
+/// [`reserve`] recorded, from the same range and after the node's last reserved port. `None` when the range is full or
+/// the Instance has no server record; reserving again for an Instance that holds one answers it.
+pub async fn reserve_remote_control(
+    instance_id: i64,
+    ports: (u16, u16),
+    now: DateTime<Utc>,
+) -> Result<Option<u16>> {
+    let Some(env) = get(instance_id).await? else {
+        return Ok(None);
+    };
+    if let Some(port) = env.remote_control_port {
+        return Ok(Some(port));
+    }
+    let used = used_ports(&env.node).await?;
+    let Some(port) = next_port(ports, &used, used.last().copied()) else {
+        return Ok(None);
+    };
+    sql("UPDATE conn_environments SET remote_control_port = ?2, updated_at = ?3 WHERE instance_id = ?1")?
+        .bind(instance_id)
+        .bind(i64::from(port))
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(Some(port))
+}
+
 /// The port the next server on `node` gets, without reserving it.
 pub async fn free_port(node: &str, ports: (u16, u16)) -> Result<Option<u16>> {
     let used = used_ports(node).await?;
     Ok(next_port(ports, &used, used.last().copied()))
 }
 
-/// The ports reserved on `node`, oldest first: the servers' ports and those a transfer holds there.
+/// The ports reserved on `node`, oldest first: the servers' ports, their Remote Control ports and those a transfer holds
+/// there. An Instance's Remote Control port follows its server's.
 async fn used_ports(node: &str) -> Result<Vec<u16>> {
     sql(
-        "SELECT port, created_at, instance_id FROM conn_environments WHERE node = ?1
+        "SELECT port, created_at, instance_id, 0 FROM conn_environments WHERE node = ?1
          UNION ALL
-         SELECT port, created_at, instance_id FROM conn_port_reservations WHERE node = ?1
-         ORDER BY 2, 3",
+         SELECT remote_control_port, created_at, instance_id, 1 FROM conn_environments
+             WHERE node = ?1 AND remote_control_port IS NOT NULL
+         UNION ALL
+         SELECT port, created_at, instance_id, 0 FROM conn_port_reservations WHERE node = ?1
+         ORDER BY 2, 3, 4",
     )?
     .bind(node)
     .select()
     .await?
     .iter()
-    .map(|r| {
-        u16::try_from(r.try_get::<i64>(0)?)
-            .map_err(|_| laravel::Error::msg("stored Conn port out of range"))
-    })
+    .map(|r| port_of(r.try_get(0)?))
     .collect()
 }
 
@@ -105,14 +151,14 @@ pub async fn hold_port(
     port: u16,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    let taken =
-        sql("SELECT 1 FROM conn_environments WHERE node = ?1 AND port = ?2 AND instance_id != ?3")?
-            .bind(node)
-            .bind(i64::from(port))
-            .bind(instance_id)
-            .select_one()
-            .await?
-            .is_some();
+    let taken = sql("SELECT 1 FROM conn_environments
+             WHERE node = ?1 AND (port = ?2 OR remote_control_port = ?2) AND instance_id != ?3")?
+    .bind(node)
+    .bind(i64::from(port))
+    .bind(instance_id)
+    .select_one()
+    .await?
+    .is_some();
     if taken {
         return Ok(false);
     }
@@ -202,7 +248,7 @@ pub async fn held_ports(instance_id: i64) -> Result<Vec<(String, u16)>> {
 }
 
 /// Moves the Instance's server record to `port` on `node`, as a transfer moves its container. Fails when the port is
-/// taken there.
+/// taken there. A Remote Control port is a port of the old node, so it goes; only a Linux Instance is transferred.
 pub async fn relocate(
     instance_id: i64,
     node: &str,
@@ -210,7 +256,10 @@ pub async fn relocate(
     port: u16,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sql("UPDATE conn_environments SET node = ?2, port = ?3, url = ?4, updated_at = ?5 WHERE instance_id = ?1")?
+    sql(
+        "UPDATE conn_environments SET node = ?2, port = ?3, url = ?4, remote_control_port = NULL, updated_at = ?5
+         WHERE instance_id = ?1",
+    )?
         .bind(instance_id)
         .bind(node)
         .bind(i64::from(port))
@@ -222,7 +271,7 @@ pub async fn relocate(
 }
 
 pub async fn get(instance_id: i64) -> Result<Option<Environment>> {
-    sql("SELECT instance_id, node, port, url, environment_id FROM conn_environments WHERE instance_id = ?1")?
+    sql("SELECT instance_id, node, port, url, environment_id, remote_control_port FROM conn_environments WHERE instance_id = ?1")?
         .bind(instance_id)
         .select_one()
         .await?
@@ -233,7 +282,7 @@ pub async fn get(instance_id: i64) -> Result<Option<Environment>> {
 
 /// The server whose environment id is `id`.
 pub async fn by_environment(id: &str) -> Result<Option<Environment>> {
-    sql("SELECT instance_id, node, port, url, environment_id FROM conn_environments WHERE environment_id = ?1")?
+    sql("SELECT instance_id, node, port, url, environment_id, remote_control_port FROM conn_environments WHERE environment_id = ?1")?
         .bind(id)
         .select_one()
         .await?
@@ -922,6 +971,98 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn remote_control_a_vm_reserves_a_second_port_beside_its_conn_port() {
+        db::insert_node("mac", "10.9.0.7", &[], Utc::now())
+            .await
+            .unwrap();
+        let ports = (4800, 4803);
+        let vm =
+            crate::testing::instance_on("mac", "shop", "laravel-app", idb::status::ACTIVE).await;
+        // No server record yet: nothing to attach a Remote Control port to.
+        assert_eq!(
+            reserve_remote_control(vm, ports, Utc::now()).await.unwrap(),
+            None
+        );
+        let env = reserve(vm, "mac", "10.9.0.7", ports, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((env.port, env.remote_control_port), (4800, None));
+        assert_eq!(env.remote_control_url(), None);
+        assert_eq!(
+            reserve_remote_control(vm, ports, Utc::now()).await.unwrap(),
+            Some(4801)
+        );
+        // Reserving again answers the same port.
+        assert_eq!(
+            reserve_remote_control(vm, ports, Utc::now()).await.unwrap(),
+            Some(4801)
+        );
+        let env = get(vm).await.unwrap().unwrap();
+        assert_eq!((env.port, env.remote_control_port), (4800, Some(4801)));
+        assert_eq!(env.url, "http://10.9.0.7:4800");
+        assert_eq!(
+            env.remote_control_url().as_deref(),
+            Some("http://10.9.0.7:4801")
+        );
+        // The Instance view never shows the port: the field is not serialized.
+        assert!(
+            serde_json::to_value(&env)
+                .unwrap()
+                .get("remote_control_port")
+                .is_none()
+        );
+
+        // The next server on the node takes neither port, and no transfer can hold the Remote Control port.
+        assert_eq!(free_port("mac", ports).await.unwrap(), Some(4802));
+        let other =
+            crate::testing::instance_on("mac", "blog", "laravel-app", idb::status::ACTIVE).await;
+        assert!(!hold_port(other, "mac", 4801, Utc::now()).await.unwrap());
+        let next = reserve(other, "mac", "10.9.0.7", ports, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.port, 4802);
+        assert_eq!(
+            reserve_remote_control(other, ports, Utc::now())
+                .await
+                .unwrap(),
+            Some(4803)
+        );
+        // The range is full: a third VM gets no Remote Control port.
+        let third =
+            crate::testing::instance_on("mac", "docs", "laravel-app", idb::status::ACTIVE).await;
+        assert_eq!(
+            reserve(third, "mac", "10.9.0.7", ports, Utc::now())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn remote_control_an_old_single_port_record_still_loads() {
+        db::insert_node("mac", "10.9.0.7", &[], Utc::now())
+            .await
+            .unwrap();
+        let vm =
+            crate::testing::instance_on("mac", "shop", "laravel-app", idb::status::ACTIVE).await;
+        // A record written before the column existed: only its Conn port.
+        sql("INSERT INTO conn_environments (instance_id, node, port, url, environment_id, created_at, updated_at)
+             VALUES (?1, 'mac', 4800, 'http://10.9.0.7:4800', 'env-old', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')")
+        .unwrap()
+        .bind(vm)
+        .statement()
+        .await
+        .unwrap();
+        let env = get(vm).await.unwrap().unwrap();
+        assert_eq!(env.port, 4800);
+        assert_eq!(env.remote_control_port, None);
+        assert_eq!(env.remote_control_url(), None);
+        assert_eq!(by_environment("env-old").await.unwrap(), Some(env));
     }
 
     #[test]

@@ -5,7 +5,7 @@ description: "How the Hub approves a viewer's connection to a macOS VM's screen 
 
 Remote Control shows a macOS VM Instance's screen and sends it keyboard, mouse and clipboard input. Before a viewer connects, it asks the Hub for a connect token. The guest accepts the connection only with a valid token, which it checks with the Hub's public key and never by calling the Hub. The guest holds no secret.
 
-<Note>The Remote Control route and port, revoking connections and placing the public key in new VMs are being built.</Note>
+<Note>Revoking open connections is being built.</Note>
 
 <div className="flow-at" data-chart="remote-control/token"></div>
 
@@ -18,15 +18,16 @@ curl -X POST https://gateway.orbit/api/v1/instances/263/remote-control/token
 ```
 
 ```json
-{"data": {"token": "eyJ2IjoxLCJpbnN0YW5jZV9pZCI6MjYzLC4uLn0.q1f8...", "expires_at": 1766000060}}
+{"data": {"token": "eyJ2IjoxLCJpbnN0YW5jZV9pZCI6MjYzLC4uLn0.q1f8...", "expires_at": 1766000060, "url": "http://10.44.0.20:3801"}}
 ```
 
-The answer carries `Cache-Control: no-store`. `expires_at` is in Unix seconds, 60 seconds after the token was issued.
+The answer carries `Cache-Control: no-store`. `expires_at` is in Unix seconds, 60 seconds after the token was issued. `url` is where the viewer connects: the Instance's Remote Control route on its Node's private address.
 
 The Hub issues a token only when all of these hold:
 
 - the calling Node has a grant to the Instance's Node, or has Gateway authority
 - the Instance is a macOS VMPal Instance, one cloned from a VM template
+- the Instance has its own Remote Control port
 - the Instance is `active` and `awake`
 
 A grant to the Instance's Node means full control: the viewer may watch, type and share the clipboard. There is no watch-only token.
@@ -37,9 +38,21 @@ A grant to the Instance's Node means full control: the viewer may watch, type an
 | `403` | `node_access.required` | The caller has no grant to the Instance's Node. Without Gateway authority an unknown Instance is refused this way too. |
 | `404` | `not_found` | No Instance has this ID. |
 | `409` | `node.unsupported_platform` | The Instance is not a macOS VMPal Instance. |
+| `409` | `remote_control.unavailable` | The VM was created before Remote Control had its own port. Create it again to use Remote Control. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active`, or is `asleep`. |
 
 Issuing a token starts no Operation, contacts no Node and stores nothing.
+
+## Route and guest files
+
+Each new macOS VM Instance gets two ports on its Node: one for its Conn Server and one for Remote Control. The Node forwards the Remote Control port to the guest's port 3780 and publishes it on the Node's private address, beside the Conn Server's route. The guest's Remote Control accepts connections only from that route.
+
+When the VM is created, the Node writes two files into the guest account's home:
+
+- `~/.orbit/remote-control/hub.pub`: the Hub's public key, unpadded base64url
+- `~/.orbit/remote-control/instance.json`: `{"instance_id": 263}`, the Instance the guest serves
+
+VMs created before Remote Control had its own port keep working as they are. They have no Remote Control until they are created again.
 
 ## Token format
 

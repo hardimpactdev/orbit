@@ -7,7 +7,9 @@ use chrono::Utc;
 use laravel::Application;
 use orbit_gateway_operations::{
     ErrorCode, NODE_ACCESS_REQUIRED, NOT_FOUND, PEER_IDENTITY_UNKNOWN, Reply,
-    remote_control_token::{self as token_op, LIFECYCLE_CONFLICT, UNSUPPORTED_PLATFORM},
+    remote_control_token::{
+        self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
+    },
 };
 use orbit_proto::remote_control::{Rejection, Scope, verify};
 use serde_json::Value;
@@ -39,9 +41,14 @@ struct Fixture {
     linux: i64,
     failed_vm: i64,
     asleep_vm: i64,
+    old_vm: i64,
 }
 
-/// macOS `VMPal` Instances on node `mac` (active, failed and asleep), a Linux Instance on the same node, and the peers:
+/// The node ports the fixture's Instances reserve on `mac`.
+const PORTS: (u16, u16) = (3800, 3899);
+
+/// macOS `VMPal` Instances on node `mac` (active, failed and asleep), each with its Conn and Remote Control ports, an
+/// active one created before Remote Control had its own port, a Linux Instance on the same node, and the peers:
 /// `admin` with Gateway authority, `viewer` with a grant to `mac`, `outsider` with a grant to another node only.
 async fn fixture() -> Fixture {
     super::tests::record_serving().await;
@@ -53,12 +60,25 @@ async fn fixture() -> Fixture {
     peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
     peer(VIEWER, "10.44.0.42", &["mac"]).await;
     peer("outsider", "10.44.0.43", &["other"]).await;
-    let vm_on = async |slug: &str| {
+    let old_vm_on = async |slug: &str| {
         let id = instance_on("mac", slug, "laravel-app", idb::status::ACTIVE).await;
         idb::set_vm_template(id, "nick-vm").await.unwrap();
+        db::conn::reserve(id, "mac", "10.0.0.20", PORTS, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        id
+    };
+    let vm_on = async |slug: &str| {
+        let id = old_vm_on(slug).await;
+        db::conn::reserve_remote_control(id, PORTS, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
         id
     };
     let vm = vm_on("conn").await;
+    let old_vm = old_vm_on("old").await;
     let failed_vm = vm_on("failed").await;
     idb::set_status(failed_vm, idb::status::FAILED, Utc::now())
         .await
@@ -73,6 +93,7 @@ async fn fixture() -> Fixture {
         linux,
         failed_vm,
         asleep_vm,
+        old_vm,
     }
 }
 
@@ -133,6 +154,12 @@ async fn granted(app: &Application, answer: &Http, instance: i64, node: &str, ip
     assert_eq!(claims.scope, Scope::Control);
     assert_eq!(claims.exp - claims.iat, 60);
     assert_eq!(token.expires_at, claims.exp);
+    // The viewer connects to the Instance's Remote Control private route: the node's address and its second port.
+    let conn = db::conn::get(instance).await.unwrap().unwrap();
+    let port = conn.remote_control_port.expect("a Remote Control port");
+    assert_ne!(port, conn.port);
+    assert_eq!(token.url, format!("http://10.0.0.20:{port}"));
+    assert_eq!(answer.json["data"]["url"], token.url);
     assert!((claims.iat - now).abs() <= 5);
     assert_eq!(
         verify(&token.token, &public, instance + 1, now),
@@ -202,6 +229,24 @@ async fn remote_control_token_refused_for_a_non_macos_instance(app: Application)
     for ip in [VIEWER_IP, ADMIN_IP] {
         refused(&issue(&app, f.linux, ip).await, &UNSUPPORTED_PLATFORM);
     }
+}
+
+/// A VM created before Remote Control had its own port has no route to connect to: `409 remote_control.unavailable`,
+/// for a grant and for Gateway authority alike. It stays as it is; nothing is reserved for it.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn remote_control_token_refused_for_a_clone_without_a_remote_control_port(app: Application) {
+    let f = fixture().await;
+    for ip in [VIEWER_IP, ADMIN_IP] {
+        refused(&issue(&app, f.old_vm, ip).await, &UNAVAILABLE);
+    }
+    assert_eq!(
+        db::conn::get(f.old_vm)
+            .await
+            .unwrap()
+            .unwrap()
+            .remote_control_port,
+        None
+    );
 }
 
 /// A VM that is not active, or not awake, takes no viewer: `409 instance.lifecycle_conflict`.

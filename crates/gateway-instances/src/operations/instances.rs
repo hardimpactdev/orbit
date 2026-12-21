@@ -872,7 +872,20 @@ async fn vm_create_params(
         "base_branch": base_branch,
         "agent_home_files": files,
         "conn": conn_params(i, p).await?,
+        "remote_control": remote_control_params(state, i).await?,
     }))
+}
+
+/// The `remote_control` order of a macOS create: the Remote Control port reserved with the Instance and the Hub's
+/// public key, which the agent writes into the guest. None for a VM whose record has no such port.
+async fn remote_control_params(
+    state: &AppState,
+    i: &Instance,
+) -> Result<Option<orbit_proto::remote_control::CreateParam>, JobError> {
+    Ok(crate::db::conn::get(i.id)
+        .await
+        .map_err(db_err)?
+        .and_then(|conn| state.nats_keys.remote_control_create_param(&conn)))
 }
 
 /// What a macOS `instance.create` answers: the clone, its optional NAT address, the checked-out branch and commit, and

@@ -7,8 +7,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::Signer as _;
-use orbit_proto::remote_control::{Claims, LIFETIME_SECS, Scope, VERSION, encode};
+use orbit_proto::remote_control::{Claims, CreateParam, LIFETIME_SECS, Scope, VERSION, encode};
 
+use crate::db::conn::Environment;
 use crate::nats_auth::Keys;
 
 /// The HMAC label `Keys::from_seed` derives the signing key's 32-byte seed with.
@@ -29,9 +30,17 @@ fn jti() -> std::io::Result<String> {
 }
 
 impl Keys {
-    /// The 32-byte ed25519 public key a guest verifies connect tokens with. Later tasks deliver it into new clones.
+    /// The 32-byte ed25519 public key a guest verifies connect tokens with. A new clone receives it in its
+    /// `instance.create` ([`Keys::remote_control_create_param`]).
     pub fn remote_control_public_key(&self) -> [u8; 32] {
         self.remote_control.verifying_key().to_bytes()
+    }
+
+    /// The `remote_control` param of a macOS `instance.create`: the Remote Control port reserved in `conn` and the
+    /// public key. None for a record without that port, such as a VM created before Remote Control had its own.
+    pub fn remote_control_create_param(&self, conn: &Environment) -> Option<CreateParam> {
+        conn.remote_control_port
+            .map(|port| CreateParam::new(port, &self.remote_control_public_key()))
     }
 
     /// Mints a `control` token for `node` at `wireguard_ip` to connect to Instance `instance_id`, valid for
@@ -73,6 +82,29 @@ mod tests {
     fn mint(keys: &Keys) -> Token {
         keys.mint_remote_control_token(263, "laptop", "10.44.0.13", NOW)
             .unwrap()
+    }
+
+    fn environment(remote_control_port: Option<u16>) -> Environment {
+        Environment {
+            instance_id: 263,
+            node: "nick".into(),
+            port: 3800,
+            url: "http://10.44.0.20:3800".into(),
+            environment_id: Some("env-mac".into()),
+            remote_control_port,
+        }
+    }
+
+    #[test]
+    fn remote_control_create_param_carries_the_reserved_port_and_the_public_key() {
+        let keys = keys();
+        let param = keys
+            .remote_control_create_param(&environment(Some(3801)))
+            .unwrap();
+        assert_eq!(param.port, 3801);
+        assert_eq!(param.public_key(), Some(keys.remote_control_public_key()));
+        // A VM created before Remote Control had its own port gets none.
+        assert_eq!(keys.remote_control_create_param(&environment(None)), None);
     }
 
     #[test]

@@ -3,10 +3,11 @@
 //!
 //! `instance.create` runs its phases in this order, and a failure in any of them deletes the clone:
 //!
-//! 1. `clone`, `network`, `start`: the clone of the stopped template, `shared` NAT with the Conn Server forward, no
-//!    clipboard, drag-and-drop or shared folder, and a boot.
+//! 1. `clone`, `network`, `start`: the clone of the stopped template, `shared` NAT with the Conn Server forward and,
+//!    when the order reserves one, the Remote Control forward, no clipboard, drag-and-drop or shared folder, and a boot.
 //! 2. The AI forwarder admits the clone before one transfer installs both sets of files.
-//!    `home` installs the order's `agent_home_files` under the guest account's `~/.orbit`.
+//!    `home` installs the order's `agent_home_files` under the guest account's `~/.orbit`, and with Remote Control the
+//!    Hub's public key (`~/.orbit/remote-control/hub.pub`) and the Instance's id (`~/.orbit/remote-control/instance.json`).
 //! 3. `model`: `~/.config/orbit/model.env` and
 //!    `~/.codex/config.toml` land in the guest. Conn Server is then restarted on an empty state folder, so it starts
 //!    with the model environment and its own environment id.
@@ -214,6 +215,10 @@ struct CreateParams {
     /// The Instance's Conn Server, as the Gateway sends it for every node: its node port is the host port that
     /// forwards to the guest's Conn Server. Its title is checked but not registered with Conn Server.
     conn: ConnParams,
+    /// The guest's Remote Control: the host port that forwards to it and the Hub's public key. Absent for an Instance
+    /// created before Remote Control had its own port.
+    #[serde(default)]
+    remote_control: Option<orbit_proto::remote_control::CreateParam>,
 }
 
 /// Reads `null` as the type's default, as the Gateway sends it for an empty list.
@@ -315,6 +320,21 @@ pub(crate) fn create(
     if !conn_guest::text(&params.conn.title) {
         return Err(invalid("conn.title is not a title"));
     }
+    if let Some(remote_control) = &params.remote_control {
+        if remote_control.port < MIN_PORT || remote_control.port == host_port {
+            return Err(invalid(format!(
+                "remote_control.port must be {MIN_PORT} or higher and not conn.port"
+            )));
+        }
+        if i64::try_from(params.instance_id).is_err() {
+            return Err(invalid("instance_id is out of range"));
+        }
+        if remote_control.public_key().is_none() {
+            return Err(invalid(
+                "remote_control.hub_public_key must be a 32-byte key in unpadded base64url",
+            ));
+        }
+    }
     if !params
         .agent_home_files
         .iter()
@@ -379,6 +399,7 @@ pub(crate) fn create(
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,
+        remote_control: params.remote_control.as_ref().map(|rc| rc.port),
         display: Some(DisplayPreset::Retina1440x900),
     };
     checked(host, &configure)
@@ -441,6 +462,7 @@ pub(crate) fn create(
         "network": "shared",
         "address": address,
         "host_port": host_port,
+        "remote_control": params.remote_control.as_ref().map(|rc| json!({"port": rc.port})),
         "branch": branch,
         "commit": commit,
         "conn": conn,
@@ -610,10 +632,12 @@ fn install_guest_files(
     let mut command =
         Vec::from(["/bin/sh", "-c", INSTALL_FILES, "orbit-guest", file.name()].map(String::from));
     let home = Instant::now();
+    let remote_control = remote_control_files(params);
     let bytes = params
         .agent_home_files
         .iter()
         .map(|f| f.content.len())
+        .chain(remote_control.iter().map(|(_, content)| content.len()))
         .sum::<usize>();
     let mut payload = Zeroizing::new(Vec::with_capacity(
         bytes + model.env.len() + model.codex_config.len(),
@@ -625,12 +649,16 @@ fn install_guest_files(
     for entry in &params.agent_home_files {
         append(&entry.path, entry.mode(), &entry.content);
     }
+    for (path, content) in &remote_control {
+        append(path, "0600", content);
+    }
     let home = home.elapsed();
+    let has_home = !params.agent_home_files.is_empty() || !remote_control.is_empty();
     let has_model = !model.env.is_empty() || !model.codex_config.is_empty();
     if has_model {
         append(".config/orbit/model.env", "0600", &model.env);
         append(".codex/config.toml", "0644", &model.codex_config);
-    } else if params.agent_home_files.is_empty() {
+    } else if !has_home {
         return Ok(());
     }
 
@@ -642,11 +670,7 @@ fn install_guest_files(
             DELIVERY_TIMEOUT,
             &["/bin/rm", "-f", "--", file.name()],
         ));
-        let phase = if params.agent_home_files.is_empty() {
-            "model"
-        } else {
-            "home"
-        };
+        let phase = if has_home { "home" } else { "model" };
         failed(phase, message)
     };
     if !host
@@ -665,13 +689,36 @@ fn install_guest_files(
         _ => return Err(delivery_failed("cannot run guest file installer")),
     }
     // Count the shared transfer once, with model admission when present.
-    if !params.agent_home_files.is_empty() {
+    if has_home {
         phases["home"] = done(if has_model { home } else { started.elapsed() });
     }
     if has_model {
         phases["model"] = done(started.elapsed() - home);
     }
     Ok(())
+}
+
+/// The guest's Remote Control files, when the order reserves Remote Control: the Hub's public key and the Instance's
+/// identity, as paths under the guest account's home and their contents. Neither is a secret.
+fn remote_control_files(params: &CreateParams) -> Vec<(&'static str, String)> {
+    use orbit_proto::remote_control::{HUB_KEY_PATH, INSTANCE_FILE_PATH, InstanceFile};
+    let Some(remote_control) = &params.remote_control else {
+        return Vec::new();
+    };
+    // `create` refused an id beyond `i64` before anything ran.
+    let instance = InstanceFile {
+        instance_id: i64::try_from(params.instance_id).unwrap_or_default(),
+    };
+    vec![
+        (HUB_KEY_PATH, remote_control.hub_key_file()),
+        (
+            INSTANCE_FILE_PATH,
+            format!(
+                "{}\n",
+                serde_json::to_string(&instance).expect("an instance file serializes")
+            ),
+        ),
+    ]
 }
 
 /// Start Conn Server on fresh state so it reads the model environment and generates its own ID.
@@ -1500,6 +1547,83 @@ mod tests {
             for secret in ["placeholder-7", "home-secret"] {
                 assert!(!run.args().join(" ").contains(secret));
             }
+        }
+    }
+
+    /// The Hub's key in an order: 32 bytes of 7, unpadded base64url.
+    const HUB_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
+    fn remote_control_order() -> Value {
+        order(json!({"remote_control": {"port": 41001, "hub_public_key": HUB_KEY}}))
+    }
+
+    #[test]
+    fn remote_control_create_forwards_its_port_and_installs_the_key_and_identity() {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::with_template("mac-base");
+        host.guest_home = Some(home.path().into());
+        let out = run(&host, &remote_control_order()).unwrap();
+        assert_eq!(out["host_port"], 41000);
+        assert_eq!(out["remote_control"], json!({"port": 41001}));
+        assert!(out["phases"]["home"]["state"] == "done");
+        // One `set` pins both forwards.
+        let set = host.runs.borrow()[2].args();
+        assert_eq!(
+            set[6..10],
+            ["--forward", "41000:3773", "--forward", "41001:3780"]
+        );
+        // The same one copy and one install carry both files with the model files.
+        assert_eq!(host.copies.borrow().len(), 1);
+        assert_eq!(&host.words()[..PLAIN_CREATE.len()], PLAIN_CREATE);
+        let mode = |path| home.path().join(path).metadata().unwrap().mode() & 0o7777;
+        assert_eq!(mode(".orbit/remote-control"), 0o700);
+        for (path, expected) in [
+            (".orbit/remote-control/hub.pub", format!("{HUB_KEY}\n")),
+            (
+                ".orbit/remote-control/instance.json",
+                "{\"instance_id\":7}\n".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(home.path().join(path)).unwrap(),
+                expected,
+                "{path}"
+            );
+            assert_eq!(mode(path), 0o600, "{path}");
+        }
+    }
+
+    #[test]
+    fn remote_control_absent_keeps_one_forward_and_installs_nothing_of_it() {
+        let host = FakeHost::with_template("mac-base");
+        let out = run(&host, &order(json!({}))).unwrap();
+        assert_eq!(out["remote_control"], Value::Null);
+        let set = host.runs.borrow()[2].args();
+        assert_eq!(set.iter().filter(|a| *a == "--forward").count(), 1);
+        let copies = host.copies.borrow();
+        assert!(
+            !copies
+                .iter()
+                .any(|(_, _, bytes)| String::from_utf8_lossy(bytes).contains(HUB_KEY))
+        );
+    }
+
+    #[test]
+    fn remote_control_bad_port_or_key_is_refused_before_any_clone() {
+        for remote_control in [
+            json!({"port": 41000, "hub_public_key": HUB_KEY}),
+            json!({"port": 80, "hub_public_key": HUB_KEY}),
+            json!({"port": 41001, "hub_public_key": "AAAA"}),
+            json!({"port": 41001, "hub_public_key": HUB_KEY, "extra": 1}),
+        ] {
+            let host = FakeHost::with_template("mac-base");
+            let error = run(&host, &order(json!({"remote_control": remote_control}))).unwrap_err();
+            assert_eq!(error.code(), "validation.failed", "{remote_control}");
+            assert!(
+                !host.words().iter().any(|w| w == "clone"),
+                "{remote_control}"
+            );
         }
     }
 
