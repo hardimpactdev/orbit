@@ -2819,7 +2819,7 @@ impl WebPanelHost {
                             if reply.pointer("/result/value") == Some(&Value::Bool(true)) => {}
                         _ => log::warn!("panel closed without acknowledging its saved requests"),
                     }
-                    let _ = cx.update(|cx| {
+                    cx.update(|cx| {
                         crate::panel_session::PanelSessions::close(session_id, cx);
                         drop(surface);
                     });
