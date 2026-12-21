@@ -24,9 +24,7 @@ use async_nats::jetstream::{
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
 use orbit_proto::{
-    InstallOutcome,
-    kv::{self, NODE_STATE_MAX_AGE_SECS},
-    nats as nats_proto, seal,
+    InstallOutcome, kv, nats as nats_proto, seal,
     state::{AgentState, KnownRoles, NodeState},
 };
 use serde::{Deserialize, Serialize};
@@ -94,6 +92,12 @@ impl Liveness {
     #[must_use]
     pub const fn is_online(self) -> bool {
         matches!(self, Self::Online)
+    }
+
+    /// Whether the node is offline and its last reported state may be outdated since [`Self::since`].
+    #[must_use]
+    pub const fn is_offline(self) -> bool {
+        matches!(self, Self::Offline { .. })
     }
 
     /// The state reported in the node's `agent` object.
@@ -336,8 +340,10 @@ impl Presence {
         self.seen(node).and_then(|s| s.agent)
     }
 
-    /// The node's admitted agent facts, regardless of online state (for admission change detection).
-    fn agent(&self, node: &str) -> Option<AgentState> {
+    /// The node's admitted agent facts, regardless of online state (for admission change detection
+    /// and displaying last known state while offline).
+    #[must_use]
+    pub fn last_agent(&self, node: &str) -> Option<AgentState> {
         self.seen(node).and_then(|s| s.agent)
     }
 
@@ -580,15 +586,16 @@ pub async fn test_node_state_put(
     apply_node_state_bytes(state, &node, &payload, at, true).await
 }
 
-/// The stream config of the node state KV bucket: one value per key that lives `max_age`. No
-/// rollups, so a node's put can never purge another node's key, and no per-message TTL, so a node
-/// cannot make its own key outlive `max_age`.
-fn bucket_config(bucket: &str, max_age: Duration) -> stream::Config {
+/// The stream config of the node state KV bucket: one value per key with no max age, so a quiet
+/// online node's state stays current and an offline node's last state remains visible until it
+/// reconnects or is forgotten. No rollups, so a node's put can never purge another node's key, and
+/// no per-message TTL.
+fn bucket_config(bucket: &str) -> stream::Config {
     stream::Config {
         name: format!("KV_{bucket}"),
         subjects: vec![kv::key_subject(bucket, ">")],
         max_messages_per_subject: 1,
-        max_age,
+        max_age: Duration::ZERO,
         storage: stream::StorageType::File,
         num_replicas: 1,
         discard: stream::DiscardPolicy::New,
@@ -604,15 +611,60 @@ fn bucket_config(bucket: &str, max_age: Duration) -> stream::Config {
 pub async fn bucket(nats: &async_nats::Client, prefix: &str) -> anyhow::Result<Store> {
     let js = jetstream::new(nats.clone());
     let name = kv::node_state_bucket(prefix);
-    js.create_or_update_stream(bucket_config(
-        &name,
-        Duration::from_secs(NODE_STATE_MAX_AGE_SECS),
-    ))
-    .await
-    .map_err(|e| anyhow::anyhow!("make KV bucket {name}: {e}"))?;
+    js.create_or_update_stream(bucket_config(&name))
+        .await
+        .map_err(|e| anyhow::anyhow!("make KV bucket {name}: {e}"))?;
     js.get_key_value(&name)
         .await
         .map_err(|e| anyhow::anyhow!("open KV bucket {name}: {e}"))
+}
+
+/// Purges `node`'s key from the `orbit_node_state` JetStream KV bucket so a removed, revoked, or
+/// rekeyed node's old `NodeState` (including its `seal_key`) cannot be reseeded later if the name
+/// is reused.
+pub async fn purge_node_state(state: &AppState, node: &str) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        purge_node_state_on(&state.nats, &state.subject_prefix, node),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("NATS node state purge timed out"))?
+}
+
+async fn purge_node_state_on(
+    nats: &async_nats::Client,
+    prefix: &str,
+    node: &str,
+) -> anyhow::Result<()> {
+    let server = nats.server_info().server_id;
+    anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
+    let js = jetstream::new(nats.clone());
+    let bucket_name = kv::node_state_bucket(prefix);
+    let stream_name = format!("KV_{bucket_name}");
+    let stream = match js.get_stream(&stream_name).await {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                jetstream::context::GetStreamErrorKind::JetStream(e)
+                    if e.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "open node state stream {stream_name}: {err}"
+            ));
+        }
+    };
+    let subject = kv::node_state_subject(prefix, node);
+    stream
+        .purge()
+        .filter(&subject)
+        .await
+        .map_err(|e| anyhow::anyhow!("purge node state key {subject}: {e}"))?;
+    Ok(())
 }
 
 /// A bucket's current values and the stream sequence they were read at: a watch from the next
@@ -883,9 +935,9 @@ async fn record_state(
     let applied = crate::converge::settings_applied(&observed, node)
         && !state
             .node_states
-            .reported(&node.name, at)
+            .reported(&node.name)
             .is_some_and(|before| crate::converge::settings_applied(&before, node));
-    if state.node_states.record(observed, at) {
+    if state.node_states.record(observed, at) && queue_events {
         node_updated(&node.name).await;
     }
     if applied && queue_events {
@@ -1004,12 +1056,15 @@ async fn apply_agent_state(
         return;
     }
     let admitted = node_record.seal_key.is_some()
-        && state.presence.agent(&node_record.name).is_some_and(|k| {
-            k.seal_key == agent.seal_key
-                && k.version == agent.version
-                && (stable_runtime(&agent).is_none()
-                    || stable_runtime(&k) == stable_runtime(&agent))
-        });
+        && state
+            .presence
+            .last_agent(&node_record.name)
+            .is_some_and(|k| {
+                k.seal_key == agent.seal_key
+                    && k.version == agent.version
+                    && (stable_runtime(&agent).is_none()
+                        || stable_runtime(&k) == stable_runtime(&agent))
+            });
     let seal = if admitted {
         SealKeyRecord::Same
     } else {
@@ -1080,7 +1135,7 @@ impl Follower {
 
         let (entries, state_seq) = snapshot(&self.node_states).await?;
         for entry in entries {
-            self.node_state(entry, false).await;
+            self.node_state(entry, queue_events).await;
         }
         Ok((advisories, state_seq))
     }
@@ -1586,7 +1641,7 @@ mod tests {
                 .as_deref(),
             Some("rev-1")
         );
-        assert_eq!(state.node_states.fresh("n1", now).unwrap().settings, "s2");
+        assert_eq!(state.node_states.latest("n1").unwrap().settings, "s2");
 
         // Duplicate (boot_a, 2) and older (boot_a, 1) are rejected.
         let mut dup = minimal_state("n1", Some(boot_a), 2, Some(agent_v2.clone()));
@@ -1595,7 +1650,7 @@ mod tests {
         let mut stale = minimal_state("n1", Some(boot_a), 1, Some(agent_v2.clone()));
         stale.settings = "stale".into();
         assert!(!test_node_state_put(&state, stale, now, false).await);
-        assert_eq!(state.node_states.fresh("n1", now).unwrap().settings, "s2");
+        assert_eq!(state.node_states.latest("n1").unwrap().settings, "s2");
         assert_eq!(
             state
                 .presence
@@ -1610,7 +1665,7 @@ mod tests {
         let mut s3 = minimal_state("n1", Some(boot_a), 3, Some(agent_v2.clone()));
         s3.settings = "s3".into();
         assert!(test_node_state_put(&state, s3, now, false).await);
-        assert_eq!(state.node_states.fresh("n1", now).unwrap().settings, "s3");
+        assert_eq!(state.node_states.latest("n1").unwrap().settings, "s3");
         assert_eq!(
             state
                 .presence
@@ -1664,7 +1719,7 @@ mod tests {
         let mut sb1 = minimal_state("n1", Some(boot_b), 1, Some(agent_v1.clone()));
         sb1.settings = "sb1".into();
         assert!(test_node_state_put(&state, sb1, now, false).await);
-        assert_eq!(state.node_states.fresh("n1", now).unwrap().settings, "sb1");
+        assert_eq!(state.node_states.latest("n1").unwrap().settings, "sb1");
         assert_eq!(
             state
                 .presence
@@ -1679,10 +1734,7 @@ mod tests {
         let mut legacy = minimal_state("n1", None, 0, None);
         legacy.settings = "legacy".into();
         assert!(test_node_state_put(&state, legacy, now, false).await);
-        assert_eq!(
-            state.node_states.fresh("n1", now).unwrap().settings,
-            "legacy"
-        );
+        assert_eq!(state.node_states.latest("n1").unwrap().settings, "legacy");
         assert!(
             !test_node_state_put(
                 &state,
@@ -1870,13 +1922,8 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             serde_json::from_value::<NodeState>(report).unwrap()
         };
-        let templates = |state: &AppState| {
-            state
-                .node_states
-                .reported("studio", now)
-                .unwrap()
-                .vm_templates
-        };
+        let templates =
+            |state: &AppState| state.node_states.reported("studio").unwrap().vm_templates;
 
         test_report(&state, report(json!({})), now).await.unwrap();
         assert!(templates(&state).is_empty());
@@ -1896,6 +1943,101 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(templates(&state), ["orbit-macos-a1", "orbit-macos-b2"]);
+    }
+
+    #[test]
+    fn node_state_bucket_config_has_no_max_age() {
+        let cfg = bucket_config("orbit_node_state");
+        assert_eq!(cfg.max_age, Duration::ZERO);
+        assert_eq!(cfg.max_messages_per_subject, 1);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn node_updated_emits_on_state_changes_and_not_keepalive() {
+        let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        let now = Utc::now();
+        db::insert_node("n1", "10.0.0.5", &[], now).await.unwrap();
+        db::set_nats_key("n1", "key-n1").await.unwrap();
+        let seal_key = seal::SealKey::generate().public();
+        let agent = test_agent_state(seal_key);
+        let boot = uuid::Uuid::new_v4();
+
+        let drain_node_updates = |state: &AppState| {
+            let state = state.clone();
+            async move {
+                let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let seen = Arc::clone(&count);
+                crate::realtime::drain(&state, move |subject, _| {
+                    if subject.ends_with(".events.node.updated") {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::future::ready(true)
+                })
+                .await;
+                count.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        };
+
+        // Bring node online and apply initial state.
+        let mut s = minimal_state("n1", Some(boot), 1, Some(agent.clone()));
+        assert!(test_node_state_put(&state, s.clone(), now, true).await);
+        assert!(drain_node_updates(&state).await >= 1);
+
+        // Unchanged keepalive put (later observed_at, higher seq, >75 s later) emits nothing.
+        s.observed_at = now + chrono::TimeDelta::minutes(5);
+        s.seq = 2;
+        assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+        assert_eq!(
+            drain_node_updates(&state).await,
+            0,
+            "unchanged keepalive must emit no node.updated"
+        );
+
+        // Roles change emits node.updated.
+        s.roles.insert(
+            "app-dev".into(),
+            orbit_proto::state::RoleState {
+                planned: "p".into(),
+                applied: Some("p".into()),
+                drift: vec![],
+            },
+        );
+        s.seq = 3;
+        assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+        assert_eq!(drain_node_updates(&state).await, 1);
+
+        // Tools change emits node.updated.
+        s.tools
+            .entry("apt".into())
+            .or_default()
+            .insert("jq".into(), "1.7".into());
+        s.seq = 4;
+        assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+        assert_eq!(drain_node_updates(&state).await, 1);
+
+        // Firewall change emits node.updated.
+        s.firewall = Some(orbit_proto::firewall::FirewallState {
+            mode: orbit_proto::firewall::PolicyMode::Enforce,
+            detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
+            transport_ports: None,
+            in_sync: Some(true),
+            wireguard_listen_port: None,
+        });
+        s.seq = 5;
+        assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+        assert_eq!(drain_node_updates(&state).await, 1);
+
+        // vm_templates change emits node.updated.
+        s.vm_templates = vec!["orbit-macos-base".into()];
+        s.seq = 6;
+        assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+        assert_eq!(drain_node_updates(&state).await, 1);
+
+        // instance_power change emits node.updated.
+        s.instance_power.insert(7, orbit_proto::PowerState::Asleep);
+        s.seq = 7;
+        assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+        assert_eq!(drain_node_updates(&state).await, 1);
     }
 
     /// The live tests: a real `nats-server` with the Gateway's auth callout and two nodes, `a` and `b`.
@@ -2305,6 +2447,74 @@ mod tests {
             // A subsequent main agent connect for `a` arrives via CONNECT advisory and marks `a` online.
             let _main_a = connect_main(&live, "a", &a).await;
             until(&s.presence, Duration::from_secs(5), |p| p.is_online("a")).await;
+        }
+
+        /// Updating an existing `orbit_node_state` stream that has `max_age = 75 s` via
+        /// `bucket()` drops `max_age` to zero in place without losing stored node entries.
+        #[laravel::test(app = crate::testing::testing)]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_bucket_drops_existing_max_age_without_losing_entries(_app: Application) {
+            let (a,) = (KeyPair::new_user(),);
+            let live = Live::start(&[("a", &a)]).await;
+            let js = jetstream::new(live.gateway.clone());
+            let name = kv::node_state_bucket("alt");
+            let mut old_cfg = bucket_config(&name);
+            old_cfg.max_age = Duration::from_secs(75);
+            js.create_stream(old_cfg).await.unwrap();
+
+            let node_a = live.node("a", &a).await;
+            let js_a = jetstream::new(node_a.clone());
+            kv::put(
+                &js_a,
+                kv::node_state_subject("alt", "a"),
+                node_state_bytes("a", uuid::Uuid::new_v4(), 1),
+            )
+            .await
+            .unwrap();
+
+            let store = bucket(&live.gateway, "alt").await.unwrap();
+            let mut stream = store.stream.clone();
+            let info = stream.info().await.unwrap();
+            assert_eq!(info.config.max_age, Duration::ZERO);
+            assert!(
+                store.entry("a").await.unwrap().is_some(),
+                "existing entry must survive max_age update"
+            );
+        }
+
+        /// `purge_node_state` removes only the target node's KV key (`get` returns `None`) while
+        /// leaving sibling nodes' entries intact.
+        #[laravel::test(app = crate::testing::testing)]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_purge_node_state_removes_only_target_key(app: Application) {
+            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+            let live = Live::start(&[("a", &a), ("b", &b)]).await;
+            let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
+            let store = bucket(&live.gateway, &s.subject_prefix).await.unwrap();
+
+            for (name, kp) in [("a", &a), ("b", &b)] {
+                let conn = live.node(name, kp).await;
+                let js = jetstream::new(conn);
+                kv::put(
+                    &js,
+                    kv::node_state_subject(&s.subject_prefix, name),
+                    node_state_bytes(name, uuid::Uuid::new_v4(), 1),
+                )
+                .await
+                .unwrap();
+            }
+            assert!(store.get("a").await.unwrap().is_some());
+            assert!(store.get("b").await.unwrap().is_some());
+
+            purge_node_state(&s, "a").await.unwrap();
+            assert!(
+                store.get("a").await.unwrap().is_none(),
+                "purged node key must return nothing"
+            );
+            assert!(
+                store.get("b").await.unwrap().is_some(),
+                "sibling node key must remain intact"
+            );
         }
     }
 }

@@ -20,20 +20,21 @@ use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
     InstallOutcome, ROLES,
     state::{
-        AgentState, BrokerConnectionState, BrokerHealth, BrokerObservation, DesiredTool,
-        DnsObservation, DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
+        AgentState, BrokerConnectionState, BrokerHealth, DesiredTool, DnsObservation,
+        DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
         DnsResolutionObservation, HealthReason, HealthStatus, KernelObservation, KnownRoles,
-        NodeState, PrivateRouteHealth, STATE_FRESH_SECS, TimeObservation, WireGuardHealth,
-        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
+        NodeState, PrivateRouteHealth, TimeObservation, WireGuardHealth, WireGuardInterfaceState,
+        WireGuardObservation, WireGuardPeerHealth,
     },
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{db, presence::Liveness};
 
-/// A node's state and when the bucket stored it.
-type Received = (Arc<NodeState>, DateTime<Utc>);
+/// A node's state, when the bucket stored it, and its content digest.
+type Received = (Arc<NodeState>, DateTime<Utc>, [u8; 32]);
 
 /// A node report with the Gateway transport configuration used when comparing it for drift.
 #[derive(Debug)]
@@ -72,50 +73,25 @@ impl NodeStates {
         }
     }
 
-    /// Stores every report, returning whether the reboot marker, the kernel/time/DNS facts, or the WireGuard, broker
-    /// and DNS resolution facts changed. Sampling times and traffic counters alone are no change.
+    /// Stores every report, returning whether its content digest changed from the previous state.
+    /// Sampling times, traffic counters, `boot_id`, and `seq` alone are no change, so unchanged
+    /// keepalive puts return `false` and emit nothing.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
+        let digest = content_digest(&state);
         let state = Arc::new(state);
         self.reported
             .write()
             .expect("node state write lock is not poisoned")
-            .insert(state.node.clone(), (Arc::clone(&state), received_at));
+            .insert(
+                state.node.clone(),
+                (Arc::clone(&state), received_at, digest),
+            );
         let previous = self
             .reports
             .write()
             .expect("node state write lock is not poisoned")
-            .insert(state.node.clone(), (Arc::clone(&state), received_at));
-        let previous = previous
-            .as_ref()
-            .filter(|(_, at)| is_fresh(*at, received_at));
-        previous.is_some_and(|(report, _)| report.reboot_required) != state.reboot_required
-            || previous
-                .and_then(|(report, _)| report.kernel.as_ref())
-                .map(KernelObservation::facts)
-                != state.kernel.as_ref().map(KernelObservation::facts)
-            || previous
-                .and_then(|(report, _)| report.time.as_ref())
-                .map(TimeObservation::facts)
-                != state.time.as_ref().map(TimeObservation::facts)
-            || previous
-                .and_then(|(report, _)| report.dns.as_ref())
-                .map(DnsObservation::facts)
-                != state.dns.as_ref().map(DnsObservation::facts)
-            || previous
-                .and_then(|(report, _)| report.wireguard.as_ref())
-                .map(wireguard_facts)
-                != state.wireguard.as_ref().map(wireguard_facts)
-            || previous
-                .and_then(|(report, _)| report.broker.as_ref())
-                .map(BrokerObservation::facts)
-                != state.broker.as_ref().map(BrokerObservation::facts)
-            || previous
-                .and_then(|(report, _)| report.dns_resolution.as_ref())
-                .map(DnsResolutionObservation::facts)
-                != state
-                    .dns_resolution
-                    .as_ref()
-                    .map(DnsResolutionObservation::facts)
+            .insert(state.node.clone(), (state, received_at, digest));
+        previous.is_none_or(|(_, _, prev_digest)| prev_digest != digest)
     }
 
     /// Checks and records `(boot_id, seq)` ordering for a `NodeState` KV put.
@@ -142,22 +118,19 @@ impl NodeStates {
         true
     }
 
-    /// Projects a converge receipt or doctor report without making a journal replay look like a new
-    /// observation, and without overwriting agent facts or `(boot_id, seq)` ordering.
+    /// Projects a converge receipt or doctor report without letting a replayed older receipt
+    /// overwrite a newer report, and without overwriting agent facts or `(boot_id, seq)` ordering.
     pub fn record_receipt(&self, mut state: NodeState, now: DateTime<Utc>) {
         let seen_at = state.observed_at.min(now);
-        if !is_fresh(seen_at, now) {
-            return;
-        }
         let mut reports = self
             .reports
             .write()
             .expect("node state write lock is not poisoned");
         if reports
             .get(&state.node)
-            .is_none_or(|(current, _)| state.observed_at > current.observed_at)
+            .is_none_or(|(current, _, _)| state.observed_at > current.observed_at)
         {
-            if let Some((current, _)) = reports.get(&state.node) {
+            if let Some((current, _, _)) = reports.get(&state.node) {
                 if state.agent.is_none() {
                     state.agent = current.agent.clone();
                 }
@@ -166,7 +139,8 @@ impl NodeStates {
                     state.seq = current.seq;
                 }
             }
-            reports.insert(state.node.clone(), (Arc::new(state), seen_at));
+            let digest = content_digest(&state);
+            reports.insert(state.node.clone(), (Arc::new(state), seen_at, digest));
         }
     }
 
@@ -207,30 +181,27 @@ impl NodeStates {
             .remove(node);
     }
 
-    /// The node's last report from the node state bucket when it arrived less than [`STATE_FRESH_SECS`] before `now`,
-    /// whatever converge receipts arrived since.
-    pub fn reported(&self, node: &str, now: DateTime<Utc>) -> Option<NodeState> {
+    /// The node's last report from the node state bucket, whatever converge receipts arrived since.
+    pub fn reported(&self, node: &str) -> Option<NodeState> {
         self.reported
             .read()
             .expect("node state read lock is not poisoned")
             .get(node)
-            .filter(|(_, at)| is_fresh(*at, now))
-            .map(|(state, _)| state.as_ref().clone())
+            .map(|(state, _, _)| state.as_ref().clone())
     }
 
-    /// The node's state when it arrived less than [`STATE_FRESH_SECS`] before `now`.
-    pub fn fresh(&self, node: &str, now: DateTime<Utc>) -> Option<NodeState> {
+    /// The node's latest state (from the node state bucket or a newer converge/doctor receipt).
+    pub fn latest(&self, node: &str) -> Option<NodeState> {
         self.reports
             .read()
             .expect("node state read lock is not poisoned")
             .get(node)
-            .filter(|(_, at)| is_fresh(*at, now))
-            .map(|(state, _)| state.as_ref().clone())
+            .map(|(state, _, _)| state.as_ref().clone())
     }
 
     /// The node's newest state and when it arrived, however old.
     pub fn newest(&self, node: &str) -> Option<(Observation, DateTime<Utc>)> {
-        let (state, at) = self
+        let (state, at, _) = self
             .reports
             .read()
             .expect("node state read lock is not poisoned")
@@ -285,7 +256,7 @@ impl NodeStates {
     /// Calls `f` with every bucket report and converge receipt held for any node, however old.
     fn for_each_known(&self, mut f: impl FnMut(&NodeState)) {
         for map in [&self.reports, &self.reported] {
-            for (state, _) in map
+            for (state, _, _) in map
                 .read()
                 .expect("node state read lock is not poisoned")
                 .values()
@@ -306,9 +277,122 @@ pub fn settings_applied(report: &NodeState, node: &db::Node) -> bool {
             .is_some_and(|r| r.applied.as_deref() == Some(r.planned.as_str()))
 }
 
-/// Whether a state that arrived at `at` still counts at `now`.
-pub fn is_fresh(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    now - at < TimeDelta::seconds(STATE_FRESH_SECS)
+/// Canonical content digest of a [`NodeState`], excluding sampling timestamps, traffic counters,
+/// `boot_id`, and `seq`. Used by [`NodeStates::record`] so every applied state change emits
+/// `node.updated` while unchanged keepalive puts emit nothing.
+fn content_digest(state: &NodeState) -> [u8; 32] {
+    #[derive(Serialize)]
+    struct DigestInput<'a> {
+        apt_auto_upgrades_disabled: Option<bool>,
+        fleet_root_ca_sha256: Option<&'a str>,
+        reboot_required: bool,
+        kernel: Option<serde_json::Value>,
+        time: Option<serde_json::Value>,
+        dns: Option<serde_json::Value>,
+        roles: &'a std::collections::BTreeMap<String, orbit_proto::state::RoleState>,
+        tools: &'a std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+        tool_names:
+            &'a std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+        tool_updates: &'a std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, orbit_proto::state::ToolUpdateState>,
+        >,
+        settings: &'a str,
+        reserved: &'a std::collections::BTreeMap<String, String>,
+        apt_repositories:
+            &'a std::collections::BTreeMap<String, orbit_proto::state::AptRepositoryState>,
+        role_settings: Option<&'a str>,
+        pki: Option<&'a str>,
+        runtimes: Option<&'a str>,
+        station: Option<&'a str>,
+        station_observation: Option<&'a orbit_proto::station::StationObservation>,
+        bridge_address: Option<&'a str>,
+        firewall: Option<FirewallState>,
+        wireguard_peer: Option<&'a orbit_proto::state::WireGuardPeerState>,
+        wireguard: Option<(Option<serde_json::Value>, Option<Vec<HealthStatus>>)>,
+        broker: Option<serde_json::Value>,
+        dns_resolution: Option<serde_json::Value>,
+        instance_power: &'a std::collections::BTreeMap<u64, orbit_proto::PowerState>,
+        vm_templates: &'a [String],
+        agent: Option<&'a AgentState>,
+    }
+
+    let NodeState {
+        apt_auto_upgrades_disabled,
+        fleet_root_ca_sha256,
+        reboot_required,
+        kernel,
+        time,
+        dns,
+        node: _,
+        observed_at: _,
+        roles,
+        tools,
+        tool_names,
+        tool_updates,
+        tool_updates_checked_at: _,
+        settings,
+        reserved,
+        apt_repositories,
+        role_settings,
+        pki,
+        runtimes,
+        station,
+        station_observation,
+        bridge_address,
+        firewall,
+        wireguard_peer,
+        wireguard,
+        broker,
+        dns_resolution,
+        instance_power,
+        vm_templates,
+        agent,
+        boot_id: _,
+        seq: _,
+    } = state;
+
+    let input = DigestInput {
+        apt_auto_upgrades_disabled: *apt_auto_upgrades_disabled,
+        fleet_root_ca_sha256: fleet_root_ca_sha256.as_deref(),
+        reboot_required: *reboot_required,
+        kernel: kernel
+            .as_ref()
+            .and_then(|k| serde_json::to_value(k.facts()).ok()),
+        time: time
+            .as_ref()
+            .and_then(|t| serde_json::to_value(t.facts()).ok()),
+        dns: dns
+            .as_ref()
+            .and_then(|d| serde_json::to_value(d.facts()).ok()),
+        roles,
+        tools,
+        tool_names,
+        tool_updates,
+        settings,
+        reserved,
+        apt_repositories,
+        role_settings: role_settings.as_deref(),
+        pki: pki.as_deref(),
+        runtimes: runtimes.as_deref(),
+        station: station.as_deref(),
+        station_observation: station_observation.as_ref(),
+        bridge_address: bridge_address.as_deref(),
+        firewall: *firewall,
+        wireguard_peer: wireguard_peer.as_ref(),
+        wireguard: wireguard.as_ref().map(wireguard_facts),
+        broker: broker
+            .as_ref()
+            .and_then(|b| serde_json::to_value(b.facts()).ok()),
+        dns_resolution: dns_resolution
+            .as_ref()
+            .and_then(|d| serde_json::to_value(d.facts()).ok()),
+        instance_power,
+        vm_templates,
+        agent: agent.as_ref(),
+    };
+    let bytes = serde_json::to_vec(&input).expect("NodeState digest input serializes");
+    Sha256::digest(bytes).into()
 }
 
 /// Only a managed Linux node can supply kernel facts for a node view or receipt.
@@ -340,7 +424,9 @@ pub fn dns_observation<'a>(node: &db::Node, report: &'a NodeState) -> Option<&'a
 
 /// The WireGuard facts that move `node.updated`: the agent's facts and each peer's handshake reading, so a handshake
 /// that expires is a change while one that renews is not.
-fn wireguard_facts(observation: &WireGuardObservation) -> impl PartialEq + '_ {
+fn wireguard_facts(
+    observation: &WireGuardObservation,
+) -> (Option<serde_json::Value>, Option<Vec<HealthStatus>>) {
     let statuses: Option<Vec<HealthStatus>> = observation.peers.as_ref().map(|peers| {
         let at = parse_rfc3339(observation.observed_at.as_deref());
         peers
@@ -353,17 +439,19 @@ fn wireguard_facts(observation: &WireGuardObservation) -> impl PartialEq + '_ {
 
 // Observed health signals: WireGuard, the NATS broker, DNS resolution and the active private route.
 //
-// Every signal reads the same way, through [`evidence`]: `unknown` whenever the Hub lacks fresh evidence (an agentless
-// Node, an expired presence heartbeat, no report within [`STATE_FRESH_SECS`], an observation the report lacks or one
-// sampled well before its report), and `failing` only for a failure the agent measured in a fresh observation. A
-// signal is an observation: it never enters [`items`] or [`health`], so it never marks a Node out of sync and never
-// starts a repair.
+// Every signal reads the same way, through [`evidence`]: `unknown` whenever the Hub lacks live evidence (an agentless
+// Node, an offline Node, no report stored yet, an observation the report lacks, or one sampled well before its report),
+// and `failing` only for a failure the agent measured while online. A signal is an observation: it never enters
+// [`items`] or [`health`], so it never marks a Node out of sync and never starts a repair.
+
+/// Maximum lag between a network probe's sampling time and the [`NodeState`] report that carries it.
+const OBSERVATION_MAX_LAG_SECS: i64 = 75;
 
 /// How long WireGuard keeps a session after its handshake (`REJECT_AFTER_TIME`). A peer that keeps its tunnel alive
 /// renews it every two minutes, so a handshake older than this means no session.
 pub const HANDSHAKE_LIFETIME_SECS: i64 = 180;
 
-/// The fresh evidence for one observed signal of `node`, or why there is none. `report` is the node's last report
+/// The live evidence for one observed signal of `node`, or why there is none. `report` is the node's last report
 /// from the node state bucket ([`NodeStates::reported`]); `pick` takes the signal's observation and its sampling time
 /// from it.
 pub fn evidence<'a, T>(
@@ -382,7 +470,7 @@ pub fn evidence<'a, T>(
     let (observation, observed_at) = pick(report).ok_or(HealthReason::NotReported)?;
     // Both times come from the agent's clock, so clock skew to the Hub does not matter.
     let observed_at = parse_rfc3339(observed_at)
-        .filter(|at| is_fresh(*at, report.observed_at))
+        .filter(|at| report.observed_at - *at < TimeDelta::seconds(OBSERVATION_MAX_LAG_SECS))
         .ok_or(HealthReason::StaleObservation)?;
     Ok((observation, observed_at))
 }
@@ -1333,6 +1421,8 @@ pub fn plan(
 
 #[cfg(test)]
 mod tests {
+    use orbit_proto::state::BrokerObservation;
+
     use super::*;
     use orbit_proto::state::RoleState;
     use std::collections::BTreeMap;
@@ -1808,7 +1898,7 @@ mod tests {
         assert!(states.record(report.clone(), now));
         report.kernel.as_mut().unwrap().observed_at = Some(now.to_rfc3339());
         assert!(!states.record(report.clone(), now));
-        assert_eq!(states.fresh("n1", now).unwrap().kernel, report.kernel);
+        assert_eq!(states.latest("n1").unwrap().kernel, report.kernel);
         report.kernel.as_mut().unwrap().installed_version = Some("6.8.0-86.87".into());
         assert!(states.record(report.clone(), now));
         report.reboot_required = true;
@@ -1817,35 +1907,104 @@ mod tests {
         assert!(states.record(report.clone(), now));
         report.kernel = kernel;
         assert!(states.record(report.clone(), now));
-        assert!(states.record(report, now + TimeDelta::seconds(STATE_FRESH_SECS)));
+        // An unchanged keepalive arriving much later emits no update.
+        assert!(!states.record(report, now + TimeDelta::seconds(120)));
     }
 
     #[test]
-    fn states_go_stale() {
+    fn states_stay_current_past_75s() {
         let states = NodeStates::default();
         let now = Utc::now();
-        states.record(observed(), now - TimeDelta::seconds(STATE_FRESH_SECS + 1));
-        assert!(states.fresh("n1", now).is_none());
-        states.record(observed(), now - TimeDelta::seconds(5));
-        assert!(states.fresh("n1", now).is_some());
-        assert!(states.fresh("n2", now).is_none());
+        let old = now - TimeDelta::minutes(10);
+        states.record(observed(), old);
+        assert!(states.latest("n1").is_some());
+        assert!(states.reported("n1").is_some());
+        assert!(states.newest("n1").is_some());
+        assert!(states.latest("n2").is_none());
+        assert!(states.reported("n2").is_none());
     }
 
     #[test]
-    fn a_replayed_receipt_cannot_replace_a_new_report_or_make_old_state_fresh() {
+    fn record_emits_for_roles_tools_firewall_vm_templates_and_instance_power_but_not_keepalive() {
         let states = NodeStates::default();
         let now = Utc::now();
-        let mut receipt = observed();
-        receipt.observed_at = now - TimeDelta::seconds(STATE_FRESH_SECS);
-        states.record_receipt(receipt.clone(), now);
-        assert!(states.newest("n1").is_none());
+        let mut report = observed();
+        report.boot_id = Some(Uuid::new_v4());
+        report.seq = 1;
+        assert!(states.record(report.clone(), now), "first report emits");
 
-        receipt.observed_at = now - TimeDelta::seconds(2);
+        // Unchanged keepalive with newer timestamp and incremented seq emits nothing.
+        let mut keepalive = report.clone();
+        keepalive.observed_at = now + TimeDelta::minutes(5);
+        keepalive.seq = 2;
+        assert!(
+            !states.record(keepalive.clone(), now + TimeDelta::minutes(5)),
+            "unchanged keepalive must not emit"
+        );
+
+        // Roles change emits.
+        let mut changed = keepalive.clone();
+        changed.roles.insert("app-dev".into(), role(true));
+        changed.seq = 3;
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(6)));
+        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(7)));
+
+        // Tools change emits.
+        changed
+            .tools
+            .entry("apt".into())
+            .or_default()
+            .insert("ripgrep".into(), "14.1.0".into());
+        changed.seq = 4;
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(8)));
+        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(9)));
+
+        // Firewall change emits.
+        changed.firewall = Some(FirewallState {
+            mode: orbit_proto::firewall::PolicyMode::Enforce,
+            detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
+            transport_ports: None,
+            in_sync: Some(false),
+            wireguard_listen_port: None,
+        });
+        changed.seq = 5;
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(10)));
+        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(11)));
+
+        // vm_templates change emits.
+        changed.vm_templates = vec!["orbit-macos-base".into()];
+        changed.seq = 6;
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(12)));
+        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(13)));
+
+        // instance_power change emits.
+        changed
+            .instance_power
+            .insert(42, orbit_proto::PowerState::Asleep);
+        changed.seq = 7;
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(14)));
+        assert!(!states.record(changed, now + TimeDelta::minutes(15)));
+    }
+
+    #[test]
+    fn a_replayed_receipt_cannot_replace_a_new_report() {
+        let states = NodeStates::default();
+        let now = Utc::now();
         let mut newest = observed();
         newest.observed_at = now - TimeDelta::seconds(1);
         states.record(newest.clone(), now);
+
+        let mut receipt = observed();
+        receipt.observed_at = now - TimeDelta::seconds(120);
+        receipt.settings = "old-receipt".into();
         states.record_receipt(receipt, now);
-        assert_eq!(states.fresh("n1", now), Some(newest));
+        assert_eq!(states.latest("n1"), Some(newest));
+
+        let mut newer_receipt = observed();
+        newer_receipt.observed_at = now;
+        newer_receipt.settings = "newer-receipt".into();
+        states.record_receipt(newer_receipt.clone(), now);
+        assert_eq!(states.latest("n1"), Some(newer_receipt));
     }
 
     #[test]
@@ -2327,7 +2486,7 @@ mod tests {
 
         // An observation sampled long before its report is stale: unknown.
         let mut stale = disconnected.clone();
-        let old = rfc3339(now - TimeDelta::seconds(STATE_FRESH_SECS));
+        let old = rfc3339(now - TimeDelta::seconds(OBSERVATION_MAX_LAG_SECS));
         stale.broker.as_mut().unwrap().observed_at = Some(old.clone());
         stale.wireguard.as_mut().unwrap().observed_at = Some(old);
         let broker = broker_health(&node, Liveness::Online, Some(&stale), CONFIGURED);
@@ -2572,7 +2731,7 @@ mod tests {
         let mut agentless = node.clone();
         agentless.agent = false;
         let mut stale = report.clone();
-        let old = rfc3339(now - TimeDelta::seconds(STATE_FRESH_SECS));
+        let old = rfc3339(now - TimeDelta::seconds(OBSERVATION_MAX_LAG_SECS));
         private_probe(&mut stale).observed_at = Some(old.clone());
         stale
             .dns_resolution

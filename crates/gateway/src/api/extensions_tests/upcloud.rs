@@ -266,7 +266,7 @@ async fn report_peer(s: &TestState) {
         .await
         .unwrap()
         .unwrap();
-    let mut observed = s.node_states.fresh("edge", Utc::now()).unwrap();
+    let mut observed = s.node_states.latest("edge").unwrap();
     observed.wireguard_peer = Some(orbit_proto::state::WireGuardPeerState {
         input_digest: orbit_proto::state::wireguard_peer_input_digest(&input).unwrap(),
         public_key: db::get_node("edge")
@@ -592,7 +592,7 @@ async fn exercise_enforce(s: &TestState, remote: &Shared) {
         r.server["firewall_public_default_incoming_action"] = json!("drop");
         r.writes.clear();
     }
-    let mut observed = s.node_states.fresh("edge", Utc::now()).unwrap();
+    let mut observed = s.node_states.latest("edge").unwrap();
     let firewall = observed.firewall.as_mut().unwrap();
     firewall.mode = orbit_proto::firewall::PolicyMode::Enforce;
     firewall.detected_mode = Some(firewall.mode);
@@ -797,7 +797,7 @@ async fn report_peer_for(s: &TestState, node: &str) {
         .await
         .unwrap()
         .unwrap();
-    let mut observed = s.node_states.fresh(node, Utc::now()).unwrap();
+    let mut observed = s.node_states.latest(node).unwrap();
     observed.wireguard_peer = Some(orbit_proto::state::WireGuardPeerState {
         input_digest: orbit_proto::state::wireguard_peer_input_digest(&input).unwrap(),
         public_key: db::get_node(node)
@@ -1204,7 +1204,7 @@ async fn private_app_prod_worker_and_web_keep_backend_ports_out_of_public_policy
         db::set_role("prod-worker", "ingress", "active", now)
             .await
             .unwrap();
-        let mut obs = s.node_states.fresh("prod-worker", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("prod-worker").unwrap();
         obs.roles.insert(
             "ingress".into(),
             serde_json::from_value(json!({"planned":"abc","applied":"abc","drift":[]})).unwrap(),
@@ -1405,7 +1405,7 @@ async fn mixed_roles_direct_public_routes_and_exposure_transitions(app: Applicat
 
         // Remove ingress role from dual-node: reconcile tightens and removes 80/443 TCP and QUIC.
         db::delete_role("dual-node", "ingress").await.unwrap();
-        let mut obs = s.node_states.fresh("dual-node", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("dual-node").unwrap();
         obs.roles.remove("ingress");
         s.node_states.record(obs, Utc::now());
         tick().await;
@@ -1418,7 +1418,7 @@ async fn mixed_roles_direct_public_routes_and_exposure_transitions(app: Applicat
         db::set_role("dual-node", "ingress", "active", now)
             .await
             .unwrap();
-        let mut obs = s.node_states.fresh("dual-node", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("dual-node").unwrap();
         obs.roles.insert(
             "ingress".into(),
             serde_json::from_value(json!({"planned":"abc","applied":"abc","drift":[]})).unwrap(),
@@ -1943,7 +1943,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
         db::node_settings::set_settings("prev-ingress", &changed_ports)
             .await
             .unwrap();
-        let mut obs = s.node_states.fresh("prev-ingress", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("prev-ingress").unwrap();
         obs.role_settings = Some(changed_ports.digest());
         s.node_states.record(obs, Utc::now());
         let writes_before_port_mismatch = prev_ingress_remote.lock().unwrap().writes.len();
@@ -1968,7 +1968,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
         db::node_settings::set_settings("prev-ingress", &defaults)
             .await
             .unwrap();
-        let mut obs = s.node_states.fresh("prev-ingress", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("prev-ingress").unwrap();
         obs.role_settings = Some(defaults.digest());
         s.node_states.record(obs, Utc::now());
 
@@ -1992,7 +1992,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
             .await
             .unwrap();
         db::delete_role("prev-ingress", "ingress").await.unwrap();
-        let mut obs = s.node_states.fresh("prev-ingress", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("prev-ingress").unwrap();
         obs.roles.remove("ingress");
         s.node_states.record(obs, Utc::now());
         let writes_before_switch = prev_ingress_remote.lock().unwrap().writes.len();
@@ -2034,7 +2034,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
         db::set_role("prev-ingress", "ingress", "active", now)
             .await
             .unwrap();
-        let mut obs = s.node_states.fresh("prev-ingress", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("prev-ingress").unwrap();
         obs.roles.insert(
             "ingress".into(),
             serde_json::from_value(json!({"planned":"abc","applied":"abc","drift":[]})).unwrap(),
@@ -2117,7 +2117,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
         db::set_role("vpn-spoke", "ingress", "active", now)
             .await
             .unwrap();
-        let mut obs = s.node_states.fresh("vpn-spoke", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("vpn-spoke").unwrap();
         obs.roles.insert(
             "ingress".into(),
             serde_json::from_value(json!({"planned":"abc","applied":"abc","drift":[]})).unwrap(),
@@ -2139,7 +2139,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
         // Remove ingress again and restore active DirectRoutes state, plus add an operator allow rule
         // on vpn-spoke to prove unrelated operator rules survive VPN staging + tightening.
         db::delete_role("vpn-spoke", "ingress").await.unwrap();
-        let mut obs = s.node_states.fresh("vpn-spoke", Utc::now()).unwrap();
+        let mut obs = s.node_states.latest("vpn-spoke").unwrap();
         obs.roles.remove("ingress");
         s.node_states.record(obs, Utc::now());
         let op_id = db::firewall::insert(
@@ -2546,7 +2546,7 @@ async fn udp_return_validation_simulator_four_resolvers_four_ntp_rotation_and_le
 
         let set_telemetry = |time: Value, dns: Value| {
             let now = Utc::now();
-            let mut state = s.node_states.fresh("app-prod-priv", now).unwrap();
+            let mut state = s.node_states.latest("app-prod-priv").unwrap();
             state.observed_at = now;
             state.time = serde_json::from_value(time).unwrap();
             state.dns = serde_json::from_value(dns).unwrap();
@@ -2723,7 +2723,7 @@ async fn udp_return_validation_simulator_four_resolvers_four_ntp_rotation_and_le
             &s,
             Method::POST,
             &preview_path,
-            Some(make_profile(superset)),
+            Some(make_profile(superset.clone())),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{review}");
@@ -2744,6 +2744,48 @@ async fn udp_return_validation_simulator_four_resolvers_four_ntp_rotation_and_le
         .await;
         assert_eq!(st, StatusCode::OK, "{selected}");
         assert_eq!(selected["data"]["udp_return_coverage"]["status"], "covered");
+
+        // Online quiet node with a >75 s old report still evaluates UDP return coverage as covered
+        // and passes policy inspection, while taking it offline marks coverage incomplete.
+        let old_at = Utc::now() - chrono::TimeDelta::minutes(10);
+        let mut old_state = s.node_states.latest("app-prod-priv").unwrap();
+        old_state.observed_at = old_at;
+        s.node_states.record(old_state, old_at);
+        let (st, quiet_shown) = call(&s, Method::GET, &node_path, None).await;
+        assert_eq!(st, StatusCode::OK, "{quiet_shown}");
+        assert_eq!(
+            quiet_shown["data"]["udp_return_coverage"]["status"],
+            "covered"
+        );
+        let (st, quiet_preview) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(superset.clone())),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{quiet_preview}");
+
+        crate::presence::test_heartbeat("app-prod-priv", old_at)
+            .await
+            .unwrap();
+        let (st, offline_shown) = call(&s, Method::GET, &node_path, None).await;
+        assert_eq!(st, StatusCode::OK, "{offline_shown}");
+        assert_eq!(
+            offline_shown["data"]["udp_return_coverage"]["status"],
+            "incomplete"
+        );
+        let (st, offline_preview) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(superset)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{offline_preview}");
+        crate::presence::test_heartbeat("app-prod-priv", Utc::now())
+            .await
+            .unwrap();
 
         // Verify all 10 explicit UDP return rules (8 observed + 2 manual rotation extras) are
         // written verbatim and #185 private app-prod gains zero public web ports.

@@ -126,11 +126,15 @@ pub(super) async fn show(node: &str) -> HostResult<Value> {
         let state = laravel::resolve::<orbit_gateway_core::AppState>()
             .await
             .map_err(storage)?;
-        let fresh = state.node_states.fresh(node, chrono::Utc::now());
+        let observed = state
+            .presence
+            .is_online(node)
+            .then(|| state.node_states.latest(node))
+            .flatten();
         Some(policy::evaluate_udp_return_coverage(
             &sel.profile,
-            fresh.as_ref().and_then(|s| s.time.as_ref()),
-            fresh.as_ref().and_then(|s| s.dns.as_ref()),
+            observed.as_ref().and_then(|s| s.time.as_ref()),
+            observed.as_ref().and_then(|s| s.dns.as_ref()),
             None,
         ))
     } else {
