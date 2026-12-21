@@ -349,6 +349,17 @@ impl Session {
         profile: ProfileSelector,
         policy: PagePolicy,
     ) -> (PageHandle, DocumentId) {
+        self.create_in(url, profile, policy, "the new page's document commit")
+    }
+
+    /// [`Self::create_with`], naming `stage` if the commit never arrives.
+    fn create_in(
+        &self,
+        url: &str,
+        profile: ProfileSelector,
+        policy: PagePolicy,
+        stage: &str,
+    ) -> (PageHandle, DocumentId) {
         let page = self
             .proxy
             .create_page(PageRequest {
@@ -360,7 +371,7 @@ impl Session {
                 scale_milli: 1000,
             })
             .expect("create page");
-        let document = self.committed(page.id(), url);
+        let document = self.committed_in(page.id(), url, stage);
         (page, document)
     }
 
@@ -372,7 +383,12 @@ impl Session {
 
     /// Waits for `page`'s document at `url` to commit.
     fn committed(&self, page: PageId, url: &str) -> DocumentId {
-        wait_event(&self.proxy, |event| match event {
+        self.committed_in(page, url, "the document commit")
+    }
+
+    /// [`Self::committed`], naming `stage` on timeout.
+    fn committed_in(&self, page: PageId, url: &str, stage: &str) -> DocumentId {
+        wait_event_in(&self.proxy, stage, |event| match event {
             HostToClient::DocumentCommitted(commit) if commit.page == page && commit.url == url => {
                 Some(commit.document)
             }
@@ -390,7 +406,12 @@ impl Session {
 
     /// Waits for `page`'s next picker.
     fn picker(&self, page: PageId) -> PickerRequest {
-        wait_event(&self.proxy, |event| match event {
+        self.picker_in(page, "the file picker")
+    }
+
+    /// [`Self::picker`], naming `stage` on timeout.
+    fn picker_in(&self, page: PageId, stage: &str) -> PickerRequest {
+        wait_event_in(&self.proxy, stage, |event| match event {
             HostToClient::Picker(picker) if picker.page == page => Some(picker.clone()),
             _ => None,
         })
@@ -398,7 +419,12 @@ impl Session {
 
     /// Waits for a `StaleReply` refusal.
     fn stale_reply(&self) {
-        wait_event(&self.proxy, |event| match event {
+        self.stale_reply_in("the stale-reply refusal");
+    }
+
+    /// [`Self::stale_reply`], naming `stage` on timeout.
+    fn stale_reply_in(&self, stage: &str) {
+        wait_event_in(&self.proxy, stage, |event| match event {
             HostToClient::Rejected {
                 reason: RejectReason::StaleReply,
                 ..
@@ -461,7 +487,16 @@ fn connect(dir: &Path) -> HostProxy {
 }
 
 /// The next event `pick` accepts, skipping the rest; panics after [`EVENT_TIMEOUT`].
-fn wait_event<T>(proxy: &HostProxy, mut pick: impl FnMut(&HostToClient) -> Option<T>) -> T {
+fn wait_event<T>(proxy: &HostProxy, pick: impl FnMut(&HostToClient) -> Option<T>) -> T {
+    wait_event_in(proxy, "a matching host event", pick)
+}
+
+/// [`wait_event`], naming `stage` in the timeout panic so a failure points at its step.
+fn wait_event_in<T>(
+    proxy: &HostProxy,
+    stage: &str,
+    mut pick: impl FnMut(&HostToClient) -> Option<T>,
+) -> T {
     let deadline = Instant::now() + EVENT_TIMEOUT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -471,8 +506,10 @@ fn wait_event<T>(proxy: &HostProxy, mut pick: impl FnMut(&HostToClient) -> Optio
                     return found;
                 }
             }
-            Err(ProxyError::Timeout) => panic!("no matching host event in {EVENT_TIMEOUT:?}"),
-            Err(err) => panic!("host connection failed: {err}"),
+            Err(ProxyError::Timeout) => {
+                panic!("waiting for {stage}: no matching host event in {EVENT_TIMEOUT:?}")
+            }
+            Err(err) => panic!("waiting for {stage}: host connection failed: {err}"),
         }
     }
 }
@@ -793,7 +830,8 @@ fn respond(mut stream: TcpStream) {
         ),
         "/picker" => (
             "200 OK",
-            "<!doctype html><html><head><title>picker</title></head><body style=\"margin:0\">\
+            "<!doctype html><html><head><title>picker</title></head>\
+             <body style=\"margin:0;background:rgb(255,0,255)\">\
              <input id=\"f\" type=\"file\" accept=\".txt,image/png\" \
              style=\"position:fixed;left:0;top:0;width:100vw;height:100vh;opacity:0.01\">\
              <script>window.__events = [];\
@@ -1571,17 +1609,42 @@ fn js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled(session: &mut 
     page.close().expect("close");
 }
 
+/// Waits until `/picker` can take a click at (100, 100): the document has loaded, the file
+/// input's box covers the point, and the fixture's own background has been painted into the
+/// offscreen frame (a blank first frame does not count). Reads no host events, so nothing the
+/// click later raises can be skipped.
+fn picker_ready(page: &mut PageHandle, document: DocumentId, origin: &str) {
+    wait_value(
+        page,
+        document,
+        origin,
+        "document.readyState === 'complete' && (() => {\
+           const r = document.getElementById('f').getBoundingClientRect();\
+           return r.left <= 100 && r.right > 100 && r.top <= 100 && r.bottom > 100;\
+         })()",
+        &json!(true),
+    );
+    // BGRA: the fixture's magenta body, seen through the near-transparent input.
+    wait_pixel(page, |px| px[0] > 200 && px[1] < 50 && px[2] > 200);
+}
+
 /// (8) `<input type="file">` reaches the controller as a `PickerRequest`; its `PickerReply`
 /// selects a file, and an empty one cancels.
 fn file_pickers_route_to_the_controller(session: &mut Session) {
     let origin = session.site_a.clone();
-    let (mut page, document) = session.create(&format!("{origin}/picker"));
+    let (mut page, document) = session.create_in(
+        &format!("{origin}/picker"),
+        ProfileSelector::Shared,
+        PagePolicy::default(),
+        "the /picker document commit",
+    );
     let id = page.id();
     let chosen = session.dir.join("chosen.txt");
     std::fs::write(&chosen, b"twelve bytes").expect("write chosen file");
 
+    picker_ready(&mut page, document, &origin);
     click(&mut page, 100.0, 100.0);
-    let picker = session.picker(id);
+    let picker = session.picker_in(id, "the first picker after the first click");
     assert_eq!(picker.mode, PickerMode::Open, "a single-file picker");
     assert!(
         picker.accept_types.iter().any(|t| t == ".txt"),
@@ -1599,10 +1662,11 @@ fn file_pickers_route_to_the_controller(session: &mut Session) {
     );
     page.reply_picker(picker.id, Vec::new())
         .expect("late reply");
-    session.stale_reply();
+    session.stale_reply_in("the stale-reply refusal of the late picker reply");
 
+    picker_ready(&mut page, document, &origin);
     click(&mut page, 100.0, 100.0);
-    let again = session.picker(id);
+    let again = session.picker_in(id, "the second picker after the second click");
     assert_ne!(again.id, picker.id, "every picker has its own id");
     page.reply_picker(again.id, Vec::new()).expect("cancel");
     wait_value(
