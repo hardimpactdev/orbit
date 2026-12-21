@@ -277,7 +277,7 @@ class Matching(unittest.TestCase):
         self.assertEqual(callers.shape("/api/v1/* is permitted)"), "/api/v1/*")
 
 
-class Mutations(unittest.TestCase):
+class _MutationTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._input_files = [(rel, (ROOT / rel).read_bytes()) for rel in callers.inputs(ROOT)]
@@ -331,6 +331,8 @@ class Mutations(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+
+class Mutations(_MutationTestBase):
     def test_the_sparse_copy_passes(self):
         self.assertEqual(problems(self.tmp), [])
 
@@ -450,7 +452,7 @@ class Mutations(unittest.TestCase):
                             for f in found), found)
 
 
-class Regressions(Mutations):
+class Regressions(_MutationTestBase):
     """Changes that an independent review found passing: each must now fail, and say where."""
 
     def json_row(self, rel: str, shape: str, **site) -> None:
@@ -642,6 +644,12 @@ class CommanderReal(unittest.TestCase):
         cls.doc, (cls.calls, _, _) = checkout()
         cls.view = callers.commander_view(ROOT, callers.load(ROOT), cls.calls, cls.doc)
 
+    def run_checkout(self, *argv):
+        with mock.patch.object(callers, "inventory", return_value=checkout()[1]) as scan:
+            result = run(*argv)
+            scan.assert_called_once_with(ROOT, self.doc)
+            return result
+
     def test_no_request_is_unresolved_and_the_counts_are_exact(self):
         self.assertEqual(self.view["problems"], [])
         self.assertEqual(self.view["counts"], COUNTS)
@@ -685,19 +693,19 @@ class CommanderReal(unittest.TestCase):
                 self.assertTrue(d["owner"] and d["impact"])
 
     def test_the_subcommand_lists_every_request_and_exits_zero(self):
-        code, out = run("commander")
+        code, out = self.run_checkout("commander")
         self.assertEqual(code, 0, out)
         self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 0, station 13 "
                       "(0 GAP)", out)
         self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 30)
         self.assertNotIn("UNRESOLVED", out)
         self.assertNotIn("FAIL", out)
-        code, out = run("commander", "--json", "-")
+        code, out = self.run_checkout("commander", "--json", "-")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["counts"], {**COUNTS, "inventory_problems": 0})
 
     def test_the_check_summary_carries_the_commander_counts(self):
-        code, out = run("check")
+        code, out = self.run_checkout("check")
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out.removeprefix("callers: "))["commander"], COUNTS)
 
@@ -737,7 +745,7 @@ class Document245(unittest.TestCase):
         self.assertEqual(callers.EXCLUDABLE, {})
 
 
-class Commander(Mutations):
+class Commander(_MutationTestBase):
     """Each Commander rule fails with its exact line, on a disposable sparse copy."""
 
     def block(self, change) -> None:
