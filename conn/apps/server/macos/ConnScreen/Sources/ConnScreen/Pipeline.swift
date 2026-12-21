@@ -459,6 +459,11 @@ final class VideoPipeline: @unchecked Sendable {
                     self.queue.async { self.encoded(output, epoch: epochNow) }
                 }
                 if status == noErr, let next {
+                    if candidate == .hevc && !next.usingHardwareAcceleration {
+                        connLog("HEVC encoder is software-only; falling back to H.264")
+                        next.invalidate()
+                        continue
+                    }
                     encoder = next
                     activeCodec = next.codec
                     lastPTS = .invalid

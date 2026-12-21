@@ -414,10 +414,14 @@ final class FrameGuardTests: XCTestCase {
     func testCodecNegotiationAndFallbackToH264() throws {
         final class StubEncoder: FrameEncoder {
             let codec: VideoCodec
-            let usingHardwareAcceleration = true
-            init(codec: VideoCodec) { self.codec = codec }
+            let usingHardwareAcceleration: Bool
+            private(set) var invalidated = false
+            init(codec: VideoCodec, usingHardwareAcceleration: Bool = true) {
+                self.codec = codec
+                self.usingHardwareAcceleration = usingHardwareAcceleration
+            }
             func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, forceKeyFrame: Bool) -> OSStatus { noErr }
-            func invalidate() {}
+            func invalidate() { invalidated = true }
         }
 
         final class ConfigSink: VideoSink {
@@ -486,7 +490,34 @@ final class FrameGuardTests: XCTestCase {
         XCTAssertEqual(fallbackAttempts, [.h264, .hevc, .h264])
         XCTAssertTrue(sink2.errors.isEmpty)
 
-        // 3. Wire JSON decoding: absent codecs, unknown codecs ignored, and config serializes codec.
+        // 3. Software-only HEVC opens with noErr -> invalidated and falls back to H.264
+        //    (H.264 keeps its software path).
+        var swAttempts: [VideoCodec] = []
+        var swHevcEncoder: StubEncoder?
+        let queue3 = DispatchQueue(label: "test.codec.software-hevc-fallback")
+        let sink3 = ConfigSink()
+        let pipeline3 = VideoPipeline(
+            queue: queue3,
+            owner: 12,
+            encoderFactory: { codec, _, _, _, _ in
+                swAttempts.append(codec)
+                let stub = StubEncoder(codec: codec, usingHardwareAcceleration: false)
+                if codec == .hevc { swHevcEncoder = stub }
+                return (stub, noErr)
+            },
+            displayProvider: { _ in fakeDisplay }
+        )
+        pipeline3.sink = sink3
+        queue3.sync {
+            pipeline3.applyConfigurationForTesting()
+            pipeline3.reconfigure(ConfigureRequest(codecs: [.hevc, .h264]))
+        }
+        XCTAssertEqual(sink3.configs.map(\.codec), [.h264, .h264])
+        XCTAssertEqual(swAttempts, [.h264, .hevc, .h264])
+        XCTAssertEqual(swHevcEncoder?.invalidated, true, "rejected software HEVC encoder must be invalidated")
+        XCTAssertTrue(sink3.errors.isEmpty)
+
+        // 4. Wire JSON decoding: absent codecs, unknown codecs ignored, and config serializes codec.
         let oldConfigure = try JSONDecoder().decode(
             ClientMessage.self,
             from: Data(#"{"type":"configure","max_width":2880,"max_height":1800,"fps":60}"#.utf8)
