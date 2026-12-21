@@ -1058,7 +1058,10 @@ async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_i
         rounds_settled(&app, &[task]).await;
         assert_eq!(oldest_red(&s).await, json!(task));
 
-        // Closed unmerged: no longer open work, but its red check stays recorded.
+        // Closed unmerged: no longer open work, but its red check stays recorded. Closing it also starts the task's
+        // cancel, which waits for the task lock held here and then reads GitHub live: reopened by then, nothing ends.
+        let host = app.resolve::<dyn Host>().await;
+        let lock = host.try_lock("tasks", &task.to_string()).unwrap();
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("closed");
         tick().await;
         // The group's other red pull requests are the open red work now.
@@ -1080,8 +1083,11 @@ async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_i
 
         // Reopened on the same head, the veto still holds and the pull request is open red work again.
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("open");
+        drop(lock);
+        crate::extensions::settle_background().await;
         tick().await;
         assert_eq!(oldest_red(&s).await, json!(task));
+        assert!(operations("tasks.cancel").await.is_empty());
     })
     .await;
 }

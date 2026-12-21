@@ -9,7 +9,8 @@ use crate::{
 use orbit_proto::{
     action,
     replica::{
-        Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, RootTransfer, Step, Verified,
+        Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, RootTransfer, StagedInner, Step,
+        Verified,
     },
 };
 use serde::de::DeserializeOwned;
@@ -20,21 +21,21 @@ use uuid::Uuid;
 type Phases = Map<String, Value>;
 
 fn record(phases: &mut Phases, name: &str, since: Instant) {
-    phases.insert(name.into(), timing(since));
+    phases.insert(name.into(), timing(secs(since)));
 }
 
-fn timing(since: Instant) -> Value {
-    json!({"state": "done", "seconds": secs(since)})
+fn timing(seconds: f64) -> Value {
+    json!({"state": "done", "seconds": seconds})
 }
 
 async fn timed<T: DeserializeOwned>(
     state: &AppState,
     p: &Plan,
     step: Step,
-) -> Result<(T, Value), JobError> {
+) -> Result<(T, f64), JobError> {
     let start = Instant::now();
     let result = send(state, p, step).await?;
-    Ok((result, timing(start)))
+    Ok((result, secs(start)))
 }
 
 pub fn start(state: &AppState, op: db::Operation) {
@@ -236,17 +237,11 @@ async fn copy(
     if !before.complete(p.nested.is_some()) {
         return Err(stale());
     }
-    let request = |part, verified_version: Option<String>| Step::Offer {
-        part,
-        recipient: recipient.clone(),
-        expected: before.clone(),
-        inner_transfer: mode,
-        inner_base_snapshot: mode
-            .filter(|_| part == Part::Inner)
-            .and(verified_version)
+    let base_snapshot = |version: Option<String>| {
+        version
             .filter(|v| crate::api::instances::valid_commit(v))
             .map(|v| format!("seed-{v}"))
-            .filter(|seed| *seed != p.snapshot),
+            .filter(|seed| *seed != p.snapshot)
     };
     let nested_refresh = p.nested.is_some() && mode == Some(InnerTransfer::ZfsRefresh);
     let mut claim = None;
@@ -258,11 +253,17 @@ async fn copy(
         };
         let root_refresh = part == Part::Container && root.is_some();
         let inner_refresh = part == Part::Inner && mode.is_some();
-        let offer: Offer = if let Some(offer) = prepared.take() {
-            offer
+        let verified_version = check(state, p).await?;
+        let t = Instant::now();
+        let (request, staged_secs) = if let Some((staged, elapsed)) = prepared.take() {
+            (
+                Step::OfferStagedInner {
+                    recipient: recipient.clone(),
+                    staged,
+                },
+                elapsed,
+            )
         } else {
-            let verified_version = check(state, p).await?;
-            let t = Instant::now();
             if root_refresh || nested_refresh || inner_refresh {
                 claim = Some(stage_claim(state, p).await.map_err(db_err)?);
                 check(state, p).await?;
@@ -270,11 +271,20 @@ async fn copy(
             if root_refresh || inner_refresh {
                 replicas::track_stages(p, part).await.map_err(db_err)?;
             }
-            let offer = send(state, p, request(part, verified_version)).await?;
-            record(phases, offer_phase, t);
-            offer
+            (
+                Step::Offer {
+                    part,
+                    recipient: recipient.clone(),
+                    expected: before.clone(),
+                    inner_transfer: mode,
+                    inner_base_snapshot: base_snapshot(verified_version.filter(|_| inner_refresh)),
+                },
+                0.0,
+            )
         };
-        let overlap = part == Part::Container && nested_refresh && offer.concurrent_parts;
+        let offer: Offer = send(state, p, request).await?;
+        phases.insert(offer_phase.into(), timing(staged_secs + secs(t)));
+        let overlap = part == Part::Container && nested_refresh && offer.stage_inner;
         let operation = offer.operation.clone();
         let verified_version = check(state, p).await?;
         let pull = match offer.inner_transfer {
@@ -289,19 +299,26 @@ async fn copy(
             replicas::track_stages(p, Part::Inner)
                 .await
                 .map_err(db_err)?;
-            // Drain both RPCs before Finish or failure cleanup can reach the source.
+            // Incus allows only 30s for the source WebSockets. Overlap local staging
+            // only, and drain both orders even when one fails before cleanup can run.
+            let stage = Step::StageInner {
+                expected: before.clone(),
+                inner_base_snapshot: base_snapshot(verified_version),
+            };
             let (root, inner) = tokio::join!(
                 timed::<Value>(state, p, pull),
-                timed::<Offer>(state, p, request(Part::Inner, verified_version)),
+                timed::<StagedInner>(state, p, stage),
             );
             let (_, elapsed) = root?;
-            phases.insert(pull_phase.into(), elapsed);
-            let (offer, elapsed) = inner?;
-            phases.insert("inner_offer".into(), elapsed);
-            prepared = Some(offer);
+            phases.insert(pull_phase.into(), timing(elapsed));
+            let (staged, elapsed) = inner?;
+            if staged.generation != p.generation {
+                return Err(stale());
+            }
+            prepared = Some((staged, elapsed));
         } else {
             let (_, elapsed) = timed::<Value>(state, p, pull).await?;
-            phases.insert(pull_phase.into(), elapsed);
+            phases.insert(pull_phase.into(), timing(elapsed));
         }
         let t = Instant::now();
         send::<Value>(state, p, Step::Finish { part, operation }).await?;
@@ -348,65 +365,93 @@ pub async fn recover(state: AppState) {
 
 pub(crate) async fn cleanup(state: &AppState) -> db::Result<bool> {
     use futures::{StreamExt, stream};
-    let mut pending = stream::iter(replicas::pending().await?)
-        .map(|r| async move {
-            let p = r.plan;
-            if r.stage.is_none()
-                && !r.staging
-                && super::kinds::instances::seed_held(state, p.instance_id as i64)
-            {
-                return Ok::<bool, laravel::Error>(false); // The last create will wake us.
-            }
-            let node = if r.staging { &p.source } else { &p.destination };
-            if !state.presence.is_online(node) {
-                return Ok(true);
-            }
-            let _claim;
-            let step = if let Some(part) = r.stage {
-                _claim = stage_claim(state, &p).await?;
-                if !replicas::stage_retired(&p, part).await? {
-                    return Ok(false);
-                }
-                if part == Part::Container {
-                    Step::RemoveRootStage
-                } else if r.staging {
-                    Step::CleanupSourceStage
-                } else {
-                    Step::CleanupDestinationStage
-                }
-            } else {
-                Step::Cleanup {
-                    staging: r.staging,
-                    expected: r.identity,
-                }
-            };
-            match send::<Value>(state, &p, step).await {
-                Ok(receipt)
-                    if receipt["generation"] == p.generation.to_string()
-                        && (r.stage.is_none()
-                            || (r.stage == Some(Part::Container)
-                                && receipt["root_stage_removed"] == true)
-                            || (r.stage == Some(Part::Inner)
-                                && receipt["stage_removed"] == true
-                                && receipt["source"] == r.staging)) =>
-                {
-                    if let Some(part) = r.stage {
-                        replicas::stage_cleaned(&p, part, r.staging).await?;
-                    } else {
-                        replicas::cleaned(p.generation, r.staging).await?;
+    // The agent excludes every other order for a generation on that node.
+    // Queue its removals together so blocked siblings never consume worker slots.
+    let mut groups = std::collections::BTreeMap::new();
+    for r in replicas::pending().await? {
+        let node = if r.staging {
+            &r.plan.source
+        } else {
+            &r.plan.destination
+        };
+        groups
+            .entry((node.clone(), r.plan.generation))
+            .or_insert_with(Vec::new)
+            .push(r);
+    }
+    let mut pending = stream::iter(groups)
+        .map(|((node, generation), group)| async move {
+            let mut retry = false;
+            for r in group {
+                // Returning early would drop other groups' stage claims during agent deletion.
+                match cleanup_one(state, &node, r).await {
+                    Ok(pending) => retry |= pending,
+                    Err(e) => {
+                        tracing::warn!(%e, %generation, node, "replica cleanup still pending");
+                        retry = true;
                     }
-                    Ok(false)
-                }
-                _ => {
-                    tracing::warn!(generation=%p.generation, node, "replica cleanup still pending");
-                    Ok(true)
                 }
             }
+            retry
         })
         .buffer_unordered(4);
     let mut retry = false;
     while let Some(outcome) = pending.next().await {
-        retry |= outcome?;
+        retry |= outcome;
     }
     Ok(retry)
+}
+
+async fn cleanup_one(state: &AppState, node: &str, r: replicas::Resource) -> db::Result<bool> {
+    let p = r.plan;
+    if r.stage.is_none()
+        && !r.staging
+        && super::kinds::instances::seed_held(state, p.instance_id as i64)
+    {
+        return Ok(false); // The last create will wake us.
+    }
+    if !state.presence.is_online(node) {
+        return Ok(true);
+    }
+    let _claim;
+    let step = if let Some(part) = r.stage {
+        _claim = stage_claim(state, &p).await?;
+        if !replicas::stage_retired(&p, part).await? {
+            return Ok(false);
+        }
+        if part == Part::Container {
+            Step::RemoveRootStage
+        } else if r.staging {
+            Step::CleanupSourceStage
+        } else {
+            Step::CleanupDestinationStage
+        }
+    } else {
+        Step::Cleanup {
+            staging: r.staging,
+            expected: r.identity,
+        }
+    };
+    match send::<Value>(state, &p, step).await {
+        Ok(receipt)
+            if receipt["generation"] == p.generation.to_string()
+                && (r.stage.is_none()
+                    || (r.stage == Some(Part::Container)
+                        && receipt["root_stage_removed"] == true)
+                    || (r.stage == Some(Part::Inner)
+                        && receipt["stage_removed"] == true
+                        && receipt["source"] == r.staging)) =>
+        {
+            if let Some(part) = r.stage {
+                replicas::stage_cleaned(&p, part, r.staging).await?;
+            } else {
+                replicas::cleaned(p.generation, r.staging).await?;
+            }
+            Ok(false)
+        }
+        _ => {
+            tracing::warn!(generation=%p.generation, node, "replica cleanup still pending");
+            Ok(true)
+        }
+    }
 }

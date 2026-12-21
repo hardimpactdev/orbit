@@ -571,6 +571,8 @@ struct Container<'a> {
     /// A create's base branch, where a copy's branch the origin lacks starts ([`CreateParams::base_branch`]).
     base_branch: Option<String>,
     deploy_origin: DeployOrigin,
+    /// Only a deploy fetch can establish the trusted main revision for root tooling.
+    tool_commit: Option<String>,
     source: Option<Source>,
     agent_home_files: Option<Vec<AgentHomeFile>>,
     seed_archive: Option<SeedArchive>,
@@ -634,6 +636,7 @@ impl<'a> Container<'a> {
             branch: None,
             base_branch: None,
             deploy_origin: DeployOrigin::Manual,
+            tool_commit: None,
             source: None,
             agent_home_files: None,
             seed_archive: None,
@@ -1509,16 +1512,19 @@ impl Machine for Container<'_> {
         )
         .map_err(|e| ActionError::coded("instance.container_fetch_failed", format_args!("{e}")))?
         .ok_or_else(|| format!("the origin has no branch {branch}"))?;
-        let Some(wanted) = wanted else {
-            return Ok(head);
-        };
-        if !mirror_has_first_parent(&self.mirror, &branch, wanted)? {
+        if let Some(wanted) = wanted
+            && !mirror_has_first_parent(&self.mirror, &branch, wanted)?
+        {
             return Err(ActionError::coded(
                 "deployment.commit_not_on_branch",
                 format_args!("{wanted} is not on {branch}'s first-parent chain"),
             ));
         }
-        Ok(wanted.to_owned())
+        let commit = wanted.unwrap_or(&head);
+        // Either the fetched tip itself or a verified first parent. A create never runs this fetch.
+        self.tool_commit =
+            (self.nested.is_some() && branch == super::fleet::BRANCH).then(|| commit.to_owned());
+        Ok(commit.to_owned())
     }
 
     fn workspace(&mut self) -> Result<Workspace, ActionError> {
@@ -2112,6 +2118,12 @@ fi
         let mut github = fleet::github_repository(&self.url)
             .and_then(|repository| GitHub::new(&repository, self.token.as_deref()).ok());
         let origin = Origin {
+            tools: fleet::Tools::for_deploy(
+                &self.url,
+                &self.mirror,
+                self.tool_commit.as_deref(),
+                commit,
+            )?,
             on_main: Box::new(on_main),
             releases: github.as_mut().map(|g| g as &mut dyn Releases),
         };

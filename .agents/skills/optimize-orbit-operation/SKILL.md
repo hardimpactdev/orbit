@@ -60,24 +60,52 @@ For wins and rejected trials, link evidence to the mechanism, affected path, con
 
 After each merged optimization PR or completed measurement cycle, update the matching report in Orbit Documents under `reports/` before starting the next cycle. Update this skill at the same time only if a durable lesson or rule changed.
 
-## Live baselines · 20 Dec 2026
+## Live baselines and practical floors · 21 Dec 2026
 
-The 38 merged optimization PRs include 25 in Wave 1 through #600, 6 in Wave 2 (#651, #652, #667, #668, #725, #726) and 7 in Wave 3 (#741, #742, #749, #751, #752, #761, #764). Including the two skill syncs (#645, #731), 40/40 consecutive PRs passed CI on the first run and merged. Opus 5.5 independently reviewed all 40. Remeasure on the target fleet. All phase times below are in seconds, including fields ending in `_ms`.
+The 52 prior PRs include 49 optimization and reliability PRs across four waves and 3 skill syncs (#645, #731, #773).
 
-| Operation | Wall time | Phase breakdown or outcome |
+- **Wave 1** — 25 through #600 (Orbit report 339).
+- **Wave 2** — 6 (#651, #652, #667, #668, #725, #726).
+- **Wave 3** — 7 (#741, #742, #749, #751, #752, #761, #764).
+- **Wave 4** — 11 shipped or green (#775, #778, #779, #780, #781, #782, #783, #785, #786, #790, #793).
+
+Remeasure on the target fleet.
+
+- **Core Rust `tasks.check`** (live task 793 after #761) — 850–882 s → 141.0 s. `orbit / test` 572.6 s → 90.7 s, live NATS 219.9 s → 5.3 s, `gateway-inventory` 41.4 s → 28.0 s.
+- **Fleet `node.converge`** — Median ~10 s, full 8-node agent upgrade 64.4 s. 100% `ok` after 6/6 `tool.agent_update_busy` failures.
+
+Revisit these practical floors only if policy or hardware changes.
+
+| Operation | Wall time | Dominant work or constraint |
 | --- | --- | --- |
-| `instance.deploy` on the nested default instance, dual binary | 29.0 s | `fleet` 17.9 (`runtime_ms` 10.7, `agents_ms` 1.0), `seed` 4.3 |
-| Nested default instance, single binary | 25.7–25.9 s | One binary changed |
-| Nested default instance, unchanged | 12.2 s | `fleet` 1.6 (`runtime_ms` 0.9), `seed` 4.4 |
-| `instance.replica` | Shark 26–35 s, Sabre 24–39 s | 0% failures, down from 32.4% at 85–117 s |
-| Linux task `instance.create` | 12.9–21.5 s | 100% from seed. Incus copy and systemd account for ~92% of `container`. Orbit file work takes ~0.4–0.6 s. |
-| macOS `instance.create` on `nick` | 35.9–36.6 s | `conn` 0.2 (70× faster than 14–22). VM `start` 26–30 and guest `checkout` 4.6–8.9 dominate. |
-| Fleet `node.converge` | Median ~10 s, full 8-node agent upgrade 64.4 s | 100% `ok` after 6/6 `tool.agent_update_busy` failures |
-| Linux `tasks.check` | 14–15 min before tuning | Two steps took 81–93% combined. `orbit / test` fell from 572.6 to 192.4 s and live NATS from 219.9 to 40.7 s. |
+| `instance.create` | Linux ~14–18 s, macOS ~36 s | Incus copy and systemd on Linux. VM start and guest checkout on macOS. |
+| `instance.destroy` | 0.4–5.6 s | — |
+| `instance.replica` | ~31–33 s | Root and inner pulls |
+| `instance.deploy` | ~13–23 s | Nested fleet and seed |
+| `cluster.*` active DNS transitions that require grace | ~31.7 s | `DNS_TTL + 1` (31 s) and 0.7 s of work |
+| `gateway.release` | ~17–23 s | Backup, swap and 3 s proof |
+| `macos.app_sign` | ~4.5–22 s | Apple codesign and verification |
+| `macos.polar_release` | ~37 s | iPhone delivery |
+
+## Wave 4 lessons
+
+Fable 5.2 and Astra 6.3 audited the first 40 PRs (Waves 1–3 plus #645 and #731). The floor audit also covered less frequent operations.
+
+- **Deploy gate** (PR #775) — Match `runtime.rs` in `tools/main_deploy_ready.py`. Check planner support before passing `--releases-only` to skip cold `cargo metadata` on cacheless CI runners. Check the 900 s deadline inside the loop and bound each subprocess by the remaining time.
+- **Pending wakes** (PR #778) — In `ext-tasks` (`merged.rs`, `wake.rs`), coalesce duplicate automatic `tasks.complete` operations under the task lock while a safety wake is pending. This eliminated the 0.8 s burst of `tasks.instance_waking` failures (38/54 live operations). Keep the manual 409 and unsaved-work guard.
+- **Guest deadlines** (PR #779) — On `conn.session_hold` failure, report the redacted subcommand and exit code or signal. Share one 25 s deadline across CLI and revocation HTTP calls in `macos/vmpal/guest.rs` and `conn_guest.rs` to fit 30 s redelivery and the Gateway’s 60 s timeout.
+- **Planner tests** (PR #780) — In `tools/ci-plan/test_*.py`, cache parsed workflow YAML and compiled GitHub expressions. Deep-copy workflows per test. Shark ran the same suite in 25.31 s, down from 48.37 s (1.91× faster, 373 passed, 75 skipped).
+- **Package selection** (PR #781) — In `monorepo/check.py`, pass `CONN_SERVER_PACKAGES` from `sel.conn_jobs()` to `conn/apps/server/tools/check.sh --group rust`. A warm single-crate check on Shark fell from 160.99 to 43.32 s (73.1% faster). Keep the default profile. `CARGO_PROFILE_DEV_DEBUG=0` raised fresh-target time from 204.28 to 211.61 s.
+- **Task publication** (PR #782) — In `gateway-projects/src/github/git_push.rs`, fetch the pinned base with `--depth=1`. If staging or `git push --dry-run` fails, retry once with full history before the single push. Across 12 matched pairs on Orbit’s 3,755-commit history, median local Git time fell from 5.84 to 2.51 s (2.32× faster, no persistent cache).
+- **Busy agent swaps** (PR #783) — In `gateway_release/automation/fleet.rs`, retry `ActiveOrders` 20 times at 60 s intervals. Reserve 30, 60 and 120 s for `ReplicaTransfer`. Shorten the admission grace in `agent/executor/bus.rs` from 30 to 3 s so 8–10 min `tasks.check` runs neither pause releases nor repeatedly block new orders for 30 s.
+- **Conn Server receipts** (PR #785) — Write optional `CONN_CHECK_TIMINGS_FILE` JSONL with pure Bash escaping in `conn/apps/server/tools/check-lib.sh`. In `monorepo/check.py`, expand the task receipt (#742) with `clippy`, `test`, `gateway-api` and `release tools` timings. Fall back to the parent step for missing, invalid or incomplete data. Cap display at 64 steps and count failures by command.
+- **Replica deadlines** (PR #786) — Overlap only inner staging with `root_pull`. Open the inner Incus migration and relay after root `Finish`. The Incus 7.0.2 source WebSocket deadline (30 s) expires before Orbit’s relay window (90 s). Serialize cleanup per `(node, generation)`. Isolate database errors and drain sibling deletions before retrying so each keeps its stage claim.
+- **Terminal receipts** (PR #790) — In `agent-tools/agent_install/`, try each terminal `tool.update` write up to 3 times, 100 ms apart. On exhaustion retain the plan and recover it at startup even without a `Swapping` record. In `agent/observer/mod.rs`, poll pending installs every 250 ms for up to 15 s after startup. Send one immediate terminal heartbeat to save up to ~5 s with no steady-state overhead.
+- **Fleet helpers** (PR #793) — On trusted `hardimpactdev/orbit` `main` deploys, batch the SHA-256, non-symlink and `0:0:755` checks in `agent/executor/instance/fleet.rs`. Atomically replace each mismatched helper in `/usr/local/sbin/` (`fanout-fleet`, `orbit-runtime-refresh`) as `root:root` with mode `0755`. Unchanged deploys need no extra container execs.
 
 ## Wave 3 lessons
 
-- **Busy agent swaps** (PR #741, `944b3298c7`) — If orders outlast the drain deadline, report `BusyReason::ActiveOrders` through the existing install record and heartbeat. Let release automation retry each busy node after 30, 60 and 120 s.
+- **Busy reasons** (PR #741, `944b3298c7`) — If orders outlast the drain deadline, report `BusyReason::ActiveOrders` through the existing install record and heartbeat. Apply the retry budget for that reason (#783).
 - **Check receipts** (PR #742, `6ac1601d90`) — Time each `tasks.check` step before tuning Clippy or compilation. Honoring `ORBIT_CHECK_REPORT_PATH` fixed `report: null` on Linux `orbit` checks. Read bounded per-step `seconds` from the redacted `OperationOutput`.
 - **Gateway inventory** (PR #749, `939c0830f9`) — Collect callers and non-calls in one pass with `validate_with_non_calls`. Cache scans only for read-only checkouts (39.8 to 30.6 s on Shark, 41.4 to 29.3 s live).
 - **Cargo features** (PR #751, `68d5d86707`) — A smaller `cargo test -p` set can change feature unification and recompile 24–40 crates (119–138 s). For live NATS, reuse the `orbit / test` package list plus any extra `nats_packages` (0.5 s warm build, zero recompiles). Run with `--test-threads=4` (5.4 s on smaller suites).
@@ -88,7 +116,7 @@ The 38 merged optimization PRs include 25 in Wave 1 through #600, 6 in Wave 2 (#
 
 ## Wave 2 lessons
 
-- **Live attribution** (PRs #651, #725) — Use instance phase timings to spot duplicate fleet probes. Check the installed `/usr/local/sbin/fanout-fleet` in each nested outer container before crediting a change. A Rust deploy can leave the old helper in place. Refresh it via `tooling_push` or a base image rebuild.
+- **Live attribution** (PRs #651, #725) — Use instance phase timings to spot duplicate fleet probes. Check the installed `/usr/local/sbin/fanout-fleet` in each nested outer container before crediting a change. Outside trusted `main` deploys (#793), refresh stale helpers via `tooling_push` or a base image rebuild.
 - **macOS restarts** (PR #652) — A `WatchPaths` reload just before Orbit’s `kickstart -k` can trigger consecutive restarts. The default 10 s `launchd` throttle (`ThrottleInterval`) can cost 14–16 s. Use `launchctl bootout` for both agents, reset state while stopped, then `bootstrap` and `kickstart` without `-k`. Inside `vmpal exec`, use `home=${HOME:-$(cd ~ && pwd)}` because an unset `$HOME` aborts under `set -u`.
 - **Independent work** (PRs #667, #668) — Fetch published Gateway and Agent binaries concurrently with `fetch_many` and `join_all`. During `seed`, stop `app-dev` and `app-prod` in parallel before stopping `gateway`. Start `gateway` first, then start both siblings in parallel. Preserve rollback on partial failure.
 - **First heartbeat** (PR #668) — Record each node’s UTC cutoff between `stop` and `start`. A cutoff taken after restart can miss the immediate heartbeat and add a full 5 s `HEARTBEAT_INTERVAL_SECS`.
@@ -156,7 +184,7 @@ In replica `Step::Finish` (#469), always wait for source `finish_migration` befo
 - Keep the newest 5 paired `seed-*` snapshots by creation time on nested default instances (2 on ordinary default instances). Pass the optional `inner_base_snapshot` hint on inner `ZfsRefresh` offers to find a common ancestor across deploys. Keep the strict 2-snapshot limit on stage and wire (PRs #416, #493).
 - Forward negotiated `inner_transfer` on `Part::Container` offers. Under the instance lock, Source still validates inner snapshot identity. Skip cloning and snapshotting `inner-<gen>` for `ZfsRefresh`. Stage it lazily on snapshot fallback (#512, `root_offer` fell from 6.5–15.2 s to 0.8–2.1 s).
 - Serialize `migrate_volume` refreshes per live volume on Source. Never run simultaneous `volume_offer` calls on one source stage. Both races reproducibly fail with `fsfreeze --freeze ...: Device or resource busy` (`opt-pr3-lab`). A failed refresh can erase the destination’s previous snapshot.
-- Overlap Destination’s `root_pull` with Source’s `inner_offer` only when `Offer::concurrent_parts` permits it during rolling upgrades. Scope relays, waiters and firewall grants by `(Uuid, Part)` (#580, hid 8.1–27.8 s of `inner_offer` per run).
+- Scope relays, waiters and firewall grants by `(Uuid, Part)` (#580). During rolling upgrades, check `Offer::stage_inner` before sending `Step::StageInner` (#786). Keep mixed-version transfers sequential. See `proto/replica.rs`, `agent/executor/instance/replica/` and `gateway-instances/src/operations/replicas.rs`.
 - Keep the persistent root stage only on the destination (#431). Refresh from one snapshot with explicit `architecture`, `instance_only: true, refresh: true`, then clone the snapshot explicitly. Incus negotiates `RSYNC` (size and mtime, as in `release/split.rs`) and preserves hard links, UID/GID, xattrs, ACLs, capabilities and `user.orbit.*` config. Refresh removes prior stage snapshots automatically. ZFS retains `@deleted-<uuid>` for active clones.
 - Name root stages `replica-stage-<id>-<12-hex-src>-build`. Include the source node digest in destination stage names to avoid collisions when a default instance moves. End scratch and stage container names in `-build` so non-nested `node.converge` skips file pushes (`roles/instances.rs`).
 - Select stale stages with `NOT EXISTS (... enabled = 1 ...)`. Include `AND r.source=json_extract(g.plan,'$.source')` inside the subquery so moves release old stages. Testing `enabled = 0` leaks stages after node deletion cascades or default instance swaps.

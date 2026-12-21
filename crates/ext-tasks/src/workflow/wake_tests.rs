@@ -32,6 +32,8 @@ pub(crate) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 pub(crate) const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
 pub(crate) const NAME: &str = "task-1-copy";
 pub(crate) const INSTANCE: i64 = 41;
+/// The fleet domain suffix of the fake Gateway.
+pub(crate) const PREVIEW_SUFFIX: &str = "fleet.test";
 /// GitHub's ID for the task's repository.
 const REPOSITORY_ID: i64 = 1_486_801_149;
 
@@ -135,6 +137,8 @@ pub(crate) struct Fake {
     pub(crate) annotation_purge_refusal: Mutex<Option<Refusal>>,
     pub(crate) annotation_drain_refusal: Mutex<Option<Refusal>>,
     pub(crate) instance_override: Mutex<Option<InstanceOverride>>,
+    /// The Route core answers for a domain, while set: an interactive Linux task's private preview.
+    pub(super) preview_route: Mutex<Option<RouteFacts>>,
     /// Projects `project_by_id` finds no longer, and each Conn environment's access; one not set is missing.
     pub(crate) missing_projects: Mutex<Vec<i64>>,
     /// Whether the Project serves the web, so an interactive task may start on a Linux copy.
@@ -452,7 +456,7 @@ impl Host for Fake {
     }
 
     fn domain_suffix(&self) -> &str {
-        unreachable!("domain_suffix")
+        PREVIEW_SUFFIX
     }
 
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
@@ -1112,7 +1116,13 @@ impl Host for Fake {
     }
 
     fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>> {
-        unreachable!("route")
+        let route = self
+            .preview_route
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|route| route.domain == domain);
+        Box::pin(async move { Ok(route) })
     }
 
     fn instance_public_proxies(&self, instance: i64) -> BoxFuture<'_, HostResult<Vec<RouteFacts>>> {
@@ -1395,6 +1405,10 @@ struct MergeQueue {
     state: Mutex<Option<HostResult<orbit_extension::task_merge::PullRequestState>>>,
     /// How many times `pull_state` read the pull request.
     state_reads: Mutex<usize>,
+    /// GitHub's answer to `close_pull_request`; unset, the pull request closes.
+    close: Mutex<Option<HostResult<orbit_extension::task_merge::PullRequestState>>>,
+    /// Each pull request `close_pull_request` closed, in order, with the Host steps called before it.
+    closed: Mutex<Vec<(u64, Vec<&'static str>)>>,
 }
 
 impl TaskMergeQueue for MergeQueue {
@@ -1441,6 +1455,20 @@ impl TaskMergeQueue for MergeQueue {
                     "GitHub is down.",
                 ))
             })
+        })
+    }
+
+    fn close_pull_request(
+        &self,
+        _project: i64,
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::PullRequestState>> {
+        Box::pin(async move {
+            let before = laravel::container::resolve::<Fake>().await.unwrap().calls();
+            self.closed.lock().unwrap().push((number, before));
+            self.close.lock().unwrap().clone().unwrap_or(Ok(
+                orbit_extension::task_merge::PullRequestState::ClosedUnmerged,
+            ))
         })
     }
 
@@ -4043,6 +4071,9 @@ mod task_teardown_safety;
 #[path = "task_history_capture.rs"]
 mod task_history_capture;
 
+#[path = "cancel_pull_request.rs"]
+mod cancel_pull_request;
+
 #[path = "publication_tests.rs"]
 mod publication_tests;
 
@@ -4066,6 +4097,9 @@ mod annotator_reservation_tests;
 
 #[path = "annotator_late_arrival_tests.rs"]
 mod annotator_late_arrival_tests;
+
+#[path = "interactive_feedback_tests.rs"]
+mod interactive_feedback_tests;
 
 #[path = "annotator_intake_tests.rs"]
 mod annotator_intake_tests;

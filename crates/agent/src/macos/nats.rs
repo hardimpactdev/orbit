@@ -34,7 +34,7 @@ use crate::journal::Journal;
 use crate::orders::{
     ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
 };
-use orbit_agent::conn_guest::{Guest as _, GuestInstances, IssueParams};
+use orbit_agent::conn_guest::{GuestInstances, IssueParams};
 use orbit_agent::conn_relay::Relay;
 
 const LAUNCHD_LABEL: &str = "dev.hardimpact.orbit-agent";
@@ -974,7 +974,10 @@ fn conn_session_issue(ctx: &MacContext, params: &Value) -> Result<Value, String>
         serde_json::from_value(params.clone()).map_err(|e| format!("invalid params: {e}"))?;
     p.check()?;
     let guest = conn_guest(ctx);
-    orbit_agent::conn_guest::session_issue(&|args| guest.cli(p.instance_id, args), &p)
+    orbit_agent::conn_guest::session_issue(
+        &|args, deadline| guest.cli_until(p.instance_id, args, deadline),
+        &p,
+    )
 }
 
 /// `conn.host_session_issue`: a session of the Mac's own Conn Server, the launchd job of the `primary_user` (or a

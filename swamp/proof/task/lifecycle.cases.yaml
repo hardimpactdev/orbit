@@ -31,8 +31,16 @@
 # `merged_at`; crates/ext-tasks proves the same against a fake Host and merge queue, with a merge recorded during a
 # cancel winning and the history captured before a live-confirmed completion (`workflow::wake_tests::complete_tests`,
 # `task_history_capture_runs_before_a_live_confirmed_completion_and_never_archives`). The unsaved-work gate itself, `force: true`,
-# the empty-body compatibility and the safety wake's timeout are proven in crates/ext-tasks against a fake Host
-# (`task_teardown_safety`). A Backlog draft's private source link refused for a caller without Gateway access, read
+# the empty-body compatibility, duplicate merge notifications during a safety wake, and recovery after a failed
+# or timed-out wake are proven in crates/ext-tasks against a fake Host
+# (`task_teardown_safety`). `task:cancel` closing a published pull request (taken out of the merge queue first) before
+# any teardown, `github.unavailable` leaving the task, its start attempt and its Instance as they were with or without
+# `force`, a pull request Orbit can never close (gone, a fork, another author) not holding the cancel, a merge that wins
+# the race (directly or after GitHub refuses the close with `422`) refused with `tasks.not_cancellable` and ended as
+# merged, a signed pull request closed without a merge cancelling its task once, and late review, `/fix`, check and
+# status deliveries after the end being ignored are proven over a mock GitHub in
+# crates/gateway/src/api/extensions_tests/tasks_merge/cancel.rs and against a fake Host in crates/ext-tasks
+# (`workflow::wake_tests::cancel_pull_request`), since a proof Project's task pull requests are not on GitHub. A Backlog draft's private source link refused for a caller without Gateway access, read
 # back as null by one, and the whole draft rolled back when its record fails are proven in crates/ext-tasks against a
 # fake Host (`brief::draft::tests`), since every proof caller holds Gateway access; a Save and start that fails to record
 # its start rolling back, and its pending start left in backlog by a Gateway restart, are proven there and in

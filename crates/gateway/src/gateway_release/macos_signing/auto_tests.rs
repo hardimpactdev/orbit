@@ -333,6 +333,16 @@ fn write_downloaded_zip(dir: &Path, bytes: &[u8]) -> DownloadedArtifactZip {
 }
 
 fn make_signing_agent(calls: Arc<AtomicUsize>, signed_tarball: Arc<Vec<u8>>) -> Arc<Agent> {
+    make_recording_signing_agent(calls, signed_tarball, Arc::default())
+}
+
+/// [`make_signing_agent`] that also records the helper set of every Commander signing order mini
+/// receives (and echoes into its receipt).
+fn make_recording_signing_agent(
+    calls: Arc<AtomicUsize>,
+    signed_tarball: Arc<Vec<u8>>,
+    commander_helpers: Arc<Mutex<Vec<Vec<ApprovedHelper>>>>,
+) -> Arc<Agent> {
     let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
     let slot_cb = Arc::clone(&slot);
     let agent = Agent::new_with_node(move |node, kind, params| {
@@ -349,6 +359,12 @@ fn make_signing_agent(calls: Arc<AtomicUsize>, signed_tarball: Arc<Vec<u8>>) -> 
         let out_bucket = object::out_bucket("orbit", node);
         match order {
             SignOrder::App(app_order) => {
+                if app_order.bundle == ApprovedBundle::ConnGpui {
+                    commander_helpers
+                        .lock()
+                        .expect("commander helpers lock")
+                        .push(app_order.helpers.clone());
+                }
                 let signed_bytes: &[u8] = match app_order.bundle {
                     ApprovedBundle::Station => SIGNED_STATION_ZIP,
                     ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
@@ -2524,6 +2540,28 @@ struct CommanderBundleOpts {
     cf_bundle_name_override: Option<&'static str>,
     /// Replaces the `CFBundleDisplayName` value (default `Commander`).
     cf_bundle_display_name_override: Option<&'static str>,
+    /// Ships the CEF helpers inside the nested `Contents/Helpers/Commander CEF Host.app` with
+    /// `conn-cef-host` instead of flat under `Contents/MacOS/`.
+    nested_cef_host: bool,
+    /// With `nested_cef_host`, also keeps the flat CEF helpers (a mixed layout).
+    mixed_flat_cef_helpers: bool,
+    /// With `nested_cef_host`, omits `conn-cef-host` from the nested bundle.
+    omit_cef_host_executable: bool,
+    /// With `nested_cef_host`, adds an unexpected executable inside the nested bundle.
+    extra_cef_host_binary: bool,
+    /// With `nested_cef_host`, replaces the nested `CFBundleIdentifier`.
+    cef_host_identifier_override: Option<&'static str>,
+    /// Adds an unexpected nested `.app` under `Contents/Helpers/`.
+    extra_helpers_bundle: bool,
+    /// Adds the optional outer `Contents/MacOS/conn-panel-service` daemon.
+    panel_service: bool,
+    /// With `panel_service`, ships it as an empty file.
+    empty_panel_service: bool,
+    /// Ships `conn-panel-service` inside the nested CEF host's `Contents/MacOS/` instead of the
+    /// outer `Contents/MacOS/` (requires `nested_cef_host`).
+    panel_service_in_cef_host: bool,
+    /// Ships `Contents/MacOS/conn-panel-service/` as a directory instead of an executable.
+    panel_service_directory: bool,
 }
 
 fn make_commander_inner_zip(
@@ -2587,6 +2625,12 @@ fn make_commander_inner_zip(
         helper_bin.clone()
     };
 
+    let host = format!("{app}/Contents/Helpers/Commander CEF Host.app");
+    let cef_dir = if opts.nested_cef_host {
+        format!("{host}/Contents/MacOS")
+    } else {
+        format!("{app}/Contents/MacOS")
+    };
     let mut entries: Vec<(String, Vec<u8>, Option<u32>)> = vec![
         (
             format!("{app}/Contents/Info.plist"),
@@ -2609,16 +2653,90 @@ fn make_commander_inner_zip(
             Some(0o100_755),
         ),
         (
-            format!("{app}/Contents/MacOS/conn-cef-helper"),
-            helper_bin,
+            format!("{cef_dir}/conn-cef-helper"),
+            helper_bin.clone(),
             Some(0o100_755),
         ),
         (
-            format!("{app}/Contents/MacOS/conn-cef-renderer"),
+            format!("{cef_dir}/conn-cef-renderer"),
             renderer_bin,
             Some(0o100_755),
         ),
     ];
+    if opts.nested_cef_host {
+        let host_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>{}</string>
+    <key>CFBundleExecutable</key>
+    <string>conn-cef-host</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+</dict>
+</plist>
+"#,
+            opts.cef_host_identifier_override
+                .unwrap_or("com.nckrtl.conn.cef-host")
+        );
+        entries.push((
+            format!("{host}/Contents/Info.plist"),
+            host_plist.into_bytes(),
+            Some(0o100_644),
+        ));
+        if !opts.omit_cef_host_executable {
+            entries.push((
+                format!("{host}/Contents/MacOS/conn-cef-host"),
+                b"\xcf\xfa\xed\xfe-cef-host-macho".to_vec(),
+                Some(0o100_755),
+            ));
+        }
+        if opts.extra_cef_host_binary {
+            entries.push((
+                format!("{host}/Contents/MacOS/conn-cef-gpu"),
+                b"\xcf\xfa\xed\xfe-unexpected".to_vec(),
+                Some(0o100_755),
+            ));
+        }
+        if opts.mixed_flat_cef_helpers {
+            for name in ["conn-cef-helper", "conn-cef-renderer"] {
+                entries.push((
+                    format!("{app}/Contents/MacOS/{name}"),
+                    helper_bin.clone(),
+                    Some(0o100_755),
+                ));
+            }
+        }
+    }
+    if opts.panel_service || opts.panel_service_in_cef_host {
+        let dir = if opts.panel_service_in_cef_host {
+            format!("{host}/Contents/MacOS")
+        } else {
+            format!("{app}/Contents/MacOS")
+        };
+        let bytes = if opts.empty_panel_service {
+            Vec::new()
+        } else {
+            b"\xcf\xfa\xed\xfe-panel-service-macho".to_vec()
+        };
+        entries.push((format!("{dir}/conn-panel-service"), bytes, Some(0o100_755)));
+    }
+    if opts.panel_service_directory {
+        entries.push((
+            format!("{app}/Contents/MacOS/conn-panel-service/"),
+            Vec::new(),
+            Some(0o040_755),
+        ));
+    }
+    if opts.extra_helpers_bundle {
+        entries.push((
+            format!("{app}/Contents/Helpers/Other.app/Contents/MacOS/other"),
+            b"\xcf\xfa\xed\xfe-unexpected".to_vec(),
+            Some(0o100_755),
+        ));
+    }
     if !opts.omit_icon_file {
         let icon_bytes = if opts.empty_icon_file {
             Vec::new()
@@ -2857,13 +2975,23 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
         false,
         false,
     ));
-    let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
+    let commander_helpers: Arc<Mutex<Vec<Vec<ApprovedHelper>>>> = Arc::default();
+    let agent = make_recording_signing_agent(
+        Arc::clone(&mini_calls),
+        Arc::clone(&signed_tarball),
+        Arc::clone(&commander_helpers),
+    );
 
     let inner_zip_1 = make_commander_inner_zip(
         "0.9.0",
         COMMIT_1,
         Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
-        CommanderBundleOpts::default(),
+        // The future CEF Host 4 layout: nested host plus the optional outer conn-panel-service.
+        CommanderBundleOpts {
+            nested_cef_host: true,
+            panel_service: true,
+            ..Default::default()
+        },
     );
     let outer_zip_1 = make_commander_outer_zip("0.9.0", &inner_zip_1);
     let cmd_cand_1 = verified_candidate(
@@ -2929,6 +3057,11 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             assert_eq!(outcome, ReconcileOutcome::Idle);
             assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
             assert_eq!(downloads.load(Ordering::SeqCst), 1);
+            // The exact verified layout reaches mini's order and its echoed receipt.
+            assert_eq!(
+                *commander_helpers.lock().expect("commander helpers lock"),
+                vec![COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS.to_vec()]
+            );
 
             let hub = hub_caller(&gateway).await.unwrap();
             let cmd_key = idempotency_key(SigningProduct::Commander, COMMIT_1);
@@ -3142,6 +3275,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             COMMIT_1,
             sha256_hex(&inner_zip_1),
             diff_cef,
+            orbit_proto::macos_signing::COMMANDER_FLAT_CEF_HELPERS,
         )
         .unwrap();
         let diff_bound = BoundSigningInput {
@@ -3388,6 +3522,104 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
         extract_and_bind_artifact_zip(&valid_cand, valid_file.file.path(), Some(&expected_cef))
             .expect("valid pinned Commander must bind cleanly");
     assert_eq!(bound.artifact.signed_cef_runtime(), Some(&expected_cef));
+    let ApprovedArtifact::App(legacy_release) = &bound.artifact else {
+        panic!("Commander binds an app release");
+    };
+    assert_eq!(legacy_release.helpers(), COMMANDER_FLAT_CEF_HELPERS);
+
+    // 1b. The nested `Commander CEF Host.app` layout binds with its exact helper layout.
+    let nested_inner = make_commander_inner_zip(
+        "0.9.0",
+        COMMIT_1,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts {
+            nested_cef_host: true,
+            ..Default::default()
+        },
+    );
+    let nested_outer = make_commander_outer_zip("0.9.0", &nested_inner);
+    let nested_cand = verified_candidate(
+        SigningProduct::Commander,
+        COMMIT_1,
+        8203,
+        1,
+        9823,
+        &nested_outer,
+    );
+    let nested_file = write_downloaded_zip(dir.path(), &nested_outer);
+    let nested_bound =
+        extract_and_bind_artifact_zip(&nested_cand, nested_file.file.path(), Some(&expected_cef))
+            .expect("valid nested CEF host Commander must bind cleanly");
+    let ApprovedArtifact::App(nested_release) = &nested_bound.artifact else {
+        panic!("Commander binds an app release");
+    };
+    assert_eq!(nested_release.helpers(), COMMANDER_NESTED_CEF_HOST_HELPERS);
+    assert_eq!(nested_release.signed_cef_runtime(), Some(&expected_cef));
+
+    // 1c. Both layouts also bind with the optional non-empty outer `conn-panel-service`, each to
+    // its own exact layout carried into the release (and so the signing order and receipt).
+    for (nested_cef_host, expected_layout, run_id) in [
+        (false, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, 8204),
+        (
+            true,
+            COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+            8205,
+        ),
+    ] {
+        let inner = make_commander_inner_zip(
+            "0.9.0",
+            COMMIT_1,
+            Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+            CommanderBundleOpts {
+                nested_cef_host,
+                panel_service: true,
+                ..Default::default()
+            },
+        );
+        let outer = make_commander_outer_zip("0.9.0", &inner);
+        let cand = verified_candidate(
+            SigningProduct::Commander,
+            COMMIT_1,
+            run_id,
+            1,
+            run_id + 1620,
+            &outer,
+        );
+        let file = write_downloaded_zip(dir.path(), &outer);
+        let bound = extract_and_bind_artifact_zip(&cand, file.file.path(), Some(&expected_cef))
+            .expect("Commander with optional conn-panel-service must bind cleanly");
+        let ApprovedArtifact::App(release) = &bound.artifact else {
+            panic!("Commander binds an app release");
+        };
+        assert_eq!(release.helpers(), expected_layout);
+        assert_eq!(release.signed_cef_runtime(), Some(&expected_cef));
+        assert_eq!(
+            verify_commander_unsigned_zip(&inner, "0.9.0", COMMIT_1, &expected_cef)
+                .expect("direct ZIP validation"),
+            expected_layout
+        );
+    }
+
+    // 1d. An empty `conn-panel-service` fails its bounded non-empty read in either layout.
+    for nested_cef_host in [false, true] {
+        let inner = make_commander_inner_zip(
+            "0.9.0",
+            COMMIT_1,
+            Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+            CommanderBundleOpts {
+                nested_cef_host,
+                panel_service: true,
+                empty_panel_service: true,
+                ..Default::default()
+            },
+        );
+        let err = verify_commander_unsigned_zip(&inner, "0.9.0", COMMIT_1, &expected_cef)
+            .expect_err("empty conn-panel-service must be refused");
+        assert!(
+            matches!(&err, SignError::ArchiveInvalid(msg) if msg.contains("conn-panel-service")),
+            "nested={nested_cef_host}: {err:?}"
+        );
+    }
 
     // 2. Calling without `expected_cef` (`None`) fails closed.
     assert!(matches!(
@@ -3464,6 +3696,190 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
                 Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
                 CommanderBundleOpts {
                     extra_macos_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "mixed flat CEF helpers and nested Commander CEF Host.app",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    mixed_flat_cef_helpers: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host missing conn-cef-host",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    omit_cef_host_executable: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host with an unexpected executable",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    extra_cef_host_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host with non-identical conn-cef-helper and conn-cef-renderer",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    different_cef_renderer: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host with wrong CFBundleIdentifier",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    cef_host_identifier_override: Some("com.nckrtl.conn"),
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested CEF host with an extra flat binary under Contents/MacOS/",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    extra_macos_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "conn-panel-service misplaced inside nested Commander CEF Host.app",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    panel_service_in_cef_host: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "conn-panel-service in both outer and nested Commander CEF Host.app",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    panel_service: true,
+                    panel_service_in_cef_host: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "conn-panel-service shipped as a directory",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    panel_service_directory: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "mixed flat and nested CEF layouts with conn-panel-service",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    mixed_flat_cef_helpers: true,
+                    panel_service: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "flat layout with conn-panel-service and an unexpected extra binary",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    panel_service: true,
+                    extra_macos_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested layout with conn-panel-service and an unexpected extra binary",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    panel_service: true,
+                    extra_macos_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "nested layout with conn-panel-service and an unexpected nested host executable",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    nested_cef_host: true,
+                    panel_service: true,
+                    extra_cef_host_binary: true,
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            "unexpected nested app under Contents/Helpers/",
+            make_commander_inner_zip(
+                "0.9.0",
+                COMMIT_1,
+                Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+                CommanderBundleOpts {
+                    extra_helpers_bundle: true,
                     ..Default::default()
                 },
             ),

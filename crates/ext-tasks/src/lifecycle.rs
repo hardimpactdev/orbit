@@ -10,7 +10,7 @@ use chrono::Utc;
 use orbit_ext_ai_router::{InstanceCredentials, TaskPolicy};
 use orbit_extension::{
     AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, OperationFacts,
-    OperationOutput, OperationStatus, Refusal, RestrictedClone,
+    OperationOutput, OperationStatus, Refusal, RestrictedClone, task_merge::PullRequestState,
 };
 use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED};
 use serde::{Deserialize, Serialize};
@@ -2256,6 +2256,9 @@ pub(crate) async fn close(
 ) -> HostResult<()> {
     let task = group(id).await?;
     end.check(&task)?;
+    if matches!(end, End::Cancel) && task.ended_at.is_none() {
+        close_pull_request(worker, &task).await?;
+    }
     // No start attempt still running may bind, wait, retry or release the reservation once the task ends.
     tasks::transaction(async { Ok(store::invalidate_attempt(id).await?) }).await?;
     let merged = task.merged_at.is_some();
@@ -2345,6 +2348,31 @@ pub(crate) async fn close(
             code = error.code,
             "Task group end notification failed"
         );
+    }
+    Ok(())
+}
+
+/// `task:cancel` closes the task's published pull request first (`task/cancel`), taken out of the merge queue when it is
+/// queued, before anything of the task changes: GitHub that cannot be reached refuses with `github.unavailable` and
+/// leaves the task, its start attempt, its Project check, its Instance and its slot as they were, also with `force`.
+/// A pull request GitHub shows merged into the default branch wins: its merge is recorded, its end is scheduled as the
+/// merged webhook's would be, and the cancel is refused with `tasks.not_cancellable`.
+async fn close_pull_request(worker: &Arc<dyn Host>, task: &Row) -> HostResult<()> {
+    let Some(pull) = crate::publish::pull_request(task.id).await? else {
+        return Ok(());
+    };
+    let live = crate::conflict::merge_queue()
+        .await?
+        .close_pull_request(task.project_id, pull.number)
+        .await?;
+    if let PullRequestState::Merged(merged) = live
+        && crate::merged::record_live(worker, task.project_id, task.id, &merged).await?
+    {
+        crate::merged::schedule(task.id);
+        return Err(Refusal::conflict(
+            "tasks.not_cancellable",
+            "The task's pull request merged while it was being cancelled. The merge is the task's result; it ends with task:complete.",
+        ));
     }
     Ok(())
 }

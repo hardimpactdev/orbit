@@ -1,0 +1,390 @@
+//! The browser↔renderer contract of pages the persistent CEF host owns (`conn-cef-host`).
+//!
+//! A host page's browser is created with an `extra_info` dictionary naming its **arm file**
+//! ([`EXTRA_ARM_PATH`]). Only such browsers are instrumented in the renderer; every other
+//! browser (Commander's in-process views) is left exactly as before.
+//!
+//! - **Document start.** Before a main-frame document exists, the host writes the page's arm
+//!   file: the [`ArmedDocument`] the next document becomes (its registry `DocumentId` and the
+//!   document-start scripts with fresh host-minted tokens already substituted). When the renderer
+//!   creates the main-world V8 context of a new main-frame document (before any page script
+//!   runs), it **claims** the file with an atomic `rename`, runs the scripts whose origins
+//!   include the document's origin, and reports [`RendererMessage::Bound`] with the context's
+//!   nonce. A file reaches at most one document, even across a cross-origin renderer swap (the
+//!   new process reads the same path). A document that finds no arm runs no script and is bound
+//!   without an id; the host then mints one with no tokens.
+//! - **ExecuteJs.** [`BrowserMessage::Execute`] names the context nonce and origin it was
+//!   accepted for. The renderer checks both against the frame's live main-world context
+//!   immediately before a synchronous evaluation, so a script never reaches a replacement
+//!   document, and answers [`RendererMessage::Result`].
+//! - **Isolated worlds.** Each document gets a random seal that never enters the main world. The
+//!   renderer defines it read-only on the global of every *other* world created in that
+//!   document; the host's isolated-world evaluation (CDP `Page.createIsolatedWorld` +
+//!   `Runtime.evaluate`) runs the controller's script only behind [`sealed_isolated_source`], so
+//!   a context that is the main world, or belongs to another document, refuses to run it.
+//!
+//! Everything here is plain data; the CEF glue lives in `mac/renderer.rs` and `mac/view.rs`.
+
+use serde::{Deserialize, Serialize};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+/// `extra_info` key carrying the arm file's absolute path.
+pub const EXTRA_ARM_PATH: &str = "conn.host.arm";
+/// Name of every host process message; the payload is one JSON string argument.
+pub const MESSAGE_NAME: &str = "conn.host";
+/// Global the renderer defines in isolated worlds of a host document.
+pub const SEAL_GLOBAL: &str = "__connWorldSeal";
+/// Script URL shown for document-start scripts.
+pub const DOCUMENT_START_URL: &str = "conn://document-start";
+/// Script URL shown for `ExecuteJs` scripts.
+pub const EXECUTE_URL: &str = "conn://execute";
+/// Prefix of the exception a seal check throws.
+pub const SEAL_ERROR: &str = "conn-host-seal";
+
+/// The next main-frame document of a page, as the host arms it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmedDocument {
+    /// The registry's `DocumentId` for that document.
+    pub document: u64,
+    /// Main-world document-start scripts, tokens already substituted.
+    pub scripts: Vec<ArmedScript>,
+}
+
+/// One document-start script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmedScript {
+    /// The template id.
+    pub id: String,
+    /// The source, run before any page script.
+    pub source: String,
+    /// Exact serialized origins it runs in.
+    pub origins: Vec<String>,
+}
+
+/// What the browser process asks a host renderer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BrowserMessage {
+    /// Runs `source` in the main world of the document bound as `nonce`.
+    Execute {
+        /// Correlates the answer.
+        ticket: u64,
+        /// The context nonce the request was accepted for.
+        nonce: String,
+        /// The origin that document must still have.
+        origin: String,
+        /// The script; its completion value is the result.
+        source: String,
+    },
+}
+
+/// What a host renderer tells the browser process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RendererMessage {
+    /// A new main-frame document's main-world context exists and its document-start scripts ran.
+    Bound {
+        /// Random per-context nonce.
+        nonce: String,
+        /// The armed `DocumentId` this document claimed, if it found an arm.
+        document: Option<u64>,
+        /// The document's URL.
+        url: String,
+        /// Its serialized origin.
+        origin: String,
+        /// Ids of the armed scripts that ran (matching origin, no exception).
+        injected: Vec<String>,
+        /// The document's isolated-world seal.
+        seal: String,
+        /// The renderer process the document lives in.
+        pid: u32,
+    },
+    /// That context was released (navigation, frame detach or renderer shutdown).
+    Released {
+        /// The nonce it was bound with.
+        nonce: String,
+    },
+    /// The answer to [`BrowserMessage::Execute`].
+    Result {
+        /// The request's ticket.
+        ticket: u64,
+        /// What happened.
+        outcome: RendererOutcome,
+    },
+}
+
+/// The outcome of [`BrowserMessage::Execute`] in the renderer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RendererOutcome {
+    /// The script completed; `json` is its JSON-serialized completion value.
+    Value {
+        /// The value.
+        json: String,
+    },
+    /// The script threw.
+    Exception {
+        /// The message.
+        message: String,
+    },
+    /// The frame's live main-world context is not the one named; nothing ran.
+    DocumentChanged,
+    /// The document's origin is not the one named; nothing ran.
+    OriginMismatch {
+        /// The actual origin.
+        actual: String,
+    },
+}
+
+/// A console message's severity, as Chromium reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleSeverity {
+    /// Verbose / `console.debug`.
+    Debug,
+    /// `console.log` / `console.info`.
+    Info,
+    /// `console.warn`.
+    Warning,
+    /// `console.error` and uncaught exceptions.
+    Error,
+}
+
+/// What a host page's browser-side hooks report, on CEF's UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostSignal {
+    /// A message from the page's renderer.
+    Renderer(RendererMessage),
+    /// The page's renderer process died.
+    RendererGone,
+    /// A console message.
+    Console {
+        /// Its severity.
+        level: ConsoleSeverity,
+        /// Its text.
+        message: String,
+    },
+    /// The page opened a JavaScript dialog (`alert`, `confirm`, `prompt` or `beforeunload`).
+    /// No native dialog is shown: the view holds CEF's callback under `id` until
+    /// [`crate::BrowserView::answer_host_dialog`] answers it, or CEF dismisses it
+    /// ([`HostSignal::DialogsReset`]).
+    Dialog {
+        /// The view's id for the dialog, unique within the process.
+        id: u64,
+        /// What kind of dialog.
+        kind: conn_web_proto::DialogKind,
+    },
+    /// CEF dismissed the page's open dialogs itself (a navigation or a closing page): their
+    /// callbacks are released and answering them does nothing.
+    DialogsReset {
+        /// The dismissed dialogs.
+        ids: Vec<u64>,
+    },
+    /// The page opened a file picker (`<input type="file">`, a File System Access picker), or a
+    /// download asks where to save (mode [`conn_web_proto::PickerMode::Save`]). No native panel is
+    /// shown: the view holds CEF's callback under `id` until
+    /// [`crate::BrowserView::answer_host_picker`] answers it.
+    Picker {
+        /// The view's id for the picker, unique within the process.
+        id: u64,
+        /// What may be picked.
+        mode: conn_web_proto::PickerMode,
+        /// Accepted MIME types or extensions.
+        accept_types: Vec<String>,
+        /// The suggested name, for a save picker.
+        default_name: Option<String>,
+    },
+}
+
+/// Where a host page's [`HostSignal`]s go.
+pub type HostSignalSink = std::sync::Arc<dyn Fn(HostSignal) + Send + Sync>;
+
+/// The serialized origin of `url` (`null` for opaque origins and unparsable URLs).
+#[must_use]
+pub fn origin_of(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization())
+}
+
+/// 16 random bytes from `/dev/urandom` as lowercase hex.
+#[must_use]
+pub fn random_hex() -> Option<String> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Writes `armed` to `path` atomically (a private temporary file renamed over it), so a renderer
+/// claims either the whole old arm or the whole new one.
+///
+/// # Errors
+///
+/// The file system's.
+pub fn write_arm(path: &Path, armed: &ArmedDocument) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(armed).map_err(std::io::Error::other)?;
+    let tmp = sibling(path, &format!("tmp-{}", std::process::id()));
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_data()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Removes `path`'s arm, if any.
+pub fn disarm(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Claims the arm at `path` for the context `nonce`: renames it out of the way (only one claimer
+/// can win), reads it and deletes it. `None` when there is no arm or it is unreadable.
+#[must_use]
+pub fn claim_arm(path: &Path, nonce: &str) -> Option<ArmedDocument> {
+    let claimed = sibling(path, &format!("claimed-{nonce}"));
+    std::fs::rename(path, &claimed).ok()?;
+    let bytes = std::fs::read(&claimed);
+    let _ = std::fs::remove_file(&claimed);
+    serde_json::from_slice(&bytes.ok()?).ok()
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// The scripts of `armed` that run in a document at `origin`.
+pub fn scripts_for<'a>(
+    armed: &'a ArmedDocument,
+    origin: &'a str,
+) -> impl Iterator<Item = &'a ArmedScript> + 'a {
+    armed
+        .scripts
+        .iter()
+        .filter(move |script| script.origins.iter().any(|o| o == origin))
+}
+
+/// Wraps `source` for an isolated world: it runs only where [`SEAL_GLOBAL`] is the read-only,
+/// non-configurable own property `seal`, which the renderer defines only in non-main worlds of
+/// the document it bound with that seal. Anywhere else it throws [`SEAL_ERROR`] before `source`
+/// is even parsed.
+#[must_use]
+pub fn sealed_isolated_source(seal: &str, source: &str) -> String {
+    let seal = serde_json::Value::String(seal.to_owned()).to_string();
+    let global = serde_json::Value::String(SEAL_GLOBAL.to_owned()).to_string();
+    let error = serde_json::Value::String(SEAL_ERROR.to_owned()).to_string();
+    let source = serde_json::Value::String(source.to_owned()).to_string();
+    format!(
+        "(() => {{ const d = Object.getOwnPropertyDescriptor(globalThis, {global}); \
+         if (!d || d.value !== {seal} || d.writable || d.configurable) {{ throw new Error({error}); }} \
+         return (0, eval)({source}); }})()"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn armed() -> ArmedDocument {
+        ArmedDocument {
+            document: 7,
+            scripts: vec![
+                ArmedScript {
+                    id: "a".into(),
+                    source: "window.a = 1".into(),
+                    origins: vec!["https://a.test".into()],
+                },
+                ArmedScript {
+                    id: "b".into(),
+                    source: "window.b = 1".into(),
+                    origins: vec!["https://b.test".into()],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn an_arm_is_claimed_exactly_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("page-1.arm");
+        write_arm(&path, &armed()).expect("write");
+        assert_eq!(claim_arm(&path, "n1"), Some(armed()));
+        assert_eq!(
+            claim_arm(&path, "n2"),
+            None,
+            "a second claimer finds nothing"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("dir").count(),
+            0,
+            "claiming leaves no file behind"
+        );
+    }
+
+    #[test]
+    fn rewriting_an_arm_replaces_it_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("page-1.arm");
+        write_arm(&path, &armed()).expect("write");
+        let next = ArmedDocument {
+            document: 8,
+            scripts: Vec::new(),
+        };
+        write_arm(&path, &next).expect("rewrite");
+        assert_eq!(claim_arm(&path, "n"), Some(next));
+        disarm(&path);
+    }
+
+    #[test]
+    fn scripts_match_origins_exactly() {
+        let armed = armed();
+        let ids: Vec<&str> = scripts_for(&armed, "https://a.test")
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a"]);
+        assert_eq!(scripts_for(&armed, "https://a.test.evil").count(), 0);
+        assert_eq!(scripts_for(&armed, "null").count(), 0);
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        let message = RendererMessage::Bound {
+            nonce: "n".into(),
+            document: Some(3),
+            url: "https://a.test/".into(),
+            origin: "https://a.test".into(),
+            injected: vec!["a".into()],
+            seal: "s".into(),
+            pid: 1,
+        };
+        let json = serde_json::to_string(&message).expect("encode");
+        assert_eq!(
+            serde_json::from_str::<RendererMessage>(&json).expect("decode"),
+            message
+        );
+    }
+
+    #[test]
+    fn origins_serialize_like_the_registry() {
+        assert_eq!(origin_of("https://a.test:443/x"), "https://a.test");
+        assert_eq!(origin_of("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+        assert_eq!(origin_of("about:blank"), "null");
+        assert_eq!(origin_of("not a url"), "null");
+    }
+
+    #[test]
+    fn the_sealed_source_quotes_everything() {
+        let wrapped = sealed_isolated_source("s\"eal", "1 + \"x\"");
+        assert!(wrapped.contains(r#""s\"eal""#));
+        assert!(wrapped.contains(r#""1 + \"x\"""#));
+        assert!(wrapped.contains(SEAL_GLOBAL));
+    }
+}

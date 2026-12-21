@@ -7,6 +7,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use axum::http::StatusCode;
 use futures::future::BoxFuture;
 use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
@@ -163,6 +164,14 @@ impl TaskMergeQueue for PullRequestReactions {
         })
     }
 
+    fn close_pull_request(
+        &self,
+        project: i64,
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<PullRequestState>> {
+        Box::pin(close(project, number))
+    }
+
     fn start(&self, task: i64, pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             let (host, reviews) = services().await?;
@@ -179,6 +188,84 @@ impl TaskMergeQueue for PullRequestReactions {
             )
             .await
         })
+    }
+}
+
+/// `task:cancel`'s close of the task's pull request (`task/cancel`): takes it out of the merge queue when it is queued,
+/// then closes it. A merged pull request is never closed and answers its merge; one already closed needs nothing.
+///
+/// A pull request Orbit can never close (no GitHub connection, gone, outside the Project's repository or not opened by
+/// the Orbit GitHub App) is logged and answered as closed, so a task is never left uncancellable. A failure that may
+/// pass (GitHub unreachable, `5xx`, rate limits, a failed token mint) refuses with `github.unavailable`, so the caller
+/// changes nothing.
+async fn close(project: i64, number: u64) -> HostResult<PullRequestState> {
+    let (host, _) = services().await?;
+    let permanent = |reason: &str| {
+        tracing::warn!(
+            project,
+            number,
+            reason,
+            "Could not close the task pull request; cancelling without it"
+        );
+        Ok(PullRequestState::ClosedUnmerged)
+    };
+    let repository = match connected_repository(&*host, project).await {
+        Ok(repository) => repository,
+        Err(refusal) if refusal.status >= 500 => return Err(crate::conflict::github_unavailable()),
+        Err(refusal) => return permanent(refusal.code),
+    };
+    let read = |number| {
+        let repository = &repository;
+        async move {
+            let pull = match repository.github.pull_request(number).await {
+                Ok(pull) => pull,
+                Err(Error::Http(StatusCode::NOT_FOUND | StatusCode::GONE)) => {
+                    return Ok(Err("not_found"));
+                }
+                Err(_) => return Err(crate::conflict::github_unavailable()),
+            };
+            if !same_repository(&pull, &repository.name) {
+                return Ok(Err(outside_task().code));
+            }
+            match repository.author(&pull).await {
+                Ok(Author::App) => Ok(Ok(pull)),
+                Ok(_) => Ok(Err(outside_author().code)),
+                Err(_) => Err(crate::conflict::github_unavailable()),
+            }
+        }
+    };
+    let pull = match read(number).await? {
+        Ok(pull) => pull,
+        Err(reason) => return permanent(reason),
+    };
+    let unavailable = |_| crate::conflict::github_unavailable();
+    let live = state(&pull).map_err(unavailable)?;
+    if live != PullRequestState::Open {
+        return Ok(live);
+    }
+    let head = Commit::parse(&pull.head.sha).ok_or_else(crate::conflict::github_unavailable)?;
+    if queued(&repository, &pull, &head)
+        .await
+        .map_err(unavailable)?
+    {
+        repository
+            .github
+            .dequeue(&pull.node_id)
+            .await
+            .map_err(|_| crate::conflict::github_unavailable())?;
+    }
+    match repository.github.close_pull_request(number).await {
+        Ok(()) => Ok(PullRequestState::ClosedUnmerged),
+        // GitHub refuses to close a pull request that merged or closed meanwhile: its live state is the answer.
+        Err(Error::Http(StatusCode::UNPROCESSABLE_ENTITY)) => match read(number).await? {
+            Ok(pull) => match state(&pull).map_err(unavailable)? {
+                PullRequestState::Open => Err(crate::conflict::github_unavailable()),
+                ended => Ok(ended),
+            },
+            Err(reason) => permanent(reason),
+        },
+        Err(Error::Http(StatusCode::NOT_FOUND | StatusCode::GONE)) => permanent("not_found"),
+        Err(_) => Err(crate::conflict::github_unavailable()),
     }
 }
 

@@ -13,6 +13,9 @@ RT=/srv/orbit-runtime
 AG=/srv/orbit-agent
 NATS_VERSION=2.15.2
 SRC=/srv/workspace/target/release
+GW_ENV=/etc/orbit/gateway.env
+NATS_CONF=/etc/nats/nats.conf
+NATS_AUTH=/etc/nats/nats-auth.conf
 install -d -m 755 "$RT" "$RT/cache" "$AG"
 NATS="$RT/cache/nats-server-v$NATS_VERSION"
 if [ ! -x "$NATS" ]; then
@@ -69,17 +72,107 @@ incus config device get gateway runtime source >/dev/null 2>&1 \
   || incus config device add gateway runtime disk source="$RT" path=/opt/orbit-runtime readonly=true shift=false </dev/null
 incus config device get gateway agent source >/dev/null 2>&1 \
   || incus config device add gateway agent disk source="$AG" path=/opt/orbit-agent readonly=true shift=false </dev/null
-# Restart the services that run from the runtime folder, where they exist. The app nodes run their own agent folder.
-incus exec gateway -- sh -c '
+# Re-render the inner broker auth config with the new current orbit-gateway (before restarting services),
+# then restart the services that run from the runtime folder, where they exist. The app nodes run their own agent folder.
+incus exec gateway -- sh -eu -c '
+  nats_changed=$1
+  gw_changed=$2
+  gw_env=$3
+  nats_conf=$4
+  nats_auth=$5
+  gw_bin=/opt/orbit-runtime/current/bin/orbit-gateway
+  nats_bin=/opt/orbit-runtime/current/bin/nats-server
+  sq="'\''"
+  include_re="^[[:space:]]*include[[:space:]]+[\"$sq]?(.*/)?nats-auth\\.conf[\"$sq]?[[:space:]]*;?[[:space:]]*\$"
+
+  if LC_ALL=C grep -aqF nats-config "$gw_bin" \
+     && [ -f "$nats_conf" ] \
+     && grep -qE "$include_re" "$nats_conf"; then
+    [ -r "$gw_env" ] || { echo "orbit-runtime-refresh: missing $gw_env" >&2; exit 1; }
+    work=$(mktemp -d)
+    staged=
+    trap '\''rm -rf "$work" ${staged:+"$staged"}'\'' EXIT
+
+    if ! ws_pem=$(set -a; . "$gw_env"; printf "%s" "${ORBIT_NATS_WS_PEM:-}"); then
+      echo "orbit-runtime-refresh: failed to source $gw_env" >&2
+      exit 1
+    fi
+    pem_before=
+    if [ -n "$ws_pem" ] && [ -f "$ws_pem" ]; then
+      pem_before=$(sha256sum "$ws_pem" | cut -d" " -f1)
+    fi
+
+    if ! (set -a; . "$gw_env"; set +a; umask 077; "$gw_bin" nats-config > "$work/nats-auth.conf"); then
+      echo "orbit-runtime-refresh: failed to render NATS broker config with $gw_bin nats-config" >&2
+      exit 1
+    fi
+    for f in /var/lib/orbit/gateway.db /var/lib/orbit/gateway.db-wal /var/lib/orbit/gateway.db-shm; do
+      [ ! -e "$f" ] || chown orbit-gateway:orbit-gateway "$f"
+    done
+    pem_changed=0
+    if [ -n "$ws_pem" ] && [ -f "$ws_pem" ]; then
+      chown root:nats "$ws_pem"
+      chmod 0640 "$ws_pem"
+      pem_after=$(sha256sum "$ws_pem" | cut -d" " -f1)
+      [ "$pem_before" = "$pem_after" ] || pem_changed=1
+    fi
+    if [ ! -s "$work/nats-auth.conf" ]; then
+      echo "orbit-runtime-refresh: $gw_bin nats-config produced an empty config" >&2
+      exit 1
+    fi
+
+    auth_changed=0
+    if [ ! -f "$nats_auth" ] || ! cmp -s "$nats_auth" "$work/nats-auth.conf"; then
+      auth_changed=1
+    fi
+
+    if [ "$auth_changed" = 1 ] || [ "$pem_changed" = 1 ]; then
+      nats_dir=$(dirname "$nats_conf")
+      conf_base=$(basename "$nats_conf")
+      auth_base=$(basename "$nats_auth")
+      for sibling in "$nats_dir"/*; do
+        [ -e "$sibling" ] || continue
+        base=$(basename "$sibling")
+        [ "$base" = "$conf_base" ] || [ "$base" = "$auth_base" ] || ln -s "$sibling" "$work/$base"
+      done
+      sed -E "s|^([[:space:]]*include[[:space:]]+)[\"$sq]?(.*/)?nats-auth\\.conf[\"$sq]?([[:space:]]*;?[[:space:]]*)\$|\\1\"nats-auth.conf\"\\3|" \
+        "$nats_conf" > "$work/nats.conf"
+      if ! err=$("$nats_bin" -t -c "$work/nats.conf" 2>&1); then
+        printf "%s\n" "$err" >&2
+        echo "orbit-runtime-refresh: candidate NATS broker config failed validation ($nats_bin -t -c)" >&2
+        exit 1
+      fi
+      if [ "$auth_changed" = 1 ]; then
+        auth_dir=$(dirname "$nats_auth")
+        staged=$(mktemp "$auth_dir/.nats-auth.conf.XXXXXX")
+        cat "$work/nats-auth.conf" > "$staged"
+        if [ -f "$nats_auth" ]; then
+          owner=$(stat -c "%u:%g" "$nats_auth")
+          mode=$(stat -c "%a" "$nats_auth")
+        else
+          owner=root:nats
+          mode=0640
+        fi
+        chown "$owner" "$staged"
+        chmod "$mode" "$staged"
+        mv -f "$staged" "$nats_auth"
+        staged=
+      fi
+      nats_changed=1
+    fi
+  fi
+
+  set -- "$nats_changed" "$gw_changed"
   for u in nats-server orbit-gateway; do
     changed=$1; shift
     systemctl is-enabled -q "$u" 2>/dev/null || continue
     if [ "$changed" = 0 ] && systemctl is-active -q "$u" 2>/dev/null; then
       # A previous publish may have flipped current but stopped before restarting the unit.
       pid=$(systemctl show --value -p MainPID "$u")
-      cmp -s "/proc/$pid/exe" "/opt/orbit-runtime/current/bin/$u" && continue
+      if cmp -s "/proc/$pid/exe" "/opt/orbit-runtime/current/bin/$u"; then
+        continue
+      fi
     fi
     systemctl restart "$u"
   done
-  true
-' sh "$nats_changed" "$gw_changed" </dev/null
+' sh "$nats_changed" "$gw_changed" "$GW_ENV" "$NATS_CONF" "$NATS_AUTH" </dev/null

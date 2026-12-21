@@ -9,8 +9,8 @@
 //!   connection-and-epoch check on every mutating command, per-document secrets, and dialog and
 //!   picker routing.
 //! - [`backend`]: [`backend::PageBackend`], the engine the registry drives.
-//! - [`stub`]: a deterministic backend for offline proof. The Chromium backend comes with the
-//!   pinned-CEF proof.
+//! - [`stub`]: a deterministic backend for offline proof.
+//! - [`chromium`]: the backend on real Chromium (pinned CEF), with renderer-bound `ExecuteJs`.
 //! - [`daemon`]: the socket, reader threads and registry loop.
 //!
 //! This crate holds no `unsafe`: the socket, descriptor passing and shared memory live in
@@ -21,6 +21,8 @@
 
 #[cfg(target_os = "macos")]
 pub mod backend;
+#[cfg(target_os = "macos")]
+pub mod chromium;
 #[cfg(target_os = "macos")]
 pub mod daemon;
 #[cfg(target_os = "macos")]

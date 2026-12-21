@@ -1,0 +1,1368 @@
+//! [`CefBackend`]: the Page Registry's engine on real Chromium (CEF), through `conn-web`'s safe
+//! API. Every `unsafe` call lives in `conn-web`.
+//!
+//! - **Thread.** CEF runs on this process's main thread with an external message pump:
+//!   [`PageBackend::poll_events`] pumps it, so the daemon loop drives Chromium between messages
+//!   and paints. Nothing here blocks on a renderer.
+//! - **Documents.** The registry's arm becomes the page's arm file (`conn_web::host_page`). The
+//!   renderer claims it in the new document's main-world context before any page script runs
+//!   and reports the binding: a random context nonce and the document's isolated-world seal.
+//!   The registry names that commit ([`PageBackend::bind_document`]), and `ExecuteJs` is sent for
+//!   exactly that nonce.
+//! - **`ExecuteJs`, main world.** A renderer process message the renderer runs only if the
+//!   frame's live main-world context is still the named one at the expected origin.
+//! - **`ExecuteJs`, isolated world.** CDP `Page.createIsolatedWorld` and `Runtime.evaluate`,
+//!   behind the document's seal (`conn_web::host_page::sealed_isolated_source`). The seal exists
+//!   only in that document's non-main worlds, so the script runs there or nowhere: never in the
+//!   main world, never in another document.
+//! - **Timeouts.** A script whose answer does not arrive in `timeout_ms` is answered
+//!   `Timeout`; a late answer is dropped. A renderer crash closes the page, which fails every
+//!   pending request closed.
+//! - **Document start.** Main-world templates run in the main frame. An isolated-world template
+//!   cannot run at document start (CEF exposes no world creation), so it is not injected and
+//!   receives no token.
+//!
+//! - **No native windows.** Every page's JavaScript dialogs (`alert`, `confirm`, `prompt`,
+//!   `beforeunload`), file pickers and downloads are intercepted from the page's creation: they
+//!   become [`BackendEvent::DialogOpened`] and [`BackendEvent::PickerOpened`] (a download is a
+//!   [`conn_web_proto::PickerMode::Save`] picker), and CEF's callback waits in the view until
+//!   [`PageBackend::answer_dialog`] or [`PageBackend::answer_picker`] answers it, once. A download
+//!   continues to the chosen path with no Save panel; a cancelled one is released unexecuted and
+//!   writes nothing. The process watches AppKit for windows from start to exit
+//!   (`conn_web::native_windows`).
+//!
+//! With test hooks on (`--test-hooks`), a private `ConnHost` CDP domain pauses and resumes
+//! script dispatch after the registry accepted a request, so the live suite can land a
+//! navigation in between, reports the backend's per-page state, and reports the native windows
+//! the process created or showed (`ConnHost.nativeWindows`).
+
+use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
+use conn_web::host_page::{
+    self, ArmedDocument, BrowserMessage, ConsoleSeverity, HostSignal, RendererMessage,
+    RendererOutcome,
+};
+use conn_web::{
+    BrowserProfile, BrowserView, KeyEvent, KeyEventKind, ProfileStatus, Rect, RequestKind,
+    RequestPolicy, StartOptions, WebRuntime, WebRuntimeState,
+};
+use conn_web_proto::{
+    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DocumentId, InputEvent, JsOutcome, KeyPhase,
+    LoadingState, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PickerId, PointerPhase,
+    PopupPolicy, ProfileSelector, ScriptWorld, Verdict,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+/// How long [`CefBackend::start`] waits for Chromium to come up.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long creating a page waits for a persistent profile to open.
+const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long [`CefBackend::shutdown`] pumps while views close.
+const CLOSE_GRACE: Duration = Duration::from_millis(1500);
+/// The private CDP domain of the test hooks.
+const HOOK_DOMAIN: &str = "ConnHost.";
+
+/// How the backend starts.
+#[derive(Clone, Debug)]
+pub struct CefOptions {
+    /// Chromium's root profile directory. Persistent profiles live beneath it.
+    pub profile_dir: PathBuf,
+    /// Enables the `ConnHost` CDP test domain.
+    pub test_hooks: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A page's network policy, replaceable for the view's life (`SetPolicy`).
+#[derive(Debug)]
+struct HostNetworkPolicy(RwLock<NetworkPolicy>);
+
+fn proto_kind(kind: RequestKind) -> conn_web_proto::RequestKind {
+    match kind {
+        RequestKind::Navigation => conn_web_proto::RequestKind::Navigation,
+        RequestKind::Subframe => conn_web_proto::RequestKind::Subframe,
+        RequestKind::Subresource => conn_web_proto::RequestKind::Subresource,
+        RequestKind::Fetch => conn_web_proto::RequestKind::Fetch,
+        RequestKind::WebSocket => conn_web_proto::RequestKind::WebSocket,
+        RequestKind::Popup => conn_web_proto::RequestKind::Popup,
+    }
+}
+
+/// The verdict of `policy` for a `kind` request to `url`: the first rule whose exact origin and
+/// kind match decides, else the default.
+#[must_use]
+pub fn network_verdict(
+    policy: &NetworkPolicy,
+    kind: conn_web_proto::RequestKind,
+    url: &str,
+) -> Verdict {
+    let origin = host_page::origin_of(url);
+    policy
+        .rules
+        .iter()
+        .find(|rule| rule.origin == origin && (rule.kinds.is_empty() || rule.kinds.contains(&kind)))
+        .map_or(policy.default, |rule| rule.verdict)
+}
+
+impl RequestPolicy for HostNetworkPolicy {
+    fn allows(&self, kind: RequestKind, url: &str) -> bool {
+        let policy = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        network_verdict(&policy, proto_kind(kind), url) == Verdict::Allow
+    }
+
+    fn content_security_policy(&self) -> Option<String> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .content_security_policy
+            .clone()
+    }
+}
+
+/// A bound main-frame document.
+#[derive(Clone, Debug)]
+struct Binding {
+    nonce: String,
+    seal: String,
+    released: bool,
+    /// The renderer process the document lives in.
+    pid: u32,
+}
+
+/// A request waiting for its answer.
+struct PendingJs {
+    page: PageId,
+    nonce: String,
+    deadline: Instant,
+}
+
+/// A request accepted but not yet sent (test hooks pause dispatch).
+enum Dispatch {
+    Main {
+        page: PageId,
+        message: BrowserMessage,
+    },
+    Isolated {
+        page: PageId,
+        ticket: Ticket,
+        world: String,
+        expression: String,
+        timeout_ms: u32,
+    },
+}
+
+impl Dispatch {
+    fn page(&self) -> PageId {
+        match self {
+            Self::Main { page, .. } | Self::Isolated { page, .. } => *page,
+        }
+    }
+}
+
+/// Answers that arrive on CEF's UI thread (CDP replies, renderer messages, crashes).
+enum Arrival {
+    Signal(PageId, HostSignal),
+    Cdp(Ticket, CdpOutcome),
+    IsolatedFrame(Ticket, String),
+    IsolatedContext(Ticket, i64),
+    IsolatedValue(Ticket, String),
+    IsolatedThrew(Ticket, String),
+    /// The isolated script did not run: the seal refused it, or the world could not be made.
+    IsolatedRefused(Ticket),
+    CdpEvent(PageId, String, Value),
+    NewTab(PageId, String),
+}
+
+type Arrivals = Arc<Mutex<Vec<Arrival>>>;
+
+struct CefPage {
+    view: BrowserView,
+    arm: PathBuf,
+    network: Option<Arc<HostNetworkPolicy>>,
+    popups_to_tabs: Arc<AtomicBool>,
+    /// Commits the registry has not named yet.
+    commits: HashMap<u64, Binding>,
+    /// The registry's documents.
+    documents: HashMap<DocumentId, Binding>,
+    /// The newest binding the renderer reported.
+    latest: Option<Binding>,
+    state_generation: u64,
+    title: String,
+    loading: bool,
+    painted: u64,
+    blob_len: Option<usize>,
+    visible: bool,
+}
+
+/// The Chromium backend. Not `Send`: it lives on the main thread with CEF.
+pub struct CefBackend {
+    pages: BTreeMap<PageId, CefPage>,
+    arm_dir: PathBuf,
+    arrivals: Arrivals,
+    events: Vec<BackendEvent>,
+    pending: HashMap<Ticket, PendingJs>,
+    isolated: HashMap<Ticket, IsolatedRun>,
+    next_commit: u64,
+    test_hooks: bool,
+    /// Pages whose script dispatch the test hooks paused.
+    paused: std::collections::BTreeSet<PageId>,
+    held: Vec<Dispatch>,
+}
+
+impl std::fmt::Debug for CefBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CefBackend")
+            .field("pages", &self.pages.keys().collect::<Vec<_>>())
+            .field("pending", &self.pending.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn pump() {
+    WebRuntime::global().pump();
+}
+
+fn browser_profile(profile: &ProfileSelector) -> BrowserProfile {
+    match profile {
+        ProfileSelector::Shared => BrowserProfile::Shared,
+        ProfileSelector::Persistent { name } => BrowserProfile::panel(name.clone()),
+    }
+}
+
+fn console_level(level: ConsoleSeverity) -> ConsoleLevel {
+    match level {
+        ConsoleSeverity::Debug => ConsoleLevel::Debug,
+        ConsoleSeverity::Info => ConsoleLevel::Info,
+        ConsoleSeverity::Warning => ConsoleLevel::Warning,
+        ConsoleSeverity::Error => ConsoleLevel::Error,
+    }
+}
+
+fn modifiers(m: conn_web_proto::Modifiers) -> conn_web::Modifiers {
+    conn_web::Modifiers {
+        shift: m.shift,
+        control: m.control,
+        alt: m.alt,
+        command: m.command,
+        ..conn_web::Modifiers::default()
+    }
+}
+
+fn button(b: conn_web_proto::MouseButton) -> conn_web::MouseButton {
+    match b {
+        conn_web_proto::MouseButton::Left => conn_web::MouseButton::Left,
+        conn_web_proto::MouseButton::Middle => conn_web::MouseButton::Middle,
+        conn_web_proto::MouseButton::Right => conn_web::MouseButton::Right,
+    }
+}
+
+/// CDP `Input.dispatchKeyEvent` modifier bits.
+fn cdp_modifiers(m: conn_web_proto::Modifiers) -> u32 {
+    u32::from(m.alt)
+        | u32::from(m.control) << 1
+        | u32::from(m.command) << 2
+        | u32::from(m.shift) << 3
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "view coordinates fit in i32"
+)]
+fn px(v: f32) -> i32 {
+    v.round() as i32
+}
+
+fn cdp_reply(arrivals: &Arrivals, ticket: Ticket) -> conn_web::CdpReply {
+    let arrivals = Arc::clone(arrivals);
+    Box::new(move |result| {
+        let outcome = match result {
+            Ok(result) => CdpOutcome::Ok { result },
+            Err(message) => CdpOutcome::Error {
+                code: -32000,
+                message,
+            },
+        };
+        lock(&arrivals).push(Arrival::Cdp(ticket, outcome));
+    })
+}
+
+/// Sends one step of an isolated-world script. CDP replies arrive with the CDP lock held, so a
+/// reply never sends the next step itself: it reports to `arrivals`, and the backend sends the
+/// next step from [`PageBackend::poll_events`].
+fn send_isolated_step(
+    cdp: &conn_web::CdpHandle,
+    arrivals: &Arrivals,
+    ticket: Ticket,
+    step: IsolatedStep,
+) {
+    let arrivals = Arc::clone(arrivals);
+    let (method, params) = match &step {
+        IsolatedStep::FrameTree => ("Page.getFrameTree", json!({})),
+        IsolatedStep::CreateWorld { frame_id, world } => (
+            "Page.createIsolatedWorld",
+            json!({ "frameId": frame_id, "worldName": world, "grantUniveralAccess": false }),
+        ),
+        IsolatedStep::Evaluate {
+            context,
+            expression,
+            timeout_ms,
+        } => (
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": context,
+                "returnByValue": true,
+                "awaitPromise": false,
+                "timeout": timeout_ms,
+            }),
+        ),
+    };
+    cdp.send(
+        method,
+        params,
+        Box::new(move |reply| {
+            let arrival = match (step, reply) {
+                (_, Err(_)) => Arrival::IsolatedRefused(ticket),
+                (IsolatedStep::FrameTree, Ok(tree)) => tree
+                    .pointer("/frameTree/frame/id")
+                    .and_then(Value::as_str)
+                    .map_or(Arrival::IsolatedRefused(ticket), |id| {
+                        Arrival::IsolatedFrame(ticket, id.to_owned())
+                    }),
+                (IsolatedStep::CreateWorld { .. }, Ok(created)) => created
+                    .get("executionContextId")
+                    .and_then(Value::as_i64)
+                    .map_or(Arrival::IsolatedRefused(ticket), |context| {
+                        Arrival::IsolatedContext(ticket, context)
+                    }),
+                (IsolatedStep::Evaluate { .. }, Ok(result)) => isolated_arrival(ticket, &result),
+            };
+            lock(&arrivals).push(arrival);
+        }),
+    );
+}
+
+/// The CDP steps of an isolated-world script.
+enum IsolatedStep {
+    FrameTree,
+    CreateWorld {
+        frame_id: String,
+        world: String,
+    },
+    Evaluate {
+        context: i64,
+        expression: String,
+        timeout_ms: u32,
+    },
+}
+
+/// An isolated-world script between its CDP steps.
+struct IsolatedRun {
+    page: PageId,
+    world: String,
+    expression: String,
+    timeout_ms: u32,
+}
+
+fn isolated_arrival(ticket: Ticket, result: &Value) -> Arrival {
+    if let Some(details) = result.get("exceptionDetails") {
+        let message = details
+            .pointer("/exception/description")
+            .and_then(Value::as_str)
+            .or_else(|| details.get("text").and_then(Value::as_str))
+            .unwrap_or("script threw")
+            .to_owned();
+        return if message.contains(host_page::SEAL_ERROR) {
+            Arrival::IsolatedRefused(ticket)
+        } else {
+            Arrival::IsolatedThrew(ticket, message)
+        };
+    }
+    let value = result
+        .pointer("/result/value")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Arrival::IsolatedValue(ticket, value.to_string())
+}
+
+impl CefBackend {
+    /// Starts Chromium on this (main) thread and waits until it runs.
+    ///
+    /// # Errors
+    ///
+    /// When CEF is not installed, the early malloc zone was not registered, or Chromium fails
+    /// to start in time.
+    pub fn start(options: &CefOptions) -> Result<Self, BackendError> {
+        let runtime = WebRuntime::global();
+        if !runtime.is_installed() {
+            return Err(BackendError(
+                "the pinned CEF runtime is not installed".into(),
+            ));
+        }
+        // Before Chromium starts, and for the life of the process: no AppKit window, ever.
+        conn_web::native_windows::install_observer();
+        create_private_dir(&options.profile_dir)?;
+        // CEF compares cache paths textually: resolve symlinks such as `/tmp`.
+        let profile_dir = std::fs::canonicalize(&options.profile_dir)
+            .map_err(|err| BackendError(format!("{}: {err}", options.profile_dir.display())))?;
+        let arm_dir = profile_dir.join("host-arm");
+        create_private_dir(&arm_dir)?;
+        runtime
+            .start_pumped(StartOptions {
+                // Never a DevTools port: CDP stays in-process.
+                remote_debugging_port: None,
+                profile_dir: Some(profile_dir),
+            })
+            .map_err(|err| BackendError(format!("start CEF: {err}")))?;
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            pump();
+            match runtime.state() {
+                WebRuntimeState::Running => break,
+                WebRuntimeState::Failed(why) => return Err(BackendError(why)),
+                _ if Instant::now() > deadline => {
+                    return Err(BackendError("CEF did not start in time".into()));
+                }
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        Ok(Self {
+            pages: BTreeMap::new(),
+            arm_dir,
+            arrivals: Arc::new(Mutex::new(Vec::new())),
+            events: Vec::new(),
+            pending: HashMap::new(),
+            isolated: HashMap::new(),
+            next_commit: 0,
+            test_hooks: options.test_hooks,
+            paused: std::collections::BTreeSet::new(),
+            held: Vec::new(),
+        })
+    }
+
+    /// Closes every view, pumps while they go, and shuts Chromium down.
+    pub fn shutdown(mut self) {
+        for (_, page) in std::mem::take(&mut self.pages) {
+            host_page::disarm(&page.arm);
+            page.view.close();
+        }
+        let deadline = Instant::now() + CLOSE_GRACE;
+        while Instant::now() < deadline {
+            pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        WebRuntime::global().shutdown_pumped();
+    }
+
+    fn page(&self, page: PageId) -> Result<&CefPage, BackendError> {
+        self.pages
+            .get(&page)
+            .ok_or_else(|| BackendError(format!("no page {}", page.0)))
+    }
+
+    fn send_dispatch(&mut self, dispatch: Dispatch) {
+        match dispatch {
+            Dispatch::Main { page, message } => {
+                let sent = self
+                    .pages
+                    .get(&page)
+                    .is_some_and(|p| p.view.send_host_message(&message));
+                let BrowserMessage::Execute { ticket, .. } = message;
+                if !sent {
+                    self.finish_js(Ticket(ticket), JsOutcome::DocumentChanged { current: None });
+                }
+            }
+            Dispatch::Isolated {
+                page,
+                ticket,
+                world,
+                expression,
+                timeout_ms,
+            } => {
+                self.isolated.insert(
+                    ticket,
+                    IsolatedRun {
+                        page,
+                        world,
+                        expression,
+                        timeout_ms,
+                    },
+                );
+                self.isolated_step(ticket, IsolatedStep::FrameTree);
+            }
+        }
+    }
+
+    fn isolated_step(&mut self, ticket: Ticket, step: IsolatedStep) {
+        let cdp = self
+            .isolated
+            .get(&ticket)
+            .and_then(|run| self.pages.get(&run.page))
+            .and_then(|p| p.view.cdp());
+        match cdp {
+            Some(cdp) => send_isolated_step(&cdp, &self.arrivals, ticket, step),
+            None => self.finish_js(ticket, JsOutcome::DocumentChanged { current: None }),
+        }
+    }
+
+    fn finish_js(&mut self, ticket: Ticket, outcome: JsOutcome) {
+        self.isolated.remove(&ticket);
+        if self.pending.remove(&ticket).is_some() {
+            self.events
+                .push(BackendEvent::JsCompleted { ticket, outcome });
+        }
+    }
+
+    fn hook(&mut self, page: PageId, method: &str) -> CdpOutcome {
+        match method {
+            "ConnHost.pauseScriptDispatch" => {
+                self.paused.insert(page);
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "ConnHost.resumeScriptDispatch" => {
+                self.paused.remove(&page);
+                let (held, kept) = std::mem::take(&mut self.held)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|dispatch| dispatch.page() == page);
+                self.held = kept;
+                let count = held.len();
+                for dispatch in held {
+                    self.send_dispatch(dispatch);
+                }
+                CdpOutcome::Ok {
+                    result: json!({ "dispatched": count }),
+                }
+            }
+            "ConnHost.nativeWindows" => {
+                let seen = conn_web::native_windows::counts();
+                CdpOutcome::Ok {
+                    result: json!({
+                        "created": seen.created,
+                        "ordered": seen.ordered,
+                        "modal": seen.modal,
+                        "sheets": seen.sheets,
+                        "notified": seen.notified,
+                        "total": seen.total(),
+                    }),
+                }
+            }
+            "ConnHost.state" => match self.pages.get(&page) {
+                Some(p) => CdpOutcome::Ok {
+                    result: json!({
+                        "blob": p.blob_len,
+                        "armed": p.arm.exists(),
+                        "held": self.held.iter().filter(|d| d.page() == page).count(),
+                        "pending": self.pending.len(),
+                        "documents": p.documents.len(),
+                        "renderer_pid": p.latest.as_ref().map(|b| b.pid),
+                    }),
+                },
+                None => CdpOutcome::Error {
+                    code: -32000,
+                    message: "no page".into(),
+                },
+            },
+            _ => CdpOutcome::Error {
+                code: -32601,
+                message: format!("'{method}' wasn't found"),
+            },
+        }
+    }
+
+    fn arrival(&mut self, arrival: Arrival) {
+        match arrival {
+            Arrival::Signal(page, signal) => self.signal(page, signal),
+            Arrival::Cdp(ticket, outcome) => {
+                self.events
+                    .push(BackendEvent::CdpCompleted { ticket, outcome });
+            }
+            Arrival::IsolatedFrame(ticket, frame_id) => {
+                if let Some(world) = self.isolated.get(&ticket).map(|run| run.world.clone()) {
+                    self.isolated_step(ticket, IsolatedStep::CreateWorld { frame_id, world });
+                }
+            }
+            Arrival::IsolatedContext(ticket, context) => {
+                if let Some(run) = self.isolated.get(&ticket) {
+                    let step = IsolatedStep::Evaluate {
+                        context,
+                        expression: run.expression.clone(),
+                        timeout_ms: run.timeout_ms,
+                    };
+                    self.isolated_step(ticket, step);
+                }
+            }
+            Arrival::IsolatedValue(ticket, json) => {
+                self.finish_js(ticket, JsOutcome::Value { json });
+            }
+            Arrival::IsolatedThrew(ticket, message) => {
+                self.finish_js(ticket, JsOutcome::Exception { message });
+            }
+            Arrival::IsolatedRefused(ticket) => {
+                // Nothing ran. If the document moved on, say so; otherwise isolation itself
+                // failed, and the script was not run in any other world instead.
+                let moved = self.pending.get(&ticket).is_none_or(|pending| {
+                    self.pages
+                        .get(&pending.page)
+                        .and_then(|p| p.latest.as_ref())
+                        .is_none_or(|latest| latest.nonce != pending.nonce || latest.released)
+                });
+                let outcome = if moved {
+                    JsOutcome::DocumentChanged { current: None }
+                } else {
+                    JsOutcome::Exception {
+                        message: "conn-cef-host: the isolated world is unavailable; nothing ran"
+                            .into(),
+                    }
+                };
+                self.finish_js(ticket, outcome);
+            }
+            Arrival::CdpEvent(page, method, params) => {
+                self.events.push(BackendEvent::CdpEvent {
+                    page,
+                    method,
+                    params,
+                });
+            }
+            Arrival::NewTab(page, url) => {
+                self.events
+                    .push(BackendEvent::NewTabRequested { page, url });
+            }
+        }
+    }
+
+    fn signal(&mut self, page: PageId, signal: HostSignal) {
+        match signal {
+            HostSignal::Renderer(RendererMessage::Bound {
+                nonce,
+                document,
+                url,
+                origin,
+                injected,
+                seal,
+                pid,
+            }) => {
+                let Some(p) = self.pages.get_mut(&page) else {
+                    return;
+                };
+                self.next_commit += 1;
+                let binding = Binding {
+                    nonce,
+                    seal,
+                    released: false,
+                    pid,
+                };
+                p.commits.insert(self.next_commit, binding.clone());
+                p.latest = Some(binding);
+                self.events.push(BackendEvent::DocumentCommitted {
+                    page,
+                    commit: self.next_commit,
+                    armed: document.map(DocumentId),
+                    injected,
+                    url,
+                    origin,
+                    can_go_back: p.view.can_go_back(),
+                    can_go_forward: p.view.can_go_forward(),
+                });
+            }
+            HostSignal::Renderer(RendererMessage::Released { nonce }) => {
+                if let Some(p) = self.pages.get_mut(&page) {
+                    for binding in p
+                        .documents
+                        .values_mut()
+                        .chain(p.commits.values_mut())
+                        .chain(p.latest.iter_mut())
+                    {
+                        if binding.nonce == nonce {
+                            binding.released = true;
+                        }
+                    }
+                }
+            }
+            HostSignal::Renderer(RendererMessage::Result { ticket, outcome }) => {
+                let outcome = match outcome {
+                    RendererOutcome::Value { json } => JsOutcome::Value { json },
+                    RendererOutcome::Exception { message } => JsOutcome::Exception { message },
+                    RendererOutcome::DocumentChanged => {
+                        JsOutcome::DocumentChanged { current: None }
+                    }
+                    RendererOutcome::OriginMismatch { actual } => {
+                        JsOutcome::OriginMismatch { actual }
+                    }
+                };
+                self.finish_js(Ticket(ticket), outcome);
+            }
+            HostSignal::RendererGone => {
+                if let Some(p) = self.pages.get_mut(&page) {
+                    for binding in p.documents.values_mut().chain(p.latest.iter_mut()) {
+                        binding.released = true;
+                    }
+                }
+                self.events.push(BackendEvent::Crashed { page });
+            }
+            HostSignal::Console { level, message } => {
+                self.events.push(BackendEvent::Console {
+                    page,
+                    level: console_level(level),
+                    message,
+                });
+            }
+            HostSignal::Dialog { id, kind } => {
+                self.events.push(BackendEvent::DialogOpened {
+                    page,
+                    dialog: DialogId(id),
+                    kind,
+                });
+            }
+            HostSignal::DialogsReset { ids } => {
+                for id in ids {
+                    self.events.push(BackendEvent::DialogDismissed {
+                        page,
+                        dialog: DialogId(id),
+                    });
+                }
+            }
+            HostSignal::Picker {
+                id,
+                mode,
+                accept_types,
+                default_name,
+            } => {
+                self.events.push(BackendEvent::PickerOpened {
+                    page,
+                    picker: PickerId(id),
+                    mode,
+                    accept_types,
+                    default_name,
+                });
+            }
+        }
+    }
+
+    /// Title and loading changes the view reports.
+    fn page_state(&mut self) {
+        for (&page, p) in &mut self.pages {
+            let generation = p.view.page_state_generation();
+            if generation == p.state_generation {
+                continue;
+            }
+            p.state_generation = generation;
+            let title = p.view.title();
+            if title != p.title {
+                p.title.clone_from(&title);
+                self.events.push(BackendEvent::TitleChanged { page, title });
+            }
+            let loading = p.view.is_loading();
+            if loading != p.loading {
+                p.loading = loading;
+                self.events.push(BackendEvent::LoadingChanged {
+                    page,
+                    loading: if loading {
+                        LoadingState::Loading { progress: 0.0 }
+                    } else {
+                        LoadingState::Idle
+                    },
+                });
+            }
+        }
+    }
+
+    fn expire(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<Ticket> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.deadline <= now)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in expired {
+            self.held.retain(|dispatch| match dispatch {
+                Dispatch::Main {
+                    message: BrowserMessage::Execute { ticket: t, .. },
+                    ..
+                } => *t != ticket.0,
+                Dispatch::Isolated { ticket: t, .. } => *t != ticket,
+            });
+            self.finish_js(ticket, JsOutcome::Timeout);
+        }
+    }
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), BackendError> {
+    std::fs::create_dir_all(dir)
+        .and_then(|()| {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        })
+        .map_err(|err| BackendError(format!("{}: {err}", dir.display())))
+}
+
+impl PageBackend for CefBackend {
+    fn create_page(&mut self, page: PageId, spec: PageSpec<'_>) -> Result<(), BackendError> {
+        let profile = browser_profile(spec.profile);
+        let deadline = Instant::now() + PROFILE_TIMEOUT;
+        loop {
+            match WebRuntime::global().open_profile(&profile) {
+                Ok(ProfileStatus::Ready) => break,
+                Ok(ProfileStatus::Opening) if Instant::now() < deadline => {
+                    pump();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(ProfileStatus::Opening) => {
+                    return Err(BackendError("the profile did not open in time".into()));
+                }
+                Err(err) => return Err(BackendError(format!("open profile: {err}"))),
+            }
+        }
+        let network = spec
+            .policy
+            .network
+            .clone()
+            .map(|policy| Arc::new(HostNetworkPolicy(RwLock::new(policy))));
+        let scale = spec.scale_milli as f32 / 1000.0;
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: spec.width as f32 / scale,
+            height: spec.height as f32 / scale,
+        };
+        let arm = self.arm_dir.join(format!("page-{}.arm", page.0));
+        host_page::disarm(&arm);
+        let arrivals = Arc::clone(&self.arrivals);
+        let signals: host_page::HostSignalSink = Arc::new(move |signal| {
+            lock(&arrivals).push(Arrival::Signal(page, signal));
+        });
+        let view = BrowserView::create_hosted(
+            bounds,
+            scale,
+            spec.url,
+            &profile,
+            network.clone().map(|n| n as Arc<dyn RequestPolicy>),
+            &arm,
+            signals,
+        )
+        .map_err(|err| BackendError(format!("create view: {err}")))?;
+        let popups_to_tabs = Arc::new(AtomicBool::new(
+            spec.policy.popups == PopupPolicy::RequestTab,
+        ));
+        {
+            let (arrivals, to_tabs) = (Arc::clone(&self.arrivals), Arc::clone(&popups_to_tabs));
+            view.on_open_tab(move |request| {
+                if to_tabs.load(Ordering::Acquire) {
+                    lock(&arrivals).push(Arrival::NewTab(page, request.url));
+                }
+            });
+        }
+        if let Some(cdp) = view.cdp() {
+            let arrivals = Arc::clone(&self.arrivals);
+            let _listener = cdp.add_event_listener(Arc::new(move |method, params| {
+                lock(&arrivals).push(Arrival::CdpEvent(page, method.to_owned(), params.clone()));
+            }));
+        }
+        self.pages.insert(
+            page,
+            CefPage {
+                view,
+                arm,
+                network,
+                popups_to_tabs,
+                commits: HashMap::new(),
+                documents: HashMap::new(),
+                latest: None,
+                state_generation: 0,
+                title: String::new(),
+                loading: true,
+                painted: 0,
+                blob_len: None,
+                visible: true,
+            },
+        );
+        Ok(())
+    }
+
+    fn close_page(&mut self, page: PageId, _reason: CloseReason) {
+        if let Some(p) = self.pages.remove(&page) {
+            host_page::disarm(&p.arm);
+            p.view.close();
+        }
+        let orphaned: Vec<Ticket> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.page == page)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in orphaned {
+            self.pending.remove(&ticket);
+            self.isolated.remove(&ticket);
+        }
+        self.held.retain(|dispatch| dispatch.page() != page);
+        self.paused.remove(&page);
+    }
+
+    fn navigate(&mut self, page: PageId, url: &str) -> Result<(), BackendError> {
+        self.page(page)?.view.load_url(url);
+        Ok(())
+    }
+
+    fn history(&mut self, page: PageId, delta: i32) -> Result<(), BackendError> {
+        let view = &self.page(page)?.view;
+        match delta {
+            0 => view.reload(),
+            d if d < 0 => (0..d.unsigned_abs()).for_each(|_| view.go_back()),
+            d => (0..d).for_each(|_| view.go_forward()),
+        }
+        Ok(())
+    }
+
+    fn set_policy(&mut self, page: PageId, policy: &PagePolicy) -> Result<(), BackendError> {
+        let p = self.page(page)?;
+        match (&p.network, &policy.network) {
+            (Some(current), Some(next)) => {
+                *current.0.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+            }
+            (None, None) => {}
+            // Chromium fixes a view's request hooks when it is made.
+            _ => {
+                return Err(BackendError(
+                    "a page cannot gain or lose its network policy".into(),
+                ));
+            }
+        }
+        p.popups_to_tabs
+            .store(policy.popups == PopupPolicy::RequestTab, Ordering::Release);
+        Ok(())
+    }
+
+    fn input(&mut self, page: PageId, event: &InputEvent) -> Result<(), BackendError> {
+        let view = &self.page(page)?.view;
+        match event {
+            InputEvent::Pointer {
+                phase,
+                x,
+                y,
+                modifiers: m,
+            } => view.send_mouse_move(px(*x), px(*y), modifiers(*m), *phase == PointerPhase::Leave),
+            InputEvent::Button {
+                button: b,
+                down,
+                clicks,
+                x,
+                y,
+                modifiers: m,
+            } => {
+                let clicks = i32::from(*clicks).max(1);
+                if *down {
+                    view.send_mouse_down(px(*x), px(*y), button(*b), clicks, modifiers(*m));
+                } else {
+                    view.send_mouse_up(px(*x), px(*y), button(*b), clicks, modifiers(*m));
+                }
+            }
+            InputEvent::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers: m,
+            } => view.send_precise_mouse_wheel(
+                px(*x),
+                px(*y),
+                px(*delta_x),
+                px(*delta_y),
+                modifiers(*m),
+            ),
+            InputEvent::Key {
+                phase,
+                key_code,
+                text,
+                modifiers: m,
+            } => {
+                // CDP first, as Commander's toolbar does: it carries macOS editing commands.
+                let (kind, cdp_type) = match phase {
+                    KeyPhase::Down if text.is_some() => (KeyEventKind::RawKeyDown, "keyDown"),
+                    KeyPhase::Down => (KeyEventKind::RawKeyDown, "rawKeyDown"),
+                    KeyPhase::Up => (KeyEventKind::KeyUp, "keyUp"),
+                    KeyPhase::Char => (KeyEventKind::Char, "char"),
+                };
+                let mut params = json!({
+                    "type": cdp_type,
+                    "windowsVirtualKeyCode": key_code,
+                    "modifiers": cdp_modifiers(*m),
+                });
+                if let Some(text) = text {
+                    params["text"] = Value::String(text.clone());
+                    params["unmodifiedText"] = Value::String(text.clone());
+                }
+                if !view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", params) {
+                    let character = text
+                        .as_deref()
+                        .and_then(|t| t.encode_utf16().next())
+                        .unwrap_or(0);
+                    view.send_key_event(KeyEvent {
+                        kind,
+                        windows_key_code: i32::try_from(*key_code).unwrap_or(0),
+                        native_key_code: 0,
+                        character,
+                        unmodified_character: character,
+                        modifiers: modifiers(*m),
+                        is_system_key: false,
+                    });
+                }
+            }
+            InputEvent::ImeCommit { text } => {
+                if !view.send_cdp_fire_and_forget("Input.insertText", json!({ "text": text })) {
+                    for unit in text.encode_utf16() {
+                        view.send_key_event(KeyEvent {
+                            kind: KeyEventKind::Char,
+                            character: unit,
+                            unmodified_character: unit,
+                            ..KeyEvent::default()
+                        });
+                    }
+                }
+            }
+            InputEvent::Focus { focused } => view.set_focus(*focused),
+        }
+        Ok(())
+    }
+
+    fn resize(
+        &mut self,
+        page: PageId,
+        width: u32,
+        height: u32,
+        scale_milli: u32,
+    ) -> Result<(), BackendError> {
+        let scale = scale_milli as f32 / 1000.0;
+        self.page(page)?
+            .view
+            .set_size(width as f32 / scale, height as f32 / scale, scale);
+        Ok(())
+    }
+
+    fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError> {
+        let p = self
+            .pages
+            .get_mut(&page)
+            .ok_or_else(|| BackendError(format!("no page {}", page.0)))?;
+        p.view.set_hidden(!visible);
+        p.visible = visible;
+        Ok(())
+    }
+
+    fn set_devtools(
+        &mut self,
+        page: PageId,
+        _open: bool,
+        _inspect_at: Option<(f32, f32)>,
+    ) -> Result<(), BackendError> {
+        self.page(page)?;
+        // Offscreen DevTools comes with its own change (CEF Host 2b-iv): pinned CEF refuses
+        // `show_dev_tools` for a windowless browser.
+        Err(BackendError(
+            "DevTools is not available in the host yet".into(),
+        ))
+    }
+
+    fn execute_js(
+        &mut self,
+        ticket: Ticket,
+        page: PageId,
+        document: DocumentId,
+        origin: &str,
+        world: &ScriptWorld,
+        source: &str,
+        timeout_ms: u32,
+    ) -> Option<JsOutcome> {
+        let binding = self
+            .pages
+            .get(&page)
+            .and_then(|p| p.documents.get(&document))
+            .filter(|binding| !binding.released)
+            .cloned();
+        let Some(binding) = binding else {
+            return Some(JsOutcome::DocumentChanged { current: None });
+        };
+        let dispatch = match world {
+            ScriptWorld::Main => Dispatch::Main {
+                page,
+                message: BrowserMessage::Execute {
+                    ticket: ticket.0,
+                    nonce: binding.nonce.clone(),
+                    origin: origin.to_owned(),
+                    source: source.to_owned(),
+                },
+            },
+            ScriptWorld::Isolated { name } if !name.is_empty() => Dispatch::Isolated {
+                page,
+                ticket,
+                world: name.clone(),
+                expression: host_page::sealed_isolated_source(&binding.seal, source),
+                timeout_ms,
+            },
+            ScriptWorld::Isolated { .. } => {
+                return Some(JsOutcome::Exception {
+                    message: "conn-cef-host: an isolated world needs a name; nothing ran".into(),
+                });
+            }
+        };
+        self.pending.insert(
+            ticket,
+            PendingJs {
+                page,
+                nonce: binding.nonce,
+                deadline: Instant::now() + Duration::from_millis(u64::from(timeout_ms.max(1))),
+            },
+        );
+        if self.paused.contains(&page) {
+            self.held.push(dispatch);
+        } else {
+            self.send_dispatch(dispatch);
+        }
+        None
+    }
+
+    fn cdp(
+        &mut self,
+        ticket: Ticket,
+        page: PageId,
+        method: &str,
+        params: &Value,
+    ) -> Option<CdpOutcome> {
+        if method.starts_with(HOOK_DOMAIN) {
+            return Some(if self.test_hooks {
+                self.hook(page, method)
+            } else {
+                CdpOutcome::Error {
+                    code: -32601,
+                    message: format!("'{method}' wasn't found"),
+                }
+            });
+        }
+        let Some(cdp) = self.pages.get(&page).and_then(|p| p.view.cdp()) else {
+            return Some(CdpOutcome::Error {
+                code: -32000,
+                message: "no page".into(),
+            });
+        };
+        cdp.send(method, params.clone(), cdp_reply(&self.arrivals, ticket));
+        None
+    }
+
+    fn reset_emulation(&mut self, page: PageId) {
+        let Some(cdp) = self.pages.get(&page).and_then(|p| p.view.cdp()) else {
+            return;
+        };
+        for (method, params) in [
+            ("Emulation.clearDeviceMetricsOverride", json!({})),
+            ("Emulation.clearGeolocationOverride", json!({})),
+            ("Emulation.clearIdleOverride", json!({})),
+            (
+                "Emulation.setEmulatedMedia",
+                json!({ "media": "", "features": [] }),
+            ),
+            (
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": false }),
+            ),
+            ("Emulation.setCPUThrottlingRate", json!({ "rate": 1 })),
+            ("Emulation.setTimezoneOverride", json!({ "timezoneId": "" })),
+            ("Emulation.setLocaleOverride", json!({})),
+            (
+                "Emulation.setScriptExecutionDisabled",
+                json!({ "value": false }),
+            ),
+            (
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": false }),
+            ),
+            ("Emulation.setDefaultBackgroundColorOverride", json!({})),
+            ("Emulation.setUserAgentOverride", json!({ "userAgent": "" })),
+        ] {
+            cdp.send(method, params, Box::new(|_| {}));
+        }
+    }
+
+    fn set_document_blob(
+        &mut self,
+        page: PageId,
+        _document: DocumentId,
+        blob: Option<&OpaqueBlob>,
+    ) {
+        // The host keeps only the fact of a blob; its bytes never reach the engine or a log.
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.blob_len = blob.map(|b| b.0.len());
+        }
+    }
+
+    fn arm_document(
+        &mut self,
+        page: PageId,
+        document: DocumentId,
+        scripts: &[ArmedScript],
+    ) -> Result<(), BackendError> {
+        let arm = self.page(page)?.arm.clone();
+        let armed = ArmedDocument {
+            document: document.0,
+            // Isolated-world scripts cannot run at document start; they are left out (no token).
+            scripts: scripts
+                .iter()
+                .filter(|script| script.world == ScriptWorld::Main)
+                .map(|script| host_page::ArmedScript {
+                    id: script.id.clone(),
+                    source: script.source.clone(),
+                    origins: script.origins.clone(),
+                })
+                .collect(),
+        };
+        host_page::write_arm(&arm, &armed).map_err(|err| BackendError(format!("arm: {err}")))
+    }
+
+    fn bind_document(&mut self, page: PageId, commit: u64, document: DocumentId) {
+        if let Some(p) = self.pages.get_mut(&page)
+            && let Some(binding) = p.commits.remove(&commit)
+        {
+            // Earlier documents can never run a script again.
+            p.documents.clear();
+            p.documents.insert(document, binding);
+        }
+    }
+
+    fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, text: Option<&str>) {
+        // The view answers each held dialog once and ignores one CEF already dismissed.
+        if let Some(p) = self.pages.get(&page) {
+            p.view.answer_host_dialog(dialog.0, accept, text);
+        }
+    }
+
+    fn answer_picker(&mut self, page: PageId, picker: PickerId, paths: &[String]) {
+        // A download continues to `paths[0]` with no Save panel, or is released unexecuted.
+        if let Some(p) = self.pages.get(&page) {
+            p.view.answer_host_picker(picker.0, paths);
+        }
+    }
+
+    fn has_new_frame(&mut self, page: PageId) -> bool {
+        self.pages
+            .get(&page)
+            .is_some_and(|p| p.visible && p.view.frame_generation() > p.painted)
+    }
+
+    fn paint(&mut self, page: PageId, _frame_no: u64, width: u32, height: u32, bgra: &mut [u8]) {
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        let Some(frame) = p.view.frame_if_newer(p.painted) else {
+            return;
+        };
+        p.painted = frame.generation;
+        copy_frame(&frame.bgra, frame.width, frame.height, bgra, width, height);
+    }
+
+    fn poll_events(&mut self) -> Vec<BackendEvent> {
+        pump();
+        let arrivals = std::mem::take(&mut *lock(&self.arrivals));
+        for arrival in arrivals {
+            self.arrival(arrival);
+        }
+        self.page_state();
+        self.expire();
+        std::mem::take(&mut self.events)
+    }
+}
+
+/// Copies a `src_w`×`src_h` BGRA frame into a `dst_w`×`dst_h` buffer, top-left aligned; what the
+/// source does not cover is cleared.
+pub fn copy_frame(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8], dst_w: u32, dst_h: u32) {
+    let (src_stride, dst_stride) = (src_w as usize * 4, dst_w as usize * 4);
+    let row = src_stride.min(dst_stride);
+    for y in 0..dst_h as usize {
+        let Some(out) = dst.get_mut(y * dst_stride..(y + 1) * dst_stride) else {
+            return;
+        };
+        match src.get(y * src_stride..y * src_stride + row) {
+            Some(line) if y < src_h as usize => {
+                out[..row].copy_from_slice(line);
+                out[row..].fill(0);
+            }
+            _ => out.fill(0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conn_web_proto::NetworkRule;
+
+    #[test]
+    fn network_rules_match_exact_origins_and_kinds_in_order() {
+        let policy = NetworkPolicy {
+            rules: vec![
+                NetworkRule {
+                    origin: "https://a.test".into(),
+                    kinds: vec![conn_web_proto::RequestKind::Fetch],
+                    verdict: Verdict::Block,
+                },
+                NetworkRule {
+                    origin: "https://a.test".into(),
+                    kinds: Vec::new(),
+                    verdict: Verdict::Allow,
+                },
+            ],
+            default: Verdict::Block,
+            content_security_policy: None,
+        };
+        let fetch = conn_web_proto::RequestKind::Fetch;
+        let nav = conn_web_proto::RequestKind::Navigation;
+        assert_eq!(
+            network_verdict(&policy, fetch, "https://a.test/x"),
+            Verdict::Block
+        );
+        assert_eq!(
+            network_verdict(&policy, nav, "https://a.test/x"),
+            Verdict::Allow
+        );
+        assert_eq!(
+            network_verdict(&policy, nav, "https://a.test.evil/"),
+            Verdict::Block
+        );
+        assert_eq!(
+            network_verdict(&policy, nav, "https://b.test/"),
+            Verdict::Block
+        );
+    }
+
+    #[test]
+    fn frames_copy_top_left_and_clear_the_rest() {
+        let src = vec![7u8; 2 * 2 * 4];
+        let mut dst = vec![1u8; 3 * 3 * 4];
+        copy_frame(&src, 2, 2, &mut dst, 3, 3);
+        let row = |y: usize| &dst[y * 12..(y + 1) * 12];
+        assert!(row(0)[..8].iter().all(|&b| b == 7) && row(0)[8..].iter().all(|&b| b == 0));
+        assert!(row(1)[..8].iter().all(|&b| b == 7));
+        assert!(row(2).iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn isolated_answers_distinguish_seal_refusals_from_exceptions() {
+        let refused = json!({ "exceptionDetails": { "exception": {
+            "description": format!("Error: {}", host_page::SEAL_ERROR) } } });
+        assert!(matches!(
+            isolated_arrival(Ticket(1), &refused),
+            Arrival::IsolatedRefused(_)
+        ));
+        let threw =
+            json!({ "exceptionDetails": { "exception": { "description": "Error: boom" } } });
+        assert!(
+            matches!(isolated_arrival(Ticket(1), &threw), Arrival::IsolatedThrew(_, m) if m.contains("boom"))
+        );
+        let value = json!({ "result": { "type": "number", "value": 3 } });
+        assert!(
+            matches!(isolated_arrival(Ticket(1), &value), Arrival::IsolatedValue(_, v) if v == "3")
+        );
+    }
+}

@@ -1048,7 +1048,7 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
 }
 
 /// Runs the platform's swap start command for `plan` (`systemd-run`, or `launchctl bootstrap`). A swap that cannot start
-/// leaves the running version, records why and removes its plan file. Returns whether the swap started.
+/// leaves the running version and removes its plan only after recording why. Returns whether the swap started.
 fn start_with(
     node: &Node,
     plan: &swap::Plan,
@@ -1077,14 +1077,14 @@ fn start_with(
     }
 }
 
-/// Records that `plan`'s swap never started, so the running version stays, and removes its plan
-/// file. The heartbeat reports the record under the plan's install id.
+/// Records that the swap never started and removes its plan only after saving the record.
+/// The heartbeat reports the record under the plan's install id.
 pub fn abandon(node: &Node, plan: &swap::Plan, code: &str, reason: &str) {
     settle_abandoned(node, plan, code, None, reason);
 }
 
 /// Records that `busy` kept `plan`'s swap from starting (`tool.agent_update_busy`), so the running
-/// version stays, and removes its plan file. The Gateway reads `busy` from the record, never the text.
+/// version stays. The Gateway reads `busy` from the record, never the text.
 pub fn abandon_busy(
     node: &Node,
     plan: &swap::Plan,
@@ -1104,29 +1104,31 @@ fn settle_abandoned(
     busy_reason: Option<orbit_proto::BusyReason>,
     reason: &str,
 ) {
-    swap::store(
-        plan,
-        &InstallRecord {
-            id: plan.id,
-            version: plan.version.clone(),
-            previous: plan.previous.clone(),
-            outcome: InstallOutcome::RolledBack,
-            error: Some(format!("{code}: {reason}")),
-            error_code: Some(code.into()),
-            busy_reason,
-            at: Utc::now(),
-        },
-    );
-    remove_plan(&plan_path(&node.state, plan.id));
+    let record = InstallRecord {
+        id: plan.id,
+        version: plan.version.clone(),
+        previous: plan.previous.clone(),
+        outcome: InstallOutcome::RolledBack,
+        error: Some(format!("{code}: {reason}")),
+        error_code: Some(code.into()),
+        busy_reason,
+        at: Utc::now(),
+    };
+    let path = record_path(&plan.state);
+    match swap::retry_record_write(|| write_json(&path, &record)) {
+        Ok(()) => remove_plan(&plan_path(&node.state, plan.id)),
+        Err(err) => {
+            tracing::error!(%err, id = %plan.id, "could not save abandoned install record, retaining plan")
+        }
+    }
     release_swap(plan.id);
 }
 
 /// What an interrupted swap's record says once the agent started again.
 const INTERRUPTED: &str = "tool.agent_swap_interrupted";
 
-/// Settles an install record a swap left at `Swapping`: a reboot during the swap, or a terminal record write that
-/// failed, would otherwise leave it there and the Gateway would ignore it. Call once at agent start, before the first
-/// heartbeat. A swap job that still runs owns the record, so it is left alone. Returns the record written.
+/// Settles a `Swapping` record or a plan whose first record never reached disk.
+/// Call once at startup before the first heartbeat. A running swap still owns both files.
 pub fn recover_interrupted(node: &Node) -> Option<InstallRecord> {
     let exe = platform::own_exe().ok();
     let record = recover_with_verifiers(
@@ -1176,6 +1178,68 @@ fn recover_with_mode(
     )
 }
 
+/// Only the newest valid plan for this node can own the single heartbeat receipt.
+fn latest_plan(node: &Node) -> Option<(std::time::SystemTime, swap::Plan)> {
+    fs::read_dir(&node.state)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with(PLAN_PREFIX) || !name.ends_with(".json") {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let plan: swap::Plan = serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+            if entry.path() != plan_path(&node.state, plan.id)
+                || plan.state != node.state
+                || plan.root != node.runtime
+                || plan.unit != node.unit
+            {
+                return None;
+            }
+            Some((metadata.modified().ok()?, plan))
+        })
+        .max_by_key(|(modified, plan)| (*modified, plan.id))
+}
+
+fn interrupted_record(node: &Node, path: &Path) -> Option<InstallRecord> {
+    let record = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<InstallRecord>(&bytes).ok(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            // A transient read failure must not let a stale plan replace a newer receipt.
+            tracing::warn!(%err, "could not read install record during recovery");
+            return None;
+        }
+    };
+    // Both files are atomically replaced. Prefer an existing receipt on a timestamp
+    // tie, and never reconstruct an outcome already recorded for this install id.
+    if let Some((modified, plan)) = latest_plan(node)
+        && record.as_ref().is_none_or(|record| {
+            record.id != plan.id
+                && fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at < modified)
+        })
+    {
+        return Some(InstallRecord {
+            id: plan.id,
+            version: plan.version,
+            previous: plan.previous,
+            outcome: InstallOutcome::Swapping,
+            error: None,
+            error_code: None,
+            busy_reason: None,
+            at: Utc::now(),
+        });
+    }
+    record.filter(|record| record.outcome == InstallOutcome::Swapping)
+}
+
 fn recover_with_verifiers(
     node: &Node,
     exe: Option<&Path>,
@@ -1185,8 +1249,8 @@ fn recover_with_verifiers(
     swap_active: impl FnOnce() -> bool,
 ) -> Option<InstallRecord> {
     let path = record_path(&node.state);
-    let record: InstallRecord = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-    if record.outcome != InstallOutcome::Swapping || swap_active() {
+    let record = interrupted_record(node, &path)?;
+    if swap_active() {
         return None;
     }
     runtime::sweep_live_stages(&node.runtime);
@@ -1306,10 +1370,11 @@ fn recover_with_verifiers(
             ..record
         }
     };
-    if let Err(err) = write_json(&path, &settled) {
+    if let Err(err) = swap::retry_record_write(|| write_json(&path, &settled)) {
         tracing::error!(%err, "could not settle the interrupted agent install record");
         return None;
     }
+    remove_plan(&plan_path(&node.state, settled.id));
     Some(settled)
 }
 

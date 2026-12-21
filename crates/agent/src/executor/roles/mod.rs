@@ -158,6 +158,9 @@ impl AgentBinary {
     }
 }
 
+/// Default NATS URL when `ORBIT_NATS_URL` is unset.
+pub const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
+
 /// Keep deferred work beside the NIC records. Derive the sibling path from
 /// the existing host step so neither role's plan digest changes.
 pub(crate) fn deferred_maintenance(address_problems: &str) -> std::path::PathBuf {
@@ -165,6 +168,94 @@ pub(crate) fn deferred_maintenance(address_problems: &str) -> std::path::PathBuf
 }
 
 impl Settings {
+    /// Builds node [`Settings`] from `ORBIT_*` environment values using the default `/var/lib` state root.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        Self::from_env_in(std::path::Path::new("/var/lib"), get)
+    }
+
+    /// Builds node [`Settings`] from `ORBIT_*` environment values under `state_root`.
+    pub fn from_env_in(
+        state_root: &std::path::Path,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        use orbit_proto::role_settings::{
+            DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
+            DEFAULT_MAILPIT_UI_PORT, DEFAULT_VARNISH_ADMIN_PORT, DEFAULT_VARNISH_MEMORY_MB,
+            DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT, default_varnish_ignore_cookies,
+        };
+
+        let port = |name: &str, default: u16| -> anyhow::Result<u16> {
+            match get(name) {
+                Some(v) => v
+                    .parse()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .with_context(|| format!("{name} must be a port number")),
+                None => Ok(default),
+            }
+        };
+        let opt_str = |name: &str| get(name).filter(|v| !v.is_empty());
+        let prefix =
+            get("ORBIT_NAME_PREFIX").unwrap_or_else(|| orbit_proto::DEFAULT_NAME_PREFIX.into());
+        anyhow::ensure!(
+            orbit_proto::is_name_prefix(&prefix),
+            "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
+        );
+        let wireguard_interface = opt_str("ORBIT_WIREGUARD_INTERFACE");
+        if let Some(iface) = &wireguard_interface {
+            anyhow::ensure!(
+                orbit_firewall::policy::valid_interface(iface),
+                "ORBIT_WIREGUARD_INTERFACE must be a valid Linux interface name (1-15 chars)"
+            );
+        }
+        let nats_url = get("ORBIT_NATS_URL").unwrap_or_else(|| DEFAULT_NATS_URL.into());
+        let agent_nats_port = crate::nats_port(&nats_url)
+            .context("ORBIT_NATS_URL must name a valid NATS server address")?;
+        let firewall_ports = match get("ORBIT_FIREWALL_PORTS") {
+            Some(raw) => Some(
+                serde_json::from_str(&raw)
+                    .context("ORBIT_FIREWALL_PORTS must contain the Gateway's transport ports")?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            firewall_ports,
+            agent_nats_port,
+            http_port: DEFAULT_CADDY_HTTP_PORT,
+            https_port: DEFAULT_CADDY_HTTPS_PORT,
+            websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
+            postgres_port: port("ORBIT_POSTGRES_PORT", 5432)?,
+            mailpit_smtp_port: DEFAULT_MAILPIT_SMTP_PORT,
+            mailpit_ui_port: DEFAULT_MAILPIT_UI_PORT,
+            varnish_port: DEFAULT_VARNISH_PORT,
+            varnish_admin_port: DEFAULT_VARNISH_ADMIN_PORT,
+            varnish_origin_port: DEFAULT_VARNISH_ORIGIN_PORT,
+            varnish_memory_mb: DEFAULT_VARNISH_MEMORY_MB,
+            varnish_ignore_cookies: default_varnish_ignore_cookies(),
+            state: state_root
+                .join(&prefix)
+                .join("agent")
+                .to_string_lossy()
+                .into_owned(),
+            instance_proxy: opt_str("ORBIT_INSTANCE_PROXY"),
+            instance_project: None,
+            instance_pool: None,
+            zfs_parent_dataset: None,
+            zfs_arc_max: None,
+            release_pool_size: None,
+            role_settings: None,
+            runtimes: None,
+            station: None,
+            station_url: EphemeralUrl::none(),
+            broker: None,
+            pki: None,
+            agent: AgentBinary::current().context("read the running agent binary")?,
+            wireguard_interface,
+            prefix,
+        })
+    }
+
     /// The default user for node Processes. With default settings, the Gateway's SSH `node:add` bootstrap creates it.
     pub fn user(&self) -> &str {
         &self.prefix

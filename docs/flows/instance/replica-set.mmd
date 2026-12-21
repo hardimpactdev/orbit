@@ -48,6 +48,7 @@ sequenceDiagram
         alt Inner volume and destination offers ZFS refresh
           G->>D: Track both persistent stages before allocation
           G->>S: Request a refresh for this destination and seed
+          %%> When the source offers separate staging, track and prepare the inner volume during the container pull. Wait for both results and finish the container before requesting the sealed inner offer. Recheck the prepared volume before opening the relay.
           alt Source supports ZFS refresh and volume geometry matches
             S->>S: Refresh a private stage locally without holding up deployment
             %%> On either Node refuse foreign or attached stages. Replace incomplete or incompatible owned stages and remove any snapshot with the requested name before refresh. On a local GUID mismatch recreate once from scratch.
@@ -102,6 +103,7 @@ sequenceDiagram
       end
       G->>D: After completion or Gateway restart, recover tracked work for terminal Operations
       G->>S: Revoke access and remove only the owned temporary resources
+      %%> Run cleanup orders for the same Node and generation one at a time. Other Nodes and generations can proceed in parallel.
       opt Disabled or source removed and no open transfer for the pair
         G->>S: Remove the owned inner source stage when tracked
         G->>T: Remove the owned root and inner destination stages independently when tracked

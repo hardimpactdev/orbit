@@ -50,10 +50,14 @@ const DECODE_QUEUE: usize = 8;
 const EVENT_QUEUE: usize = 64;
 /// The shortest gap between two keyframe requests.
 const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
+/// How often Commander re-sends `request_keyframe` while dropping deltas and waiting for an IDR.
+const SKIPPING_KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait between two reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// The stream size Fit asks for, in pixels: a 1440×900 pt display at 2×.
 pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
+/// Target frame rate Commander requests from the screen helper.
+pub(super) const TARGET_FPS: u32 = 60;
 /// The display widths Dynamic asks for, in points (the helper clamps to the same range).
 pub(super) const DYNAMIC_WIDTH: std::ops::RangeInclusive<u32> = 480..=1920;
 /// The display heights Dynamic asks for, in points.
@@ -117,7 +121,7 @@ pub(super) fn configure_message(
         return Some(ScreenClientMessage::Configure {
             max_width: Some(FIT_RETINA_SIZE.0),
             max_height: Some(FIT_RETINA_SIZE.1),
-            fps: None,
+            fps: Some(TARGET_FPS),
             mode: None,
             logical_width: None,
             logical_height: None,
@@ -129,7 +133,7 @@ pub(super) fn configure_message(
             Some(ScreenClientMessage::Configure {
                 max_width: Some(width * 2),
                 max_height: Some(height * 2),
-                fps: None,
+                fps: Some(TARGET_FPS),
                 mode: Some(ScreenDisplayMode::Dynamic),
                 logical_width: Some(width),
                 logical_height: Some(height),
@@ -138,7 +142,7 @@ pub(super) fn configure_message(
         VmDisplayMode::Fit => Some(ScreenClientMessage::Configure {
             max_width: Some(FIT_RETINA_SIZE.0),
             max_height: Some(FIT_RETINA_SIZE.1),
-            fps: None,
+            fps: Some(TARGET_FPS),
             mode: Some(ScreenDisplayMode::Fixed),
             logical_width: None,
             logical_height: None,
@@ -636,55 +640,16 @@ impl Session {
             cancel: Arc::clone(&self.cancel),
         };
         let worker = tokio::task::spawn_blocking(move || decoder.run(&mut video_rx));
-        let mut skipping_deltas = false;
-        // The epoch of the newest `config`: video that follows it on the socket is of it.
-        let mut epoch = 0;
-        let reason = loop {
-            let Some(event) = events.recv().await else {
-                break conn_client::screen::ScreenCloseReason {
-                    code: None,
-                    reason: "the screen socket closed".to_owned(),
-                };
-            };
-            match event {
-                ScreenClientEvent::Closed(reason) => break reason,
-                ScreenClientEvent::Video { tag, payload } => {
-                    if tag == ScreenTag::DeltaFrame && skipping_deltas {
-                        continue;
-                    }
-                    if matches!(tag, ScreenTag::KeyFrame | ScreenTag::AvcConfig) {
-                        skipping_deltas = false;
-                    }
-                    let item = (tag, payload.to_vec(), epoch);
-                    let sent = if tag == ScreenTag::DeltaFrame {
-                        match video_tx.try_send(item) {
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                // The decoder fell behind: drop deltas until the next IDR.
-                                skipping_deltas = true;
-                                let _ = commands.send(ScreenClientMessage::RequestKeyframe);
-                                true
-                            }
-                            other => other.is_ok(),
-                        }
-                    } else {
-                        // An avcC or IDR is never dropped: the stream cannot recover without it.
-                        video_tx.send(item).await.is_ok()
-                    };
-                    if !sent {
-                        break conn_client::screen::ScreenCloseReason {
-                            code: None,
-                            reason: "the decoder stopped".to_owned(),
-                        };
-                    }
-                }
-                ScreenClientEvent::Control(message) => {
-                    if let ScreenServerMessage::Config { epoch: next, .. } = &message {
-                        epoch = *next;
-                    }
-                    self.control(message);
-                }
-            }
-        };
+        let reason = relay_events(
+            &mut events,
+            &video_tx,
+            SKIPPING_KEYFRAME_RETRY,
+            || {
+                let _ = commands.send(ScreenClientMessage::RequestKeyframe);
+            },
+            |message| self.control(message),
+        )
+        .await;
         drop(video_tx);
         let _ = worker.await;
         reason
@@ -733,6 +698,84 @@ impl Session {
                 self.emit(VmEvent::ServerError { code, message });
             }
             ScreenServerMessage::Pong { .. } => {}
+        }
+    }
+}
+
+/// Relays socket events into the decode queue and control handler until the socket or decoder
+/// ends. While dropping deltas after the decode queue fills, re-requests a keyframe every
+/// `retry_interval` until an IDR arrives, including when the screen goes idle.
+async fn relay_events(
+    events: &mut mpsc::Receiver<ScreenClientEvent>,
+    video_tx: &mpsc::Sender<(ScreenTag, Vec<u8>, u64)>,
+    retry_interval: Duration,
+    mut on_request_keyframe: impl FnMut(),
+    mut on_control: impl FnMut(ScreenServerMessage),
+) -> conn_client::screen::ScreenCloseReason {
+    let mut skipping_deltas = false;
+    let mut retry_deadline: Option<tokio::time::Instant> = None;
+    // The epoch of the newest `config`: video that follows it on the socket is of it.
+    let mut epoch = 0;
+    loop {
+        let next = match retry_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(deadline) => {
+                        on_request_keyframe();
+                        retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
+                        continue;
+                    }
+                    event = events.recv() => event,
+                }
+            }
+            None => events.recv().await,
+        };
+        let Some(event) = next else {
+            break conn_client::screen::ScreenCloseReason {
+                code: None,
+                reason: "the screen socket closed".to_owned(),
+            };
+        };
+        match event {
+            ScreenClientEvent::Closed(reason) => break reason,
+            ScreenClientEvent::Video { tag, payload } => {
+                if tag == ScreenTag::DeltaFrame && skipping_deltas {
+                    continue;
+                }
+                if tag == ScreenTag::KeyFrame {
+                    skipping_deltas = false;
+                    retry_deadline = None;
+                }
+                let item = (tag, payload.to_vec(), epoch);
+                let sent = if tag == ScreenTag::DeltaFrame {
+                    match video_tx.try_send(item) {
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // The decoder fell behind: drop deltas until the next IDR.
+                            skipping_deltas = true;
+                            retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
+                            on_request_keyframe();
+                            true
+                        }
+                        other => other.is_ok(),
+                    }
+                } else {
+                    // An avcC or IDR is never dropped: the stream cannot recover without it.
+                    video_tx.send(item).await.is_ok()
+                };
+                if !sent {
+                    break conn_client::screen::ScreenCloseReason {
+                        code: None,
+                        reason: "the decoder stopped".to_owned(),
+                    };
+                }
+            }
+            ScreenClientEvent::Control(message) => {
+                if let ScreenServerMessage::Config { epoch: next, .. } = &message {
+                    epoch = *next;
+                }
+                on_control(message);
+            }
         }
     }
 }
@@ -1213,12 +1256,12 @@ mod tests {
             Some(ScreenClientMessage::Configure {
                 max_width: Some(2560),
                 max_height: Some(1520),
-                fps: None,
+                fps: Some(60),
                 mode: Some(ScreenDisplayMode::Dynamic),
                 logical_width: Some(1280),
                 logical_height: Some(760),
             }),
-            "Dynamic asks for the viewport at 2x"
+            "Dynamic asks for the viewport at 2x and 60 fps"
         );
         assert_eq!(
             configure_message(VmDisplayMode::Dynamic, None, true),
@@ -1231,17 +1274,18 @@ mod tests {
                 Some(ScreenClientMessage::Configure {
                     max_width: Some(2880),
                     max_height: Some(1800),
+                    fps: Some(60),
                     mode: Some(ScreenDisplayMode::Fixed),
                     logical_width: None,
                     ..
                 })
             ),
-            "Fit asks for the fixed display at 2x"
+            "Fit asks for the fixed display at 2x and 60 fps"
         );
         let encoding_only = Some(ScreenClientMessage::Configure {
             max_width: Some(2880),
             max_height: Some(1800),
-            fps: None,
+            fps: Some(60),
             mode: None,
             logical_width: None,
             logical_height: None,
@@ -1564,5 +1608,93 @@ mod tests {
             "usable candidates sort first"
         );
         rt.shutdown_background();
+    }
+
+    #[test]
+    fn skipping_deltas_retries_keyframe_requests_until_idr_even_when_idle() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (events_tx, mut events_rx) = mpsc::channel(8);
+            let (video_tx, mut video_rx) = mpsc::channel(1);
+            let requests = Arc::new(AtomicUsize::new(0));
+            let requests_clone = Arc::clone(&requests);
+
+            let task = tokio::spawn(async move {
+                relay_events(
+                    &mut events_rx,
+                    &video_tx,
+                    Duration::from_millis(30),
+                    || {
+                        requests_clone.fetch_add(1, Ordering::AcqRel);
+                    },
+                    |_| {},
+                )
+                .await
+            });
+
+            // Fill the 1-slot decode queue, then overflow it with a second delta.
+            events_tx
+                .send(ScreenClientEvent::Video {
+                    tag: ScreenTag::DeltaFrame,
+                    payload: vec![1].into(),
+                })
+                .await
+                .expect("send first delta");
+            events_tx
+                .send(ScreenClientEvent::Video {
+                    tag: ScreenTag::DeltaFrame,
+                    payload: vec![2].into(),
+                })
+                .await
+                .expect("send overflow delta");
+
+            // Even with no further events arriving (idle screen), retries keep firing.
+            tokio::time::sleep(Duration::from_millis(110)).await;
+            let before_idr = requests.load(Ordering::Acquire);
+            assert!(
+                before_idr >= 3,
+                "expected initial request plus >=2 retries while idle, got {before_idr}"
+            );
+
+            // Drain the queued delta and deliver an IDR: skipping clears and retries stop.
+            let _ = video_rx.recv().await.expect("first delta");
+            events_tx
+                .send(ScreenClientEvent::Video {
+                    tag: ScreenTag::KeyFrame,
+                    payload: vec![9].into(),
+                })
+                .await
+                .expect("send idr");
+            let (tag, _, _) = video_rx.recv().await.expect("idr forwarded");
+            assert_eq!(tag, ScreenTag::KeyFrame);
+
+            let after_idr = requests.load(Ordering::Acquire);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(
+                requests.load(Ordering::Acquire),
+                after_idr,
+                "retries must stop once the IDR arrives"
+            );
+
+            // Subsequent delta flows through normally again.
+            events_tx
+                .send(ScreenClientEvent::Video {
+                    tag: ScreenTag::DeltaFrame,
+                    payload: vec![3].into(),
+                })
+                .await
+                .expect("send post-idr delta");
+            let (tag, payload, _) = video_rx.recv().await.expect("delta after idr");
+            assert_eq!(tag, ScreenTag::DeltaFrame);
+            assert_eq!(payload, vec![3]);
+
+            drop(events_tx);
+            let _ = task.await;
+        });
     }
 }
