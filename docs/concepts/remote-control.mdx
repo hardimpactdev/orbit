@@ -54,6 +54,20 @@ When the VM is created, the Node writes two files into the guest account's home:
 
 VMs created before Remote Control had its own port keep working as they are. They have no Remote Control until they are created again.
 
+## Revocation
+
+A token lives 60 seconds, so the Hub ends the Remote Control connections a revocation no longer allows. A Mac host's Remote Control route records each connection's peer, the viewer's WireGuard address. When access is removed, the Hub sends the Technician action `remote_control.drop_peer` with `peer_ip`, and with `instance_id` to limit it to one Instance:
+
+| Change | Peer address | Hosts |
+| --- | --- | --- |
+| [Grant removal](/api/node/access-remove) | The consumer's | The serving node, when it is a Mac host. Every Mac host when the serving node is the Gateway node. |
+| Identity change (name, address or key) | The node's address before the change | Every other Mac host |
+| Node removal | The node's | Every other Mac host |
+
+The host closes the peer's live Remote Control connections on the Instance, or on all its Instances, at once. For the next 70 seconds it refuses that peer's new Remote Control connections there: a token issued just before the revocation lives 60 seconds, and the guest accepts it 5 seconds past its expiry. Other peers and the Conn Server route are not affected. The guest takes no part.
+
+When a host cannot drop the connections, the request answers `502 node_access.revoke_failed` with a `details.failures[]` entry of kind `remote_control` naming the host. Repeating the request sends the drop again, also when the grant is already gone.
+
 ## Token format
 
 A token is two unpadded base64url parts joined by a dot:

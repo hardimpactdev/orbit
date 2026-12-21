@@ -31928,9 +31928,10 @@
             "enum": [
               "conn_host",
               "conn_instance",
-              "nats"
+              "nats",
+              "remote_control"
             ],
-            "description": "The target: a host Conn Server, an Instance's Conn Server, or the NATS server's connections."
+            "description": "The target: a host Conn Server, an Instance's Conn Server, the NATS server's connections, or a Mac host's live Remote Control connections (`serving_node` names the host)."
           },
           "serving_node": {
             "type": "string",

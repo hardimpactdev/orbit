@@ -299,6 +299,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             orbit_proto::macos_app_install::error_code::HOST_REFUSED,
             "macos.app_install runs on macOS nodes only",
         )),
+        action::REMOTE_CONTROL_DROP_PEER => Err(ActionError::coded(
+            "remote_control.host_refused",
+            "remote_control.drop_peer runs on macOS hosts only",
+        )),
         action::MACOS_POLAR_RELEASE => Err(ActionError::coded(
             orbit_proto::polar_release::error_code::HOST_REFUSED,
             "macos.polar_release runs on physical macOS host nick only",
