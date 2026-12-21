@@ -2,4 +2,4 @@
 # the bytes the Gateway embeds and serves at GET /api/v1/openapi.json. The path is relative to
 # this crate. `--check` fails when the document's sha256 is not the pin.
 document = "../../../../../docs/openapi.json"
-sha256 = "427077cbb7b572f2933440562120bc9b2e3431d004ef9e53b4df46a79d696f11"
+sha256 = "b751e1e4c3146932eeeb2b1981f10a86db8e33faaacc9376d70d2755cd9cfdde"

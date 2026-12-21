@@ -1,8 +1,10 @@
-//! The only UFW integration. It adds or removes two static Instance bridge rules on shared hosts.
+//! The only UFW integration. Manages Orbit's coexistence rules (static Instance bridge rules and Cluster LAN allow
+//! rules) on shared hosts where an external active `ufw` owns host policy. Never touches rules Orbit did not create.
 
-use std::{io, time::Duration};
+use std::{collections::BTreeSet, io, net::Ipv4Addr, num::NonZeroU16, time::Duration};
 
 use orbit_command::{BoundedCommand, Error};
+use orbit_proto::firewall::{ClusterLanAllow, ClusterLanProtocol};
 
 use crate::policy;
 
@@ -63,6 +65,276 @@ pub fn ensure_bridge(bridge: &str) -> Result<bool, String> {
 /// Returns an error for an invalid interface or failed UFW command.
 pub fn remove_bridge(bridge: &str) -> Result<bool, String> {
     bridge_rules(UFW, bridge, Change::Remove).map_err(|err| err.to_string())
+}
+
+/// Result of syncing Orbit's Cluster LAN allow rules in UFW.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClusterLanSync {
+    /// Whether any Orbit-tagged UFW rule was added or deleted.
+    pub changed: bool,
+    /// Diagnostics for desired rules skipped because an existing unowned UFW deny/reject rule matches.
+    pub diagnostics: Vec<String>,
+}
+
+/// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, adding missing rules and deleting only stale
+/// rules tagged for `prefix`. Never touches or takes over rules Orbit did not create: an existing unowned matching
+/// allow is left as-is, and an existing unowned matching deny/reject is left as-is and reported in `diagnostics`.
+///
+/// # Errors
+/// Returns an error for an invalid name prefix or failed UFW command.
+pub fn sync_cluster_lan(
+    prefix: &str,
+    allows: &[ClusterLanAllow],
+) -> Result<ClusterLanSync, String> {
+    sync_cluster_lan_with(UFW, prefix, allows).map_err(|err| err.to_string())
+}
+
+fn cluster_lan_comment(prefix: &str, allow: ClusterLanAllow) -> String {
+    format!(
+        "{prefix}-cluster-lan:{}:{}:{}",
+        allow.source,
+        allow.protocol.as_str(),
+        allow.port
+    )
+}
+
+fn parse_cluster_lan_comment(prefix: &str, line: &str) -> Option<ClusterLanAllow> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("ufw allow ") {
+        return None;
+    }
+    let comment = trimmed.rsplit_once(" comment '")?.1.strip_suffix('\'')?;
+    let rest = comment.strip_prefix(&format!("{prefix}-cluster-lan:"))?;
+    let mut parts = rest.split(':');
+    let source: Ipv4Addr = parts.next()?.parse().ok()?;
+    let protocol = match parts.next()? {
+        "tcp" => ClusterLanProtocol::Tcp,
+        "udp" => ClusterLanProtocol::Udp,
+        _ => return None,
+    };
+    let port: NonZeroU16 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ClusterLanAllow {
+        source,
+        protocol,
+        port,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnownedAction {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UnownedRule {
+    action: UnownedAction,
+    source: Ipv4Addr,
+    protocol: Option<ClusterLanProtocol>,
+    port: NonZeroU16,
+}
+
+impl UnownedRule {
+    fn matches(self, target: ClusterLanAllow) -> bool {
+        self.source == target.source
+            && self.port == target.port
+            && self.protocol.is_none_or(|proto| proto == target.protocol)
+    }
+}
+
+fn parse_ipv4_host(token: &str) -> Option<Ipv4Addr> {
+    let host = token.strip_suffix("/32").unwrap_or(token);
+    host.parse().ok()
+}
+
+fn parse_port_spec(token: &str) -> Option<(NonZeroU16, Option<ClusterLanProtocol>)> {
+    if let Some((port, proto)) = token.split_once('/') {
+        let proto = match proto {
+            "tcp" => ClusterLanProtocol::Tcp,
+            "udp" => ClusterLanProtocol::Udp,
+            _ => return None,
+        };
+        Some((port.parse().ok()?, Some(proto)))
+    } else {
+        Some((token.parse().ok()?, None))
+    }
+}
+
+/// Parses an unowned inbound UFW rule from `ufw show added` that matches `(source IPv4, to any port, proto)`
+/// without an interface restriction, so Orbit never overwrites or takes over an operator's rule.
+fn parse_unowned_cluster_lan(line: &str) -> Option<UnownedRule> {
+    let trimmed = line.trim();
+    let body = if trimmed.ends_with('\'')
+        && let Some((head, _)) = trimmed.split_once(" comment '")
+    {
+        head
+    } else {
+        trimmed
+    };
+    let mut tokens = body.split_whitespace().peekable();
+    if tokens.next()? != "ufw" {
+        return None;
+    }
+    let action = match tokens.next()? {
+        "allow" | "limit" => UnownedAction::Allow,
+        "deny" | "reject" => UnownedAction::Deny,
+        _ => return None,
+    };
+    let mut protocol: Option<ClusterLanProtocol> = None;
+    let mut source: Option<Ipv4Addr> = None;
+    let mut to_any = false;
+    let mut port: Option<NonZeroU16> = None;
+    while let Some(tok) = tokens.next() {
+        match tok {
+            "in" | "log" | "log-all" => {}
+            "proto" => match tokens.next()? {
+                "tcp" => protocol = Some(ClusterLanProtocol::Tcp),
+                "udp" => protocol = Some(ClusterLanProtocol::Udp),
+                "any" => protocol = None,
+                _ => return None,
+            },
+            "from" => {
+                source = Some(parse_ipv4_host(tokens.next()?)?);
+                if tokens.peek() == Some(&"port") {
+                    return None;
+                }
+            }
+            "to" => {
+                let dst = tokens.next()?;
+                if dst != "any" && dst != "0.0.0.0/0" {
+                    return None;
+                }
+                to_any = true;
+                if tokens.peek() == Some(&"port") {
+                    tokens.next();
+                    let (parsed_port, parsed_proto) = parse_port_spec(tokens.next()?)?;
+                    port = Some(parsed_port);
+                    if let Some(p) = parsed_proto {
+                        protocol = Some(p);
+                    }
+                }
+            }
+            "port" if to_any && port.is_none() => {
+                let (parsed_port, parsed_proto) = parse_port_spec(tokens.next()?)?;
+                port = Some(parsed_port);
+                if let Some(p) = parsed_proto {
+                    protocol = Some(p);
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !to_any {
+        return None;
+    }
+    Some(UnownedRule {
+        action,
+        source: source?,
+        protocol,
+        port: port?,
+    })
+}
+
+fn sync_cluster_lan_with(
+    ufw: &str,
+    prefix: &str,
+    allows: &[ClusterLanAllow],
+) -> io::Result<ClusterLanSync> {
+    if !orbit_proto::is_name_prefix(prefix) {
+        return Err(io::Error::other(format!("invalid name prefix: {prefix}")));
+    }
+    let desired: BTreeSet<ClusterLanAllow> = allows
+        .iter()
+        .copied()
+        .filter(|allow| allow.source.is_private())
+        .collect();
+    if !desired.is_empty() && !status(ufw)? {
+        return Ok(ClusterLanSync::default());
+    }
+    let Some(added) = run(ufw, &["show", "added"])? else {
+        return Ok(ClusterLanSync::default());
+    };
+    let mut owned = BTreeSet::new();
+    let mut unowned = Vec::new();
+    for line in added.lines() {
+        if let Some(rule) = parse_cluster_lan_comment(prefix, line) {
+            owned.insert(rule);
+        } else if let Some(rule) = parse_unowned_cluster_lan(line) {
+            unowned.push(rule);
+        }
+    }
+    let mut out = ClusterLanSync::default();
+    for stale in owned.difference(&desired) {
+        let source = stale.source.to_string();
+        let port = stale.port.to_string();
+        let comment = cluster_lan_comment(prefix, *stale);
+        let args = [
+            "--force",
+            "delete",
+            "allow",
+            "in",
+            "proto",
+            stale.protocol.as_str(),
+            "from",
+            &source,
+            "to",
+            "any",
+            "port",
+            &port,
+            "comment",
+            &comment,
+        ];
+        run(ufw, &args)?.ok_or(io::ErrorKind::NotFound)?;
+        out.changed = true;
+    }
+    for rule in desired.difference(&owned) {
+        let matching: Vec<UnownedRule> = unowned
+            .iter()
+            .copied()
+            .filter(|existing| existing.matches(*rule))
+            .collect();
+        if matching
+            .iter()
+            .any(|existing| existing.action == UnownedAction::Deny)
+        {
+            out.diagnostics.push(format!(
+                "skipped Cluster LAN allow {} -> {}/{}: blocked by existing unowned UFW deny rule",
+                rule.source,
+                rule.port,
+                rule.protocol.as_str()
+            ));
+            continue;
+        }
+        if matching
+            .iter()
+            .any(|existing| existing.action == UnownedAction::Allow)
+        {
+            continue;
+        }
+        let source = rule.source.to_string();
+        let port = rule.port.to_string();
+        let comment = cluster_lan_comment(prefix, *rule);
+        let args = [
+            "allow",
+            "in",
+            "proto",
+            rule.protocol.as_str(),
+            "from",
+            &source,
+            "to",
+            "any",
+            "port",
+            &port,
+            "comment",
+            &comment,
+        ];
+        run(ufw, &args)?.ok_or(io::ErrorKind::NotFound)?;
+        out.changed = true;
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

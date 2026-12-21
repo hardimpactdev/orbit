@@ -1,5 +1,6 @@
 //! Firewall rule orders and the transport configuration and policy reported by a node.
 
+use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
@@ -160,6 +161,45 @@ pub struct LiveRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mutation<T> {
     pub rule: T,
+}
+
+/// TCP or UDP for a Cluster LAN allow rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterLanProtocol {
+    /// TCP (e.g. Cluster Router -> member Caddy).
+    Tcp,
+    /// UDP (e.g. Cluster peer -> member WireGuard).
+    Udp,
+}
+
+impl ClusterLanProtocol {
+    /// The lowercase protocol name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+/// One inbound allow rule for a Cluster member over a private IPv4 LAN (`/32` source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ClusterLanAllow {
+    /// Private IPv4 address of the peer or Cluster Router.
+    pub source: Ipv4Addr,
+    /// TCP or UDP.
+    pub protocol: ClusterLanProtocol,
+    /// Host destination port.
+    pub port: NonZeroU16,
+}
+
+/// The input of `firewall.cluster_lan`: the node's complete desired Cluster LAN allow list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterLanRules {
+    #[serde(default)]
+    pub allows: Vec<ClusterLanAllow>,
 }
 
 /// The Gateway's transport ports, sent with node configuration and persisted by the agent.

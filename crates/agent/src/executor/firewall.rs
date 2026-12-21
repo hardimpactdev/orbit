@@ -27,10 +27,11 @@ use orbit_firewall::policy::{
 use orbit_firewall::rules::{self, FirewallRule, Verdict};
 use orbit_firewall::store::{Firewall, Netfilter, RULES_FILE};
 use orbit_proto::firewall::{
-    FirewallState, IdentityInput, Mutation, Report, RuleInput, TransportPorts,
+    ClusterLanAllow, ClusterLanRules, FirewallState, IdentityInput, Mutation, Report, RuleInput,
+    TransportPorts,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Context, role, roles};
 
@@ -227,6 +228,7 @@ pub fn host_policy_for(
         lan_databases: Vec::new(),
         lan_peers: Vec::new(),
         lan_dns,
+        cluster_lan_allows: Vec::new(),
     }
 }
 
@@ -301,6 +303,8 @@ struct HostFirewall<'a, N> {
     etc_ssh: PathBuf,
     ssh_port_env: Option<u16>,
     process_ports_ready: fn(&roles::Settings) -> bool,
+    sync_ufw_cluster_lan:
+        fn(&str, &[ClusterLanAllow]) -> Result<orbit_firewall::ufw_shim::ClusterLanSync, String>,
 }
 
 impl<'a, N> HostFirewall<'a, N> {
@@ -312,6 +316,7 @@ impl<'a, N> HostFirewall<'a, N> {
                 super::processes::egress::descriptor(roles).is_file()
                     && NodeNetfilter::process_ports_ready().unwrap_or(false)
             },
+            sync_ufw_cluster_lan: orbit_firewall::ufw_shim::sync_cluster_lan,
             wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
                 .config(),
             etc_ssh: PathBuf::from("/etc/ssh"),
@@ -474,6 +479,18 @@ impl RenderReport {
                 "# note: coexist mode leaves host floor and role ports to the external firewall"
             );
         }
+        if !self.policy.cluster_lan_allows.is_empty() {
+            let _ = writeln!(
+                out,
+                "# cluster_lan_allows: {}",
+                csv(self.policy.cluster_lan_allows.iter().map(|rule| format!(
+                    "{} -> {}/{}",
+                    rule.source,
+                    rule.port,
+                    rule.protocol.as_str()
+                )))
+            );
+        }
         if self.replica_peers_dropped > 0 {
             let _ = writeln!(
                 out,
@@ -584,6 +601,27 @@ impl<N: Copy> HostFirewall<'_, N> {
         }
     }
 
+    fn cluster_lan_allows_path(&self) -> PathBuf {
+        Path::new(&self.roles.state).join("cluster-lan-allows.json")
+    }
+
+    fn cluster_lan_allows(&self) -> Result<Vec<ClusterLanAllow>, String> {
+        match fs::read(self.cluster_lan_allows_path()) {
+            Ok(bytes) => {
+                let rules: Vec<ClusterLanAllow> =
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                Ok(rules
+                    .into_iter()
+                    .filter(|rule| rule.source.is_private())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn local_wireguard_port(&self) -> Option<NonZeroU16> {
         match wireguard_listen_port(&self.wg_config) {
             Ok(port) => port,
@@ -630,6 +668,10 @@ impl<N: Copy> HostFirewall<'_, N> {
             }
             // The Gateway supplies the fleet port; the node's WireGuard config owns its local listener.
             policy.wireguard_ports.extend(local_wg.map(NonZeroU16::get));
+        }
+        match self.cluster_lan_allows() {
+            Ok(records) => policy.cluster_lan_allows = records,
+            Err(error) => tracing::warn!(%error, "cannot read the Cluster LAN firewall policy"),
         }
         Firewall {
             netfilter: self.netfilter,
@@ -715,6 +757,12 @@ impl<N: Copy> HostFirewall<'_, N> {
         let before_peers = lan_peers.len();
         lan_peers.retain(|key, _| !key.starts_with(REPLICA_LAN_PEER_PREFIX));
         let replica_peers_dropped = before_peers - lan_peers.len();
+        self.cluster_lan_allows().map_err(|e| {
+            format!(
+                "{}: {e} (apply warns and continues without Cluster LAN rules)",
+                self.cluster_lan_allows_path().display()
+            )
+        })?;
         if mode == PolicyMode::Enforce {
             self.lan_databases().map_err(|e| {
                 format!(
@@ -828,6 +876,7 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             etc_ssh: self.etc_ssh.clone(),
             ssh_port_env: self.ssh_port_env,
             process_ports_ready: |_| false,
+            sync_ufw_cluster_lan: self.sync_ufw_cluster_lan,
         };
         let changed = base.apply(current, mode, None)?;
         if install()? {
@@ -881,10 +930,18 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             mode,
             transport_ports,
         };
-        let changed = self
-            .firewall(mode, transport_ports)
-            .sync()
-            .map_err(|err| err.to_string())?;
+        let firewall = self.firewall(mode, transport_ports);
+        let mut changed = firewall.sync().map_err(|err| err.to_string())?;
+        if mode == PolicyMode::Coexist {
+            let ufw = (self.sync_ufw_cluster_lan)(
+                &self.roles.prefix,
+                &firewall.policy.cluster_lan_allows,
+            )?;
+            for diagnostic in &ufw.diagnostics {
+                tracing::warn!("{diagnostic}");
+            }
+            changed |= ufw.changed;
+        }
         if Some(next) != current {
             self.save(next)?;
         }
@@ -1064,6 +1121,76 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         }
         Ok(removed)
     }
+
+    fn set_cluster_lan_allows(&self, allows: Vec<ClusterLanAllow>) -> Result<Value, String> {
+        let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let config = self.configured()?;
+        let normalized: Vec<ClusterLanAllow> = allows
+            .into_iter()
+            .filter(|rule| rule.source.is_private())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut firewall = self.firewall(config.mode, config.transport_ports);
+        let previous =
+            std::mem::replace(&mut firewall.policy.cluster_lan_allows, normalized.clone());
+        let mut changed = firewall.sync().map_err(|error| error.to_string())?;
+        let mut diagnostics = Vec::new();
+        if config.mode == PolicyMode::Coexist {
+            match (self.sync_ufw_cluster_lan)(&self.roles.prefix, &normalized) {
+                Ok(ufw) => {
+                    for diagnostic in &ufw.diagnostics {
+                        tracing::warn!("{diagnostic}");
+                    }
+                    changed |= ufw.changed;
+                    diagnostics = ufw.diagnostics;
+                }
+                Err(error) => {
+                    firewall.policy.cluster_lan_allows = previous;
+                    let _ = firewall.sync();
+                    return Err(error);
+                }
+            }
+        }
+        let data = serde_json::to_vec(&normalized).map_err(|error| error.to_string())?;
+        let saved = orbit_host::file_publish(
+            &self.cluster_lan_allows_path(),
+            &data,
+            orbit_host::FileMode {
+                owner: None,
+                mode: 0o600,
+            },
+        );
+        if let Err(error) = saved {
+            firewall.policy.cluster_lan_allows = previous.clone();
+            let rollback = firewall.sync();
+            let ufw_rollback = if config.mode == PolicyMode::Coexist {
+                (self.sync_ufw_cluster_lan)(&self.roles.prefix, &previous).map(drop)
+            } else {
+                Ok(())
+            };
+            if let Err(err) = rollback {
+                return Err(format!(
+                    "save Cluster LAN firewall policy: {error}; restore: {err}"
+                ));
+            }
+            if let Err(err) = ufw_rollback {
+                return Err(format!(
+                    "save Cluster LAN firewall policy: {error}; ufw restore: {err}"
+                ));
+            }
+            return Err(format!("save Cluster LAN firewall policy: {error}"));
+        }
+        let mut out = json!({
+            "table": firewall.table,
+            "changed": changed,
+            "rules": normalized.len(),
+        });
+        if !diagnostics.is_empty() {
+            out["diagnostics"] = json!(diagnostics);
+        }
+        Ok(out)
+    }
 }
 
 /// Installs the scoped LAN policy before returning a listener the database can publish.
@@ -1150,6 +1277,16 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::Actio
     let identity = rules::identity_input(input.rule)
         .map_err(|code| orbit_proto::ActionError::from(code).with_code(code))?;
     with_firewall(&ctx.roles, |fw| fw.remove(&identity))
+}
+
+/// `firewall.cluster_lan`: applies Orbit's Cluster LAN allow rules in every mode (`enforce` and `coexist`).
+pub fn cluster_lan(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let input = ClusterLanRules::deserialize(params).map_err(|_| {
+        orbit_proto::ActionError::from("firewall.input_invalid").with_code("firewall.input_invalid")
+    })?;
+    HostFirewall::system(&ctx.roles)
+        .set_cluster_lan_allows(input.allows)
+        .map_err(|error| orbit_proto::ActionError::from(error).with_code("firewall.apply_failed"))
 }
 
 /// `firewall.list`.
@@ -1404,6 +1541,7 @@ pub(crate) mod tests {
                 roles,
                 netfilter: self,
                 process_ports_ready: |_| false,
+                sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
                 wg_config: self
                     .wg_config
                     .clone()
@@ -2228,6 +2366,7 @@ Port invalid
             etc_ssh: etc_ssh.clone(),
             ssh_port_env: Some(2223),
             process_ports_ready: |_| false,
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
         let (report, rendered) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -2287,6 +2426,7 @@ Port invalid
             etc_ssh: dir.path().join("etc_ssh"),
             ssh_port_env: None,
             process_ports_ready: |_| false,
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
         let (report, rendered) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -2361,6 +2501,7 @@ Port invalid
             etc_ssh: root.path().join("etc_ssh"),
             ssh_port_env,
             process_ports_ready: |_| false,
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
         let (report, _) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -2446,6 +2587,7 @@ Port invalid
             etc_ssh: dir.path().join("etc_ssh"),
             ssh_port_env: None,
             process_ports_ready: |_| false,
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
 
         // Without --mode on a ufw-active fixture: coexist mode, no table with 0 operator rules.
@@ -2565,6 +2707,7 @@ Port invalid
             etc_ssh: root.path().join("etc_ssh"),
             ssh_port_env,
             process_ports_ready: |_| false,
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
         let err = ro_host
             .render(None, || Ok(PolicyMode::Enforce))
@@ -2607,5 +2750,97 @@ Port invalid
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn cluster_lan_allows_apply_in_coexist_mode_sync_ufw_and_survive_restore() {
+        use orbit_proto::firewall::ClusterLanProtocol;
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex as StdMutex;
+
+        static UFW_CALLS: StdMutex<Vec<(String, Vec<ClusterLanAllow>)>> = StdMutex::new(Vec::new());
+        fn record_ufw(
+            prefix: &str,
+            allows: &[ClusterLanAllow],
+        ) -> Result<orbit_firewall::ufw_shim::ClusterLanSync, String> {
+            UFW_CALLS
+                .lock()
+                .unwrap()
+                .push((prefix.to_owned(), allows.to_vec()));
+            Ok(orbit_firewall::ufw_shim::ClusterLanSync {
+                changed: !allows.is_empty(),
+                diagnostics: Vec::new(),
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let mut host = kernel.host(&settings);
+        host.sync_ufw_cluster_lan = record_ufw;
+
+        UFW_CALLS.lock().unwrap().clear();
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        assert!(kernel.table.borrow().is_none(), "no rules -> no table yet");
+
+        let wg = ClusterLanAllow {
+            source: Ipv4Addr::new(192, 168, 6, 40),
+            protocol: ClusterLanProtocol::Udp,
+            port: NonZeroU16::new(51820).unwrap(),
+        };
+        let caddy_https = ClusterLanAllow {
+            source: Ipv4Addr::new(192, 168, 6, 20),
+            protocol: ClusterLanProtocol::Tcp,
+            port: NonZeroU16::new(8443).unwrap(),
+        };
+
+        let out = host.set_cluster_lan_allows(vec![wg, caddy_https]).unwrap();
+        assert_eq!(out["changed"], true);
+        assert_eq!(out["rules"], 2);
+        let ruleset = kernel.ruleset();
+        assert_default_drop(&ruleset, false);
+        assert_eq!(
+            ruleset
+                .rules
+                .iter()
+                .filter(|r| r.chain == "input" && r.comment == "floor:cluster-lan")
+                .count(),
+            2
+        );
+        let recorded = UFW_CALLS.lock().unwrap().last().unwrap().clone();
+        assert_eq!(recorded.0, "orbit");
+        assert_eq!(recorded.1, vec![caddy_https, wg]);
+
+        // Render preview in coexist mode includes the cluster LAN rules.
+        let (report, rendered) = host
+            .render(Some(PolicyMode::Coexist), || Ok(PolicyMode::Coexist))
+            .unwrap();
+        assert!(rendered.is_some());
+        let text = report.format_text();
+        assert!(
+            text.contains(
+                "# cluster_lan_allows: 192.168.6.20 -> 8443/tcp, 192.168.6.40 -> 51820/udp"
+            ),
+            "{text}"
+        );
+
+        // Survives reboot + restore in coexist mode.
+        kernel.reboot();
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        assert_eq!(
+            kernel
+                .ruleset()
+                .rules
+                .iter()
+                .filter(|r| r.chain == "input" && r.comment == "floor:cluster-lan")
+                .count(),
+            2
+        );
+
+        // Clearing removes the coexist table and clears UFW.
+        host.set_cluster_lan_allows(Vec::new()).unwrap();
+        assert!(kernel.table.borrow().is_none());
+        let cleared = UFW_CALLS.lock().unwrap().last().unwrap().clone();
+        assert!(cleared.1.is_empty());
     }
 }

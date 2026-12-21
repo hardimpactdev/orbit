@@ -641,11 +641,8 @@ async fn update_node(
         wireguard: address.is_some() || wireguard_retry,
         caddy_ports: caddy_ports_changed,
     };
-    let live = check_cluster_change(
-        db::clusters::for_member(&current.name).await?.as_ref(),
-        &current.name,
-        change,
-    )?;
+    let member_cluster = db::clusters::for_member(&current.name).await?;
+    let live = check_cluster_change(member_cluster.as_ref(), &current.name, change)?;
     if live.is_some() {
         check_lan_fallback(&current, lan_ip, address.as_deref()).await?;
     }
@@ -670,6 +667,28 @@ async fn update_node(
             ),
         ));
     }
+    if let Some(Some(ip)) = lan_ip
+        && let Some(cluster) = &member_cluster
+        && db::clusters::lan_ip_holder(cluster.id, &current.name, &ip.to_string())
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::conflict(
+            "cluster.lan_ip_conflict",
+            "Another member of the Cluster has the same LAN address.",
+        ));
+    }
+    // Probe the candidate LAN address from the active Cluster Router BEFORE committing the change.
+    // When clearing `lan_ip` alongside a new `wireguard_ip`, probing waits until `refresh_member` has had the VPN hub
+    // accept the new WireGuard address. On probe failure, refuse with the probe error and keep the previous address untouched.
+    let pre_probed = match (live, lan_ip) {
+        (Some(id), Some(candidate)) if candidate.is_some() || address.is_none() => Some(
+            crate::operations::clusters::probe_member_lan(state, id, &current.name, candidate)
+                .await
+                .map_err(probe_api_error)?,
+        ),
+        _ => None,
+    };
     if name.is_some() || address.is_some() || key.is_some() {
         if db::node_removal::claimed(&current.name).await? {
             return Err(ApiError::conflict(
@@ -691,6 +710,8 @@ async fn update_node(
         && address.is_none()
         && lan_ip.is_none()
         && resolver.is_none();
+    let mut committed_lan_ip_none =
+        lan_ip.map_or_else(|| current.lan_ip.is_none(), |next| next.is_none());
     let router_refresh = super::transaction(async || {
         let fresh = find_node(&current.name).await?;
         if requested_name.is_none() {
@@ -762,6 +783,8 @@ async fn update_node(
             check_address_available(&current.name, address).await?;
             sdb::set_wireguard_address(&current.name, address).await?;
         }
+        committed_lan_ip_none =
+            lan_ip.map_or_else(|| fresh.lan_ip.is_none(), |next| next.is_none());
         if let Some(lan_ip) = lan_ip {
             if let Some(ip) = lan_ip
                 && let Some(cluster) = db::clusters::for_member(&current.name).await?
@@ -827,10 +850,17 @@ async fn update_node(
             .roles
             .iter()
             .any(|r| r.role == "dns" && r.status == "active");
+    let cluster_lan_changed =
+        member_cluster.is_some() && (lan_ip.is_some() || lan_retry || caddy_ports_changed);
+    if member_cluster.is_some() && (lan_ip.is_some() || lan_retry) && committed_lan_ip_none {
+        crate::vpn::sync_cluster_lan_firewall_for(state, &renamed).await;
+    }
     // A repeated `wireguard_ip` whose refresh is unfinished resends the peers too: an earlier hub update may have
     // failed.
     if key.is_some() || address.is_some() || name.is_some() || dns_lan_changed || wireguard_retry {
         crate::vpn::refresh(state).await;
+    } else if cluster_lan_changed {
+        crate::vpn::refresh_peers(state).await;
     }
     let resolver_converge = match resolver {
         Some((next, proof)) => {
@@ -843,7 +873,7 @@ async fn update_node(
     // upstream as it was needs no Router refresh.
     let cluster_refresh = match (live, cluster_lock) {
         (Some(id), Some(_lock)) if router_refresh => Some(
-            crate::operations::clusters::refresh_member(state, id, &renamed)
+            crate::operations::clusters::refresh_member(state, id, &renamed, pre_probed)
                 .await
                 .map_err(|error| {
                     ApiError::new(
@@ -907,6 +937,26 @@ struct ClusterAddressChange {
 
 fn router_change_required(message: impl Into<String>) -> ApiError {
     ApiError::conflict("cluster.router_change_required", message)
+}
+
+fn probe_api_error(error: crate::operations::JobError) -> ApiError {
+    let code = match error.code() {
+        "route.probe_failed" => "route.probe_failed",
+        "route.target_invalid" => "route.target_invalid",
+        "cluster.router_change_required" => "cluster.router_change_required",
+        "cluster.router_node_invalid" => "cluster.router_node_invalid",
+        "pki.no_caddy" => "pki.no_caddy",
+        "node.unreachable" | "node.offline" => "node.unreachable",
+        _ => "route.probe_failed",
+    };
+    let status = match code {
+        "cluster.router_change_required"
+        | "cluster.router_node_invalid"
+        | "route.target_invalid"
+        | "node.unreachable" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(status, code, error.message().to_owned())
 }
 
 fn cluster_changed() -> ApiError {

@@ -20,7 +20,7 @@ pub mod process_egress;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
-pub use orbit_proto::firewall::{LiveRule, PolicyMode};
+pub use orbit_proto::firewall::{ClusterLanAllow, ClusterLanProtocol, LiveRule, PolicyMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -262,6 +262,10 @@ pub struct HostPolicy {
     /// from the /24 of that address. Port 53 stays closed to every other source, WAN included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lan_dns: Vec<std::net::Ipv4Addr>,
+    /// Cluster LAN allow rules rendered in every mode ([`PolicyMode::Enforce`] and [`PolicyMode::Coexist`]): inbound
+    /// `WireGuard` UDP from other Cluster members' `lan_ip`, and inbound Caddy TCP from the Cluster Router's `lan_ip`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_lan_allows: Vec<ClusterLanAllow>,
 }
 
 impl HostPolicy {
@@ -286,7 +290,16 @@ impl HostPolicy {
             lan_databases: Vec::new(),
             lan_peers: Vec::new(),
             lan_dns: Vec::new(),
+            cluster_lan_allows: Vec::new(),
         }
+    }
+
+    /// Whether coexistence mode has Orbit-managed allow rules that require the table to stay loaded.
+    #[must_use]
+    pub fn has_coexist_rules(&self) -> bool {
+        self.cluster_lan_allows
+            .iter()
+            .any(|rule| rule.source.is_private())
     }
 
     /// Whether every requested transport is already open to any source on this node.
@@ -768,11 +781,16 @@ pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, A
 
 /// Floor rules placed AFTER operator rules and BEFORE default `policy drop` in [`PolicyMode::Enforce`]: trusted
 /// `WireGuard` interface, Incus bridge host services and Docker/WireGuard forwarding, WireGuard-to-Docker DNAT, public
-/// role ports (including pre-DNAT `ct status dnat`), and Docker container outbound. Empty in [`PolicyMode::Coexist`].
+/// role ports (including pre-DNAT `ct status dnat`), and Docker container outbound. In [`PolicyMode::Coexist`], renders
+/// only Orbit's Cluster LAN allow rules (`floor:cluster-lan`) on `input`.
 #[must_use]
 pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
     if host.mode == PolicyMode::Coexist {
-        return Vec::new();
+        return if chain == "input" {
+            cluster_lan_rules(host)
+        } else {
+            Vec::new()
+        };
     }
     let mut out = if host.confined_process_ports {
         process_egress::host_grants()
@@ -840,6 +858,7 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                     out.push(accept("lan-dns".into(), e));
                 }
             }
+            out.extend(cluster_lan_rules(host));
         }
         "forward" => {
             // Incus containers -> Docker bridges (managed DBs, Reverb, Docker processes), guarded by Incus NIC ACLs.
@@ -972,11 +991,33 @@ pub fn hash(input: &[Rule], forward: &[Rule]) -> String {
 /// Never: policy and rules are plain data and always serialise.
 #[must_use]
 pub fn hash_with_policy(input: &[Rule], forward: &[Rule], host: &HostPolicy) -> String {
-    if host.mode == PolicyMode::Coexist {
+    if host.mode == PolicyMode::Coexist && !host.has_coexist_rules() {
         return hash(input, forward);
     }
     let bytes = serde_json::to_vec(&(host, input, forward)).expect("policy and rules serialise");
     hex(&Sha256::digest(bytes))
+}
+
+fn cluster_lan_rules(host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
+    let rules: BTreeSet<ClusterLanAllow> = host
+        .cluster_lan_allows
+        .iter()
+        .copied()
+        .filter(|rule| rule.source.is_private())
+        .collect();
+    rules
+        .into_iter()
+        .map(|rule| {
+            let proto = match rule.protocol {
+                ClusterLanProtocol::Tcp => Protocol::Tcp,
+                ClusterLanProtocol::Udp => Protocol::Udp,
+            };
+            let mut e = address(&rule.source.to_string());
+            e.extend(l4(proto.number()));
+            e.extend(port(&rule.port.get().to_string(), 2));
+            ("floor:cluster-lan".to_owned(), e, Action::Accept)
+        })
+        .collect()
 }
 
 /// The table's comment: the hash of its policy and operator rules.

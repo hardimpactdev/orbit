@@ -97,9 +97,13 @@ impl<N> Firewall<N> {
         Ok((ruleset, rules::order(&stored.rules)))
     }
 
-    /// The table the policy and rules render as; `None` only in [`policy::PolicyMode::Coexist`] with no operator rules.
+    /// The table the policy and rules render as; `None` only in [`policy::PolicyMode::Coexist`] with no operator rules
+    /// and no Orbit Cluster LAN allow rules.
     fn ruleset(&self, rules: &[FirewallRule]) -> Result<Option<Ruleset>, Failure> {
-        if self.policy.mode == policy::PolicyMode::Coexist && rules.is_empty() {
+        if self.policy.mode == policy::PolicyMode::Coexist
+            && rules.is_empty()
+            && !self.policy.has_coexist_rules()
+        {
             return Ok(None);
         }
         let (input, forward) = rules::table_rules(rules);

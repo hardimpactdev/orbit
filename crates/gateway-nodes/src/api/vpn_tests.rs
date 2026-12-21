@@ -189,14 +189,22 @@ async fn applies_stored_private_dns_and_a_peer_rekey(app: Application) {
     let result = finished(&s, &operations[0].1.id.to_string()).await;
     assert_eq!(result["status"], "succeeded", "{result}");
     let runs = agent.runs();
-    assert_eq!(runs.len(), 4, "an endpoint-only change sends no hub order");
-    assert_eq!(runs[3].kind, action::NODE_WIREGUARD_CONVERGE);
+    let wg_runs: Vec<_> = runs
+        .iter()
+        .filter(|r| r.kind != action::FIREWALL_CLUSTER_LAN)
+        .collect();
     assert_eq!(
-        runs[3].params["hub"]["endpoint"],
+        wg_runs.len(),
+        4,
+        "an endpoint-only change sends no hub order"
+    );
+    assert_eq!(wg_runs[3].kind, action::NODE_WIREGUARD_CONVERGE);
+    assert_eq!(
+        wg_runs[3].params["hub"]["endpoint"],
         "vpn-next.example.net:51820"
     );
     assert!(
-        runs[3].params["dns"]["domains"]
+        wg_runs[3].params["dns"]["domains"]
             .as_array()
             .unwrap()
             .contains(&json!("executor.nckrtl.com"))
