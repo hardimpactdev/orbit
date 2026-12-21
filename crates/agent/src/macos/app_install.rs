@@ -1177,12 +1177,14 @@ fn verify_bundle_against_order(
     verify_regular_nonempty_file(&icon_path, order.app.icon_relative_path())?;
 
     // 4. Select the helper layout the bundle ships (Commander: nested `Commander CEF Host.app`
-    // when present, otherwise the legacy flat-CEF layout), then verify `Contents/MacOS` (and each
-    // nested bundle that hosts flat helpers) contains strictly that layout's executables. A mixed
-    // layout fails here as unexpected `Contents/MacOS` entries.
+    // when present, otherwise the legacy flat-CEF layout; each with the optional outer
+    // `Contents/MacOS/conn-panel-service` exactly when that path exists), then verify
+    // `Contents/MacOS` (and each nested bundle that hosts flat helpers) contains strictly that
+    // layout's executables. A mixed layout fails here as unexpected `Contents/MacOS` entries, and a
+    // `conn-panel-service` inside the nested host as an unexpected nested host entry.
     let helpers = order
         .app
-        .select_helper_layout(|nested| fs::symlink_metadata(app_path.join(nested)).is_ok());
+        .select_helper_layout(|rel| fs::symlink_metadata(app_path.join(rel)).is_ok());
     verify_macos_dir_entries(app_path, order.app, helpers)?;
 
     // 5. Bundled helper signature verification.
@@ -1402,6 +1404,12 @@ fn verify_regular_executable(path: &Path, label: &str) -> Result<(), ActionError
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
             format!("required executable {label} lacks executable permission"),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("required executable {label} is empty"),
         ));
     }
     Ok(())
@@ -2662,7 +2670,9 @@ mod tests {
     use axum::routing::get;
     use orbit_proto::macos_signing::{
         CEF_PLATFORM, CEF_VERSION, COMMANDER_CEF_PLIST_KEYS, COMMANDER_FLAT_CEF_HELPERS,
-        COMMANDER_NESTED_CEF_HOST_HELPERS, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex, TRUSTED_TEAM_ID,
+        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
+        TRUSTED_TEAM_ID,
     };
     use serde_json::json;
     use zip::write::SimpleFileOptions;
@@ -2765,6 +2775,28 @@ mod tests {
         include_framework_symlink: bool,
         helpers: &[ApprovedHelper],
     ) -> (Vec<u8>, String) {
+        build_commander_zip_with_extra(
+            root,
+            version,
+            commit,
+            cef,
+            include_framework_symlink,
+            helpers,
+            &[],
+        )
+    }
+
+    /// [`build_commander_zip_rooted`] plus extra bundle-relative executable `(path, bytes)`
+    /// members (for empty or misplaced helper fixtures).
+    fn build_commander_zip_with_extra(
+        root: &str,
+        version: &str,
+        commit: &str,
+        cef: Option<&SignedCefRuntimeBinding>,
+        include_framework_symlink: bool,
+        helpers: &[ApprovedHelper],
+        extra: &[(&str, &[u8])],
+    ) -> (Vec<u8>, String) {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut cursor);
@@ -2803,6 +2835,10 @@ mod tests {
                     .unwrap();
                 zip.write_all(format!("helper-{}-{commit}", helper.identifier()).as_bytes())
                     .unwrap();
+            }
+            for &(rel, data) in extra {
+                zip.start_file(format!("{root}/{rel}"), exec_opts).unwrap();
+                zip.write_all(data).unwrap();
             }
 
             if include_framework_symlink {
@@ -3017,6 +3053,7 @@ mod tests {
                 }
                 "conn-cef-helper" => ApprovedHelper::ConnCefHelper.identifier().to_owned(),
                 "conn-cef-renderer" => ApprovedHelper::ConnCefRenderer.identifier().to_owned(),
+                "conn-panel-service" => ApprovedHelper::ConnPanelService.identifier().to_owned(),
                 "Factory Portal.app" => ApprovedHelper::FactoryPortal.identifier().to_owned(),
                 "Commander CEF Host.app" => ApprovedHelper::ConnCefHost.identifier().to_owned(),
                 "Conn Server.app" => {
@@ -3805,6 +3842,255 @@ mod tests {
         }
         let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).unwrap();
         assert_eq!(rec.source_commit, COMMIT_V2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn optional_panel_service_installs_upgrades_rolls_back_and_rejects_empty_misplaced_or_mixed()
+     {
+        const COMMIT_V4: &str = "4444444444444444444444444444444444444444";
+        const COMMIT_V5: &str = "5555555555555555555555555555555555555555";
+        const PANEL: &str = "Contents/MacOS/conn-panel-service";
+        const MISPLACED: &str =
+            "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-panel-service";
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let root = ApprovedMacApp::Commander.app_name();
+        let mixed: Vec<ApprovedHelper> = [
+            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+            &[
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ],
+        ]
+        .concat();
+        let without_panel = |layout: &[ApprovedHelper]| -> Vec<ApprovedHelper> {
+            layout
+                .iter()
+                .copied()
+                .filter(|helper| *helper != ApprovedHelper::ConnPanelService)
+                .collect()
+        };
+        let flat_no_panel = without_panel(COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS);
+        let nested_no_panel = without_panel(COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS);
+        let fake_panel: &[u8] = b"panel-service-binary";
+        type Variant<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a [ApprovedHelper],
+            Vec<(&'a str, &'a [u8])>,
+        );
+        let variants: Vec<Variant<'_>> = vec![
+            (
+                "flat-v1",
+                "0.5.0",
+                COMMIT_V1,
+                COMMANDER_FLAT_CEF_HELPERS,
+                vec![],
+            ),
+            (
+                "flat-panel-v2",
+                "0.6.0",
+                COMMIT_V2,
+                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                vec![],
+            ),
+            (
+                "nested-panel-v3",
+                "0.7.0",
+                COMMIT_V3,
+                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                vec![],
+            ),
+            (
+                "nested-v4",
+                "0.8.0",
+                COMMIT_V4,
+                COMMANDER_NESTED_CEF_HOST_HELPERS,
+                vec![],
+            ),
+            (
+                "flat-empty-panel",
+                "0.9.0",
+                COMMIT_V5,
+                &flat_no_panel,
+                vec![(PANEL, &[][..])],
+            ),
+            (
+                "nested-empty-panel",
+                "0.9.0",
+                COMMIT_V5,
+                &nested_no_panel,
+                vec![(PANEL, &[][..])],
+            ),
+            (
+                "nested-misplaced-panel",
+                "0.9.0",
+                COMMIT_V5,
+                &nested_no_panel,
+                vec![(MISPLACED, fake_panel)],
+            ),
+            (
+                "nested-panel-and-misplaced",
+                "0.9.0",
+                COMMIT_V5,
+                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                vec![(MISPLACED, fake_panel)],
+            ),
+            ("mixed-panel", "0.9.0", COMMIT_V5, &mixed, vec![]),
+            (
+                "flat-panel-extra",
+                "0.9.0",
+                COMMIT_V5,
+                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                vec![("Contents/MacOS/conn-unexpected", fake_panel)],
+            ),
+        ];
+        let mut router = Router::new();
+        let mut zips: HashMap<&str, (u64, String)> = HashMap::new();
+        for (name, version, commit, helpers, extra) in &variants {
+            let (bytes, sha) =
+                build_commander_zip_with_extra(root, version, commit, None, false, helpers, extra);
+            zips.insert(name, (bytes.len() as u64, sha));
+            let payload = Arc::new(bytes);
+            router = router.route(
+                &format!("/{name}.zip"),
+                get(move || {
+                    let b = (*payload).clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            );
+        }
+        let (base_url, server) = spawn_archive_server(router).await;
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let live_app = env.system_applications_dir.join("Commander.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        let order_for = |name: &str, version: &str, commit: &str| {
+            let (len, sha) = &zips[name];
+            make_order(version, commit, *len, sha, None, &format!("{name}.zip"))
+        };
+        let install = |order: AppInstallOrder| {
+            let verifier = verifier.clone();
+            let env = &env;
+            let fetcher = &fetcher;
+            async move {
+                run_with_deps(
+                    env,
+                    fetcher,
+                    verifier,
+                    &serde_json::to_value(&order).unwrap(),
+                    &RunControls::default(),
+                )
+                .await
+            }
+        };
+        let host_dir = live_app.join("Contents/Helpers/Commander CEF Host.app");
+        let live_panel = live_app.join(PANEL);
+        let panel_verified = |verifier: &FakeVerifier| {
+            verifier
+                .verify_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(target, deep)| !*deep && target.ends_with(PANEL))
+        };
+        let live_commit = || fs::read_to_string(live_app.join("Contents/MacOS/conn-app")).unwrap();
+
+        // 1. An older flat bundle without conn-panel-service installs unchanged.
+        install(order_for("flat-v1", "0.5.0", COMMIT_V1))
+            .await
+            .expect("flat install without panel service");
+        assert!(!live_panel.exists());
+        assert!(!panel_verified(&verifier));
+
+        // 2. Upgrade to flat + conn-panel-service: the daemon is verified as a flat helper.
+        verifier.verify_calls.lock().unwrap().clear();
+        let out: AppInstallReceipt = serde_json::from_value(
+            install(order_for("flat-panel-v2", "0.6.0", COMMIT_V2))
+                .await
+                .expect("flat install with panel service"),
+        )
+        .unwrap();
+        assert_eq!(out.previous_commit.as_deref(), Some(COMMIT_V1));
+        assert!(live_panel.is_file());
+        assert!(!host_dir.exists());
+        assert!(panel_verified(&verifier));
+
+        // 3. Upgrade to nested + conn-panel-service.
+        verifier.verify_calls.lock().unwrap().clear();
+        let out: AppInstallReceipt = serde_json::from_value(
+            install(order_for("nested-panel-v3", "0.7.0", COMMIT_V3))
+                .await
+                .expect("nested install with panel service"),
+        )
+        .unwrap();
+        assert_eq!(out.previous_commit.as_deref(), Some(COMMIT_V2));
+        assert!(live_panel.is_file());
+        assert!(host_dir.join("Contents/MacOS/conn-cef-host").is_file());
+        assert!(!host_dir.join("Contents/MacOS/conn-panel-service").exists());
+        assert!(!live_app.join("Contents/MacOS/conn-cef-helper").exists());
+        assert!(panel_verified(&verifier));
+
+        // 4. A failed post-swap verify of a nested build without the panel service rolls back to
+        // the nested + conn-panel-service install intact.
+        verifier
+            .fail_live_verify_after_swap
+            .store(true, Ordering::SeqCst);
+        let err = install(order_for("nested-v4", "0.8.0", COMMIT_V4))
+            .await
+            .expect_err("post-swap verify failure must fail closed");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(err.message().contains("automatic rollback"));
+        verifier
+            .fail_live_verify_after_swap
+            .store(false, Ordering::SeqCst);
+        assert!(live_panel.is_file());
+        assert!(host_dir.join("Contents/MacOS/conn-cef-host").is_file());
+        assert!(live_commit().contains(COMMIT_V3));
+
+        // 5. Upgrading to a nested build without conn-panel-service drops it cleanly.
+        verifier.verify_calls.lock().unwrap().clear();
+        install(order_for("nested-v4", "0.8.0", COMMIT_V4))
+            .await
+            .expect("nested install without panel service");
+        assert!(!live_panel.exists());
+        assert!(host_dir.join("Contents/MacOS/conn-cef-host").is_file());
+        assert!(!panel_verified(&verifier));
+
+        // 6. Empty, misplaced, mixed, or extra layouts are refused before the swap.
+        for name in [
+            "flat-empty-panel",
+            "nested-empty-panel",
+            "nested-misplaced-panel",
+            "nested-panel-and-misplaced",
+            "mixed-panel",
+            "flat-panel-extra",
+        ] {
+            let err = install(order_for(name, "0.9.0", COMMIT_V5))
+                .await
+                .expect_err("malformed panel service layout must be refused");
+            assert!(
+                err.message().contains("Contents/MacOS")
+                    || err.message().contains("conn-panel-service"),
+                "{name}: unexpected error {err:?}"
+            );
+            assert!(
+                live_commit().contains(COMMIT_V4),
+                "{name}: live install must stay untouched"
+            );
+            assert!(
+                !live_panel.exists(),
+                "{name}: live install must stay untouched"
+            );
+        }
+        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).unwrap();
+        assert_eq!(rec.source_commit, COMMIT_V4);
 
         server.abort();
     }

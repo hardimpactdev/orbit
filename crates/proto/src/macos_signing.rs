@@ -487,6 +487,16 @@ pub const COMMANDER_FLAT_CEF_HELPERS: &[ApprovedHelper] = &[
     ApprovedHelper::ConnCefRenderer,
 ];
 
+/// Legacy flat Commander helper layout plus the optional outer `Contents/MacOS/conn-panel-service`
+/// daemon. Listed in inside-out signing order.
+pub const COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper] = &[
+    ApprovedHelper::ConnBrowserPanel,
+    ApprovedHelper::ConnDatabaseHelper,
+    ApprovedHelper::ConnCefHelper,
+    ApprovedHelper::ConnCefRenderer,
+    ApprovedHelper::ConnPanelService,
+];
+
 /// Nested CEF host Commander helper layout: `conn-browser-panel` and `conn-database-helper` under
 /// `Contents/MacOS/`, and the sealed [`COMMANDER_CEF_HOST_BUNDLE_PATH`] holding `conn-cef-host`,
 /// `conn-cef-helper`, and `conn-cef-renderer`. Listed in inside-out signing order.
@@ -498,11 +508,25 @@ pub const COMMANDER_NESTED_CEF_HOST_HELPERS: &[ApprovedHelper] = &[
     ApprovedHelper::ConnCefHost,
 ];
 
+/// Nested CEF host Commander helper layout plus the optional outer
+/// `Contents/MacOS/conn-panel-service` daemon. Listed in inside-out signing order: the outer flat
+/// helpers (including `conn-panel-service`) before the nested host's helpers and sealed bundle.
+pub const COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper] = &[
+    ApprovedHelper::ConnBrowserPanel,
+    ApprovedHelper::ConnDatabaseHelper,
+    ApprovedHelper::ConnPanelService,
+    ApprovedHelper::ConnCefHostHelper,
+    ApprovedHelper::ConnCefHostRenderer,
+    ApprovedHelper::ConnCefHost,
+];
+
 /// Closed set of approved macOS `.app` bundles in the `macos.app_sign` schema.
 ///
 /// [`Self::Station`], [`Self::ConnGpui`], and [`Self::OrbitAgent`] are operable `.app` release
 /// signing targets. [`Self::ConnGpui`] requires exactly one of its helper layouts
-/// ([`COMMANDER_FLAT_CEF_HELPERS`] or [`COMMANDER_NESTED_CEF_HOST_HELPERS`]) and a Hub-verified
+/// ([`COMMANDER_FLAT_CEF_HELPERS`], [`COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`],
+/// [`COMMANDER_NESTED_CEF_HOST_HELPERS`], or
+/// [`COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]) and a Hub-verified
 /// [`SignedCefRuntimeBinding`]. Standalone Chromium (CEF)
 /// runtime signing is gated separately via [`ApprovedChromium`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -538,6 +562,11 @@ pub enum ApprovedHelper {
     /// Standalone `conn-web` CEF renderer helper (`Contents/MacOS/conn-cef-renderer`, identical
     /// pre-sign bytes to [`Self::ConnCefHelper`], ONLY `com.apple.security.cs.allow-jit=true`).
     ConnCefRenderer,
+    /// Optional Commander panel service daemon (`Contents/MacOS/conn-panel-service`,
+    /// `com.nckrtl.conn.panel-service`, hardened runtime, 0 entitlements). Declared between the
+    /// flat CEF renderer and the nested host helpers so the derived `Ord` matches the documented
+    /// inside-out signing order of every Commander layout.
+    ConnPanelService,
     /// CEF non-renderer helper inside the nested CEF host bundle
     /// (`Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper`, identical
     /// pre-sign bytes to [`Self::ConnCefHostRenderer`], 0 entitlements).
@@ -564,6 +593,7 @@ impl ApprovedHelper {
             Self::ConnDatabaseHelper => "Contents/MacOS/conn-database-helper",
             Self::ConnCefHelper => "Contents/MacOS/conn-cef-helper",
             Self::ConnCefRenderer => "Contents/MacOS/conn-cef-renderer",
+            Self::ConnPanelService => "Contents/MacOS/conn-panel-service",
             Self::ConnCefHostHelper => {
                 "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper"
             }
@@ -586,6 +616,7 @@ impl ApprovedHelper {
             | Self::ConnDatabaseHelper
             | Self::ConnCefHelper
             | Self::ConnCefRenderer
+            | Self::ConnPanelService
             | Self::ConnCefHostHelper
             | Self::ConnCefHostRenderer => None,
             Self::ConnCefHost => Some(COMMANDER_CEF_HOST_BUNDLE_PATH),
@@ -606,6 +637,7 @@ impl ApprovedHelper {
             | Self::ConnDatabaseHelper
             | Self::ConnCefHelper
             | Self::ConnCefRenderer
+            | Self::ConnPanelService
             | Self::ConnCefHost
             | Self::FactoryPortal => None,
         }
@@ -627,6 +659,7 @@ impl ApprovedHelper {
             Self::ConnDatabaseHelper => "com.nckrtl.conn.database-helper",
             Self::ConnCefHelper | Self::ConnCefHostHelper => "com.nckrtl.conn.cef-helper",
             Self::ConnCefRenderer | Self::ConnCefHostRenderer => "com.nckrtl.conn.cef-renderer",
+            Self::ConnPanelService => "com.nckrtl.conn.panel-service",
             Self::ConnCefHost => "com.nckrtl.conn.cef-host",
             Self::FactoryPortal => "com.nckrtl.conn-screen",
         }
@@ -643,6 +676,7 @@ impl ApprovedHelper {
             Self::ConnBrowserPanel
             | Self::ConnDatabaseHelper
             | Self::ConnCefHelper
+            | Self::ConnPanelService
             | Self::ConnCefHostHelper
             | Self::ConnCefHost
             | Self::FactoryPortal => &[],
@@ -775,10 +809,22 @@ impl ApprovedBundle {
                 ApprovedHelper::ConnDatabaseHelper,
                 ApprovedHelper::ConnCefHelper,
                 ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnPanelService,
                 ApprovedHelper::ConnCefHostHelper,
                 ApprovedHelper::ConnCefHostRenderer,
                 ApprovedHelper::ConnCefHost,
             ],
+        }
+    }
+
+    /// Outer flat helpers whose presence is optional: each appears in some approved layouts and is
+    /// absent from otherwise-identical ones. Installers probe these on disk (alongside nested
+    /// helper bundles) to select the exact layout an extracted or installed bundle must satisfy.
+    #[must_use]
+    pub const fn optional_helpers(self) -> &'static [ApprovedHelper] {
+        match self {
+            Self::Station | Self::OrbitAgent | Self::Orbit => &[],
+            Self::ConnGpui => &[ApprovedHelper::ConnPanelService],
         }
     }
 
@@ -791,7 +837,9 @@ impl ApprovedBundle {
             Self::OrbitAgent | Self::Orbit => &[&[]],
             Self::ConnGpui => &[
                 COMMANDER_FLAT_CEF_HELPERS,
+                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
                 COMMANDER_NESTED_CEF_HOST_HELPERS,
+                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
             ],
         }
     }
@@ -2167,12 +2215,81 @@ mod tests {
                 &[
                     ApprovedHelper::ConnBrowserPanel,
                     ApprovedHelper::ConnDatabaseHelper,
+                    ApprovedHelper::ConnCefHelper,
+                    ApprovedHelper::ConnCefRenderer,
+                    ApprovedHelper::ConnPanelService,
+                ][..],
+                &[
+                    ApprovedHelper::ConnBrowserPanel,
+                    ApprovedHelper::ConnDatabaseHelper,
+                    ApprovedHelper::ConnCefHostHelper,
+                    ApprovedHelper::ConnCefHostRenderer,
+                    ApprovedHelper::ConnCefHost,
+                ][..],
+                &[
+                    ApprovedHelper::ConnBrowserPanel,
+                    ApprovedHelper::ConnDatabaseHelper,
+                    ApprovedHelper::ConnPanelService,
                     ApprovedHelper::ConnCefHostHelper,
                     ApprovedHelper::ConnCefHostRenderer,
                     ApprovedHelper::ConnCefHost,
                 ][..],
             ]
         );
+        assert_eq!(
+            ApprovedBundle::ConnGpui
+                .identical_presign_helper_pairs_in(COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS)
+                .collect::<Vec<_>>(),
+            vec![(
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+            )]
+        );
+        assert_eq!(
+            ApprovedBundle::ConnGpui
+                .identical_presign_helper_pairs_in(
+                    COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
+                )
+                .collect::<Vec<_>>(),
+            vec![(
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+            )]
+        );
+        assert!(
+            ApprovedBundle::ConnGpui
+                .identical_presign_helper_pairs()
+                .iter()
+                .all(|(first, second)| *first != ApprovedHelper::ConnPanelService
+                    && *second != ApprovedHelper::ConnPanelService),
+            "conn-panel-service never shares pre-sign bytes with another helper"
+        );
+        // The panel service is an optional outer flat executable with zero entitlements.
+        assert_eq!(
+            ApprovedHelper::ConnPanelService.relative_path(),
+            "Contents/MacOS/conn-panel-service"
+        );
+        assert_eq!(
+            ApprovedHelper::ConnPanelService.identifier(),
+            "com.nckrtl.conn.panel-service"
+        );
+        assert!(
+            ApprovedHelper::ConnPanelService
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert_eq!(ApprovedHelper::ConnPanelService.nested_bundle_path(), None);
+        assert_eq!(
+            ApprovedHelper::ConnPanelService.containing_bundle_path(),
+            None
+        );
+        assert!(!ApprovedHelper::ConnPanelService.is_launchd_helper_bundle());
+        assert_eq!(
+            ApprovedHelper::ConnPanelService.designated_requirement(),
+            designated_requirement_for("com.nckrtl.conn.panel-service")
+        );
+        assert!(ApprovedHelper::ConnCefRenderer < ApprovedHelper::ConnPanelService);
+        assert!(ApprovedHelper::ConnPanelService < ApprovedHelper::ConnCefHostHelper);
         assert_eq!(
             ApprovedBundle::ConnGpui
                 .identical_presign_helper_pairs_in(COMMANDER_FLAT_CEF_HELPERS)
@@ -2193,9 +2310,11 @@ mod tests {
         );
         // Inside-out signing order follows the enum order: nested CEF helpers before the host
         // bundle that seals them.
-        let mut sorted = COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec();
-        sorted.sort();
-        assert_eq!(sorted, COMMANDER_NESTED_CEF_HOST_HELPERS);
+        for layout in ApprovedBundle::ConnGpui.helper_layouts() {
+            let mut sorted = layout.to_vec();
+            sorted.sort();
+            assert_eq!(&sorted, layout, "layout listed in inside-out signing order");
+        }
         assert_eq!(
             ApprovedHelper::ConnCefHost.nested_bundle_path(),
             Some("Contents/Helpers/Commander CEF Host.app")
@@ -2341,6 +2460,45 @@ mod tests {
         let nested_back: AppSignOrder =
             serde_json::from_value(nested_wire).expect("deserialize nested order");
         assert_eq!(nested_back, nested);
+        for (layout, wire_helpers) in [
+            (
+                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                json!([
+                    "conn_browser_panel",
+                    "conn_database_helper",
+                    "conn_cef_helper",
+                    "conn_cef_renderer",
+                    "conn_panel_service"
+                ]),
+            ),
+            (
+                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                json!([
+                    "conn_browser_panel",
+                    "conn_database_helper",
+                    "conn_panel_service",
+                    "conn_cef_host_helper",
+                    "conn_cef_host_renderer",
+                    "conn_cef_host"
+                ]),
+            ),
+        ] {
+            let order = AppSignOrder {
+                helpers: layout.to_vec(),
+                ..commander_order()
+            };
+            order
+                .validate()
+                .expect("conn_gpui order valid with optional conn-panel-service layout");
+            let wire = serde_json::to_value(&order).expect("serialize panel service order");
+            assert_eq!(wire["helpers"], wire_helpers);
+            let back: AppSignOrder = serde_json::from_value(wire).expect("deserialize");
+            assert_eq!(back, order);
+            assert_eq!(
+                ApprovedBundle::ConnGpui.helper_layout(&order.helpers),
+                Ok(layout)
+            );
+        }
         // Layout order in the order payload does not matter.
         let mut reversed = nested.clone();
         reversed.helpers.reverse();
@@ -2516,6 +2674,44 @@ mod tests {
                 ApprovedHelper::ConnCefHelper,
                 ApprovedHelper::ConnCefRenderer,
             ],
+            // conn-panel-service alone, or with an incomplete or mixed layout.
+            vec![ApprovedHelper::ConnPanelService],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnPanelService,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnPanelService,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnPanelService,
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnPanelService,
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnPanelService,
+                ApprovedHelper::FactoryPortal,
+            ],
         ] {
             let order = AppSignOrder {
                 helpers: incomplete.clone(),
@@ -2540,6 +2736,26 @@ mod tests {
             ..station_order()
         };
         assert!(dup_helper.validate().is_err());
+        let dup_panel_service = AppSignOrder {
+            helpers: vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnPanelService,
+                ApprovedHelper::ConnPanelService,
+            ],
+            ..commander_order()
+        };
+        assert!(dup_panel_service.validate().is_err());
+        let station_panel_service = AppSignOrder {
+            helpers: vec![
+                ApprovedHelper::FactoryPortal,
+                ApprovedHelper::ConnPanelService,
+            ],
+            ..station_order()
+        };
+        assert!(station_panel_service.validate().is_err());
 
         let mut zero_bytes = station_order();
         zero_bytes.input.bytes = 0;
@@ -2717,6 +2933,26 @@ mod tests {
                 .validate_against(&nested_order, "orbit-out-mini")
                 .is_err()
         );
+        // Receipts bind exactly one of the four Commander layouts: each validates only against an
+        // order for the same layout, so a receipt that adds or drops conn-panel-service is refused.
+        let layouts = ApprovedBundle::ConnGpui.helper_layouts();
+        for &order_layout in layouts {
+            let order = AppSignOrder {
+                helpers: order_layout.to_vec(),
+                ..cmd_order.clone()
+            };
+            for &receipt_layout in layouts {
+                let receipt = AppSignReceipt {
+                    signed_helpers: receipt_layout.to_vec(),
+                    ..cmd_receipt.clone()
+                };
+                assert_eq!(
+                    receipt.validate_against(&order, "orbit-out-mini").is_ok(),
+                    order_layout == receipt_layout,
+                    "receipt {receipt_layout:?} against order {order_layout:?}"
+                );
+            }
+        }
         let mixed_order = AppSignOrder {
             helpers: [COMMANDER_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
             ..cmd_order.clone()

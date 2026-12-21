@@ -5575,9 +5575,11 @@ mod tests {
     use flate2::write::GzEncoder;
     use orbit_proto::macos_signing::{
         APP_RECEIPT_FIELDS, ApprovedBinary, BinarySignOrder, BinarySignReceipt,
-        CEF_UPSTREAM_SHA256, CEF_VERSION, COMMANDER_APP_RECEIPT_FIELDS,
-        COMMANDER_NESTED_CEF_HOST_HELPERS, InputArchive, MAX_CEF_SIGNED_ZIP_BYTES,
-        MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_AGENT_BINARY_NAME, ORBIT_AGENT_IDENTIFIER, ObjectKey,
+        CEF_UPSTREAM_SHA256, CEF_VERSION, COMMANDER_APP_RECEIPT_FIELDS, COMMANDER_FLAT_CEF_HELPERS,
+        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, InputArchive,
+        MAX_CEF_SIGNED_ZIP_BYTES, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_AGENT_BINARY_NAME,
+        ORBIT_AGENT_IDENTIFIER, ObjectKey,
     };
     use serde_json::json;
     use zip::ZipWriter;
@@ -6088,6 +6090,25 @@ mod tests {
         cef_helper_exe: &[u8],
         cef_renderer_exe: &[u8],
     ) -> Vec<u8> {
+        conn_gpui_zip_rooted_with_extra(
+            root,
+            plist,
+            include_db_helper,
+            cef_helper_exe,
+            cef_renderer_exe,
+            &[],
+        )
+    }
+
+    /// [`conn_gpui_zip_rooted`] plus extra bundle-relative `(path, mode, bytes)` members.
+    fn conn_gpui_zip_rooted_with_extra(
+        root: &str,
+        plist: &str,
+        include_db_helper: bool,
+        cef_helper_exe: &[u8],
+        cef_renderer_exe: &[u8],
+        extra: &[(&str, u32, &[u8])],
+    ) -> Vec<u8> {
         let app_exe = fake_macho(b"conn-app-bin");
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
         let db_exe = fake_macho(b"conn-database-helper-bin");
@@ -6133,6 +6154,9 @@ mod tests {
                 0o100_755,
                 &db_exe,
             ));
+        }
+        for &(rel, mode, data) in extra {
+            members.push((format!("{root}/{rel}"), mode, data));
         }
         let entries: Vec<ZipFixtureEntry<'_>> = members
             .iter()
@@ -7568,6 +7592,10 @@ mod tests {
         diverged_renderer: bool,
         /// Replaces the nested host `CFBundleIdentifier`.
         host_identifier: Option<&'static str>,
+        /// Ships the optional outer `Contents/MacOS/conn-panel-service`.
+        panel_service: bool,
+        /// Ships `conn-panel-service` inside the nested host's `Contents/MacOS/` (misplaced).
+        panel_service_in_host: bool,
     }
 
     /// Builds a Commander ZIP in the nested `Contents/Helpers/Commander CEF Host.app` layout.
@@ -7595,6 +7623,7 @@ mod tests {
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
         let db_exe = fake_macho(b"conn-database-helper-bin");
         let host_exe = fake_macho(b"conn-cef-host-bin");
+        let panel_service_exe = fake_macho(b"conn-panel-service-bin");
         let cef_helper = fake_macho(b"conn-web-standalone-helper");
         let cef_renderer = if fixture.diverged_renderer {
             fake_macho(b"conn-web-diverged-renderer")
@@ -7656,6 +7685,20 @@ mod tests {
                 format!("{host}/Contents/MacOS/conn-cef-host"),
                 0o100_755,
                 &host_exe,
+            ));
+        }
+        if fixture.panel_service {
+            members.push((
+                format!("{root}/Contents/MacOS/conn-panel-service"),
+                0o100_755,
+                &panel_service_exe,
+            ));
+        }
+        if fixture.panel_service_in_host {
+            members.push((
+                format!("{host}/Contents/MacOS/conn-panel-service"),
+                0o100_755,
+                &panel_service_exe,
             ));
         }
         if fixture.mixed_flat_cef {
@@ -7827,6 +7870,236 @@ mod tests {
         )
         .expect_err("mixed order must be refused");
         assert!(objects.out_bucket.borrow().is_empty(), "{err}");
+    }
+
+    /// Builds a legacy flat-CEF Commander ZIP that also ships `Contents/MacOS/conn-panel-service`
+    /// with `panel_service_exe` bytes.
+    fn conn_gpui_flat_panel_service_zip(panel_service_exe: &[u8]) -> Vec<u8> {
+        let cef_helper = fake_macho(b"conn-web-standalone-helper");
+        conn_gpui_zip_rooted_with_extra(
+            ApprovedBundle::ConnGpui.bundle_name(),
+            &conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)),
+            true,
+            &cef_helper,
+            &cef_helper,
+            &[(
+                "Contents/MacOS/conn-panel-service",
+                0o100_755,
+                panel_service_exe,
+            )],
+        )
+    }
+
+    fn signed(name: &str, identifier: &str) -> (String, String) {
+        (name.to_owned(), identifier.to_owned())
+    }
+
+    #[test]
+    fn signs_optional_panel_service_in_documented_order_with_zero_entitlements_in_both_layouts() {
+        let panel_service_exe = fake_macho(b"conn-panel-service-bin");
+        let flat_zip = conn_gpui_flat_panel_service_zip(&panel_service_exe);
+        let nested_zip = conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+            panel_service: true,
+            ..Default::default()
+        });
+        let flat_order = vec![
+            signed("conn-browser-panel", "com.nckrtl.conn.browser-panel"),
+            signed("conn-database-helper", "com.nckrtl.conn.database-helper"),
+            signed("conn-cef-helper", "com.nckrtl.conn.cef-helper"),
+            signed("conn-cef-renderer", "com.nckrtl.conn.cef-renderer"),
+            signed("conn-panel-service", "com.nckrtl.conn.panel-service"),
+            signed("Commander.app", "com.nckrtl.conn"),
+        ];
+        let nested_order = vec![
+            signed("conn-browser-panel", "com.nckrtl.conn.browser-panel"),
+            signed("conn-database-helper", "com.nckrtl.conn.database-helper"),
+            signed("conn-panel-service", "com.nckrtl.conn.panel-service"),
+            signed("conn-cef-helper", "com.nckrtl.conn.cef-helper"),
+            signed("conn-cef-renderer", "com.nckrtl.conn.cef-renderer"),
+            signed("Commander CEF Host.app", "com.nckrtl.conn.cef-host"),
+            signed("Commander.app", "com.nckrtl.conn"),
+        ];
+        for (label, zip, layout, expected_order) in [
+            (
+                "flat + panel service",
+                &flat_zip,
+                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                &flat_order,
+            ),
+            (
+                "nested + panel service",
+                &nested_zip,
+                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                &nested_order,
+            ),
+        ] {
+            // The order lists helpers in reverse; the Technician still signs inside-out.
+            let mut order_helpers = layout.to_vec();
+            order_helpers.reverse();
+            let params = order_json(ApprovedBundle::ConnGpui, order_helpers, zip);
+            let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
+            order.validate().expect("panel service order validates");
+
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::new();
+            let out = run(&mini_root_host(), &objects, &runner, &params)
+                .unwrap_or_else(|err| panic!("{label}: must sign and verify: {err}"));
+            let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
+            receipt
+                .validate_against(&order, "orbit-out-mini")
+                .unwrap_or_else(|err| panic!("{label}: receipt: {err}"));
+            let mut receipt_helpers = receipt.signed_helpers.clone();
+            receipt_helpers.sort();
+            assert_eq!(receipt_helpers, layout, "{label}");
+            assert_eq!(*runner.signed_order.borrow(), *expected_order, "{label}");
+
+            let ents = runner.signed_entitlements.borrow();
+            assert!(
+                ents.get("conn-panel-service").unwrap().is_none(),
+                "{label}: conn-panel-service is signed with zero entitlements"
+            );
+            assert!(ents.get("Commander.app").unwrap().is_none(), "{label}");
+            drop(ents);
+
+            // allow-jit leaked onto the panel service is refused after signing.
+            let mut leak = BTreeMap::new();
+            leak.insert(
+                "conn-panel-service".to_owned(),
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>".to_owned(),
+            );
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::with_faults(Faults {
+                override_target_entitlements: leak,
+                ..Faults::default()
+            });
+            let err = run(&mini_root_host(), &objects, &runner, &params)
+                .expect_err("allow-jit on conn-panel-service must be refused");
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // Older bundles without conn-panel-service keep signing in both layouts.
+        for (label, zip, layout) in [
+            (
+                "legacy flat",
+                conn_gpui_zip(true),
+                COMMANDER_FLAT_CEF_HELPERS,
+            ),
+            (
+                "nested",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture::default()),
+                COMMANDER_NESTED_CEF_HOST_HELPERS,
+            ),
+        ] {
+            let params = order_json(ApprovedBundle::ConnGpui, layout.to_vec(), &zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", zip);
+            let runner = FakeRunner::new();
+            run(&mini_root_host(), &objects, &runner, &params)
+                .unwrap_or_else(|err| panic!("{label}: must sign without panel service: {err}"));
+            assert!(
+                runner
+                    .signed_order
+                    .borrow()
+                    .iter()
+                    .all(|(name, _)| name != "conn-panel-service"),
+                "{label}"
+            );
+        }
+
+        // Order/bundle mismatches and empty, misplaced, or mixed panel services are refused
+        // before anything is signed.
+        let flat_with = COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS.to_vec();
+        let nested_with = COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS.to_vec();
+        let cases: Vec<(&str, Vec<u8>, Vec<ApprovedHelper>)> = vec![
+            (
+                "flat order without panel service for a bundle that ships one",
+                flat_zip.clone(),
+                COMMANDER_FLAT_CEF_HELPERS.to_vec(),
+            ),
+            (
+                "nested order without panel service for a bundle that ships one",
+                nested_zip.clone(),
+                COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+            ),
+            (
+                "flat panel service order for a bundle without one",
+                conn_gpui_zip(true),
+                flat_with.clone(),
+            ),
+            (
+                "nested panel service order for a bundle without one",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture::default()),
+                nested_with.clone(),
+            ),
+            (
+                "nested panel service order for a flat bundle with panel service",
+                flat_zip.clone(),
+                nested_with.clone(),
+            ),
+            (
+                "empty conn-panel-service",
+                conn_gpui_flat_panel_service_zip(&[]),
+                flat_with.clone(),
+            ),
+            (
+                "non-Mach-O conn-panel-service",
+                conn_gpui_flat_panel_service_zip(b"#!/bin/sh\nexit 0\n"),
+                flat_with.clone(),
+            ),
+            (
+                "conn-panel-service misplaced inside the nested host",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                    panel_service_in_host: true,
+                    ..Default::default()
+                }),
+                nested_with.clone(),
+            ),
+            (
+                "conn-panel-service in both the outer app and the nested host",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                    panel_service: true,
+                    panel_service_in_host: true,
+                    ..Default::default()
+                }),
+                nested_with.clone(),
+            ),
+            (
+                "mixed flat CEF helpers, nested host, and panel service",
+                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                    panel_service: true,
+                    mixed_flat_cef: true,
+                    ..Default::default()
+                }),
+                nested_with.clone(),
+            ),
+        ];
+        for (label, bad_zip, helpers) in cases {
+            let params = order_json(ApprovedBundle::ConnGpui, helpers, &bad_zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", bad_zip);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+            assert!(runner.signed_order.borrow().is_empty(), "{label} signed");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
+        }
+
+        // A panel service order that is not one complete approved layout never validates.
+        for bad in [
+            vec![ApprovedHelper::ConnPanelService],
+            [
+                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                &[ApprovedHelper::ConnCefHost],
+            ]
+            .concat(),
+        ] {
+            let params = order_json(ApprovedBundle::ConnGpui, bad, &flat_zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", flat_zip.clone());
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params)
+                .expect_err("partial panel service order must be refused");
+            assert!(runner.signed_order.borrow().is_empty(), "{err}");
+            assert!(objects.out_bucket.borrow().is_empty(), "{err}");
+        }
     }
 
     #[test]
