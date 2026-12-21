@@ -20991,7 +20991,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Issues a connect token for a macOS `VMPal` Instance's Remote Control (`200 OK` with `Cache-Control: no-store`). A grant to the Instance's node, or Gateway authority, means full control: watch, input and clipboard. The token is `base64url(claims JSON).base64url(ed25519 signature)`, signed with the Hub's Remote Control key. Its claims are `v` (1), `instance_id`, the calling `node` and its `wireguard_ip`, `scope` (`control`), `iat`, `exp` (60 seconds after `iat`) and a random 128-bit `jti`. The guest verifies it offline and accepts each `jti` once. `409 node.unsupported_platform` when the Instance is not a macOS `VMPal` Instance, `409 instance.lifecycle_conflict` when it is not active and awake. No Operation, node contact or record.",
+        "description": "Issues a connect token for a macOS `VMPal` Instance's Remote Control (`200 OK` with `Cache-Control: no-store`). A grant to the Instance's node, or Gateway authority, means full control: watch, input and clipboard. The token is `base64url(claims JSON).base64url(ed25519 signature)`, signed with the Hub's Remote Control key. Its claims are `v` (1), `instance_id`, the calling `node` and its `wireguard_ip`, `scope` (`control`), `iat`, `exp` (60 seconds after `iat`) and a random 128-bit `jti`. The guest verifies it offline and accepts each `jti` once. `url` is where the viewer connects: the Instance's Remote Control private route, `http://<node private address>:<Remote Control port>`. `409 node.unsupported_platform` when the Instance is not a macOS `VMPal` Instance, `409 remote_control.unavailable` when it was created before Remote Control had its own port (it has Remote Control once created again), `409 instance.lifecycle_conflict` when it is not active and awake. No Operation, node contact or record.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -20999,7 +20999,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The connect token and its expiry (`Cache-Control: no-store`).",
+            "description": "The connect token, its expiry and where to connect (`Cache-Control: no-store`).",
             "headers": {
               "Cache-Control": {
                 "description": "Always `no-store`: the answer carries a connect token.",
@@ -21032,7 +21032,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is not a macOS `VMPal` Instance (`node.unsupported_platform`), or is not active and awake (`instance.lifecycle_conflict`).",
+            "description": "The Instance is not a macOS `VMPal` Instance (`node.unsupported_platform`), has no Remote Control port (`remote_control.unavailable`), or is not active and awake (`instance.lifecycle_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -34549,7 +34549,8 @@
         "type": "object",
         "required": [
           "token",
-          "expires_at"
+          "expires_at",
+          "url"
         ],
         "properties": {
           "token": {
@@ -34559,6 +34560,10 @@
           "expires_at": {
             "type": "integer",
             "description": "When the token expires, Unix seconds: 60 seconds after it was issued."
+          },
+          "url": {
+            "type": "string",
+            "description": "Where the viewer connects: the private route on the Instance's node, `http://<node private address>:<Remote Control port>`."
           }
         },
         "description": "A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are `orbit_proto::remote_control`'s."

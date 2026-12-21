@@ -20,6 +20,11 @@
 //! - [`Routes::close`] stops the listener and drops every connection it carries before it returns, so a destroyed
 //!   Instance leaves no listener and no open stream, and its endpoint can be bound again at once.
 //!
+//! - An Instance created with Remote Control has a second route of the same kind ([`Service::RemoteControl`]): it
+//!   listens on the same private address at the Instance's Remote Control port and copies bytes to VMPal's forward of
+//!   that port, which reaches the guest's Remote Control on 3780. It opens, closes and recovers with the Conn route. The
+//!   guest's Remote Control accepts connections only from the VM's gateway, the host, and checks each viewer's token.
+//!
 //! The routes run on a small runtime of their own, so the blocking order handlers can open and close them.
 
 use std::collections::HashMap;
@@ -64,7 +69,60 @@ impl Admitter for FnAdmitter {
     }
 }
 
-/// One Instance's route.
+/// The guest service a route publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Service {
+    /// The guest's Conn Server, on 3773.
+    Conn,
+    /// The guest's Remote Control, on 3780.
+    RemoteControl,
+}
+
+impl Service {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Conn => "conn",
+            Self::RemoteControl => "remote_control",
+        }
+    }
+}
+
+/// One route: an Instance's route for one service. A bare Instance id names its Conn route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Key {
+    pub(crate) instance: u64,
+    pub(crate) service: Service,
+}
+
+impl Key {
+    /// Instance `instance`'s Remote Control route.
+    pub(crate) const fn remote_control(instance: u64) -> Self {
+        Self {
+            instance,
+            service: Service::RemoteControl,
+        }
+    }
+}
+
+impl From<u64> for Key {
+    fn from(instance: u64) -> Self {
+        Self {
+            instance,
+            service: Service::Conn,
+        }
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.service {
+            Service::Conn => write!(f, "instance {}", self.instance),
+            Service::RemoteControl => write!(f, "instance {} (Remote Control)", self.instance),
+        }
+    }
+}
+
+/// One route.
 struct Route {
     generation: u64,
     at: SocketAddrV4,
@@ -84,7 +142,7 @@ enum Stage {
 #[derive(Default)]
 struct State {
     next_generation: u64,
-    open: HashMap<u64, Route>,
+    open: HashMap<Key, Route>,
 }
 
 impl State {
@@ -138,24 +196,15 @@ impl Routes {
         self.admit.check_batch(addrs)
     }
 
-    /// Whether a route may listen on `at`, and no other Instance's route holds `at`'s port.
+    /// Whether a route may listen on `at`, and no other route, of another Instance or of this Instance's other
+    /// service, holds `at`'s port.
     ///
     /// # Errors
     /// `conn.listen_unsafe` or `conn.listen_unavailable` from the admission check, or `conn.listen_conflict`.
-    pub(crate) fn check(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
+    pub(crate) fn check(&self, key: impl Into<Key>, at: SocketAddrV4) -> Result<(), String> {
+        let key = key.into();
         self.admit.check(*at.ip())?;
-        let state = self.state();
-        if let Some((holder, _)) = state
-            .open
-            .iter()
-            .find(|(id, route)| **id != instance && route.at.port() == at.port())
-        {
-            return Err(format!(
-                "conn.listen_conflict: instance {holder} holds port {}",
-                at.port()
-            ));
-        }
-        Ok(())
+        conflict(&self.state(), key, at)
     }
 
     /// Holds `at` for Instance `instance` without listening: no connection reaches anything until
@@ -164,28 +213,19 @@ impl Routes {
     ///
     /// # Errors
     /// The checks of [`Routes::check`] refuse it, or the address cannot be bound.
-    pub(crate) fn hold(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
-        self.hold_with_generation(instance, at).map(|_| ())
+    pub(crate) fn hold(&self, key: impl Into<Key>, at: SocketAddrV4) -> Result<(), String> {
+        self.hold_with_generation(key.into(), at).map(|_| ())
     }
 
-    fn hold_with_generation(&self, instance: u64, at: SocketAddrV4) -> Result<u64, String> {
-        self.check(instance, at)?;
-        self.close(instance);
+    fn hold_with_generation(&self, key: Key, at: SocketAddrV4) -> Result<u64, String> {
+        self.check(key, at)?;
+        self.close_key(key);
         let socket = bind(at)?;
         let mut state = self.state();
-        if let Some((holder, _)) = state
-            .open
-            .iter()
-            .find(|(id, route)| **id != instance && route.at.port() == at.port())
-        {
-            return Err(format!(
-                "conn.listen_conflict: instance {holder} holds port {}",
-                at.port()
-            ));
-        }
+        conflict(&state, key, at)?;
         let generation = state.alloc_generation();
         state.open.insert(
-            instance,
+            key,
             Route {
                 generation,
                 at,
@@ -200,13 +240,12 @@ impl Routes {
     ///
     /// # Errors
     /// The Instance holds no endpoint, tunnel admission fails, or it cannot listen; the held endpoint is released then.
-    pub(crate) fn activate(&self, instance: u64) -> Result<(), String> {
+    pub(crate) fn activate(&self, key: impl Into<Key>) -> Result<(), String> {
+        let key = key.into();
         let (generation, at) = {
             let state = self.state();
-            let Some(route) = state.open.get(&instance) else {
-                return Err(format!(
-                    "conn.listen_unavailable: instance {instance} holds no endpoint"
-                ));
+            let Some(route) = state.open.get(&key) else {
+                return Err(format!("conn.listen_unavailable: {key} holds no endpoint"));
             };
             match route.stage {
                 Stage::Held(_) => (route.generation, route.at),
@@ -215,30 +254,26 @@ impl Routes {
         };
         // Recheck tunnel admission outside the lock before exposing the listener.
         if let Err(err) = self.admit.check(*at.ip()) {
-            self.close_if_generation(instance, generation);
+            self.close_if_generation(key, generation);
             return Err(err);
         }
-        self.activate_held(instance, generation)
+        self.activate_held(key, generation)
     }
 
-    fn activate_held(&self, instance: u64, expected_generation: u64) -> Result<(), String> {
+    fn activate_held(&self, key: Key, expected_generation: u64) -> Result<(), String> {
         let runtime = self.runtime()?;
         let mut state = self.state();
-        let matches = state.open.get(&instance).is_some_and(|r| {
+        let matches = state.open.get(&key).is_some_and(|r| {
             r.generation == expected_generation && matches!(r.stage, Stage::Held(_))
         });
         if !matches {
-            return Err(format!(
-                "conn.listen_unavailable: instance {instance} holds no endpoint"
-            ));
+            return Err(format!("conn.listen_unavailable: {key} holds no endpoint"));
         }
-        let Some(route) = state.open.remove(&instance) else {
-            return Err(format!(
-                "conn.listen_unavailable: instance {instance} holds no endpoint"
-            ));
+        let Some(route) = state.open.remove(&key) else {
+            return Err(format!("conn.listen_unavailable: {key} holds no endpoint"));
         };
         let Stage::Held(socket) = route.stage else {
-            state.open.insert(instance, route);
+            state.open.insert(key, route);
             return Ok(());
         };
         let at = route.at;
@@ -256,14 +291,14 @@ impl Routes {
         let task = runtime.spawn(serve(listener, forward, stop.clone()));
         let generation = state.alloc_generation();
         state.open.insert(
-            instance,
+            key,
             Route {
                 generation,
                 at,
                 stage: Stage::Active { stop, task },
             },
         );
-        tracing::info!(instance, %at, "Conn private route open");
+        tracing::info!(instance = key.instance, service = key.service.name(), %at, "private route open");
         Ok(())
     }
 
@@ -271,33 +306,41 @@ impl Routes {
     ///
     /// # Errors
     /// As [`Routes::hold`] and [`Routes::activate`].
-    pub(crate) fn open(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
-        let generation = self.hold_with_generation(instance, at)?;
-        self.activate_held(instance, generation).inspect_err(|_| {
-            self.close_if_generation(instance, generation);
+    pub(crate) fn open(&self, key: impl Into<Key>, at: SocketAddrV4) -> Result<(), String> {
+        let key = key.into();
+        let generation = self.hold_with_generation(key, at)?;
+        self.activate_held(key, generation).inspect_err(|_| {
+            self.close_if_generation(key, generation);
         })
     }
 
-    /// Closes Instance `instance`'s route: the listener and every connection it carries are gone when this returns. A
-    /// route that is not open is progress. Call it off the async runtime: it waits.
+    /// Closes every route of Instance `instance`, its Conn route and its Remote Control route: the listeners and every
+    /// connection they carry are gone when this returns. A route that is not open is progress. Call it off the async
+    /// runtime: it waits.
     pub(crate) fn close(&self, instance: u64) {
-        let Some(route) = self.state().open.remove(&instance) else {
-            return;
-        };
-        self.stop_removed(instance, route);
+        for service in [Service::Conn, Service::RemoteControl] {
+            self.close_key(Key { instance, service });
+        }
     }
 
-    /// Closes Instance `instance`'s route only if its generation still matches `expected_generation`, preventing a stale
-    /// validation from closing a replacement route.
-    fn close_if_generation(&self, instance: u64, expected_generation: u64) -> bool {
+    fn close_key(&self, key: Key) {
+        let Some(route) = self.state().open.remove(&key) else {
+            return;
+        };
+        self.stop_removed(key, route);
+    }
+
+    /// Closes route `key` only if its generation still matches `expected_generation`, preventing a stale validation
+    /// from closing a replacement route.
+    fn close_if_generation(&self, key: Key, expected_generation: u64) -> bool {
         let removed = {
             let mut state = self.state();
             if state
                 .open
-                .get(&instance)
+                .get(&key)
                 .is_some_and(|route| route.generation == expected_generation)
             {
-                state.open.remove(&instance)
+                state.open.remove(&key)
             } else {
                 None
             }
@@ -305,36 +348,37 @@ impl Routes {
         let Some(route) = removed else {
             return false;
         };
-        self.stop_removed(instance, route);
+        self.stop_removed(key, route);
         true
     }
 
-    fn stop_removed(&self, instance: u64, route: Route) {
+    fn stop_removed(&self, key: Key, route: Route) {
         let Stage::Active { stop, task } = route.stage else {
             // A held socket is released as it drops.
             return;
         };
         stop.cancel();
+        let (instance, service) = (key.instance, key.service.name());
         if let Some(runtime) = self.runtime.get()
             && runtime.block_on(task).is_err()
         {
-            tracing::warn!(instance, "the Conn private route stopped abnormally");
+            tracing::warn!(instance, service, "the private route stopped abnormally");
         }
-        tracing::info!(instance, at = %route.at, "Conn private route closed");
+        tracing::info!(instance, service, at = %route.at, "private route closed");
     }
 
     /// Rechecks every active route against live tunnel admission using one shared observation, closing only affected
     /// routes whose generation still matches. Does zero work when no routes are active and never holds the route state
     /// lock during I/O.
     pub(crate) fn revalidate(&self) -> Vec<u64> {
-        let active: Vec<(u64, u64, SocketAddrV4)> = {
+        let active: Vec<(Key, u64, SocketAddrV4)> = {
             let state = self.state();
             state
                 .open
                 .iter()
-                .filter_map(|(&instance, route)| {
+                .filter_map(|(&key, route)| {
                     matches!(route.stage, Stage::Active { .. }).then_some((
-                        instance,
+                        key,
                         route.generation,
                         route.at,
                     ))
@@ -347,40 +391,45 @@ impl Routes {
         let addrs: Vec<Ipv4Addr> = active.iter().map(|(_, _, at)| *at.ip()).collect();
         let outcomes = self.admit.check_batch(&addrs);
         let mut closed = Vec::new();
-        for (instance, generation, at) in active {
+        for (key, generation, at) in active {
             if let Some(Err(reason)) = outcomes.get(at.ip())
-                && self.close_if_generation(instance, generation)
+                && self.close_if_generation(key, generation)
             {
                 tracing::warn!(
-                    instance,
+                    instance = key.instance,
+                    service = key.service.name(),
                     %at,
                     %reason,
-                    "Conn private route closed after tunnel check failed"
+                    "private route closed after tunnel check failed"
                 );
-                closed.push(instance);
+                if !closed.contains(&key.instance) {
+                    closed.push(key.instance);
+                }
             }
         }
         closed
     }
 
-    /// Whether Instance `instance`'s route forwards.
+    /// Whether route `key` forwards.
     #[cfg(test)]
-    pub(crate) fn active(&self, instance: u64) -> bool {
+    pub(crate) fn active(&self, key: impl Into<Key>) -> bool {
         self.state()
             .open
-            .get(&instance)
+            .get(&key.into())
             .is_some_and(|route| matches!(route.stage, Stage::Active { .. }))
     }
 
-    /// Where Instance `instance`'s route listens, when it is open.
-    #[cfg(test)]
-    pub(crate) fn at(&self, instance: u64) -> Option<SocketAddrV4> {
-        self.state().open.get(&instance).map(|route| route.at)
+    /// Where route `key` listens, when it is open.
+    pub(crate) fn at(&self, key: impl Into<Key>) -> Option<SocketAddrV4> {
+        self.state().open.get(&key.into()).map(|route| route.at)
     }
 
-    /// The Instances whose routes are open.
+    /// The Instances with an open route, each once, in id order.
     pub(crate) fn instances(&self) -> Vec<u64> {
-        self.state().open.keys().copied().collect()
+        let mut instances: Vec<u64> = self.state().open.keys().map(|key| key.instance).collect();
+        instances.sort_unstable();
+        instances.dedup();
+        instances
     }
 
     /// Opens the route of an Instance a restart recovers, once VMPal's forward answers the environment id its create
@@ -400,6 +449,21 @@ impl Routes {
             environment,
         )?;
         self.open(instance, at)
+    }
+}
+
+/// Refuses `at` when a route other than `key` holds its port.
+fn conflict(state: &State, key: Key, at: SocketAddrV4) -> Result<(), String> {
+    match state
+        .open
+        .iter()
+        .find(|(other, route)| **other != key && route.at.port() == at.port())
+    {
+        Some((holder, _)) => Err(format!(
+            "conn.listen_conflict: {holder} holds port {}",
+            at.port()
+        )),
+        None => Ok(()),
     }
 }
 

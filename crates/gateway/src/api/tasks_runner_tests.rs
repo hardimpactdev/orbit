@@ -39,11 +39,11 @@ fn mac_app() -> Application {
     crate::app::testing_with(answering)
 }
 
-/// A Gateway whose macOS node has one free Conn port.
+/// A Gateway whose macOS node has room for one VM: its Conn port and its Remote Control port.
 fn one_port_app() -> Application {
     crate::app::testing_with(|state| {
         answering(state);
-        state.conn_ports = (3800, 3800);
+        state.conn_ports = (3800, 3801);
     })
 }
 
@@ -267,7 +267,8 @@ async fn tasks_runner_core_refusal_fails_provisioning_and_releases_the_reservati
     node(&s, MAC, "macos", true).await;
     let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // The node's one Conn port is another Instance's, so core refuses the copy after the start was admitted.
+    // The node's first port is another Instance's, so the VM finds a Conn port but no Remote Control port, and core
+    // refuses the copy after the start was admitted.
     let other = orbit_gateway_test_support::instance_on(MAC, "blog", "laravel-app", "active").await;
     cdb::reserve(other, MAC, "10.44.0.20", s.conn_ports, Utc::now())
         .await
@@ -515,7 +516,7 @@ async fn an_offline_runner_nodes_start_retries_once_its_agent_returns(app: Appli
     assert!(matches!(left, None | Some((1, _))), "{left:?}");
 }
 
-/// A core refusal no wait fixes (the node's one Conn port is taken) fails an automatic start with `start_failed` and
+/// A core refusal no wait fixes (the node has no room for the VM's ports) fails an automatic start with `start_failed` and
 /// records no automatic retry.
 #[laravel::test(app = one_port_app)]
 async fn a_core_refusal_of_an_automatic_start_records_no_retry(app: Application) {

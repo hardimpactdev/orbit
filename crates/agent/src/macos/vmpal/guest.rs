@@ -821,6 +821,7 @@ mod tests {
                     port: 41000,
                     listen: Ipv4Addr::new(10, 44, 0, 6),
                     environment: "env-7".into(),
+                    remote_control: None,
                 },
             )
             .unwrap();
