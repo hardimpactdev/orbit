@@ -1118,6 +1118,8 @@ mod tests {
             "DROP TABLE project_external_domains".to_owned(),
             "DROP TABLE project_app_bundle_ids".to_owned(),
             "ALTER TABLE nodes DROP COLUMN offline_since".to_owned(),
+            "DROP INDEX conn_environments_node_remote_control_port".to_owned(),
+            "ALTER TABLE conn_environments DROP COLUMN remote_control_port".to_owned(),
             "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
             "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
