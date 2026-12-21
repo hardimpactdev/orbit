@@ -543,8 +543,7 @@ fn private_test_dir() -> tempfile::TempDir {
 /// Each test owns a writable copy. Restarts reopen that same file until the directory drops.
 #[cfg(test)]
 pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
-    // MCP dispatch can retain the application through its router. The test thread removes
-    // any directories still held by such applications when the test ends.
+    // Remove any directories still held by test applications when the test thread exits.
     thread_local! {
         static ROOT: tempfile::TempDir = private_test_dir();
     }
@@ -624,10 +623,27 @@ pub fn testing_mcp_with(
 
 #[cfg(test)]
 pub(crate) fn testing_mcp_from(builder: ApplicationBuilder) -> Application {
-    let builder = builder.with_middleware(|middleware, _| {
-        middleware.prepend(mcp_test_peer);
-    });
-    with_mcp(builder).expect("build the MCP test Gateway")
+    // Dispatch owns the router, which owns the application. A singleton in that application
+    // would keep its SQLite files open after the test. Let the test thread own dispatch instead.
+    thread_local! {
+        static DISPATCHES: std::cell::RefCell<Vec<Arc<mcp::Dispatch>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let dispatch = Arc::new(mcp::Dispatch::default());
+    let weak = Arc::downgrade(&dispatch);
+    let app = builder
+        .with_middleware(|middleware, _| {
+            middleware.prepend(mcp_test_peer);
+        })
+        .with_services(move |services| {
+            services.bind_as(move |_| {
+                let dispatch = weak.upgrade().expect("MCP test thread is still running");
+                async move { Ok(dispatch) }
+            });
+        })
+        .create();
+    dispatch.install(&app);
+    DISPATCHES.with_borrow_mut(|dispatches| dispatches.push(dispatch));
+    app
 }
 
 /// Give Laravel's default in-process MCP test transport the serving fixture's peer address.
@@ -756,6 +772,23 @@ mod tests {
     use laravel_database::db::migrations::MigrationsInternals as _;
 
     use super::*;
+
+    #[test]
+    fn mcp_test_thread_releases_the_application_services() {
+        let service = std::thread::spawn(|| {
+            struct Marker;
+            let marker = Arc::new(Marker);
+            let weak = Arc::downgrade(&marker);
+            let builder = testing_builder(|_| {}).with_services(move |services| {
+                services.instance_as(marker);
+            });
+            let _app = testing_mcp_from(builder);
+            weak
+        })
+        .join()
+        .unwrap();
+        assert!(service.upgrade().is_none());
+    }
 
     /// The Gateway connects Tasks' publication hook to the Actions observer: a committed publication asks for exactly
     /// its repository and head, also while the first full scan is still under way (`state=current` with no complete
