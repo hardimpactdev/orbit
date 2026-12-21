@@ -1,7 +1,7 @@
 sequenceDiagram
   %% command: remote-control:token
   %% kind: remote_control.token
-  %% not built yet: the Remote Control route and port, the revocation hook, and delivering the public key into new clones
+  %% not built yet: the revocation hook
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -26,29 +26,32 @@ sequenceDiagram
     %%> What it does:
     %%> - the Instance must exist (`404 not_found`)
     %%> - the Instance must be a macOS VMPal Instance, one with a VM template (`409 node.unsupported_platform`)
+    %%> - the Instance must have a Remote Control port in its Conn record (`409 remote_control.unavailable`): a VM created before Remote Control had its own port keeps working unchanged and has no Remote Control until it is created again
     %%> - the Instance must be `active` and `awake` (`409 instance.lifecycle_conflict`)
     %%> - reads the calling node's registered WireGuard address
-    alt macOS VM, active and awake
+    alt macOS VM with a Remote Control port, active and awake
       Note over G: Sign the claims<br/>ed25519 · orbit-remote-control:grant:v1
       %%> What it does:
       %%> - claims: `v` 1, `instance_id`, the calling `node` and its `wireguard_ip`, `scope` `control`, `iat`, `exp` 60 seconds later and a random 128-bit `jti`
       %%> - signs `base64url(claims JSON)` with the ed25519 key the Hub derives from `ORBIT_NATS_SEED` with the label `orbit-remote-control:grant:v1`; never the realtime grant key or Conn's wsTicket
       %%> Not included:
       %%> - no Operation, node contact, order or record; the Hub keeps no token
-      G-->>C: 200 connect token<br/>data.token · data.expires_at · no-store
+      G-->>C: 200 connect token<br/>data.token · data.expires_at · data.url · no-store
       %%> Result:
-      %%> - `{"data":{"token":"<claims>.<signature>","expires_at":1766000060}}` with `Cache-Control: no-store`
+      %%> - `{"data":{"token":"<claims>.<signature>","expires_at":1766000060,"url":"http://10.44.0.20:3801"}}` with `Cache-Control: no-store`
+      %%> - `url` is the Instance's Remote Control private route: the node's private address and the Remote Control port, which the agent publishes and forwards to the guest's 3780
       %%> Activity:
       %%> - Activity records `remote-control:token` with the method and path; never the token
-      C->>V: Connect with the token
+      C->>V: Connect with the token<br/>through the private route at data.url
       Note over V: Verify offline<br/>public key · instance · exp · jti once
       %%> What it does:
       %%> - the guest never calls the Hub: `orbit_proto::remote_control::verify` checks the signature with the Hub's public key, `v`, `scope`, `instance_id` and `exp` with at most 5 seconds of clock skew
       %%> - the guest accepts each `jti` once, until its `exp` has passed
-    else not a macOS VM, or not active and awake
-      G--xC: 409 refused<br/>node.unsupported_platform · instance.lifecycle_conflict
+    else not a macOS VM, no Remote Control port, or not active and awake
+      G--xC: 409 refused<br/>node.unsupported_platform · remote_control.unavailable · instance.lifecycle_conflict
       %%> Errors:
       %%> - `409 node.unsupported_platform`: the Instance is not a macOS VMPal Instance
+      %%> - `409 remote_control.unavailable`: the VM was created before Remote Control had its own port
       %%> - `409 instance.lifecycle_conflict`: the Instance is not `active`, or is `asleep`
     end
   else refused or failed

@@ -34,12 +34,14 @@ impl DisplayPreset {
 pub(crate) enum VmpalCommand {
     /// `clone <template> --name <clone>`: a copy-on-write copy of a shut-down template, which is not changed.
     Clone { template: String, clone: String },
-    /// `set <name> --network on --network-mode shared --forward <host_port>:3773 --clipboard off --drag-and-drop off
-    /// [--display <preset>]`: NAT networking switched on, the Conn Server forward, no clipboard or drag-and-drop
-    /// sharing with the host and, for a task VM, its display.
+    /// `set <name> --network on --network-mode shared --forward <host_port>:3773 [--forward <remote_control>:3780]
+    /// --clipboard off --drag-and-drop off [--display <preset>]`: NAT networking switched on, the Conn Server forward,
+    /// the Remote Control forward when the Instance has its port, no clipboard or drag-and-drop sharing with the host
+    /// and, for a task VM, its display.
     Configure {
         name: String,
         host_port: u16,
+        remote_control: Option<u16>,
         display: Option<DisplayPreset>,
     },
     /// `set <name> --unshare <folder>`: removes one shared folder, named by its path or its name.
@@ -92,6 +94,7 @@ impl VmpalCommand {
             Self::Configure {
                 name,
                 host_port,
+                remote_control,
                 display,
             } => {
                 let mut args = vec![
@@ -103,11 +106,19 @@ impl VmpalCommand {
                     "shared".into(),
                     "--forward".into(),
                     format!("{host_port}:{GUEST_CONN_PORT}"),
+                ];
+                if let Some(port) = remote_control {
+                    args.extend([
+                        "--forward".to_owned(),
+                        format!("{port}:{}", orbit_proto::remote_control::GUEST_PORT),
+                    ]);
+                }
+                args.extend([
                     "--clipboard".into(),
                     "off".into(),
                     "--drag-and-drop".into(),
                     "off".into(),
-                ];
+                ]);
                 if let Some(display) = display {
                     args.extend(["--display".to_owned(), display.arg().to_owned()]);
                 }
@@ -268,6 +279,7 @@ mod tests {
             VmpalCommand::Configure {
                 name: "orbit-task-7".into(),
                 host_port: 41000,
+                remote_control: None,
                 display: None,
             }
             .args(),
@@ -290,6 +302,7 @@ mod tests {
             VmpalCommand::Configure {
                 name: "orbit-task-7".into(),
                 host_port: 41000,
+                remote_control: Some(41001),
                 display: Some(DisplayPreset::Retina1440x900),
             }
             .args(),
@@ -302,6 +315,8 @@ mod tests {
                 "shared",
                 "--forward",
                 "41000:3773",
+                "--forward",
+                "41001:3780",
                 "--clipboard",
                 "off",
                 "--drag-and-drop",

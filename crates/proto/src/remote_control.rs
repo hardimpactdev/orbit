@@ -141,6 +141,61 @@ pub fn verify(
     Ok(claims)
 }
 
+/// The guest port Remote Control listens on. Technician forwards the Instance's reserved Remote Control host port to it
+/// and publishes that host port on its private route, as it does Conn Server's.
+pub const GUEST_PORT: u16 = 3780;
+
+/// Where a new clone holds the Hub's public key, relative to the guest account's home: the key as unpadded base64url
+/// (43 characters) and a newline.
+pub const HUB_KEY_PATH: &str = ".orbit/remote-control/hub.pub";
+
+/// Where a new clone holds its own identity, relative to the guest account's home: an [`InstanceFile`] as JSON.
+pub const INSTANCE_FILE_PATH: &str = ".orbit/remote-control/instance.json";
+
+/// The `remote_control` param of a macOS `instance.create`: the host port reserved for the guest's Remote Control and
+/// the Hub's public key. An Instance created before Remote Control had its own port carries none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateParam {
+    /// The host port that forwards to [`GUEST_PORT`] and that the private route publishes.
+    pub port: u16,
+    /// The Hub's 32-byte ed25519 public key, unpadded base64url.
+    pub hub_public_key: String,
+}
+
+impl CreateParam {
+    /// The param for `port` and the Hub's `public_key`.
+    #[must_use]
+    pub fn new(port: u16, public_key: &[u8; 32]) -> Self {
+        Self {
+            port,
+            hub_public_key: URL_SAFE_NO_PAD.encode(public_key),
+        }
+    }
+
+    /// The public key, when [`CreateParam::hub_public_key`] is exactly 32 bytes of unpadded base64url.
+    #[must_use]
+    pub fn public_key(&self) -> Option<[u8; 32]> {
+        URL_SAFE_NO_PAD
+            .decode(&self.hub_public_key)
+            .ok()?
+            .try_into()
+            .ok()
+    }
+
+    /// The contents of [`HUB_KEY_PATH`].
+    #[must_use]
+    pub fn hub_key_file(&self) -> String {
+        format!("{}\n", self.hub_public_key)
+    }
+}
+
+/// The contents of [`INSTANCE_FILE_PATH`]: the Instance the guest serves, which every token must name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceFile {
+    pub instance_id: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer as _, SigningKey};
@@ -304,5 +359,32 @@ mod tests {
                 "iat": NOW, "exp": NOW + 60, "jti": "AAECAwQFBgcICQoLDA0ODw",
             })
         );
+    }
+
+    #[test]
+    fn remote_control_create_param_carries_the_public_key_as_base64url() {
+        let key = public(&key(7));
+        let param = CreateParam::new(3801, &key);
+        assert_eq!(param.hub_public_key.len(), 43);
+        assert_eq!(param.public_key(), Some(key));
+        assert_eq!(param.hub_key_file(), format!("{}\n", param.hub_public_key));
+        let value = serde_json::to_value(&param).unwrap();
+        assert_eq!(
+            value,
+            json!({"port": 3801, "hub_public_key": param.hub_public_key})
+        );
+        assert_eq!(serde_json::from_value::<CreateParam>(value).unwrap(), param);
+        for bad in [
+            "",
+            "AAAA",
+            "not base64!",
+            &URL_SAFE_NO_PAD.encode([0u8; 31]),
+        ] {
+            let param = CreateParam {
+                port: 3801,
+                hub_public_key: bad.into(),
+            };
+            assert_eq!(param.public_key(), None, "{bad}");
+        }
     }
 }

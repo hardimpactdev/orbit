@@ -199,6 +199,9 @@ pub struct RemoteControlToken {
     pub token: String,
     /// When the token expires, Unix seconds: 60 seconds after it was issued.
     pub expires_at: i64,
+    /// Where the viewer connects: the private route on the Instance's node, `http://<node private address>:<Remote
+    /// Control port>`.
+    pub url: String,
 }
 
 impl std::fmt::Debug for RemoteControlToken {
@@ -206,6 +209,7 @@ impl std::fmt::Debug for RemoteControlToken {
         f.debug_struct("RemoteControlToken")
             .field("token", &"<redacted>")
             .field("expires_at", &self.expires_at)
+            .field("url", &self.url)
             .finish()
     }
 }

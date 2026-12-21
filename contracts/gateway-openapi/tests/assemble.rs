@@ -349,7 +349,7 @@ fn derived_schemas_agree_with_the_wire_types() {
     );
     agrees::<RemoteControlToken>(
         "RemoteControlToken",
-        &json!({ "token": "eyJ2IjoxfQ.c2ln", "expires_at": 1766000060 }),
+        &json!({ "token": "eyJ2IjoxfQ.c2ln", "expires_at": 1766000060, "url": "http://10.44.0.20:3801" }),
     );
     let derived = components();
     let names: Vec<&String> = derived.keys().collect();
