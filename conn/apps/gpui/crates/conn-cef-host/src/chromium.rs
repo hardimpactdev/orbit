@@ -50,10 +50,13 @@
 //!   from the renderer, which reads the page's current one from the arm's sidecar
 //!   (`conn_web::host_page::write_inert_csp`).
 //! - **Edit commands** run in the page's focused frame (`BrowserView::execute_edit_command`).
-//! - **Favicons.** The view reports an icon only if the main frame did not navigate between its
-//!   declaration and its arrival; the backend names the bound document it belongs to (waiting
-//!   for the registry to name a fresh commit), and the registry drops it unless that document is
-//!   still committed and unlocked.
+//! - **Favicons.** The view labels each icon with the generation and URL of the committed
+//!   main-frame document that declared it, and reports it only if no other document committed
+//!   before it arrived. The backend pairs commits with the renderer's bindings in order and names
+//!   the bound document an icon belongs to only when that pairing is certain (`favicon`): it fails
+//!   closed on overlapping commits, a mismatched or failed binding, and from a credential lock on,
+//!   replaying nothing when the lock ends. The registry drops it unless that document is still
+//!   committed and unlocked.
 //! - **History.** The host runs Chromium without its back/forward cache, so going back or
 //!   forward commits a new document with a new [`DocumentId`] instead of restoring one whose
 //!   secrets were wiped and whose bindings the registry has retired.
@@ -104,12 +107,15 @@ use conn_web_proto::{
     MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PickerId, PointerPhase, PopupPolicy,
     ProfileSelector, RuleNetworkPolicy, ScriptWorld, Verdict,
 };
+use favicon::DocumentFavicons;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
+
+mod favicon;
 
 /// How long [`CefBackend::start`] waits for Chromium to come up.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -343,8 +349,10 @@ enum Arrival {
     NewTab(PageId, String),
     /// A page event reported as it is.
     Event(BackendEvent),
-    /// The view fetched the icon a document at `.1` declared.
-    Favicon(PageId, String, Vec<u8>),
+    /// A new main-frame document committed: its generation `.1` and URL `.2`.
+    Commit(PageId, u64, String),
+    /// The view fetched the icon the document committed as generation `.1` at `.2` declared.
+    Favicon(PageId, u64, String, Vec<u8>),
     /// `Page.getLayoutMetrics` for the Inspect run `.1` of page `.0`.
     InspectMetrics(PageId, u64, Result<Value, String>),
     /// `DOM.getNodeForLocation` for the Inspect run `.1` of page `.0`.
@@ -391,8 +399,8 @@ struct CefPage {
     cursor: CursorKind,
     /// The page's CDP event gate.
     gate: Arc<CdpGate>,
-    /// An icon of the newest binding (by nonce), waiting for the registry to name its commit.
-    favicon: Option<(String, String, conn_web_proto::FaviconPng)>,
+    /// Which bound document an icon belongs to.
+    favicons: DocumentFavicons,
 }
 
 /// The Chromium backend. Not `Send`: it lives on the main thread with CEF.
@@ -887,7 +895,14 @@ impl CefBackend {
                     .push(BackendEvent::NewTabRequested { page, url });
             }
             Arrival::Event(event) => self.events.push(event),
-            Arrival::Favicon(page, url, png) => self.favicon(page, url, png),
+            Arrival::Commit(page, generation, url) => {
+                if let Some(p) = self.pages.get_mut(&page) {
+                    p.favicons.commit(generation, &url);
+                }
+            }
+            Arrival::Favicon(page, generation, url, png) => {
+                self.favicon(page, generation, url, png);
+            }
             Arrival::InspectMetrics(page, generation, metrics) => {
                 self.inspect_metrics(page, generation, metrics);
             }
@@ -897,32 +912,23 @@ impl CefBackend {
         }
     }
 
-    /// Names the document an icon belongs to: the newest live binding, which the view's own
-    /// navigation check makes the one that declared it. One the registry has not named yet waits
-    /// in the page until [`PageBackend::bind_document`] names it.
-    fn favicon(&mut self, page: PageId, url: String, png: Vec<u8>) {
+    /// Names the document an icon belongs to, once its commit and binding are certainly paired.
+    /// One the registry has not named yet waits in the page until [`PageBackend::bind_document`]
+    /// names it.
+    fn favicon(&mut self, page: PageId, generation: u64, url: String, png: Vec<u8>) {
         let Some(png) = conn_web_proto::FaviconPng::new(png) else {
             return;
         };
         let Some(p) = self.pages.get_mut(&page) else {
             return;
         };
-        let Some(latest) = p.latest.as_ref().filter(|binding| !binding.released) else {
-            return;
-        };
-        let named = p
-            .documents
-            .iter()
-            .find(|(_, binding)| binding.nonce == latest.nonce)
-            .map(|(document, _)| *document);
-        match named {
-            Some(document) => self.events.push(BackendEvent::Favicon {
+        if let Some(icon) = p.favicons.favicon(generation, url, png) {
+            self.events.push(BackendEvent::Favicon {
                 page,
-                document,
-                url,
-                png,
-            }),
-            None => p.favicon = Some((latest.nonce.clone(), url, png)),
+                document: icon.document,
+                url: icon.url,
+                png: icon.png,
+            });
         }
     }
 
@@ -1095,6 +1101,7 @@ impl CefBackend {
                     return;
                 };
                 self.next_commit += 1;
+                p.favicons.bound(&nonce, &url);
                 let binding = Binding {
                     nonce,
                     seal,
@@ -1103,8 +1110,6 @@ impl CefBackend {
                 };
                 p.commits.insert(self.next_commit, binding.clone());
                 p.latest = Some(binding);
-                // A waiting icon belonged to an earlier document.
-                p.favicon = None;
                 self.events.push(BackendEvent::DocumentCommitted {
                     page,
                     commit: self.next_commit,
@@ -1116,8 +1121,14 @@ impl CefBackend {
                     can_go_forward: p.view.can_go_forward(),
                 });
             }
+            HostSignal::Renderer(RendererMessage::BindFailed { url }) => {
+                if let Some(p) = self.pages.get_mut(&page) {
+                    p.favicons.bind_failed(&url);
+                }
+            }
             HostSignal::Renderer(RendererMessage::Released { nonce }) => {
                 if let Some(p) = self.pages.get_mut(&page) {
+                    p.favicons.released(&nonce);
                     for binding in p
                         .documents
                         .values_mut()
@@ -1164,6 +1175,7 @@ impl CefBackend {
             }
             HostSignal::RendererGone => {
                 if let Some(p) = self.pages.get_mut(&page) {
+                    p.favicons.renderer_gone();
                     for binding in p.documents.values_mut().chain(p.latest.iter_mut()) {
                         binding.released = true;
                     }
@@ -1379,9 +1391,14 @@ impl CefBackend {
         view.on_load_error(move |error, main_frame| {
             push(BackendEvent::Load(error.to_wire(page, main_frame)));
         });
+        // Both on the arrival queue, in order with the renderer's bindings.
         let arrivals = Arc::clone(&self.arrivals);
-        view.on_favicon(move |url, png| {
-            lock(&arrivals).push(Arrival::Favicon(page, url.to_owned(), png));
+        view.on_document_commit(move |generation, url| {
+            lock(&arrivals).push(Arrival::Commit(page, generation, url.to_owned()));
+        });
+        let arrivals = Arc::clone(&self.arrivals);
+        view.on_document_favicon(move |generation, url, png| {
+            lock(&arrivals).push(Arrival::Favicon(page, generation, url.to_owned(), png));
         });
     }
 }
@@ -1504,7 +1521,7 @@ impl PageBackend for CefBackend {
                 visible: true,
                 cursor: CursorKind::Default,
                 gate,
-                favicon: None,
+                favicons: DocumentFavicons::default(),
             },
         );
         Ok(())
@@ -1828,7 +1845,7 @@ impl PageBackend for CefBackend {
                 visible: true,
                 cursor: CursorKind::Default,
                 gate: Arc::new(CdpGate::default()),
-                favicon: None,
+                favicons: DocumentFavicons::default(),
             },
         );
         Ok(())
@@ -2063,17 +2080,14 @@ impl PageBackend for CefBackend {
         {
             // Earlier documents can never run a script again.
             p.documents.clear();
-            let waiting = p
-                .favicon
-                .take_if(|(nonce, _, _)| *nonce == binding.nonce)
-                .map(|(_, url, png)| (url, png));
+            let waiting = p.favicons.named(&binding.nonce, document);
             p.documents.insert(document, binding);
-            if let Some((url, png)) = waiting {
+            if let Some(icon) = waiting {
                 self.events.push(BackendEvent::Favicon {
                     page,
                     document,
-                    url,
-                    png,
+                    url: icon.url,
+                    png: icon.png,
                 });
             }
         }
@@ -2123,7 +2137,7 @@ impl PageBackend for CefBackend {
     }
 
     fn begin_credential_lock(&mut self, page: PageId, _document: DocumentId, ticket: Ticket) {
-        let Some(p) = self.pages.get(&page) else {
+        let Some(p) = self.pages.get_mut(&page) else {
             self.events.push(BackendEvent::CredentialLockReady {
                 page,
                 ticket,
@@ -2132,6 +2146,8 @@ impl PageBackend for CefBackend {
             return;
         };
         p.gate.set(true);
+        // No icon from now on, and none waiting is ever reported.
+        p.favicons.lock();
         let cdp = p.view.cdp();
         // Nothing queued for the page may run after this: the registry already refused it.
         let dropped: Vec<Ticket> = self
@@ -2184,8 +2200,10 @@ impl PageBackend for CefBackend {
     }
 
     fn end_credential_lock(&mut self, page: PageId) {
-        if let Some(p) = self.pages.get(&page) {
+        if let Some(p) = self.pages.get_mut(&page) {
             p.gate.set(false);
+            // Icons from before or during the lock stay dropped; fresh ones are reported again.
+            p.favicons.unlock();
         }
     }
 

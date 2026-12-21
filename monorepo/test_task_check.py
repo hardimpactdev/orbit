@@ -96,6 +96,31 @@ class LiveNatsPlanTests(unittest.TestCase):
         self.assertEqual(live.needs, "nats-server (ORBIT_TEST_NATS_SERVER)")
 
 
+def conn_server_steps(packages):
+    orbit = check.ci_plan.Plan([], [], [], False, False)
+    sel = check.surfaces.Selection(server=True, server_packages=packages)
+    with patch.object(check, "selection", return_value=(orbit, sel)):
+        steps, _ = check.plan([])
+    return [s for s in steps if s.group == "conn-server"]
+
+
+class ConnServerPlanTests(unittest.TestCase):
+    def test_only_rust_uses_the_planners_server_packages(self):
+        for packages, expected in [
+            ({"conn-mcp"}, "conn-mcp"),
+            ({"conn-server", "conn-mcp"}, "conn-mcp conn-server"),
+            (set(), "--workspace"),
+            ({"", "conn-mcp"}, "--workspace"),
+        ]:
+            with self.subTest(packages=packages):
+                rust, flows = conn_server_steps(packages)
+                self.assertEqual(rust.argv, ["tools/check.sh", "--group", "rust"])
+                self.assertEqual(rust.env["CONN_SERVER_PACKAGES"], expected)
+                self.assertEqual(rust.env["CARGO_INCREMENTAL"], "0")
+                self.assertEqual(flows.argv, ["tools/check.sh", "--group", "flows"])
+                self.assertNotIn("CONN_SERVER_PACKAGES", flows.env)
+
+
 class ConnTimingTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -106,6 +131,7 @@ class ConnTimingTests(unittest.TestCase):
         script.write_text("""#!/bin/sh
 set -eu
 echo "$CONN_CHECK_TIMINGS_FILE" > path
+echo "${CONN_SERVER_PACKAGES:-}" > packages
 if [ -f fixture ]; then cp fixture "$CONN_CHECK_TIMINGS_FILE"; fi
 exit "$STATUS"
 """)
@@ -126,11 +152,14 @@ exit "$STATUS"
         line, = path.read_text().splitlines()
         self.assertEqual(json.loads(line), {"label": label, "result": "passed", "seconds": 7})
 
-    def run_report(self, data, status=0, extra=()):
+    def run_report(self, data, status=0, extra=(), *, step=None):
         if data is not None:
             (self.root / "fixture").write_text(data)
-        step = check.Step("conn-server", "tools/check.sh --group rust", str(self.root),
-                          ["tools/check.sh", "--group", "rust"], {"STATUS": str(status)})
+        if step is None:
+            step = check.Step("conn-server", "tools/check.sh --group rust", str(self.root),
+                              ["tools/check.sh", "--group", "rust"])
+        step.cwd = str(self.root)
+        step.env["STATUS"] = str(status)
         report = self.root / "report.json"
         with contextlib.redirect_stdout(io.StringIO()):
             code = check.run_steps([step, *extra], str(report), strict=True, task_check=True)
@@ -138,6 +167,12 @@ exit "$STATUS"
         self.assertEqual(code, document["exit_code"])
         self.assertFalse(Path((self.root / "path").read_text().strip()).exists())
         return document
+
+    def test_scoped_rust_step_keeps_packages_when_collecting_timings(self):
+        rust, _ = conn_server_steps({"conn-mcp"})
+        document = self.run_report(self.line("cargo test", seconds=7) + self.line("canary"), step=rust)
+        self.assertEqual((self.root / "packages").read_text().strip(), "conn-mcp")
+        self.assertEqual([(s["step"], s["seconds"]) for s in document["steps"]], [("cargo test", 7), ("canary", 0)])
 
     def test_report_expands_checks_in_order_and_keeps_skips(self):
         document = self.run_report(self.line("cargo test", seconds=21) + self.line("cargo deny", "skipped")

@@ -418,30 +418,49 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("conn-html-timeout-{}", conn_support::uuid_v4()));
         tokio::fs::create_dir(&root).await.unwrap();
-        let pid_file = root.join("pid");
-        let script = format!(
-            "#!/usr/bin/python3 -B\nimport os,json,signal\nopen({},'w').write(str(os.getpid()))\nr=os.fdopen(3,'rb',buffering=0);w=os.fdopen(4,'wb',buffering=0)\nwhile True:\n data=bytearray()\n while True:\n  c=r.read(1)\n  if not c: signal.pause()\n  if c==b'\\0': break\n  data.extend(c)\n q=json.loads(data)\n if q['method']=='Browser.getVersion': w.write(json.dumps({{'id':q['id'],'result':{{}}}}).encode()+b'\\0')\n",
-            serde_json::to_string(&pid_file).unwrap()
-        );
+        let ready = tokio::net::UnixListener::bind(root.join("ready")).unwrap();
+        let script = r#"#!/usr/bin/python3 -B
+import json, os, signal, socket
+r = os.fdopen(3, 'rb', buffering=0)
+w = os.fdopen(4, 'wb', buffering=0)
+while True:
+    data = bytearray()
+    while (c := r.read(1)) != b'\0':
+        if not c:
+            signal.pause()
+        data.extend(c)
+    q = json.loads(data)
+    if q['method'] == 'Browser.getVersion':
+        w.write(json.dumps({'id': q['id'], 'result': {}}).encode() + b'\0')
+    if q['method'] == 'Target.createBrowserContext':
+        with socket.socket(socket.AF_UNIX) as ready:
+            ready.connect(os.path.join(os.path.dirname(__file__), 'ready'))
+        signal.pause()
+"#;
         let executable = root.join("chrome");
         tokio::fs::write(&executable, script).await.unwrap();
         tokio::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
             .await
             .unwrap();
         let preview = HtmlPreview::new(root.clone());
-        let error = preview
-            .capture_with_timeout(
-                executable,
-                "<p>Fixture</p>".into(),
-                None,
-                "dark",
-                false,
-                Duration::from_secs(1),
-            )
-            .await
-            .unwrap_err();
+        let capture = preview.capture_with_timeout(
+            executable,
+            "<p>Fixture</p>".into(),
+            None,
+            "dark",
+            false,
+            Duration::from_secs(1),
+        );
+        tokio::pin!(capture);
+        // Keep real time until Chrome has answered the handshake and received the render request.
+        let (chrome, _) = tokio::select! {
+            result = &mut capture => panic!("capture ended before rendering: {result:?}"),
+            accepted = ready.accept() => accepted.unwrap(),
+        };
+        let pid = chrome.peer_cred().unwrap().pid().unwrap();
+        tokio::time::pause();
+        let error = capture.await.unwrap_err();
         assert!(error.0.contains("did not finish loading"));
-        let pid = tokio::fs::read_to_string(pid_file).await.unwrap();
         assert!(!tokio::fs::try_exists(format!("/proc/{pid}")).await.unwrap());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }

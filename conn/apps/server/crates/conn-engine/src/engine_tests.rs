@@ -2953,19 +2953,9 @@ async fn a_provider_that_exits_during_a_turn_fails_the_run() {
     dispatch(&engine, message("t1", "c2", "hang")).await;
     until_provider_turn(&mut thread).await;
     exit.notify_waiters();
-    let mut status = String::new();
-    for _ in 0..200 {
-        tokio::task::yield_now().await;
-        let p = projection(&engine, "t1").await;
-        status = p["runs"][0]["status"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        if status != "running" {
-            break;
-        }
-    }
-    assert_eq!(status, "failed");
+    assert_eq!(until_run_status(&mut thread, "run:t1:1").await, "failed");
+    let p = projection(&engine, "t1").await;
+    assert_eq!(p["runs"][0]["status"], "failed");
 }
 
 /// t1's provider thread (the session's), once a turn has started there.
