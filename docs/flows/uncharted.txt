@@ -22,7 +22,6 @@ instance/node-service-detach.cases.yaml
 instance/seed-archive.cases.yaml
 node/credentials.cases.yaml
 node/pool-expand.cases.yaml
-node/self-enroll.cases.yaml
 node/whoami.cases.yaml
 operation/cancel.cases.yaml
 task/model-price.cases.yaml

@@ -1,0 +1,48 @@
+sequenceDiagram
+  %% command: node:self-enroll
+  %% kind: node.self-enroll
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant C as HTTP caller<br/>the WireGuard peer
+  participant GW as Gateway<br/>orbit-gateway
+  C->>GW: node:self-enroll<br/>POST /api/v1/nodes/whoami/enroll
+  %%> Request:
+  %%> - `POST /api/v1/nodes/whoami/enroll` from the node's WireGuard address, with an optional JSON body `{"reenroll": true}`
+  %%> - HTTP only (the answer carries a one-time NATS nkey seed); not an MCP tool
+  %%> What it does:
+  %%> - issues the calling Linux or macOS peer a NATS identity and marks it as running Technician (`orbit-agent`) in place, without deleting the node, without SSH, and without touching WireGuard, roles, access grants, Conn environments, held sessions, or metrics exporters
+  Note over GW: Identify the peer and claim the node<br/>WireGuard source · node lock
+  %%> Requirements:
+  %%> - requires a registered WireGuard peer (`403` `peer.identity_unknown`, `peer.origin_forbidden`); a grant is not required (`Scope::Peer`)
+  %%> - optional body is a JSON object of `reenroll` only (`true` or `false`); unknown fields or a non-boolean `reenroll` return `422` (`validation.failed`); an empty or omitted body is `reenroll: false`
+  %%> - claims the per-node Operation lock (`409` `operation.target_busy` while another node Operation holds the name)
+  alt refused
+    %% path: refused
+    GW--xC: Error reply<br/>403 · 409 · 422
+    %%> Errors:
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required` when `reenroll: true` lacks Gateway authority)
+    %%> - `409` (`operation.target_busy`, or `node.already_enrolled` when the agent has already connected and the body is not `reenroll: true`)
+    %%> - `422` (`validation.failed`) for a malformed body, or when the node's `platform` is not `linux` or `macos` (for example `ipados`)
+    %%> - no Operation starts; WireGuard, grants, Conn environments, held sessions, roles, and exporters are unchanged
+  else Linux or macOS peer admitted
+    %% path: admitted
+    Note over GW: Issue a NATS nkey and enable Technician<br/>SQLite · agent = true · orbit-agent Tool
+    %%> What it does:
+    %%> - a node whose `nats_key` is empty, or whose agent has never checked in (`seal_key` and `version` both empty), enrolls freely: a lost seed during setup is issued again
+    %%> - a node whose agent has already connected needs `reenroll: true` from a caller with Gateway authority; the previous nkey then stops working
+    %%> - stores only the public half (`nats_key`), clears `seal_key` so the next presence put binds the running agent's seal, sets `agent = 1`, and inserts the core `orbit-agent` Tool if missing
+    %%> - keeps the node's name, `host`, `wireguard_ip`, WireGuard public key, `lan_ip`, roles, `node_access` grants, `conn_node_environments` (including `is_primary_agent`), held sessions, and `metrics_exporters`
+    %%> - starts no Operation, does not SSH, does not run `node.setup`, and does not change WireGuard or VPN peers
+    opt previous nkey was rotated
+      %% path: rotated
+      Note over GW: Drop the old NATS sessions<br/>auth callout · presence
+      %%> What it does:
+      %%> - forgets in-memory presence and node state, disconnects NATS clients admitted with the old key, and purges the node's state key so only the agent holding the new seed reconnects
+    end
+    GW-->>C: 200 OK<br/>node identity · credentials.nats_seed
+    %%> What you get:
+    %%> - `data.node`, `data.ip`, `data.platform`, `data.agent` (`true`), `data.nats_url` (the effective broker agent URL), `data.subject_prefix`, and `credentials.nats_seed` (shown this once; starts with `SU`)
+    %%> Next:
+    %%> - install the seed as the file `ORBIT_NATS_CREDENTIALS` names (root, mode `0600`), write `agent.env`, and start `orbit-agent`; the first presence put marks the node online so `conn.host_session_issue` can mint held sessions
+  end
