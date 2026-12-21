@@ -499,9 +499,8 @@ async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(ap
     }
 }
 
-#[laravel::test(app = mac_app)]
-async fn tasks_runner_web_lab_releases_a_blocked_start_after_a_policy_change(app: Application) {
-    let (s, project) = ready(&app).await;
+async fn blocked_mac_start(app: &Application) -> (TestState, Value) {
+    let (s, project) = ready(app).await;
     branch_from_main().await;
     node(&s, MAC, "macos", true).await;
     let mac = runner(MAC, "base");
@@ -520,7 +519,7 @@ async fn tasks_runner_web_lab_releases_a_blocked_start_after_a_policy_change(app
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = &body["data"]["id"];
     crate::extensions::settle_background().await;
-    task_settled(&app, id).await;
+    task_settled(app, id).await;
     assert_eq!(show(&s, id).await["start_waiting"]["code"], "tasks.blocked");
     assert!(reserved(id).await.is_some());
     assert_eq!(
@@ -528,18 +527,46 @@ async fn tasks_runner_web_lab_releases_a_blocked_start_after_a_policy_change(app
         0
     );
 
-    let (status, body) = placement(&s, json!({"task_execution":"web_lab"})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = update(&s, id, json!({"blocked_by": []})).await;
+    (s, id.clone())
+}
+
+async fn assert_blocked_start_refused(app: &Application, s: &TestState, id: &Value) {
+    let (status, body) = update(s, id, json!({"blocked_by": []})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     crate::extensions::settle_background().await;
-    task_settled(&app, id).await;
-    assert_eq!(show(&s, id).await["attention"]["reason"], "start_failed");
-    assert!(creates(&s).is_empty());
+    task_settled(app, id).await;
+    let shown = show(s, id).await;
+    assert!(shown["start_waiting"].is_null(), "{shown}");
+    assert_eq!(shown["attention"]["reason"], "start_failed");
+    assert!(creates(s).is_empty());
     assert_eq!(reserved(id).await, None);
-    let (status, body) = update(&s, id, json!({"runner": null})).await;
+    let (status, body) = update(s, id, json!({"runner": null})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["data"]["runner"], Value::Null);
+    // The response can still show the inherited Project runner after the override is cleared.
+    assert_eq!(
+        count("SELECT COUNT(*) FROM tasks WHERE runner_node IS NOT NULL").await,
+        0
+    );
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_web_lab_releases_a_blocked_start_after_a_policy_change(app: Application) {
+    let (s, id) = blocked_mac_start(&app).await;
+    let (status, body) = placement(&s, json!({"task_execution":"web_lab"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_blocked_start_refused(&app, &s, &id).await;
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_releases_a_blocked_start_when_the_required_node_disappears(app: Application) {
+    let (s, id) = blocked_mac_start(&app).await;
+    db::sql("DELETE FROM nodes WHERE name = ?1")
+        .unwrap()
+        .bind(MAC)
+        .statement()
+        .await
+        .unwrap();
+    assert_blocked_start_refused(&app, &s, &id).await;
 }
 
 #[laravel::test(app = mac_app)]

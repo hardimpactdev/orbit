@@ -396,7 +396,9 @@ pub(crate) async fn admit_start(
         };
         match runner::admit(host, &runner, task.project_id).await {
             Err(refusal) if may_wait && refusal.code == runner::NODE_UNAVAILABLE => {}
-            admitted => admitted?,
+            admitted => {
+                admitted?;
+            }
         }
     }
     Ok(())
@@ -1013,7 +1015,7 @@ async fn start_retry(
     Ok(match target {
         Target::Mac(runner) => {
             let transient = match runner::admit(host, &runner, task.project_id).await {
-                Ok(()) => error.code == runner::NODE_UNAVAILABLE || error.status >= 500,
+                Ok(_) => error.code == runner::NODE_UNAVAILABLE || error.status >= 500,
                 Err(refusal) => refusal.code == runner::NODE_UNAVAILABLE,
             };
             transient.then_some(StartRetry {
@@ -1300,13 +1302,20 @@ async fn provision(
         )
         .await;
     }
-    let name = binding.name;
-    // A macOS runner holds one of its host's VM slots from here until its VM is gone, or waits in the host's queue.
-    if let Some(runner) = &runner
-        && let Some(waiting) = admit_slot(&**host, id, &attempt, &runner.node, &start).await?
-    {
-        return Ok(Provisioned::Waiting(waiting));
+    if let Some(runner) = &runner {
+        match admit_slot(&**host, &task, &binding, &attempt, runner, &start).await? {
+            SlotAdmission::Admitted => {}
+            SlotAdmission::Waiting(waiting) => return Ok(Provisioned::Waiting(waiting)),
+            SlotAdmission::Released(refusal) => {
+                *owner = Owner::Released;
+                if let Some(node) = &binding.host {
+                    queue::wake(host, node).await;
+                }
+                return Err(refusal);
+            }
+        }
     }
+    let name = binding.name;
     // Preserve strict FIFO order when other Linux task starts are already queued: a requested or
     // resumed start (such as one a task entering `todo` queued) enqueues behind existing waiters
     // and wakes the single drain worker immediately. The drain pass tries older
@@ -2069,23 +2078,46 @@ pub(crate) async fn preview(
     }))
 }
 
-/// Takes a slot of the macOS host for the start, or queues it in FIFO order and answers its wait.
+enum SlotAdmission {
+    Admitted,
+    Waiting(WaitingView),
+    /// Return the refusal after committing the release of the unused reservation.
+    Released(Refusal),
+}
+
+/// Recheck the runner in the slot transaction. A dependency or queue wait may have
+/// outlived the node, and only a valid host can admit a VM or queue it for capacity.
 async fn admit_slot(
     host: &dyn Host,
-    id: i64,
+    task: &Row,
+    binding: &store::TaskInstance,
     attempt: &store::Attempt,
-    node: &str,
+    runner: &runner::Runner,
     start: &Start,
-) -> HostResult<Option<WaitingView>> {
+) -> HostResult<SlotAdmission> {
+    let id = task.id;
+    let node = &runner.node;
     let stored = start.stored_text();
     fenced(id, attempt, async {
-        let cap = host
-            .node(node)
-            .await?
-            .map_or(0, |facts| facts.max_concurrent_vms);
+        let cap = match runner::admit(host, runner, task.project_id).await {
+            Ok(cap) => cap,
+            Err(refusal) if refusal.status < 500 || refusal.code == runner::NODE_UNAVAILABLE => {
+                if host
+                    .instance_named(task.project_id, &binding.name)
+                    .await?
+                    .is_some()
+                {
+                    return Err(refusal);
+                }
+                store::release_reservation(id).await?;
+                tasks::publish(tasks::UPDATED, id).await?;
+                return Ok(SlotAdmission::Released(refusal));
+            }
+            Err(error) => return Err(error),
+        };
         let now = Utc::now();
         match store::admit(id, node, cap, now).await? {
-            Admission::Slot => Ok(None),
+            Admission::Slot => Ok(SlotAdmission::Admitted),
             Admission::Queued { position } => {
                 let message = vm_limit_message(node, cap, position);
                 store::wait(
@@ -2097,7 +2129,7 @@ async fn admit_slot(
                 )
                 .await?;
                 tasks::publish(tasks::UPDATED, id).await?;
-                Ok(Some(WaitingView {
+                Ok(SlotAdmission::Waiting(WaitingView {
                     code: INSTANCE_VM_LIMIT_REACHED,
                     message,
                 }))

@@ -141,8 +141,8 @@ pub(crate) const NODE_UNAVAILABLE: &str = "node.unavailable";
 
 /// What a start checks before it admits the task: the node exists and runs macOS (`422 validation.failed`), the
 /// Project names the `default_branch` the VM's checkout branches from (`422 validation.failed`), and, last, the node is
-/// online (`503 node.unavailable`).
-pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> HostResult<()> {
+/// online (`503 node.unavailable`). Returns the validated node's VM limit for slot admission.
+pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> HostResult<u8> {
     let node = host.node(&runner.node).await?.ok_or_else(|| {
         refusal(format!("runner.node: node {} does not exist", runner.node))
             .with_details(json!({"node": runner.node}))
@@ -168,7 +168,7 @@ pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> Hos
         )
         .with_details(json!({"node": node.name})));
     }
-    Ok(())
+    Ok(node.max_concurrent_vms)
 }
 
 #[derive(Debug)]
