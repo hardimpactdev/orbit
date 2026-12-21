@@ -10,23 +10,32 @@ mod routes;
 mod sysnet;
 mod utun;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use orbit_proto::lan_route::{EndpointRoute, WireGuardLanPeers};
+use orbit_proto::state::WireGuardObservation;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub use config::{parse_interface_address, validate_config};
 
+use super::lan_peers::{
+    self, LanPhase, MacLanPlan, PlanInput, ProbeOutcome, build_wireguard_observation,
+    plan_lan_peers, validate_order,
+};
 use config::{Endpoint, WgConfig, parse_config};
-use engine::{Engine, pick_address};
+use engine::{Engine, EngineCommand, EngineSnapshot, pick_address};
 use sysnet::{HostSysNet, SysNet, Teardown};
 use utun::{TunDevice, Utun, valid_utun_name};
 
@@ -68,6 +77,11 @@ impl OpenedTun {
 
 type TunOpener = dyn Fn() -> io::Result<OpenedTun> + Send + Sync;
 type Resolver = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
+type RouteLookup = dyn Fn(IpAddr, Option<u32>) -> io::Result<Option<EndpointRoute>> + Send + Sync;
+type IfIndexLookup = dyn Fn(&str) -> Option<u32> + Send + Sync;
+
+/// Bounded wait for one synchronous control call into the running WireGuard engine thread.
+const ENGINE_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Resolves an endpoint name with the system resolver. It blocks for as long as DNS does.
 fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -78,12 +92,15 @@ fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 /// engine, which resolves it again, so a stalled resolver delays a connect by at most this long.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What a tunnel touches on the host: the system commands, the tunnel device and the name resolver.
+/// What a tunnel touches on the host: the system commands, the tunnel device, the name resolver,
+/// and the `PF_ROUTE` endpoint route lookup.
 #[derive(Clone)]
 struct Backend {
     sys: Arc<dyn SysNet>,
     open_tun: Arc<TunOpener>,
     resolve: Arc<Resolver>,
+    route_lookup: Arc<RouteLookup>,
+    if_index: Arc<IfIndexLookup>,
 }
 
 impl Backend {
@@ -92,6 +109,76 @@ impl Backend {
             sys: Arc::new(HostSysNet),
             open_tun: Arc::new(|| Utun::open().map(OpenedTun::Utun)),
             resolve: Arc::new(system_resolve),
+            route_lookup: Arc::new(lan_peers::lookup_endpoint_route),
+            if_index: Arc::new(lan_peers::ifname_to_index),
+        }
+    }
+}
+
+/// Shareable handle to a running tunnel's control channel and dynamically installed LAN `/32`
+/// routes, so LAN peer operations never hold the tunnel slot mutex across `SysNet` or engine I/O.
+struct TunnelHandle {
+    ifname: String,
+    cmd_tx: tokio_mpsc::UnboundedSender<EngineCommand>,
+    sys: Arc<dyn SysNet>,
+    installed_lan_routes: Mutex<BTreeSet<Ipv4Addr>>,
+}
+
+impl std::fmt::Debug for TunnelHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelHandle")
+            .field("ifname", &self.ifname)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TunnelHandle {
+    fn snapshot(&self) -> Option<EngineSnapshot> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCommand::Snapshot { reply: tx })
+            .ok()?;
+        rx.recv_timeout(ENGINE_CMD_TIMEOUT).ok()
+    }
+
+    fn rebind_port(&self, port: Option<u16>) -> Result<u16, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCommand::RebindPort { port, reply: tx })
+            .map_err(|_| "WireGuard engine stopped".to_owned())?;
+        rx.recv_timeout(ENGINE_CMD_TIMEOUT)
+            .map_err(|_| "timed out rebinding WireGuard UDP port".to_owned())?
+    }
+
+    fn apply_lan_peers(
+        &self,
+        desired: Vec<lan_peers::DesiredDynamicPeer>,
+        reset_keys: BTreeSet<[u8; 32]>,
+    ) -> Result<bool, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCommand::ApplyLanPeers {
+                desired,
+                reset_keys,
+                reply: tx,
+            })
+            .map_err(|_| "WireGuard engine stopped".to_owned())?;
+        rx.recv_timeout(ENGINE_CMD_TIMEOUT)
+            .map_err(|_| "timed out applying WireGuard LAN peers".to_owned())
+    }
+
+    fn clear_installed_lan_routes(&self) {
+        let routes: Vec<Ipv4Addr> = {
+            let mut guard = self
+                .installed_lan_routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard).into_iter().collect()
+        };
+        for ip in routes {
+            if let Err(err) = sysnet::remove_host_route(self.sys.as_ref(), ip, &self.ifname) {
+                tracing::warn!(%err, %ip, ifname = %self.ifname, "WireGuard LAN route teardown failed");
+            }
         }
     }
 }
@@ -101,7 +188,7 @@ impl Backend {
 #[derive(Debug)]
 struct ActiveTunnel {
     id: String,
-    ifname: String,
+    handle: Arc<TunnelHandle>,
     cancel: CancellationToken,
     thread: Option<JoinHandle<()>>,
     teardown: Arc<Teardown>,
@@ -109,6 +196,7 @@ struct ActiveTunnel {
 
 impl ActiveTunnel {
     fn stop(&mut self) {
+        self.handle.clear_installed_lan_routes();
         self.teardown.run_once();
         self.cancel.cancel();
         if let Some(thread) = self.thread.take()
@@ -128,10 +216,24 @@ impl Drop for ActiveTunnel {
 /// The running tunnel of a store, and the generation of the latest request for it. Every connect, disconnect and
 /// shutdown starts a new generation, so work begun for an older one (a startup restore still resolving its
 /// endpoint) cannot bring a tunnel up over a later decision.
-#[derive(Default)]
 struct Store {
     tunnel: Mutex<Option<ActiveTunnel>>,
     generation: AtomicU64,
+    /// Serializes LAN peer order apply, probe, and settle passes. Always acquired before `tunnel`.
+    lan_op_lock: Mutex<()>,
+    /// Notified whenever a tunnel finishes connecting so the LAN peer controller can probe it.
+    tunnel_up: Arc<Notify>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            tunnel: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            lan_op_lock: Mutex::new(()),
+            tunnel_up: Arc::new(Notify::new()),
+        }
+    }
 }
 
 type Slot = Arc<Store>;
@@ -224,6 +326,14 @@ impl WireGuardManager {
         self.dir.join("active")
     }
 
+    fn lan_peers_file(&self) -> PathBuf {
+        self.dir.join("lan-peers.json")
+    }
+
+    fn lan_routes_file(&self) -> PathBuf {
+        self.dir.join("lan-routes.json")
+    }
+
     fn conf_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.conf"))
     }
@@ -237,6 +347,304 @@ impl WireGuardManager {
             .tunnel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_lan_op(&self) -> MutexGuard<'_, ()> {
+        self.active
+            .lan_op_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn current_handle(&self) -> Option<Arc<TunnelHandle>> {
+        self.lock().as_ref().map(|t| Arc::clone(&t.handle))
+    }
+
+    /// Notifier signaled whenever a tunnel comes up so the LAN peer controller can probe persisted
+    /// Cluster LAN peers on the new tunnel.
+    pub fn tunnel_up_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.active.tunnel_up)
+    }
+
+    /// Reads the persisted `node.wireguard_lan_peers` policy, or default empty policy if absent.
+    pub fn load_lan_peers(&self) -> WireGuardLanPeers {
+        fs::read(self.lan_peers_file())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_lan_peers(&self, order: &WireGuardLanPeers) -> Result<(), String> {
+        let path = self.lan_peers_file();
+        if order.listen_port.is_none() && order.lan_peers.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(format!("remove {}: {err}", path.display())),
+            }
+        }
+        let bytes = serde_json::to_vec(order)
+            .map_err(|err| format!("encode WireGuard LAN peers: {err}"))?;
+        orbit_atomic_file::publish_file(&path, &bytes, 0o600)
+            .map_err(|err| format!("save {}: {err}", path.display()))
+    }
+
+    fn read_lan_routes(&self) -> BTreeMap<String, EndpointRoute> {
+        fs::read(self.lan_routes_file())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_lan_routes(&self, routes: &BTreeMap<String, EndpointRoute>) {
+        let path = self.lan_routes_file();
+        if routes.is_empty() {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        let saved = serde_json::to_vec(routes)
+            .map_err(io::Error::other)
+            .and_then(|bytes| orbit_atomic_file::publish_file(&path, &bytes, 0o600));
+        if let Err(err) = saved {
+            tracing::warn!(%err, "could not save recorded macOS WireGuard LAN endpoint routes");
+        }
+    }
+
+    /// Removes persisted LAN peer and recorded route state (used on `node.remove`).
+    pub fn clear_lan_peers_files(&self) {
+        let _ = fs::remove_file(self.lan_peers_file());
+        let _ = fs::remove_file(self.lan_routes_file());
+    }
+
+    /// Handles `node.wireguard_lan_peers`: validates and persists the order, rebinds `listen_port`
+    /// in place on the running tunnel (keeping the hub session intact), and immediately probes (or
+    /// clears when `lan_peers` is empty).
+    pub fn apply_lan_peers_order(&self, order: &WireGuardLanPeers) -> Result<Value, String> {
+        let desired = validate_order(order)?;
+        let _op = self.lock_lan_op();
+        self.save_lan_peers(order)?;
+        let Some(handle) = self.current_handle() else {
+            return Ok(json!({
+                "listen_port": order.listen_port,
+                "lan_peers": desired.len(),
+                "applied": false,
+            }));
+        };
+        let bound_port = handle
+            .rebind_port(order.listen_port)
+            .map_err(|err| format!("wireguard.lan_peers_apply_failed: {err}"))?;
+        let outcome = self.run_lan_phase_locked(&handle, &desired, LanPhase::Probe)?;
+        Ok(json!({
+            "listen_port": bound_port,
+            "lan_peers": desired.len(),
+            "applied": true,
+            "probing": outcome == ProbeOutcome::NeedsSettle,
+        }))
+    }
+
+    /// Phase 1 of event-driven LAN peer selection on the running tunnel.
+    pub fn probe_lan_peers(&self) -> Result<ProbeOutcome, String> {
+        let _op = self.lock_lan_op();
+        let Some(handle) = self.current_handle() else {
+            return Ok(ProbeOutcome::Idle);
+        };
+        let order = self.load_lan_peers();
+        let desired = match validate_order(&order) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(%err, "ignoring invalid persisted WireGuard LAN peers");
+                return Ok(ProbeOutcome::Idle);
+            }
+        };
+        self.run_lan_phase_locked(&handle, &desired, LanPhase::Probe)
+    }
+
+    /// Phase 2 of event-driven LAN peer selection (run once after the 10 s probe deadline).
+    pub fn settle_lan_peers(&self) -> Result<bool, String> {
+        let _op = self.lock_lan_op();
+        let Some(handle) = self.current_handle() else {
+            return Ok(false);
+        };
+        let order = self.load_lan_peers();
+        let desired = match validate_order(&order) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(%err, "ignoring invalid persisted WireGuard LAN peers during settle");
+                return Ok(false);
+            }
+        };
+        if desired.is_empty() {
+            return Ok(false);
+        }
+        let Some(snapshot) = handle.snapshot() else {
+            return Ok(false);
+        };
+        let current_routes = self.lookup_routes(&handle.ifname, &desired);
+        let installed = handle
+            .installed_lan_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let recorded = self.read_lan_routes();
+        let plan = plan_lan_peers(
+            &PlanInput {
+                desired: &desired,
+                static_keys: &snapshot.static_keys,
+                own_public_key: Some(snapshot.own_public_key),
+                live: &snapshot.live_lan_peers,
+                installed_lan_routes: &installed,
+                recorded_routes: &recorded,
+                current_routes: &current_routes,
+            },
+            LanPhase::Settle,
+        );
+        self.apply_lan_plan(&handle, plan, &recorded)
+    }
+
+    fn run_lan_phase_locked(
+        &self,
+        handle: &TunnelHandle,
+        desired: &[lan_peers::ValidatedLanPeer],
+        phase: LanPhase,
+    ) -> Result<ProbeOutcome, String> {
+        let Some(snapshot) = handle.snapshot() else {
+            return Ok(ProbeOutcome::Idle);
+        };
+        let installed = handle
+            .installed_lan_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let recorded = self.read_lan_routes();
+        if desired.is_empty()
+            && snapshot.live_lan_peers.is_empty()
+            && installed.is_empty()
+            && recorded.is_empty()
+        {
+            return Ok(ProbeOutcome::Idle);
+        }
+        let current_routes = self.lookup_routes(&handle.ifname, desired);
+        let plan = plan_lan_peers(
+            &PlanInput {
+                desired,
+                static_keys: &snapshot.static_keys,
+                own_public_key: Some(snapshot.own_public_key),
+                live: &snapshot.live_lan_peers,
+                installed_lan_routes: &installed,
+                recorded_routes: &recorded,
+                current_routes: &current_routes,
+            },
+            phase,
+        );
+        let outcome = plan.outcome;
+        let _ = self.apply_lan_plan(handle, plan, &recorded)?;
+        Ok(outcome)
+    }
+
+    fn lookup_routes(
+        &self,
+        ifname: &str,
+        desired: &[lan_peers::ValidatedLanPeer],
+    ) -> BTreeMap<[u8; 32], Option<EndpointRoute>> {
+        let ignore_ifindex = (self.backend.if_index)(ifname);
+        desired
+            .iter()
+            .map(|lan| {
+                let route = match (self.backend.route_lookup)(lan.endpoint.ip(), ignore_ifindex) {
+                    Ok(found) => found,
+                    Err(err) => {
+                        tracing::warn!(
+                            peer = %lan.name,
+                            endpoint = %lan.endpoint,
+                            %err,
+                            "could not look up macOS PF_ROUTE endpoint route"
+                        );
+                        None
+                    }
+                };
+                (lan.public_key, route)
+            })
+            .collect()
+    }
+
+    fn apply_lan_plan(
+        &self,
+        handle: &TunnelHandle,
+        mut plan: MacLanPlan,
+        recorded: &BTreeMap<String, EndpointRoute>,
+    ) -> Result<bool, String> {
+        let mut routes_changed = false;
+
+        // 1. Add newly promoted `/32` utun routes BEFORE promoting in boringtun.
+        let mut failed_route_ips = BTreeSet::new();
+        for ip in &plan.add_routes {
+            match sysnet::add_host_route(handle.sys.as_ref(), *ip, &handle.ifname) {
+                Ok(()) => {
+                    handle
+                        .installed_lan_routes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(*ip);
+                    routes_changed = true;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, %ip, ifname = %handle.ifname, "could not install LAN peer /32 route; keeping peer on hub");
+                    failed_route_ips.insert(*ip);
+                }
+            }
+        }
+        if !failed_route_ips.is_empty() {
+            for peer in &mut plan.peers {
+                if peer
+                    .allowed_ip
+                    .is_some_and(|ip| failed_route_ips.contains(&ip))
+                {
+                    peer.allowed_ip = None;
+                    let key_b64 = base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        peer.public_key,
+                    );
+                    plan.routes.remove(&key_b64);
+                }
+            }
+        }
+
+        // 2. Atomically apply dynamic peers & RouteTable in boringtun (hub peer untouched).
+        let engine_changed = handle
+            .apply_lan_peers(plan.peers, plan.reset_keys)
+            .map_err(|err| format!("wireguard.lan_peers_apply_failed: {err}"))?;
+
+        // 3. Remove demoted/obsolete `/32` utun routes AFTER boringtun has switched back to hub.
+        for ip in &plan.remove_routes {
+            if let Err(err) = sysnet::remove_host_route(handle.sys.as_ref(), *ip, &handle.ifname) {
+                tracing::warn!(%err, %ip, ifname = %handle.ifname, "could not remove LAN peer /32 route");
+            }
+            handle
+                .installed_lan_routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(ip);
+            routes_changed = true;
+        }
+
+        if plan.routes != *recorded {
+            self.save_lan_routes(&plan.routes);
+        }
+        Ok(engine_changed || routes_changed)
+    }
+
+    /// Observes the running tunnel's peers and LAN peer paths (`path: "lan" | "hub"`) for
+    /// `NodeState.wireguard`. Returns `None` when no managed tunnel is running.
+    pub fn observe(&self) -> Option<WireGuardObservation> {
+        let handle = self.current_handle()?;
+        let snapshot = handle.snapshot()?;
+        let configured = self.load_lan_peers();
+        Some(build_wireguard_observation(
+            &handle.ifname,
+            &snapshot.all_peers,
+            &configured.lan_peers,
+            Utc::now(),
+        ))
     }
 
     pub fn import(&self, id: &str, name: Option<&str>, config_text: &str) -> Result<(), String> {
@@ -300,7 +708,7 @@ impl WireGuardManager {
     /// The `utunN` interface of the running tunnel, if one runs. Waits while a connect sets a tunnel up, so the
     /// status path never calls it.
     pub fn interface(&self) -> Option<String> {
-        self.lock().as_ref().map(|t| t.ifname.clone())
+        self.lock().as_ref().map(|t| t.handle.ifname.clone())
     }
 
     /// The stored config of network `id`, parsed and checked again: the store gives no path outside itself, and a
@@ -359,9 +767,11 @@ impl WireGuardManager {
             drop(tunnel);
             return Err(format!("record active network: {e}"));
         }
-        tracing::info!(%id, interface = %tunnel.ifname, "WireGuard tunnel up");
-        let ifname = tunnel.ifname.clone();
+        tracing::info!(%id, interface = %tunnel.handle.ifname, "WireGuard tunnel up");
+        let ifname = tunnel.handle.ifname.clone();
         *slot = Some(tunnel);
+        drop(slot);
+        self.active.tunnel_up.notify_one();
         Ok(Some(ifname))
     }
 
@@ -417,7 +827,27 @@ impl WireGuardManager {
         // Only one Orbit tunnel runs, so any Orbit DNS key now is left from a crash.
         sysnet::remove_stale_dns(sys.as_ref());
 
-        let udp = bind_udp(cfg.interface.listen_port)?;
+        // If a Cluster LAN `listen_port` was saved, bind it at startup so LAN peers can address
+        // this Mac immediately; if busy, fall back to the `.conf`'s port so the hub tunnel still
+        // comes up cleanly.
+        let saved_lan = self.load_lan_peers();
+        let (udp, bound_fixed_port) = if let Some(port) = saved_lan.listen_port {
+            match bind_udp(Some(port)) {
+                Ok(sock) => (sock, Some(port)),
+                Err(err) => {
+                    tracing::warn!(%err, port, "could not bind saved Cluster LAN WireGuard listen port; falling back to profile port");
+                    (
+                        bind_udp(cfg.interface.listen_port)?,
+                        cfg.interface.listen_port,
+                    )
+                }
+            }
+        } else {
+            (
+                bind_udp(cfg.interface.listen_port)?,
+                cfg.interface.listen_port,
+            )
+        };
         let ipv6 = udp.local_addr().is_ok_and(|a| a.is_ipv6());
         let endpoints: Vec<Option<SocketAddr>> = cfg
             .peers
@@ -445,7 +875,15 @@ impl WireGuardManager {
             .collect();
         // On failure `opened` drops here, which destroys the interface.
         let undo = sysnet::apply(sys.as_ref(), sysnet::up_plan(cfg, &ifname, &bypass))?;
-        let teardown = Arc::new(Teardown::new(sys, undo));
+        let teardown = Arc::new(Teardown::new(Arc::clone(&sys), undo));
+
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let handle = Arc::new(TunnelHandle {
+            ifname: ifname.clone(),
+            cmd_tx,
+            sys,
+            installed_lan_routes: Mutex::new(BTreeSet::new()),
+        });
 
         let cancel = CancellationToken::new();
         let thread = std::thread::Builder::new()
@@ -462,6 +900,8 @@ impl WireGuardManager {
                         opened,
                         udp,
                         resolve,
+                        control: cmd_rx,
+                        bound_fixed_port,
                     };
                     run_engine(&id, &cfg, engine, cancel, &teardown);
                 }
@@ -475,7 +915,7 @@ impl WireGuardManager {
         };
         Ok(ActiveTunnel {
             id: id.to_owned(),
-            ifname,
+            handle,
             cancel,
             thread: Some(thread),
             teardown,
@@ -501,7 +941,7 @@ impl WireGuardManager {
         self.supersede();
         let mut slot = self.lock();
         if let Some(mut tunnel) = slot.take() {
-            tracing::info!(id = %tunnel.id, interface = %tunnel.ifname, "stopping WireGuard tunnel");
+            tracing::info!(id = %tunnel.id, interface = %tunnel.handle.ifname, "stopping WireGuard tunnel");
             tunnel.stop();
         }
     }
@@ -563,6 +1003,8 @@ struct EngineParts {
     opened: OpenedTun,
     udp: std::net::UdpSocket,
     resolve: Arc<Resolver>,
+    control: tokio_mpsc::UnboundedReceiver<EngineCommand>,
+    bound_fixed_port: Option<u16>,
 }
 
 /// The engine thread: its own runtime, so the tunnel runs whatever the caller's context. A fatal device error
@@ -580,6 +1022,8 @@ fn run_engine(
         opened,
         udp,
         resolve,
+        control,
+        bound_fixed_port,
     } = parts;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -590,6 +1034,7 @@ fn run_engine(
                 let udp = tokio::net::UdpSocket::from_std(udp)?;
                 Engine::new(cfg, &endpoints, tun, udp)
                     .resolving_with(resolve)
+                    .with_control(control, bound_fixed_port)
                     .run(cancel)
                     .await
             });

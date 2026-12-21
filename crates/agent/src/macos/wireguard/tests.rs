@@ -38,6 +38,13 @@ pub(crate) fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManage
             ))
         }),
         resolve: Backend::host().resolve,
+        route_lookup: Arc::new(|_, _| {
+            Ok(Some(EndpointRoute {
+                out_interface: 4,
+                source_ip: Some("192.168.1.180".parse().unwrap()),
+            }))
+        }),
+        if_index: Arc::new(|_| Some(99)),
     };
     (WireGuardManager::with_backend(dir, backend), ends)
 }
@@ -400,6 +407,8 @@ fn disconnect_holds_lock_across_stop_and_active_file_removal_against_concurrent_
             ))
         }),
         resolve: Backend::host().resolve,
+        route_lookup: Arc::new(|_, _| Ok(None)),
+        if_index: Arc::new(|_| Some(99)),
     };
     let wg = WireGuardManager::with_backend(dir.path(), backend);
     wg.import("home", None, &network("10.44.0.6")).unwrap();
@@ -760,4 +769,180 @@ fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
     assert_eq!(wg.interface(), None);
     stall.release();
     assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
+}
+
+#[tokio::test]
+async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() {
+    use orbit_proto::lan_route::LanPeer;
+    use orbit_proto::state::WireGuardPeerPath;
+
+    let hub_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_udp.local_addr().unwrap();
+    let lan_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let lan_addr = lan_udp.local_addr().unwrap();
+
+    // Pick a free UDP port for the Mac's fixed `listen_port` on the same stack `bind_udp` uses.
+    let fixed_port = {
+        let probe_sock = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+            .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
+            .unwrap();
+        probe_sock.local_addr().unwrap().port()
+    };
+
+    let hub_cfg = format!(
+        "[Interface]\nPrivateKey = {KEY_B}\nAddress = 10.44.0.1/32\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
+        public_of(KEY_A)
+    );
+    let lan_cfg = format!(
+        "[Interface]\nPrivateKey = {KEY_C}\nAddress = 10.44.0.10/32\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
+        public_of(KEY_A)
+    );
+    let mut hub = spawn_side(&hub_cfg, None, hub_udp);
+    let mut lan_peer_side = spawn_side(&lan_cfg, None, lan_udp);
+
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    let current_route: Arc<Mutex<Option<EndpointRoute>>> =
+        Arc::new(Mutex::new(Some(EndpointRoute {
+            out_interface: 4,
+            source_ip: Some("192.168.1.180".parse().unwrap()),
+        })));
+    let route_slot = Arc::clone(&current_route);
+    let (base_wg, ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    let backend = Backend {
+        route_lookup: Arc::new(move |_, _| Ok(route_slot.lock().unwrap().clone())),
+        ..base_wg.backend.clone()
+    };
+    let wg = WireGuardManager::with_backend(dir.path(), backend);
+
+    let mac_cfg = format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/32\nDNS = 10.44.0.1, orbit\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.0/24\nEndpoint = {hub_addr}\nPersistentKeepalive = 25\n",
+        public_of(KEY_B)
+    );
+    wg.import("home", None, &mac_cfg).unwrap();
+    wg.connect("home").unwrap();
+
+    // Establish hub session and verify initial packet goes via hub.
+    let (mac_in, mut mac_out) = ends.lock().unwrap().pop().unwrap();
+    let ping_hub = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"via-hub-initial");
+    mac_in.send(ping_hub.clone()).await.unwrap();
+    assert_eq!(&next(&mut hub).await[4..], ping_hub.as_slice());
+
+    // Apply `node.wireguard_lan_peers`: rebinds UDP socket to `fixed_port` and probes `lan_peer_side`.
+    let order = WireGuardLanPeers {
+        listen_port: Some(fixed_port),
+        lan_peers: vec![LanPeer {
+            name: "beast".into(),
+            public_key: public_of(KEY_C),
+            endpoint: lan_addr.to_string(),
+            allowed_ips: "10.44.0.10/32".into(),
+        }],
+    };
+    let reply = wg.apply_lan_peers_order(&order).unwrap();
+    assert_eq!(reply["listen_port"], fixed_port);
+    assert_eq!(reply["applied"], true);
+    assert_eq!(reply["probing"], true);
+
+    // Hub session stayed up across rebind: hub still receives traffic cleanly.
+    let ping_hub_after = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"via-hub-after-rebind");
+    mac_in.send(ping_hub_after.clone()).await.unwrap();
+    assert_eq!(&next(&mut hub).await[4..], ping_hub_after.as_slice());
+
+    // While probing (before settle), traffic to 10.44.0.10 still goes to the hub.
+    let ping_probing = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"while-probing");
+    mac_in.send(ping_probing.clone()).await.unwrap();
+    assert_eq!(&next(&mut hub).await[4..], ping_probing.as_slice());
+
+    // Wait for the probe handshake with `lan_peer_side` to complete (yielding so spawned loopback
+    // engines make progress on the current-thread test runtime), then settle.
+    let lan_pub = public_of(KEY_C);
+    let mut handshook = false;
+    for _ in 0..400 {
+        if wg.observe().is_some_and(|obs| {
+            obs.peers.unwrap_or_default().iter().any(|p| {
+                p.public_key == lan_pub
+                    && p.last_handshake_at.is_some()
+                    && p.path == Some(WireGuardPeerPath::Hub)
+            })
+        }) {
+            handshook = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        handshook,
+        "LAN peer probe handshake did not complete in time"
+    );
+    assert!(wg.settle_lan_peers().unwrap());
+
+    // Promoted: `/32` route installed on utun40 and observation reports `path: "lan"`.
+    assert!(
+        sys.commands()
+            .contains(&"/sbin/route -q -n add -inet 10.44.0.10/32 -interface utun40".to_owned()),
+        "{:?}",
+        sys.commands()
+    );
+    let obs = wg.observe().unwrap();
+    let peers = obs.peers.unwrap();
+    let hub_obs = peers
+        .iter()
+        .find(|p| p.public_key == public_of(KEY_B))
+        .unwrap();
+    let lan_obs = peers.iter().find(|p| p.public_key == lan_pub).unwrap();
+    assert_eq!(hub_obs.path, None);
+    assert_eq!(lan_obs.path, Some(WireGuardPeerPath::Lan));
+
+    // Traffic to 10.44.0.10 now flows directly over the LAN peer (both directions).
+    let ping_lan = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"direct-lan");
+    mac_in.send(ping_lan.clone()).await.unwrap();
+    assert_eq!(&next(&mut lan_peer_side).await[4..], ping_lan.as_slice());
+    let pong_lan = ipv4_packet([10, 44, 0, 10], [10, 44, 0, 6], b"direct-lan-reply");
+    lan_peer_side
+        .to_engine
+        .send(pong_lan.clone())
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), mac_out.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got[4..], pong_lan.as_slice());
+
+    // Simulate network change: source IP changed -> probe immediately demotes `/32` back to hub.
+    *current_route.lock().unwrap() = Some(EndpointRoute {
+        out_interface: 4,
+        source_ip: Some("172.20.10.3".parse().unwrap()),
+    });
+    assert_eq!(
+        wg.probe_lan_peers().unwrap(),
+        lan_peers::ProbeOutcome::NeedsSettle
+    );
+    assert!(
+        sys.commands()
+            .contains(&"/sbin/route -q -n delete -inet 10.44.0.10/32 -interface utun40".to_owned()),
+        "{:?}",
+        sys.commands()
+    );
+    let ping_fallback = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"back-to-hub");
+    mac_in.send(ping_fallback.clone()).await.unwrap();
+    assert_eq!(&next(&mut hub).await[4..], ping_fallback.as_slice());
+
+    // Empty order clears all LAN peers while keeping the hub tunnel up.
+    wg.apply_lan_peers_order(&WireGuardLanPeers::default())
+        .unwrap();
+    let obs = wg.observe().unwrap();
+    assert_eq!(obs.peers.unwrap().len(), 1, "only hub peer remains");
+    let ping_hub_final = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"hub-still-up");
+    mac_in.send(ping_hub_final.clone()).await.unwrap();
+    assert_eq!(&next(&mut hub).await[4..], ping_hub_final.as_slice());
+
+    wg.disconnect().unwrap();
+    hub.cancel.cancel();
+    lan_peer_side.cancel.cancel();
+    hub.task.await.unwrap().unwrap();
+    lan_peer_side.task.await.unwrap().unwrap();
 }

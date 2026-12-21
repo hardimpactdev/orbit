@@ -7,6 +7,7 @@ pub(crate) mod app_sign;
 pub mod config;
 pub mod host;
 pub mod ipc;
+pub mod lan_peers;
 mod metrics;
 pub mod nats;
 pub(crate) mod polar_release;
@@ -591,6 +592,8 @@ async fn serve(
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
     let state_subj = kv::node_state_subject(&subject_prefix, &node);
     let node_removed = Arc::new(Notify::new());
+    let network_changed = Arc::new(Notify::new());
+    let lan_peers_trigger = wg.tunnel_up_notify();
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
         state_dir: state_dir.clone(),
@@ -612,7 +615,54 @@ async fn serve(
             nats_url.clone(),
         ))),
         scaleset: Arc::clone(&scaleset),
+        wireguard: wg.clone(),
+        lan_peers_trigger: Arc::clone(&lan_peers_trigger),
     });
+
+    // Event-driven Cluster LAN WireGuard peer selection and immediate IPv4 presence reporting via
+    // `SCDynamicStore` (no periodic loops).
+    let (net_tx, net_rx) = mpsc::channel::<()>(1);
+    let _net_monitor = match lan_peers::NetworkMonitor::start(net_tx.clone()) {
+        Ok(monitor) => Some(monitor),
+        Err(err) => {
+            tracing::warn!(%err, "could not subscribe to SCDynamicStore IPv4 events for WireGuard LAN peers");
+            None
+        }
+    };
+    let _net_tx_keepalive = net_tx;
+    let _lan_peers_loop = AbortOnDrop(tokio::spawn({
+        let wg_probe = wg.clone();
+        let wg_settle = wg.clone();
+        let trigger = Arc::clone(&lan_peers_trigger);
+        let state_changed = Arc::clone(&network_changed);
+        let shutdown = shutdown.clone();
+        async move {
+            lan_peers::run_controller_loop(
+                trigger,
+                net_rx,
+                state_changed,
+                shutdown,
+                lan_peers::LAN_PROBE_DEADLINE,
+                move || {
+                    let wg = wg_probe.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || wg.probe_lan_peers())
+                            .await
+                            .map_err(|err| format!("LAN peer probe task failed: {err}"))?
+                    }
+                },
+                move || {
+                    let wg = wg_settle.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || wg.settle_lan_peers())
+                            .await
+                            .map_err(|err| format!("LAN peer settle task failed: {err}"))?
+                    }
+                },
+            )
+            .await;
+        }
+    }));
 
     let mut presence_loop = tokio::spawn({
         let js = js.clone();
@@ -641,6 +691,7 @@ async fn serve(
         let js = js.clone();
         let ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
+        let network_changed = Arc::clone(&network_changed);
         let state = PathBuf::from(&state_dir);
         let mut connection = connection.clone();
         async move {
@@ -648,32 +699,45 @@ async fn serve(
             // Mark the current connection state seen so an already-connected startup does not race the first tick.
             let _ = connection.borrow_and_update();
             let mut seq: u64 = 0;
+            let mut last_report: Option<orbit_proto::state::NodeState> = None;
             loop {
-                tokio::select! {
-                    _ = tick.tick() => {}
-                    _ = changed.notified() => {}
-                    () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => {}
-                }
-                // A state sync follows a boot, a wake or a clone change; the bridge may be up by now.
-                ai_forwarder::wake();
-                let (ctx_run, agent_run, state_run, seal_run) = (
-                    Arc::clone(&ctx),
-                    agent.clone(),
-                    state.clone(),
-                    seal_public.clone(),
-                );
-                let Ok(mut report) = tokio::task::spawn_blocking(move || {
-                    let mut report = ctx_run.build_node_state();
-                    report.agent = Some(agent_run.agent_state(&state_run, started_at, &seal_run));
-                    report
-                })
-                .await
-                else {
+                let full_refresh = tokio::select! {
+                    _ = tick.tick() => true,
+                    _ = changed.notified() => true,
+                    () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => true,
+                    _ = network_changed.notified() => false,
+                };
+                let refreshed = if !full_refresh && let Some(mut cached) = last_report.clone() {
+                    let ctx_run = Arc::clone(&ctx);
+                    tokio::task::spawn_blocking(move || {
+                        ctx_run.refresh_network_state(&mut cached);
+                        cached
+                    })
+                    .await
+                } else {
+                    // A state sync follows a boot, a wake or a clone change; the bridge may be up by now.
+                    ai_forwarder::wake();
+                    let (ctx_run, agent_run, state_run, seal_run) = (
+                        Arc::clone(&ctx),
+                        agent.clone(),
+                        state.clone(),
+                        seal_public.clone(),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        let mut report = ctx_run.build_node_state();
+                        report.agent =
+                            Some(agent_run.agent_state(&state_run, started_at, &seal_run));
+                        report
+                    })
+                    .await
+                };
+                let Ok(mut report) = refreshed else {
                     continue;
                 };
                 seq += 1;
                 report.boot_id = Some(boot_id);
                 report.seq = seq;
+                last_report = Some(report.clone());
                 if let Ok(payload) = serde_json::to_vec(&report) {
                     match kv::put(&js, state_subj.clone(), payload).await {
                         Ok(()) => write_health(&state, &agent, report.observed_at),
@@ -964,6 +1028,8 @@ mod tests {
 
     #[test]
     fn dispatches_macos_orders_and_refuses_linux_only_actions() {
+        let wg = wireguard::WireGuardManager::new("/tmp/orbit-mac-unused");
+        let lan_peers_trigger = wg.tunnel_up_notify();
         let ctx = nats::MacContext {
             node: "nick".into(),
             state_dir: "/tmp/orbit-mac-unused".into(),
@@ -978,6 +1044,8 @@ mod tests {
                 Path::new("/tmp/orbit-mac-unused"),
                 scaleset::NativeRunnerConfig::default(),
             )),
+            wireguard: wg,
+            lan_peers_trigger,
         };
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
