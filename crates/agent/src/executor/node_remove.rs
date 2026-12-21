@@ -37,6 +37,33 @@ pub const FINISH_ARG: &str = "node-remove-finish";
 /// How long one `systemctl` command in the removal unit may take.
 const COMMAND_LIMIT: Duration = Duration::from_secs(90);
 
+/// Whether `node.remove` also deletes the agent's `inet <prefix>_firewall` nftables table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallCleanup {
+    Keep,
+    Remove,
+}
+
+impl FirewallCleanup {
+    fn from_params(params: &Value) -> Result<Self, String> {
+        match params.get("remove_firewall") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(Self::Keep),
+            Some(Value::Bool(true)) => Ok(Self::Remove),
+            Some(_) => Err("params.remove_firewall must be a boolean".into()),
+        }
+    }
+
+    /// Reads the requested cleanup from the journaled `node.remove` receipt output.
+    #[must_use]
+    pub fn from_result(result: &orbit_proto::ActionResult) -> Self {
+        if result.output["remove_firewall"].as_bool() == Some(true) {
+            Self::Remove
+        } else {
+            Self::Keep
+        }
+    }
+}
+
 /// What the transient removal unit needs after the `node.remove` receipt is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,11 +84,14 @@ pub struct Plan {
     pub journal: PathBuf,
     /// The `/var/lib/<prefix>` folder, removed only when empty.
     pub lib_dir: PathBuf,
+    /// The `inet <prefix>_firewall` nftables table to delete once the agent has stopped, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_table: Option<String>,
 }
 
 impl Plan {
     /// Builds the removal plan for this agent's configured prefix, unit, and state paths.
-    pub fn from_context(ctx: &Context) -> Result<Self, String> {
+    pub fn from_context(ctx: &Context, firewall: FirewallCleanup) -> Result<Self, String> {
         if !valid_unit_name(&ctx.agent_unit) {
             return Err(format!("invalid agent unit name: {}", ctx.agent_unit));
         }
@@ -76,6 +106,8 @@ impl Plan {
             state,
             journal: ctx.journal_dir.clone(),
             lib_dir: PathBuf::from(ctx.roles.lib()),
+            firewall_table: (firewall == FirewallCleanup::Remove)
+                .then(|| super::firewall::table(&ctx.roles.prefix)),
         })
     }
 }
@@ -96,13 +128,19 @@ pub fn plan_path(state: &Path) -> PathBuf {
 
 /// Validates that the node can leave the fleet without touching the agent's state folder.
 /// The actual stop and cleanup happen in [`stop_self`] after the receipt is stored.
-pub fn node_remove(ctx: &Context, _params: &Value) -> Result<Value, String> {
-    Plan::from_context(ctx)?;
+pub fn node_remove(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let firewall = FirewallCleanup::from_params(params)?;
+    Plan::from_context(ctx, firewall)?;
     let systemd = under_systemd();
     if systemd && swap_active(ctx) {
         return Err("node.busy: an agent update is in progress".into());
     }
-    Ok(json!({"systemd": systemd, "unit": ctx.agent_unit, "stopping": systemd}))
+    Ok(json!({
+        "systemd": systemd,
+        "unit": ctx.agent_unit,
+        "stopping": systemd,
+        "remove_firewall": firewall == FirewallCleanup::Remove,
+    }))
 }
 
 fn swap_active(ctx: &Context) -> bool {
@@ -122,6 +160,8 @@ pub trait Host {
     fn daemon_reload(&mut self) -> bool;
     /// Clears any failed state on `unit` (`systemctl reset-failed -- <unit>`).
     fn reset_failed(&mut self, unit: &str);
+    /// Deletes the `inet` nftables table `table` when present, leaving all other tables intact.
+    fn remove_firewall_table(&mut self, table: &str) -> Result<(), String>;
 }
 
 struct System;
@@ -165,16 +205,30 @@ impl Host for System {
     fn reset_failed(&mut self, unit: &str) {
         let _ = quiet("systemctl", &["reset-failed", "--", unit]);
     }
+
+    fn remove_firewall_table(&mut self, table: &str) -> Result<(), String> {
+        use orbit_firewall::store::Netfilter as _;
+        let live = orbit_firewall::kernel::NodeNetfilter
+            .read(table)
+            .map_err(|err| err.to_string())?;
+        if !live.present {
+            return Ok(());
+        }
+        orbit_firewall::kernel::NodeNetfilter
+            .remove(table)
+            .map_err(|err| err.to_string())
+    }
 }
 
 /// Runs after the `node.remove` receipt is stored and acknowledged. Outside systemd (local runs)
 /// it keeps both the agent and its state intact.
-pub fn stop_self(ctx: &Context) {
-    stop_self_with(ctx, under_systemd(), launch_transient);
+pub fn stop_self(ctx: &Context, firewall: FirewallCleanup) {
+    stop_self_with(ctx, firewall, under_systemd(), launch_transient);
 }
 
 fn stop_self_with(
     ctx: &Context,
+    firewall: FirewallCleanup,
     systemd: bool,
     launch: impl FnOnce(&str, &str, &Path) -> io::Result<bool>,
 ) {
@@ -182,7 +236,7 @@ fn stop_self_with(
         tracing::info!("node removed; not running under systemd, so the agent keeps running");
         return;
     }
-    let plan = match Plan::from_context(ctx) {
+    let plan = match Plan::from_context(ctx, firewall) {
         Ok(plan) => plan,
         Err(err) => {
             tracing::error!(%err, "cannot build node removal plan; keeping agent state intact");
@@ -321,6 +375,11 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
         errors.push("systemctl daemon-reload".into());
     }
     host.reset_failed(&plan.unit);
+    if let Some(table) = &plan.firewall_table
+        && let Err(err) = host.remove_firewall_table(table)
+    {
+        errors.push(format!("remove firewall table {table}: {err}"));
+    }
 
     for path in [&plan.env_file, &plan.nats_credentials] {
         if let Err(err) = remove_file_if_present(path) {
@@ -424,6 +483,7 @@ mod tests {
                 state,
                 journal: journal_dir,
                 lib_dir,
+                firewall_table: None,
             };
             orbit_agent_tools::write_file(&plan_file, &serde_json::to_vec(&plan).unwrap(), 0o600)
                 .unwrap();
@@ -495,6 +555,11 @@ mod tests {
 
         fn reset_failed(&mut self, unit: &str) {
             self.calls.push(format!("reset-failed {unit}"));
+        }
+
+        fn remove_firewall_table(&mut self, table: &str) -> Result<(), String> {
+            self.calls.push(format!("remove-firewall {table}"));
+            Ok(())
         }
     }
 
@@ -694,7 +759,7 @@ mod tests {
         Journal::open(&ctx.journal_dir).unwrap();
 
         let mut launched = false;
-        stop_self_with(&ctx, false, |_, _, _| {
+        stop_self_with(&ctx, FirewallCleanup::Keep, false, |_, _, _| {
             launched = true;
             Ok(true)
         });
@@ -702,7 +767,7 @@ mod tests {
         assert!(seal_path.exists());
         assert!(ctx.journal_dir.exists());
 
-        stop_self_with(&ctx, true, |_, _, _| Ok(false));
+        stop_self_with(&ctx, FirewallCleanup::Keep, true, |_, _, _| Ok(false));
         assert!(
             !plan_path(&state).exists(),
             "failed launch cleans up its temporary plan file"
@@ -711,6 +776,97 @@ mod tests {
         assert!(ctx.journal_dir.exists(), "failed launch keeps journal");
 
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn finish_deletes_firewall_table_only_when_requested_and_after_stop() {
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.agent_unit = "orbit-agent.service".into();
+
+        // Default params keep the firewall table.
+        let keep_res = crate::executor::dispatch(
+            &ctx,
+            &ActionRequest {
+                id: Uuid::new_v4(),
+                kind: action::NODE_REMOVE.into(),
+                params: json!({}),
+            },
+        );
+        assert!(keep_res.ok, "{keep_res:?}");
+        assert_eq!(keep_res.output["remove_firewall"], false);
+        assert_eq!(
+            FirewallCleanup::from_result(&keep_res),
+            FirewallCleanup::Keep
+        );
+        assert_eq!(
+            Plan::from_context(&ctx, FirewallCleanup::Keep)
+                .unwrap()
+                .firewall_table,
+            None
+        );
+
+        // `remove_firewall: true` schedules deletion of `inet <prefix>_firewall`.
+        let remove_res = crate::executor::dispatch(
+            &ctx,
+            &ActionRequest {
+                id: Uuid::new_v4(),
+                kind: action::NODE_REMOVE.into(),
+                params: json!({"remove_firewall": true}),
+            },
+        );
+        assert!(remove_res.ok, "{remove_res:?}");
+        assert_eq!(remove_res.output["remove_firewall"], true);
+        assert_eq!(
+            FirewallCleanup::from_result(&remove_res),
+            FirewallCleanup::Remove
+        );
+        assert_eq!(
+            Plan::from_context(&ctx, FirewallCleanup::Remove)
+                .unwrap()
+                .firewall_table
+                .as_deref(),
+            Some("orbit_firewall")
+        );
+
+        // Non-boolean `remove_firewall` is refused.
+        let invalid = crate::executor::dispatch(
+            &ctx,
+            &ActionRequest {
+                id: Uuid::new_v4(),
+                kind: action::NODE_REMOVE.into(),
+                params: json!({"remove_firewall": "yes"}),
+            },
+        );
+        assert!(!invalid.ok);
+
+        // `finish` removes the firewall table only after confirming the unit is stopped.
+        let mut f = Fixture::failed_setup_node();
+        f.plan.firewall_table = Some("orbit_firewall".into());
+        let mut host = FakeHost::healthy(vec![f.seal_path.clone(), f.plan.journal.clone()]);
+        finish(&f.plan, &f.plan_file, &mut host).unwrap();
+        assert_eq!(
+            host.calls,
+            [
+                "stop orbit-agent.service",
+                "is_active orbit-agent.service",
+                "disable orbit-agent.service",
+                "daemon-reload",
+                "reset-failed orbit-agent.service",
+                "remove-firewall orbit_firewall",
+            ]
+        );
+
+        // When stopping fails, the firewall table is not touched.
+        let mut f_fail = Fixture::failed_setup_node();
+        f_fail.plan.firewall_table = Some("orbit_firewall".into());
+        let mut host_fail = FakeHost {
+            stop_ok: false,
+            ..FakeHost::healthy(vec![f_fail.seal_path.clone()])
+        };
+        assert!(finish(&f_fail.plan, &f_fail.plan_file, &mut host_fail).is_err());
+        assert_eq!(host_fail.calls, ["stop orbit-agent.service"]);
+
+        let _ = fs::remove_dir_all(&ctx.roles.state);
     }
 
     #[test]

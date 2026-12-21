@@ -38,7 +38,12 @@ dev/fanout/fanout-proof.sh --host beast <clone> proof-mcp -- \
 
 dev/fanout/fanout-proof.sh --host beast <clone> proof-node -- \
   python3 swamp/proof/runner/runner.py family node
+
+dev/fanout/fanout-proof.sh --host beast <clone> proof-node-agent-remove -- \
+  python3 swamp/proof/runner/runner.py job node:agent:remove
 ```
+
+`swamp/proof/node/add.cases.yaml` (`adopt-serving-host-in-place`) and `swamp/proof/node/agent-remove.cases.yaml` (`node:agent:remove`) exercise adopting Technician onto the inner `gateway` guest in place (with `harden_ssh` defaulting to `false` and WireGuard unmanaged) and returning it to agentless (removing the agent unit, env/nkey/state, and the `inet orbit_firewall` table).
 
 Run read-only cases against a standing fixture clone without resetting or mutating it:
 

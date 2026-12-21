@@ -26,8 +26,8 @@ sequenceDiagram
   %%> Requirements:
   %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - every node: `name` (1–63 ASCII letters/digits/`-`/`_`) and `wireguard_ip` (a host address inside `ORBIT_WIREGUARD_CIDR` that no other node, staged VPN peer, or hub holds, else `409 node.wireguard_ip_taken`); optional `lan_ip` (a private IPv4 host address)
-  %%> - a managed Linux node: `platform` is `linux` when sent; required `host` (DNS name or IP) and `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`), `instance_proxy` (`http://<host>:<port>`), `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`, `mailpit_smtp_port`, `mailpit_ui_port`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
-  %%> - incompatible requested roles (counting the `vpn` or `dns` added next to the other) or a singleton role (`gateway`, `vpn`, `dns`, `websocket`, `nats`) already held by another node (not counting a `failed` role on a node that never checked in) return `422` (`node.role_conflict`); `vpn`, `dns` and `nats` can be assigned here (all three are protected from generic mutation after enrollment; `nats` records broker ownership only, and broker installation, adoption and relocation are later work); a node that never checked in is enrolled again in place under the same `name`; `409 node.exists` only once a node of that name has checked in; database errors return `500` (`internal`)
+  %%> - a managed Linux node: `platform` is `linux` when sent; required `host` (DNS name or IP) and `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`, or `false` by default for the serving host), `instance_proxy` (`http://<host>:<port>`), `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`, `mailpit_smtp_port`, `mailpit_ui_port`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
+  %%> - incompatible requested roles (counting the `vpn` or `dns` added next to the other, and any existing roles on the serving host) or a singleton role (`gateway`, `vpn`, `dns`, `websocket`, `nats`) already held by another node (not counting a `failed` role on a node that never checked in) return `422` (`node.role_conflict`); `vpn`, `dns` and `nats` can be assigned here (all three are protected from generic mutation after enrollment; `nats` records broker ownership only, and broker installation, adoption and relocation are later work); a node that never checked in is enrolled again in place under the same `name`, and the serving host's existing agentless Linux record is adopted in place keeping its name, address, WireGuard key/IP, and existing roles; `409 node.exists` once a node of that name has checked in or already runs an agent; database errors return `500` (`internal`)
   %%> - the serving host keeps the address the Gateway is configured with (`409 node.serving_host`); a node that is being removed is refused (`409 node.removing`)
   alt refused
     %% path: refused
@@ -66,8 +66,8 @@ sequenceDiagram
       %%> - resolves and caches a checked agent release, or uses the Gateway's local binary when a release is unavailable
       %%> - checks `/etc/os-release` and runs a read-only host clock skew check (max 15 seconds, no clock step or time-service mutation; refuses with `node.bootstrap_clock_skew`) before creating users or writing files
       %%> - checks the SSH host key, creates or reuses the login user, and copies the binary if it differs or is missing
-      %%> - sends the NATS seed over stdin and configures WireGuard and split DNS if the VPN hub is converged
-      %%> - starts the agent and saves the public NATS key, WireGuard public key, and completed bootstrap phase in one transaction
+      %%> - sends the NATS seed over stdin and configures WireGuard and split DNS if the VPN hub is converged (skipped for the serving host, whose WireGuard is externally managed)
+      %%> - starts the agent and saves the public NATS key, any bootstrapped WireGuard public key, and completed bootstrap phase in one transaction
     end
     alt setup or seal key recorded
       Note over GW: Resume after check-in<br/>keep node credentials
@@ -83,7 +83,7 @@ sequenceDiagram
         %%> - once `orbit-agent` starts on the node, its observer puts its heartbeat every 5 seconds with node name, agent version, and public `seal_key` (key `<node>` in the `orbit_presence` bucket, max age 15 seconds)
         B->>GW: Deliver put to KV watch<br/>orbit_presence
         %%> What it does:
-        %%> - verifies the payload node name matches the key, records `seal_key` once and `version` when it changes, and marks the node online. The job wakes on each presence change and continues at the first put stored at or after `keyed_at` that carries `seal_key`.
+        %%> - verifies the payload node name matches the key, records `seal_key` once and `version` when it changes, and marks the node online. The job wakes on each presence change and continues at the first put stored at or after `keyed_at` that carries `seal_key`. When adopting the serving host, this check-in enables `agent: true` and records the `orbit-agent` Tool.
       end
     end
     alt setup phase already recorded (resumed)
@@ -133,10 +133,11 @@ sequenceDiagram
         %%> - marks the role `active` only when every step succeeded (for `websocket`, listener setup too), or `failed` on error and stops applying further roles
       end
     end
-    opt VPN hub is converged
+    opt VPN hub is converged (and not the serving host)
       Note over GW,B: Converge VPN and private DNS
       %%> What it does:
       %%> - adopts the node as a VPN peer, sends its WireGuard peer configuration with `node.wireguard_converge`, and updates the hub's peer list and private DNS with `vpn.converge`
+      %%> - skipped for the serving host (`result.vpn` is `{"skipped": "vpn.peer_unmanaged"}`) because its WireGuard is externally managed
       %%> - without a converged hub the step is skipped and `result.vpn` is `{"skipped": "vpn.inactive"}`
     end
     alt every step passes
@@ -157,7 +158,7 @@ sequenceDiagram
       %%> - SSH bootstrap fails, no heartbeat arrives before the deadline, the node is removed while waiting, `node.setup` fails, the node goes offline, or any `role.add` fails
       %%> Result:
       %%> - marks every remaining `pending` role on the node as `failed` (already-applied roles stay `active`) and marks `node.add` as `failed` with `error` and `finished_at`
-      %%> - before first check-in, revokes the NATS key and clears the WireGuard public key, then refreshes the hub so the node can enroll again
+      %%> - before first check-in, revokes the NATS key and clears the WireGuard public key (never clearing the serving host's WireGuard public key, leaving the serving host agentless and retryable), then refreshes the hub for non-serving nodes so the node can enroll again
       %%> On the node:
       %%> - finished steps stay; there is no rollback
       %%> Retry or clear:

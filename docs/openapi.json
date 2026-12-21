@@ -1348,8 +1348,7 @@
                   },
                   "harden_ssh": {
                     "type": "boolean",
-                    "default": true,
-                    "description": "Whether `node.setup` closes root SSH login after verifying `login_user` key access."
+                    "description": "Whether `node.setup` closes root SSH login after verifying `login_user` key access. Defaults to `true` for ordinary nodes and `false` for the Gateway's serving host."
                   },
                   "instance_proxy": {
                     "type": [
@@ -1752,6 +1751,62 @@
                       "$ref": "#/components/schemas/ErrorResponse"
                     }
                   ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/agent": {
+      "delete": {
+        "operationId": "node-agent-remove",
+        "summary": "Remove agent from serving host",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Starts a `node.agent_remove` Operation for the Gateway's serving host while its agent is online. Contacts Technician with `node.remove` (`remove_firewall: true`) so a short-lived removal unit stops `orbit-agent.service`, disables and removes its unit, deletes the `inet <prefix>_firewall` nftables table (leaving external firewalls such as `ufw` untouched), and removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent`. Then returns the serving host's record to agentless (`agent: false`, clears NATS key, seal key, version, and Tool rows) while keeping its WireGuard address, WireGuard public key, roles, and access grants intact.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `node.agent_remove` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node is not the Gateway's serving host (`node.not_serving_host`), runs no Linux agent (`node.executor_unavailable`), is offline (`node.unreachable`), has another node lifecycle, role, or converge Operation running (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.agent_remove` request (`operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The `Idempotency-Key` header is malformed (`validation.failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -31374,7 +31429,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.agent_remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
             "description": "Public input parameters for the Operation with internal fields removed and secret patterns in string values redacted to `[REDACTED]`. `operation:show` returns a compact view keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes; `202 Accepted` responses return the full public input. An object for most kinds; a `node.action` may carry any JSON value."
