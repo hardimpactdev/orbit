@@ -169,7 +169,7 @@ pub(super) struct NodePresenceSnapshot {
 }
 
 pub(super) fn snapshot_node_presence(gateway: &AppState, node: &str) -> NodePresenceSnapshot {
-    match gateway.presence.online_heartbeat(node) {
+    match gateway.presence.online_agent(node) {
         Some(hb) => NodePresenceSnapshot {
             online: true,
             runtime_version: hb.runtime_version,
@@ -936,7 +936,7 @@ async fn macos_node_busy_with(
     }
     if gateway
         .presence
-        .online_heartbeat(node)
+        .online_agent(node)
         .and_then(|hb| hb.install)
         .is_some_and(|install| install.outcome == InstallOutcome::Swapping)
     {
@@ -1217,7 +1217,7 @@ async fn macos_node_healthy_on(
     if node.platform != "macos" || !node.agent || node.seal_key.is_none() {
         return Ok(false);
     }
-    let Some(hb) = gateway.presence.online_heartbeat(node_name) else {
+    let Some(hb) = gateway.presence.online_agent(node_name) else {
         return Ok(false);
     };
     if hb
@@ -1427,7 +1427,7 @@ async fn plan_macos_node_action(
         if !tool_ready_for_pass2 {
             return Ok(MacosNodeAction::WaitForPresence);
         }
-        let Some(hb) = gateway.presence.online_heartbeat(&tool.node) else {
+        let Some(hb) = gateway.presence.online_agent(&tool.node) else {
             return Ok(MacosNodeAction::WaitForPresence);
         };
         let install_terminal = hb.install.as_ref().is_none_or(|install| {
@@ -1572,7 +1572,7 @@ impl Batch {
                     continue;
                 }
                 if !outdated(&tool, sha) {
-                    let heartbeat = gateway.presence.online_heartbeat(&node.name);
+                    let heartbeat = gateway.presence.online_agent(&node.name);
                     let running = heartbeat
                         .as_ref()
                         .and_then(|hb| hb.runtime_version.as_deref())
@@ -1620,7 +1620,7 @@ async fn macos_tool_settled_and_migrated(
     let Some(confirmed_binary) = tool.confirmed_agent_binary() else {
         return Ok(false);
     };
-    let Some(hb) = gateway.presence.online_heartbeat(&tool.node) else {
+    let Some(hb) = gateway.presence.online_agent(&tool.node) else {
         return Ok(false);
     };
     if hb.runtime_version.as_deref() != Some(sha)
@@ -1762,7 +1762,7 @@ where
         if pin.is_app_bundle() {
             let running_sha = gateway
                 .presence
-                .online_heartbeat(&agent.node)
+                .online_agent(&agent.node)
                 .and_then(|hb| hb.runtime_version)
                 .filter(|v| is_valid_source_commit(v));
             let bundle_eligibility = match running_sha.as_deref() {

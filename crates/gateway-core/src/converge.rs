@@ -18,16 +18,17 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
-    Heartbeat, InstallOutcome, ROLES,
+    InstallOutcome, ROLES,
     state::{
-        BrokerConnectionState, BrokerHealth, BrokerObservation, DesiredTool, DnsObservation,
-        DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
+        AgentState, BrokerConnectionState, BrokerHealth, BrokerObservation, DesiredTool,
+        DnsObservation, DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
         DnsResolutionObservation, HealthReason, HealthStatus, KernelObservation, KnownRoles,
         NodeState, PrivateRouteHealth, STATE_FRESH_SECS, TimeObservation, WireGuardHealth,
         WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
     },
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{db, presence::Liveness};
 
@@ -57,6 +58,8 @@ pub struct NodeStates {
     reported: Arc<RwLock<HashMap<String, Received>>>,
     /// The roles each node's agent said it accepts in its last report ([`KnownRoles`]).
     known_roles: Arc<RwLock<HashMap<String, KnownRoles>>>,
+    /// Ordering cursor `(boot_id, seq)` from the newest accepted `NodeState` KV put per node.
+    order: Arc<RwLock<HashMap<String, (Uuid, u64)>>>,
     transport_ports: Option<TransportPorts>,
 }
 
@@ -115,8 +118,33 @@ impl NodeStates {
                     .map(DnsResolutionObservation::facts)
     }
 
-    /// Projects a converge receipt without making a journal replay look like a new observation.
-    pub fn record_receipt(&self, state: NodeState, now: DateTime<Utc>) {
+    /// Checks and records `(boot_id, seq)` ordering for a `NodeState` KV put.
+    ///
+    /// A put without `boot_id` (an older agent) always applies and leaves stored ordering intact.
+    /// A different `boot_id` always wins. For the same `boot_id`, only a strictly greater `seq`
+    /// applies.
+    #[must_use]
+    pub fn accept_order(&self, node: &str, boot_id: Option<Uuid>, seq: u64) -> bool {
+        let Some(boot_id) = boot_id else {
+            return true;
+        };
+        let mut order = self
+            .order
+            .write()
+            .expect("node state order write lock is not poisoned");
+        if let Some(&(prev_boot, prev_seq)) = order.get(node)
+            && prev_boot == boot_id
+            && seq <= prev_seq
+        {
+            return false;
+        }
+        order.insert(node.to_owned(), (boot_id, seq));
+        true
+    }
+
+    /// Projects a converge receipt or doctor report without making a journal replay look like a new
+    /// observation, and without overwriting agent facts or `(boot_id, seq)` ordering.
+    pub fn record_receipt(&self, mut state: NodeState, now: DateTime<Utc>) {
         let seen_at = state.observed_at.min(now);
         if !is_fresh(seen_at, now) {
             return;
@@ -129,6 +157,15 @@ impl NodeStates {
             .get(&state.node)
             .is_none_or(|(current, _)| state.observed_at > current.observed_at)
         {
+            if let Some((current, _)) = reports.get(&state.node) {
+                if state.agent.is_none() {
+                    state.agent = current.agent.clone();
+                }
+                if state.boot_id.is_none() {
+                    state.boot_id = current.boot_id;
+                    state.seq = current.seq;
+                }
+            }
             reports.insert(state.node.clone(), (Arc::new(state), seen_at));
         }
     }
@@ -155,6 +192,10 @@ impl NodeStates {
         self.known_roles
             .write()
             .expect("node state write lock is not poisoned")
+            .remove(node);
+        self.order
+            .write()
+            .expect("node state order write lock is not poisoned")
             .remove(node);
         self.reports
             .write()
@@ -631,21 +672,22 @@ impl WantedTool {
     fn observe<'a>(
         &self,
         state: Option<&'a NodeState>,
-        heartbeat: Option<&'a Heartbeat>,
+        agent: Option<&'a AgentState>,
     ) -> ToolObservation<'a> {
         let version = if self.is_agent() {
-            let Some(hb) = heartbeat.filter(|hb| {
-                hb.install
+            let Some(agent) = agent.filter(|agent| {
+                agent
+                    .install
                     .as_ref()
                     .is_none_or(|install| install.outcome != InstallOutcome::Swapping)
-                    && (hb.runtime_version.is_some() || hb.sha256.is_some())
+                    && (agent.runtime_version.is_some() || agent.sha256.is_some())
             }) else {
                 return ToolObservation::default();
             };
-            if let Some(version) = hb.runtime_version.as_deref()
+            if let Some(version) = agent.runtime_version.as_deref()
                 && self.spec.accepts_version(version)
             {
-                return match (self.binary_sha256.as_deref(), hb.sha256.as_deref()) {
+                return match (self.binary_sha256.as_deref(), agent.sha256.as_deref()) {
                     (Some(expected), Some(actual)) => ToolObservation {
                         version: Some(version),
                         matches: self.owned && expected == actual,
@@ -658,7 +700,7 @@ impl WantedTool {
                     },
                 };
             }
-            hb.runtime_version.as_deref()
+            agent.runtime_version.as_deref()
         } else {
             let Some(packages) = state.and_then(|s| s.tools.get(&self.spec.manager)) else {
                 return ToolObservation::default();
@@ -683,11 +725,11 @@ struct ToolObservation<'a> {
 }
 
 /// Whether the node already runs its desired and verified agent binary.
-pub fn agent_in_sync(desired: &Desired, heartbeat: Option<&Heartbeat>) -> bool {
+pub fn agent_in_sync(desired: &Desired, agent: Option<&AgentState>) -> bool {
     desired
         .tools
         .iter()
-        .any(|wanted| wanted.is_agent() && wanted.observe(None, heartbeat).matches)
+        .any(|wanted| wanted.is_agent() && wanted.observe(None, agent).matches)
 }
 
 /// What a node should have.
@@ -1002,18 +1044,18 @@ pub struct Item {
 pub fn items(
     desired: &Desired,
     observed: Option<&Observation>,
-    heartbeat: Option<&Heartbeat>,
+    agent: Option<&AgentState>,
 ) -> Vec<Item> {
     let ports = desired
         .transport_ports
         .or_else(|| observed.and_then(|report| report.transport_ports));
-    compare_items(desired, observed.map(Observation::deref), heartbeat, ports)
+    compare_items(desired, observed.map(Observation::deref), agent, ports)
 }
 
 fn compare_items(
     desired: &Desired,
     observed: Option<&NodeState>,
-    heartbeat: Option<&Heartbeat>,
+    agent: Option<&AgentState>,
     ports: Option<TransportPorts>,
 ) -> Vec<Item> {
     let mut out = Vec::new();
@@ -1076,7 +1118,7 @@ fn compare_items(
     }
     for wanted in &desired.tools {
         let tool = &wanted.spec;
-        let actual = wanted.observe(observed, heartbeat);
+        let actual = wanted.observe(observed, agent);
         out.push(Item {
             family: "tool",
             resource: format!("{}/{}", tool.manager, tool.package),
@@ -1219,7 +1261,7 @@ impl Plan {
 pub fn plan(
     desired: &Desired,
     observed: Option<&NodeState>,
-    heartbeat: Option<&Heartbeat>,
+    agent: Option<&AgentState>,
     full: bool,
 ) -> Plan {
     let fleet_root_ca = desired
@@ -1229,7 +1271,7 @@ pub fn plan(
         .cloned();
     let reported = observed;
     let observed = observed.filter(|_| !full);
-    let heartbeat = heartbeat.filter(|_| !full);
+    let agent = agent.filter(|_| !full);
     let firewall = desired.transport_ports.is_some_and(|ports| {
         observed
             .and_then(|state| state.firewall)
@@ -1268,7 +1310,7 @@ pub fn plan(
     }
     for wanted in &desired.tools {
         let tool = &wanted.spec;
-        let actual = wanted.observe(observed, heartbeat);
+        let actual = wanted.observe(observed, agent);
         if let Some(version) = actual.version.filter(|_| actual.matches) {
             out.unchanged
                 .push(format!("tool:{}/{}", tool.manager, tool.package));
@@ -2081,6 +2123,7 @@ mod tests {
             dns_server_override: None,
             agent: true,
             settings: Default::default(),
+            offline_since: None,
         }
     }
 

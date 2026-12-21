@@ -1471,18 +1471,22 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
             .filter(|run| run.kind == action::METRICS_EXPORTER_CONVERGE)
             .count()
     };
-    let heartbeat = |node: &str| {
-        let mut beat = crate::presence::test_beat(node);
-        beat.seal_key = agent.seal_key(node);
-        serde_json::to_vec(&beat).unwrap()
+    let node_state = |node: &str| -> orbit_proto::state::NodeState {
+        serde_json::from_value(json!({
+            "node": node,
+            "observed_at": now,
+            "roles": {},
+            "tools": {},
+            "settings": "s",
+            "agent": {
+                "version": "0.1.0",
+                "started_at": now,
+                "seal_key": agent.seal_key(node),
+            },
+        }))
+        .unwrap()
     };
-    let beat = heartbeat(MAC);
-    assert!(
-        crate::presence::take_put(&state, MAC, &beat, now, now)
-            .await
-            .unwrap()
-            .2
-    );
+    assert!(crate::presence::test_node_state_put(&state, node_state(MAC), now, true).await);
     tokio::time::timeout(Duration::from_secs(5), probed.notified())
         .await
         .expect("the first macOS heartbeat should trigger a successful exporter probe");
@@ -1545,12 +1549,7 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
     discover().await.assert_exact_json(&groups);
     let converges_before_wake = exporter_converges();
     state.presence.forget(MAC);
-    assert!(
-        crate::presence::take_put(&state, MAC, &beat, now, now)
-            .await
-            .unwrap()
-            .2
-    );
+    assert!(crate::presence::test_node_state_put(&state, node_state(MAC), now, true).await);
     assert_eq!(exporter_converges(), converges_before_wake);
 
     let disabled = app.request(Method::DELETE, MAC_EXPORTERS).await;
@@ -1573,9 +1572,7 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
         db::enable_node_agent(node, &key).await.unwrap();
         if platform != "macos" {
             assert!(
-                crate::presence::take_put(&state, node, &heartbeat(node), now, now)
-                    .await
-                    .is_some()
+                crate::presence::test_node_state_put(&state, node_state(node), now, true).await
             );
         }
     }
