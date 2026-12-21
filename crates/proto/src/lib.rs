@@ -653,6 +653,10 @@ pub mod action {
     /// null}`. A node's own tunnel to the hub and its split DNS, as a phase of node converge. Makes a new key pair when
     /// the private key is missing and answers only the public key.
     pub const NODE_WIREGUARD_CONVERGE: &str = "node.wireguard_converge";
+    /// Params [`super::lan_route::WireGuardLanPeers`] `{"listen_port"?, "lan_peers": [{"name", "public_key",
+    /// "endpoint", "allowed_ips"}]}`. On a macOS Cluster member: applies its Cluster LAN WireGuard peers and optional
+    /// listen port without touching the hub peer owned by its hand-imported tunnel configuration.
+    pub const NODE_WIREGUARD_LAN_PEERS: &str = "node.wireguard_lan_peers";
     /// Params [`super::hub_switch::HubSwitchPrepare`]. Persists an operation-bound staged switch of the node's hub
     /// endpoints with everything a local switch and rollback need, rendered while the old control channel answers:
     /// the prior endpoints and, when the tunnel moves, both WireGuard interface files. Changes no endpoint; with
@@ -844,6 +848,7 @@ pub mod action {
         VPN_CONVERGE,
         DNS_CONVERGE,
         NODE_WIREGUARD_CONVERGE,
+        NODE_WIREGUARD_LAN_PEERS,
         HUB_SWITCH_PREPARE,
         HUB_SWITCH_EXECUTE,
         HUB_SWITCH_CONFIRM,

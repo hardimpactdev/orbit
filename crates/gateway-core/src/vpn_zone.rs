@@ -243,14 +243,6 @@ pub fn build(facts: &Facts) -> Zone {
         for name in &names {
             zone.records.insert(name.clone(), c.router_address);
         }
-        if let Some(lan) = c.router_lan {
-            for member in &c.lan_members {
-                let answers = zone.overrides.entry(member.clone()).or_default();
-                for name in suffixes.iter().chain(&names) {
-                    answers.insert(name.clone(), lan);
-                }
-            }
-        }
         routed_names.extend(names);
         routed_suffixes.extend(suffixes);
     }
@@ -287,14 +279,6 @@ pub fn build(facts: &Facts) -> Zone {
             } else {
                 zone.records.insert(name.clone(), owner.address);
                 routed_names.insert(name.clone());
-            }
-            if let Some(lan) = owner.lan {
-                for member in &d.lan_members {
-                    zone.overrides
-                        .entry(member.clone())
-                        .or_default()
-                        .insert(name.clone(), lan);
-                }
             }
         }
     }
@@ -499,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn cluster_members_with_a_lan_address_get_the_router_lan_answer() {
+    fn cluster_members_with_a_lan_address_get_the_router_wireguard_answer() {
         let mut f = facts();
         f.routes.push(("detached.test".into(), "dev".into()));
         f.routes.push(("*.direct.test".into(), "dev".into()));
@@ -514,15 +498,17 @@ mod tests {
         let z = build(&f);
         assert_eq!(z.suffixes["test"], ip("10.44.0.4"));
         assert_eq!(z.records["shop.example.net"], ip("10.44.0.4"));
+        // Cluster members resolve Cluster names to the Router's WireGuard address (direct LAN
+        // WireGuard peers carry LAN traffic inside WireGuard, and roaming members keep working).
+        assert!(z.overrides.is_empty(), "{:?}", z.overrides);
         assert_eq!(
-            z.overrides["member"],
-            BTreeMap::from([
-                ("shop.example.net".to_string(), ip("192.168.6.20")),
-                ("test".to_string(), ip("192.168.6.20")),
-            ])
+            z.answer("app.test", true, IpAddr::V4(ip("10.44.0.5"))),
+            orbit_vpn_zone::Answer::Address(ip("10.44.0.4"))
         );
-        // An override for a name nobody resolves from is dropped (the agent refuses it).
-        assert!(!z.overrides.contains_key("not-a-node"));
+        assert_eq!(
+            z.answer("shop.example.net", true, IpAddr::V4(ip("10.44.0.5"))),
+            orbit_vpn_zone::Answer::Address(ip("10.44.0.4"))
+        );
         assert_eq!(z.records["detached.test"], ip("10.44.0.3"));
         assert_eq!(z.suffixes["direct.test"], ip("10.44.0.3"));
     }
@@ -737,7 +723,7 @@ mod tests {
         let z = build(&f);
         assert_eq!(
             serde_json::to_string(&z).unwrap(),
-            r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{"member":{"shop.example.net":"192.168.6.20","test":"192.168.6.20"}}}"#
+            r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{}}"#
         );
         assert!(z.validate().is_ok());
         assert!(z.requesters.keys().all(IpAddr::is_ipv4));
@@ -794,15 +780,7 @@ mod tests {
         assert_eq!(split.records["gateway.orbit"], ip("10.44.0.8"));
         assert_eq!(split.suffixes["lab"], ip("10.44.0.20"));
         assert_eq!(split.records["app.internal"], ip("10.44.0.20"));
-        assert_eq!(
-            split.overrides["beast"],
-            BTreeMap::from([
-                ("app.internal".to_string(), ip("192.168.6.20")),
-                ("lab".to_string(), ip("192.168.6.20")),
-            ])
-        );
-        assert_eq!(split.overrides.len(), 1);
-        assert!(!split.overrides.contains_key("unregistered"));
+        assert!(split.overrides.is_empty());
 
         // An active `gateway` role confers no `gateway.orbit`: the serving host answers it, even over a colliding
         // ordinary host record named `gateway` on domain `orbit`.

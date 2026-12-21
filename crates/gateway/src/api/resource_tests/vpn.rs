@@ -769,17 +769,14 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
         // The roleless, agentless serving host alone answers `gateway.orbit`, distinct from the VPN hub.
         assert_eq!(dns["records"]["gateway.orbit"], SERVING_IP.to_string());
 
-        // Requester override applies only to `beast`; other requesters keep WireGuard defaults and unknown names drop.
+        // Cluster members receive the Router's WireGuard address (10.44.0.20) with no LAN override.
         assert_eq!(dns["requesters"]["10.44.0.7"], SERVING_NODE);
         assert_eq!(dns["requesters"]["10.44.0.1"], "vpn");
         assert_eq!(dns["requesters"]["10.44.0.20"], "services");
         assert_eq!(dns["requesters"]["10.44.0.5"], "beast");
         assert_eq!(dns["suffixes"]["lab"], "10.44.0.20");
         assert_eq!(dns["records"]["app.internal"], "10.44.0.20");
-        assert_eq!(
-            dns["overrides"],
-            json!({"beast": {"app.internal": "192.168.6.20", "lab": "192.168.6.20"}})
-        );
+        assert_eq!(dns["overrides"], json!({}));
     }
 
     // Application Reverb (`websocket` role on `services` / `reverb.orbit`) is distinct from NATS transport

@@ -427,15 +427,6 @@ fn probe_report(node: &str, probes: &[Value]) -> Value {
 
 /// Serializes the live LAN change tests: they share the fault switches below.
 static LAN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// The hub refuses the next DNS answer in which `joining` keeps its LAN override and `existing` has none, once.
-static REFUSE_EXISTING_LAN_CLEAR: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn refuses_existing_lan_clear(dns: &Value) -> bool {
-    dns["overrides"].get("joining").is_some()
-        && dns["overrides"].get("existing").is_none()
-        && REFUSE_EXISTING_LAN_CLEAR.swap(false, std::sync::atomic::Ordering::SeqCst)
-}
 
 /// The Router's next probe of this member upstream (`address:port`) fails once.
 static REFUSE_UPSTREAM: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
@@ -482,23 +473,6 @@ fn refuses_member_sources(node: &str, config: &Value) -> bool {
             && config["member_sources"]
                 .as_array()
                 .is_some_and(|sources| sources.len() == count)
-    });
-    hit && refused.take().is_some()
-}
-
-/// The hub refuses the next DNS answer whose LAN overrides name this Router LAN address, once.
-static REFUSE_ROUTER_LAN_DNS: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
-
-fn refuses_router_lan_dns(dns: &Value) -> bool {
-    let mut refused = REFUSE_ROUTER_LAN_DNS.lock().unwrap();
-    let hit = refused.is_some_and(|address| {
-        dns["overrides"].as_object().is_some_and(|members| {
-            members.values().any(|names| {
-                names
-                    .as_object()
-                    .is_some_and(|n| n.values().any(|ip| ip == address))
-            })
-        })
     });
     hit && refused.take().is_some()
 }
@@ -586,18 +560,12 @@ fn router_agent() -> Application {
                     "test refused DNS",
                 ))
             }
-            action::VPN_CONVERGE if refuses_router_lan_dns(&params["dns"]) => Err(
-                orbit_proto::ActionError::coded("vpn.apply_failed", "test refused DNS"),
-            ),
             action::CLUSTER_CADDY_CONFIGURE if refuses_member_sources(node, &params["config"]) => {
                 Err(orbit_proto::ActionError::coded(
                     "caddy.apply_failed",
                     "test refused member Caddy configure",
                 ))
             }
-            action::VPN_CONVERGE if refuses_existing_lan_clear(&params["dns"]) => Err(
-                orbit_proto::ActionError::coded("vpn.apply_failed", "test refused DNS"),
-            ),
             action::VPN_CONVERGE if refuses_hub_peer(params) => Err(
                 orbit_proto::ActionError::coded("vpn.apply_failed", "test hub refused the peer"),
             ),
@@ -1047,10 +1015,8 @@ async fn cluster_changes_membership_live_for_a_fresh_offline_node(app: Applicati
             .contains(&json!("192.168.6.13"))
     );
     assert_eq!(steps[1].kind, action::VPN_CONVERGE);
-    assert_eq!(
-        steps[1].params["dns"]["overrides"]["fresh"]["prod"],
-        "192.168.6.10"
-    );
+    assert_eq!(steps[1].params["dns"]["suffixes"]["prod"], "10.44.0.10");
+    assert_eq!(steps[1].params["dns"]["overrides"], json!({}));
     assert_eq!(
         db::vpn::cluster_answers().await.unwrap()[0].lan_members,
         ["existing", "fresh", "router"]
@@ -1503,10 +1469,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         ]
     );
     assert_eq!(steps[4].params["dns"]["suffixes"]["prod"], "10.44.0.11");
-    assert_eq!(
-        steps[4].params["dns"]["overrides"]["member"]["prod"],
-        "192.168.6.11"
-    );
+    assert_eq!(steps[4].params["dns"]["overrides"], json!({}));
     assert_eq!(
         steps[5].params["config"]["member_sources"],
         json!(["10.44.0.11", "192.168.6.11"])
@@ -2209,10 +2172,7 @@ async fn cluster_mode_round_trips_router_direct_router_with_proved_dns(app: Appl
     assert_eq!(direct[0].names[0].name, "direct-shop.orbit");
     let zone = zone_answer(&s).await;
     assert_eq!(zone["records"]["direct-shop.orbit"], "10.44.0.11");
-    assert_eq!(
-        zone["overrides"]["mrouter"]["direct-shop.orbit"],
-        "192.168.6.11"
-    );
+    assert_eq!(zone["overrides"], json!({}));
     let member = last_config(&s, "mmember");
     assert_eq!(member["member_sources"], json!([]));
     assert_eq!(member["direct_clients"][0]["domain"], "direct-shop.orbit");
@@ -2641,7 +2601,6 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
         [
             ("router", action::CLUSTER_ROUTER_PROBE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
-            ("vpn", action::VPN_CONVERGE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
         ],
         "{steps:?}"
@@ -2658,15 +2617,14 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
         upstream(&steps[1].params["config"], "joining.prod"),
         "192.168.6.12:443"
     );
-    let dns = &steps[2].params["dns"];
-    assert!(dns["overrides"].get("existing").is_none(), "{dns}");
-    assert_eq!(dns["overrides"]["joining"]["prod"], "192.168.6.10", "{dns}");
     assert_eq!(
         db::vpn::cluster_answers().await.unwrap()[0].lan_members,
         ["joining", "router"]
     );
-    let converged = &steps[3].params["config"];
+    let converged = &steps[2].params["config"];
     assert!(!sources(converged).contains(&"192.168.6.21"), "{converged}");
+    assert_eq!(zone_answer(&s).await["suffixes"]["prod"], "10.44.0.10");
+    assert_eq!(zone_answer(&s).await["overrides"], json!({}));
 
     // Add: the owner's LAN address becomes its upstream and it rejoins the LAN members.
     let before = agent.runs().len();
@@ -2686,7 +2644,6 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
         [
             ("router", action::CLUSTER_ROUTER_PROBE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
-            ("vpn", action::VPN_CONVERGE),
         ],
         "{steps:?}"
     );
@@ -2695,14 +2652,11 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
     assert_eq!(upstream(&config, "joining.prod"), "192.168.6.12:443");
     assert!(sources(&config).contains(&"192.168.6.31"), "{config}");
     assert_eq!(
-        steps[2].params["dns"]["overrides"]["existing"]["prod"],
-        "192.168.6.10"
-    );
-    assert_eq!(
         db::vpn::cluster_answers().await.unwrap()[0].lan_members,
         ["existing", "joining", "router"]
     );
     assert_eq!(zone_answer(&s).await["suffixes"]["prod"], "10.44.0.10");
+    assert_eq!(zone_answer(&s).await["overrides"], json!({}));
     let cluster = clusters::get(1).await.unwrap().unwrap();
     assert_eq!(cluster.active_router(), Some("router"));
     assert_eq!(cluster.state, clusters::State::Active);
@@ -2906,8 +2860,8 @@ async fn a_failed_live_lan_refresh_is_reported_and_the_same_request_retries_it(a
             .is_none()
     );
 
-    // The hub refuses the DNS answer of a clear: reported, then published by the retry.
-    REFUSE_EXISTING_LAN_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The Router refuses the staged Caddy configure of a clear: reported, then completed by the retry.
+    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("10.44.0.11:443");
     let body = json!({"lan_ip": null});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
@@ -2923,16 +2877,13 @@ async fn a_failed_live_lan_refresh_is_reported_and_the_same_request_retries_it(a
     assert_eq!(pending.obsolete, ["192.168.6.41"]);
     assert!(sources(&last_config(&s, "router")).contains(&"192.168.6.41"));
 
-    let before = agent.runs().len();
     let (status, reply) = patch_node(&s, "existing", body).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    let steps = membership_steps(&s, before);
-    let dns = steps
-        .iter()
-        .find(|run| run.kind == action::VPN_CONVERGE)
-        .expect("the retry publishes DNS");
-    assert!(dns.params["dns"]["overrides"].get("existing").is_none());
     assert!(!sources(&last_config(&s, "router")).contains(&"192.168.6.41"));
+    assert_eq!(
+        upstream(&last_config(&s, "router"), "existing.prod"),
+        "10.44.0.11:443"
+    );
     assert!(
         db::clusters::lan_refresh("existing")
             .await
@@ -2963,9 +2914,9 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
         }
     };
 
-    // A failed post-commit refresh (DNS refuses after probe passed), then the old procedure: deactivate and activate.
-    // The reactivated Router converges on the new address and no longer admits the old one.
-    REFUSE_EXISTING_LAN_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+    // A failed post-commit refresh (Router Caddy configure refuses after probe passed), then the old procedure:
+    // deactivate and activate. The reactivated Router converges on the new address and no longer admits the old one.
+    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("10.44.0.11:443");
     let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": null})).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert!(sources(&last_config(&s, "router")).contains(&"192.168.6.11"));
@@ -2983,7 +2934,7 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
     // Restore LAN address, then fail a second post-commit refresh so a live Route publication keeps the old address.
     let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": "192.168.6.41"})).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    REFUSE_EXISTING_LAN_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("10.44.0.11:443");
     let body = json!({"lan_ip": null});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
@@ -3111,7 +3062,8 @@ async fn a_member_without_routes_changes_its_wireguard_address_without_a_router_
     assert_eq!(op["status"], "succeeded", "{op}");
     vpn_settled().await;
     assert_eq!(hub_zone(&s)["requesters"]["10.44.0.20"], "mac");
-    assert_eq!(hub_zone(&s)["overrides"]["mac"]["prod"], "192.168.6.10");
+    assert_eq!(hub_zone(&s)["suffixes"]["prod"], "10.44.0.10");
+    assert_eq!(hub_zone(&s)["overrides"], json!({}));
     let router = last_config(&s, "router");
 
     let agent = s.bus.agent().unwrap();
@@ -3131,11 +3083,12 @@ async fn a_member_without_routes_changes_its_wireguard_address_without_a_router_
     );
     assert_eq!(last_config(&s, "router"), router);
     assert!(db::clusters::lan_refresh("mac").await.unwrap().is_none());
-    // DNS identifies the member at its new address only, and its LAN override follows it.
+    // DNS identifies the member at its new address only, and members still resolve Cluster names to the Router WG IP.
     let zone = hub_zone(&s);
     assert_eq!(zone["requesters"]["10.44.0.21"], "mac", "{zone}");
     assert!(zone["requesters"].get("10.44.0.20").is_none(), "{zone}");
-    assert_eq!(zone["overrides"]["mac"]["prod"], "192.168.6.10", "{zone}");
+    assert_eq!(zone["suffixes"]["prod"], "10.44.0.10", "{zone}");
+    assert_eq!(zone["overrides"], json!({}), "{zone}");
     assert_eq!(zone["records"]["mac.orbit"], "10.44.0.21", "{zone}");
     let cluster = clusters::get(1).await.unwrap().unwrap();
     assert_eq!(cluster.state, clusters::State::Active);
@@ -3359,10 +3312,8 @@ async fn wireguard_and_lan_changes_converge_together(app: Application) {
     let zone = hub_zone(&s);
     assert_eq!(zone["requesters"]["10.44.0.32"], "existing", "{zone}");
     assert!(zone["requesters"].get("10.44.0.31").is_none(), "{zone}");
-    assert_eq!(
-        zone["overrides"]["existing"]["prod"], "192.168.6.10",
-        "{zone}"
-    );
+    assert_eq!(zone["suffixes"]["prod"], "10.44.0.10", "{zone}");
+    assert_eq!(zone["overrides"], json!({}), "{zone}");
     assert_eq!(
         db::vpn::cluster_answers().await.unwrap()[0].lan_members,
         ["existing", "joining", "router"]
@@ -4085,7 +4036,6 @@ async fn the_active_router_replaces_its_lan_address_while_the_cluster_stays_acti
             ("joining", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
-            ("vpn", action::VPN_CONVERGE),
             ("existing", action::CLUSTER_CADDY_CONFIGURE),
             ("joining", action::CLUSTER_CADDY_CONFIGURE),
         ],
@@ -4130,19 +4080,13 @@ async fn the_active_router_replaces_its_lan_address_while_the_cluster_stays_acti
             json!(["10.44.0.10", "192.168.7.10"])
         );
     }
-    // 3. The published answer: suffix and exact name at the Router's WireGuard address, LAN overrides at its new
-    // LAN address for every LAN member, the Router included.
-    let dns = &steps[4].params["dns"];
+    // 3. The DNS zone keeps answering the Router's WireGuard address for every requester (no LAN overrides).
+    let dns = zone_answer(&s).await;
     assert_eq!(dns["suffixes"]["prod"], "10.44.0.10", "{dns}");
     assert_eq!(dns["records"]["shop.orbit"], "10.44.0.10", "{dns}");
-    let lan = json!({"prod": "192.168.7.10", "shop.orbit": "192.168.7.10"});
-    assert_eq!(
-        dns["overrides"],
-        json!({"existing": lan, "joining": lan, "router": lan}),
-        "{dns}"
-    );
+    assert_eq!(dns["overrides"], json!({}), "{dns}");
     // 4. After acknowledgement and grace, the owners admit only the Router's current addresses.
-    for step in &steps[5..] {
+    for step in &steps[4..] {
         assert_eq!(
             member_sources(&step.params["config"]),
             ["10.44.0.10", "192.168.7.10"]
@@ -4187,7 +4131,6 @@ async fn the_active_router_clears_and_sets_its_lan_address(app: Application) {
             ("joining", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
-            ("vpn", action::VPN_CONVERGE),
             ("existing", action::CLUSTER_CADDY_CONFIGURE),
             ("joining", action::CLUSTER_CADDY_CONFIGURE),
         ],
@@ -4220,7 +4163,7 @@ async fn the_active_router_clears_and_sets_its_lan_address(app: Application) {
             .all(|(_, address)| !address.starts_with("192.168.")),
         "{targets:?}"
     );
-    let dns = &steps[4].params["dns"];
+    let dns = zone_answer(&s).await;
     assert_eq!(dns["suffixes"]["prod"], "10.44.0.10", "{dns}");
     assert_eq!(dns["records"]["shop.orbit"], "10.44.0.10", "{dns}");
     assert!(
@@ -4236,7 +4179,7 @@ async fn the_active_router_clears_and_sets_its_lan_address(app: Application) {
     assert!(router_change().await.is_none());
     assert_router_kept().await;
 
-    // Set: LAN upstreams and LAN overrides come back.
+    // Set: LAN upstreams come back; DNS keeps answering the Router's WireGuard address.
     let before = agent.runs().len();
     let (status, reply) = patch_node(&s, "router", json!({"lan_ip": "192.168.6.10"})).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -4249,10 +4192,8 @@ async fn the_active_router_clears_and_sets_its_lan_address(app: Application) {
         &last_config(&s, "router"),
         ["192.168.6.11:443", "192.168.6.12:443"],
     );
-    assert_eq!(
-        hub_zone(&s)["overrides"]["existing"]["shop.orbit"],
-        "192.168.6.10"
-    );
+    assert_eq!(zone_answer(&s).await["records"]["shop.orbit"], "10.44.0.10");
+    assert_eq!(zone_answer(&s).await["overrides"], json!({}));
     assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.6.10"]));
     assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.6.10"));
     assert!(router_change().await.is_none());
@@ -4385,28 +4326,6 @@ async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(ap
     assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.20"]));
     assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.20"));
 
-    // A failed publication: the previous answer is stored and republished, the change stays listed.
-    *REFUSE_ROUTER_LAN_DNS.lock().unwrap() = Some("192.168.7.30");
-    let body = json!({"lan_ip": "192.168.7.30"});
-    let (status, reply) = patch_node(&s, "router", body.clone()).await;
-    refresh_failed(status, &reply);
-    assert!(REFUSE_ROUTER_LAN_DNS.lock().unwrap().is_none());
-    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.20"));
-    // The zone Orbit serves names the previous address again; the hub, which refused the new one, still holds it.
-    assert_eq!(
-        zone_answer(&s).await["overrides"]["joining"]["prod"],
-        "192.168.7.20"
-    );
-    assert!(!router_change().await.unwrap().dns_published);
-    assert_eq!(
-        owner_sources(&s),
-        both(&["10.44.0.10", "192.168.7.20", "192.168.7.30"])
-    );
-    let (status, reply) = patch_node(&s, "router", body).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(hub_zone(&s)["overrides"]["joining"]["prod"], "192.168.7.30");
-    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.30"]));
-
     // A partial cleanup after acknowledgement keeps the new answer; the retry repeats only the cleanup.
     *REFUSE_MEMBER_SOURCES.lock().unwrap() = Some(("joining", 2));
     let body = json!({"lan_ip": "192.168.7.40"});
@@ -4471,16 +4390,13 @@ async fn a_gateway_restart_finishes_an_interrupted_router_lan_cutover(app: Appli
             ("joining", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_CADDY_CONFIGURE),
             ("router", action::CLUSTER_ROUTER_PROBE),
-            ("vpn", action::VPN_CONVERGE),
             ("existing", action::CLUSTER_CADDY_CONFIGURE),
             ("joining", action::CLUSTER_CADDY_CONFIGURE),
         ],
         "{steps:?}"
     );
-    assert_eq!(
-        steps[4].params["dns"]["overrides"]["existing"]["prod"],
-        "192.168.7.10"
-    );
+    assert_eq!(zone_answer(&s).await["suffixes"]["prod"], "10.44.0.10");
+    assert_eq!(zone_answer(&s).await["overrides"], json!({}));
     assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.10"]));
     assert!(router_change().await.is_none());
     assert_router_kept().await;
@@ -4521,8 +4437,15 @@ async fn a_full_router_apply_ends_an_unfinished_router_lan_change(app: Applicati
     let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
-    *REFUSE_ROUTER_LAN_DNS.lock().unwrap() = Some("192.168.7.10");
+    LISTENERS
+        .lock()
+        .unwrap()
+        .push(("router", "192.168.7.10:443", Listener::Closed));
     let (status, reply) = patch_node(&s, "router", json!({"lan_ip": "192.168.7.10"})).await;
+    LISTENERS
+        .lock()
+        .unwrap()
+        .retain(|(node, ..)| *node != "router");
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert!(router_change().await.is_some());
     // Route publication meanwhile keeps the old address admitted and published.

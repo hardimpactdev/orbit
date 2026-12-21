@@ -125,6 +125,7 @@ impl MacContext {
             instance_power: BTreeMap::new(),
             vm_observations: self.links.observations(),
             vm_templates,
+            lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
             seq: 0,
