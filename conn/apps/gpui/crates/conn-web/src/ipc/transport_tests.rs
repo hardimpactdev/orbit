@@ -122,3 +122,169 @@ fn the_shutdown_handle_closes_a_connection_blocked_writing() {
     assert!(matches!(err, IpcError::Disconnected), "{err:?}");
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn the_lock_holder_writes_its_pid_and_probes_read_it() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("ns");
+    assert!(!host_lock_is_held(&dir).expect("absent dir"), "nothing yet");
+    assert_eq!(host_lock_holder_pid(&dir).expect("absent dir"), None);
+    let lock = HostLock::acquire(&dir).expect("acquire");
+    assert!(host_lock_is_held(&dir).expect("probe"), "held");
+    assert_eq!(
+        host_lock_holder_pid(&dir).expect("pid"),
+        Some(std::process::id()),
+        "the holder's pid"
+    );
+    assert!(
+        matches!(HostLock::acquire(&dir), Err(IpcError::AlreadyRunning)),
+        "a second holder is refused"
+    );
+    drop(lock);
+    assert!(!host_lock_is_held(&dir).expect("probe"), "released");
+    assert_eq!(host_lock_holder_pid(&dir).expect("pid"), None, "nobody");
+    // A stale pid left in the file says nothing once the lock is free.
+    assert!(
+        fs::read_to_string(dir.join(LOCK_FILE))
+            .expect("read")
+            .ends_with('\n'),
+        "a complete record"
+    );
+}
+
+#[test]
+fn a_partial_or_empty_pid_record_is_transient_contention() {
+    assert_eq!(parse_lock_pid(b"123\n"), Some(123), "complete");
+    assert_eq!(parse_lock_pid(b""), None, "empty");
+    assert_eq!(parse_lock_pid(b"12"), None, "no newline yet");
+    assert_eq!(parse_lock_pid(b"\n"), None, "no digits");
+    assert_eq!(parse_lock_pid(b"0\n"), None, "no pid zero");
+    assert_eq!(parse_lock_pid(b"12 3\n"), None, "junk");
+    assert_eq!(parse_lock_pid(&[b'9'; 40]), None, "overlong");
+
+    // Held, with nothing written yet: held, but no pid.
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("ns");
+    ensure_private_dir(&dir).expect("dir");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(dir.join(LOCK_FILE))
+        .expect("create");
+    file.try_lock().expect("lock");
+    assert!(host_lock_is_held(&dir).expect("probe"), "held");
+    assert_eq!(
+        host_lock_holder_pid(&dir).expect("probe"),
+        None,
+        "transient"
+    );
+}
+
+#[test]
+fn a_hard_linked_fifo_or_symlinked_lock_file_is_refused_without_blocking() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let refused = |dir: &Path| {
+        let started = Instant::now();
+        assert!(
+            matches!(host_lock_is_held(dir), Err(IpcError::InsecureDirectory(_))),
+            "probe refused"
+        );
+        assert!(
+            matches!(
+                host_lock_holder_pid(dir),
+                Err(IpcError::InsecureDirectory(_))
+            ),
+            "pid probe refused"
+        );
+        assert!(
+            matches!(HostLock::acquire(dir), Err(IpcError::InsecureDirectory(_))),
+            "acquire refused"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "nothing blocked"
+        );
+    };
+
+    let hard = root.path().join("hard");
+    ensure_private_dir(&hard).expect("dir");
+    fs::write(root.path().join("elsewhere"), b"").expect("file");
+    fs::hard_link(root.path().join("elsewhere"), hard.join(LOCK_FILE)).expect("link");
+    refused(&hard);
+
+    let fifo = root.path().join("fifo");
+    ensure_private_dir(&fifo).expect("dir");
+    // `mkfifo(2)`, not the tool: a forked child would hold other tests' lock files for a moment.
+    let path =
+        std::ffi::CString::new(fifo.join(LOCK_FILE).as_os_str().as_encoded_bytes()).expect("path");
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+    refused(&fifo);
+
+    let link = root.path().join("link");
+    ensure_private_dir(&link).expect("dir");
+    std::os::unix::fs::symlink(root.path().join("elsewhere"), link.join(LOCK_FILE))
+        .expect("symlink");
+    refused(&link);
+}
+
+#[test]
+fn raw_frames_round_trip_and_refuse_descriptors() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("ns");
+    let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
+    let mut client = connect(&dir, &PeerRequirement::SameUser).expect("connect");
+    let mut accepted = server.accept_raw().expect("accept");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    client
+        .send_raw_frame_until(b"\x00\xffraw", Some(deadline))
+        .expect("send");
+    let limit = ReadLimit::new(deadline, None);
+    assert_eq!(
+        accepted.recv_raw_frame_limited(limit).expect("recv"),
+        b"\x00\xffraw",
+        "the bytes as sent"
+    );
+    let file = tempfile::tempfile().expect("file");
+    client.send(b"x", Some(file.as_fd())).expect("send fd");
+    assert!(
+        matches!(
+            accepted.recv_raw_frame_limited(limit),
+            Err(IpcError::Malformed(_))
+        ),
+        "a descriptor is refused"
+    );
+    let too_big = vec![0u8; MAX_MESSAGE_BYTES + 1];
+    assert!(
+        matches!(
+            client.send_raw_frame_until(&too_big, Some(deadline)),
+            Err(IpcError::Codec(_))
+        ),
+        "over the frame limit"
+    );
+}
+
+#[test]
+fn the_running_cdhash_comes_from_the_kernel_and_matches_the_signed_binary() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (_server, accepted, client) = pair(root.path());
+    let exe = std::env::current_exe().expect("exe");
+    let on_disk = super::auth::executable_cdhash(&exe);
+    assert!(
+        on_disk.is_some(),
+        "the test binary is signed (at least by the linker)"
+    );
+    assert_eq!(
+        accepted.peer_running_cdhash(),
+        on_disk,
+        "the client's, from the kernel"
+    );
+    assert_eq!(
+        client.peer_running_cdhash(),
+        on_disk,
+        "the server's, from the kernel"
+    );
+}

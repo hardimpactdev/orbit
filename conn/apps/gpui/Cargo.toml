@@ -30,6 +30,8 @@ conn-panel-device = { path = "crates/conn-panel-device" }
 conn-panel-diff = { path = "crates/conn-panel-diff" }
 conn-panel-files = { path = "crates/conn-panel-files" }
 conn-panel-proto = { path = "../../crates/conn-panel-proto" }
+conn-panel-service = { path = "crates/conn-panel-service" }
+conn-panel-service-proto = { path = "crates/conn-panel-service-proto" }
 conn-panel-terminal = { path = "crates/conn-panel-terminal" }
 conn-panel-web-toolbar = { path = "crates/conn-panel-web-toolbar" }
 conn-preview-driver = { path = "crates/conn-preview-driver" }

@@ -18,6 +18,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::time::{Duration, Instant};
 
 /// `POSIX_SPAWN_SETSID` from `<spawn.h>` (not in `libc`).
 const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
@@ -115,23 +116,31 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 
 /// One more descriptor the child inherits, announced to it as `<flag> <number>`.
 #[derive(Debug)]
-pub(crate) struct InheritFd<'a> {
+pub struct InheritFd<'a> {
     /// The descriptor.
-    pub(crate) fd: BorrowedFd<'a>,
+    pub fd: BorrowedFd<'a>,
     /// The argument naming it.
-    pub(crate) flag: &'a str,
+    pub flag: &'a str,
 }
 
 /// A spawned child and its output pipes.
 #[derive(Debug)]
-pub(crate) struct Spawned {
-    pub(crate) child: SpawnedChild,
-    pub(crate) stdout: File,
-    pub(crate) stderr: File,
+pub struct Spawned {
+    /// The child, which this process reaps.
+    pub child: SpawnedChild,
+    /// The read end of the child's `stdout` pipe (close-on-exec).
+    pub stdout: File,
+    /// The read end of the child's `stderr` pipe (close-on-exec).
+    pub stderr: File,
 }
 
 /// Spawns `exe` with `args` detached (see the module docs).
-pub(crate) fn spawn_detached(
+///
+/// # Errors
+///
+/// An argument or path holding a NUL byte, or the error of the pipe, `posix_spawn` setup or
+/// `posix_spawn` itself; nothing is left open or running then.
+pub fn spawn_detached(
     exe: &Path,
     args: &[OsString],
     inherit: Option<InheritFd<'_>>,
@@ -257,16 +266,18 @@ pub(crate) fn spawn_detached(
     })
 }
 
-/// A child process this process spawned and reaps.
+/// A child process this process spawned and reaps. Dropping it neither waits nor kills: hand a
+/// child that may still run to [`SpawnedChild::reap_eventually`] instead.
 #[derive(Debug)]
-pub(crate) struct SpawnedChild {
+pub struct SpawnedChild {
     pid: libc::pid_t,
     status: Option<ExitStatus>,
 }
 
 impl SpawnedChild {
     /// The process id.
-    pub(crate) fn id(&self) -> u32 {
+    #[must_use]
+    pub fn id(&self) -> u32 {
         self.pid.unsigned_abs()
     }
 
@@ -294,14 +305,58 @@ impl SpawnedChild {
     }
 
     /// The exit status if the child has exited (and is reaped now), else `None`.
-    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    ///
+    /// # Errors
+    ///
+    /// The error from `waitpid`.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.wait_with(libc::WNOHANG)
     }
 
     /// Waits for the child to exit and reaps it.
-    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
+    ///
+    /// # Errors
+    ///
+    /// The error from `waitpid`.
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.wait_with(0)?
             .ok_or_else(|| io::Error::other("waitpid returned without a status"))
+    }
+
+    /// Waits at most `timeout` for the child to exit on its own and reaps it; `None` when it
+    /// still runs then. It polls with `WNOHANG`, so it never blocks past the timeout.
+    ///
+    /// # Errors
+    ///
+    /// The error from `waitpid`.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        let mut pause = Duration::from_millis(1);
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(Some(status));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(20));
+        }
+    }
+
+    /// Gives the child `grace` to exit on its own ([`SpawnedChild::wait_timeout`]), then sends
+    /// `SIGKILL` and reaps it. Returns its exit status, and whether it had to be killed.
+    ///
+    /// # Errors
+    ///
+    /// The error from `waitpid` or `kill`.
+    pub fn wait_or_kill(&mut self, grace: Duration) -> io::Result<(ExitStatus, Exit)> {
+        if let Some(status) = self.wait_timeout(grace)? {
+            return Ok((status, Exit::Natural));
+        }
+        self.kill()?;
+        Ok((self.wait()?, Exit::Killed))
     }
 
     /// Hands the child to a thread of its own that waits for it to exit and reaps it, so a
@@ -312,7 +367,7 @@ impl SpawnedChild {
     ///
     /// When the thread cannot start, the error and the child itself, still unreaped and owned
     /// by the caller (see [`SpawnedChild::reap_eventually`]).
-    pub(crate) fn reap_in_background(
+    pub fn reap_in_background(
         self,
     ) -> Result<std::thread::JoinHandle<io::Result<ExitStatus>>, (io::Error, Self)> {
         Self::reap_in_background_with(self, |name, child| {
@@ -368,12 +423,16 @@ impl SpawnedChild {
     /// Reaps the child in the background, or, when no thread can start, keeps it in a
     /// process-wide list that every later call reaps with `WNOHANG` first, so the child is never
     /// lost unreaped nor waited for here.
-    pub(crate) fn reap_eventually(self) {
+    pub fn reap_eventually(self) {
         reap_eventually_with(self, Self::reap_in_background);
     }
 
     /// Sends `SIGKILL`, unless the child is already reaped (its pid may be reused).
-    pub(crate) fn kill(&mut self) -> io::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// The error from `kill`.
+    pub fn kill(&mut self) -> io::Result<()> {
         if self.status.is_some() {
             return Ok(());
         }
@@ -383,6 +442,15 @@ impl SpawnedChild {
         }
         Ok(())
     }
+}
+
+/// How a child ended under [`SpawnedChild::wait_or_kill`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// It exited on its own within the grace.
+    Natural,
+    /// It was still running and got `SIGKILL`.
+    Killed,
 }
 
 /// Children whose reaper thread could not start, reaped with `WNOHANG` at every later
@@ -466,7 +534,6 @@ pub(crate) fn raw_fd_flags(fd: libc::c_int) -> libc::c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     /// Whether `pid` names any process, a zombie included.
     fn exists(pid: u32) -> bool {
@@ -511,6 +578,31 @@ mod tests {
             assert!(Instant::now() < deadline, "{pid} was never reaped");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn wait_timeout_is_bounded_and_wait_or_kill_kills_a_child_that_stays() {
+        let mut quick = sh("exit 5");
+        let status = quick
+            .wait_timeout(Duration::from_secs(10))
+            .expect("wait")
+            .expect("it exited");
+        assert_eq!(status.code(), Some(5), "its own status");
+
+        let mut slow = sh("sleep 30");
+        let started = Instant::now();
+        assert!(
+            slow.wait_timeout(Duration::from_millis(100))
+                .expect("wait")
+                .is_none(),
+            "still running"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded");
+        let pid = slow.id();
+        let (status, how) = slow.wait_or_kill(Duration::from_millis(50)).expect("kill");
+        assert_eq!(how, Exit::Killed, "it had to be killed");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "by SIGKILL");
+        assert!(!exists(pid), "and reaped");
     }
 
     #[test]

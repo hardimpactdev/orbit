@@ -1,0 +1,35 @@
+[package]
+name = "conn-panel-service"
+description = "The persistent web-panel service: per-panel loopback HTTP bridges that outlive Commander."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# No GPUI, no CEF, no Commander crates: the service is the panel bridges' daemon and nothing else.
+[dependencies]
+conn-panel-service-proto.workspace = true
+conn-web.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "conn-panel-service"
+path = "src/main.rs"
+
+# Multi-process proof: real service daemons and real shell processes (macOS only).
+[[test]]
+name = "multi_process"
+# Its own `main` runs the scenarios one at a time and serves the shell processes it spawns.
+harness = false
+
+[lints]
+workspace = true

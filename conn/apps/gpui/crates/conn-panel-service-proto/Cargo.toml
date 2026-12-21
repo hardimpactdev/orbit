@@ -1,0 +1,19 @@
+[package]
+name = "conn-panel-service-proto"
+description = "Desktop-private wire protocol between Commander and the persistent web-panel service."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true
