@@ -18,7 +18,9 @@ use orbit_extension::{
 };
 use orbit_proto::instance_check::Commit;
 
-use crate::github::{CheckRun, CommitStatus, Error, PullRequest, Refresh, RepositoryClient};
+use crate::github::{
+    CheckRun, CommitStatus, Error, PullRequest, QueueState, Refresh, RepositoryClient,
+};
 
 mod reactive;
 mod red_ci;
@@ -122,7 +124,8 @@ impl TaskMergeQueue for PullRequestReactions {
                 .map_err(github_error)?;
             // Only `Open` counts: a closed pull request is neither open nor taken for merged here.
             let open = state(&pull)? == PullRequestState::Open;
-            let queued = open && queued(&repository, &pull, &head).await?;
+            let queued =
+                open && queue_state(&repository, &pull, &head).await? == QueueState::Queued;
             Ok(LivePullRequest {
                 number: pull.number,
                 head,
@@ -153,7 +156,7 @@ impl TaskMergeQueue for PullRequestReactions {
             let pull = repository.pull(number).await?;
             let head =
                 Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
-            if queued(&repository, &pull, &head).await? {
+            if queue_state(&repository, &pull, &head).await? == QueueState::Queued {
                 repository
                     .github
                     .dequeue(&pull.node_id)
@@ -244,9 +247,10 @@ async fn close(project: i64, number: u64) -> HostResult<PullRequestState> {
         return Ok(live);
     }
     let head = Commit::parse(&pull.head.sha).ok_or_else(crate::conflict::github_unavailable)?;
-    if queued(&repository, &pull, &head)
+    if queue_state(&repository, &pull, &head)
         .await
         .map_err(unavailable)?
+        == QueueState::Queued
     {
         repository
             .github
@@ -471,8 +475,10 @@ async fn admit(
     if !ci_green(repository, &head).await? {
         return Err(ci_not_green());
     }
-    if queued(repository, pull, &head).await? {
-        return Ok(());
+    match queue_state(repository, pull, &head).await? {
+        QueueState::Queued => return Ok(()),
+        QueueState::Unavailable => return Err(merge_queue_unavailable()),
+        QueueState::Available => {}
     }
     enqueue(host, repository, pull, head).await
 }
@@ -508,14 +514,15 @@ async fn ci_green(repository: &Repository, head: &Commit) -> HostResult<bool> {
     Ok(green_ci(&runs, &statuses))
 }
 
-pub(super) async fn queued(
+/// The merge queue state of `pull` at `head`: queued, admissible to its base branch's queue, or without a queue.
+pub(super) async fn queue_state(
     repository: &Repository,
     pull: &PullRequest,
     head: &Commit,
-) -> HostResult<bool> {
+) -> HostResult<QueueState> {
     repository
         .github
-        .queued(&pull.node_id, head.as_str())
+        .queue_state(&pull.node_id, head.as_str())
         .await
         .map_err(github_error)
 }
@@ -549,6 +556,13 @@ async fn enqueue(
             {
                 return Err(conflicted(pull.number));
             }
+            // The base branch's merge queue may have been turned off since the queue read.
+            if matches!(
+                queue_state(repository, pull, &head).await,
+                Ok(QueueState::Unavailable)
+            ) {
+                return Err(merge_queue_unavailable());
+            }
             Err(github_error(Error::GraphQl))
         }
         Err(error) => Err(github_error(error)),
@@ -563,6 +577,15 @@ fn conflicted(number: u64) -> Refusal {
         format!(
             "GitHub reports a merge conflict on pull request #{number}. A conflict round resolves it; use task:resolve-conflicts if none started."
         ),
+    )
+}
+
+/// GitHub refuses to enqueue onto a base branch without a merge queue. Admission stops before the mutation and starts
+/// again once the repository enables one.
+pub(super) fn merge_queue_unavailable() -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.merge_queue_unavailable",
+        "GitHub's merge queue is not enabled for the pull request's base branch.",
     )
 }
 
@@ -712,6 +735,13 @@ fn service_error(_: laravel::Error) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_base_branch_without_a_merge_queue_refuses_as_a_recorded_conflict() {
+        let refusal = merge_queue_unavailable();
+        assert_eq!(refusal.status, 409);
+        assert_eq!(refusal.code, "tasks.pr_merge.merge_queue_unavailable");
+    }
 
     #[test]
     fn a_closed_pull_request_is_merged_only_on_githubs_own_merged_answer() {

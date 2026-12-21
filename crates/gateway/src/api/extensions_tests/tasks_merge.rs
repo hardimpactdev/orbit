@@ -44,6 +44,9 @@ mod cancel;
 #[path = "tasks_merge/red_ci.rs"]
 mod red_ci;
 
+#[path = "tasks_merge/merge_queue.rs"]
+mod merge_queue;
+
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -99,6 +102,8 @@ struct GitHub {
     closed: Vec<u64>,
     /// GitHub merges the pull request just before Orbit's close reaches it, so the close is refused with `422`.
     merge_on_close: bool,
+    /// The base branch has no GitHub merge queue while set: GitHub refuses each enqueue.
+    no_merge_queue: bool,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -508,7 +513,10 @@ async fn graphql(
             .queued
             .contains(&number)
             .then(|| json!({"id": format!("MQ_{number}")}));
-        return Json(json!({"data":{"node":{"headRefOid": head, "mergeQueueEntry": entry}}}));
+        let queue = (!github.no_merge_queue).then(|| json!({"id": "MQ_1"}));
+        return Json(json!({"data":{"node":{
+            "headRefOid": head, "mergeQueue": queue, "mergeQueueEntry": entry
+        }}}));
     }
     if query.contains("dequeuePullRequest") {
         if github.dequeue_fails {
@@ -526,6 +534,9 @@ async fn graphql(
     let input = &body["variables"]["input"];
     let number = pr_number(&input["pullRequestId"]);
     github.enqueues.push(number);
+    if github.no_merge_queue {
+        return Json(json!({"errors":[{"message":"Merge queue is not enabled for this branch"}]}));
+    }
     match number {
         42 => assert_eq!(input["expectedHeadOid"], HEAD),
         49 => return Json(json!({"errors":[{"message":"head changed before enqueue"}]})),

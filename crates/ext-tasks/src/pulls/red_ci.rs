@@ -12,7 +12,7 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use super::{
-    Repository, TASKS, connected_repository, enabled, github_error, queued,
+    QueueState, Repository, TASKS, connected_repository, enabled, github_error, queue_state,
     repairs::{self, Shared},
     resolve_services, state,
 };
@@ -485,7 +485,7 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
 
 /// Takes the pull request out of GitHub's merge queue, if it is queued on `head`.
 async fn withdraw(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<()> {
-    if queued(repository, pull, head).await? {
+    if queue_state(repository, pull, head).await? == QueueState::Queued {
         repository
             .github
             .dequeue(&pull.node_id)
