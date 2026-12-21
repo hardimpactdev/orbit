@@ -26,6 +26,8 @@
 //! The display binding's `attempt_id` names a Tasks conversation row (`task_agent_conversations`) that this crate does
 //! not own. Each write and read asks [`Attempts`] whether it still exists; a missing row is no binding.
 
+mod delivery;
+
 use std::future::Future;
 
 use chrono::{DateTime, Utc};
@@ -95,9 +97,20 @@ pub struct Capture {
     pub payload: Map<String, Value>,
 }
 
+/// Only an explicit request changes the idempotency fingerprint. An Instance caller
+/// also gets delivery when it sends the same body it used before delivery existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerNotification {
+    None,
+    Automatic,
+    Requested,
+}
+
 /// One annotation to accept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAnnotation {
+    pub notification: OwnerNotification,
+    pub screenshot_expected: bool,
     pub capture: Capture,
     /// The authenticated caller that sent it.
     pub created_by: String,
@@ -118,6 +131,7 @@ pub struct RequestKey {
 /// One annotation as its owner sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Annotation {
+    pub screenshot_state: String,
     pub id: i64,
     pub project_id: i64,
     pub instance_id: Option<i64>,
@@ -239,7 +253,7 @@ pub fn capture_fingerprint(capture: &Capture) -> String {
 /// out: the resolver derives it from the capture.
 #[must_use]
 pub fn request_fingerprint(new: &NewAnnotation) -> String {
-    sha256(&json!({
+    let mut request = json!({
         "capture_environment_id": new.capture.environment_id,
         "capture_id": new.capture.capture_id,
         "capture": capture_fingerprint(&new.capture),
@@ -247,14 +261,22 @@ pub fn request_fingerprint(new: &NewAnnotation) -> String {
         "owner_thread_id": new.owner.thread_id,
         "task_id": new.binding.task_id,
         "attempt_id": new.binding.attempt_id,
-    }))
+    });
+    // Preserve existing request keys for intakes with the defaults.
+    if new.notification == OwnerNotification::Requested {
+        request["notify_owner"] = json!(true);
+    }
+    if new.screenshot_expected {
+        request["screenshot"] = json!("expected");
+    }
+    sha256(&request)
 }
 
 macro_rules! columns {
     () => {
         "id, project_id, instance_id, number, revision, status, comment, payload, summary, question, surface,
          capture_environment_id, capture_id, created_by, owner_environment_id, owner_thread_id, task_id, attempt_id,
-         claimant_thread_id, claimed_at, completed_at, created_at, updated_at"
+         claimant_thread_id, claimed_at, completed_at, created_at, updated_at, screenshot_state"
     };
 }
 
@@ -297,6 +319,7 @@ fn row(r: &Row) -> Result<Annotation> {
         completed_at: opt_time(r, 20)?,
         created_at: time(r, 21)?,
         updated_at: time(r, 22)?,
+        screenshot_state: r.try_get(23)?,
     })
 }
 
@@ -360,7 +383,7 @@ async fn known_capture(
     .select_one()
     .await?;
     if let Some(r) = live {
-        if r.try_get::<String>(23)? != fingerprint {
+        if r.try_get::<String>(24)? != fingerprint {
             return Ok(Some(Intake::CaptureConflict));
         }
         let annotation = seen(&r, attempts).await?;
@@ -462,8 +485,8 @@ pub async fn intake(
         let id: i64 = sql(
             "INSERT INTO annotations (project_id, instance_id, number, revision, status, comment, payload, surface,
                  capture_environment_id, capture_id, capture_fingerprint, created_by, owner_environment_id,
-                 owner_thread_id, task_id, attempt_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 1, 'todo', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
+                 owner_thread_id, task_id, attempt_id, created_at, updated_at, screenshot_state)
+             VALUES (?1, ?2, ?3, 1, 'todo', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16)
              RETURNING id",
         )?
         .bind(new.project_id)
@@ -481,6 +504,7 @@ pub async fn intake(
         .bind(binding.task_id)
         .bind(binding.attempt_id)
         .bind(ts(now))
+        .bind(if new.screenshot_expected { "expected" } else { "none" })
         .scalar()
         .await?
         .ok_or_else(|| laravel::Error::msg("INSERT RETURNING gave no id"))?;
@@ -491,6 +515,9 @@ pub async fn intake(
         let created = visible(id, &new.owner, attempts)
             .await?
             .ok_or_else(|| laravel::Error::msg("inserted annotation missing"))?;
+        if new.notification != OwnerNotification::None {
+            delivery::replace(&created, now).await?;
+        }
         Ok(Intake::Created(created))
     })
     .await
@@ -771,10 +798,17 @@ pub async fn complete(
     .await
 }
 
-/// The answer to a comment edit.
+/// A comment edit, a missing screenshot report, or both.
+#[derive(Debug, Clone, Copy)]
+pub struct Patch<'a> {
+    pub comment: Option<&'a str>,
+    pub screenshot_missing: bool,
+}
+
+/// The answer to an annotation edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edit {
-    /// The annotation with its new comment and revision.
+    /// The annotation after the patch.
     Edited(Box<Annotation>),
     /// No such annotation, or another thread owns it.
     NotFound,
@@ -788,48 +822,56 @@ pub enum Edit {
     Archived,
 }
 
-/// Replaces `owner`'s comment on `id` with `comment` trimmed, if it is still at `expected_revision` and not `done`.
-/// Its capture, status, claim and number are kept. A blank comment changes nothing.
-pub async fn edit_comment(
+/// A screenshot report, like an upload, releases the original revision without editing the comment.
+pub async fn edit(
     id: i64,
     owner: &Owner,
     expected_revision: i64,
-    comment: &str,
+    patch: Patch<'_>,
     attempts: &impl Attempts,
     now: DateTime<Utc>,
 ) -> Result<Edit> {
-    let comment = comment.trim();
-    if comment.is_empty() {
+    let comment = patch.comment.map(str::trim);
+    if comment == Some("") {
         return Ok(Edit::Blank);
     }
     super::transaction(async |_| {
         if bound_to_archived(id, owner).await? {
             return Ok(Edit::Archived);
         }
-        let edited = sql(
-            "UPDATE annotations SET comment = ?5, revision = revision + 1, updated_at = ?6
+        let edited = sql("UPDATE annotations SET comment = coalesce(?5, comment),
+                revision = revision + (?5 IS NOT NULL), updated_at = ?6,
+                screenshot_state = CASE WHEN ?7 AND screenshot_state = 'expected'
+                                        THEN 'missing' ELSE screenshot_state END
              WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3 AND revision = ?4
-               AND status <> 'done'",
-        )?
+               AND (?5 IS NULL OR status <> 'done')
+               AND (?5 IS NOT NULL OR (?7 AND screenshot_state = 'expected'))")?
         .bind(id)
         .bind(&owner.environment_id)
         .bind(&owner.thread_id)
         .bind(expected_revision)
         .bind(comment)
         .bind(ts(now))
+        .bind(patch.screenshot_missing)
         .update()
         .await?;
         let Some(a) = visible(id, owner, attempts).await? else {
             return Ok(Edit::NotFound);
         };
         if edited > 0 {
+            if patch.screenshot_missing {
+                delivery::release(id, now).await?;
+            }
             record_change(id, a.project_id, owner, now).await?;
             return Ok(Edit::Edited(Box::new(a)));
         }
-        Ok(if a.status == Status::Done {
+        Ok(if comment.is_some() && a.status == Status::Done {
             Edit::Finished(Box::new(a))
-        } else {
+        } else if a.revision != expected_revision {
             Edit::Stale(Box::new(a))
+        } else {
+            // A repeated or late report cannot undo an upload.
+            Edit::Edited(Box::new(a))
         })
     })
     .await
@@ -892,6 +934,7 @@ pub async fn reassign(
                 log_change(id, a.project_id, to, now).await?;
             }
             crate::realtime::annotation_invalidated().await?;
+            delivery::replace(&a, now).await?;
             return Ok(Reassign::Reassigned(a));
         }
         Ok(visible(id, from, attempts)
@@ -993,7 +1036,7 @@ pub async fn purge_archived(task_ids: &[i64], now: DateTime<Utc>) -> Result<Purg
             touched.extend(
                 sql("SELECT id, project_id, owner_environment_id, owner_thread_id FROM annotations
                      WHERE task_id = ?1
-                       AND (payload <> '{}' OR id IN (SELECT annotation_id FROM annotation_assets))")?
+                       AND (payload <> '{}' OR screenshot_state <> 'none' OR id IN (SELECT annotation_id FROM annotation_assets))")?
                 .bind(task_id)
                 .select()
                 .await?,
@@ -1010,8 +1053,8 @@ pub async fn purge_archived(task_ids: &[i64], now: DateTime<Utc>) -> Result<Purg
                 .bind(task_id)
                 .delete()
                 .await?;
-            sql("UPDATE annotations SET payload = '{}', revision = revision + 1, updated_at = ?2
-                 WHERE task_id = ?1 AND payload <> '{}'")?
+            sql("UPDATE annotations SET payload = '{}', screenshot_state = 'none', revision = revision + 1, updated_at = ?2
+                 WHERE task_id = ?1 AND (payload <> '{}' OR screenshot_state <> 'none')")?
             .bind(task_id)
             .bind(ts(now))
             .update()
@@ -1089,8 +1132,17 @@ async fn log_change(id: i64, project_id: i64, owner: &Owner, now: DateTime<Utc>)
     Ok(())
 }
 
-/// Logs a change for the owner of `id` as it stands now, if it exists: for a write that changes what its owner sees
-/// without a store transition here, such as an attached screenshot.
+/// Record an upload in the transaction that attached the asset.
+pub(crate) async fn screenshot_stored(id: i64, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE annotations SET screenshot_state = 'stored' WHERE id = ?1")?
+        .bind(id)
+        .update()
+        .await?;
+    delivery::release(id, now).await?;
+    record_owner_change(id, now).await
+}
+
+/// Logs a change for the current owner of `id`, if it exists.
 pub async fn record_owner_change(id: i64, now: DateTime<Utc>) -> Result<()> {
     let current = sql(
         "SELECT project_id, owner_environment_id, owner_thread_id FROM annotations WHERE id = ?1",
@@ -1295,6 +1347,8 @@ mod tests {
         let mut payload = Map::new();
         payload.insert("origin".into(), "https://shop.example.com".into());
         NewAnnotation {
+            notification: OwnerNotification::None,
+            screenshot_expected: false,
             capture: Capture {
                 environment_id: "env-1".into(),
                 capture_id: capture_id.into(),
@@ -1331,6 +1385,181 @@ mod tests {
             _ => "SELECT count(*) FROM annotation_tombstones",
         };
         sql(query).unwrap().scalar().await.unwrap().unwrap()
+    }
+
+    async fn pending() -> Annotation {
+        let mut request = new(project("shop", "SHP").await, "cap", "Private");
+        request.notification = OwnerNotification::Requested;
+        request.screenshot_expected = true;
+        created(intake(&request, None, &NoTasks, Utc::now()).await.unwrap())
+    }
+
+    async fn delivery_state() -> Option<String> {
+        sql("SELECT state FROM annotation_deliveries")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_delivery_row_written_in_the_change_transaction() {
+        crate::db::transaction(async |_| {
+            let a = pending().await;
+            assert_eq!(
+                delivery_state().await.as_deref(),
+                Some("waiting_screenshot")
+            );
+            edit(
+                a.id,
+                &a.owner,
+                a.revision,
+                Patch {
+                    comment: None,
+                    screenshot_missing: true,
+                },
+                &NoTasks,
+                Utc::now(),
+            )
+            .await?;
+            assert_eq!(delivery_state().await.as_deref(), Some("ready"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_delivery_rolled_back_change_writes_no_row() {
+        let result: Result<()> = crate::db::transaction(async |_| {
+            pending().await;
+            assert!(delivery_state().await.is_some());
+            Err(laravel::Error::msg("rollback"))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(delivery_state().await, None);
+        assert_eq!(count("annotations").await, 0);
+    }
+
+    async fn moved(a: &Annotation) {
+        assert!(matches!(
+            reassign(
+                a.id,
+                &a.owner,
+                a.revision,
+                &owner("t2"),
+                Binding::default(),
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            Reassign::Reassigned(_)
+        ));
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_delivery_reassignment_replaces_pending() {
+        let a = pending().await;
+        moved(&a).await;
+        let rows = sql("SELECT revision, thread_id, state FROM annotation_deliveries")
+            .unwrap()
+            .select()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].try_get::<i64>(0).unwrap(), a.revision + 1);
+        assert_eq!(rows[0].try_get::<String>(1).unwrap(), "t2");
+        assert_eq!(rows[0].try_get::<String>(2).unwrap(), "waiting_screenshot");
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_delivery_removal_cancels_pending() {
+        let a = pending().await;
+        remove(a.id, &a.owner, Utc::now()).await.unwrap();
+        assert_eq!(delivery_state().await, None);
+    }
+
+    fn call(a: Annotation) -> orbit_proto::rpc::AnnotationDeliver {
+        orbit_proto::rpc::AnnotationDeliver {
+            instance_id: None,
+            environment_id: a.owner.environment_id,
+            thread_id: a.owner.thread_id,
+            annotation_id: a.id,
+            revision: a.revision,
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_delivery_stale_ack_is_ignored() {
+        use orbit_proto::rpc::AnnotationDeliverReply;
+        crate::db::transaction(async |_| {
+            let a = pending().await;
+            moved(&a).await;
+            delivery::release(a.id, Utc::now()).await?;
+            let mut request = call(a);
+            let ack = Ok(AnnotationDeliverReply { posted: false });
+            delivery::acknowledge(&request, ack.clone()).await?;
+            request.revision += 1;
+            delivery::acknowledge(&request, ack.clone()).await?;
+            assert_eq!(delivery_state().await.as_deref(), Some("ready"));
+            request.thread_id = "t2".into();
+            delivery::acknowledge(&request, ack).await?;
+            assert_eq!(delivery_state().await.as_deref(), Some("delivered"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn refusal(message: &str, state: &str) {
+        crate::db::transaction(async |_| {
+            let a = pending().await;
+            delivery::release(a.id, Utc::now()).await?;
+            delivery::acknowledge(&call(a), Err(message.to_owned())).await?;
+            assert_eq!(delivery_state().await.as_deref(), Some(state));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_delivery_thread_missing_is_permanent() {
+        refusal("conn.thread_missing: removed", "failed").await;
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_delivery_annotation_missing_is_permanent() {
+        refusal("conn.annotation_missing", "failed").await;
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_delivery_unknown_kind_stays_pending() {
+        refusal("rpc.unknown: annotation.deliver", "ready").await;
+    }
+
+    #[test]
+    fn annotation_delivery_pending_survives_restart() {
+        use laravel::crypt::{Cipher, Encrypter};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        for first in [true, false] {
+            let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+            let app = crate::testing::file_builder(&path, &key, agent).create();
+            laravel::testing::__run(app.scope(async || {
+                crate::app::migrate().await.unwrap();
+                if first {
+                    pending().await;
+                }
+                assert_eq!(
+                    delivery_state().await.as_deref(),
+                    Some("waiting_screenshot")
+                );
+            }));
+        }
     }
 
     /// Attempt 7 exists; nothing else does.

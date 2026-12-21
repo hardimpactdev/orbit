@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: annotation:deliver
   %% kind: annotation.deliver
   %% scope: one annotation delivered to its owning thread, after an intake from an Instance caller, an intake with `notify_owner: true`, or a reassignment
-  %% not built yet: the pending delivery record, the `annotation.deliver` call, the Factory post, and the `screenshot` and `notify_owner` intake fields
+  %% not built yet: Technician forwarding, Factory posting and reconnect or wake resends
   autonumber
   %% lane G icon=gateway pill=hub tone=blue
   %% lane D icon=database pill=records tone=purple
@@ -26,11 +26,15 @@ sequenceDiagram
   end
   G->>T: annotation.deliver after commit<br/>NATS call to the node that serves the owning environment
   %%> Request:
-  %%> - the annotation as the owner sees it, its revision, and the owner `(environment_id, thread_id)`
+  %%> - only `annotation_id`, `revision`, `environment_id`, `thread_id` and, for an Instance owner, `instance_id`
   alt node offline or Instance asleep
     G-xT: No answer<br/>the delivery stays pending
     %%> What it does:
     %%> - Hub resends every pending delivery for that node when the node reconnects, and for that Instance when it wakes; it never resends on a timer
+  else conn.thread_missing or conn.annotation_missing
+    G->>D: Mark the matching delivery failed permanently
+  else unsupported call or other error
+    Note over G: Keep the delivery pending
   else delivered
     T->>F: Hand the annotation to the Factory<br/>Instance Factory or host Factory
     F->>F: Post one user message into the thread<br/>idempotent on annotation id and revision
@@ -38,6 +42,7 @@ sequenceDiagram
     %%> - the same annotation id and revision posted again changes nothing, so a resend never duplicates the message
     %%> - a missing screenshot is named in the message
     F-->>T: Posted
-    T-->>G: Delivered
-    G->>D: Mark the delivery done
+    T-->>G: posted true or false
+    G->>D: Mark done only for the same annotation, revision and owner
+    %%> - reassignment replaces the delivery and removal cancels it, so late replies have no effect
   end

@@ -89,6 +89,34 @@ async fn inventory(node: &str) -> db::Result<conn::Inventory> {
     Ok(conn::Inventory { instances })
 }
 
+/// Route by the owner environment, independently of the capture's destination.
+pub(crate) async fn annotation_deliver(
+    state: &AppState,
+    call: &mut rpc::AnnotationDeliver,
+) -> db::Result<Result<rpc::AnnotationDeliverReply, String>> {
+    let Some(node) = db::conn::serving_node(&call.environment_id).await? else {
+        return Ok(Err("conn.node_unavailable".into()));
+    };
+    let Some(seal) = db::node_seal_key(&node).await?.flatten() else {
+        return Ok(Err("conn.node_unavailable".into()));
+    };
+    call.instance_id = db::conn::by_environment(&call.environment_id)
+        .await?
+        .map(|env| u64::try_from(env.instance_id))
+        .transpose()
+        .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
+    Ok(state
+        .bus
+        .call_retrying(
+            &node,
+            &seal,
+            call,
+            PROMPT_TIMEOUT,
+            crate::operations::call_retry_window(state, &node),
+        )
+        .await)
+}
+
 pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
     let target = target(call.instance_id).await?;
     let reply = state

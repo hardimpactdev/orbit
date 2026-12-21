@@ -2,7 +2,7 @@
 title: "annotation:update"
 sidebarTitle: "annotation:update"
 openapi: "/openapi.json PATCH /api/v1/annotations/{annotation}"
-description: "Edit a Hub annotation's comment at an expected revision."
+description: "Edit a Hub annotation’s comment or report a missing screenshot."
 ---
 
 Replaces the owner thread's annotation comment, only while it is still at `expected_revision` and not `done`.
@@ -16,7 +16,7 @@ curl -s -X PATCH "$GATEWAY/api/v1/annotations/12" \
 ## Behavior
 
 - **Comment**: `comment` is trimmed. A blank or whitespace-only comment, or one over 10000 bytes once trimmed, answers `422 validation.failed`.
-- **Kept**: The capture, status, claim, number and summary stay as they are. The revision grows.
+- **Kept**: The capture, status, claim, number and summary stay as they are. A comment edit advances the revision.
 - **Stale revisions**: An annotation that changed since `expected_revision` answers `409 annotation.revision_conflict` with `details.current_revision` and `details.annotation`, the annotation as the owner sees it now.
 - **Done annotations**: A `done` annotation keeps its comment: `409 annotation.done`, with the same details.
 - **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
@@ -26,7 +26,7 @@ curl -s -X PATCH "$GATEWAY/api/v1/annotations/12" \
 - **Change feed**: A committed change advances the annotation change cursor, so a `GET /api/v1/annotations` with `cursor` answers the row, and queues one opaque `annotation.invalidated`. A replay or a refusal does neither.
 - **Instance callers** (planned): Annotator and Factory inside an Instance call this route through the host's Orbit-services door, and the Hub narrows them to that one Instance. `X-Orbit-Instance` without valid node proof is refused. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
 - **Default owner** (planned): An Instance caller may leave out `environment_id` and `thread_id` for the Instance's root task thread. With no active task the answer is `409 annotations.owner_required`.
-- **Missing screenshot** (planned): When an intake said `screenshot: "expected"` and the upload has failed for good, the caller sends `screenshot: "missing"`. The Hub then delivers the text with a note that the image is missing. See [Screenshot timing](/concepts/annotations#screenshot-timing).
+- If an expected upload fails for good, send `screenshot: "missing"` with the owner environment and thread IDs. This releases any waiting delivery. A screenshot report alone needs no `expected_revision` and leaves the revision unchanged. See [Screenshot timing](/concepts/annotations#screenshot-timing).
 - **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the summary.
 
 This operation is HTTP only. No MCP tool offers it.

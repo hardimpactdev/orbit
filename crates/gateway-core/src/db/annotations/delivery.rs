@@ -1,0 +1,102 @@
+//! One current delivery per annotation. Reassignment replaces it and deletion cascades.
+use chrono::{DateTime, Utc};
+use orbit_proto::rpc::{AnnotationDeliver, AnnotationDeliverReply};
+
+use super::{Annotation, Result, sql, ts};
+
+pub(super) async fn replace(a: &Annotation, now: DateTime<Utc>) -> Result<()> {
+    let waiting = a.screenshot_state == "expected";
+    sql("INSERT OR REPLACE INTO annotation_deliveries
+         (annotation_id, revision, environment_id, thread_id, state, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)")?
+    .bind(a.id)
+    .bind(a.revision)
+    .bind(&a.owner.environment_id)
+    .bind(&a.owner.thread_id)
+    .bind(if waiting {
+        "waiting_screenshot"
+    } else {
+        "ready"
+    })
+    .bind(ts(now))
+    .statement()
+    .await?;
+    if !waiting {
+        queue(a.id, a.revision).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn release(id: i64, now: DateTime<Utc>) -> Result<()> {
+    if let Some(revision) = sql(
+        "UPDATE annotation_deliveries SET state = 'ready', updated_at = ?2
+        WHERE annotation_id = ?1 AND state = 'waiting_screenshot' RETURNING revision",
+    )?
+    .bind(id)
+    .bind(ts(now))
+    .scalar()
+    .await?
+    {
+        queue(id, revision).await?;
+    }
+    Ok(())
+}
+
+async fn queue(id: i64, revision: i64) -> Result<()> {
+    laravel::db::after_commit(move || async move {
+        laravel::task::spawn(async move {
+            if let Err(error) = send(id, revision).await {
+                tracing::warn!(id, revision, %error, "annotation delivery remains pending");
+            }
+        });
+        Ok(())
+    })
+    .await
+}
+
+async fn send(id: i64, revision: i64) -> Result<()> {
+    let state = laravel::container::resolve::<crate::AppState>().await?;
+    let Some(row) = sql("SELECT environment_id, thread_id FROM annotation_deliveries
+        WHERE annotation_id = ?1 AND revision = ?2 AND state = 'ready'")?
+    .bind(id)
+    .bind(revision)
+    .select_one()
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut call = AnnotationDeliver {
+        instance_id: None,
+        annotation_id: id,
+        revision,
+        environment_id: row.try_get(0)?,
+        thread_id: row.try_get(1)?,
+    };
+    let answer = crate::conn_relay::annotation_deliver(&state, &mut call).await?;
+    acknowledge(&call, answer).await
+}
+
+pub(super) async fn acknowledge(
+    call: &AnnotationDeliver,
+    answer: std::result::Result<AnnotationDeliverReply, String>,
+) -> Result<()> {
+    // Store refusal codes only. An agent's free-form error can contain private information.
+    let (state, error) = match &answer {
+        Ok(_) => ("delivered", None),
+        Err(message) => {
+            let code = message.split(':').next().unwrap_or_default();
+            match code {
+                "conn.thread_missing" | "conn.annotation_missing" => ("failed", Some(code)),
+                "rpc.unsupported" | "rpc.unknown" | "conn.node_unavailable" => {
+                    ("ready", Some(code))
+                }
+                _ => ("ready", Some("delivery_error")),
+            }
+        }
+    };
+    sql("UPDATE annotation_deliveries SET state = ?5, last_error = ?6, updated_at = ?7
+         WHERE annotation_id = ?1 AND revision = ?2 AND environment_id = ?3 AND thread_id = ?4 AND state = 'ready'")?
+        .bind(call.annotation_id).bind(call.revision).bind(&call.environment_id).bind(&call.thread_id)
+        .bind(state).bind(error).bind(ts(Utc::now())).update().await?;
+    Ok(())
+}

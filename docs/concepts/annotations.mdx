@@ -64,33 +64,33 @@ An Instance caller will also be able to leave out `capture.environment_id`. The 
 
 ## Delivery to the owning thread
 
-After a change the Hub sends the fleet-wide `annotation.invalidated` event, which carries no payload, so on its own it only tells clients to read their lists again. Delivery will send the annotation itself to the thread that owns it. This is planned.
-
-The Hub will record a pending delivery in the same transaction as the change. After the commit, it will send the NATS call `annotation.deliver` to the node that serves the owning environment. That node's Technician (`orbit-agent`) will hand the annotation to the Factory, which will post it into the thread as one user message.
-
-- **Idempotent**: The Factory posts each annotation id and revision at most once, so a resend never duplicates the message.
-- **Resends**: A delivery that does not arrive stays pending. The Hub resends it when the node reconnects or the Instance wakes, never on a timer.
-- **Any Factory**: The owner can be an Instance's Factory or an ordinary host Factory, such as the one on the `nick` Mac, with or without Orbit Instance facts.
+The fleet-wide `annotation.invalidated` event tells clients to read their lists again. It carries no payload.
 
 ### What is delivered
 
-Once delivery is built, the Hub will deliver:
+For these changes the Hub also queues a delivery to the owning thread in the same transaction.
 
-- an intake from an Instance caller;
-- an intake with `notify_owner: true`;
-- a reassignment, to the new owner.
+- An intake from an Instance caller
+- An intake with `notify_owner: true`
+- A reassignment to a new owner
 
-Other intakes, claims, completions, releases, comment edits and removals will not be delivered. They still send `annotation.invalidated`.
+After commit, the Hub sends each ready delivery to the node serving the owner's environment. The NATS call `annotation.deliver` carries only the annotation ID, revision, owner environment and thread IDs, and the Instance ID for an Instance owner. The HTTP request finishes without waiting for a reply.
+
+A reassignment replaces any pending delivery. Removal cancels it. The Hub ignores replies for an earlier revision or owner. Both a new post and a replay count as success. If the node reports `conn.thread_missing` or `conn.annotation_missing`, delivery fails permanently. Other errors and unanswered calls leave the delivery pending across Hub restarts.
+
+<Note>
+Technician forwarding and Factory posting are being built. The Factory will post one message per annotation ID and revision. Resends on reconnect and wake are planned. The Hub never schedules resends on a timer.
+</Note>
 
 ### Screenshot timing
 
-The intake will say whether a screenshot follows (planned), so the thread does not get the text before the image it belongs to:
+The intake says whether a screenshot follows. The annotation reports `screenshot_state` as `none`, `expected`, `stored` or `missing`.
 
 | `screenshot` | Delivery |
 | --- | --- |
 | `"none"` (default) | Right away, after the intake commits. |
 | `"expected"` | After a successful [screenshot upload](/api/annotations/screenshot-upload). |
-| `"missing"` | Sent with [`PATCH`](/api/annotations/update) when an expected upload has failed for good. The Hub then delivers the text with a note that the image is missing. |
+| `"missing"` | Sent with [`PATCH`](/api/annotations/update) when an expected upload has failed for good. The Hub releases the waiting delivery with `screenshot_state` set to `missing`. |
 
 ### Captures on a host Mac
 

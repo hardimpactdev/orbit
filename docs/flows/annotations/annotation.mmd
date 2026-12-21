@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - `POST /annotations/{annotation}/claim` (`annotation:claim`): claim a `todo` annotation for `claimant_thread_id`
   %%> - `POST /annotations/{annotation}/complete` (`annotation:complete`): finish the claim, with an optional `summary` and `claimant_thread_id`
   %%> - `POST /annotations/{annotation}/release` (`annotation:release`): give the claim back to `todo`, with an optional `summary`, or `question: true` with the question as `summary`
-  %%> - `PATCH /annotations/{annotation}` (`annotation:update`): replace the `comment` at `expected_revision`
+  %%> - `PATCH /annotations/{annotation}` (`annotation:update`): replace the `comment` at `expected_revision` or report an expected screenshot as `missing`
   %%> - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): move it to the thread `to` names at `expected_revision`
   %%> - `DELETE /annotations/{annotation}?environment_id&thread_id` (`annotation:delete`): remove it and keep its tombstone
   %%> - HTTP only; the owner is `(environment_id, thread_id)`, because a thread id is unique only within its environment
@@ -56,6 +56,7 @@ sequenceDiagram
         %%> What it does:
         %%> - allocates the Project's next number, which is never used again
         %%> - `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding
+        %%> - an Instance caller or `notify_owner: true` queues one delivery in this transaction, waiting for upload or a missing report if `screenshot` is `expected`
         G-->>C: 201 Created<br/>id · number · revision · capture · owner · binding
       end
     end
@@ -111,6 +112,10 @@ sequenceDiagram
     else todo (complete) or done (release)
       G--xC: 409 annotation.not_claimed<br/>details.status
     end
+  else PATCH: report a missing screenshot
+    G->>D: Mark an expected screenshot missing and release any waiting delivery<br/>check owner, Project access and any supplied revision
+    %%> - a report alone leaves the revision unchanged and cannot replace a stored screenshot
+    %%> - an archived task refuses the change with `409 annotations.task_archived`, a stale revision with `409 annotation.revision_conflict`
   else PATCH: edit the comment
     G->>D: Replace the comment at the expected revision in one statement<br/>owner · trimmed comment · revision + 1
     %%> Requirements:
@@ -128,7 +133,7 @@ sequenceDiagram
       G--xC: 409 annotation.revision_conflict<br/>details.current_revision · details.annotation
     end
   else POST reassign
-    G->>D: Move at the expected revision in one statement<br/>owner · binding · claim ends
+    G->>D: Move at the expected revision and replace delivery in one transaction<br/>owner · binding · claim ends
     %%> Requirements:
     %%> - access to both environments, the old owner holds it (`404 not_found` otherwise) and the caller reaches its Project
     %%> What it does:
@@ -141,7 +146,7 @@ sequenceDiagram
       G--xC: 409 annotation.revision_conflict<br/>details.current_revision
     end
   else DELETE: remove
-    G->>D: Tombstone and delete in one transaction<br/>annotation_tombstones · annotations
+    G->>D: Tombstone, cancel delivery and delete in one transaction<br/>annotation_tombstones · annotations
     %%> What it does:
     %%> - the tombstone keeps the capture's identity, so the capture is never accepted again; a repeat answers `removed: false`
     %%> - the Project is not checked, so an owner that lost it can still remove its own annotation
