@@ -30,6 +30,8 @@ pub mod host_page;
 #[cfg(target_os = "macos")]
 pub mod host_runtime;
 #[cfg(target_os = "macos")]
+pub mod host_staging;
+#[cfg(target_os = "macos")]
 pub mod ipc;
 mod load_error;
 #[cfg(all(target_os = "macos", feature = "cef"))]
@@ -52,6 +54,8 @@ mod profile_lock;
 #[cfg(target_os = "macos")]
 pub mod proxy;
 mod request_policy;
+#[cfg(target_os = "macos")]
+pub mod spawn;
 mod trace;
 mod wheel;
 mod wire;
