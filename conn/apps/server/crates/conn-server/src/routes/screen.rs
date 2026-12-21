@@ -435,6 +435,9 @@ impl ScreenHub {
             ScreenServerMessage::Config { .. } => {
                 let text = server_text(&message);
                 link.config = Some(text.clone());
+                // A new epoch may change dimensions or codec; drop the older decoder record
+                // so a late joiner never sees it paired with the new config.
+                link.avc_config = None;
                 for client in &link.clients {
                     client.queue.push_text(text.clone());
                 }

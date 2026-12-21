@@ -451,6 +451,7 @@ fn open_vm(
                 encoded_width: 1440,
                 encoded_height: 900,
                 mode: None,
+                codec: conn_client::screen::ScreenCodec::H264,
             });
             p.vm.frame_epoch = Some(1);
         });
@@ -582,6 +583,7 @@ fn select_vm(
                 encoded_width: 1440,
                 encoded_height: 900,
                 mode: None,
+                codec: conn_client::screen::ScreenCodec::H264,
             });
             p.vm.frame_epoch = Some(1);
         })
