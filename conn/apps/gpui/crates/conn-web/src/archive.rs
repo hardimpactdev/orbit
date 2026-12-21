@@ -59,16 +59,41 @@ pub(crate) const ARCHIVES: &[Archive] = &[
         file: "cef_binary_156.0.26+g8ea0c73+chromium-156.0.8078.88_macosarm64_minimal.tar.bz2",
         bytes: 134_979_837,
         sha1: "ca4fafe7a9c52d9f28200bb8713971a9662b891c",
-        sha256: crate::CEF_ARCHIVE_SHA256_MACOSARM64,
+        sha256: "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6",
     },
     Archive {
         platform: "macosx64",
         file: "cef_binary_156.0.26+g8ea0c73+chromium-156.0.8078.88_macosx64_minimal.tar.bz2",
         bytes: 141_699_633,
         sha1: "f0f47aa3cdefa7eea54f2e8c6e73c68b4db125f3",
-        sha256: crate::CEF_ARCHIVE_SHA256_MACOSX64,
+        sha256: "28b343526664cacb8d855891ce112c62437684b4d9cbdc55fb5a6d7e5eac18fb",
     },
 ];
+
+// The table keeps literal digests: CI scripts and the CEF cache key read them from this file.
+// They must equal the CEF-free pins in `lib.rs`, so drift fails the build.
+const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+const _: () = assert!(
+    same_str(ARCHIVES[0].sha256, crate::CEF_ARCHIVE_SHA256_MACOSARM64),
+    "arm64 archive digest drifted from lib.rs"
+);
+const _: () = assert!(
+    same_str(ARCHIVES[1].sha256, crate::CEF_ARCHIVE_SHA256_MACOSX64),
+    "x86-64 archive digest drifted from lib.rs"
+);
 
 impl Archive {
     /// Download URL on the official CEF CDN (`+` percent-encoded as `%2B`).
