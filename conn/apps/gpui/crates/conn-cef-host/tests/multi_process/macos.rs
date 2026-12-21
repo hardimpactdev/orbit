@@ -81,6 +81,42 @@ const SCENARIOS: &[(&str, fn())] = &[
         "shutdown_host_closes_pages_and_exits",
         shutdown_host_closes_pages_and_exits,
     ),
+    (
+        "a_second_host_stops_at_the_lock_before_chromium",
+        a_second_host_stops_at_the_lock_before_chromium,
+    ),
+    (
+        "stalled_clients_hold_up_neither_others_nor_the_exit",
+        stalled_clients_hold_up_neither_others_nor_the_exit,
+    ),
+    (
+        "a_first_frame_replaced_shuts_the_host_down_after_its_sender_left",
+        a_first_frame_replaced_shuts_the_host_down_after_its_sender_left,
+    ),
+    (
+        "a_replacing_client_that_waits_gets_the_ack",
+        a_replacing_client_that_waits_gets_the_ack,
+    ),
+    (
+        "sigterm_closes_pages_and_exits_cleanly",
+        sigterm_closes_pages_and_exits_cleanly,
+    ),
+    (
+        "the_host_keeps_logging_after_its_launcher_closed_the_pipes",
+        the_host_keeps_logging_after_its_launcher_closed_the_pipes,
+    ),
+    (
+        "the_disconnect_grace_waits_for_a_client_and_a_client_cancels_it",
+        the_disconnect_grace_waits_for_a_client_and_a_client_cancels_it,
+    ),
+    (
+        "the_idle_exit_waits_while_disconnected_and_fires_with_clients_and_no_page",
+        the_idle_exit_waits_while_disconnected_and_fires_with_clients_and_no_page,
+    ),
+    (
+        "an_unattached_page_is_evicted_while_clients_are_connected",
+        an_unattached_page_is_evicted_while_clients_are_connected,
+    ),
 ];
 
 /// Runs the client role when `CONN_CEF_HOST_TEST_CLIENT` is set, else every scenario whose name
@@ -129,13 +165,28 @@ pub(crate) fn main() {
 struct Daemon {
     child: Child,
     dir: PathBuf,
-    _root: tempfile::TempDir,
+    /// The read end of the daemon's `stderr`, when the scenario pipes it.
+    stderr: Option<std::process::ChildStderr>,
+    _root: Option<tempfile::TempDir>,
 }
 
 impl Daemon {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    /// A daemon with `extra` arguments.
+    fn start_with(extra: &[&str]) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join("ns");
+        let mut daemon = Self::spawn(&dir, extra, false).expect("daemon READY");
+        daemon._root = Some(root);
+        daemon
+    }
+
+    /// Spawns a daemon on `dir` and waits for `READY`; the error is everything it printed when
+    /// it exited without one.
+    fn spawn(dir: &Path, extra: &[&str], pipe_stderr: bool) -> Result<Self, (String, Child)> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_conn-cef-host"))
             .args([
                 "--backend",
@@ -148,38 +199,74 @@ impl Daemon {
                 "8",
                 "--socket-dir",
             ])
-            .arg(&dir)
+            .arg(dir)
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(if pipe_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .spawn()
             .expect("spawn conn-cef-host");
         let stdout = child.stdout.take().expect("daemon stdout");
         let mut line = String::new();
+        // The read end closes when this returns: the host must not care.
         BufReader::new(stdout)
             .read_line(&mut line)
             .expect("daemon READY line");
-        assert!(line.starts_with("READY "), "daemon did not start: {line:?}");
-        Self {
-            child,
-            dir,
-            _root: root,
+        if !line.starts_with("READY ") {
+            return Err((line, child));
         }
+        let stderr = child.stderr.take();
+        Ok(Self {
+            child,
+            dir: dir.to_path_buf(),
+            stderr,
+            _root: None,
+        })
     }
 
     fn client(&self) -> Client {
         Client::spawn(&self.dir)
     }
 
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Sends the daemon `SIGTERM`.
+    fn terminate(&self) {
+        let status = Command::new("/bin/kill")
+            .args(["-TERM", &self.pid().to_string()])
+            .status()
+            .expect("kill -TERM");
+        assert!(status.success(), "SIGTERM delivered");
+    }
+
+    /// Whether the daemon still runs.
+    fn running(&mut self) -> bool {
+        self.child.try_wait().expect("try_wait").is_none()
+    }
+
     /// Waits for the daemon to exit on its own.
-    fn wait_exit(mut self) -> std::process::ExitStatus {
-        let deadline = Instant::now() + Duration::from_millis(WAIT_MS);
+    fn wait_exit(self) -> std::process::ExitStatus {
+        self.wait_exit_within(Duration::from_millis(WAIT_MS)).0
+    }
+
+    /// Waits at most `limit` for the daemon to exit on its own, and says how long it took.
+    fn wait_exit_within(mut self, limit: Duration) -> (std::process::ExitStatus, Duration) {
+        let started = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return status;
+                return (status, started.elapsed());
             }
-            assert!(Instant::now() < deadline, "daemon did not exit");
-            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                started.elapsed() < limit,
+                "daemon did not exit within {limit:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -327,6 +414,8 @@ struct ClientState {
     proxy: Option<HostProxy>,
     pages: HashMap<u64, PageHandle>,
     events: Vec<Value>,
+    /// Connections that never read again (`flood`).
+    stalled: Vec<ipc::Connection>,
 }
 
 fn client_main() {
@@ -336,6 +425,7 @@ fn client_main() {
         proxy: None,
         pages: HashMap::new(),
         events: Vec::new(),
+        stalled: Vec::new(),
     };
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -404,6 +494,12 @@ fn run(state: &mut ClientState, command: &Value) -> Value {
     }
     if op == "raw_hello" {
         return raw_hello(&state.dir, command["channel"].as_str().expect("channel"));
+    }
+    if op == "flood" {
+        return flood(state, command["count"].as_u64().unwrap_or(4000));
+    }
+    if op == "replace" {
+        return replace(&state.dir, command["wait_ack"].as_bool().unwrap_or(false));
     }
     let Some(proxy) = state.proxy.as_ref() else {
         return json!({"error": "not connected"});
@@ -672,6 +768,51 @@ fn raw_hello(dir: &Path, channel: &str) -> Value {
         received.push(serde_json::to_value(message).expect("preamble json"));
     }
     json!({"received": received})
+}
+
+/// Connects, completes the handshake, sends `count` malformed messages (each earns a
+/// `Rejected`), and never reads again: the host's replies pile up until its sends fail.
+fn flood(state: &mut ClientState, count: u64) -> Value {
+    let mut conn = match ipc::connect(&state.dir, &PeerRequirement::SameUser) {
+        Ok(conn) => conn,
+        Err(err) => return json!({"error": err.to_string()}),
+    };
+    if let Err(err) = conn.handshake(&hello(CHANNEL)) {
+        return json!({"error": err.to_string()});
+    }
+    let mut sent = 0u64;
+    for _ in 0..count {
+        // Bounded: once the host dropped this client its socket refuses more.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        if conn.send_until(b"{}", None, Some(deadline)).is_err() {
+            break;
+        }
+        sent += 1;
+    }
+    state.stalled.push(conn);
+    json!({"ok": true, "sent": sent})
+}
+
+/// Replaces the host: `SHUTDOWN` (`replaced`) as the first frame. Without `wait_ack` the
+/// connection closes right after the write; with it, reports what the host answered.
+fn replace(dir: &Path, wait_ack: bool) -> Value {
+    let mut conn = match ipc::connect(dir, &PeerRequirement::SameUser) {
+        Ok(conn) => conn,
+        Err(err) => return json!({"error": err.to_string()}),
+    };
+    if let Err(err) = conn.send_shutdown(conn_web_proto::ShutdownReason::Replaced) {
+        return json!({"error": err.to_string()});
+    }
+    if !wait_ack {
+        drop(conn);
+        return json!({"ok": true});
+    }
+    conn.set_read_timeout(Some(Duration::from_millis(WAIT_MS)))
+        .expect("timeout");
+    match conn.recv_message::<Preamble>() {
+        Ok((message, _)) => json!({"ack": message}),
+        Err(err) => json!({"error": err.to_string()}),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1176,5 +1317,312 @@ fn shutdown_host_closes_pages_and_exits() {
     assert!(
         !dir.join(ipc::SOCKET_FILE).exists(),
         "the daemon removed its socket"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence substrate: the lock, bounded sends, replacement, signals, output and timers
+// ---------------------------------------------------------------------------------------------
+
+/// Waits until the client's proxy reports the host's `SHUTDOWN` with `reason`.
+fn wait_closed(client: &mut Client, reason: &str) {
+    let deadline = Instant::now() + Duration::from_millis(WAIT_MS);
+    loop {
+        let closed = client.call(json!({"op": "closed"}));
+        if closed == json!({"error": "host_shutdown", "reason": reason}) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never saw SHUTDOWN ({reason}): {closed}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn a_second_host_stops_at_the_lock_before_chromium() {
+    let daemon = Daemon::start();
+    // A Chromium host on the same directory, with an empty CEF root and a fresh profile: were
+    // the lock not first, it would fail on the missing runtime or take the profile.
+    let profile = tempfile::tempdir().expect("profile");
+    let empty = tempfile::tempdir().expect("cef root");
+    let output = Command::new(env!("CARGO_BIN_EXE_conn-cef-host"))
+        .args([
+            "--backend",
+            "cef",
+            "--cef-archive-sha256",
+            conn_web::PINNED_CEF_ARCHIVE_SHA256,
+            "--channel",
+            CHANNEL,
+            "--install-if-missing",
+            "--socket-dir",
+        ])
+        .arg(&daemon.dir)
+        .arg("--profile-dir")
+        .arg(profile.path())
+        .env("CONN_GPUI_CEF_DIR", empty.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("second host");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "refused: {stderr}");
+    assert!(
+        stderr.contains("another CEF host already holds"),
+        "at the lock: {stderr}"
+    );
+    assert!(
+        !stdout.contains("READY") && !stdout.contains("DOWNLOADING"),
+        "no READY, no download: {stdout}"
+    );
+    assert_eq!(
+        std::fs::read_dir(profile.path()).expect("profile").count(),
+        0,
+        "the profile was never touched"
+    );
+    assert_eq!(
+        std::fs::read_dir(empty.path()).expect("cef root").count(),
+        0,
+        "nothing was installed"
+    );
+    // The first host serves on.
+    let mut client = Client::connected(&daemon);
+    client.create("https://a.test/");
+}
+
+fn stalled_clients_hold_up_neither_others_nor_the_exit() {
+    let mut daemon = Daemon::start();
+    let mut healthy = Client::connected(&daemon);
+    let (page, _) = healthy.create("https://a.test/");
+    let mut stallers: Vec<Client> = (0..3).map(|_| daemon.client()).collect();
+    for staller in &mut stallers {
+        staller.send(&json!({"op": "flood", "count": 6000}));
+    }
+    // While the stalled clients' replies pile up, the healthy one is served promptly.
+    let started = Instant::now();
+    for round in 0..10 {
+        let url = format!("https://a.test/{round}");
+        healthy.ok(json!({"op": "navigate", "page": page, "url": url}));
+        healthy.wait("document_committed", json!({"url": url}));
+    }
+    let seen = healthy.ok(json!({"op": "frames", "page": page, "ms": 200}));
+    assert!(seen["frames"].as_u64() > Some(0), "frames flow: {seen}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "ten round trips took {:?}",
+        started.elapsed()
+    );
+    for staller in &mut stallers {
+        let flooded = staller.reply();
+        assert_eq!(flooded["ok"], json!(true), "flooded: {flooded}");
+    }
+    // A fresh staller whose replies never drain, right before the exit.
+    let mut late = daemon.client();
+    late.ok(json!({"op": "flood", "count": 300}));
+    assert!(daemon.running(), "the host survived its stalled clients");
+
+    daemon.terminate();
+    healthy.wait(
+        "page_closed",
+        json!({"page": page, "reason": "host_shutdown"}),
+    );
+    wait_closed(&mut healthy, "host_exiting");
+    let (status, took) = daemon.wait_exit_within(Duration::from_secs(3));
+    assert!(status.success(), "a clean exit: {status}");
+    assert!(
+        took < Duration::from_millis(1500),
+        "the exit is bounded: {took:?}"
+    );
+}
+
+fn a_first_frame_replaced_shuts_the_host_down_after_its_sender_left() {
+    let daemon = Daemon::start();
+    let mut client = Client::connected(&daemon);
+    let (page, _) = client.create("https://a.test/");
+    let mut replacer = daemon.client();
+    // Writes `SHUTDOWN` (`replaced`) and closes the connection at once.
+    replacer.ok(json!({"op": "replace", "wait_ack": false}));
+    replacer.exit();
+    client.wait(
+        "page_closed",
+        json!({"page": page, "reason": "host_shutdown"}),
+    );
+    wait_closed(&mut client, "replaced");
+    let dir = daemon.dir.clone();
+    let status = daemon.wait_exit();
+    assert!(status.success(), "replaced: a clean exit: {status}");
+    assert!(!dir.join(ipc::SOCKET_FILE).exists(), "socket removed");
+    assert!(
+        !ipc::host_lock_is_held(&dir).expect("probe"),
+        "lock released"
+    );
+    // The successor takes the directory at once.
+    let successor = Daemon::spawn(&dir, &[], false).map_err(|(line, _)| line);
+    assert!(
+        successor.is_ok(),
+        "a successor binds: {successor:?}",
+        successor = successor.as_ref().err()
+    );
+}
+
+fn a_replacing_client_that_waits_gets_the_ack() {
+    let daemon = Daemon::start();
+    let mut replacer = daemon.client();
+    let reply = replacer.ok(json!({"op": "replace", "wait_ack": true}));
+    assert_eq!(
+        reply["ack"],
+        json!({"type": "SHUTDOWN", "reason": "host_exiting"}),
+        "acknowledged: {reply}"
+    );
+    let status = daemon.wait_exit();
+    assert!(status.success(), "replaced: {status}");
+}
+
+fn sigterm_closes_pages_and_exits_cleanly() {
+    let daemon = Daemon::start();
+    let mut client = Client::connected(&daemon);
+    let (page, _) = client.create("https://a.test/");
+    daemon.terminate();
+    client.wait(
+        "page_closed",
+        json!({"page": page, "reason": "host_shutdown"}),
+    );
+    wait_closed(&mut client, "host_exiting");
+    let dir = daemon.dir.clone();
+    let status = daemon.wait_exit();
+    assert!(status.success(), "SIGTERM: a clean exit: {status}");
+    assert!(!dir.join(ipc::SOCKET_FILE).exists(), "socket removed");
+    assert!(
+        !ipc::host_lock_is_held(&dir).expect("probe"),
+        "lock released"
+    );
+}
+
+fn the_host_keeps_logging_after_its_launcher_closed_the_pipes() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("ns");
+    let mut daemon = Daemon::spawn(&dir, &[], true)
+        .map_err(|(line, _)| line)
+        .expect("READY");
+    // The launcher reads up to READY, then closes both pipes (stdout already went with READY).
+    drop(daemon.stderr.take());
+    // Logged from a handshake thread: a refused client.
+    let mut imposter = daemon.client();
+    imposter.ok(json!({"op": "raw_hello", "channel": "release"}));
+    let mut client = Client::connected(&daemon);
+    client.create("https://a.test/");
+    // Logged from the main thread on the way out.
+    client.ok(json!({"op": "shutdown_host"}));
+    let status = daemon.wait_exit();
+    assert!(
+        status.success(),
+        "no write to a closed pipe ended the host: {status}"
+    );
+}
+
+fn the_disconnect_grace_waits_for_a_client_and_a_client_cancels_it() {
+    // Nobody ever comes: the host leaves after the grace.
+    let daemon = Daemon::start_with(&["--disconnect-grace-ms", "300", "--idle-exit-ms", "0"]);
+    let (status, took) = daemon.wait_exit_within(Duration::from_secs(5));
+    assert!(status.success(), "orphaned: a clean exit: {status}");
+    assert!(
+        took >= Duration::from_millis(200),
+        "not before the grace: {took:?}"
+    );
+
+    // A client within the grace cancels it, for as long as it stays.
+    let mut daemon = Daemon::start_with(&["--disconnect-grace-ms", "400", "--idle-exit-ms", "0"]);
+    let mut client = Client::connected(&daemon);
+    let (page, _) = client.create("https://a.test/");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(daemon.running(), "a connected client keeps the host");
+    // A client that leaves starts the grace again; one that returns in time cancels it.
+    client.exit();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(daemon.running(), "within the grace");
+    let mut back = Client::connected(&daemon);
+    let attached = back.ok(json!({"op": "attach", "page": page, "role": "controller"}));
+    assert_eq!(
+        attached["role"],
+        json!("controller"),
+        "the page waited: {attached}"
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(daemon.running(), "the returning client cancelled the grace");
+    back.exit();
+    let started = Instant::now();
+    let (status, _) = daemon.wait_exit_within(Duration::from_secs(5));
+    assert!(status.success(), "orphaned again: {status}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "after a fresh grace: {:?}",
+        started.elapsed()
+    );
+}
+
+fn the_idle_exit_waits_while_disconnected_and_fires_with_clients_and_no_page() {
+    let mut daemon =
+        Daemon::start_with(&["--disconnect-grace-ms", "3000", "--idle-exit-ms", "200"]);
+    // No client and no page: only the grace runs, not the idle exit.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        daemon.running(),
+        "the idle exit waits while nobody is connected"
+    );
+    // A client with a page keeps it.
+    let mut client = Client::connected(&daemon);
+    let (page, epoch) = client.create("https://a.test/");
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(daemon.running(), "a page keeps the host");
+    // The last page closes: with a client connected and no page, the host leaves.
+    client.raw(&ClientToHost::ClosePage {
+        page: PageId(page),
+        epoch: conn_web_proto::ControllerEpoch(epoch),
+    });
+    let started = Instant::now();
+    wait_closed(&mut client, "host_exiting");
+    let (status, _) = daemon.wait_exit_within(Duration::from_secs(5));
+    assert!(status.success(), "idle: a clean exit: {status}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "soon after the idle exit: {:?}",
+        started.elapsed()
+    );
+}
+
+fn an_unattached_page_is_evicted_while_clients_are_connected() {
+    let mut daemon = Daemon::start_with(&["--disconnect-grace-ms", "400", "--idle-exit-ms", "0"]);
+    let mut owner = Client::connected(&daemon);
+    let (orphan, _) = owner.create("https://a.test/orphan");
+    let (kept, _) = owner.create("https://a.test/kept");
+    let mut watcher = Client::connected(&daemon);
+    watcher.ok(json!({"op": "attach", "page": kept, "role": "observer"}));
+    // The owner lets go of both pages but stays connected.
+    owner.ok(json!({"op": "detach", "page": orphan}));
+    owner.ok(json!({"op": "detach", "page": kept}));
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(daemon.running(), "clients keep the host");
+    let gone = owner.call(json!({"op": "attach", "page": orphan, "role": "controller"}));
+    assert_eq!(
+        gone,
+        json!({"error": "rejected", "reason": "unknown_page"}),
+        "the unattached page was closed"
+    );
+    let snapshot = watcher.snapshot(kept);
+    assert_eq!(
+        snapshot["url"],
+        json!("https://a.test/kept"),
+        "a watched page lives on"
+    );
+    // Reattached in time, a page is kept.
+    let (third, _) = owner.create("https://a.test/third");
+    owner.ok(json!({"op": "detach", "page": third}));
+    std::thread::sleep(Duration::from_millis(150));
+    owner.ok(json!({"op": "attach", "page": third, "role": "controller"}));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        owner.snapshot(third)["url"],
+        json!("https://a.test/third"),
+        "reattached before the grace"
     );
 }

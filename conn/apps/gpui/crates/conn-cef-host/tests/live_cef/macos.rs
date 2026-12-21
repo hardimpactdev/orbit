@@ -196,6 +196,18 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ),
     // Last: it covers every scenario before it.
     (
+        "a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies",
+        a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies,
+    ),
+    (
+        "the_disconnect_grace_keeps_pages_for_a_returning_client_then_exits",
+        the_disconnect_grace_keeps_pages_for_a_returning_client_then_exits,
+    ),
+    (
+        "the_idle_exit_waits_while_disconnected_and_fires_at_zero_views",
+        the_idle_exit_waits_while_disconnected_and_fires_at_zero_views,
+    ),
+    (
         "no_native_window_was_created_or_shown",
         no_native_window_was_created_or_shown,
     ),
@@ -5146,4 +5158,315 @@ fn a_host_session_child_streams_snapshots_and_is_reaped(session: &mut Session) {
     assert_eq!(child.shutdown(), Some(status), "idempotent");
     drop(child);
     assert!(reaped(pid), "still reaped after drop");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence: the profile and lock order, the disconnect grace and the idle exit, each on a
+// host of its own
+// ---------------------------------------------------------------------------------------------
+
+/// A `conn-cef-host --backend cef --test-hooks` of a scenario's own.
+struct LiveHost {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl LiveHost {
+    /// Starts a host on `dir` and `profile` with `extra` arguments and waits for `READY`.
+    fn start(dir: &Path, profile: &Path, extra: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_conn-cef-host"))
+            .args([
+                "--backend",
+                "cef",
+                "--test-hooks",
+                "--cef-archive-sha256",
+                ARCHIVE,
+                "--channel",
+                CHANNEL,
+                "--socket-dir",
+            ])
+            .arg(dir)
+            .arg("--profile-dir")
+            .arg(profile)
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn conn-cef-host");
+        let stdout = child.stdout.take().expect("stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            // The read end closes here: the host must keep running regardless.
+            let _ = tx.send(line);
+        });
+        let line = rx.recv_timeout(START_TIMEOUT).unwrap_or_default();
+        if !line.starts_with("READY ") {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("conn-cef-host did not start on {}: {line:?}", dir.display());
+        }
+        Self {
+            child,
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    fn running(&mut self) -> bool {
+        self.child.try_wait().expect("try_wait").is_none()
+    }
+
+    /// Waits at most `limit` for the host to exit on its own; how long it took.
+    fn wait_exit(&mut self, limit: Duration) -> (std::process::ExitStatus, Duration) {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                return (status, started.elapsed());
+            }
+            assert!(
+                started.elapsed() < limit,
+                "the host did not exit in {limit:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Asserts the host left as it should: status 0, socket gone, lock free.
+    fn assert_clean_exit(&mut self, limit: Duration, why: &str) -> Duration {
+        let (status, took) = self.wait_exit(limit);
+        assert!(status.success(), "{why}: a clean exit: {status}");
+        assert!(
+            !self.dir.join(conn_web::ipc::SOCKET_FILE).exists(),
+            "{why}: socket removed"
+        );
+        assert!(
+            !conn_web::ipc::host_lock_is_held(&self.dir).expect("probe"),
+            "{why}: lock released"
+        );
+        took
+    }
+}
+
+impl Drop for LiveHost {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Whether some process holds the browser profile in `profile` (Conn's `conn-app.lock`).
+fn profile_locked(profile: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(profile.join("conn-app.lock")) else {
+        return false;
+    };
+    // A shared lock for an instant: refused while the host holds its exclusive one.
+    matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
+/// Creates a page on `url` through `proxy` and waits for its document.
+fn open_page(proxy: &HostProxy, url: &str) -> (PageHandle, DocumentId) {
+    let page = proxy
+        .create_page(PageRequest {
+            url: url.to_owned(),
+            profile: ProfileSelector::Shared,
+            policy: PagePolicy::default(),
+            width: WIDTH,
+            height: HEIGHT,
+            scale_milli: 1000,
+        })
+        .expect("create page");
+    let id = page.id();
+    let document = wait_event(proxy, |event| match event {
+        HostToClient::DocumentCommitted(commit) if commit.page == id && commit.url == url => {
+            Some(commit.document)
+        }
+        _ => None,
+    });
+    (page, document)
+}
+
+fn a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies(session: &mut Session) {
+    let root = session.root();
+    let dir = root.join("order-ns");
+    let profile = root.join("order-profile");
+    let origin = session.site_a.clone();
+    let url = format!("{origin}/plain?order");
+
+    let mut first = LiveHost::start(&dir, &profile, &[]);
+    let proxy = connect(&dir);
+    let (page, document) = open_page(&proxy, &url);
+    let set = value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "document.cookie = 'conn_persist=kept; Max-Age=86400; Path=/'; document.cookie",
+    );
+    assert!(
+        set.as_str()
+            .is_some_and(|c| c.contains("conn_persist=kept")),
+        "the cookie is set: {set}"
+    );
+    assert_no_native_windows(&page, "the first host");
+    assert!(
+        profile_locked(&profile),
+        "the running host holds its profile"
+    );
+    assert!(
+        conn_web::ipc::host_lock_is_held(&dir).expect("probe"),
+        "the running host holds its lock"
+    );
+
+    // Watch both locks through the whole shutdown: the profile must never still be held once
+    // the directory's lock is free.
+    proxy.shutdown_host().expect("ShutdownHost");
+    let mut violations = Vec::new();
+    let mut samples = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while conn_web::ipc::host_lock_is_held(&dir).expect("probe") {
+        assert!(
+            Instant::now() < deadline,
+            "the host never released its lock"
+        );
+        samples += 1;
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    // The lock just went: the profile must already be free.
+    if profile_locked(&profile) {
+        violations.push("the profile was held after the lock was free");
+    }
+    assert!(violations.is_empty(), "{violations:?} ({samples} samples)");
+    drop(page);
+    drop(proxy);
+
+    // A successor on the same directory and profile, at once, while the first may still be
+    // exiting: it starts, and the cookie written by the first host's clean shutdown is there.
+    let mut second = LiveHost::start(&dir, &profile, &[]);
+    // The successor owns the socket and lock now; the first only has to exit cleanly.
+    let (status, _) = first.wait_exit(Duration::from_secs(20));
+    assert!(status.success(), "the first host: a clean exit: {status}");
+    let proxy = connect(&dir);
+    let (page, document) = open_page(&proxy, &format!("{origin}/plain?order-again"));
+    let cookies = value(&page, document, &origin, &main_world(), "document.cookie");
+    assert!(
+        cookies
+            .as_str()
+            .is_some_and(|c| c.contains("conn_persist=kept")),
+        "the persistent cookie survived the hand-over: {cookies}"
+    );
+    assert_no_native_windows(&page, "the successor");
+    drop(page);
+    proxy.shutdown_host().expect("ShutdownHost");
+    second.assert_clean_exit(Duration::from_secs(20), "the successor");
+    assert!(!profile_locked(&profile), "the successor freed the profile");
+}
+
+fn the_disconnect_grace_keeps_pages_for_a_returning_client_then_exits(session: &mut Session) {
+    let root = session.root();
+    let url = format!("{}/plain?grace", session.site_a);
+
+    // Nobody ever connects: the host leaves after its grace, cleanly.
+    let mut lonely = LiveHost::start(
+        &root.join("grace-lonely-ns"),
+        &root.join("grace-lonely-profile"),
+        &["--disconnect-grace-ms", "1500", "--idle-exit-ms", "0"],
+    );
+    let took = lonely.assert_clean_exit(Duration::from_secs(20), "no client");
+    assert!(
+        took < Duration::from_secs(10),
+        "soon after the grace: {took:?}"
+    );
+    assert!(
+        !profile_locked(&root.join("grace-lonely-profile")),
+        "profile freed"
+    );
+
+    // A client comes and goes; one that returns within the grace finds its page.
+    let dir = root.join("grace-ns");
+    let mut host = LiveHost::start(
+        &dir,
+        &root.join("grace-profile"),
+        &["--disconnect-grace-ms", "2000", "--idle-exit-ms", "0"],
+    );
+    let proxy = connect(&dir);
+    let (page, _) = open_page(&proxy, &url);
+    let id = page.id();
+    assert_no_native_windows(&page, "the grace host");
+    drop(page);
+    drop(proxy);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(host.running(), "within the grace");
+    let proxy = connect(&dir);
+    let page = proxy
+        .attach(id, Role::Controller)
+        .expect("the page waited for its client");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(host.running(), "the returning client cancelled the grace");
+    assert_eq!(
+        page.snapshot().expect("snapshot").url,
+        url,
+        "the page lives on"
+    );
+    // The client leaves for good: the host closes the page and exits cleanly.
+    drop(page);
+    drop(proxy);
+    let took = host.assert_clean_exit(Duration::from_secs(20), "grace expired");
+    assert!(
+        took >= Duration::from_millis(1500),
+        "not before the grace: {took:?}"
+    );
+}
+
+fn the_idle_exit_waits_while_disconnected_and_fires_at_zero_views(session: &mut Session) {
+    let root = session.root();
+    let dir = root.join("idle-ns");
+    let url = format!("{}/plain?idle", session.site_a);
+    let mut host = LiveHost::start(
+        &dir,
+        &root.join("idle-profile"),
+        &["--disconnect-grace-ms", "8000", "--idle-exit-ms", "800"],
+    );
+    // No client and no view: only the grace runs.
+    std::thread::sleep(Duration::from_millis(2000));
+    assert!(
+        host.running(),
+        "the idle exit waits while nobody is connected"
+    );
+    let proxy = connect(&dir);
+    let (page, _) = open_page(&proxy, &url);
+    assert_no_native_windows(&page, "the idle host");
+    std::thread::sleep(Duration::from_millis(1600));
+    assert!(host.running(), "a view keeps the host");
+    // The last view closes: a connected client and zero views.
+    let id = page.id();
+    page.close().expect("close the last view");
+    wait_event(&proxy, |event| match event {
+        HostToClient::PageClosed { page, .. } if *page == id => Some(()),
+        _ => None,
+    });
+    let took = host.assert_clean_exit(Duration::from_secs(20), "idle");
+    assert!(
+        took < Duration::from_secs(8),
+        "the idle exit, not the grace: {took:?}"
+    );
+    match proxy.next_event(Duration::from_secs(1)) {
+        Err(ProxyError::HostShutdown(reason)) => {
+            assert_eq!(
+                reason,
+                conn_web_proto::ShutdownReason::HostExiting,
+                "the idle host says it is exiting"
+            );
+        }
+        other => {
+            // The proxy may already report the closed connection.
+            assert!(other.is_err(), "the connection ended: {other:?}");
+        }
+    }
 }

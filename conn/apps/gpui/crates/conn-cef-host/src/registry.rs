@@ -131,7 +131,7 @@ use conn_web_proto::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a renderer may take to answer a credential fill.
 pub const FILL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -365,6 +365,9 @@ struct Page {
     credential: CredentialLock,
     /// The credential fill in progress, if any.
     fill: Option<PendingFill>,
+    /// Since when the page has had neither controller nor observer, as last seen by
+    /// [`Registry::evict_orphans`]; `None` while attached.
+    unattached_since: Option<Instant>,
 }
 
 impl Page {
@@ -1185,6 +1188,7 @@ impl<B: PageBackend> Registry<B> {
             cursor: Cursor::Default,
             credential: CredentialLock::Unlocked,
             fill: None,
+            unattached_since: None,
         };
         let snapshot = page.snapshot();
         self.pages.insert(id, page);
@@ -1523,6 +1527,60 @@ impl<B: PageBackend> Registry<B> {
         }
     }
 
+    /// Shuts the host down as `ShutdownHost` does, for the daemon's other ways out: every page
+    /// closes (`host_shutdown`) and no page can be created after.
+    pub fn shut_down(&mut self) {
+        self.shutdown();
+    }
+
+    /// How many pages exist, DevTools companions included.
+    #[must_use]
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Advances every page's orphan clock to `now` and closes (`evicted`) each page that has had
+    /// neither controller nor observer for `grace`. A page that is attached again stops its
+    /// clock. DevTools companions close with the page they inspect. Returns the closed pages.
+    pub fn evict_orphans(&mut self, now: Instant, grace: Duration) -> Vec<PageId> {
+        let mut due = Vec::new();
+        for page in self.pages.values_mut() {
+            if page.parent.is_some() {
+                continue;
+            }
+            if page.attached().next().is_some() {
+                page.unattached_since = None;
+                continue;
+            }
+            let since = *page.unattached_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= grace {
+                due.push(page.id);
+            }
+        }
+        for page in &due {
+            self.close(*page, CloseReason::Evicted);
+        }
+        due
+    }
+
+    /// Stops every page's orphan clock: while no client is connected none can attach, and the
+    /// host's own disconnect grace applies instead.
+    pub fn reset_orphan_clocks(&mut self) {
+        for page in self.pages.values_mut() {
+            page.unattached_since = None;
+        }
+    }
+
+    /// When the first running orphan clock reaches `grace`.
+    #[must_use]
+    pub fn next_orphan_deadline(&self, grace: Duration) -> Option<Instant> {
+        self.pages
+            .values()
+            .filter_map(|page| page.unattached_since)
+            .min()
+            .map(|since| since + grace)
+    }
+
     fn set_blob(
         &mut self,
         conn: ConnId,
@@ -1808,6 +1866,7 @@ impl<B: PageBackend> Registry<B> {
                 cursor: Cursor::Default,
                 credential: CredentialLock::Unlocked,
                 fill: None,
+                unattached_since: None,
             },
         );
         if let Some(p) = self.pages.get_mut(&parent) {

@@ -49,7 +49,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -285,6 +285,13 @@ pub struct HostOptions {
     /// Set from another thread to abandon a start under way: the launch kills and reaps the
     /// child it spawned and fails, so a quit during a start leaves no host behind.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The host's disconnect grace (`--disconnect-grace-ms`): how long it waits with no client
+    /// before it exits, and how long a page may stay unattached while clients are connected.
+    /// `None` keeps the host's default (20 s); `Some(0)` disables it.
+    pub disconnect_grace_ms: Option<u64>,
+    /// The host's idle exit (`--idle-exit-ms`): how long it waits with clients connected but no
+    /// page before it exits. `None` keeps the host's default (60 s); `Some(0)` disables it.
+    pub idle_exit_ms: Option<u64>,
     /// Where the command's `Commander CEF Host.app` is staged and run from
     /// ([`crate::AppChannel::staged_host_dir`]; see [`crate::host_staging`]). `None` runs
     /// [`HostCommand::exe`] where it is. A Release host stages only in the release directory.
@@ -304,8 +311,27 @@ impl HostOptions {
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             cancel: None,
+            disconnect_grace_ms: None,
+            idle_exit_ms: None,
             stage_dir: None,
         }
+    }
+
+    /// The host arguments for [`HostOptions::disconnect_grace_ms`] and
+    /// [`HostOptions::idle_exit_ms`].
+    #[must_use]
+    pub fn timer_args(&self) -> Vec<OsString> {
+        let mut args = Vec::new();
+        for (flag, value) in [
+            ("--disconnect-grace-ms", self.disconnect_grace_ms),
+            ("--idle-exit-ms", self.idle_exit_ms),
+        ] {
+            if let Some(ms) = value {
+                args.push(flag.into());
+                args.push(ms.to_string().into());
+            }
+        }
+        args
     }
 
     fn cancelled(&self) -> bool {
@@ -474,16 +500,22 @@ fn read_stdout(stdout: File, lines: mpsc::Sender<Out>) {
 }
 
 /// Makes `dir` this user's private directory and refuses one where a host still answers.
+///
+/// The directory is created as `0700` when it is absent; an existing one must already be a real
+/// directory of this user with exactly mode `0700` and is never repaired. A directory whose
+/// `host.lock` a host holds, or whose socket still accepts, is refused.
 fn prepare_socket_dir(dir: &Path) -> Result<(), WebError> {
-    std::fs::create_dir_all(dir)?;
-    let meta = std::fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.uid() != ipc::own_euid() {
-        return Err(WebError::InvalidArgument(format!(
-            "{} is not a directory of this user",
+    let insecure = |err: ipc::IpcError| match err {
+        ipc::IpcError::Io(err) => WebError::Io(err),
+        other => WebError::InvalidArgument(other.to_string()),
+    };
+    ipc::ensure_private_dir(dir).map_err(insecure)?;
+    if ipc::host_lock_is_held(dir).map_err(insecure)? {
+        return Err(WebError::Runtime(format!(
+            "a CEF host already serves {} (it holds the directory's lock)",
             dir.display()
         )));
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     let socket = dir.join(ipc::SOCKET_FILE);
     if std::fs::symlink_metadata(&socket).is_ok() {
         if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
@@ -630,6 +662,7 @@ impl HostSession {
         if options.install_if_missing {
             args.push("--install-if-missing".into());
         }
+        args.extend(options.timer_args());
         args.extend(options.extra_args.iter().cloned());
         let inherit = staged.as_ref().map(|staged| InheritFd {
             fd: staged.lock.as_fd(),
@@ -846,6 +879,7 @@ impl Drop for HostSession {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt as _;
 
     thread_local! {
         /// Runs right after staging, on the launching thread.
@@ -1067,5 +1101,65 @@ mod tests {
         assert!(socket.exists(), "a stale socket file stays behind");
         prepare_socket_dir(&dir).expect("stale");
         assert!(!socket.exists(), "and is cleared");
+    }
+
+    #[test]
+    fn a_socket_dir_is_never_repaired() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for mode in [0o755, 0o750, 0o701, 0o1700, 0o2700, 0o4700, 0o500] {
+            let dir = tmp.path().join(format!("m{mode:o}"));
+            std::fs::create_dir(&dir).expect("mkdir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let actual = std::fs::metadata(&dir).expect("meta").mode() & 0o7777;
+            if actual == 0o700 {
+                // The file system dropped the special bit; nothing to refuse.
+                continue;
+            }
+            assert!(
+                matches!(prepare_socket_dir(&dir), Err(WebError::InvalidArgument(_))),
+                "mode {actual:o} refused"
+            );
+            assert_eq!(
+                std::fs::metadata(&dir).expect("meta").mode() & 0o7777,
+                actual,
+                "mode {actual:o} left as it was"
+            );
+        }
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(
+            matches!(prepare_socket_dir(&link), Err(WebError::InvalidArgument(_))),
+            "a symlinked directory is refused"
+        );
+    }
+
+    #[test]
+    fn a_held_host_lock_refuses_the_socket_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("ns");
+        let lock = ipc::HostLock::acquire(&dir).expect("lock");
+        assert!(
+            matches!(prepare_socket_dir(&dir), Err(WebError::Runtime(_))),
+            "a held lock means a host is there"
+        );
+        drop(lock);
+        prepare_socket_dir(&dir).expect("free again");
+    }
+
+    #[test]
+    fn timer_options_become_host_arguments() {
+        let mut options = HostOptions::new("/s".into(), "/p".into());
+        assert!(options.timer_args().is_empty(), "host defaults by default");
+        options.disconnect_grace_ms = Some(250);
+        options.idle_exit_ms = Some(0);
+        assert_eq!(
+            options.timer_args(),
+            ["--disconnect-grace-ms", "250", "--idle-exit-ms", "0"]
+                .map(OsString::from)
+                .to_vec()
+        );
     }
 }

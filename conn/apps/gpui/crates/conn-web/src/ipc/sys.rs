@@ -37,6 +37,15 @@ unsafe extern "C" {
     pub(super) fn CFGetTypeID(cf: CFTypeRef) -> usize;
     pub(super) fn CFStringGetTypeID() -> usize;
     pub(super) fn CFNumberGetTypeID() -> usize;
+    pub(super) fn CFDataGetTypeID() -> usize;
+    pub(super) fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
+    pub(super) fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
+    pub(super) fn CFURLCreateFromFileSystemRepresentation(
+        allocator: CFTypeRef,
+        path: *const u8,
+        length: CFIndex,
+        is_directory: u8,
+    ) -> CFTypeRef;
     pub(super) fn CFDataCreate(
         allocator: CFTypeRef,
         bytes: *const u8,
@@ -74,6 +83,13 @@ unsafe extern "C" {
     pub(super) static kSecGuestAttributeAudit: CFTypeRef;
     pub(super) static kSecCodeInfoIdentifier: CFTypeRef;
     pub(super) static kSecCodeInfoFlags: CFTypeRef;
+    pub(super) static kSecCodeInfoUnique: CFTypeRef;
+
+    pub(super) fn SecStaticCodeCreateWithPath(
+        path: CFTypeRef,
+        flags: u32,
+        code: *mut CFTypeRef,
+    ) -> OSStatus;
 
     pub(super) fn SecCodeCopySelf(flags: u32, code: *mut CFTypeRef) -> OSStatus;
     pub(super) fn SecCodeCopyGuestWithAttributes(
@@ -199,4 +215,28 @@ pub(super) unsafe fn number_value(number: CFTypeRef) -> Option<i64> {
         )
     };
     (ok != 0).then_some(value)
+}
+
+/// A copy of the bytes of `data`, when it is a `CFData`.
+///
+/// # Safety
+///
+/// `data` must be null or a valid CoreFoundation object for the duration of the call.
+pub(super) unsafe fn data_value(data: CFTypeRef) -> Option<Vec<u8>> {
+    if data.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees `data` is a valid CF object; type ids are plain queries.
+    if unsafe { CFGetTypeID(data) != CFDataGetTypeID() } {
+        return None;
+    }
+    // SAFETY: `data` is a valid `CFData` (checked above).
+    let length = usize::try_from(unsafe { CFDataGetLength(data) }).ok()?;
+    if length == 0 {
+        return Some(Vec::new());
+    }
+    // SAFETY: `data` is a valid `CFData`; its byte pointer is valid for `length` bytes while
+    // `data` lives, which spans this copy.
+    let bytes = unsafe { std::slice::from_raw_parts(CFDataGetBytePtr(data), length) };
+    Some(bytes.to_vec())
 }

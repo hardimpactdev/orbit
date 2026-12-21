@@ -546,3 +546,30 @@ fn a_shutdown_during_a_start_cancels_it() {
         Err(WebError::NotRunning)
     ));
 }
+
+#[test]
+fn commander_launch_turns_the_idle_exit_off() {
+    if std::env::var_os(crate::host_client::HOST_BIN_ENV).is_some() {
+        // The override names another host; the sibling below would not be the one found.
+        return;
+    }
+    let root = tempfile::tempdir().expect("tempdir");
+    let commander = root.path().join("conn-app");
+    let host = root.path().join(crate::OFFICIAL_HOST_BIN_NAME);
+    for exe in [&commander, &host] {
+        std::fs::write(exe, b"#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+    }
+    let (_command, options) = commander_launch(&commander).expect("launch");
+    assert_eq!(options.idle_exit_ms, Some(0), "no idle exit before #857");
+    assert_eq!(options.disconnect_grace_ms, None, "the host's grace");
+    let args = options.timer_args();
+    assert_eq!(
+        args,
+        ["--idle-exit-ms", "0"]
+            .map(std::ffi::OsString::from)
+            .to_vec(),
+        "the host is told so"
+    );
+}

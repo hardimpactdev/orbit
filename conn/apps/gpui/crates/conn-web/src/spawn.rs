@@ -6,7 +6,9 @@
 //!
 //! The child gets `stdin` from `/dev/null`, `stdout` and `stderr` on pipes whose read ends stay
 //! here (close-on-exec), and at most one more inherited descriptor. Every resource is released
-//! on every failure path. [`SpawnedChild`] reaps with `waitpid`, retrying on `EINTR`.
+//! on every failure path. [`SpawnedChild`] reaps with `waitpid`, retrying on `EINTR`, or hands
+//! the child to a reaper thread ([`SpawnedChild::reap_in_background`]) when it may outlive its
+//! owner's interest, so a detached child never lingers as a zombie.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
@@ -302,6 +304,28 @@ impl SpawnedChild {
             .ok_or_else(|| io::Error::other("waitpid returned without a status"))
     }
 
+    /// Hands the child to a thread of its own that waits for it to exit and reaps it, so a
+    /// detached child this process no longer watches never lingers as a zombie. The returned
+    /// handle yields its exit status; dropping the handle leaves the reaping to the thread.
+    ///
+    /// # Errors
+    ///
+    /// The error from starting the thread; the child is then left unreaped.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the host launcher hands over replaced hosts with it in the next step (3b-ii)"
+        )
+    )]
+    pub(crate) fn reap_in_background(
+        mut self,
+    ) -> io::Result<std::thread::JoinHandle<io::Result<ExitStatus>>> {
+        std::thread::Builder::new()
+            .name(format!("conn-web-reap-{}", self.pid))
+            .spawn(move || self.wait())
+    }
+
     /// Sends `SIGKILL`, unless the child is already reaped (its pid may be reused).
     pub(crate) fn kill(&mut self) -> io::Result<()> {
         if self.status.is_some() {
@@ -355,4 +379,50 @@ pub fn responsible_pid(pid: u32) -> Option<u32> {
 pub(crate) fn raw_fd_flags(fd: libc::c_int) -> libc::c_int {
     // SAFETY: `F_GETFD` only reads the descriptor table entry.
     unsafe { libc::fcntl(fd, libc::F_GETFD) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Whether `pid` names any process, a zombie included.
+    fn exists(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 only checks that the process exists; nothing is sent.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn sh(script: &str) -> SpawnedChild {
+        spawn_detached(Path::new("/bin/sh"), &["-c".into(), script.into()], None)
+            .expect("spawn")
+            .child
+    }
+
+    #[test]
+    fn a_background_reaper_leaves_no_zombie() {
+        // One that exits at once, before the reaper starts.
+        let quick = sh("exit 3");
+        let pid = quick.id();
+        let status = quick
+            .reap_in_background()
+            .expect("reaper")
+            .join()
+            .expect("reaper thread")
+            .expect("status");
+        assert_eq!(status.code(), Some(3), "its exit status");
+        assert!(!exists(pid), "no zombie of {pid}");
+
+        // One that outlives its handle: nobody joins the reaper, which still reaps it.
+        let slow = sh("sleep 0.2");
+        let pid = slow.id();
+        drop(slow.reap_in_background().expect("reaper"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while exists(pid) {
+            assert!(Instant::now() < deadline, "{pid} was never reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
