@@ -16,7 +16,7 @@ pub(crate) mod files;
 pub(crate) mod folder_binding_fixture;
 mod git;
 mod git_message;
-mod local_servers;
+pub(crate) mod local_servers;
 mod mcp_apps;
 pub(crate) mod orchestration;
 mod panels;
@@ -78,6 +78,9 @@ pub struct Deps {
     /// The Orbit Hub's thread filings (`crate::thread_filings`), for `/mcp`'s
     /// `file_project`, `unfile_project` and the `orbitProject` of thread lists and reads.
     pub thread_filings: Option<Arc<dyn conn_mcp::ThreadFilings>>,
+    /// The port scanner (`crate::local_servers`), shared with the engine host's idle reaper.
+    /// Without one, `local_servers` builds its own.
+    pub local_servers: Option<crate::local_servers::LocalServers>,
     /// `provider.auth.*` flows (`provider_auth`).
     pub provider_auth: provider_auth::AuthFlows,
     /// Embedded `laravel-rust` application backed by `<state-dir>/app.sqlite`.
