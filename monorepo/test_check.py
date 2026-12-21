@@ -117,7 +117,8 @@ class StrictRun(unittest.TestCase):
         self.assertEqual(self.classes(document), [("mac", "inapplicable", None), ("executed", "failed", "setup")])
 
     def test_a_failed_check_exits_1_with_its_own_exit_code(self):
-        steps = [self.step("ok"), self.step("bad", ("sh", "-c", "exit 7")), self.step("mac", needs="macos", kind="platform")]
+        steps = [self.step("ok"), self.step("bad", ("sh", "-c", "exit 7", "synthetic-secret")),
+                 self.step("mac", needs="macos", kind="platform")]
         code, out, document = self.run_with_report(steps)
         self.assertEqual(code, 1, out)
         self.assertEqual(self.classes(document), [("ok", "passed", None), ("bad", "failed", "check"),
@@ -128,6 +129,9 @@ class StrictRun(unittest.TestCase):
         self.assertEqual(document["head"], check.git("rev-parse", "HEAD").strip())
         self.assertIn("FAIL  [t] bad in", out)
         self.assertIn("(exit 7)", out)
+        summary = out.split("1 failed (1 check, 0 setup)")[-1]
+        self.assertIn("[t] bad (exit 7)", summary)
+        self.assertNotIn("synthetic-secret", summary)
 
     def test_a_signal_is_reported_as_a_negative_exit_code(self):
         # SIGKILL comes from outside (the OOM killer, a stopped runner): setup. SIGSEGV is the code's own crash.
