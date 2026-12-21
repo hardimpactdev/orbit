@@ -10,7 +10,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{Receiver, channel},
@@ -359,12 +359,21 @@ fn no_answering_upstream_is_servfail() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A loopback port free on UDP and TCP when it is picked.
-fn free_port() -> u16 {
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = udp.local_addr().unwrap().port();
-    drop(std::net::TcpListener::bind(("127.0.0.1", port)).unwrap());
-    port
+/// Reserve the conflicting LAN listener before starting the server. A free UDP
+/// port can still be in use by TCP on either loopback address.
+fn busy_lan_listener() -> TcpListener {
+    for _ in 0..64 {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        match TcpListener::bind(("127.0.0.1", port))
+            .and_then(|_probe| TcpListener::bind(("127.0.0.3", port)))
+        {
+            Ok(busy) => return busy,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(err) => panic!("cannot bind loopback listener: {err}"),
+        }
+    }
+    panic!("no port available for the DNS server and LAN listener")
 }
 
 #[test]
@@ -419,12 +428,11 @@ fn a_lan_bind_failure_keeps_the_last_valid_config() {
     let dir = temp_dir("lan-busy");
     let zone = dir.join("dns.json");
     publish(&zone, ZONE);
-    let port = free_port();
+    let busy = busy_lan_listener();
+    let port = busy.local_addr().unwrap().port();
     let server = Server::spawn(&zone, port, &[]);
     assert_eq!(server.serving().port(), port);
 
-    // A listening TCP socket on the LAN address and the server's port: its bind fails, whatever SO_REUSEADDR says.
-    let _busy = std::net::TcpListener::bind(("127.0.0.3", port)).unwrap();
     let docs = ZONE.replace("gateway.orbit", "docs.orbit");
     publish(
         &zone,

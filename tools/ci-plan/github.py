@@ -479,14 +479,18 @@ def stale_starter(asset, now, *, max_age=ORPHAN_STARTER_SECONDS):
     Fails closed (False) on missing, non-string, or non-strict `%Y-%m-%dT%H:%M:%SZ` timestamps."""
     if not isinstance(asset, dict) or asset.get("state") != "starter":
         return False
-    created = asset.get("created_at")
-    if not (isinstance(created, str) and _UTC_STAMP.fullmatch(created)):
-        return False
+    stamp = asset_created_at(asset)
+    return stamp is not None and now - stamp > max_age
+
+
+def asset_created_at(asset):
+    created = text(asset, "created_at")
+    if not _UTC_STAMP.fullmatch(created):
+        return None
     try:
-        stamp = datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        return datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
     except ValueError:
-        return False
-    return now - stamp > max_age
+        return None
 
 
 def prunable_builds(rows, published_commit, *, now=None):
@@ -762,9 +766,7 @@ LOCK_WAIT_SECONDS = 25 * 60
 LOCK_POLL_SECONDS = 15
 # Longer than every Station mutation job's timeout: a lock this old was left by a dead job.
 LOCK_STALE_SECONDS = 60 * 60
-# An upload GitHub never finished (state `starter`) frees its name after this long.
-STARTER_STALE_SECONDS = 120
-HOLDER = re.compile(r"[0-9]+-[1-9][0-9]*-[a-z-]+")
+HOLDER = re.compile(r"[1-9][0-9]*-[1-9][0-9]*-(?:publish|prune)")
 
 
 def download_url(name, channel=MAIN, repository=STATION_REPOSITORY):
@@ -1191,28 +1193,53 @@ def upload_url(release_id, name, label):
     return f"{base}?{urlencode({'name': name, 'label': label})}"
 
 
-def lock_age(asset, now):
-    created = text(asset, "created_at")
-    try:
-        stamp = calendar.timegm(time.strptime(created, "%Y-%m-%dT%H:%M:%SZ"))
-    except ValueError:
-        return float("inf")
-    return now - stamp
+def station_lock_payload(holder):
+    if not isinstance(holder, str) or not HOLDER.fullmatch(holder):
+        raise StationError("invalid Station lock holder")
+    return f"{holder}\n".encode("ascii")
+
+
+def station_lock(rows):
+    """Return the unique, fully uploaded lock and its creation time, or None if absent."""
+    locks = [a for a in rows if a.get("name") == STATION_LOCK]
+    if not locks:
+        return None
+    if len(locks) != 1:
+        raise StationError("ambiguous Station publication locks")
+    lock = locks[0]
+    # GitHub's digest binds the exact uploaded bytes to the label. An unfinished
+    # starter cannot establish ownership, even if its label matches this job.
+    payload = station_lock_payload(lock.get("label"))
+    if (lock.get("state") != "uploaded" or type(lock.get("id")) is not int or lock["id"] <= 0
+            or ("size" in lock and lock["size"] != len(payload))
+            or lock.get("digest") != "sha256:" + hashlib.sha256(payload).hexdigest()):
+        raise StationError("invalid Station publication lock")
+    stamp = asset_created_at(lock)
+    if stamp is None:
+        raise StationError("invalid Station lock timestamp")
+    return lock, stamp
+
+
+def station_locked_assets(release_id, holder):
+    rows = assets(release_id)
+    current = station_lock(rows)
+    if current is None or current[0]["label"] != holder:
+        raise StationError("Station publication lock lost")
+    return rows
 
 
 def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sleep=None, now=None):
     """Hold the Station mutation lock, waiting for another run's job to release it."""
     sleep, now = sleep or time.sleep, now or time.time
-    if not HOLDER.fullmatch(holder):
-        raise StationError(f"invalid lock holder {holder!r}")
+    body = station_lock_payload(holder)
     deadline = now() + wait
     while True:
-        lock = next((a for a in assets(release_id) if a.get("name") == STATION_LOCK), None)
-        if lock is None:
+        current = station_lock(assets(release_id))
+        if current is None:
             try:
                 with tempfile.TemporaryDirectory() as tmp:
                     payload = Path(tmp) / STATION_LOCK
-                    payload.write_text(f"{holder}\n", encoding="utf-8")
+                    payload.write_bytes(body)
                     # uploads.github.com rejects chunked stdin (--input -) with HTTP 400 Bad Content-Length;
                     # passing a real file path makes `gh api` send an exact Content-Length header.
                     gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
@@ -1222,9 +1249,8 @@ def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sl
                 if "(HTTP 422)" not in error.stderr:
                     raise
                 continue  # another job created it first
-        age = lock_age(lock, now())
-        stale = age > LOCK_STALE_SECONDS or (lock.get("state") == "starter" and age > STARTER_STALE_SECONDS)
-        if lock.get("label") == holder or stale:
+        lock, stamp = current
+        if lock["label"] == holder or now() - stamp > LOCK_STALE_SECONDS:
             # Our own leftover (a retried step) or a dead job's: free it and try again.
             gh_delete_asset(repo, lock)
             continue
@@ -1234,9 +1260,9 @@ def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sl
 
 
 def release_station_lock(repo, release_id, holder):
-    for asset in assets(release_id):
-        if asset.get("name") == STATION_LOCK and asset.get("label") == holder:
-            gh_delete_asset(repo, asset)
+    current = station_lock(assets(release_id))
+    if current is not None and current[0]["label"] == holder:
+        gh_delete_asset(repo, current[0])
 
 
 def lock_holder(job, environ=None):
@@ -1261,13 +1287,13 @@ def station_publish(directory, sha, *, expected=None, environ=None, channel=MAIN
     holder = lock_holder("publish", environ)
     acquire_station_lock(repo, release_id, holder)
     try:
-        for action, target in station_actions(assets(release_id), sha, digests, channel):
+        for action, target in station_actions(station_locked_assets(release_id, holder), sha, digests, channel):
             if action == "delete":
                 gh_delete_asset(repo, target)
             else:
                 gh("release", "upload", channel.tag, "--repo", repo, str(files[target]))
         # Read back: both members uploaded with exactly the verified digests.
-        if station_actions(assets(release_id), sha, digests, channel):
+        if station_actions(station_locked_assets(release_id, holder), sha, digests, channel):
             raise StationError(f"{archive.name}: the pair is still incomplete on {channel.tag} after the upload")
     finally:
         release_station_lock(repo, release_id, holder)
@@ -1322,7 +1348,7 @@ def station_prune(sha, *, environ=None, channel=MAIN):
     acquire_station_lock(repo, release_id, holder)
     removed = []
     try:
-        for pair in station_prunable(assets(release_id), history, {sha}):
+        for pair in station_prunable(station_locked_assets(release_id, holder), history, {sha}):
             for asset in pair:  # sidecar first, so the pair stops looking deployable
                 gh_delete_asset(repo, asset)
                 removed.append(asset["name"])

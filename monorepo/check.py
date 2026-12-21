@@ -631,6 +631,12 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         print(f"\n{passed} passed, {inapplicable} inapplicable (platform or live), "
               f"{f'{deferred} deferred to hosted CI, ' if deferred else ''}{len(failed)} failed"
               f" ({checks} check, {len(failed) - checks} setup)")
+        # Orbit hands back the tail of the log. Keep failed step names there without
+        # repeating command arguments or subprocess output.
+        for result in failed:
+            rc = result.get("exit_code")
+            suffix = f" (exit {rc})" if rc is not None else ""
+            print(f"  [{result['group']}] {result['step']}{suffix}")
     else:
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
     code = write_report(report, results, task_check)
