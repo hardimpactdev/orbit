@@ -416,10 +416,14 @@ pub struct LanRefresh {
     pub obsolete: Vec<String>,
     /// The member joined or left the Cluster's LAN members: its DNS answer must still be published.
     pub dns_pending: bool,
+    /// The upstream (`address:port`) the Router last applied for the member's sites. Live Router rebuilds keep it
+    /// until the refresh has probed the member's new upstream. `None` when the member served no private Route
+    /// through the Router.
+    pub applied_upstream: Option<String>,
 }
 
 pub async fn lan_refresh(node: &str) -> Result<Option<LanRefresh>> {
-    sql("SELECT cluster_id, obsolete, dns_pending FROM cluster_lan_refreshes WHERE node = ?1")?
+    sql("SELECT cluster_id, obsolete, dns_pending, applied_upstream FROM cluster_lan_refreshes WHERE node = ?1")?
         .bind(node)
         .select_one()
         .await?
@@ -428,18 +432,22 @@ pub async fn lan_refresh(node: &str) -> Result<Option<LanRefresh>> {
                 cluster_id: r.try_get(0)?,
                 obsolete: json(&r, 1)?,
                 dns_pending: r.try_get::<i64>(2)? != 0,
+                applied_upstream: r.try_get(3)?,
             })
         })
         .transpose()
 }
 
 /// Records a member's LAN change from `previous` to `next` for its Cluster's refresh, in the transaction that writes
-/// the address. An unfinished refresh of the same member keeps its obsolete addresses and pending DNS publication.
+/// the address. `applied` is the upstream the Router proxies the member's sites to before the change. An unfinished
+/// refresh of the same member keeps its obsolete addresses, pending DNS publication and applied upstream: the Router
+/// has not taken an unprobed upstream since.
 pub async fn record_lan_refresh(
     id: i64,
     node: &str,
     previous: Option<&str>,
     next: Option<&str>,
+    applied: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let pending = lan_refresh(node)
@@ -455,22 +463,53 @@ pub async fn record_lan_refresh(
     }
     obsolete.retain(|ip| Some(ip.as_str()) != next);
     obsolete.sort_unstable();
-    let dns_pending =
-        pending.is_some_and(|pending| pending.dns_pending) || previous.is_some() != next.is_some();
+    let dns_pending = pending.as_ref().is_some_and(|pending| pending.dns_pending)
+        || previous.is_some() != next.is_some();
+    let applied = match &pending {
+        Some(pending) => pending.applied_upstream.clone(),
+        None => applied.map(str::to_owned),
+    };
     sql(
-        "INSERT INTO cluster_lan_refreshes (node, cluster_id, obsolete, dns_pending, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO cluster_lan_refreshes (node, cluster_id, obsolete, dns_pending, applied_upstream, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (node) DO UPDATE SET cluster_id = excluded.cluster_id, obsolete = excluded.obsolete,
-             dns_pending = excluded.dns_pending, created_at = excluded.created_at",
+             dns_pending = excluded.dns_pending, applied_upstream = excluded.applied_upstream,
+             created_at = excluded.created_at",
     )?
     .bind(node)
     .bind(id)
     .bind(serde_json::to_string(&obsolete).expect("strings serialize"))
     .bind(i64::from(dns_pending))
+    .bind(applied)
     .bind(ts(now))
     .statement()
     .await?;
     Ok(())
+}
+
+/// Records that the Router now proxies an unfinished refresh's member at `upstream`, after it passed its probe.
+pub async fn applied_lan_refresh_upstream(node: &str, upstream: Option<&str>) -> Result<()> {
+    sql("UPDATE cluster_lan_refreshes SET applied_upstream = ?2 WHERE node = ?1")?
+        .bind(node)
+        .bind(upstream)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The upstreams the Router last applied for the Cluster's current members whose refresh is unfinished, by member.
+pub async fn applied_lan_upstreams(id: i64) -> Result<Vec<(String, String)>> {
+    sql(
+        "SELECT r.node, r.applied_upstream FROM cluster_lan_refreshes r
+         JOIN cluster_nodes m ON m.node = r.node AND m.cluster_id = r.cluster_id
+         WHERE r.cluster_id = ?1 AND r.applied_upstream IS NOT NULL ORDER BY r.node",
+    )?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
 }
 
 /// Ends a member's refresh once its Cluster converged on its LAN address.
