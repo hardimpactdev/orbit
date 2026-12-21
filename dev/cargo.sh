@@ -309,16 +309,6 @@ if [ "$disk_floor_gb" -gt 0 ] 2>/dev/null && command -v python3 >/dev/null 2>&1;
   fi
 fi
 
-# Gateway tests keep SQLite DB, WAL and SHM files open for retained MCP routers.
-# Leave room for concurrent tests on Linux Instances with a 1024 descriptor soft limit.
-if [ "${1:-}" = test ]; then
-  soft_limit=$(ulimit -Sn)
-  hard_limit=$(ulimit -Hn)
-  test_limit=4096
-  if [ "$hard_limit" != unlimited ] && [ "$hard_limit" -lt "$test_limit" ]; then test_limit=$hard_limit; fi
-  if [ "$soft_limit" != unlimited ] && [ "$soft_limit" -lt "$test_limit" ]; then ulimit -Sn "$test_limit"; fi
-fi
-
 cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(( cores / MIG_CARGO_SLOTS > 0 ? cores / MIG_CARGO_SLOTS : 1 ))}"
 mig_slot_acquire "cargo $* ($(basename "$PWD"))"
