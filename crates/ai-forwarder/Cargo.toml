@@ -26,7 +26,7 @@ tracing.workspace = true
 orbit-http1-server = { path = "../http1-server" }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true

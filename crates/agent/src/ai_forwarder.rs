@@ -69,22 +69,28 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
     let (current, snapshot) = watch::channel(None);
     let task_guards = TaskGuardClient::new(client.clone(), &config.subject_prefix, &config.node);
     let credentials = CredentialClient::new(client.clone(), &config.subject_prefix, &config.node);
-    let owners = Arc::new(Owners::new(Incus, subnet, gateway));
     let forwarder = Forwarder::issued(credentials, &proof, snapshot, task_guards)?
-        .with_peer_identity(move |peer| {
-            let owners = Arc::clone(&owners);
-            Box::pin(async move {
-                let IpAddr::V4(peer) = peer else {
-                    return PeerIdentity::Unknown;
-                };
-                tokio::task::spawn_blocking(move || owners.identify(peer))
-                    .await
-                    .unwrap_or(PeerIdentity::Unavailable)
-            })
-        });
+        .with_peer_identity(peer_resolver(Owners::new(Incus, subnet, gateway)));
     tokio::select! {
         result = follow(&client, &config.subject_prefix, &config.node, connection, current) => result,
         result = forwarder.serve(listener, |ip| ip != gateway && subnet.contains(ip)) => result.map_err(Into::into),
+    }
+}
+
+fn peer_resolver<I: Inventory + Send + Sync + 'static>(
+    owners: Owners<I>,
+) -> impl Fn(IpAddr) -> orbit_ai_forwarder::PeerLookup {
+    let owners = Arc::new(owners);
+    move |peer| {
+        let owners = Arc::clone(&owners);
+        Box::pin(async move {
+            let IpAddr::V4(peer) = peer else {
+                return PeerIdentity::Unknown;
+            };
+            tokio::task::spawn_blocking(move || owners.identify(peer))
+                .await
+                .unwrap_or(PeerIdentity::Unavailable)
+        })
     }
 }
 
@@ -409,6 +415,38 @@ mod tests {
 
     fn container(name: &str) -> PeerIdentity {
         PeerIdentity::Container(name.into())
+    }
+
+    #[tokio::test]
+    async fn annotation_door_refuses_a_peer_that_does_not_own_the_credential() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let fake = Arc::new(Fake::default());
+        fake.run("instance-2", &["127.0.0.1"]);
+        let owners = Owners::new(fake, "127.0.0.0/24".parse().unwrap(), ip("127.0.0.254"));
+        // Peer binding must reject the request before any credential RPC.
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let forwarder = Forwarder::issued(
+            CredentialClient::new(client.clone(), "test", "node"),
+            "proof",
+            watch::channel(None).1,
+            TaskGuardClient::new(client, "test", "node"),
+        )
+        .unwrap()
+        .with_peer_identity(peer_resolver(owners));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(forwarder.serve(listener, |_| true));
+        let mut guest = tokio::net::TcpStream::connect(address).await.unwrap();
+        guest.write_all(b"GET /api/v1/annotations HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer instance-1.credential\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        guest.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(response.contains("model_key_mismatch"), "{response}");
     }
 
     /// An unrestricted development Instance and a guarded task Instance each resolve to themselves, so each is admitted

@@ -1,4 +1,4 @@
-//! Bridge-side model forwarding and the Gateway's typed guard protocol.
+//! Bridge-side model and annotation forwarding and the Gateway's typed guard protocol.
 
 mod files;
 mod http;
@@ -158,6 +158,35 @@ pub fn verify_node_proof(public: &str, prefix: &str, node: &str, proof: &str) ->
     };
     key.verify(proof_message(prefix, node).as_bytes(), &signature)
         .is_ok()
+}
+
+/// Only Hub annotation operations available to an Instance. Hub validates their queries.
+fn annotation_route(method: &Method, uri: &Uri) -> bool {
+    const ROOT: &str = "/api/v1/annotations";
+    if uri.path() == ROOT {
+        return matches!(*method, Method::GET | Method::POST);
+    }
+    let Some(rest) = uri
+        .path()
+        .strip_prefix(ROOT)
+        .and_then(|path| path.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let mut segments = rest.splitn(2, '/');
+    let id = segments.next().unwrap_or_default();
+    if !id.bytes().all(|b| b.is_ascii_digit()) || !id.parse::<i64>().is_ok_and(|n| n > 0) {
+        return false;
+    }
+    matches!(
+        (method, segments.next()),
+        (&Method::PATCH | &Method::DELETE, None)
+            | (
+                &Method::POST,
+                Some("claim" | "complete" | "release" | "reassign")
+            )
+            | (&Method::GET | &Method::PUT, Some("screenshot"))
+    )
 }
 
 /// The model request forms accepted by both the node and the relay.

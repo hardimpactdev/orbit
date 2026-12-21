@@ -206,7 +206,10 @@ struct Bridge {
 
 impl Bridge {
     async fn start(hub: Arc<Hub>, guards: Guards) -> Self {
-        let origin = relay().await;
+        Self::at_origin(hub, guards, relay().await).await
+    }
+
+    async fn at_origin(hub: Arc<Hub>, guards: Guards, origin: SocketAddr) -> Self {
         let (snapshot, current) = watch::channel(Some(Snapshot {
             origin: Some(origin),
             guards,
@@ -415,3 +418,6 @@ async fn a_guarded_container_without_its_policy_is_refused_and_an_unrestricted_o
     );
     ok(&bridge.send(SIBLING_B, &b, "/v1/models").await);
 }
+
+#[path = "annotation_door_tests.rs"]
+mod annotation_door;
