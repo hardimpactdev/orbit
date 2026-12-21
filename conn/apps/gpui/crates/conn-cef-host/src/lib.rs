@@ -13,6 +13,7 @@
 //! - [`chromium`]: the backend on real Chromium (pinned CEF), with renderer-bound `ExecuteJs`.
 //! - [`daemon`]: the socket, reader threads and registry loop.
 //! - [`panel`]: web panel isolation, validated and derived by the host from two origins.
+//! - [`launch`]: the host's identity check and the CEF install before Chromium starts.
 //!
 //! This crate holds no `unsafe`: the socket, descriptor passing and shared memory live in
 //! `conn-web`'s `ipc` module. It depends on no GPUI, Commander, web-panel bridge, MCP or Nodes
@@ -26,6 +27,8 @@ pub mod backend;
 pub mod chromium;
 #[cfg(target_os = "macos")]
 pub mod daemon;
+#[cfg(target_os = "macos")]
+pub mod launch;
 #[cfg(target_os = "macos")]
 pub mod panel;
 #[cfg(target_os = "macos")]

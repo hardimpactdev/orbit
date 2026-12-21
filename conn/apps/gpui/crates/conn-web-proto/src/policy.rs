@@ -48,8 +48,11 @@ pub enum NetworkPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelNetworkPolicy {
     /// The origin the panel is mounted at: `https` on any host, or `http` on `localhost`,
-    /// `127.0.0.1` or `[::1]` only. No userinfo.
-    pub mounted_origin: String,
+    /// `127.0.0.1` or `[::1]` only. No userinfo. `None` while the panel is not mounted yet: the
+    /// page may then hold only `about:blank`/`about:srcdoc` documents, `data:` subresources and
+    /// the bridge. `SetPolicy` may mount it once (`None` to a valid origin, same bridge), never
+    /// unmount or move it.
+    pub mounted_origin: Option<String>,
     /// The loopback `http` origin of the panel's desktop bridge, when the page may use it.
     pub bridge_origin: Option<String>,
 }

@@ -9,6 +9,12 @@
 //!   Snapshots are cached, not queued.
 //! - [`PageHandle::read_frame`] copies the newest frame from the page's shared-memory ring into a
 //!   buffer the handle reuses, and moves to a new ring when the host announces one (a resize).
+//!   [`PageHandle::take_frame_snapshot`] hands it over as a tightly packed [`FrameSnapshot`]
+//!   whose generation rises with every snapshot the handle takes, across ring swaps (a ring's
+//!   own frame numbers start again with each resize).
+//! - **Edit commands.** [`PageHandle::execute_edit_command`] runs Copy, Cut, Paste, Select All,
+//!   Undo or Redo in the page; the host refuses Copy and Cut while the page is
+//!   credential-locked.
 //! - Dropping a [`PageHandle`] sends `Detach` and nothing else. A live page is destroyed only by
 //!   an explicit [`PageHandle::close`] or [`PageHandle::evict`].
 //! - **DevTools.** [`PageHandle::open_devtools`] (or choosing Inspect in a right-click menu,
@@ -29,13 +35,14 @@
 //!   [`PageHandle::credential_locked`] reads the lock from the cached snapshot; while it is set
 //!   the host refuses scripts, DevTools and most CDP (`ProxyError::Rejected(CredentialLocked)`).
 
+use crate::FrameSnapshot;
 use crate::ipc::{
     self, Connection, FrameRingReader, IpcError, PeerRequirement, ReadOutcome, RingGeometry,
 };
 use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuReply, ControllerEpoch,
     CredentialField, CredentialSecret, CredentialTarget, Cursor, DialogId, DialogReply,
-    DocumentBlob, DocumentId, ExecuteJs, FillCredential, FillCredentialOutcome,
+    DocumentBlob, DocumentId, EditCommand, ExecuteJs, FillCredential, FillCredentialOutcome,
     FrameRingAnnouncement, Hello, HiddenMode, HostToClient, InputEnvelope, InputEvent, InputSeq,
     JsOutcome, MenuId, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerReply,
     Preamble, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate, ScriptWorld,
@@ -197,7 +204,9 @@ impl Inner {
     }
 }
 
-/// A connection to the persistent CEF host.
+/// A connection to the persistent CEF host. Clones share the connection; it closes when the
+/// last clone drops.
+#[derive(Clone)]
 pub struct HostProxy {
     inner: Arc<Inner>,
 }
@@ -309,6 +318,7 @@ impl HostProxy {
             reader: None,
             buf: Vec::new(),
             next_seq: 1,
+            snapshot_generation: 0,
             detached: false,
         })
     }
@@ -335,6 +345,7 @@ impl HostProxy {
             reader: None,
             buf: Vec::new(),
             next_seq: 1,
+            snapshot_generation: 0,
             detached: false,
         })
     }
@@ -586,6 +597,53 @@ pub struct Frame<'a> {
     pub bgra: &'a [u8],
 }
 
+/// Bytes per BGRA pixel.
+const BYTES_PER_PIXEL: usize = 4;
+
+impl Frame<'_> {
+    /// The frame as a tightly packed [`FrameSnapshot`] (`width * 4` bytes per row) of
+    /// `generation`: a straight copy when the rows are already tight, row by row when they are
+    /// padded. `None` when the geometry is empty, a row is shorter than its pixels, the size
+    /// overflows, or `bgra` is too short for its rows (the last row needs no padding).
+    #[must_use]
+    pub fn to_snapshot_with_generation(&self, generation: u64) -> Option<FrameSnapshot> {
+        let RingGeometry {
+            width,
+            height,
+            stride,
+            ..
+        } = self.geometry;
+        let row = usize::try_from(width).ok()?.checked_mul(BYTES_PER_PIXEL)?;
+        let stride = usize::try_from(stride).ok()?;
+        let rows = usize::try_from(height).ok()?;
+        if row == 0 || rows == 0 || stride < row {
+            return None;
+        }
+        let tight = row.checked_mul(rows)?;
+        // The last row needs only its pixels, not its padding.
+        let needed = stride.checked_mul(rows - 1)?.checked_add(row)?;
+        if self.bgra.len() < needed {
+            return None;
+        }
+        let bgra = if stride == row {
+            self.bgra[..tight].to_vec()
+        } else {
+            let mut packed = Vec::with_capacity(tight);
+            for y in 0..rows {
+                let start = y * stride;
+                packed.extend_from_slice(&self.bgra[start..start + row]);
+            }
+            packed
+        };
+        Some(FrameSnapshot {
+            generation,
+            width,
+            height,
+            bgra,
+        })
+    }
+}
+
 /// A client's attachment to one page. Dropping the last handle for a page sends `Detach`, never
 /// a close. Attaching again (for example to take control) gives another handle on the same
 /// attachment; the role and epoch are the connection's, shared by every handle.
@@ -595,6 +653,8 @@ pub struct PageHandle {
     reader: Option<FrameRingReader>,
     buf: Vec<u8>,
     next_seq: u64,
+    /// The generation of the last [`PageHandle::take_frame_snapshot`].
+    snapshot_generation: u64,
     detached: bool,
 }
 
@@ -672,6 +732,31 @@ impl PageHandle {
             }),
             ReadOutcome::Unchanged | ReadOutcome::Contended => None,
         }
+    }
+
+    /// The newest frame, if one arrived since the last read, as a tightly packed
+    /// [`FrameSnapshot`]. Its generation is one above the previous snapshot this handle took,
+    /// whatever ring it came from, so a resize never makes a newer frame look older.
+    pub fn take_frame_snapshot(&mut self) -> Option<FrameSnapshot> {
+        let next = self.snapshot_generation.checked_add(1)?;
+        let snapshot = self.read_frame()?.to_snapshot_with_generation(next)?;
+        self.snapshot_generation = next;
+        Some(snapshot)
+    }
+
+    /// Runs a standard edit command in the page's focused frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`]. The host refuses Copy and Cut on a credential-locked page
+    /// with a `Rejected { CredentialLocked }` event.
+    pub fn execute_edit_command(&self, command: EditCommand) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::EditCommand {
+            page: self.page,
+            epoch,
+            command,
+        })
     }
 
     /// The address of the reused frame buffer, for tests that prove it is reused.

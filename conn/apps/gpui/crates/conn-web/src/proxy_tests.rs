@@ -857,3 +857,126 @@ fn a_locked_page_refusal_surfaces_as_rejected() {
         "{result:?}"
     );
 }
+
+fn geometry(width: u32, height: u32, stride: u32) -> RingGeometry {
+    RingGeometry {
+        width,
+        height,
+        stride,
+        generation: 1,
+    }
+}
+
+fn frame_of(geometry: RingGeometry, bgra: &[u8]) -> Frame<'_> {
+    Frame {
+        frame_no: 1,
+        geometry,
+        scale_milli: 1000,
+        bgra,
+    }
+}
+
+#[test]
+fn frames_become_tight_snapshots() {
+    // Tight rows: a straight copy, extra bytes after the frame ignored.
+    let tight: Vec<u8> = (0..2 * 2 * 4 + 3).map(|b| b as u8).collect();
+    let snapshot = frame_of(geometry(2, 2, 8), &tight)
+        .to_snapshot_with_generation(9)
+        .expect("tight");
+    assert_eq!(
+        (snapshot.generation, snapshot.width, snapshot.height),
+        (9, 2, 2)
+    );
+    assert_eq!(snapshot.bgra, tight[..16]);
+
+    // Padded rows: repacked row by row, padding dropped; the last row needs no padding.
+    let mut padded = Vec::new();
+    for y in 0..3u8 {
+        padded.extend_from_slice(&[y; 8]);
+        if y < 2 {
+            padded.extend_from_slice(&[0xEE; 4]);
+        }
+    }
+    let snapshot = frame_of(geometry(2, 3, 12), &padded)
+        .to_snapshot_with_generation(1)
+        .expect("padded");
+    assert_eq!(snapshot.bgra.len(), 2 * 3 * 4);
+    assert!(!snapshot.bgra.contains(&0xEE), "no padding");
+    assert_eq!(&snapshot.bgra[16..], &[2; 8]);
+}
+
+#[test]
+fn invalid_frames_make_no_snapshot() {
+    let bytes = vec![0u8; 64];
+    for (geometry, why) in [
+        (geometry(0, 2, 8), "zero width"),
+        (geometry(2, 0, 8), "zero height"),
+        (geometry(2, 2, 7), "stride shorter than a row"),
+        (geometry(4, 5, 16), "short slice"),
+        (geometry(2, 6, 12), "short padded slice"),
+        (geometry(u32::MAX, u32::MAX, u32::MAX), "overflow"),
+    ] {
+        assert!(
+            frame_of(geometry, &bytes)
+                .to_snapshot_with_generation(1)
+                .is_none(),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_generations_rise_across_ring_swaps() {
+    let mut fx = fixture();
+    let mut page = create(&mut fx);
+    let mut writer = FrameRingWriter::create(64, 32, 1).expect("ring");
+    announce(&mut fx.host, &writer);
+    fill(&mut writer, 0x11);
+    fx.host
+        .send_message(
+            &HostToClient::NewTabRequested {
+                page: PAGE,
+                url: "marker".into(),
+            },
+            None,
+        )
+        .expect("marker");
+    wait_for(&fx.proxy, |e| {
+        matches!(e, HostToClient::NewTabRequested { .. })
+    });
+    let first = page.take_frame_snapshot().expect("first");
+    assert_eq!(first.generation, 1);
+    assert_eq!(first.bgra.len(), 64 * 32 * 4);
+    assert!(page.take_frame_snapshot().is_none(), "nothing new");
+    fill(&mut writer, 0x22);
+    fill(&mut writer, 0x23);
+    let second = page.take_frame_snapshot().expect("second");
+    assert_eq!(second.generation, 2);
+    assert!(second.bgra.iter().all(|&b| b == 0x23), "the newest frame");
+
+    // The new ring's frame numbers start again; the snapshot generation does not.
+    let mut resized = writer.resize(48, 40).expect("resize");
+    announce(&mut fx.host, &resized);
+    fill(&mut resized, 0x33);
+    wait_for(&fx.proxy, |e| matches!(e, HostToClient::FrameRing(_)));
+    let third = page.take_frame_snapshot().expect("third");
+    assert_eq!(third.generation, 3, "monotonic across the swap");
+    assert_eq!((third.width, third.height), (48, 40));
+    assert!(third.bgra.iter().all(|&b| b == 0x33));
+}
+
+#[test]
+fn edit_commands_carry_the_epoch() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    page.execute_edit_command(EditCommand::SelectAll)
+        .expect("send");
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::EditCommand {
+            page: PAGE,
+            epoch: ControllerEpoch(1),
+            command: EditCommand::SelectAll,
+        }
+    );
+}

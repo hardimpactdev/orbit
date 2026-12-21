@@ -36,9 +36,9 @@
 
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, CredentialField, CredentialSecret,
-    CredentialTarget, Cursor, DialogId, DialogKind, DocumentId, HiddenMode, InputEvent, JsOutcome,
-    LoadEvent, LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode,
-    ProfileSelector, ScriptWorld, ToolbarResponse,
+    CredentialTarget, Cursor, DialogId, DialogKind, DocumentId, EditCommand, FaviconPng,
+    HiddenMode, InputEvent, JsOutcome, LoadEvent, LoadingState, MenuId, OpaqueBlob, PageId,
+    PagePolicy, PickerId, PickerMode, ProfileSelector, ScriptWorld, ToolbarResponse,
 };
 use thiserror::Error;
 
@@ -261,6 +261,18 @@ pub enum BackendEvent {
     ToolbarResponse(ToolbarResponse),
     /// A load milestone (main-frame start and end, any frame's failure).
     Load(LoadEvent),
+    /// The favicon `document` declared, fetched while it was still the page's document. The
+    /// registry forwards it only while `document` is the committed, unlocked document.
+    Favicon {
+        /// The page.
+        page: PageId,
+        /// The document that declared the icon.
+        document: DocumentId,
+        /// That document's URL when it declared the icon.
+        url: String,
+        /// The icon.
+        png: FaviconPng,
+    },
     /// The page's renderer died; the registry closes the page.
     Crashed {
         /// The page.
@@ -331,6 +343,14 @@ pub trait PageBackend {
     ///
     /// The engine's refusal.
     fn set_policy(&mut self, page: PageId, policy: &PagePolicy) -> Result<(), BackendError>;
+
+    /// Runs a standard edit command in the page's focused frame (or its main frame). The
+    /// registry has already refused one a credential lock forbids.
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal.
+    fn edit_command(&mut self, page: PageId, command: EditCommand) -> Result<(), BackendError>;
 
     /// Delivers one input event, already ordered and deduplicated by the registry.
     ///

@@ -60,17 +60,20 @@ pub trait RequestPolicy: Send + Sync + fmt::Debug {
     }
 }
 
-#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// What a policy view's worker scripts may be: blobs only. A worker loaded from a URL (or a
 /// service worker, whose script Chromium fetches past the request hooks) would carry none of the
 /// page's policy.
 pub(crate) const WORKER_SRC: &str = "worker-src blob:";
 
-#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// The Content-Security-Policy a policy view adds to each HTML document: the policy's own, then
 /// [`WORKER_SRC`].
 pub(crate) fn document_csp(policy: &dyn RequestPolicy) -> String {
-    match policy.content_security_policy() {
+    with_worker_src(policy.content_security_policy())
+}
+
+/// `own`, then [`WORKER_SRC`].
+pub(crate) fn with_worker_src(own: Option<String>) -> String {
+    match own {
         Some(own) if !own.trim().is_empty() => {
             format!("{}; {WORKER_SRC}", own.trim().trim_end_matches(';'))
         }

@@ -3,6 +3,10 @@
 //! A controller names two origins; the host validates and normalizes them ([`PanelRules::new`])
 //! and derives everything else itself, as `conn-panel-browser`'s in-process panel policy does:
 //!
+//! - **Unmounted panels.** A panel may start without a mounted origin. Its page then holds only
+//!   `about:blank` and `about:srcdoc` documents, `data:` subresources and the bridge, and its
+//!   `connect-src` names only the bridge (or `'none'`). It may be mounted once
+//!   ([`PanelRules::may_become`]); it is never unmounted or moved to another origin.
 //! - **Origins.** The mounted origin is `https` on any host, or `http` on `localhost`,
 //!   `127.0.0.1` or `[::1]` only. The bridge origin is loopback `http` only. URLs with userinfo
 //!   or without a host are refused. Origins compare as serialized origin tuples, never by prefix
@@ -30,7 +34,7 @@ use url::{Host, Url};
 /// when their rules are equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelRules {
-    mounted_origin: String,
+    mounted_origin: Option<String>,
     bridge_origin: Option<String>,
 }
 
@@ -91,9 +95,13 @@ fn is_inert_document(url: &Url) -> bool {
 
 impl PanelRules {
     /// Validates and normalizes `policy`; `None` when either origin is not one a panel may use.
+    /// An absent mounted origin is valid: the panel is not mounted yet.
     #[must_use]
     pub fn new(policy: &PanelNetworkPolicy) -> Option<Self> {
-        let mounted_origin = mounted_origin(&policy.mounted_origin)?;
+        let mounted_origin = match policy.mounted_origin.as_deref() {
+            None => None,
+            Some(raw) => Some(mounted_origin(raw)?),
+        };
         let bridge_origin = match policy.bridge_origin.as_deref() {
             None => None,
             Some(raw) => Some(bridge_origin(raw)?),
@@ -111,6 +119,23 @@ impl PanelRules {
             mounted_origin: self.mounted_origin.clone(),
             bridge_origin: self.bridge_origin.clone(),
         }
+    }
+
+    /// The normalized mounted origin, once the panel is mounted.
+    #[must_use]
+    pub fn mounted(&self) -> Option<&str> {
+        self.mounted_origin.as_deref()
+    }
+
+    /// Whether a page under these rules may take `next` with `SetPolicy`: the same rules, or a
+    /// first mount (no mounted origin to one) with the same bridge. A mounted panel is never
+    /// unmounted or moved, and its bridge never changes.
+    #[must_use]
+    pub fn may_become(&self, next: &Self) -> bool {
+        self == next
+            || (self.mounted_origin.is_none()
+                && next.mounted_origin.is_some()
+                && self.bridge_origin == next.bridge_origin)
     }
 
     /// True when the page may load `url` as `kind`.
@@ -145,20 +170,26 @@ impl PanelRules {
     }
 
     /// `connect-src` with the mounted origin over `http(s)` and its `ws(s)`, the bridge, and
-    /// `data:`/`blob:`: exactly what [`Self::allows`] admits for fetch/XHR and WebSockets.
+    /// `data:`/`blob:`: exactly what [`Self::allows`] admits for fetch/XHR and WebSockets. An
+    /// unmounted panel without a bridge connects nowhere (`connect-src 'none'`).
     #[must_use]
     pub fn content_security_policy(&self) -> String {
-        let mounted = self.mounted_origin.as_str();
-        let mut sources = vec![mounted.to_owned()];
-        if let Some(rest) = mounted.strip_prefix("https://") {
-            sources.push(format!("wss://{rest}"));
-        } else if let Some(rest) = mounted.strip_prefix("http://") {
-            sources.push(format!("ws://{rest}"));
+        let mut sources = Vec::new();
+        if let Some(mounted) = self.mounted_origin.as_deref() {
+            sources.push(mounted.to_owned());
+            if let Some(rest) = mounted.strip_prefix("https://") {
+                sources.push(format!("wss://{rest}"));
+            } else if let Some(rest) = mounted.strip_prefix("http://") {
+                sources.push(format!("ws://{rest}"));
+            }
         }
         if let Some(bridge) = self.bridge_origin.as_deref()
             && !sources.iter().any(|source| source == bridge)
         {
             sources.push(bridge.to_owned());
+        }
+        if sources.is_empty() {
+            return "connect-src 'none'".to_owned();
         }
         sources.push("data:".to_owned());
         sources.push("blob:".to_owned());
@@ -166,7 +197,7 @@ impl PanelRules {
     }
 
     fn is_mounted_http(&self, url: &Url) -> bool {
-        is_network(url, &["http", "https"]) && same_origin(url, Some(&self.mounted_origin))
+        is_network(url, &["http", "https"]) && same_origin(url, self.mounted_origin.as_deref())
     }
 
     fn is_bridge_http(&self, url: &Url) -> bool {
@@ -175,7 +206,7 @@ impl PanelRules {
 
     fn is_mounted_blob(&self, url: &Url) -> bool {
         // `blob:https://panel.test/<uuid>` carries the origin that made it.
-        url.scheme() == "blob" && same_origin(url, Some(&self.mounted_origin))
+        url.scheme() == "blob" && same_origin(url, self.mounted_origin.as_deref())
     }
 
     fn is_mounted_websocket(&self, url: &Url) -> bool {
@@ -190,7 +221,8 @@ impl PanelRules {
         let mut as_http = url.clone();
         // ws/wss and http/https are special schemes with the same default ports, so the switch
         // keeps the port identity.
-        as_http.set_scheme(http_scheme).is_ok() && same_origin(&as_http, Some(&self.mounted_origin))
+        as_http.set_scheme(http_scheme).is_ok()
+            && same_origin(&as_http, self.mounted_origin.as_deref())
     }
 }
 
@@ -201,7 +233,7 @@ mod tests {
 
     fn rules(mounted: &str, bridge: Option<&str>) -> Option<PanelRules> {
         PanelRules::new(&PanelNetworkPolicy {
-            mounted_origin: mounted.to_owned(),
+            mounted_origin: Some(mounted.to_owned()),
             bridge_origin: bridge.map(str::to_owned),
         })
     }
@@ -227,12 +259,12 @@ mod tests {
         assert_eq!(
             dev().to_policy(),
             PanelNetworkPolicy {
-                mounted_origin: "http://127.0.0.1:5173".into(),
+                mounted_origin: Some("http://127.0.0.1:5173".into()),
                 bridge_origin: Some("http://127.0.0.1:40000".into()),
             }
         );
         assert_eq!(
-            rules("HTTPS://Panel.Test:443/x", None).map(|r| r.to_policy().mounted_origin),
+            rules("HTTPS://Panel.Test:443/x", None).and_then(|r| r.to_policy().mounted_origin),
             Some("https://panel.test".into())
         );
         for ok in [
@@ -366,5 +398,89 @@ mod tests {
             "connect-src https://panel.example.test:8443 wss://panel.example.test:8443 \
              http://127.0.0.1:40000 data: blob:"
         );
+    }
+
+    fn unmounted(bridge: Option<&str>) -> PanelRules {
+        PanelRules::new(&PanelNetworkPolicy {
+            mounted_origin: None,
+            bridge_origin: bridge.map(str::to_owned),
+        })
+        .expect("valid unmounted panel")
+    }
+
+    #[test]
+    fn an_unmounted_panel_holds_inert_documents_data_and_the_bridge() {
+        for p in [unmounted(None), unmounted(Some("http://127.0.0.1:40000/"))] {
+            assert_eq!(p.mounted(), None);
+            for kind in [Navigation, Subframe] {
+                assert!(p.allows(kind, "about:blank"));
+                assert!(p.allows(kind, "about:srcdoc"));
+                assert!(!p.allows(kind, "http://127.0.0.1:5173/"));
+                assert!(!p.allows(kind, "https://panel.test/"));
+                assert!(!p.allows(kind, "data:text/html,x"));
+                assert!(
+                    !p.allows(kind, "http://127.0.0.1:40000/"),
+                    "the bridge is no document"
+                );
+            }
+            for kind in [Subresource, Fetch] {
+                assert!(p.allows(kind, "data:image/png;base64,AA=="));
+                assert!(!p.allows(kind, "https://panel.test/app.js"));
+                assert!(!p.allows(kind, "http://127.0.0.1:5173/app.js"));
+                assert!(!p.allows(kind, "blob:http://127.0.0.1:40000/uuid"));
+                assert!(!p.allows(kind, "blob:null/uuid"));
+            }
+            assert!(!p.allows(WebSocket, "ws://127.0.0.1:40000/x"));
+            assert!(!p.allows(WebSocket, "ws://127.0.0.1:5173/x"));
+            assert!(!p.allows(Popup, "about:blank"));
+            assert!(!p.allows_redirect(Navigation, "about:blank"));
+        }
+        let bridged = unmounted(Some("http://127.0.0.1:40000/"));
+        for kind in [Subresource, Fetch] {
+            assert!(bridged.allows(kind, "http://127.0.0.1:40000/api"));
+            assert!(!bridged.allows(kind, "http://127.0.0.1:40001/api"));
+        }
+        assert!(!unmounted(None).allows(Fetch, "http://127.0.0.1:40000/api"));
+        assert_eq!(
+            unmounted(None).content_security_policy(),
+            "connect-src 'none'"
+        );
+        assert_eq!(
+            bridged.content_security_policy(),
+            "connect-src http://127.0.0.1:40000 data: blob:"
+        );
+        assert_eq!(
+            bridged.to_policy(),
+            PanelNetworkPolicy {
+                mounted_origin: None,
+                bridge_origin: Some("http://127.0.0.1:40000".into()),
+            }
+        );
+        assert!(
+            PanelRules::new(&PanelNetworkPolicy {
+                mounted_origin: Some("http://panel.test".into()),
+                bridge_origin: None,
+            })
+            .is_none(),
+            "a present origin must still be valid"
+        );
+    }
+
+    #[test]
+    fn a_panel_mounts_once_and_never_moves() {
+        let bridge = Some("http://127.0.0.1:40000");
+        let none = unmounted(bridge);
+        let a = rules("https://a.test", bridge).expect("a");
+        let b = rules("https://b.test", bridge).expect("b");
+        assert!(none.may_become(&none), "no-op");
+        assert!(a.may_become(&a), "no-op");
+        assert!(none.may_become(&a), "None -> Some");
+        assert!(!a.may_become(&none), "Some -> None");
+        assert!(!a.may_become(&b), "Some(A) -> Some(B)");
+        assert!(
+            !none.may_become(&rules("https://a.test", None).expect("a")),
+            "the bridge cannot change on mount"
+        );
+        assert!(!none.may_become(&unmounted(None)), "nor while unmounted");
     }
 }

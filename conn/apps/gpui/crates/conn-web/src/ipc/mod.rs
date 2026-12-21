@@ -16,6 +16,7 @@ mod ring;
 mod sys;
 mod transport;
 
+pub(crate) use auth::own_euid;
 pub use auth::{
     CEF_HOST_SIGNING_ID, COMMANDER_SIGNING_ID, PeerIdentity, PeerRejection, PeerRequirement,
     PeerRole, TEAM_ID, own_signing_identifier,
