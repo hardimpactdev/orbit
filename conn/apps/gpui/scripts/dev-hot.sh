@@ -36,17 +36,23 @@ for arg in "$@"; do
   esac
 done
 
-# One CEF host per browser profile. A host left running (an orphan of an earlier dev-hot, or the
-# installed dev app's) keeps the profile, and the app dx starts would show no browser and host no
-# agent tabs. conn-web writes the holder's process id into this lock file. Development builds use
+# One CEF host per browser profile, shared by every Commander on it. A persistent
+# `conn-cef-host` holding the profile is expected: the app dx starts attaches to it (or replaces
+# it when it is another build). Another Conn app holding the profile itself (an older build with
+# Chromium inside) would leave the app dx starts with no browser and no agent tabs, so that still
+# stops here. conn-web writes the holder's process id into this lock file. Development builds use
 # the development profile (`profile-dev`), never the release app's `profile`.
 CEF_PROFILE="${CONN_GPUI_CEF_PROFILE_DIR:-${CONN_GPUI_CEF_DIR:-$HOME/Library/Application Support/conn-gpui/cef}/profile-dev}"
-PROFILE_PID="$(cat "$CEF_PROFILE/conn-app.lock" 2>/dev/null || true)"
+PROFILE_PID="$(head -c 32 "$CEF_PROFILE/conn-app.lock" 2>/dev/null || true)"
 if [[ "$PROFILE_PID" =~ ^[0-9]+$ ]] && kill -0 "$PROFILE_PID" 2>/dev/null \
   && lsof -t "$CEF_PROFILE/conn-app.lock" 2>/dev/null | grep -qx "$PROFILE_PID"; then
-  echo "error: Conn process $PROFILE_PID ($(ps -o comm= -p "$PROFILE_PID" 2>/dev/null)) holds the browser profile at $CEF_PROFILE." >&2
-  echo "Quit it first (kill $PROFILE_PID), or set CONN_GPUI_CEF_PROFILE_DIR to another profile." >&2
-  exit 1
+  PROFILE_HOLDER="$(ps -o comm= -p "$PROFILE_PID" 2>/dev/null || true)"
+  if [[ "$(basename -- "$PROFILE_HOLDER")" != "conn-cef-host" ]]; then
+    echo "error: Conn process $PROFILE_PID ($PROFILE_HOLDER) holds the browser profile at $CEF_PROFILE." >&2
+    echo "Quit it first (kill $PROFILE_PID), or set CONN_GPUI_CEF_PROFILE_DIR to another profile." >&2
+    exit 1
+  fi
+  echo "note: CEF host $PROFILE_PID holds the browser profile; the app attaches to it or replaces it." >&2
 fi
 
 if [[ ! -x "$DX_BIN" ]] || ! "$DX_BIN" --version 2>/dev/null | grep -qi "dioxus"; then

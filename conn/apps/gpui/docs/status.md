@@ -4,6 +4,84 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Commander reattaches to its persistent CEF host, replaces another build and detaches on update (CEF Host 3b-ii), 21 December 2026
+
+Commander no longer launches one host per process and kills it with the session. Every Commander of a channel and profile meets the same host on a stable socket. It attaches when the host is exactly the build it would launch, replaces the host when it is Commander's own host of another build, and launches one only when none serves. An update restart or a completed handover leaves the host running for the next Commander. An explicit quit still shuts it down. The frozen preamble (`HOST_PROTOCOL_VERSION = 7`) is unchanged, and the Observer handover (`handover_mask.rs`, #758) is untouched.
+
+- **Stable sockets** (`host_runtime.rs`). `commander_socket_dir(channel, tmp, profile, uid)` returns a fixed directory per channel and profile, each at most 103 bytes:
+  - **Release:** `AppChannel::socket_dir_in(tmp)`, else `/tmp/cch-<uid>`.
+  - **Dev:** `<tmp>/com.nckrtl.conn.cef-host.dev-<16 hex>`, else `/tmp/cch-dev-<uid>-<16 hex>`. The hex is the start of the SHA-256 of the profile path, normalized before anything exists (`normalize_unborn`: the deepest existing ancestor canonicalized, then the rest lexically). Every spelling of one profile shares a host, and creating the profile does not move it.
+
+  The launcher never unlinks `host.sock` or removes the directory; only the host's bind clears a stale socket, under its lock. `ensure_private_dir` stays strict. `commander_launch` no longer passes `--idle-exit-ms 0`.
+- **Read-only probes.**
+  - `staging_lock_is_free` creates nothing (no `O_CREAT`; a missing directory or lock file is free).
+  - `staged_bundle_matches_source(src, stage_dir)` compares under `LOCK_SH`, without staging or pruning: the exact Dev files, `nlink == 1`, the SHA-256 of every file (so `conn-cef-host` and `Info.plist`), no escaping symlinks and no official helpers.
+  - `host_staging::is_contention` tells a busy staging lock (`EWOULDBLOCK` on replace, or a long `LOCK_EX`) from a failure.
+  - `profile_lock::held_by(profile, pid)` makes one `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` open of `conn-app.lock`. The file must be a regular file of this user (symlinks and FIFOs are refused, never followed or blocked on). `flock(LOCK_EX | LOCK_NB)` must find it held, and at most 32 bytes on the same descriptor must be exactly `pid` in canonical decimal.
+- **Bounded reads** (`ipc/transport.rs`). `ReadLimit { deadline, cancel }` drives `recv_limited` and `handshake_limited`. Before each `recvmsg` the socket is polled for `POLLIN` in 25 ms slices. A peer that never answers, or stalls or trickles inside a frame, ends at the absolute deadline (`IpcError::TimedOut`), and a cancel ends within a slice (`IpcError::Cancelled`). `Connection::shutdown_handle` is an independent `UnixStream` clone that only closes the socket.
+- **`EXIT_ALREADY_RUNNING`** (`host_process.rs`, 75). `conn-cef-host` exits with it when another host holds `HostLock`, before Chromium starts. When a host's stdout ends before `READY`, the launcher gives it `NATURAL_EXIT_WAIT` (3 s) to exit on its own before `SIGKILL`, so the status is read, not masked (`LaunchError::already_running`, `exit_status`).
+- **`HostSession::connect_or_start`** (`host_attach.rs`). Both `runtime_warmup` and `HostRuntime::start` use it, through the launcher closure, and it honors `cancel` at every step.
+  - **Release auth.** `DeveloperIdPinned` (the verified host cdhash) is tried first. When that rejects, `DeveloperId { com.nckrtl.conn.cef-host, 9SVJ4SYB9B }` is tried. A peer that fails both is an imposter: the start fails closed (`WebError::Integrity`) and the peer is never sent anything. A peer that passes only the second is a mismatch.
+  - **Dev auth** (bundled and unbundled). `SameUser` first, then every one of these must hold, or the start fails closed:
+    - `proc_pidpath(peer.pid)` is, canonically, exactly the staged executable or the command's executable;
+    - the peer holds the expected profile (`held_by`);
+    - both `PeerIdentity::cdhash` and `executable_cdhash(command.exe)` are known (never a hash of a path name).
+
+    Equal hashes, and for a bundled host a staged copy that still matches its source, are a match. Anything else is a mismatch.
+  - **Handshake.** A match gets a bounded, cancellable `HELLO` exchange (`HANDSHAKE_TIMEOUT`, 10 s) and becomes an attached `HostSession`. `Protocol`, `Archive` or `ChannelMismatch` is a mismatch. `HostExiting`, `Replaced` or the end of the stream means wait and look again.
+  - **Mismatch reboot.**
+    1. A fresh authenticated connection revalidates the target: the same pid, still Commander's host. Another process there is probed afresh, and an imposter is refused.
+    2. Commander sends the first-frame `SHUTDOWN` (`replaced`) and reads until `host_exiting` or the end of the stream under a cancellable deadline.
+    3. It waits until `host.lock` is free, the old pid is gone and the staging lock is free. It probes `host.sock` throughout and attaches at once to a matching successor.
+  - **Contention.** A held lock with no answer, staging contention, and a launch that lost the race (exit 75, or another process answering the announced socket) send the loop back to the probe. The probe finds the winner, or launches again when the locks are free and nobody won. It all happens within `HostOptions::contention_budget` (45 s).
+  - **After `READY`.** The launcher connects and requires `conn.peer().pid == child.id()` before the handshake and before any `HostProxy` exists. On a mismatch it reaps the child and reports `LaunchError::lost_race`.
+- **Detach, not kill** (`proxy.rs`, `host_client.rs`, `spawn.rs`).
+  - `HostProxy` keeps a `ShutdownHandle`. `disconnect()` shuts the socket both ways without the sender mutex, so a clone blocked writing fails at once. `HostProxy::peer()` reports the authenticated identity.
+  - `HostSession::Drop` calls `detach()`: it disconnects, sends nothing, never `SIGKILL`s, and hands a launched child to `SpawnedChild::reap_eventually`.
+  - `reap_in_background` now returns the child with the error when its thread cannot start. The fallback keeps it in a list that every later call reaps with `WNOHANG`.
+  - `HostSession::shutdown()` works for launched and attached hosts. An attached host is asked to exit, and the launcher waits for its connection to end and its process to go. It returns `None`, because the status belongs to the host's own parent.
+- **`HostRuntime`.**
+  - `QuitMode::{Shutdown, Detach}`, with `detach()` beside `shutdown()`. A start racing a quit keeps the host under `Detach` (`session.detach()`) and shuts it down under `Shutdown`. `Live::stop` takes the mode and never touches the socket directory. Dropping a `Live` detaches.
+  - A clean `SHUTDOWN` (`host_exiting`) with no view (the host's idle exit) returns the runtime to `Phase::Idle`, not `Failed`, so the next use starts or attaches at once.
+- **Quit split** (`runtime_warmup.rs`, `conn-app`). `runtime_warmup` adds `detach()`, `HostQuitMode::{Shutdown, Detach}` and `quit_mode()`. `ConnApp::host_quit_mode` defaults to `Shutdown` and `on_app_quit` applies it.
+  - **Detach:** `restart_for_update` (reset to `Shutdown` when the relaunch cannot be scheduled) and a completed handover.
+  - **Shutdown:** `Cmd+Q`, the Quit menu, the last window, and a cancelled or refused handover (`quit_with_host`).
+
+  `scripts/dev-hot.sh` lets a live `conn-cef-host` hold `conn-app.lock` and still stops on any other holder.
+- **Fair, bounded host sends** (`conn-cef-host` `daemon.rs`). The `stalled_clients_hold_up_neither_others_nor_the_exit` flake (no frames in a 200 ms window, also seen on `main`) came from a `Malformed` reply. It was sent inline with its own 250 ms `WRITE_TIMEOUT`, outside `FLUSH_BUDGET` and ahead of `paint()`. Three flooding clients could stall the loop that long, once per stalled reply.
+  - Replies now wait in one FIFO queue per client. The registry's messages join them, so each client's order holds. After the pass has applied its one message, pumped the backend and painted, `flush` sends one message per client in turn.
+  - Each send gets the whole `WRITE_TIMEOUT`. Once less than that is left of `FLUSH_BUDGET`, the pass stops and the untouched messages, eviction notices included, wait for the next pass, which follows at once. A short remainder no longer evicts a healthy client.
+  - On the way out, `drain_for_exit` and the `SHUTDOWN`s share one `EXIT_BUDGET`. Each send gets at most 50 ms (`EXIT_WRITE_CAP`) and nothing goes out past the deadline, so a healthy client still gets `PageClosed` before `SHUTDOWN`.
+  - The scenario now checks that every staller really sent and times the ten navigations alone. It reads frames for 1.2 s (over `FLUSH_BUDGET + WRITE_TIMEOUT`) and requires frames, none torn, with a size. Its exit clock starts before `SIGTERM`. Two daemon unit tests cover the deferral (no healthy eviction, within the budget, order kept) and the exit drain with stalled clients. The scenario passed 20 runs in a row on `studio-vm`.
+- **Proof** (`studio-vm`).
+  - **`conn-web --no-default-features` unit tests.**
+    - The 16-hex, pre-creation Dev socket: symlinked and `..` spellings, unchanged once created, `/tmp` fallback.
+    - `held_by`: missing, free, the wrong pid, malformed contents (empty, signs, leading zeros, whitespace, 40 digits), a symlink to a held lock (not followed), and a FIFO (refused at once).
+    - The read-only free probe (no file created, symlink refused) and `staged_bundle_matches_source`: stale plist or executable, `LOCK_EX` under way, hardlinks, nothing pruned.
+    - Contention classification.
+    - Partial-frame and trickling stalls timing out at 300 ms, a cancel within a slice, and a silent `HELLO` peer.
+    - `disconnect()` returning in well under 200 ms while a clone is blocked writing.
+    - The reaper fallback when its thread cannot start, and the Dev verdict table: exact path, profile, missing cdhash on either side, stale copy.
+    - Release imposter refusal (pinned, then Developer ID, nothing else, no frame sent), Release mismatch and match over a real socket, and a Dev imposter refused without a first frame.
+    - The runtime: racing `Detach` (nothing sent) against racing `Shutdown` (`ShutdownHost`), detach keeping the socket directory, the idle exit returning to `NotInstalled` with an immediate restart at generation + 1, and a dropped connection staying a failure.
+  - **`host_session` process suite.** It grows from 16 to 27 scenarios against a fake host built from the test binary. The fake takes `HostLock`, holds the profile with its pid, serves clients that come and go, acknowledges `Replaced`, and keeps a short grace. The new scenarios:
+    - exit 75 reported, not masked;
+    - launch, then `Drop` only detaches and the next `connect_or_start` attaches to the same pid, with a zombie-free exit;
+    - two racing Commanders on one host, the loser's child reaped;
+    - a lock held with no winner, waited out, then a second launch;
+    - a staged copy in use, waited out;
+    - `HELLO`, stale-bundle and cdhash mismatch reboots (the last re-signed ad hoc with another identifier), each restaged under a new pid;
+    - path and profile imposters refused and left running;
+    - a matching successor attached while the replaced host still lingered;
+    - post-`READY` `peer.pid != child.id()` reported as `lost_race`, the next probe attaching to the process that answered.
+
+    No fake host outlives the suite.
+  - **`conn-app`.** Three `host_quit_mode` tests: `Shutdown` by default, `Detach` for an update restart, back to `Shutdown` when the relaunch fails, and both handover endings.
+  - **`conn-cef-host`.** `multi_process` now expects exit 75 from a second host on a held directory. `CONN_REQUIRE_CEF_HOST_LIVE=1` adds three live scenarios, inserted before the cumulative window check (still 0 native windows):
+    - **Unlocked page** (`an_unlocked_page_survives_detach_connect_or_start_and_attach`). DOM, typed input, scroll position, JS heap, a session cookie and a live `ws://127.0.0.1` socket survive detach, `connect_or_start` (attached, same pid) and `attach` with no `Load` and no commit. The controller's `Emulation.setDeviceMetricsOverride` is reset with the new epoch, and the old epoch is refused `StaleEpoch`.
+    - **Locked document** (`a_locked_document_stays_locked_across_detach_and_reattach`). `FillCredential`, detach and reattach with no load. `ExecuteJs` and locked CDP are refused `CredentialLocked` until the next navigation unlocks.
+    - **Dev bundle mismatch reboot** (`a_stale_dev_bundle_is_replaced_by_a_restaged_host`). A current staged copy is reattached. After the source plist changes, `Replaced` ends the old host, the bundle is restaged, and a new pid runs from it.
+
 ## The CEF host's persistence substrate: lock order, bounded sends, replacement, signals and timers (CEF Host 3b-i), 21 December 2026
 
 `conn-cef-host` can now outlive a Commander safely. Commander still launches one host per process on its per-PID socket, shuts it down from `HostSession::Drop` and quits as before; `dev-hot.sh` is unchanged. Moving Commander onto a shared, persistent host is CEF Host 3b-ii (#857). The frozen preamble (`HOST_PROTOCOL_VERSION = 7`) is unchanged.

@@ -19,21 +19,36 @@
 //!   `stdout`/`stderr` pipes and, when staged, the shared `staging.lock` descriptor
 //!   (`--staging-lock-fd`) the host keeps until it exits. A cancel is checked again after
 //!   staging, right before the spawn.
-//! - **Socket.** Each session gets a clean private socket directory: a directory where a host
-//!   still answers is refused, never shared (persistent hosts that outlive Commander come later).
+//! - **Socket.** A Commander's socket directory is stable and shared by every Commander of the
+//!   same channel and profile ([`crate::host_runtime::commander_socket_dir`]), so a host outlives
+//!   the Commander that launched it and the next one attaches to it. The launcher never unlinks
+//!   `host.sock` or removes the directory: the host's own bind clears a stale socket under its
+//!   lock.
+//! - **Connect or start** ([`HostSession::connect_or_start`], see [`attach`]). Commander first
+//!   probes the socket and attaches to a host that proves it is exactly the build it would
+//!   launch; it replaces one that is its own but another build (a mismatch reboot), refuses
+//!   anything else, and only then launches one. Contention with another Commander doing the same
+//!   (a lock held, a staged copy in use, a host that lost the lock race and exited
+//!   [`crate::host_process::EXIT_ALREADY_RUNNING`]) is waited out within a bounded budget.
 //! - **Start** ([`HostSession::start`]). The host's stdout is read line by line. A
 //!   `DOWNLOADING <0..=100>` line reports [`WebRuntimeState::Downloading`] and, only when the
 //!   percentage rises above every earlier one, restarts the stall deadline, so a host that
 //!   repeats or goes back stalls out. `READY <socket>` is accepted only for exactly this
-//!   session's socket; any other line, or the deadline, fails the launch. Then the host is
-//!   authenticated and its `HELLO` must match exactly ([`HostProxy::connect`]). Its stderr is kept
-//!   as a bounded tail for diagnosis.
-//! - **Failure and shutdown.** Every failure after the spawn kills and reaps the child. A host
-//!   that exits on its own turns the session [`WebRuntimeState::Failed`] (it is never respawned)
-//!   and is reaped when noticed. [`HostSession::shutdown`] is idempotent and serialized: it asks
-//!   the host to shut down from a helper thread, so a sender wedged on the connection cannot hold
-//!   it up, waits for the exit until the grace deadline, then sends `SIGKILL` and reaps. Dropping
-//!   the session shuts it down.
+//!   session's socket; any other line, or the deadline, fails the launch. A host whose stdout
+//!   ends before `READY` gets a moment to exit on its own before it is killed, so its own exit
+//!   status ([`LaunchError::already_running`]) is not masked. Then the host is authenticated,
+//!   must be the very child spawned (`peer.pid == child.id()`), and its `HELLO` must match
+//!   exactly within a bounded, cancellable handshake. Its stderr is kept as a bounded tail.
+//! - **Failure, shutdown and detach.** Every failure after the spawn reaps the child. A host
+//!   that exits on its own turns the session [`WebRuntimeState::Failed`] (it is never
+//!   respawned here) and is reaped when noticed. [`HostSession::shutdown`] is idempotent and
+//!   serialized, for launched and attached hosts alike: it asks the host to shut down from a
+//!   helper thread, so a sender wedged on the connection cannot hold it up, and waits for the
+//!   exit until the grace deadline; a launched child is then killed and reaped. Dropping the
+//!   session only detaches: the connection closes without the sender's lock
+//!   ([`HostProxy::disconnect`]), nothing is sent and nothing killed, and a launched child is
+//!   handed to a reaper thread ([`SpawnedChild::reap_eventually`]). The host keeps its pages for
+//!   its disconnect grace, for the next Commander.
 
 use crate::host_staging::{self, StageCheck, StagedHost};
 use crate::ipc::{self, PeerRequirement, PeerRole};
@@ -44,6 +59,9 @@ use crate::{
     AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_HOST_BIN_NAME, PINNED_CEF_ARCHIVE_SHA256,
     WebError, WebRuntimeState,
 };
+
+#[path = "host_attach.rs"]
+pub mod attach;
 use conn_web_proto::Hello;
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -70,6 +88,13 @@ pub const STDERR_TAIL_BYTES: usize = 16 * 1024;
 pub const STAGING_LOCK_FD_ARG: &str = "--staging-lock-fd";
 /// The longest stdout line a host may print.
 const MAX_STDOUT_LINE: usize = 4096;
+/// How long a host whose stdout ended before `READY` may take to exit on its own before it is
+/// killed, so its exit status is read rather than masked by `SIGKILL`.
+pub const NATURAL_EXIT_WAIT: Duration = Duration::from_secs(3);
+/// How long the `HELLO` exchange may take once the host is ready.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long [`HostSession::connect_or_start`] waits out contention by default.
+pub const DEFAULT_CONTENTION_BUDGET: Duration = Duration::from_secs(45);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -166,6 +191,16 @@ impl HostCommand {
             channel,
             stage: None,
         }
+    }
+
+    /// This command with a development `Commander CEF Host.app` to stage and run, as a bundled
+    /// development Commander has; `exe` should be its `Contents/MacOS/conn-cef-host`. For process
+    /// tests of staged launches.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_dev_bundle(mut self, bundle: PathBuf) -> Self {
+        self.stage = Some(StageSource::Dev { bundle });
+        self
     }
 
     /// The executable.
@@ -296,6 +331,10 @@ pub struct HostOptions {
     /// ([`crate::AppChannel::staged_host_dir`]; see [`crate::host_staging`]). `None` runs
     /// [`HostCommand::exe`] where it is. A Release host stages only in the release directory.
     pub stage_dir: Option<PathBuf>,
+    /// How long [`HostSession::connect_or_start`] keeps waiting out contention (a host starting
+    /// or leaving, a staged copy in use, a launch that lost the lock race, a replaced host
+    /// exiting) before it gives up. A launch's own stall timeout comes on top.
+    pub contention_budget: Duration,
 }
 
 impl HostOptions {
@@ -314,6 +353,7 @@ impl HostOptions {
             disconnect_grace_ms: None,
             idle_exit_ms: None,
             stage_dir: None,
+            contention_budget: DEFAULT_CONTENTION_BUDGET,
         }
     }
 
@@ -351,6 +391,8 @@ pub struct LaunchError {
     error: WebError,
     pid: Option<u32>,
     stderr: String,
+    exit: Option<ExitStatus>,
+    lost_race: bool,
 }
 
 impl LaunchError {
@@ -359,14 +401,42 @@ impl LaunchError {
             error,
             pid: None,
             stderr: String::new(),
+            exit: None,
+            lost_race: false,
         }
+    }
+
+    fn cancelled() -> Self {
+        Self::before_spawn(WebError::Runtime("the CEF host start was cancelled".into()))
+    }
+
+    /// The reaped child's exit status, when it had one.
+    #[must_use]
+    pub fn exit_status(&self) -> Option<ExitStatus> {
+        self.exit
+    }
+
+    /// Whether the child exited on its own with
+    /// [`crate::host_process::EXIT_ALREADY_RUNNING`]: another host held the socket directory's
+    /// lock first, so the caller should attach to that host.
+    #[must_use]
+    pub fn already_running(&self) -> bool {
+        self.exit.and_then(|status| status.code())
+            == Some(i32::from(crate::host_process::EXIT_ALREADY_RUNNING))
+    }
+
+    /// Whether another process answered on the socket the child announced: the launch lost a
+    /// race and the caller should look again.
+    #[must_use]
+    pub fn lost_race(&self) -> bool {
+        self.lost_race
     }
 
     /// A launch cancelled before anything was spawned, for tests of its callers.
     #[doc(hidden)]
     #[must_use]
     pub fn cancelled_for_test() -> Self {
-        Self::before_spawn(WebError::Runtime("the CEF host start was cancelled".into()))
+        Self::cancelled()
     }
 
     /// Why.
@@ -503,7 +573,8 @@ fn read_stdout(stdout: File, lines: mpsc::Sender<Out>) {
 ///
 /// The directory is created as `0700` when it is absent; an existing one must already be a real
 /// directory of this user with exactly mode `0700` and is never repaired. A directory whose
-/// `host.lock` a host holds, or whose socket still accepts, is refused.
+/// `host.lock` a host holds, or whose socket still accepts, is refused. A stale socket file is
+/// left alone: only the host's bind, under the directory's lock, removes one.
 fn prepare_socket_dir(dir: &Path) -> Result<(), WebError> {
     let insecure = |err: ipc::IpcError| match err {
         ipc::IpcError::Io(err) => WebError::Io(err),
@@ -517,15 +588,13 @@ fn prepare_socket_dir(dir: &Path) -> Result<(), WebError> {
         )));
     }
     let socket = dir.join(ipc::SOCKET_FILE);
-    if std::fs::symlink_metadata(&socket).is_ok() {
-        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-            return Err(WebError::Runtime(format!(
-                "a CEF host already serves {}",
-                dir.display()
-            )));
-        }
-        // A stale socket of a host that is gone.
-        std::fs::remove_file(&socket)?;
+    if std::fs::symlink_metadata(&socket).is_ok()
+        && std::os::unix::net::UnixStream::connect(&socket).is_ok()
+    {
+        return Err(WebError::Runtime(format!(
+            "a CEF host already serves {}",
+            dir.display()
+        )));
     }
     Ok(())
 }
@@ -547,6 +616,8 @@ pub struct HostSession {
     life: Mutex<Life>,
     stderr: Arc<Mutex<Tail>>,
     shutdown_grace: Duration,
+    /// Whether this session attached to a host another process launched (no child here).
+    attached: bool,
 }
 
 impl std::fmt::Debug for HostSession {
@@ -554,6 +625,7 @@ impl std::fmt::Debug for HostSession {
         f.debug_struct("HostSession")
             .field("pid", &self.pid)
             .field("socket_dir", &self.socket_dir)
+            .field("attached", &self.attached)
             .finish_non_exhaustive()
     }
 }
@@ -589,6 +661,20 @@ fn stage(
     }
 }
 
+/// Gives `child` until `wait` to exit on its own, then kills and reaps it.
+fn reap_after(child: &mut SpawnedChild, wait: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) | Err(_) => return reap(child),
+        }
+    }
+}
+
 /// Kills and reaps `child`.
 fn reap(child: &mut SpawnedChild) -> Option<ExitStatus> {
     if let Ok(Some(status)) = child.try_wait() {
@@ -599,12 +685,13 @@ fn reap(child: &mut SpawnedChild) -> Option<ExitStatus> {
 }
 
 impl HostSession {
-    /// Launches the host and connects to it (see the module docs). Blocking: run it off the UI
-    /// thread.
+    /// Launches a fresh host and connects to it (see the module docs). The socket directory must
+    /// have no host: one that holds its lock or answers is refused. Blocking: run it off the UI
+    /// thread. Commander uses [`HostSession::connect_or_start`].
     ///
     /// # Errors
     ///
-    /// A [`LaunchError`]; any child is killed and reaped first.
+    /// A [`LaunchError`]; any child is reaped first.
     pub fn start(command: &HostCommand, options: &HostOptions) -> Result<Self, LaunchError> {
         Self::start_with_progress(command, options, &mut |_| {})
     }
@@ -622,11 +709,39 @@ impl HostSession {
         progress: &mut dyn FnMut(WebRuntimeState),
     ) -> Result<Self, LaunchError> {
         if options.cancelled() {
-            return Err(LaunchError::before_spawn(WebError::Runtime(
-                "the CEF host start was cancelled".into(),
-            )));
+            return Err(LaunchError::cancelled());
         }
         prepare_socket_dir(&options.socket_dir).map_err(LaunchError::before_spawn)?;
+        Self::launch(command, options, progress)
+    }
+
+    /// Attaches to the host that serves `options.socket_dir` when it is exactly the build
+    /// `command` would launch, replaces it when it is Commander's own host of another build, and
+    /// launches one when none serves; contention is waited out within
+    /// [`HostOptions::contention_budget`] (see [`attach`]). Blocking: run it off the UI thread.
+    /// [`HostOptions::cancel`] ends it at any step.
+    ///
+    /// # Errors
+    ///
+    /// [`WebError::Integrity`] (fail closed) for a peer on the socket that is not Commander's
+    /// host, a launch's own [`LaunchError`], or a timeout once the budget is spent.
+    pub fn connect_or_start(
+        command: &HostCommand,
+        options: &HostOptions,
+        progress: &mut dyn FnMut(WebRuntimeState),
+    ) -> Result<Self, LaunchError> {
+        attach::connect_or_start(command, options, progress)
+    }
+
+    /// Stages (when the command has a bundle and the options a staging directory), spawns the
+    /// host detached, waits for its `READY` and connects. The socket directory is not checked
+    /// here: a host that finds another one holding the directory's lock exits with
+    /// [`crate::host_process::EXIT_ALREADY_RUNNING`] ([`LaunchError::already_running`]).
+    pub(crate) fn launch(
+        command: &HostCommand,
+        options: &HostOptions,
+        progress: &mut dyn FnMut(WebRuntimeState),
+    ) -> Result<Self, LaunchError> {
         let socket = options.socket_dir.join(ipc::SOCKET_FILE);
         let staged = match &options.stage_dir {
             Some(stage_dir) => stage(command, stage_dir, options.cancel.as_deref())?,
@@ -640,9 +755,7 @@ impl HostSession {
         });
         // Staging can take a while: a quit meanwhile spawns nothing.
         if options.cancelled() {
-            return Err(LaunchError::before_spawn(WebError::Runtime(
-                "the CEF host start was cancelled".into(),
-            )));
+            return Err(LaunchError::cancelled());
         }
         let exe = staged
             .as_ref()
@@ -677,11 +790,13 @@ impl HostSession {
         let stderr = Arc::new(Mutex::new(Tail::default()));
         keep_tail(spawned.stderr, Arc::clone(&stderr));
         let fail = |child: &mut SpawnedChild, error: WebError| {
-            reap(child);
+            let exit = reap(child);
             LaunchError {
                 error,
                 pid: Some(pid),
                 stderr: lock(&stderr).text(),
+                exit,
+                lost_race: false,
             }
         };
         let (tx, lines) = mpsc::channel();
@@ -706,7 +821,9 @@ impl HostSession {
                     ));
                 }
                 Ok(Out::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    let status = reap(&mut child);
+                    // A host that gives up closes its stdout as it exits: let it, so its own
+                    // status (`EXIT_ALREADY_RUNNING` above all) is what is reported.
+                    let status = reap_after(&mut child, NATURAL_EXIT_WAIT);
                     return Err(LaunchError {
                         error: WebError::Runtime(format!(
                             "the CEF host exited before READY ({})",
@@ -714,6 +831,8 @@ impl HostSession {
                         )),
                         pid: Some(pid),
                         stderr: lock(&stderr).text(),
+                        exit: status,
+                        lost_race: false,
                     });
                 }
                 Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
@@ -763,16 +882,45 @@ impl HostSession {
                 WebError::Runtime("the CEF host start was cancelled".into()),
             ));
         }
-        let proxy =
-            match HostProxy::connect(&options.socket_dir, &command.requirement, &command.hello) {
-                Ok(proxy) => proxy,
-                Err(err) => {
-                    return Err(fail(
-                        &mut child,
-                        WebError::Runtime(format!("the CEF host failed its handshake: {err}")),
-                    ));
-                }
-            };
+        let mut conn = match ipc::connect(&options.socket_dir, &command.requirement) {
+            Ok(conn) => conn,
+            Err(err) => {
+                return Err(fail(
+                    &mut child,
+                    WebError::Runtime(format!("the CEF host failed its handshake: {err}")),
+                ));
+            }
+        };
+        // The very child spawned here, and no process that answered in its place.
+        if u32::try_from(conn.peer().pid).ok() != Some(pid) {
+            let other = conn.peer().pid;
+            drop(conn);
+            let mut lost = fail(
+                &mut child,
+                WebError::Runtime(format!(
+                    "process {other}, not the launched host {pid}, answered on the socket"
+                )),
+            );
+            lost.lost_race = true;
+            return Err(lost);
+        }
+        let limit = ipc::ReadLimit::new(
+            Instant::now() + HANDSHAKE_TIMEOUT,
+            options.cancel.as_deref(),
+        );
+        let handshake = conn
+            .handshake_limited(&command.hello, limit)
+            .map_err(crate::proxy::ProxyError::from)
+            .and_then(|()| HostProxy::from_connection(conn));
+        let proxy = match handshake {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                return Err(fail(
+                    &mut child,
+                    WebError::Runtime(format!("the CEF host failed its handshake: {err}")),
+                ));
+            }
+        };
         progress(WebRuntimeState::Running);
         Ok(Self {
             proxy,
@@ -786,7 +934,28 @@ impl HostSession {
             }),
             stderr,
             shutdown_grace: options.shutdown_grace,
+            attached: false,
         })
+    }
+
+    /// A session on a host another process launched, through an authenticated connection that
+    /// completed its handshake.
+    pub(crate) fn attached(proxy: HostProxy, options: &HostOptions) -> Self {
+        let pid = proxy.peer().pid.unsigned_abs();
+        Self {
+            proxy,
+            socket_dir: options.socket_dir.clone(),
+            pid,
+            life: Mutex::new(Life {
+                child: None,
+                state: WebRuntimeState::Running,
+                exit: None,
+                shut_down: false,
+            }),
+            stderr: Arc::new(Mutex::new(Tail::default())),
+            shutdown_grace: options.shutdown_grace,
+            attached: true,
+        }
     }
 
     /// The authenticated connection to the host.
@@ -801,38 +970,55 @@ impl HostSession {
         self.pid
     }
 
+    /// Whether this session attached to a host another process launched, rather than launching
+    /// it.
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        self.attached
+    }
+
     /// The session's socket directory.
     #[must_use]
     pub fn socket_dir(&self) -> &Path {
         &self.socket_dir
     }
 
-    /// The end of the host's stderr.
+    /// The end of the host's stderr (empty for an attached host).
     #[must_use]
     pub fn stderr_tail(&self) -> String {
         lock(&self.stderr).text()
     }
 
     /// The session's state: [`WebRuntimeState::Running`] while the host runs, and
-    /// [`WebRuntimeState::Failed`] once it exited on its own (reaped here) or was shut down.
+    /// [`WebRuntimeState::Failed`] once it exited on its own (a launched child is reaped here),
+    /// its connection closed, or it was shut down.
     #[must_use]
     pub fn state(&self) -> WebRuntimeState {
         let mut life = lock(&self.life);
-        if !life.shut_down
-            && let Some(child) = life.child.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            life.child = None;
-            life.exit = Some(status);
-            life.state =
-                WebRuntimeState::Failed(format!("the CEF host exited unexpectedly ({status})"));
+        if !life.shut_down {
+            if let Some(child) = life.child.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                life.child = None;
+                life.exit = Some(status);
+                life.state =
+                    WebRuntimeState::Failed(format!("the CEF host exited unexpectedly ({status})"));
+            } else if self.attached
+                && matches!(life.state, WebRuntimeState::Running)
+                && let Some(closed) = self.proxy.closed()
+            {
+                life.state =
+                    WebRuntimeState::Failed(format!("the CEF host connection ended: {closed}"));
+            }
         }
         life.state.clone()
     }
 
-    /// Shuts the host down and reaps it, once; later calls return the same exit status. It asks
-    /// the host with `ShutdownHost` (sent from a helper thread, so a sender wedged on the
-    /// connection cannot block it), waits until the grace deadline, then kills it.
+    /// Shuts the host down, once; later calls return the same result. It asks the host with
+    /// `ShutdownHost` (sent from a helper thread, so a sender wedged on the connection cannot
+    /// block it) and waits until the grace deadline. A launched child is then killed if it still
+    /// runs, and reaped; for an attached host it waits for the connection to end and the process
+    /// to go, and returns `None` (its exit status belongs to its own parent).
     pub fn shutdown(&self) -> Option<ExitStatus> {
         let mut life = lock(&self.life);
         if life.shut_down {
@@ -840,19 +1026,24 @@ impl HostSession {
         }
         life.shut_down = true;
         let deadline = Instant::now() + self.shutdown_grace;
-        if let Some(mut child) = life.child.take() {
-            if matches!(child.try_wait(), Ok(None)) {
-                let proxy = self.proxy.clone();
-                let (sent_tx, sent) = mpsc::channel();
-                let asked = std::thread::Builder::new()
-                    .name("conn-cef-host-shutdown".into())
-                    .spawn(move || {
-                        let _ = sent_tx.send(proxy.shutdown_host().is_ok());
-                    });
-                if asked.is_ok() {
-                    let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-                }
+        let child_running = life
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        let attached_running = self.attached && self.proxy.closed().is_none();
+        if child_running || attached_running {
+            let proxy = self.proxy.clone();
+            let (sent_tx, sent) = mpsc::channel();
+            let asked = std::thread::Builder::new()
+                .name("conn-cef-host-shutdown".into())
+                .spawn(move || {
+                    let _ = sent_tx.send(proxy.shutdown_host().is_ok());
+                });
+            if asked.is_ok() {
+                let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             }
+        }
+        if let Some(mut child) = life.child.take() {
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break Some(status),
@@ -863,15 +1054,42 @@ impl HostSession {
                 }
             };
             life.exit = status;
+        } else if self.attached {
+            while Instant::now() < deadline
+                && (self.proxy.closed().is_none() || crate::spawn::process_path(self.pid).is_some())
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
+        self.proxy.disconnect();
         life.state = WebRuntimeState::Failed("the CEF host session was shut down".into());
         life.exit
+    }
+
+    /// Detaches from the host without asking it for anything: what dropping the session does.
+    /// The connection closes through [`HostProxy::disconnect`] (no lock, nothing sent), and a
+    /// launched child is handed to a reaper, so it never lingers as a zombie while the host
+    /// keeps its pages for the next Commander. Idempotent.
+    pub fn detach(&self) {
+        self.proxy.disconnect();
+        let child = {
+            let mut life = lock(&self.life);
+            if !life.shut_down {
+                life.shut_down = true;
+                life.state = WebRuntimeState::Failed("the CEF host session was detached".into());
+            }
+            life.child.take()
+        };
+        if let Some(child) = child {
+            child.reap_eventually();
+        }
     }
 }
 
 impl Drop for HostSession {
+    /// Detaches ([`HostSession::detach`]): never `ShutdownHost`, never a kill.
     fn drop(&mut self) {
-        self.shutdown();
+        self.detach();
     }
 }
 
@@ -1085,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_socket_is_refused_and_a_stale_one_cleared() {
+    fn a_live_socket_is_refused_and_a_stale_one_left_to_the_host() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("ns");
         prepare_socket_dir(&dir).expect("fresh");
@@ -1100,7 +1318,11 @@ mod tests {
         drop(listener);
         assert!(socket.exists(), "a stale socket file stays behind");
         prepare_socket_dir(&dir).expect("stale");
-        assert!(!socket.exists(), "and is cleared");
+        assert!(
+            socket.exists(),
+            "and the launcher never unlinks it: only the host's bind does, under its lock"
+        );
+        assert!(dir.is_dir(), "nor removes the directory");
     }
 
     #[test]

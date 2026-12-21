@@ -1,0 +1,491 @@
+//! [`HostSession::connect_or_start`]: Commander attaches to the host that already serves its
+//! socket, replaces one of another build, or launches one.
+//!
+//! - **Probe.** Nothing on the socket (no `host.sock`, or nobody accepts) is *absent*. Anything
+//!   that answers is authenticated before a byte of protocol is read, and classified:
+//!   - **Release** first requires the pinned build ([`PeerRequirement::DeveloperIdPinned`],
+//!     Commander's verified host code directory hash). A peer that fails that is tried once more
+//!     against the plain Developer ID requirement for `com.nckrtl.conn.cef-host` of Commander's
+//!     team: one that passes is Commander's host of another build (*mismatch*); one that fails
+//!     both is an imposter, and the start fails closed. An imposter is never sent `Replaced`.
+//!   - **Dev** requires the command's own requirement (same user), then *all* of: the peer's
+//!     executable (`proc_pidpath`) is exactly, canonically, the staged host
+//!     (`<stage dir>/Commander CEF Host.app/Contents/MacOS/conn-cef-host`) or the command's
+//!     executable; the peer holds the expected profile's `conn-app.lock`
+//!     ([`crate::profile_lock::held_by`]: one non-blocking, no-follow open of a regular file of
+//!     this user, held, holding the peer's pid); and both the peer's running code directory hash
+//!     and the command executable's are known (never a hash of a path name). Any of these failing
+//!     is an imposter. Equal hashes, and for a bundled host a staged copy that still matches its
+//!     source ([`host_staging::staged_bundle_matches_source`]), are a match; anything else a
+//!     mismatch.
+//!
+//!   A matching peer then gets the bounded, cancellable `HELLO` exchange: a match attaches; a
+//!   protocol, archive or channel mismatch is a mismatch too; a host that says it is exiting or
+//!   replaced, or ends the connection, is looked at again shortly.
+//! - **Mismatch reboot.** A fresh authenticated connection first revalidates the target (the
+//!   same process, still Commander's host and not a match; a successor that matches is attached
+//!   to instead, an imposter refused), then sends `SHUTDOWN` (`replaced`) as its first frame and
+//!   reads until the host's `SHUTDOWN` (`host_exiting`) or the end of the stream under a
+//!   cancellable deadline. Then it waits until `host.lock` is free, the old process is gone and
+//!   the staging lock is free, probing the socket throughout so a matching successor another
+//!   Commander started is attached to at once.
+//! - **Launch and contention.** With nothing on the socket and its lock free, the host is
+//!   staged and launched ([`HostSession::launch`]). A held lock with no socket (a host starting
+//!   or leaving), a staged copy another host still runs from ([`host_staging::is_contention`]),
+//!   and a launch that lost the lock race (its host exited
+//!   [`crate::host_process::EXIT_ALREADY_RUNNING`], or another process answered its socket) send
+//!   it back to the probe, which finds the winner, or launches again when the locks are free and
+//!   nobody won. All of it within [`HostOptions::contention_budget`].
+
+use super::{HostCommand, HostOptions, HostSession, LaunchError, StageSource};
+use crate::host_staging;
+use crate::ipc::{self, CEF_HOST_SIGNING_ID, Connection, IpcError, PeerRequirement, ReadLimit};
+use crate::proxy::HostProxy;
+use crate::spawn::process_path;
+use crate::{
+    AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_HOST_BIN_NAME, WebError, WebRuntimeState,
+};
+use conn_web_proto::{Preamble, ShutdownReason};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How often a wait looks again.
+const PROBE_POLL: Duration = Duration::from_millis(50);
+/// How long a replaced host may take to acknowledge `Replaced` (or end the connection).
+const REPLACE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the `SHUTDOWN` (`replaced`) frame may take to write.
+const REPLACE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What an authenticated peer on the socket is.
+enum Auth {
+    /// Exactly the build this Commander launches: go on to the `HELLO`.
+    Match(Connection),
+    /// Commander's host of another build.
+    Mismatch(Connection, String),
+}
+
+/// What the socket holds.
+enum Probe {
+    /// Nobody serves it.
+    Absent,
+    /// A matching host, attached.
+    Attached(HostSession),
+    /// Commander's host of another build, with its process id.
+    Mismatch { pid: i32, why: String },
+    /// A host is starting, leaving or answered nothing usable: look again shortly.
+    Busy(String),
+}
+
+/// Whether an I/O failure to reach the socket means nobody serves it.
+fn is_absent(err: &IpcError) -> bool {
+    match err {
+        IpcError::Io(err) => {
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) || err.raw_os_error() == Some(libc::ECONNREFUSED)
+                || err.raw_os_error() == Some(libc::ENOENT)
+        }
+        IpcError::Disconnected => true,
+        // A peer that left before it could be identified (`LOCAL_PEERTOKEN` on a dead socket).
+        IpcError::PeerRejected(ipc::PeerRejection::Credentials(_)) => true,
+        _ => false,
+    }
+}
+
+fn integrity(why: impl Into<String>) -> LaunchError {
+    LaunchError::before_spawn(WebError::Integrity(why.into()))
+}
+
+fn ipc_error(err: IpcError) -> LaunchError {
+    match err {
+        IpcError::Cancelled => LaunchError::cancelled(),
+        IpcError::InsecureDirectory(why) => {
+            LaunchError::before_spawn(WebError::InvalidArgument(why))
+        }
+        IpcError::Io(err) => LaunchError::before_spawn(WebError::Io(err)),
+        other => LaunchError::before_spawn(WebError::Runtime(other.to_string())),
+    }
+}
+
+/// The staged executable a launch of `command` with `options` runs, when it stages.
+fn staged_exe(command: &HostCommand, options: &HostOptions) -> Option<PathBuf> {
+    command.stage.as_ref()?;
+    let stage_dir = options.stage_dir.as_ref()?;
+    Some(
+        stage_dir
+            .join(OFFICIAL_CEF_HOST_APP_NAME)
+            .join("Contents")
+            .join("MacOS")
+            .join(OFFICIAL_HOST_BIN_NAME),
+    )
+}
+
+/// Connects to the socket and authenticates and classifies the peer (see the module docs).
+/// `Ok(None)`: nobody serves it.
+fn authenticate(command: &HostCommand, options: &HostOptions) -> Result<Option<Auth>, LaunchError> {
+    authenticate_with(command, options, &|requirement| {
+        ipc::connect(&options.socket_dir, requirement)
+    })
+}
+
+/// A connection attempt against a requirement (`ipc::connect` on the socket; tests script it).
+type Connector<'a> = dyn Fn(&PeerRequirement) -> Result<Connection, IpcError> + 'a;
+
+/// [`authenticate`] with the connection attempts injected.
+fn authenticate_with(
+    command: &HostCommand,
+    options: &HostOptions,
+    connect: &Connector<'_>,
+) -> Result<Option<Auth>, LaunchError> {
+    match command.channel {
+        AppChannel::Release => match connect(&command.requirement) {
+            Ok(conn) => Ok(Some(Auth::Match(conn))),
+            Err(IpcError::PeerRejected(pinned)) => {
+                let any_build = PeerRequirement::developer_id(CEF_HOST_SIGNING_ID);
+                match connect(&any_build) {
+                    Ok(conn) => Ok(Some(Auth::Mismatch(
+                        conn,
+                        format!("another build of the official CEF host ({pinned})"),
+                    ))),
+                    Err(err) if is_absent(&err) => Ok(None),
+                    Err(IpcError::PeerRejected(why)) => Err(integrity(format!(
+                        "the process on the CEF host socket is not Commander's host: {why}"
+                    ))),
+                    Err(err) => Err(ipc_error(err)),
+                }
+            }
+            Err(err) if is_absent(&err) => Ok(None),
+            Err(err) => Err(ipc_error(err)),
+        },
+        AppChannel::Dev => {
+            let conn = match connect(&command.requirement) {
+                Ok(conn) => conn,
+                Err(err) if is_absent(&err) => return Ok(None),
+                Err(IpcError::PeerRejected(why)) => {
+                    return Err(integrity(format!(
+                        "the process on the CEF host socket is not Commander's host: {why}"
+                    )));
+                }
+                Err(err) => return Err(ipc_error(err)),
+            };
+            let mut facts = DevFacts::gather(command, options, conn.peer());
+            // Hashing the staged copy is the costly check: only for a peer that proved the rest.
+            if facts.verdict() == Ok(DevVerdict::Match) {
+                facts.staged_fresh = staged_freshness(command, options);
+            }
+            match facts.verdict() {
+                Ok(DevVerdict::Match) => Ok(Some(Auth::Match(conn))),
+                Ok(DevVerdict::Mismatch(why)) => Ok(Some(Auth::Mismatch(conn, why.to_owned()))),
+                Err(why) => Err(integrity(why)),
+            }
+        }
+    }
+}
+
+/// The canonical form of `path`, when it exists.
+fn canonical(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+/// What a development peer proved, gathered once and judged by [`DevFacts::verdict`].
+#[derive(Debug)]
+struct DevFacts {
+    pid: i32,
+    /// The peer's executable, canonical.
+    running: Option<PathBuf>,
+    /// The executables it may run, canonical: the staged copy and the command's own.
+    allowed: Vec<PathBuf>,
+    /// Whether it holds the expected profile's lock, or why not.
+    profile: Result<(), String>,
+    /// The code directory hash of the peer's running code.
+    peer_cdhash: Option<Vec<u8>>,
+    /// The code directory hash of the command's executable on disk.
+    expected_cdhash: Option<Vec<u8>>,
+    /// For a bundled host: whether the staged copy still matches its source.
+    staged_fresh: Option<Result<bool, String>>,
+}
+
+/// For a bundled development host: whether its staged copy still matches its source.
+fn staged_freshness(command: &HostCommand, options: &HostOptions) -> Option<Result<bool, String>> {
+    match (command.stage.as_ref(), options.stage_dir.as_ref()) {
+        (Some(StageSource::Dev { bundle }), Some(stage_dir)) => Some(
+            host_staging::staged_bundle_matches_source(bundle, stage_dir)
+                .map_err(|err| err.to_string()),
+        ),
+        _ => None,
+    }
+}
+
+/// A development peer that proved it is Commander's host.
+#[derive(Debug, PartialEq, Eq)]
+enum DevVerdict {
+    Match,
+    Mismatch(&'static str),
+}
+
+impl DevFacts {
+    fn gather(command: &HostCommand, options: &HostOptions, peer: &ipc::PeerIdentity) -> Self {
+        let pid = u32::try_from(peer.pid).ok();
+        Self {
+            pid: peer.pid,
+            running: pid.and_then(process_path).and_then(|path| canonical(&path)),
+            allowed: staged_exe(command, options)
+                .into_iter()
+                .chain(std::iter::once(command.exe.clone()))
+                .filter_map(|path| canonical(&path))
+                .collect(),
+            profile: pid.map_or_else(
+                || Err("no valid pid".to_owned()),
+                |pid| crate::profile_lock::held_by(&options.profile_dir, pid),
+            ),
+            peer_cdhash: peer.cdhash.clone(),
+            expected_cdhash: ipc::executable_cdhash(&command.exe),
+            // Filled in only once everything else matched (see `authenticate_with`).
+            staged_fresh: None,
+        }
+    }
+
+    /// All three proofs, or a refusal (fail closed): the exact executable, the expected
+    /// profile's lock, and both code directory hashes known. Then equal hashes and a fresh
+    /// staged copy match; anything else is another build.
+    fn verdict(&self) -> Result<DevVerdict, String> {
+        let pid = self.pid;
+        let Some(running) = &self.running else {
+            return Err(format!("the CEF host peer {pid} has no executable path"));
+        };
+        if !self.allowed.contains(running) {
+            return Err(format!(
+                "the CEF host peer {pid} runs {}, not this Commander's host",
+                running.display()
+            ));
+        }
+        if let Err(why) = &self.profile {
+            return Err(format!(
+                "the CEF host peer {pid} does not hold the expected profile: {why}"
+            ));
+        }
+        // Never a hash of a path name: an unknown hash is no proof.
+        let (Some(peer), Some(expected)) = (&self.peer_cdhash, &self.expected_cdhash) else {
+            return Err(format!(
+                "the code directory hash of the CEF host peer {pid} or of its executable is \
+                 unknown"
+            ));
+        };
+        if peer != expected {
+            return Ok(DevVerdict::Mismatch("the CEF host runs another build"));
+        }
+        match &self.staged_fresh {
+            None | Some(Ok(true)) => Ok(DevVerdict::Match),
+            Some(Ok(false)) => Ok(DevVerdict::Mismatch("the staged CEF host is stale")),
+            Some(Err(why)) => Err(format!("the staged CEF host cannot be checked: {why}")),
+        }
+    }
+}
+
+/// Whether a `HELLO` refusal means another build.
+fn is_build_mismatch(reason: ShutdownReason) -> bool {
+    matches!(
+        reason,
+        ShutdownReason::ProtocolMismatch
+            | ShutdownReason::ArchiveMismatch
+            | ShutdownReason::ChannelMismatch
+    )
+}
+
+/// Looks at the socket once.
+fn probe(command: &HostCommand, options: &HostOptions) -> Result<Probe, LaunchError> {
+    if options.cancelled() {
+        return Err(LaunchError::cancelled());
+    }
+    let mut conn = match authenticate(command, options)? {
+        None => return Ok(Probe::Absent),
+        Some(Auth::Mismatch(conn, why)) => {
+            return Ok(Probe::Mismatch {
+                pid: conn.peer().pid,
+                why,
+            });
+        }
+        Some(Auth::Match(conn)) => conn,
+    };
+    let pid = conn.peer().pid;
+    let limit = ReadLimit::new(
+        Instant::now() + super::HANDSHAKE_TIMEOUT,
+        options.cancel.as_deref(),
+    );
+    match conn.handshake_limited(&command.hello, limit) {
+        Ok(()) => {
+            let proxy = HostProxy::from_connection(conn)
+                .map_err(|err| LaunchError::before_spawn(WebError::Runtime(err.to_string())))?;
+            Ok(Probe::Attached(HostSession::attached(proxy, options)))
+        }
+        Err(IpcError::Handshake(reason) | IpcError::PeerShutdown(reason))
+            if is_build_mismatch(reason) =>
+        {
+            Ok(Probe::Mismatch {
+                pid,
+                why: format!("the CEF host speaks another HELLO ({reason:?})"),
+            })
+        }
+        Err(IpcError::Cancelled) => Err(LaunchError::cancelled()),
+        Err(err) => Ok(Probe::Busy(format!("the CEF host did not attach: {err}"))),
+    }
+}
+
+/// How a mismatch reboot ended.
+enum Reboot {
+    /// A matching successor serves, attached.
+    Attached(HostSession),
+    /// The old host is gone and the locks are free (or something else now serves): probe again.
+    Again,
+}
+
+/// Replaces the mismatched host `target` (see the module docs).
+fn reboot(
+    command: &HostCommand,
+    options: &HostOptions,
+    target: i32,
+    budget: Instant,
+) -> Result<Reboot, LaunchError> {
+    // A fresh connection: is it still the same mismatched host?
+    match authenticate(command, options)? {
+        None => {}
+        Some(Auth::Mismatch(conn, _) | Auth::Match(conn)) if conn.peer().pid != target => {
+            // Someone else serves now: look at it afresh.
+            return Ok(Reboot::Again);
+        }
+        Some(Auth::Match(conn) | Auth::Mismatch(conn, _)) => replace(conn, options)?,
+    }
+    wait_for_exit(command, options, target, budget)
+}
+
+/// Sends the first-frame `SHUTDOWN` (`replaced`) on `conn` and reads until the host acknowledges
+/// with its own `SHUTDOWN` or ends the connection, under a cancellable deadline.
+fn replace(mut conn: Connection, options: &HostOptions) -> Result<(), LaunchError> {
+    conn.set_write_timeout(Some(REPLACE_SEND_TIMEOUT));
+    if conn.send_shutdown(ShutdownReason::Replaced).is_err() {
+        // Gone already; the wait below finds out.
+        return Ok(());
+    }
+    let limit = ReadLimit::new(
+        Instant::now() + REPLACE_ACK_TIMEOUT,
+        options.cancel.as_deref(),
+    );
+    loop {
+        match conn.recv_limited(limit) {
+            Ok(received) => {
+                if let Ok(Preamble::Shutdown { .. }) =
+                    conn_web_proto::decode::<Preamble>(&received.payload)
+                {
+                    return Ok(());
+                }
+            }
+            Err(IpcError::Cancelled) => return Err(LaunchError::cancelled()),
+            // The end of the stream, a timeout or a broken frame: the wait decides.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Whether process `pid` still exists.
+fn alive(pid: i32) -> bool {
+    u32::try_from(pid).is_ok_and(|pid| process_path(pid).is_some())
+}
+
+/// Waits until the replaced host `target` is gone: `host.lock` free, the process gone, and the
+/// staging lock free, probing the socket throughout so a matching successor is attached to at
+/// once.
+fn wait_for_exit(
+    command: &HostCommand,
+    options: &HostOptions,
+    target: i32,
+    budget: Instant,
+) -> Result<Reboot, LaunchError> {
+    loop {
+        match probe(command, options)? {
+            Probe::Attached(session) => return Ok(Reboot::Attached(session)),
+            Probe::Mismatch { pid, .. } if pid != target => return Ok(Reboot::Again),
+            Probe::Absent | Probe::Busy(_) | Probe::Mismatch { .. } => {}
+        }
+        let lock_free = !ipc::host_lock_is_held(&options.socket_dir).map_err(ipc_error)?;
+        let staging_free = match &options.stage_dir {
+            Some(stage_dir) if command.stage.is_some() => {
+                host_staging::staging_lock_is_free(stage_dir).map_err(LaunchError::before_spawn)?
+            }
+            _ => true,
+        };
+        if lock_free && !alive(target) && staging_free {
+            return Ok(Reboot::Again);
+        }
+        if Instant::now() >= budget {
+            return Err(LaunchError::before_spawn(WebError::Runtime(format!(
+                "the replaced CEF host {target} did not exit in time"
+            ))));
+        }
+        std::thread::sleep(PROBE_POLL);
+    }
+}
+
+/// See [`HostSession::connect_or_start`] and the module docs.
+pub(super) fn connect_or_start(
+    command: &HostCommand,
+    options: &HostOptions,
+    progress: &mut dyn FnMut(WebRuntimeState),
+) -> Result<HostSession, LaunchError> {
+    let budget = Instant::now() + options.contention_budget;
+    loop {
+        let last: String;
+        if options.cancelled() {
+            return Err(LaunchError::cancelled());
+        }
+        ipc::ensure_private_dir(&options.socket_dir).map_err(ipc_error)?;
+        match probe(command, options)? {
+            Probe::Attached(session) => {
+                progress(WebRuntimeState::Running);
+                return Ok(session);
+            }
+            Probe::Mismatch { pid, why } => {
+                tracing::info!(pid, "replacing the CEF host: {why}");
+                match reboot(command, options, pid, budget)? {
+                    Reboot::Attached(session) => {
+                        progress(WebRuntimeState::Running);
+                        return Ok(session);
+                    }
+                    Reboot::Again => continue,
+                }
+            }
+            Probe::Busy(why) => last = why,
+            Probe::Absent => {
+                if ipc::host_lock_is_held(&options.socket_dir).map_err(ipc_error)? {
+                    last = "a CEF host holds the socket directory but does not answer yet".into();
+                } else {
+                    match HostSession::launch(command, options, progress) {
+                        Ok(session) => return Ok(session),
+                        Err(err) if err.already_running() || err.lost_race() => {
+                            last = err.to_string();
+                        }
+                        Err(err) if host_staging::is_contention(err.error()) => {
+                            last = err.to_string();
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    // Look for the winner at once.
+                    if Instant::now() < budget {
+                        continue;
+                    }
+                }
+            }
+        }
+        if Instant::now() >= budget {
+            return Err(LaunchError::before_spawn(WebError::Runtime(format!(
+                "the CEF host could not be reached or started in {:?}: {last}",
+                options.contention_budget
+            ))));
+        }
+        std::thread::sleep(PROBE_POLL);
+    }
+}
+
+#[cfg(test)]
+#[path = "host_attach_tests.rs"]
+mod tests;

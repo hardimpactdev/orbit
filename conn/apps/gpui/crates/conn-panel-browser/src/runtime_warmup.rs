@@ -3,16 +3,22 @@
 //! (`Commander CEF Host.app` inside an official bundle) and drives its pages over an
 //! authenticated socket ([`HostRuntime`]). Until the first use no host process runs.
 //!
-//! The launch runs on a background thread: the host downloads and verifies CEF itself on first
-//! run (`--install-if-missing`) and reports its progress. A quit during a start cancels it and
-//! reaps the child ([`shutdown`]); a host that dies fails its pages, and the next use starts a
-//! clean one. Tests and `CONN_GPUI_NO_CEF=1` never start it.
+//! The launch runs on a background thread (`HostSession::connect_or_start`, through [`commander_launcher`]): Commander first
+//! attaches to a host that already serves its profile (one an earlier Commander left running),
+//! replaces one of another build, and only then launches one, which downloads and verifies CEF
+//! itself on first run (`--install-if-missing`) and reports its progress. A host that dies fails
+//! its pages, and the next use starts a clean one; a host that left on its idle exit is simply
+//! started again on the next use. Tests and `CONN_GPUI_NO_CEF=1` never start it.
+//!
+//! How the process leaves its host when it quits is [`HostQuitMode`]: an explicit quit (Quit,
+//! `Cmd+Q`, the last window, a refused or cancelled handover) shuts it down ([`shutdown`]); an
+//! update restart or a completed handover detaches ([`detach`]) so the next Commander reattaches
+//! to it. Either cancels a start under way.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use conn_web::host_client::HostSession;
-use conn_web::host_runtime::{HostRuntime, commander_launch};
+use conn_web::host_runtime::{HostRuntime, QuitMode, commander_launch, commander_launcher};
 use conn_web::{WebError, WebRuntimeState};
 use gpui_kit::{App, AsyncApp};
 
@@ -122,10 +128,47 @@ fn launch_config() -> Result<
     commander_launch(&exe)
 }
 
+/// How this process leaves its browser host when it quits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostQuitMode {
+    /// An explicit quit: the host is asked to exit and is reaped ([`shutdown`]).
+    #[default]
+    Shutdown,
+    /// An update restart or a completed handover: the host keeps running for the next Commander,
+    /// which reattaches to it ([`detach`]).
+    Detach,
+}
+
+impl HostQuitMode {
+    /// Leaves the host this way: [`shutdown`] or [`detach`].
+    pub fn apply(self) {
+        match self {
+            Self::Shutdown => shutdown(),
+            Self::Detach => detach(),
+        }
+    }
+}
+
 /// Shuts the browser host down for good at quit: a start under way is cancelled and its child
 /// reaped, a running host is asked to exit and reaped. Idempotent.
 pub fn shutdown() {
     HostRuntime::global().shutdown();
+}
+
+/// Lets go of the browser host at quit and leaves it running for the next Commander: a start
+/// under way is cancelled, a running session's connection closes with nothing sent, and the
+/// host keeps its pages for its disconnect grace. Idempotent.
+pub fn detach() {
+    HostRuntime::global().detach();
+}
+
+/// How the runtime was quit, once it was.
+#[must_use]
+pub fn quit_mode() -> Option<HostQuitMode> {
+    HostRuntime::global().quit_mode().map(|mode| match mode {
+        QuitMode::Shutdown => HostQuitMode::Shutdown,
+        QuitMode::Detach => HostQuitMode::Detach,
+    })
 }
 
 /// Starts Chromium for its first user: a Browser tab, an agent's page or an embedded document.
@@ -172,11 +215,10 @@ fn begin_inner(cx: &mut App) {
         .name("conn-web-warmup".into())
         .spawn(move || {
             let started = std::time::Instant::now();
-            let result = runtime.start(Box::new(|progress, cancel| {
-                let (command, mut options) = launch_config()?;
-                options.cancel = Some(cancel);
-                HostSession::start_with_progress(&command, &options, progress)
-            }));
+            let result = match std::env::current_exe() {
+                Ok(exe) => runtime.start(commander_launcher(exe)),
+                Err(err) => Err(WebError::Io(err)),
+            };
             log::debug!("CEF host start settled after {:?}", started.elapsed());
             let _ = tx.send(result);
         });

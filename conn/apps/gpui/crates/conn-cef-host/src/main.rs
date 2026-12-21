@@ -7,7 +7,10 @@
 //!               [--profile-dir <dir>] [--test-hooks] [--install-if-missing]   (cef only)
 //! ```
 //!
-//! It prints `READY <socket path>` once it accepts clients. It exits with status 0, every page
+//! It prints `READY <socket path>` once it accepts clients. When another host already holds the
+//! socket directory's lock it exits with `EXIT_ALREADY_RUNNING` (75), before Chromium starts,
+//! so its launcher attaches to that host instead; every other failure before `READY` exits 2.
+//! It exits with status 0, every page
 //! closed and Chromium shut down cleanly, when a client sends `ShutdownHost`, when a client
 //! replaces it (a first-frame `SHUTDOWN`, `replaced`), on `SIGTERM`, when no client has been
 //! connected for `--disconnect-grace-ms` (default 20000), and when clients are connected but no
@@ -72,9 +75,9 @@ fn main() -> std::process::ExitCode {
     }
     match macos::run(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("conn-cef-host: {message}");
-            std::process::ExitCode::from(2)
+        Err(failure) => {
+            eprintln!("conn-cef-host: {}", failure.message);
+            std::process::ExitCode::from(failure.code)
         }
     }
 }
@@ -116,7 +119,25 @@ mod macos {
         }
     }
 
-    pub(crate) fn run(args: Vec<String>) -> Result<(), String> {
+    /// Why the host stops before it serves, and the exit status that says so.
+    pub(crate) struct Failure {
+        pub(crate) code: u8,
+        pub(crate) message: String,
+    }
+
+    impl From<String> for Failure {
+        fn from(message: String) -> Self {
+            Self { code: 2, message }
+        }
+    }
+
+    impl From<&str> for Failure {
+        fn from(message: &str) -> Self {
+            Self::from(message.to_owned())
+        }
+    }
+
+    pub(crate) fn run(args: Vec<String>) -> Result<(), Failure> {
         // A write to a closed pipe or socket fails instead of ending the host.
         host_process::ignore_sigpipe().map_err(|err| format!("SIGPIPE: {err}"))?;
         let mut backend = None;
@@ -162,7 +183,7 @@ mod macos {
                 }
                 "--disconnect-grace-ms" => disconnect_grace = timer(&flag, &value()?)?,
                 "--idle-exit-ms" => idle_exit = timer(&flag, &value()?)?,
-                other => return Err(format!("unknown argument {other}")),
+                other => return Err(format!("unknown argument {other}").into()),
             }
         }
         let archive = archive.ok_or("--cef-archive-sha256 is required")?;
@@ -189,7 +210,7 @@ mod macos {
         };
         let backend_name = backend.ok_or("--backend is required: `stub` or `cef`")?;
         if backend_name != "stub" && backend_name != "cef" {
-            return Err(format!("unknown backend {backend_name}"));
+            return Err(format!("unknown backend {backend_name}").into());
         }
         if backend_name == "stub" && (profile_dir.is_some() || test_hooks || install_if_missing) {
             return Err(
@@ -207,11 +228,14 @@ mod macos {
 
         // First the directory's lock: a second host stops here, before Chromium touches the
         // profile.
+        // A launcher tells this exit (`EXIT_ALREADY_RUNNING`) from a failure and attaches to
+        // the host that won instead.
         let host_lock = HostLock::acquire(&socket_dir).map_err(|err| match err {
-            IpcError::AlreadyRunning => {
-                format!("another CEF host already holds {}", socket_dir.display())
-            }
-            other => format!("{}: {other}", socket_dir.display()),
+            IpcError::AlreadyRunning => Failure {
+                code: host_process::EXIT_ALREADY_RUNNING,
+                message: format!("another CEF host already holds {}", socket_dir.display()),
+            },
+            other => Failure::from(format!("{}: {other}", socket_dir.display())),
         })?;
         let stopped = match profile_dir {
             None => {
@@ -238,7 +262,7 @@ mod macos {
                     Ok(()) => daemon::run(&config, &host_lock, backend, ready),
                     Err(err) => {
                         backend.shutdown();
-                        return Err(format!("SIGTERM: {err}"));
+                        return Err(format!("SIGTERM: {err}").into());
                     }
                 };
                 // The socket is gone; now Chromium, which releases the profile when it is done.

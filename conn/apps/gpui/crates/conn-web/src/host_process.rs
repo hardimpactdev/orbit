@@ -11,9 +11,16 @@
 //!   flushed, points a `stdout` or `stderr` that is a pipe at `/dev/null`, so a later log line
 //!   never fails (Rust's `eprintln!` panics on a failed write). Until then errors stream to the
 //!   launcher as before; a terminal or file is left alone.
+//! - **Exit status.** [`EXIT_ALREADY_RUNNING`] (75) means another host holds the socket
+//!   directory; every other failure before `READY` is 2.
 
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd};
+
+/// The host's exit status when another host already holds its socket directory's lock
+/// (`EX_TEMPFAIL`): it stopped before Chromium started, and its launcher should attach to the
+/// host that holds the lock instead of failing.
+pub const EXIT_ALREADY_RUNNING: u8 = 75;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set by the `SIGTERM` handler.

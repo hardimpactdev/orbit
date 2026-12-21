@@ -14,11 +14,15 @@
 //!   One loop owns the [`Registry`] and every client's send half: it applies messages in arrival
 //!   order, drains backend events, paints frames, runs the timers and sends what the registry
 //!   queued. A client whose connection fails is detached from its pages; the pages live on.
-//! - **Bounded sends.** Every send has an absolute deadline ([`WRITE_TIMEOUT`]) and one pass sends
-//!   for at most [`FLUSH_BUDGET`]. A client whose send fails is dropped at its first failure, so a
-//!   stalled client can hold up neither the others, nor a shutdown, nor the timers. On the way out
-//!   the last messages and every `SHUTDOWN` share [`EXIT_BUDGET`]; clients left when it runs out
-//!   are closed without one. Chromium's close then fits well inside Commander's shutdown grace.
+//! - **Bounded sends.** Replies, the registry's messages included, wait in one queue per client
+//!   and go out after the pass applied its message, pumped the backend and painted, a message
+//!   per client in turn. Every send has an absolute deadline ([`WRITE_TIMEOUT`]) and one pass
+//!   sends for at most [`FLUSH_BUDGET`]; once less than a whole send is left, the rest waits for
+//!   the next pass, which follows at once. A client whose send fails is dropped at its first
+//!   failure, so a stalled client can hold up neither the others, nor the frames, nor a shutdown,
+//!   nor the timers. On the way out the last messages and every `SHUTDOWN` share [`EXIT_BUDGET`],
+//!   each send at most [`EXIT_WRITE_CAP`]; clients left when it runs out are closed without one.
+//!   Chromium's close then fits well inside Commander's shutdown grace.
 //! - **Ways out** ([`Exit`]), each with every page closed and the backend returned for its clean
 //!   shutdown: `ShutdownHost`, a replacing client, `SIGTERM` ([`DaemonConfig::terminate_requested`]),
 //!   the disconnect grace with no client, and the idle exit with clients but no page.
@@ -32,10 +36,10 @@
 //!   - *Idle exit* ([`DaemonConfig::idle_exit`]): clients connected and no page for that long.
 
 use crate::backend::PageBackend;
-use crate::registry::{ConnId, Registry};
+use crate::registry::{ConnId, Outbound, Registry};
 use conn_web::ipc::{Connection, FirstFrame, HostLock, IpcError, IpcServer, PeerRequirement};
 use conn_web_proto::{ClientToHost, Hello, HostToClient, RejectReason, ShutdownReason};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::AsFd as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,9 +57,9 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 pub const FLUSH_BUDGET: Duration = Duration::from_millis(500);
 /// The longest the way out spends on its last messages and every client's `SHUTDOWN`, in all.
 pub const EXIT_BUDGET: Duration = Duration::from_millis(400);
-/// Each send gets at least this long, even late in a pass: a client with room in its socket
-/// buffer never waits, and one without fails within it.
-const MIN_WRITE: Duration = Duration::from_millis(5);
+/// The longest one send may take on the way out, so one stalled client leaves the rest of
+/// [`EXIT_BUDGET`] to the others.
+const EXIT_WRITE_CAP: Duration = Duration::from_millis(50);
 
 /// How the daemon runs.
 #[derive(Clone, Debug)]
@@ -186,6 +190,7 @@ pub fn run<B: PageBackend>(
 
     let mut registry = Registry::new(backend);
     let mut clients: BTreeMap<ConnId, Connection> = BTreeMap::new();
+    let mut outbox = Outbox::default();
     let mut timers = Timers::new(config, Instant::now());
     let mut next_conn: ConnId = 1;
     let mut next_paint = Instant::now();
@@ -193,8 +198,14 @@ pub fn run<B: PageBackend>(
         let wait_until = timers
             .next_deadline(&registry, clients.len())
             .map_or(next_paint, |deadline| deadline.min(next_paint));
+        // Messages a pass deferred go out on the very next one.
+        let wait = if outbox.is_empty() {
+            wait_until.saturating_duration_since(Instant::now())
+        } else {
+            Duration::ZERO
+        };
         let mut exit = None;
-        match rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+        match rx.recv_timeout(wait) {
             Ok(Event::Connected(conn)) => {
                 let id = next_conn;
                 next_conn += 1;
@@ -212,20 +223,23 @@ pub fn run<B: PageBackend>(
                 }
             }
             Ok(Event::Malformed(id)) => {
-                let rejected = HostToClient::Rejected {
-                    request: None,
-                    page: None,
-                    reason: RejectReason::InvalidArgument,
-                };
-                let deadline = Instant::now() + WRITE_TIMEOUT;
-                if let Some(conn) = clients.get_mut(&id)
-                    && conn.send_message_until(&rejected, None, deadline).is_err()
-                {
-                    evict(&mut registry, &mut clients, id);
+                if clients.contains_key(&id) {
+                    // Behind what the registry already queued for this client: its order holds.
+                    outbox.collect(&mut registry);
+                    outbox.push(Outbound {
+                        to: id,
+                        message: HostToClient::Rejected {
+                            request: None,
+                            page: None,
+                            reason: RejectReason::InvalidArgument,
+                        },
+                        fd: None,
+                    });
                 }
             }
             Ok(Event::Gone(id)) => {
                 if clients.remove(&id).is_some() {
+                    outbox.forget(id);
                     registry.disconnected(id);
                 }
             }
@@ -252,7 +266,12 @@ pub fn run<B: PageBackend>(
         if let Some(exit) = exit {
             break exit;
         }
-        flush(&mut registry, &mut clients, Instant::now() + FLUSH_BUDGET);
+        flush(
+            &mut registry,
+            &mut clients,
+            &mut outbox,
+            Instant::now() + FLUSH_BUDGET,
+        );
     };
 
     // No new client from here on; the acceptor notices within its poll interval.
@@ -261,7 +280,7 @@ pub fn run<B: PageBackend>(
         registry.shut_down();
     }
     let deadline = Instant::now() + EXIT_BUDGET;
-    flush(&mut registry, &mut clients, deadline);
+    drain_for_exit(&mut registry, &mut clients, &mut outbox, deadline);
     say_goodbye(std::mem::take(&mut clients), exit.reason(), deadline);
     // Dropping the server stops accepting and removes the socket, under the caller's lock.
     let _ = acceptor.join();
@@ -272,11 +291,11 @@ pub fn run<B: PageBackend>(
 }
 
 /// Sends every client `SHUTDOWN` with `reason` and closes it, one after the other, all by
-/// `deadline`: each gets at most [`WRITE_TIMEOUT`], and once the deadline passed the rest close
+/// `deadline`: each gets at most [`EXIT_WRITE_CAP`], and once the deadline passed the rest close
 /// without a word.
 fn say_goodbye(clients: BTreeMap<ConnId, Connection>, reason: ShutdownReason, deadline: Instant) {
     for (_, conn) in clients {
-        conn.close_until(reason, deadline.min(Instant::now() + WRITE_TIMEOUT));
+        conn.close_until(reason, deadline.min(Instant::now() + EXIT_WRITE_CAP));
     }
 }
 
@@ -364,47 +383,156 @@ impl Timers {
     }
 }
 
-/// Drops client `id` at once: closes its connection (its reader then ends) and detaches it from
-/// its pages.
+/// What waits to be sent: one first-in, first-out queue per client, drained in turns.
+#[derive(Default)]
+struct Outbox {
+    queues: BTreeMap<ConnId, VecDeque<Outbound>>,
+}
+
+impl Outbox {
+    fn push(&mut self, message: Outbound) {
+        self.queues
+            .entry(message.to)
+            .or_default()
+            .push_back(message);
+    }
+
+    /// Moves what the registry queued behind what already waits.
+    fn collect<B: PageBackend>(&mut self, registry: &mut Registry<B>) {
+        for message in registry.take_outbound() {
+            self.push(message);
+        }
+    }
+
+    /// Discards everything queued for `id`.
+    fn forget(&mut self, id: ConnId) {
+        self.queues.remove(&id);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queues.is_empty()
+    }
+
+    /// One message from each client with something queued, in client order.
+    fn take_round(&mut self) -> Vec<Outbound> {
+        let mut round = Vec::with_capacity(self.queues.len());
+        self.queues.retain(|_, queue| {
+            if let Some(message) = queue.pop_front() {
+                round.push(message);
+            }
+            !queue.is_empty()
+        });
+        round
+    }
+
+    /// Puts `message` back at the front of its client's queue.
+    fn put_back(&mut self, message: Outbound) {
+        self.queues
+            .entry(message.to)
+            .or_default()
+            .push_front(message);
+    }
+}
+
+/// Drops client `id` at once: closes its connection (its reader then ends), discards what waits
+/// for it and detaches it from its pages. What the detach queues for the others is sent later.
 fn evict<B: PageBackend>(
     registry: &mut Registry<B>,
     clients: &mut BTreeMap<ConnId, Connection>,
+    outbox: &mut Outbox,
     id: ConnId,
 ) {
+    outbox.forget(id);
     if let Some(conn) = clients.remove(&id) {
         conn.shutdown();
         registry.disconnected(id);
     }
 }
 
-/// Sends what the registry queued, by `deadline` in all. A client whose send fails is dropped at
-/// its first failure, and nothing more is sent to it.
+/// Sends what waits, a message per client in turn, by `deadline` in all. Every send gets the
+/// whole [`WRITE_TIMEOUT`]: once less than that is left, the pass stops and the rest waits for
+/// the next one, so a short remainder never drops a healthy client. A client whose send fails is
+/// dropped at its first failure, and nothing more is sent to it.
 fn flush<B: PageBackend>(
     registry: &mut Registry<B>,
     clients: &mut BTreeMap<ConnId, Connection>,
+    outbox: &mut Outbox,
     deadline: Instant,
 ) {
     loop {
-        let outbound = registry.take_outbound();
-        if outbound.is_empty() {
+        outbox.collect(registry);
+        if outbox.is_empty() {
             return;
         }
-        for message in outbound {
-            let Some(conn) = clients.get_mut(&message.to) else {
-                continue;
-            };
+        let mut round = outbox.take_round().into_iter();
+        while let Some(message) = round.next() {
+            if deadline.saturating_duration_since(Instant::now()) < WRITE_TIMEOUT {
+                // Untouched: back to the front of their queues, in their order.
+                for message in std::iter::once(message).chain(round).rev() {
+                    outbox.put_back(message);
+                }
+                return;
+            }
+            send_or_evict(
+                registry,
+                clients,
+                outbox,
+                message,
+                Instant::now() + WRITE_TIMEOUT,
+            );
+        }
+    }
+}
+
+/// Sends what waits on the way out, by `deadline`: there is no next pass to defer to, so each
+/// send gets what is left, at most [`EXIT_WRITE_CAP`], and at the deadline the rest is dropped.
+fn drain_for_exit<B: PageBackend>(
+    registry: &mut Registry<B>,
+    clients: &mut BTreeMap<ConnId, Connection>,
+    outbox: &mut Outbox,
+    deadline: Instant,
+) {
+    loop {
+        outbox.collect(registry);
+        if outbox.is_empty() {
+            return;
+        }
+        for message in outbox.take_round() {
             let now = Instant::now();
             let left = deadline.saturating_duration_since(now);
-            let until = now + left.clamp(MIN_WRITE, WRITE_TIMEOUT);
-            let fd = message.fd.as_ref().map(|fd| fd.as_fd());
-            if conn
-                .send_message_until(&message.message, fd, until)
-                .is_err()
-            {
-                // What the detach queues for the others goes out in the next round.
-                evict(registry, clients, message.to);
+            if left.is_zero() {
+                return;
             }
+            send_or_evict(
+                registry,
+                clients,
+                outbox,
+                message,
+                now + left.min(EXIT_WRITE_CAP),
+            );
         }
+    }
+}
+
+/// Sends `message` by `until`; a client gone already gets nothing, one whose send fails is
+/// evicted.
+fn send_or_evict<B: PageBackend>(
+    registry: &mut Registry<B>,
+    clients: &mut BTreeMap<ConnId, Connection>,
+    outbox: &mut Outbox,
+    message: Outbound,
+    until: Instant,
+) {
+    let Some(conn) = clients.get_mut(&message.to) else {
+        outbox.forget(message.to);
+        return;
+    };
+    let fd = message.fd.as_ref().map(|fd| fd.as_fd());
+    if conn
+        .send_message_until(&message.message, fd, until)
+        .is_err()
+    {
+        evict(registry, clients, outbox, message.to);
     }
 }
 
@@ -487,7 +615,7 @@ fn spawn_reader(id: ConnId, mut conn: Connection, tx: Sender<Event>) {
 mod tests {
     use super::*;
     use crate::stub::StubBackend;
-    use conn_web_proto::{PagePolicy, ProfileSelector, RequestId};
+    use conn_web_proto::{PageId, PagePolicy, Preamble, ProfileSelector, RequestId, Role};
 
     const ARCHIVE: &str = "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
 
@@ -656,5 +784,207 @@ mod tests {
             took < EXIT_BUDGET + Duration::from_millis(100),
             "five stalled clients took {took:?}, not 5 x {WRITE_TIMEOUT:?}"
         );
+    }
+
+    /// Fills `host`'s way to its client, whose end never reads, until not one byte more fits.
+    fn stall(host: &mut Connection) {
+        for size in [64 * 1024, 4096, 256, 1] {
+            let chunk = vec![0u8; size];
+            while host
+                .send_until(
+                    &chunk,
+                    None,
+                    Some(Instant::now() + Duration::from_millis(20)),
+                )
+                .is_ok()
+            {}
+        }
+    }
+
+    /// Client `conn` creates a page and is its controller; returns the page.
+    fn create_page(registry: &mut Registry<StubBackend>, conn: ConnId) -> PageId {
+        registry.handle(
+            conn,
+            ClientToHost::CreatePage {
+                request: RequestId(1),
+                url: "https://a.test/".into(),
+                profile: ProfileSelector::Shared,
+                policy: PagePolicy::default(),
+                width: 32,
+                height: 16,
+                scale_milli: 2000,
+            },
+        );
+        registry.pump_backend();
+        registry
+            .take_outbound()
+            .into_iter()
+            .find_map(|out| match out.message {
+                HostToClient::Attached { snapshot, .. } => Some(snapshot.page),
+                _ => None,
+            })
+            .expect("attached")
+    }
+
+    fn observe(registry: &mut Registry<StubBackend>, conn: ConnId, page: PageId) {
+        registry.handle(
+            conn,
+            ClientToHost::Attach {
+                request: RequestId(2),
+                page,
+                role: Role::Observer,
+            },
+        );
+        registry.pump_backend();
+        drop(registry.take_outbound());
+    }
+
+    fn rejected(to: ConnId, request: u64) -> Outbound {
+        Outbound {
+            to,
+            message: HostToClient::Rejected {
+                request: Some(RequestId(request)),
+                page: None,
+                reason: RejectReason::InvalidArgument,
+            },
+            fd: None,
+        }
+    }
+
+    /// What a client end received: host messages, or the preamble's `SHUTDOWN` reason.
+    #[derive(Debug, PartialEq)]
+    enum Got {
+        Message(HostToClient),
+        Shutdown(ShutdownReason),
+    }
+
+    /// Everything `client` can read within `wait`, until the host closes it.
+    fn read_all(client: &mut Connection, wait: Duration) -> Vec<Got> {
+        let deadline = Instant::now() + wait;
+        let mut got = Vec::new();
+        while let Ok(received) = client.recv_limited(conn_web::ipc::ReadLimit::new(deadline, None))
+        {
+            match conn_web_proto::decode::<HostToClient>(&received.payload) {
+                Ok(message) => got.push(Got::Message(message)),
+                Err(_) => match conn_web_proto::decode::<Preamble>(&received.payload) {
+                    Ok(Preamble::Shutdown { reason }) => got.push(Got::Shutdown(reason)),
+                    other => panic!("unexpected frame: {other:?}"),
+                },
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn a_short_remainder_defers_healthy_replies_and_eviction_notices_to_the_next_pass() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_server, hosts, mut ends) = host_ends(&root.path().join("ns"), 3);
+        let mut clients: BTreeMap<ConnId, Connection> = (1..).zip(hosts).collect();
+        // Client 1 controls a page client 2 watches; client 1 never reads.
+        let mut registry = Registry::new(StubBackend::new());
+        let page = create_page(&mut registry, 1);
+        observe(&mut registry, 2, page);
+        stall(clients.get_mut(&1).expect("client 1"));
+        let mut outbox = Outbox::default();
+        for message in [
+            rejected(1, 10),
+            rejected(2, 20),
+            rejected(2, 21),
+            rejected(3, 30),
+        ] {
+            outbox.push(message);
+        }
+
+        // Client 1's turn comes first and takes a whole send; less than one is left after it.
+        let started = Instant::now();
+        flush(
+            &mut registry,
+            &mut clients,
+            &mut outbox,
+            started + FLUSH_BUDGET,
+        );
+        let took = started.elapsed();
+        assert!(took >= WRITE_TIMEOUT, "the stalled send ran out: {took:?}");
+        assert!(took < FLUSH_BUDGET, "within the pass's budget: {took:?}");
+        assert!(!clients.contains_key(&1), "the stalled client is gone");
+        assert!(
+            clients.contains_key(&2) && clients.contains_key(&3),
+            "a short remainder evicts no healthy client"
+        );
+        assert!(
+            !outbox.is_empty(),
+            "the healthy replies wait for the next pass"
+        );
+        assert!(
+            read_all(&mut ends[1], Duration::from_millis(50)).is_empty(),
+            "nothing reached client 2 yet"
+        );
+
+        // The next pass sends everything, each client's messages in order, the eviction's
+        // snapshot behind client 2's replies.
+        flush(
+            &mut registry,
+            &mut clients,
+            &mut outbox,
+            Instant::now() + FLUSH_BUDGET,
+        );
+        assert!(outbox.is_empty());
+        assert!(registry.take_outbound().is_empty());
+        let two = read_all(&mut ends[1], Duration::from_millis(200));
+        assert_eq!(two.len(), 3, "{two:?}");
+        assert_eq!(two[0], Got::Message(rejected(2, 20).message));
+        assert_eq!(two[1], Got::Message(rejected(2, 21).message));
+        assert!(
+            matches!(&two[2], Got::Message(HostToClient::Snapshot(s)) if s.page == page),
+            "the eviction's notice: {two:?}"
+        );
+        let three = read_all(&mut ends[2], Duration::from_millis(200));
+        assert_eq!(three, vec![Got::Message(rejected(3, 30).message)]);
+    }
+
+    #[test]
+    fn the_exit_drain_sends_page_closed_before_shutdown_despite_stalled_clients() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_server, hosts, mut ends) = host_ends(&root.path().join("ns"), 4);
+        let mut clients: BTreeMap<ConnId, Connection> = (1..).zip(hosts).collect();
+        // Clients 1 and 3 never read; 2 and 4 do. All four watch or control the page.
+        let mut registry = Registry::new(StubBackend::new());
+        let page = create_page(&mut registry, 2);
+        for conn in [1, 3, 4] {
+            observe(&mut registry, conn, page);
+        }
+        stall(clients.get_mut(&1).expect("client 1"));
+        stall(clients.get_mut(&3).expect("client 3"));
+        let mut outbox = Outbox::default();
+
+        let started = Instant::now();
+        registry.shut_down();
+        let deadline = started + EXIT_BUDGET;
+        drain_for_exit(&mut registry, &mut clients, &mut outbox, deadline);
+        say_goodbye(
+            std::mem::take(&mut clients),
+            ShutdownReason::HostExiting,
+            deadline,
+        );
+        let took = started.elapsed();
+        assert!(
+            took < EXIT_BUDGET + Duration::from_millis(50),
+            "the way out is bounded: {took:?}"
+        );
+        for end in [1, 3] {
+            let got = read_all(&mut ends[end], Duration::from_millis(500));
+            let closed = got
+                .iter()
+                .position(|g| matches!(g, Got::Message(HostToClient::PageClosed { page: p, .. }) if *p == page));
+            let shutdown = got
+                .iter()
+                .position(|g| *g == Got::Shutdown(ShutdownReason::HostExiting));
+            assert!(
+                matches!((closed, shutdown), (Some(c), Some(s)) if c < s),
+                "client {}: PageClosed, then SHUTDOWN: {got:?}",
+                end + 1
+            );
+            assert_eq!(shutdown, Some(got.len() - 1), "SHUTDOWN is last");
+        }
     }
 }
