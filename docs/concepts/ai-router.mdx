@@ -39,7 +39,7 @@ All read endpoints read the typed snapshot from `orbit_ai_router_snapshot` witho
 
 ## Container model forwarder
 
-Each `app-dev` node runs an isolated Rust HTTP reverse forwarder (`orbit-ai-forwarder`, managed under `<prefix>-ai-forwarder.service`) on the bridge-gateway private address (port `8319`) when `ai-router` is enabled and configured with a client key:
+Each `app-dev` node runs an isolated Rust HTTP reverse forwarder (`orbit-ai-forwarder`, managed under `<prefix>-ai-forwarder.service`) on the bridge-gateway private address (port `8319`) when `ai-router` is enabled and configured with a client key. This listener is the Orbit-services door of the host's [Orbit Proxy](/concepts/orbit-proxy), which will run it together with the internet door in one service (planned):
 
 - **Placeholder keys in containers:** Development and task containers never hold real CLIProxyAPI keys. They send a container placeholder key to the node forwarder, which authenticates upstream to CLIProxyAPI on their behalf.
 - **Container identity on Linux:** On Linux nodes, the forwarder matches each connection's bridge source address to the live container that holds it, and admits a request only when its placeholder key belongs to that same container. The address lookup follows current container state, so a container that receives the address of a destroyed one never inherits the old container's identity. See [Forwarder refusals](#forwarder-refusals).
