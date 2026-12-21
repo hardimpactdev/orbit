@@ -554,8 +554,7 @@ fn private_test_dir() -> tempfile::TempDir {
 /// Each test owns a writable copy. Restarts reopen that same file until the directory drops.
 #[cfg(test)]
 pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
-    // MCP dispatch can retain the application through its router. The test thread removes
-    // any directories still held by such applications when the test ends.
+    // The test thread removes any directories still held by its applications when the test ends.
     thread_local! {
         static ROOT: tempfile::TempDir = private_test_dir();
     }
@@ -638,7 +637,26 @@ pub(crate) fn testing_mcp_from(builder: ApplicationBuilder) -> Application {
     let builder = builder.with_middleware(|middleware, _| {
         middleware.prepend(mcp_test_peer);
     });
-    with_mcp(builder).expect("build the MCP test Gateway")
+    // A singleton would keep the router, its service registry and the SQLite pool alive
+    // after each test. Let the test thread own dispatch and borrow it for each MCP request.
+    thread_local! {
+        static ROUTERS: std::cell::RefCell<Vec<Arc<mcp::Dispatch>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let dispatch = Arc::new(mcp::Dispatch::default());
+    let weak = Arc::downgrade(&dispatch);
+    let app = builder
+        .with_services(move |services| {
+            services.bind_as(move |_| {
+                let dispatch = weak.upgrade();
+                async move {
+                    dispatch.ok_or_else(|| laravel::Error::msg("MCP test Gateway has shut down"))
+                }
+            });
+        })
+        .create();
+    dispatch.install(&app);
+    ROUTERS.with_borrow_mut(|routers| routers.push(dispatch));
+    app
 }
 
 /// Give Laravel's default in-process MCP test transport the serving fixture's peer address.
