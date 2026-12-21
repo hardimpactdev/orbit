@@ -333,7 +333,18 @@ async fn systemctl(args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static FORBID_SYSTEMD: ();
+}
+
 async fn command_output(mut command: Command, budget: Duration) -> Result<Output> {
+    // A best-effort systemctl call could discard an error, so fail before spawning.
+    #[cfg(test)]
+    assert!(
+        FORBID_SYSTEMD.try_with(|_| ()).is_err(),
+        "unexpected systemd command while rejecting a swap plan"
+    );
     let output = timeout(
         budget,
         command
@@ -467,13 +478,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_rejects_corrupt_and_invalid_plans_before_creating_the_lock() {
+    async fn worker_rejects_corrupt_and_invalid_plans_before_locking_or_calling_systemd() {
         let root = tempfile::tempdir().unwrap();
         let plan = plan(root.path());
         let path = plan_path(root.path(), plan.operation);
         let reject = async || {
             let before = std::fs::read(&path).unwrap();
-            let error = worker(&path).await.unwrap_err();
+            let error = FORBID_SYSTEMD.scope((), worker(&path)).await.unwrap_err();
             assert_eq!(std::fs::read(&path).unwrap(), before);
             // Only .releases/<operation>/plan.json may exist, even for a dangling flip.
             assert_eq!(
