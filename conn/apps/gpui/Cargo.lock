@@ -1537,6 +1537,7 @@ dependencies = [
  "conn-theme",
  "conn-ui",
  "conn-web",
+ "conn-web-proto",
  "conn-ws",
  "core-graphics 0.24.0",
  "futures",
@@ -1681,6 +1682,7 @@ version = "0.1.0"
 dependencies = [
  "conn-client",
  "conn-contract",
+ "conn-web-proto",
  "futures",
  "reqwest",
  "serde",

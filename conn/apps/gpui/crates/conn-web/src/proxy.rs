@@ -312,15 +312,7 @@ impl HostProxy {
             .entry(snapshot.page)
             .or_default()
             .handles += 1;
-        Ok(PageHandle {
-            inner: Arc::clone(&self.inner),
-            page: snapshot.page,
-            reader: None,
-            buf: Vec::new(),
-            next_seq: 1,
-            snapshot_generation: 0,
-            detached: false,
-        })
+        Ok(PageHandle::new(Arc::clone(&self.inner), snapshot.page))
     }
 
     /// A handle on the DevTools companion `page`, once the host announced it
@@ -339,15 +331,7 @@ impl HostProxy {
                 .ok_or(ProxyError::Rejected(RejectReason::UnknownPage))?;
             companion.handles += 1;
         }
-        Ok(PageHandle {
-            inner: Arc::clone(&self.inner),
-            page,
-            reader: None,
-            buf: Vec::new(),
-            next_seq: 1,
-            snapshot_generation: 0,
-            detached: false,
-        })
+        Ok(PageHandle::new(Arc::clone(&self.inner), page))
     }
 
     /// Asks the host to close every page and exit.
@@ -647,26 +631,149 @@ impl Frame<'_> {
 /// A client's attachment to one page. Dropping the last handle for a page sends `Detach`, never
 /// a close. Attaching again (for example to take control) gives another handle on the same
 /// attachment; the role and epoch are the connection's, shared by every handle.
+///
+/// Every command that needs no frame reader lives on [`PageClient`], which the handle derefs to
+/// and hands out with [`PageHandle::client`], so a blocking request (CDP, JavaScript, a credential
+/// fill) never has to hold whatever lock guards the handle's frame reader.
 pub struct PageHandle {
-    inner: Arc<Inner>,
-    page: PageId,
+    client: PageClient,
     reader: Option<FrameRingReader>,
     buf: Vec<u8>,
-    next_seq: u64,
     /// The generation of the last [`PageHandle::take_frame_snapshot`].
     snapshot_generation: u64,
     detached: bool,
 }
 
-impl std::fmt::Debug for PageHandle {
+/// The commands of one attached page, without its frame reader. Clones share the input sequence
+/// and never detach the page: only the [`PageHandle`] they came from does.
+#[derive(Clone)]
+pub struct PageClient {
+    inner: Arc<Inner>,
+    page: PageId,
+    next_seq: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for PageClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PageHandle")
+        f.debug_struct("PageClient")
             .field("page", &self.page)
             .finish_non_exhaustive()
     }
 }
 
+impl std::fmt::Debug for PageHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageHandle")
+            .field("page", &self.client.page)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::ops::Deref for PageHandle {
+    type Target = PageClient;
+
+    fn deref(&self) -> &PageClient {
+        &self.client
+    }
+}
+
 impl PageHandle {
+    fn new(inner: Arc<Inner>, page: PageId) -> Self {
+        Self {
+            client: PageClient {
+                inner,
+                page,
+                next_seq: Arc::new(AtomicU64::new(1)),
+            },
+            reader: None,
+            buf: Vec::new(),
+            snapshot_generation: 0,
+            detached: false,
+        }
+    }
+
+    /// A cloneable handle on the page's commands, for another thread.
+    #[must_use]
+    pub fn client(&self) -> PageClient {
+        self.client.clone()
+    }
+
+    /// Copies the newest frame into the handle's reused buffer, if one arrived since the last
+    /// call. Moves to a newly announced ring first.
+    pub fn read_frame(&mut self) -> Option<Frame<'_>> {
+        let (pending, scale_milli) = {
+            let mut state = lock(&self.client.inner.state);
+            let page = state.pages.get_mut(&self.client.page)?;
+            (page.pending_ring.take(), page.scale_milli)
+        };
+        if let Some((announcement, fd)) = pending {
+            match FrameRingReader::attach(fd) {
+                Ok(reader) if reader.geometry().generation == announcement.geometry.generation => {
+                    self.reader = Some(reader);
+                }
+                // A ring that does not match its announcement is ignored.
+                Ok(_) | Err(_) => {}
+            }
+        }
+        let reader = self.reader.as_mut()?;
+        match reader.read_latest(&mut self.buf) {
+            ReadOutcome::Frame { frame_no } => Some(Frame {
+                frame_no,
+                geometry: reader.geometry(),
+                scale_milli,
+                bgra: &self.buf,
+            }),
+            ReadOutcome::Unchanged | ReadOutcome::Contended => None,
+        }
+    }
+
+    /// The newest frame, if one arrived since the last read, as a tightly packed
+    /// [`FrameSnapshot`]. Its generation is one above the previous snapshot this handle took,
+    /// whatever ring it came from, so a resize never makes a newer frame look older.
+    pub fn take_frame_snapshot(&mut self) -> Option<FrameSnapshot> {
+        let next = self.snapshot_generation.checked_add(1)?;
+        let snapshot = self.read_frame()?.to_snapshot_with_generation(next)?;
+        self.snapshot_generation = next;
+        Some(snapshot)
+    }
+
+    /// The address of the reused frame buffer, for tests that prove it is reused.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn frame_buffer_ptr(&self) -> *const u8 {
+        self.buf.as_ptr()
+    }
+
+    /// Closes the page for every client.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageClient::navigate`].
+    pub fn close(mut self) -> Result<(), ProxyError> {
+        let epoch = self.client.controller_epoch()?;
+        self.detached = true;
+        self.client.inner.send(&ClientToHost::ClosePage {
+            page: self.client.page,
+            epoch,
+        })
+    }
+
+    /// Discards the page at once to reclaim memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageClient::navigate`].
+    pub fn evict(mut self) -> Result<(), ProxyError> {
+        let epoch = self.client.controller_epoch()?;
+        self.detached = true;
+        self.client.inner.send(&ClientToHost::EvictPage {
+            page: self.client.page,
+            epoch,
+        })
+    }
+}
+
+impl PageClient {
     /// The page.
     #[must_use]
     pub fn id(&self) -> PageId {
@@ -705,45 +812,6 @@ impl PageHandle {
         self.epoch().ok_or(ProxyError::NotController)
     }
 
-    /// Copies the newest frame into the handle's reused buffer, if one arrived since the last
-    /// call. Moves to a newly announced ring first.
-    pub fn read_frame(&mut self) -> Option<Frame<'_>> {
-        let (pending, scale_milli) = {
-            let mut state = lock(&self.inner.state);
-            let page = state.pages.get_mut(&self.page)?;
-            (page.pending_ring.take(), page.scale_milli)
-        };
-        if let Some((announcement, fd)) = pending {
-            match FrameRingReader::attach(fd) {
-                Ok(reader) if reader.geometry().generation == announcement.geometry.generation => {
-                    self.reader = Some(reader);
-                }
-                // A ring that does not match its announcement is ignored.
-                Ok(_) | Err(_) => {}
-            }
-        }
-        let reader = self.reader.as_mut()?;
-        match reader.read_latest(&mut self.buf) {
-            ReadOutcome::Frame { frame_no } => Some(Frame {
-                frame_no,
-                geometry: reader.geometry(),
-                scale_milli,
-                bgra: &self.buf,
-            }),
-            ReadOutcome::Unchanged | ReadOutcome::Contended => None,
-        }
-    }
-
-    /// The newest frame, if one arrived since the last read, as a tightly packed
-    /// [`FrameSnapshot`]. Its generation is one above the previous snapshot this handle took,
-    /// whatever ring it came from, so a resize never makes a newer frame look older.
-    pub fn take_frame_snapshot(&mut self) -> Option<FrameSnapshot> {
-        let next = self.snapshot_generation.checked_add(1)?;
-        let snapshot = self.read_frame()?.to_snapshot_with_generation(next)?;
-        self.snapshot_generation = next;
-        Some(snapshot)
-    }
-
     /// Runs a standard edit command in the page's focused frame.
     ///
     /// # Errors
@@ -757,13 +825,6 @@ impl PageHandle {
             epoch,
             command,
         })
-    }
-
-    /// The address of the reused frame buffer, for tests that prove it is reused.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn frame_buffer_ptr(&self) -> *const u8 {
-        self.buf.as_ptr()
     }
 
     /// Loads `url`.
@@ -786,10 +847,9 @@ impl PageHandle {
     /// # Errors
     ///
     /// As [`PageHandle::navigate`].
-    pub fn input(&mut self, event: InputEvent) -> Result<InputSeq, ProxyError> {
+    pub fn input(&self, event: InputEvent) -> Result<InputSeq, ProxyError> {
         let epoch = self.controller_epoch()?;
-        let seq = InputSeq(self.next_seq);
-        self.next_seq += 1;
+        let seq = InputSeq(self.next_seq.fetch_add(1, Ordering::Relaxed));
         self.inner.send(&ClientToHost::Input(InputEnvelope {
             page: self.page,
             epoch,
@@ -1217,41 +1277,13 @@ impl PageHandle {
         let epoch = self.controller_epoch()?;
         self.inner.send(&build(self.page, epoch))
     }
-
-    /// Closes the page for every client.
-    ///
-    /// # Errors
-    ///
-    /// As [`PageHandle::navigate`].
-    pub fn close(mut self) -> Result<(), ProxyError> {
-        let epoch = self.controller_epoch()?;
-        self.detached = true;
-        self.inner.send(&ClientToHost::ClosePage {
-            page: self.page,
-            epoch,
-        })
-    }
-
-    /// Discards the page at once to reclaim memory.
-    ///
-    /// # Errors
-    ///
-    /// As [`PageHandle::navigate`].
-    pub fn evict(mut self) -> Result<(), ProxyError> {
-        let epoch = self.controller_epoch()?;
-        self.detached = true;
-        self.inner.send(&ClientToHost::EvictPage {
-            page: self.page,
-            epoch,
-        })
-    }
 }
 
 impl Drop for PageHandle {
     fn drop(&mut self) {
         let last = {
-            let mut state = lock(&self.inner.state);
-            let last = match state.pages.get_mut(&self.page) {
+            let mut state = lock(&self.client.inner.state);
+            let last = match state.pages.get_mut(&self.client.page) {
                 Some(page) => {
                     page.handles = page.handles.saturating_sub(1);
                     page.handles == 0
@@ -1259,13 +1291,15 @@ impl Drop for PageHandle {
                 None => true,
             };
             if last {
-                state.pages.remove(&self.page);
+                state.pages.remove(&self.client.page);
             }
             last
         };
         // Detach only: the page outlives this client.
         if last && !self.detached {
-            let _ = self.inner.send(&ClientToHost::Detach { page: self.page });
+            let _ = self.client.inner.send(&ClientToHost::Detach {
+                page: self.client.page,
+            });
         }
     }
 }

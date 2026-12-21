@@ -20,7 +20,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use conn_theme::Tokens;
-use conn_web::{BrowserView, Rect as WebRect, ToolbarResponse};
+use conn_web::host_runtime::HostView as BrowserView;
+use conn_web::{Rect as WebRect, ToolbarResponse};
 use conn_web_toolbar::feed::{
     self, HIDE_PAGE_TOOLBAR_CSS, ResponseKind, TOOLBAR_HOST_NAME, ToolbarFeed, ToolbarMessage,
 };

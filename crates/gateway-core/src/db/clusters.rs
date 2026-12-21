@@ -503,3 +503,143 @@ pub async fn obsolete_lan_sources(id: i64) -> Result<Vec<(String, Vec<String>)>>
     .map(|r| Ok((r.try_get(0)?, json(r, 1)?)))
     .collect()
 }
+
+/// The active Router's committed LAN address change its Cluster has not converged on yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterLanChange {
+    pub cluster_id: i64,
+    /// The Router, which stays selected throughout the change.
+    pub node: String,
+    /// The Router's earlier LAN addresses that Route owners keep admitting until the change ends.
+    pub obsolete: Vec<String>,
+    /// The Router LAN address the last acknowledged private DNS answer names.
+    pub published_lan: Option<String>,
+    /// The hub acknowledged the DNS answer for the Router's current address: only the cleanup is left.
+    pub dns_published: bool,
+}
+
+fn router_lan_change_row(r: &Row) -> Result<RouterLanChange> {
+    Ok(RouterLanChange {
+        cluster_id: r.try_get(0)?,
+        node: r.try_get(1)?,
+        obsolete: json(r, 2)?,
+        published_lan: r.try_get(3)?,
+        dns_published: r.try_get::<i64>(4)? != 0,
+    })
+}
+
+/// The Cluster's unfinished Router LAN change.
+pub async fn router_lan_change(id: i64) -> Result<Option<RouterLanChange>> {
+    sql("SELECT cluster_id, node, obsolete, published_lan, dns_published FROM cluster_router_lan_changes WHERE cluster_id = ?1")?
+        .bind(id)
+        .select_one()
+        .await?
+        .map(|r| router_lan_change_row(&r))
+        .transpose()
+}
+
+/// The unfinished Router LAN change of the Router `node`.
+pub async fn router_lan_change_of(node: &str) -> Result<Option<RouterLanChange>> {
+    sql("SELECT cluster_id, node, obsolete, published_lan, dns_published FROM cluster_router_lan_changes WHERE node = ?1")?
+        .bind(node)
+        .select_one()
+        .await?
+        .map(|r| router_lan_change_row(&r))
+        .transpose()
+}
+
+/// Every unfinished Router LAN change, for recovery after a Gateway restart.
+pub async fn router_lan_changes() -> Result<Vec<RouterLanChange>> {
+    sql("SELECT cluster_id, node, obsolete, published_lan, dns_published FROM cluster_router_lan_changes ORDER BY cluster_id")?
+        .select()
+        .await?
+        .iter()
+        .map(router_lan_change_row)
+        .collect()
+}
+
+/// Records the Router's LAN change from `previous` to `next`, in the transaction that writes the address. An
+/// unfinished change of the same Router keeps its obsolete addresses and the last acknowledged DNS address; the new
+/// address always needs its own DNS publication.
+pub async fn record_router_lan_change(
+    id: i64,
+    node: &str,
+    previous: Option<&str>,
+    next: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let pending = router_lan_change(id)
+        .await?
+        .filter(|pending| pending.node == node);
+    let mut obsolete = pending
+        .as_ref()
+        .map_or_else(Vec::new, |pending| pending.obsolete.clone());
+    if let Some(previous) = previous
+        && !obsolete.iter().any(|ip| ip == previous)
+    {
+        obsolete.push(previous.to_owned());
+    }
+    obsolete.retain(|ip| Some(ip.as_str()) != next);
+    obsolete.sort_unstable();
+    let published_lan = match &pending {
+        Some(pending) => pending.published_lan.clone(),
+        None => previous.map(str::to_owned),
+    };
+    sql(
+        "INSERT INTO cluster_router_lan_changes (cluster_id, node, obsolete, published_lan, dns_published, created_at)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)
+         ON CONFLICT (cluster_id) DO UPDATE SET node = excluded.node, obsolete = excluded.obsolete,
+             published_lan = excluded.published_lan, dns_published = 0, created_at = excluded.created_at",
+    )?
+    .bind(id)
+    .bind(node)
+    .bind(serde_json::to_string(&obsolete).expect("strings serialize"))
+    .bind(published_lan)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Records that the hub acknowledged the DNS answer naming the Router's LAN address `lan`.
+pub async fn router_lan_published(id: i64, lan: Option<&str>) -> Result<()> {
+    sql("UPDATE cluster_router_lan_changes SET published_lan = ?2, dns_published = 1 WHERE cluster_id = ?1")?
+        .bind(id)
+        .bind(lan)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Ends the Cluster's Router LAN change once the Cluster converged on the Router's current addresses.
+pub async fn finish_router_lan_change(id: i64) -> Result<()> {
+    sql("DELETE FROM cluster_router_lan_changes WHERE cluster_id = ?1")?
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Ends any unfinished Router LAN change of `node`, outside an active Router Cluster.
+pub async fn finish_router_lan_change_of(node: &str) -> Result<()> {
+    sql("DELETE FROM cluster_router_lan_changes WHERE node = ?1")?
+        .bind(node)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The members that own a private Route being published or published in the Cluster.
+pub async fn private_route_owners(id: i64) -> Result<Vec<String>> {
+    sql(
+        "SELECT DISTINCT r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
+         WHERE m.cluster_id = ?1 AND r.publication = 'private'
+         AND r.status IN ('pending', 'activating', 'active') ORDER BY r.node",
+    )?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}

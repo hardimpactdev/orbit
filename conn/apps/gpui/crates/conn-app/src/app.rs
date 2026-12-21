@@ -1295,6 +1295,9 @@ impl ConnApp {
             app.cancel_handover_on_quit();
             app.preview_host.close_all();
             crate::panels::annotator_surfaces::shutdown();
+            // After the pages: a start still under way is cancelled and its child reaped, and a
+            // running host is asked to exit and reaped, so no host outlives Commander.
+            crate::runtime_warmup::shutdown();
             app.quit_saves(cx)
         })
         .detach();

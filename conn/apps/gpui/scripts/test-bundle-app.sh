@@ -6,10 +6,14 @@
 #    Bun, and ships no packaged web panels (hosted panels load from Orbit, not the bundle): the
 #    fixture panel source trees stay out of `Contents/Resources/panels`, and a panel tree left
 #    in an earlier bundle is removed.
+#    Default mode also builds `conn-cef-host` and nests it in
+#    `Contents/Helpers/Commander CEF Host.app`, signed inside out before Commander.
 # 2. Unsigned release assembly (`--unsigned-release` / `release --unsigned`): builds and requires
-#    all four approved Commander helpers (`conn-browser-panel`, `conn-database-helper`, and both
-#    flat CEF helper executables `conn-cef-helper` + `conn-cef-renderer` staged byte-identically
-#    from `-p conn-web --bin conn-cef-helper`), optionally records verified Chromium release pins
+#    Commander's helpers (`conn-browser-panel`, `conn-database-helper`) and the nested
+#    `Contents/Helpers/Commander CEF Host.app` (`conn-cef-host` plus the CEF helpers
+#    `conn-cef-helper` + `conn-cef-renderer` staged byte-identically from
+#    `-p conn-web --features cef --bin conn-cef-helper`, its own `com.nckrtl.conn.cef-host`
+#    plist with the same pins and `LSUIElement`), optionally records verified Chromium release pins
 #    (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) when all three `--cef-*`
 #    flags are passed, never runs `codesign` or `security`, omits `Contents/_CodeSignature`,
 #    normalizes Unix modes, packages a clean resource-fork-free ZIP via
@@ -94,6 +98,9 @@ if [[ "${STUB_CARGO_CREATES:-0}" == "1" ]]; then
   fi
   if [[ " $* " == *" conn-cef-helper "* && "${STUB_CARGO_SKIP_CEF:-0}" != "1" ]]; then
     write_macho "$target_base/$profile/conn-cef-helper" "cef-helper"
+  fi
+  if [[ " $* " == *" conn-cef-host "* && "${STUB_CARGO_SKIP_HOST:-0}" != "1" ]]; then
+    write_macho "$target_base/$profile/conn-cef-host" "cef-host"
   fi
 fi
 STUB
@@ -214,12 +221,14 @@ assert raw[:4] == b"PK\x03\x04", "missing ZIP local header magic"
 assert 22 <= len(raw) <= 512 * 1024 * 1024, f"zip size out of bounds: {len(raw)}"
 
 bundle_name = "Commander.app"
+host_name = f"{bundle_name}/Contents/Helpers/Commander CEF Host.app"
 allowed_execs = {
     f"{bundle_name}/Contents/MacOS/conn-app",
     f"{bundle_name}/Contents/MacOS/conn-browser-panel",
-    f"{bundle_name}/Contents/MacOS/conn-cef-helper",
-    f"{bundle_name}/Contents/MacOS/conn-cef-renderer",
     f"{bundle_name}/Contents/MacOS/conn-database-helper",
+    f"{host_name}/Contents/MacOS/conn-cef-host",
+    f"{host_name}/Contents/MacOS/conn-cef-helper",
+    f"{host_name}/Contents/MacOS/conn-cef-renderer",
 }
 
 def is_macho(data: bytes) -> bool:
@@ -254,6 +263,8 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         if is_dir:
             assert info.file_size == 0, f"{name}: non-empty dir"
             norm = name[:-1] if name.endswith("/") else name
+            if norm.lower().endswith((".app", ".xpc", ".framework", ".appex", ".plugin")) and norm != bundle_name:
+                assert norm == host_name, f"{norm}: the only nested bundle allowed is the CEF host"
         else:
             assert not name.endswith("/"), f"{name}: regular file ends with '/'"
             assert (perm & 0o444) == 0o444, f"{name}: file mode 0o{perm:o} not readable"
@@ -290,8 +301,16 @@ with zipfile.ZipFile(zip_path, "r") as zf:
 
 for req in allowed_execs:
     assert req in files, f"{req}: required approved executable missing"
-cef_helper_bytes = files[f"{bundle_name}/Contents/MacOS/conn-cef-helper"][1]
-cef_renderer_bytes = files[f"{bundle_name}/Contents/MacOS/conn-cef-renderer"][1]
+outer_macos = sorted(n.rsplit("/", 1)[1] for n in files if n.startswith(f"{bundle_name}/Contents/MacOS/"))
+assert outer_macos == ["conn-app", "conn-browser-panel", "conn-database-helper"], f"outer Contents/MacOS: {outer_macos}"
+host_macos = sorted(n.rsplit("/", 1)[1] for n in files if n.startswith(f"{host_name}/Contents/MacOS/"))
+assert host_macos == ["conn-cef-helper", "conn-cef-host", "conn-cef-renderer"], f"host Contents/MacOS: {host_macos}"
+helpers = sorted({n.split("/")[3] for n in files if n.startswith(f"{bundle_name}/Contents/Helpers/")})
+assert helpers == ["Commander CEF Host.app"], f"Contents/Helpers: {helpers}"
+cef_helper_bytes = files[f"{host_name}/Contents/MacOS/conn-cef-helper"][1]
+cef_renderer_bytes = files[f"{host_name}/Contents/MacOS/conn-cef-renderer"][1]
+host_bytes = files[f"{host_name}/Contents/MacOS/conn-cef-host"][1]
+assert host_bytes != cef_helper_bytes, "conn-cef-host must come from conn-cef-host, not the helper"
 browser_panel_bytes = files[f"{bundle_name}/Contents/MacOS/conn-browser-panel"][1]
 assert cef_helper_bytes == cef_renderer_bytes, "conn-cef-helper and conn-cef-renderer must be byte-identical pre-sign"
 assert cef_helper_bytes != browser_panel_bytes, "conn-cef-helper must come from conn-web, not conn-browser-panel"
@@ -328,6 +347,21 @@ else:
 assert plist.get("LSMinimumSystemVersion") == "27.0", f"bad LSMinimumSystemVersion: {plist.get('LSMinimumSystemVersion')!r}"
 url_types = plist.get("CFBundleURLTypes") or []
 assert len(url_types) == 1 and url_types[0].get("CFBundleURLSchemes") == ["orbit", "conn"], f"bad URL schemes: {url_types!r}"
+
+host_entry = files.get(f"{host_name}/Contents/Info.plist")
+assert host_entry is not None, "missing the CEF host's Info.plist"
+assert host_entry[1].startswith(b"<?xml"), "the CEF host's Info.plist must be canonical XML"
+host = plistlib.loads(host_entry[1])
+assert host.get("CFBundleIdentifier") == "com.nckrtl.conn.cef-host", f"bad host id: {host.get('CFBundleIdentifier')!r}"
+assert host.get("CFBundleExecutable") == "conn-cef-host", f"bad host executable: {host.get('CFBundleExecutable')!r}"
+assert host.get("CFBundlePackageType") == "APPL", f"bad host package type: {host.get('CFBundlePackageType')!r}"
+assert host.get("CFBundleName") == "Commander CEF Host", f"bad host name: {host.get('CFBundleName')!r}"
+assert host.get("LSUIElement") is True, f"the host must be an agent app: {host.get('LSUIElement')!r}"
+assert "CFBundleURLTypes" not in host, "the host declares no URL schemes"
+assert host.get("OrbitSourceCommit") == plist.get("OrbitSourceCommit"), "host OrbitSourceCommit must match Commander's"
+assert host.get("CFBundleShortVersionString") == plist.get("CFBundleShortVersionString"), "host version must match"
+for key in cef_keys:
+    assert host.get(key) == plist.get(key), f"host {key} must match Commander's: {host.get(key)!r} != {plist.get(key)!r}"
 PY
 }
 
@@ -433,6 +467,28 @@ for profile in debug release; do
   if ! grep -q -- "--identifier $want_id " "$repo/codesign.log"; then
     fail "$profile: expected codesign identifier $want_id, got: $(cat "$repo/codesign.log")"
   fi
+  # The persistent CEF host is built and nested, and signed inside out before Commander.
+  host_app="$repo/apps/gpui/target/$profile/$bundle/Contents/Helpers/Commander CEF Host.app"
+  [[ -x "$host_app/Contents/MacOS/conn-cef-host" ]] \
+    || fail "$profile: conn-cef-host not nested in Commander CEF Host.app"
+  [[ ! -e "$repo/apps/gpui/target/$profile/$bundle/Contents/MacOS/conn-cef-helper" ]] \
+    || fail "$profile: flat CEF helper in Contents/MacOS"
+  want_host_build="$repo/apps/gpui|build -p conn-cef-host --bin conn-cef-host"
+  [[ "$profile" == "release" ]] && want_host_build+=" --release"
+  grep -qxF "$want_host_build" "$repo/cargo.log" \
+    || fail "$profile: expected '$want_host_build', got: $(cat "$repo/cargo.log")"
+  host_id="$(python3 -c 'import pathlib, plistlib, sys; d = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes()); print(d.get("CFBundleIdentifier", ""), d.get("CFBundleExecutable", ""), d.get("LSUIElement"), "CFBundleURLTypes" in d)' \
+    "$host_app/Contents/Info.plist" 2>/dev/null || true)"
+  [[ "$host_id" == "$want_id.cef-host conn-cef-host True False" ]] \
+    || fail "$profile: unexpected host plist: $host_id"
+  first_sign="$(head -n 1 "$repo/codesign.log")"
+  last_sign="$(tail -n 1 "$repo/codesign.log")"
+  [[ "$first_sign" == *"--identifier $want_id.cef-host "*"/Contents/MacOS/conn-cef-host" ]] \
+    || fail "$profile: the host's executable must be signed first, got: $first_sign"
+  [[ "$last_sign" == *"--identifier $want_id "*"/$bundle" ]] \
+    || fail "$profile: the outer bundle must be signed last, got: $last_sign"
+  grep -q -- "--identifier $want_id.cef-host .*Commander CEF Host.app$" "$repo/codesign.log" \
+    || fail "$profile: the nested host bundle must be signed: $(cat "$repo/codesign.log")"
   verify_plist_keys "$repo/apps/gpui/target/$profile/$bundle/Contents/Info.plist" "0.1.0" "" \
     || fail "$profile: default mode Info.plist version/OrbitSourceCommit changed"
   want_name="Commander Dev"
@@ -505,11 +561,16 @@ else
   [[ "$(tail -n 1 "$repo/out.log")" == "$repo/out/conn-gpui-unsigned.zip" ]] \
     || fail "unsigned-happy: expected zip path on stdout, got: $(cat "$repo/out.log")"
   want_cargo="$repo|build --locked --release -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper
-$repo/apps/gpui|build --locked --release -p conn-web --bin conn-cef-helper"
+$repo/apps/gpui|build --locked --release -p conn-cef-host --bin conn-cef-host
+$repo/apps/gpui|build --locked --release -p conn-web --features cef --bin conn-cef-helper"
   [[ "$(cat "$repo/cargo.log" 2>/dev/null)" == "$want_cargo" ]] \
     || fail "unsigned-happy: unexpected cargo invocation: $(cat "$repo/cargo.log" 2>/dev/null)"
-  grep -qxF "build --locked --release -p conn-web --bin conn-cef-helper|CONN_WEB_OFFICIAL_RELEASE=1" "$repo/cargo-env.log" \
+  grep -qxF "build --locked --release -p conn-web --features cef --bin conn-cef-helper|CONN_WEB_OFFICIAL_RELEASE=1" "$repo/cargo-env.log" \
     || fail "unsigned-happy: conn-cef-helper must build with CONN_WEB_OFFICIAL_RELEASE=1, got: $(cat "$repo/cargo-env.log" 2>/dev/null)"
+  grep -qxF "build --locked --release -p conn-cef-host --bin conn-cef-host|CONN_WEB_OFFICIAL_RELEASE=1" "$repo/cargo-env.log" \
+    || fail "unsigned-happy: conn-cef-host must build with CONN_WEB_OFFICIAL_RELEASE=1, got: $(cat "$repo/cargo-env.log" 2>/dev/null)"
+  [[ "$(grep -c -- '-convert xml1' "$repo/plutil.log")" == "2" ]] \
+    || fail "unsigned-happy: both plists must be sealed as canonical XML: $(cat "$repo/plutil.log")"
   [[ ! -s "$repo/codesign.log" ]] \
     || fail "unsigned-happy: codesign must never run in unsigned mode: $(cat "$repo/codesign.log")"
   [[ ! -s "$repo/security.log" ]] \
@@ -557,13 +618,17 @@ else
   expected_app="$repo/apps/gpui/target/release/unsigned/Commander.app"
   [[ "$(tail -n 1 "$repo/out.log")" == "$expected_app" ]] \
     || fail "unsigned-default-out: expected $expected_app on stdout, got: $(cat "$repo/out.log")"
+  expected_host="$expected_app/Contents/Helpers/Commander CEF Host.app"
   [[ -x "$expected_app/Contents/MacOS/conn-app" \
     && -x "$expected_app/Contents/MacOS/conn-browser-panel" \
-    && -x "$expected_app/Contents/MacOS/conn-cef-helper" \
-    && -x "$expected_app/Contents/MacOS/conn-cef-renderer" \
-    && -x "$expected_app/Contents/MacOS/conn-database-helper" ]] \
+    && -x "$expected_app/Contents/MacOS/conn-database-helper" \
+    && -x "$expected_host/Contents/MacOS/conn-cef-host" \
+    && -x "$expected_host/Contents/MacOS/conn-cef-helper" \
+    && -x "$expected_host/Contents/MacOS/conn-cef-renderer" ]] \
     || fail "unsigned-default-out: missing approved executables in $expected_app"
-  cmp -s "$expected_app/Contents/MacOS/conn-cef-helper" "$expected_app/Contents/MacOS/conn-cef-renderer" \
+  [[ ! -e "$expected_app/Contents/MacOS/conn-cef-helper" && ! -e "$expected_app/Contents/MacOS/conn-cef-renderer" ]] \
+    || fail "unsigned-default-out: flat CEF helpers beside the nested host"
+  cmp -s "$expected_host/Contents/MacOS/conn-cef-helper" "$expected_host/Contents/MacOS/conn-cef-renderer" \
     || fail "unsigned-default-out: conn-cef-helper and conn-cef-renderer differ"
   [[ ! -e "$expected_app/Contents/_CodeSignature" ]] \
     || fail "unsigned-default-out: unexpected _CodeSignature"
@@ -695,6 +760,25 @@ elif ! grep -qF "missing conn-cef-helper (release)" "$repo/out.log"; then
   fail "refuse-missing-cef-helper: unclear error: $(cat "$repo/out.log")"
 elif [[ -e "$repo/out.zip" ]]; then
   fail "refuse-missing-cef-helper: wrote output zip despite missing CEF helper"
+fi
+
+repo="$(setup "refuse-missing-cef-host")"
+if STUB_CARGO_SKIP_HOST=1 run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
+  fail "refuse-missing-cef-host: succeeded without conn-cef-host"
+elif ! grep -qF "missing conn-cef-host (release)" "$repo/out.log"; then
+  fail "refuse-missing-cef-host: unclear error: $(cat "$repo/out.log")"
+elif [[ -e "$repo/out.zip" ]]; then
+  fail "refuse-missing-cef-host: wrote output zip despite missing CEF host"
+fi
+
+repo="$(setup "refuse-extra-nested-app")"
+if STUB_PLIST_HOOK='mkdir -p "Helpers/Other.app/Contents"' \
+  run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
+  fail "refuse-extra-nested-app: succeeded with a second nested app"
+elif ! grep -qF "disallowed nested bundle" "$repo/out.log"; then
+  fail "refuse-extra-nested-app: unclear error: $(cat "$repo/out.log")"
+elif [[ -e "$repo/out.zip" ]]; then
+  fail "refuse-extra-nested-app: wrote output zip despite a second nested app"
 fi
 
 repo="$(setup "refuse-symlink")"
