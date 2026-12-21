@@ -2049,9 +2049,12 @@ fn i64_to_ms(ms: i64) -> u64 {
 }
 
 // Any prior native import is final. Reading the file again could revive revoked credentials.
+// An interrupted import may have committed only the digest alongside the native rows.
 fn auth_file_imported(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE source IN (?1, 'auth_json_v2', 'auth_json_native'))",
+        "SELECT EXISTS(SELECT 1 FROM legacy_imports
+                       WHERE source IN (?1, 'auth_json_v2', 'auth_json_native'))
+             OR EXISTS(SELECT 1 FROM auth_meta WHERE key GLOB 'auth_json_carry_digest:*')",
         [LEGACY_IMPORT_SOURCE],
         |row| row.get(0),
     )
@@ -3109,6 +3112,66 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn restore_previous_auth_schema(dir: &Path) {
+        rusqlite::Connection::open(dir.join(crate::laravel_app::APP_DB_FILE))
+            .expect("open auth database")
+            .execute_batch(
+                "DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth';
+                 ALTER TABLE auth_sessions ADD COLUMN t3_signed BOOLEAN DEFAULT 0;
+                 ALTER TABLE pairing_links ADD COLUMN t3 BOOLEAN DEFAULT 0;
+                 CREATE TABLE auth_spent_t3_pairings (id TEXT PRIMARY KEY, expires_at_ms INTEGER);",
+            )
+            .expect("restore previous auth schema");
+    }
+
+    #[test]
+    fn digest_only_import_keeps_revoked_sessions_and_spent_links_absent() {
+        let dir = temp_dir("auth-digest-only");
+        let file = dir.join("auth.json");
+        let store = AuthStore::open(file.clone()).unwrap();
+        let code = held_code(&store, PAIRING_CODE_TTL_MS).code;
+        let session = store.exchange(&code, None, ClientInfo::default()).unwrap();
+        let link = store.issue_pairing_code(None, PAIRING_CODE_TTL_MS).unwrap();
+        let stale = serde_json::to_vec(&snapshot_from_state(&store.lock()).file).unwrap();
+
+        assert!(
+            store
+                .revoke_session(None, &session.principal.session_id)
+                .unwrap()
+                .unwrap()
+        );
+        store
+            .exchange(&link.code, None, ClientInfo::default())
+            .unwrap();
+        store
+            .exec_sql_for_test(
+                "DELETE FROM legacy_imports
+             WHERE source IN ('auth_json', 'auth_json_v2', 'auth_json_native');
+             INSERT INTO auth_meta (key, int_value) VALUES ('auth_json_carry_digest:abc123', 1);",
+            )
+            .unwrap();
+        drop(store);
+        restore_previous_auth_schema(&dir);
+
+        for _ in 0..2 {
+            // Simulate a leftover file even if the previous open retired it.
+            conn_support::fs::write_private(&file, &stale).unwrap();
+            let reopened = AuthStore::open(file.clone()).unwrap();
+            assert!(
+                reopened
+                    .authenticate_bearer(&session.token)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(reopened.pairing_links().is_empty());
+            assert!(matches!(
+                reopened.exchange(&link.code, None, ClientInfo::default()),
+                Err(ExchangeError::InvalidCredential)
+            ));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn native_auth_survives_the_drop_migration_and_only_hashes_are_stored() {
         let dir = temp_dir("auth");
@@ -3140,16 +3203,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         drop(store);
-        // Recreate the previous auth schema around a real native session and pairing.
-        rusqlite::Connection::open(dir.join(crate::laravel_app::APP_DB_FILE))
-            .unwrap()
-            .execute_batch(
-                "DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth';
-                 ALTER TABLE auth_sessions ADD COLUMN t3_signed BOOLEAN DEFAULT 0;
-                 ALTER TABLE pairing_links ADD COLUMN t3 BOOLEAN DEFAULT 0;
-                 CREATE TABLE auth_spent_t3_pairings (id TEXT PRIMARY KEY, expires_at_ms INTEGER);",
-            )
-            .unwrap();
+        restore_previous_auth_schema(&dir);
         let reopened = AuthStore::open(file).unwrap();
         assert_eq!(
             reopened.authenticate_bearer(&session.token).unwrap(),
