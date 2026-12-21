@@ -295,6 +295,8 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "container",
             "kind",
             "power",
+            "ip",
+            "remote_control",
             "starting_commit",
             "created_at",
             "updated_at",

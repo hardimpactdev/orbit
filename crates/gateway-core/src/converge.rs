@@ -313,6 +313,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         broker: Option<serde_json::Value>,
         dns_resolution: Option<serde_json::Value>,
         instance_power: &'a std::collections::BTreeMap<u64, orbit_proto::PowerState>,
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        vm_observations: &'a std::collections::BTreeMap<u64, orbit_proto::vm_link::VmObservation>,
         vm_templates: &'a [String],
         agent: Option<&'a AgentState>,
     }
@@ -346,6 +348,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         broker,
         dns_resolution,
         instance_power,
+        vm_observations,
         vm_templates,
         agent,
         boot_id: _,
@@ -388,6 +391,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
             .as_ref()
             .and_then(|d| serde_json::to_value(d.facts()).ok()),
         instance_power,
+        vm_observations,
         vm_templates,
         agent: agent.as_ref(),
     };
@@ -1452,6 +1456,7 @@ mod tests {
             broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
+            vm_observations: Default::default(),
             vm_templates: Vec::new(),
             agent: None,
             boot_id: None,
@@ -1925,7 +1930,8 @@ mod tests {
     }
 
     #[test]
-    fn record_emits_for_roles_tools_firewall_vm_templates_and_instance_power_but_not_keepalive() {
+    fn record_emits_for_roles_tools_firewall_vm_templates_instance_power_and_vm_observations_but_not_keepalive()
+     {
         let states = NodeStates::default();
         let now = Utc::now();
         let mut report = observed();
@@ -1983,7 +1989,26 @@ mod tests {
             .insert(42, orbit_proto::PowerState::Asleep);
         changed.seq = 7;
         assert!(states.record(changed.clone(), now + TimeDelta::minutes(14)));
-        assert!(!states.record(changed, now + TimeDelta::minutes(15)));
+        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(15)));
+
+        // vm_observations changes emit, including an IP-only or readiness-only change.
+        use orbit_proto::vm_link::{RemoteControlStatus, VmObservation};
+        let mut vm = VmObservation {
+            running: true,
+            ip: None,
+            remote_control: RemoteControlStatus::NotReady,
+        };
+        changed.vm_observations.insert(42, vm.clone());
+        changed.seq = 8;
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(16)));
+        assert!(!states.record(changed.clone(), now + TimeDelta::minutes(17)));
+        vm.ip = Some(std::net::Ipv4Addr::new(192, 168, 64, 5));
+        changed.vm_observations.insert(42, vm.clone());
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(18)));
+        vm.remote_control = RemoteControlStatus::Ready;
+        changed.vm_observations.insert(42, vm);
+        assert!(states.record(changed.clone(), now + TimeDelta::minutes(19)));
+        assert!(!states.record(changed, now + TimeDelta::minutes(20)));
     }
 
     #[test]

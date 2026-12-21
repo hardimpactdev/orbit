@@ -163,6 +163,8 @@ pub(crate) struct Services<'a> {
     pub(crate) origin: &'a (dyn Origin + Sync),
     /// The account that owns the VMs, which must read the host bundle.
     pub(crate) owner: Option<u32>,
+    /// The host socket the clone's state link is forwarded into ([`super::link`]); none leaves the clone without one.
+    pub(crate) vm_link: Option<&'a std::path::Path>,
 }
 
 /// A secret order value. Its `Debug` never shows it, and its memory is cleared when it drops.
@@ -400,6 +402,9 @@ pub(crate) fn create(
         name: name.clone(),
         host_port,
         remote_control: params.remote_control.as_ref().map(|rc| rc.port),
+        vm_link: services
+            .vm_link
+            .map(|socket| socket.to_string_lossy().into_owned()),
         display: Some(DisplayPreset::Retina1440x900),
     };
     checked(host, &configure)
@@ -1065,6 +1070,7 @@ pub(crate) mod fake {
             environment: &environment,
             origin,
             owner: None,
+            vm_link: None,
         }
     }
 
