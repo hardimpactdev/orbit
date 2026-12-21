@@ -366,13 +366,15 @@ pub fn plan_lan_peers(input: &PlanInput<'_>, phase: LanPhase) -> MacLanPlan {
                         });
                         routes.insert(lan.public_key_b64.clone(), route);
                     }
-                    Some(new_route) if probe_route != Some(&new_route) => {
-                        // The OS endpoint route changed (or appeared) while this peer was probing:
+                    Some(new_route)
+                        if existing.is_some()
+                            && probe_route.is_some_and(|recorded| recorded != &new_route) =>
+                    {
+                        // A live probing peer's recorded OS endpoint route changed before settle:
                         // refuse to promote on any pre-roam session, reset it, and re-probe on the
-                        // new route.
-                        if existing.is_some() {
-                            reset_keys.insert(lan.public_key);
-                        }
+                        // new route. Peers with no live probe record stay absent until the next
+                        // externally triggered probe.
+                        reset_keys.insert(lan.public_key);
                         peers.push(DesiredDynamicPeer {
                             public_key: lan.public_key,
                             endpoint: lan.endpoint,
@@ -2534,6 +2536,221 @@ mod tests {
         tokio::time::advance(Duration::from_secs(3600)).await;
         tokio::task::yield_now().await;
         assert_eq!(settles.load(Ordering::SeqCst), 2);
+
+        shutdown.cancel();
+        handle.await.unwrap();
+        watcher.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_peer_route_change_with_two_probing_peers_settles_without_looping() {
+        let (_, hub_key) = key_b64(1);
+        let (_, own_key) = key_b64(2);
+        let (peer_a_b64, peer_a_key) = key_b64(10);
+        let (_, peer_b_key) = key_b64(11);
+        let desired = validate_order(&WireGuardLanPeers {
+            listen_port: Some(51820),
+            lan_peers: vec![
+                lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32"),
+                lan_peer("shark", 11, "192.168.6.40:51820", "10.44.0.11/32"),
+            ],
+        })
+        .unwrap();
+
+        let route_a1 = route(4, Some("192.168.1.180"));
+        let route_a2 = route(7, Some("172.20.10.3"));
+        let route_b = route(4, Some("192.168.1.180"));
+
+        struct SimState {
+            live: Vec<LiveLanPeer>,
+            probing_routes: BTreeMap<String, EndpointRoute>,
+            recorded_routes: BTreeMap<String, EndpointRoute>,
+            installed_routes: BTreeSet<Ipv4Addr>,
+            current_routes: BTreeMap<[u8; 32], Option<EndpointRoute>>,
+            probes: usize,
+            settles: usize,
+        }
+
+        let sim = Arc::new(std::sync::Mutex::new(SimState {
+            live: Vec::new(),
+            probing_routes: BTreeMap::new(),
+            recorded_routes: BTreeMap::new(),
+            installed_routes: BTreeSet::new(),
+            current_routes: BTreeMap::from([
+                (peer_a_key, Some(route_a1.clone())),
+                (peer_b_key, Some(route_b.clone())),
+            ]),
+            probes: 0,
+            settles: 0,
+        }));
+
+        let apply_plan = |st: &mut SimState, plan: MacLanPlan| -> bool {
+            let new_live: Vec<LiveLanPeer> = plan
+                .peers
+                .iter()
+                .map(|p| LiveLanPeer {
+                    public_key: p.public_key,
+                    endpoint: Some(p.endpoint),
+                    promoted_ip: p.allowed_ip,
+                    time_since_last_handshake: None,
+                    probe_started_at: Duration::ZERO,
+                    last_handshake_monotonic: None,
+                })
+                .collect();
+            let changed = new_live != st.live
+                || !plan.reset_keys.is_empty()
+                || !plan.add_routes.is_empty()
+                || !plan.remove_routes.is_empty();
+            st.live = new_live;
+            for ip in &plan.remove_routes {
+                st.installed_routes.remove(ip);
+            }
+            for ip in &plan.add_routes {
+                st.installed_routes.insert(*ip);
+            }
+            st.recorded_routes = plan.routes;
+            st.probing_routes = plan.probing_routes;
+            changed
+        };
+
+        let trigger = Arc::new(Notify::new());
+        let state_changed = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+        let (_net_tx, net_rx) = mpsc::channel(1);
+        let state_notifies = Arc::new(AtomicUsize::new(0));
+
+        let notify_counter = Arc::clone(&state_notifies);
+        let state_watch = Arc::clone(&state_changed);
+        let watcher = tokio::spawn(async move {
+            loop {
+                state_watch.notified().await;
+                notify_counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let sim_probe = Arc::clone(&sim);
+        let desired_probe = desired.clone();
+        let static_keys = BTreeSet::from([hub_key]);
+        let static_probe = static_keys.clone();
+
+        let sim_settle = Arc::clone(&sim);
+        let desired_settle = desired;
+        let static_settle = static_keys;
+
+        let handle = tokio::spawn(run_controller_loop(
+            Arc::clone(&trigger),
+            net_rx,
+            Arc::clone(&state_changed),
+            shutdown.clone(),
+            LAN_PROBE_DEADLINE,
+            move || {
+                let sim = Arc::clone(&sim_probe);
+                let desired = desired_probe.clone();
+                let static_keys = static_probe.clone();
+                async move {
+                    let mut st = sim.lock().unwrap();
+                    st.probes += 1;
+                    let plan = plan_lan_peers(
+                        &PlanInput {
+                            desired: &desired,
+                            static_keys: &static_keys,
+                            own_public_key: Some(own_key),
+                            live: &st.live,
+                            installed_lan_routes: &st.installed_routes,
+                            recorded_routes: &st.recorded_routes,
+                            probing_routes: &st.probing_routes,
+                            current_routes: &st.current_routes,
+                        },
+                        LanPhase::Probe,
+                    );
+                    let outcome = plan.outcome;
+                    apply_plan(&mut st, plan);
+                    Ok(outcome)
+                }
+            },
+            move || {
+                let sim = Arc::clone(&sim_settle);
+                let desired = desired_settle.clone();
+                let static_keys = static_settle.clone();
+                async move {
+                    let mut st = sim.lock().unwrap();
+                    st.settles += 1;
+                    let plan = plan_lan_peers(
+                        &PlanInput {
+                            desired: &desired,
+                            static_keys: &static_keys,
+                            own_public_key: Some(own_key),
+                            live: &st.live,
+                            installed_lan_routes: &st.installed_routes,
+                            recorded_routes: &st.recorded_routes,
+                            probing_routes: &st.probing_routes,
+                            current_routes: &st.current_routes,
+                        },
+                        LanPhase::Settle,
+                    );
+                    let reprobing = plan.outcome == ProbeOutcome::NeedsSettle;
+                    let changed = apply_plan(&mut st, plan);
+                    Ok(if reprobing {
+                        SettleOutcome::Reprobing
+                    } else if changed {
+                        SettleOutcome::Changed
+                    } else {
+                        SettleOutcome::Unchanged
+                    })
+                }
+            },
+        ));
+
+        // Initial probe adds both A and B with their starting routes.
+        tokio::task::yield_now().await;
+        {
+            let mut st = sim.lock().unwrap();
+            assert_eq!(st.probes, 1);
+            assert_eq!(st.live.len(), 2);
+            assert_eq!(st.probing_routes.len(), 2);
+            // Before the first settle, only A's route changes; B's route stays unchanged.
+            st.current_routes.insert(peer_a_key, Some(route_a2.clone()));
+        }
+
+        // First settle: B (unchanged route, no handshake) is removed; A (changed route) re-probes.
+        tokio::time::advance(LAN_PROBE_DEADLINE).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        {
+            let st = sim.lock().unwrap();
+            assert_eq!(st.settles, 1);
+            assert_eq!(st.live.len(), 1);
+            assert_eq!(st.live[0].public_key, peer_a_key);
+            assert_eq!(st.probing_routes.get(&peer_a_b64), Some(&route_a2));
+            assert_eq!(st.probing_routes.len(), 1);
+        }
+        assert_eq!(state_notifies.load(Ordering::SeqCst), 1);
+
+        // Second settle on the now-stable network: A times out and is removed, and B (no live
+        // probe record) is NOT re-probed.
+        tokio::time::advance(LAN_PROBE_DEADLINE).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        {
+            let st = sim.lock().unwrap();
+            assert_eq!(st.settles, 2);
+            assert!(st.live.is_empty(), "both unreachable peers must be removed");
+            assert!(st.probing_routes.is_empty());
+            assert!(st.installed_routes.is_empty());
+        }
+        assert_eq!(state_notifies.load(Ordering::SeqCst), 2);
+
+        // Stable state: advancing an hour triggers zero further settles, probes, or notifications.
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        {
+            let st = sim.lock().unwrap();
+            assert_eq!(st.probes, 1);
+            assert_eq!(st.settles, 2);
+            assert!(st.live.is_empty());
+        }
+        assert_eq!(state_notifies.load(Ordering::SeqCst), 2);
 
         shutdown.cancel();
         handle.await.unwrap();
