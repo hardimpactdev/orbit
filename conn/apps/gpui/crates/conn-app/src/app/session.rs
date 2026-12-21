@@ -569,6 +569,7 @@ impl ConnApp {
     }
 
     /// How quitting will leave the browser host.
+    #[cfg(test)]
     pub(crate) fn host_quit_mode(&self) -> crate::runtime_warmup::HostQuitMode {
         self.host_quit_mode
     }
