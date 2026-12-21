@@ -10,6 +10,7 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
@@ -23,6 +24,17 @@ use super::kernel::{
 
 const NETLINK_ROUTE: i32 = 0;
 const NETLINK_GENERIC: i32 = 16;
+
+/// `SOL_NETLINK` (`linux/socket.h`), for `NETLINK_ADD_MEMBERSHIP`.
+const SOL_NETLINK: i32 = 270;
+/// `NETLINK_ADD_MEMBERSHIP` (`linux/netlink.h`).
+const NETLINK_ADD_MEMBERSHIP: i32 = 1;
+/// `RTNLGRP_IPV4_IFADDR` (`linux/rtnetlink.h`): IPv4 address add/delete multicast group.
+const RTNLGRP_IPV4_IFADDR: u32 = 5;
+/// `RTNLGRP_IPV4_ROUTE` (`linux/rtnetlink.h`): IPv4 route add/delete multicast group.
+const RTNLGRP_IPV4_ROUTE: u32 = 7;
+/// `RT_SCOPE_HOST` (`linux/rtnetlink.h`): loopback / host-local addresses.
+const RT_SCOPE_HOST: u8 = 254;
 
 pub(crate) const RTM_NEWLINK: u16 = 16;
 pub(crate) const RTM_DELLINK: u16 = 17;
@@ -972,6 +984,146 @@ impl KernelWg for Netlink {
             exchange(&socket, &message)?;
         }
         Ok(())
+    }
+}
+
+/// Whether a raw `NETLINK_ROUTE` multicast datagram carries an IPv4 address or unicast main-table
+/// route change on an interface other than `ignore_ifindex` (such as the WireGuard interface itself).
+pub(crate) fn is_relevant_network_event(buf: &[u8], ignore_ifindex: Option<u32>) -> bool {
+    let Ok(messages) = nl::messages(buf) else {
+        return false;
+    };
+    messages.into_iter().any(|msg| match msg.kind {
+        RTM_NEWADDR | RTM_DELADDR => {
+            let Some(header) = msg.payload.get(..8) else {
+                return false;
+            };
+            let family = header[0];
+            let scope = header[3];
+            let Some(ifindex) = ne32(&header[4..8]) else {
+                return false;
+            };
+            family == 2 && scope != RT_SCOPE_HOST && ignore_ifindex != Some(ifindex)
+        }
+        RTM_NEWROUTE | RTM_DELROUTE => {
+            let Some(header) = msg.payload.get(..12) else {
+                return false;
+            };
+            let family = header[0];
+            let kind = header[7];
+            if family != 2 || kind != super::kernel::RTN_UNICAST {
+                return false;
+            }
+            let Ok(attrs) = nl::attrs(&msg.payload[12..]) else {
+                return false;
+            };
+            let table = nl::find(&attrs, RTA_TABLE)
+                .and_then(ne32)
+                .unwrap_or_else(|| u32::from(header[4]));
+            if table != super::kernel::RT_TABLE_MAIN {
+                return false;
+            }
+            let oif = nl::find(&attrs, RTA_OIF).and_then(ne32);
+            oif.is_none() || oif != ignore_ifindex
+        }
+        _ => false,
+    })
+}
+
+/// Non-blocking `NETLINK_ROUTE` multicast subscriber for `RTNLGRP_IPV4_IFADDR` and `RTNLGRP_IPV4_ROUTE`.
+///
+/// Wraps an [`OwnedFd`] implementing [`AsRawFd`] so an async runtime can wait on it without polling.
+#[derive(Debug)]
+pub struct RouteMonitor(OwnedFd);
+
+impl RouteMonitor {
+    /// Opens a non-blocking `NETLINK_ROUTE` socket subscribed to `RTNLGRP_IPV4_IFADDR` and
+    /// `RTNLGRP_IPV4_ROUTE`.
+    pub fn open() -> io::Result<Self> {
+        // SAFETY: plain socket(2) call; the returned descriptor is checked before use.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                NETLINK_ROUTE,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a fresh descriptor owned exclusively by this value.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        // SAFETY: `sockaddr_nl` is plain data; zeroed padding and `nl_pid = 0` let the kernel pick a port id.
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = u16::try_from(libc::AF_NETLINK).expect("AF_NETLINK fits u16");
+        // SAFETY: `addr` is initialized and lives across `bind(2)`.
+        let rc = unsafe {
+            libc::bind(
+                owned.as_raw_fd(),
+                std::ptr::from_ref(&addr).cast(),
+                libc::socklen_t::try_from(size_of::<libc::sockaddr_nl>()).expect("small"),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        for group in [RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE] {
+            // SAFETY: `group` is a live `u32` of `size_of::<u32>()` bytes.
+            let rc = unsafe {
+                libc::setsockopt(
+                    owned.as_raw_fd(),
+                    SOL_NETLINK,
+                    NETLINK_ADD_MEMBERSHIP,
+                    std::ptr::from_ref(&group).cast(),
+                    libc::socklen_t::try_from(size_of::<u32>()).expect("small"),
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self(owned))
+    }
+
+    /// Reads one pending netlink datagram without blocking and reports whether it carried a relevant
+    /// IPv4 address or route event.
+    ///
+    /// Returns `Err(ErrorKind::WouldBlock)` when no datagram is queued. An `ENOBUFS` kernel queue
+    /// overflow is reported as `Ok(true)` so callers re-check LAN reachability.
+    pub fn recv_relevant(&self, ignore_ifindex: Option<u32>) -> io::Result<bool> {
+        let mut buf = [0u8; 16 * 1024];
+        // SAFETY: `buf` is live and writable for its full length.
+        let n = unsafe {
+            libc::recv(
+                self.0.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOBUFS) {
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        let n = usize::try_from(n).unwrap_or(0);
+        Ok(is_relevant_network_event(&buf[..n], ignore_ifindex))
+    }
+}
+
+impl AsFd for RouteMonitor {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl AsRawFd for RouteMonitor {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
     }
 }
 

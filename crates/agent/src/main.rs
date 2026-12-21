@@ -26,6 +26,8 @@ mod host_maintenance;
 mod hub_switch;
 #[cfg(unix)]
 mod journal;
+#[cfg(target_os = "linux")]
+mod lan_peers;
 #[cfg(target_os = "macos")]
 mod macos;
 // The macOS VMPal lifecycle is plain logic over a host trait: Linux builds it for its tests only.
@@ -511,12 +513,18 @@ async fn serve() -> anyhow::Result<()> {
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let changed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let lan_peers_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
     // The orders running now; the agent's own restart also waits for the background host changes
     // that hold it.
     let running = executor::bus::Running::default();
     // Each running Instance's Station reconciliation outcome, which the observer reports.
     let deferred_stations =
         std::sync::Arc::new(orbit_agent::conn_guest::DeferredStationSet::default());
+    let lan_peers = tokio::spawn(lan_peers::run(
+        config.roles.clone(),
+        std::sync::Arc::clone(&lan_peers_trigger),
+        std::sync::Arc::clone(&changed),
+    ));
     tokio::spawn(observer::state::run(
         js,
         orbit_proto::kv::node_state_subject(&config.subject_prefix, &config.node),
@@ -565,6 +573,7 @@ async fn serve() -> anyhow::Result<()> {
         hibernation: config.hibernation.clone(),
         recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
         deferred_stations,
+        lan_peers_trigger,
     };
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;
@@ -673,6 +682,8 @@ async fn serve() -> anyhow::Result<()> {
     let _ = deferred_shutdown_tx.send(true);
     deferred_station_sweep.abort();
     let _ = deferred_station_sweep.await;
+    lan_peers.abort();
+    let _ = lan_peers.await;
     host_station_registration.abort();
     let _ = host_station_registration.await;
     site_metrics.abort();

@@ -547,3 +547,65 @@ fn the_real_kernel_applies_changes_in_place() {
     assert!(kernel.link(name).unwrap().is_none());
     assert!(kernel.device(name).unwrap().is_none());
 }
+
+#[test]
+fn network_event_filter_accepts_ipv4_addr_and_route_and_ignores_wireguard_and_host_scope() {
+    let addr_msg = |kind: u16, family: u8, scope: u8, ifindex: u32| {
+        let mut header = [0u8; 8];
+        header[0] = family;
+        header[1] = 24;
+        header[3] = scope;
+        header[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        Request::new(kind, 0, 0, &header, 64).finish()
+    };
+    let route_msg = |kind: u16, family: u8, table: u8, rt_type: u8, oif: u32| {
+        let header = [family, 24, 0, 0, table, 3, 253, rt_type, 0, 0, 0, 0];
+        let mut req = Request::new(kind, 0, 0, &header, 64);
+        req.u32(RTA_OIF, oif);
+        req.finish()
+    };
+
+    // IPv4 address change on host NIC (index 2) is relevant; WireGuard (index 5) and loopback scope are ignored.
+    assert!(is_relevant_network_event(
+        &addr_msg(RTM_NEWADDR, 2, 0, 2),
+        Some(5)
+    ));
+    assert!(is_relevant_network_event(
+        &addr_msg(RTM_DELADDR, 2, 0, 2),
+        Some(5)
+    ));
+    assert!(!is_relevant_network_event(
+        &addr_msg(RTM_NEWADDR, 2, 0, 5),
+        Some(5)
+    ));
+    assert!(!is_relevant_network_event(
+        &addr_msg(RTM_NEWADDR, 2, RT_SCOPE_HOST, 1),
+        Some(5)
+    ));
+    assert!(!is_relevant_network_event(
+        &addr_msg(RTM_NEWADDR, 10, 0, 2),
+        Some(5)
+    ));
+
+    // IPv4 main-table unicast route change on host NIC is relevant; WireGuard oif and local table are ignored.
+    assert!(is_relevant_network_event(
+        &route_msg(RTM_NEWROUTE, 2, 254, crate::kernel::RTN_UNICAST, 2),
+        Some(5)
+    ));
+    assert!(is_relevant_network_event(
+        &route_msg(RTM_DELROUTE, 2, 254, crate::kernel::RTN_UNICAST, 2),
+        Some(5)
+    ));
+    assert!(!is_relevant_network_event(
+        &route_msg(RTM_NEWROUTE, 2, 254, crate::kernel::RTN_UNICAST, 5),
+        Some(5)
+    ));
+    assert!(!is_relevant_network_event(
+        &route_msg(RTM_NEWROUTE, 2, 255, crate::kernel::RTN_UNICAST, 2),
+        Some(5)
+    ));
+    assert!(!is_relevant_network_event(
+        &route_msg(RTM_NEWROUTE, 2, 254, 2, 2),
+        Some(5)
+    ));
+}

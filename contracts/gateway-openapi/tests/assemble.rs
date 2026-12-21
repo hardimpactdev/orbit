@@ -363,6 +363,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "HealthReason",
             "WireGuardInterfaceState",
             "WireGuardPeerHealth",
+            "WireGuardPeerPath",
             "BrokerHealth",
             "BrokerConnectionState",
             "DnsResolutionHealth",

@@ -36,7 +36,7 @@ pub use network::{
     BrokerConnectionState, BrokerHealth, BrokerObservation, DnsProbeHealth, DnsProbeObservation,
     DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation, DnsResolverSource,
     HealthReason, HealthStatus, PrivateRouteHealth, WireGuardHealth, WireGuardInterfaceState,
-    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation,
+    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
 };
 pub use time::{
     DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,

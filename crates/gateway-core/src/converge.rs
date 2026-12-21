@@ -418,6 +418,7 @@ pub fn wireguard_health(
                     last_handshake_at: peer.last_handshake_at.clone(),
                     rx_bytes: peer.rx_bytes,
                     tx_bytes: peer.tx_bytes,
+                    path: peer.path,
                 }
             })
             .collect()
@@ -2098,6 +2099,7 @@ mod tests {
                 last_handshake_at: handshake.map(rfc3339),
                 rx_bytes: Some(rx),
                 tx_bytes: Some(rx * 2),
+                path: None,
             };
         let mut report = observed();
         report.observed_at = now;
@@ -2139,6 +2141,32 @@ mod tests {
             ]
         );
         assert_eq!(peers[0].rx_bytes, Some(10));
+        assert_eq!(peers[0].path, None);
+
+        // LAN peer path propagates into WireGuardPeerHealth; a LAN peer on the hub fallback keeps
+        // the tunnel healthy while the hub peer has a live handshake.
+        {
+            use orbit_proto::state::WireGuardPeerPath;
+            let mut lan_report = network_report(now);
+            let obs_peers = lan_report
+                .wireguard
+                .as_mut()
+                .unwrap()
+                .peers
+                .as_mut()
+                .unwrap();
+            obs_peers[1].path = Some(WireGuardPeerPath::Lan);
+            obs_peers[1].last_handshake_at = Some(rfc3339(now - TimeDelta::seconds(5)));
+            obs_peers[2].path = Some(WireGuardPeerPath::Hub);
+            obs_peers[2].rx_bytes = None;
+            obs_peers[2].tx_bytes = None;
+            let lan_health = wireguard_health(&node, Liveness::Online, Some(&lan_report));
+            assert_eq!(lan_health.status, HealthStatus::Ok);
+            let lan_peers = lan_health.peers.unwrap();
+            assert_eq!(lan_peers[0].path, None);
+            assert_eq!(lan_peers[1].path, Some(WireGuardPeerPath::Lan));
+            assert_eq!(lan_peers[2].path, Some(WireGuardPeerPath::Hub));
+        }
 
         // Every completed handshake expired: measured. No handshake at all: unknown.
         let wg = report.wireguard.as_mut().unwrap();
