@@ -18,6 +18,10 @@ import tomllib
 import publishing
 import surfaces
 
+# Bump when historical planners can no longer identify the release packages.
+# Planners without this declaration use the original layout (0).
+PLANNER_LAYOUT_VERSION = 0
+
 # The isolated fleet launcher checks this declaration in the trusted planner.
 RELEASES_ONLY_FLAG = "--releases-only"
 TARGET = "x86_64-unknown-linux-gnu"

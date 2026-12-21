@@ -9,6 +9,8 @@ import sys
 import tempfile
 import time
 
+from planner_layout import layouts_match
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ci-plan"))
 import github
 import publishing
@@ -40,6 +42,17 @@ def releases(base, deadline):
             ).returncode:
                 continue
             data = subprocess.check_output(["git", "show", blob], timeout=time_left(deadline, base))
+            if name == "plan.py":
+                try:
+                    target = subprocess.check_output(
+                        ["git", "show", "HEAD:tools/ci-plan/plan.py"],
+                        timeout=time_left(deadline, base), stderr=subprocess.DEVNULL,
+                    )
+                except (subprocess.SubprocessError, OSError):
+                    target = b""
+                if not layouts_match(data, target):
+                    print(f"{base}: incompatible or unreadable planner layout", file=sys.stderr)
+                    return list(BINARIES)
             Path(folder, name).write_bytes(data)
             # Match runtime.rs::planner_command's exact declaration in the candidate's copy.
             if name == "plan.py" and declaration in data.splitlines():
