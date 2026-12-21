@@ -213,6 +213,17 @@ pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebErr
     Ok((command, options))
 }
 
+/// The launcher Commander's [`HostRuntime::start`] uses for its executable at `exe`:
+/// [`commander_launch`], then [`HostSession::connect_or_start`] with the start's cancel flag,
+/// so a quit during the start ends it at any step.
+pub fn commander_launcher(exe: PathBuf) -> Box<Launcher> {
+    Box::new(move |progress, cancel| {
+        let (command, mut options) = commander_launch(&exe)?;
+        options.cancel = Some(cancel);
+        HostSession::connect_or_start(&command, &options, progress)
+    })
+}
+
 /// How this process leaves its host when it quits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuitMode {

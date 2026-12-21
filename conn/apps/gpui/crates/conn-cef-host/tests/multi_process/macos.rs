@@ -1366,7 +1366,11 @@ fn a_second_host_stops_at_the_lock_before_chromium() {
         .expect("second host");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "refused: {stderr}");
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(conn_web::host_process::EXIT_ALREADY_RUNNING)),
+        "refused with EXIT_ALREADY_RUNNING (75), so a launcher attaches to the winner: {stderr}"
+    );
     assert!(
         stderr.contains("another CEF host already holds"),
         "at the lock: {stderr}"

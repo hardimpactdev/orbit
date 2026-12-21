@@ -3,7 +3,7 @@
 //! (`Commander CEF Host.app` inside an official bundle) and drives its pages over an
 //! authenticated socket ([`HostRuntime`]). Until the first use no host process runs.
 //!
-//! The launch runs on a background thread ([`HostSession::connect_or_start`]): Commander first
+//! The launch runs on a background thread (`HostSession::connect_or_start`, through [`commander_launcher`]): Commander first
 //! attaches to a host that already serves its profile (one an earlier Commander left running),
 //! replaces one of another build, and only then launches one, which downloads and verifies CEF
 //! itself on first run (`--install-if-missing`) and reports its progress. A host that dies fails
@@ -18,8 +18,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use conn_web::host_client::HostSession;
-use conn_web::host_runtime::{HostRuntime, QuitMode, commander_launch};
+use conn_web::host_runtime::{HostRuntime, QuitMode, commander_launch, commander_launcher};
 use conn_web::{WebError, WebRuntimeState};
 use gpui_kit::{App, AsyncApp};
 
@@ -216,11 +215,10 @@ fn begin_inner(cx: &mut App) {
         .name("conn-web-warmup".into())
         .spawn(move || {
             let started = std::time::Instant::now();
-            let result = runtime.start(Box::new(|progress, cancel| {
-                let (command, mut options) = launch_config()?;
-                options.cancel = Some(cancel);
-                HostSession::connect_or_start(&command, &options, progress)
-            }));
+            let result = match std::env::current_exe() {
+                Ok(exe) => runtime.start(commander_launcher(exe)),
+                Err(err) => Err(WebError::Io(err)),
+            };
             log::debug!("CEF host start settled after {:?}", started.elapsed());
             let _ = tx.send(result);
         });

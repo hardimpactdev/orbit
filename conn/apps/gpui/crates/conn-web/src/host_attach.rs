@@ -169,7 +169,11 @@ fn authenticate_with(
                 }
                 Err(err) => return Err(ipc_error(err)),
             };
-            let facts = DevFacts::gather(command, options, conn.peer());
+            let mut facts = DevFacts::gather(command, options, conn.peer());
+            // Hashing the staged copy is the costly check: only for a peer that proved the rest.
+            if facts.verdict() == Ok(DevVerdict::Match) {
+                facts.staged_fresh = staged_freshness(command, options);
+            }
             match facts.verdict() {
                 Ok(DevVerdict::Match) => Ok(Some(Auth::Match(conn))),
                 Ok(DevVerdict::Mismatch(why)) => Ok(Some(Auth::Mismatch(conn, why.to_owned()))),
@@ -202,6 +206,17 @@ struct DevFacts {
     staged_fresh: Option<Result<bool, String>>,
 }
 
+/// For a bundled development host: whether its staged copy still matches its source.
+fn staged_freshness(command: &HostCommand, options: &HostOptions) -> Option<Result<bool, String>> {
+    match (command.stage.as_ref(), options.stage_dir.as_ref()) {
+        (Some(StageSource::Dev { bundle }), Some(stage_dir)) => Some(
+            host_staging::staged_bundle_matches_source(bundle, stage_dir)
+                .map_err(|err| err.to_string()),
+        ),
+        _ => None,
+    }
+}
+
 /// A development peer that proved it is Commander's host.
 #[derive(Debug, PartialEq, Eq)]
 enum DevVerdict {
@@ -212,13 +227,6 @@ enum DevVerdict {
 impl DevFacts {
     fn gather(command: &HostCommand, options: &HostOptions, peer: &ipc::PeerIdentity) -> Self {
         let pid = u32::try_from(peer.pid).ok();
-        let staged_fresh = match (command.stage.as_ref(), options.stage_dir.as_ref()) {
-            (Some(StageSource::Dev { bundle }), Some(stage_dir)) => Some(
-                host_staging::staged_bundle_matches_source(bundle, stage_dir)
-                    .map_err(|err| err.to_string()),
-            ),
-            _ => None,
-        };
         Self {
             pid: peer.pid,
             running: pid.and_then(process_path).and_then(|path| canonical(&path)),
@@ -233,7 +241,8 @@ impl DevFacts {
             ),
             peer_cdhash: peer.cdhash.clone(),
             expected_cdhash: ipc::executable_cdhash(&command.exe),
-            staged_fresh,
+            // Filled in only once everything else matched (see `authenticate_with`).
+            staged_fresh: None,
         }
     }
 
