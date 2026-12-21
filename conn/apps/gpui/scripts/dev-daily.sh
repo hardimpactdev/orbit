@@ -215,6 +215,13 @@ for helper in "$BROWSER_PANEL_BIN" "$DATABASE_HELPER_BIN"; do
   [[ -x "$helper" ]] || die "missing $helper after building it"
 done
 
+# The persistent CEF host Commander drives its web pages in (Commander itself links no CEF). A
+# development host is its own CEF helper, so it ships alone in its nested bundle.
+(cd "$ROOT" && cargo build --profile "$PROFILE" -p conn-cef-host --bin conn-cef-host) \
+  || die "failed to build conn-cef-host ($PROFILE)"
+CEF_HOST_BIN="$TARGET_DIR/$PROFILE/conn-cef-host"
+[[ -x "$CEF_HOST_BIN" ]] || die "missing $CEF_HOST_BIN after building it"
+
 pick_signing_identity() {
   if [[ -n "${CONN_DEV_SIGNING_IDENTITY:-}" ]]; then
     echo "$CONN_DEV_SIGNING_IDENTITY"
@@ -257,6 +264,30 @@ cp "$BIN" "$APP/Contents/MacOS/conn-app"
 cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
 cp "$DATABASE_HELPER_BIN" "$APP/Contents/MacOS/conn-database-helper"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/icon.icns"
+# The one minimum macOS entry both the app and its nested CEF host declare.
+MIN_MACOS_ENTRY='  <key>LSMinimumSystemVersion</key><string>27.0</string>'
+HOST_APP="$APP/Contents/Helpers/Commander CEF Host.app"
+mkdir -p "$HOST_APP/Contents/MacOS"
+cp "$CEF_HOST_BIN" "$HOST_APP/Contents/MacOS/conn-cef-host"
+cat > "$HOST_APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key><string>Commander CEF Host</string>
+  <key>CFBundleExecutable</key><string>conn-cef-host</string>
+  <key>CFBundleIdentifier</key><string>${BUNDLE_ID}.cef-host</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Commander CEF Host</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+${MIN_MACOS_ENTRY}
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>
+PLIST
+plutil -convert xml1 "$HOST_APP/Contents/Info.plist"
 # The keys and values of the bundle `dev-hot.sh` installs (dx's Info.plist after the codesign
 # wrapper's edits), so macOS, Vault and the Dock see the same app, plus the URL schemes (by
 # default `conn-dev://`, as `bundle-app.sh` declares it for this bundle id), so macOS hands those
@@ -280,7 +311,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>0.1.0</string>
-  <key>LSMinimumSystemVersion</key><string>27.0</string>
+${MIN_MACOS_ENTRY}
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -306,6 +337,10 @@ SIGN_ARGS=(--force --sign "$IDENTITY" --timestamp=none)
 if [[ -n "${CONN_DEV_ENTITLEMENTS:-}" && -f "${CONN_DEV_ENTITLEMENTS}" ]]; then
   SIGN_ARGS+=(--entitlements "$CONN_DEV_ENTITLEMENTS")
 fi
+# The nested CEF host first (its executable, then its bundle): a bundle is sealed over what it
+# holds, so everything inside is signed before what contains it.
+codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.cef-host" "$HOST_APP/Contents/MacOS/conn-cef-host"
+codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.cef-host" "$HOST_APP"
 codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.browser-panel" "$APP/Contents/MacOS/conn-browser-panel"
 codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.database-helper" "$APP/Contents/MacOS/conn-database-helper"
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP/Contents/MacOS/conn-app"

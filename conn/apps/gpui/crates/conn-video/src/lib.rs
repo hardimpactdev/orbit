@@ -11,12 +11,16 @@
 //! - [`fit`]: `object-fit: contain` geometry, and mapping a window point to normalized
 //!   `0.0..=1.0` coordinates inside the fitted frame.
 //!
+//! - [`distributed`]: macOS distributed notifications behind a safe API, for the Mac screen
+//!   view's hand-off with the Annotator.
+//!
 //! GPUI-free, so the math and the slot are tested without a window server.
 
 mod frame;
 mod h264;
 mod surface;
 
+pub mod distributed;
 pub mod fit;
 
 pub use self::frame::{DecodedFrame, DecodedFrameSlot};

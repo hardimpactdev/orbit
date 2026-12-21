@@ -39,7 +39,8 @@ fn both_are_published_operations() {
             "instance-wake",
             "conn-me",
             "instance-resolve",
-            "project-destination-resolve"
+            "project-destination-resolve",
+            "remote-control-token"
         ]
     );
     assert_eq!(

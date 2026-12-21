@@ -226,6 +226,7 @@ impl Record<'_> {
 const NODE_SNAPSHOT: &str = "SELECT json_object(
     'name', n.name, 'host', n.host, 'version', n.version,
     'checked_in', n.seal_key IS NOT NULL OR n.version IS NOT NULL,
+    'offline_since', n.offline_since,
     'created_at', n.created_at, 'platform', n.platform,
     'wireguard_ip', n.wireguard_ip, 'lan_ip', n.lan_ip, 'agent', n.agent,
     'roles', json(COALESCE(
@@ -519,6 +520,8 @@ struct StoredNode {
     /// 1 when the node's agent ever checked in.
     #[serde(default)]
     checked_in: i64,
+    #[serde(default)]
+    offline_since: Option<String>,
     created_at: String,
     platform: String,
     wireguard_ip: Option<String>,
@@ -671,9 +674,12 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             let n: StoredNode = serde_json::from_str(snapshot).ok()?;
             let now = Utc::now();
             let created_at = parse_ts(&n.created_at)?;
-            let liveness = state
-                .presence
-                .liveness(&n.name, (n.agent != 0).then_some(n.checked_in != 0));
+            let offline_since = parse_opt_ts(n.offline_since.as_deref());
+            let liveness = state.presence.liveness_with_offline_since(
+                &n.name,
+                (n.agent != 0).then_some(n.checked_in != 0),
+                offline_since,
+            );
             let roles: Vec<RolePayload> = n
                 .roles
                 .into_iter()
@@ -707,6 +713,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 dns_server_override: None,
                 agent: n.agent != 0,
                 settings: Default::default(),
+                offline_since,
             };
             let newest = state.node_states.newest(&n.name);
             let fresh = newest

@@ -353,6 +353,10 @@ pub fn serve(
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
+            // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
+            laravel::task::spawn(operations::clusters::resume_router_lan_changes(
+                (*state).clone(),
+            ));
             let macos_hub = app
                 .resolve::<orbit_gateway_projects::github::scaleset::MacosScaleSetHub>()
                 .await?;
@@ -1117,6 +1121,7 @@ mod tests {
             "ALTER TABLE projects DROP COLUMN icon".to_owned(),
             "DROP TABLE project_external_domains".to_owned(),
             "DROP TABLE project_app_bundle_ids".to_owned(),
+            "ALTER TABLE nodes DROP COLUMN offline_since".to_owned(),
             "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
             "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
@@ -1175,6 +1180,7 @@ mod tests {
             "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
             "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
             "DROP TABLE project_thread_filings".to_owned(),
+            "DROP TABLE cluster_router_lan_changes".to_owned(),
             "DROP TABLE cluster_lan_refreshes".to_owned(),
             "DROP TABLE annotation_purge_files".to_owned(),
             "DROP TABLE archived_annotation_tasks".to_owned(),
@@ -1698,6 +1704,9 @@ mod tests {
                 "DROP TABLE release_promotion",
                 "DROP TABLE release_manifests",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_000000_release_promotions'",
+                // A Gateway from before live Cluster Router LAN changes.
+                "DROP TABLE cluster_router_lan_changes",
+                "DELETE FROM migrations WHERE migration = '2026_12_21_090000_cluster_router_lan_changes'",
                 // A Gateway from before live Cluster LAN refreshes.
                 "DROP TABLE cluster_lan_refreshes",
                 "DELETE FROM migrations WHERE migration = '2026_12_20_130000_cluster_lan_refreshes'",

@@ -1,5 +1,6 @@
 //! Encoding of the frozen preamble and round trips of control messages.
 
+use conn_web_proto::ScriptOrigins;
 use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, CodecError, ContextMenuEntry,
     ContextMenuReply, ContextMenuRequest, ControllerEpoch, DocumentId, ExecuteJs,
@@ -181,7 +182,21 @@ fn control_messages_round_trip() {
                 source: "window.__bridge(\"__TOKEN__\")".into(),
                 placeholder: "\"__TOKEN__\"".into(),
                 world: ScriptWorld::Main,
-                origins: vec!["https://panel.test".into()],
+                origins: ScriptOrigins::Exact {
+                    origins: vec!["https://panel.test".into()],
+                },
+                all_frames: false,
+            },
+        },
+        ClientToHost::RegisterScriptTemplate {
+            page: PageId(3),
+            epoch: ControllerEpoch(4),
+            template: ScriptTokenTemplate {
+                id: "passkeys".into(),
+                source: "window.__passkeys(\"__TOKEN__\")".into(),
+                placeholder: "\"__TOKEN__\"".into(),
+                world: ScriptWorld::Main,
+                origins: ScriptOrigins::AnyHttps,
                 all_frames: false,
             },
         },
@@ -588,7 +603,7 @@ fn snapshots_from_before_the_lock_decode_unlocked() {
     let json = br#"{"page":1,"revision":1,"document":null,"url":"","origin":null,"title":"","loading":{"state":"idle"},"can_go_back":false,"can_go_forward":false,"controller_epoch":null,"frame":null,"devtools_open":false,"devtools":null,"devtools_parent":null}"#;
     let snapshot: PageSnapshot = decode(json).expect("codec");
     assert!(!snapshot.credential_locked);
-    assert_eq!(HOST_PROTOCOL_VERSION, 6);
+    assert_eq!(HOST_PROTOCOL_VERSION, 7);
 }
 
 #[test]
@@ -683,4 +698,52 @@ fn v6_an_unmounted_panel_encodes_a_null_origin() {
         r#"{"mode":"panel","mounted_origin":null,"bridge_origin":"http://127.0.0.1:40000"}"#
     );
     assert_eq!(decode::<NetworkPolicy>(&bytes).expect("decode"), policy);
+}
+
+#[test]
+fn v7_template_origins_and_ephemeral_profiles_encode_stably() {
+    let exact = ScriptOrigins::Exact {
+        origins: vec!["https://panel.test".into()],
+    };
+    assert_eq!(
+        String::from_utf8(encode(&exact).expect("encode")).expect("utf8"),
+        r#"{"kind":"exact","origins":["https://panel.test"]}"#
+    );
+    let any = encode(&ScriptOrigins::AnyHttps).expect("encode");
+    assert_eq!(
+        String::from_utf8(any.clone()).expect("utf8"),
+        r#"{"kind":"any_https"}"#
+    );
+    assert_eq!(
+        decode::<ScriptOrigins>(&any).expect("decode"),
+        ScriptOrigins::AnyHttps
+    );
+    // A v6 template's bare origin list is not a v7 template.
+    assert!(
+        decode::<ScriptTokenTemplate>(
+            br#"{"id":"a","source":"x","placeholder":"x","world":{"kind":"main"},"origins":["https://a.test"],"all_frames":false}"#
+        )
+        .is_err()
+    );
+
+    let ephemeral = encode(&ProfileSelector::Ephemeral).expect("encode");
+    assert_eq!(
+        String::from_utf8(ephemeral.clone()).expect("utf8"),
+        r#"{"kind":"ephemeral"}"#
+    );
+    assert_eq!(
+        decode::<ProfileSelector>(&ephemeral).expect("decode"),
+        ProfileSelector::Ephemeral
+    );
+    let create = ClientToHost::CreatePage {
+        request: RequestId(1),
+        url: "about:blank".into(),
+        profile: ProfileSelector::Ephemeral,
+        policy: PagePolicy::default(),
+        width: 10,
+        height: 10,
+        scale_milli: 1000,
+    };
+    let decoded: ClientToHost = decode(&encode(&create).expect("encode")).expect("decode");
+    assert_eq!(decoded, create);
 }

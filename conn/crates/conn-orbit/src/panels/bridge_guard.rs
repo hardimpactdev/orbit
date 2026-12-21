@@ -137,6 +137,12 @@ pub const HUB_CREDENTIAL_ENDPOINTS: &[HubCredentialEndpoint] = &[
         method: "GET",
         path: &["routes", ANY, "cache", "token"],
     },
+    // `crates/gateway/src/api/remote_control.rs`: a macOS VM's Remote Control connect token.
+    HubCredentialEndpoint {
+        operation: "remote-control-token",
+        method: "POST",
+        path: &["instances", ANY, "remote-control", "token"],
+    },
 ];
 
 /// Decides whether a resolved host name may be reached: `Err` carries the message the request

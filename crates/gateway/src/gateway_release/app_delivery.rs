@@ -876,7 +876,7 @@ fn is_eligible_macos_node(gateway: &AppState, node: &db::Node) -> bool {
     if node.platform != "macos" || !node.agent || node.seal_key.is_none() {
         return false;
     }
-    let Some(hb) = gateway.presence.online_heartbeat(&node.name) else {
+    let Some(hb) = gateway.presence.online_agent(&node.name) else {
         return false;
     };
     // Require a deployed post-baseline Technician build (baseline 13e0444d predates macos.app_install).

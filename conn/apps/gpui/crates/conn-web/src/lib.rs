@@ -3,14 +3,15 @@
 //! Reference implementation: `.refs/threadbear/desktop/web/` (`cef-rs` + `dlopen` loader +
 //! CEF offscreen rendering).
 //!
-//! The embedded runtime is the `cef` feature (on by default until Commander moves to the CEF
-//! host): [`WebRuntime`], [`BrowserView`], [`PageControl`], the CEF download and unpacking, and the
+//! The embedded runtime is the `cef` feature, which only the persistent CEF host
+//! (`conn-cef-host`) and its helper enable: [`WebRuntime`], [`BrowserView`], [`PageControl`], the CEF download and unpacking, and the
 //! AppKit shims. CEF is downloaded on first use at runtime (see [`WebRuntime::ensure_installed`]),
 //! never during the build. On non-macOS targets the runtime's public API remains available and
 //! returns [`WebRuntimeState::NotInstalled`] / [`WebError::Unsupported`].
 //!
 //! Without `cef` the crate links no Chromium: it keeps the persistent CEF host's IPC ([`ipc`]),
-//! its client proxy ([`proxy`]) and launcher (`host_client::HostSession`), the shared wire and
+//! its client proxy ([`proxy`]) and launcher (`host_client::HostSession`), Commander's runtime and
+//! views over the host (`host_runtime::HostRuntime`, `host_runtime::HostView`), the shared wire and
 //! policy helpers, the pinned archive digest ([`PINNED_CEF_ARCHIVE_SHA256`]), and the official
 //! build's path, identity and signature checks (`verify_official_cef_host`, `AppChannel`).
 
@@ -26,6 +27,8 @@ mod frame;
 #[cfg(target_os = "macos")]
 pub mod host_client;
 pub mod host_page;
+#[cfg(target_os = "macos")]
+pub mod host_runtime;
 #[cfg(target_os = "macos")]
 pub mod ipc;
 mod load_error;
@@ -54,8 +57,8 @@ mod wheel;
 mod wire;
 
 pub use cdp::{
-    CdpEventListener, CdpHandle, CdpReply, DialogChangeListener, FileChooserInfo, JsDialogInfo,
-    RawCdpEventListener, RawCdpReply,
+    CdpEventListener, CdpEventSink, CdpHandle, CdpReply, CdpTransport, DialogChangeListener,
+    FileChooserInfo, JsDialogInfo, RawCdpEventListener, RawCdpReply,
 };
 pub use frame::{DEFAULT_FRAME_RATE, MAX_FRAME_RATE, frame_rate_for_refresh_interval};
 pub use load_error::{
@@ -706,6 +709,20 @@ impl WebRuntime {
             Err(WebError::Unsupported(
                 "CEF is not supported on this platform",
             ))
+        }
+    }
+
+    /// Forgets an [`BrowserProfile::Ephemeral`] profile once its views are closed: Chromium
+    /// frees its memory-only cookies, storage and cache with the last view, and a later profile
+    /// of the same id starts empty. Other profiles are left alone. Call on the main thread.
+    pub fn close_profile(&self, profile: &BrowserProfile) {
+        #[cfg(target_os = "macos")]
+        {
+            mac::profile::close(profile);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = profile;
         }
     }
 

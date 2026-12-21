@@ -15,6 +15,7 @@ mod browser_context_menu;
 pub mod browser_inline_logins;
 pub mod browser_passkeys;
 pub mod declarative_browser;
+pub mod devtools_window;
 mod input;
 pub mod isolated_surface;
 pub mod load_error_view;

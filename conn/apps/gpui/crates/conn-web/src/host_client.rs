@@ -38,6 +38,7 @@ use std::io::{BufRead as _, BufReader, Read};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -205,6 +206,9 @@ pub struct HostOptions {
     pub stall_timeout: Duration,
     /// How long [`HostSession::shutdown`] waits before `SIGKILL`.
     pub shutdown_grace: Duration,
+    /// Set from another thread to abandon a start under way: the launch kills and reaps the
+    /// child it spawned and fails, so a quit during a start leaves no host behind.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl HostOptions {
@@ -219,9 +223,19 @@ impl HostOptions {
             extra_args: Vec::new(),
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            cancel: None,
         }
     }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
 }
+
+/// How often a start under way looks at [`HostOptions::cancel`].
+const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 /// A launch that failed. The child, if one was spawned, is already killed and reaped.
 #[derive(Debug, Error)]
@@ -239,6 +253,13 @@ impl LaunchError {
             pid: None,
             stderr: String::new(),
         }
+    }
+
+    /// A launch cancelled before anything was spawned, for tests of its callers.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cancelled_for_test() -> Self {
+        Self::before_spawn(WebError::Runtime("the CEF host start was cancelled".into()))
     }
 
     /// Why.
@@ -263,6 +284,13 @@ impl LaunchError {
     #[must_use]
     pub fn into_error(self) -> WebError {
         self.error
+    }
+}
+
+impl From<WebError> for LaunchError {
+    /// A launch that failed before anything was spawned.
+    fn from(error: WebError) -> Self {
+        Self::before_spawn(error)
     }
 }
 
@@ -449,6 +477,11 @@ impl HostSession {
         options: &HostOptions,
         progress: &mut dyn FnMut(WebRuntimeState),
     ) -> Result<Self, LaunchError> {
+        if options.cancelled() {
+            return Err(LaunchError::before_spawn(WebError::Runtime(
+                "the CEF host start was cancelled".into(),
+            )));
+        }
         prepare_socket_dir(&options.socket_dir).map_err(LaunchError::before_spawn)?;
         let socket = options.socket_dir.join(ipc::SOCKET_FILE);
         let mut cmd = Command::new(&command.exe);
@@ -494,8 +527,14 @@ impl HostSession {
         let mut deadline = Instant::now() + options.stall_timeout;
         let mut high: Option<u8> = None;
         loop {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            let line = match lines.recv_timeout(wait) {
+            if options.cancelled() {
+                return Err(fail(
+                    &mut child,
+                    WebError::Runtime("the CEF host start was cancelled".into()),
+                ));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = match lines.recv_timeout(left.min(CANCEL_POLL)) {
                 Ok(Out::Line(line)) => line,
                 Ok(Out::Malformed) => {
                     return Err(fail(
@@ -514,6 +553,7 @@ impl HostSession {
                         stderr: lock(&stderr).text(),
                     });
                 }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(fail(
                         &mut child,
@@ -554,6 +594,12 @@ impl HostSession {
             }
         }
         progress(WebRuntimeState::Starting);
+        if options.cancelled() {
+            return Err(fail(
+                &mut child,
+                WebError::Runtime("the CEF host start was cancelled".into()),
+            ));
+        }
         let proxy =
             match HostProxy::connect(&options.socket_dir, &command.requirement, &command.hello) {
                 Ok(proxy) => proxy,

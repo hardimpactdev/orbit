@@ -29,9 +29,22 @@ const RETIRE_FAILS_ONCE: u8 = 3;
 /// The target's handover answers `serving`: its service already owned port 53.
 const ALREADY_SERVING: u8 = 4;
 
-/// The Hub holds no verified `orbit-dns` build. A mode of its own, not a shared flag, so a test without the pin never
-/// races another test that runs at the same time.
-const NO_PIN: u8 = 5;
+/// The test Gateways whose Hub holds no verified `orbit-dns` build, by the address of their bus. Every other test
+/// Gateway holds one: a test running in parallel never sees another's missing pin.
+static UNPINNED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn gateway_id(state: &crate::AppState) -> usize {
+    std::sync::Arc::as_ptr(&state.bus) as usize
+}
+
+fn set_pinned(state: &crate::AppState, pinned: bool) {
+    let id = gateway_id(state);
+    let mut unpinned = UNPINNED.lock().unwrap();
+    unpinned.retain(|other| *other != id);
+    if !pinned {
+        unpinned.push(id);
+    }
+}
 
 fn key(node: &str) -> &'static str {
     match node {
@@ -105,10 +118,11 @@ fn app<const MODE: u8>() -> Application {
         state.bus = std::sync::Arc::new(
             crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent(MODE)),
         );
-        state.hooks.dns_pin = Some(|_, node| {
+        state.hooks.dns_pin = Some(|state, node| {
             let node = node.to_owned();
+            let pinned = !UNPINNED.lock().unwrap().contains(&gateway_id(state));
             Box::pin(async move {
-                (MODE != NO_PIN).then(|| {
+                pinned.then(|| {
                     json!({"commit": "c".repeat(40), "sha256": "a".repeat(64),
                         "url": format!("https://gateway.test/dns/{node}")})
                 })
@@ -353,20 +367,16 @@ async fn a_pinned_source_listener_refuses_the_move_before_anything_changes(app: 
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
 }
 
-#[laravel::test(app = app::<NO_PIN>)]
-async fn admission_refuses_without_a_pin(app: Application) {
+#[laravel::test(app = app::<OK>)]
+async fn admission_refuses_without_a_pin_a_capable_technician_or_an_online_peer(app: Application) {
     let s = state(&app).await;
     fleet(&s).await;
+
+    set_pinned(&s, false);
     let (status, reply) = relocate(&s).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "dns.pin_missing");
-    assert_eq!(relocations().await, 0);
-}
-
-#[laravel::test(app = app::<OK>)]
-async fn admission_refuses_without_a_capable_technician_or_an_online_peer(app: Application) {
-    let s = state(&app).await;
-    fleet(&s).await;
+    set_pinned(&s, true);
 
     s.node_states.record_known_roles(
         "dst",

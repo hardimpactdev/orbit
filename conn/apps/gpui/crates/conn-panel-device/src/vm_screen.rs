@@ -25,6 +25,11 @@
 //! viewport (blur, hide, VM switch, capture exit, disconnect) sends `release_all`; a release
 //! that cannot be sent drops the socket, so the server releases everything.
 //!
+//! The Annotator's capture hotkey is system-wide, so macOS gives it to the host's Annotator
+//! first. While the viewport has focus in the key window on a session that takes input, the
+//! view says so with a distributed notification, and taps the chord the Annotator hands back on
+//! the VM ([`super::vm_hotkey`]).
+//!
 //! The open VM follows the app's candidates: when its environment leaves the list, or comes
 //! back over another connection or environment id, the session stops and the screen closes.
 
@@ -42,6 +47,7 @@ use conn_ui::chrome::{
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 use conn_video::SurfaceFrame;
+use conn_video::distributed::{self, UserInfo};
 use conn_video::fit::{FrameRect, fitted_frame_rect, map_window_point_to_screen};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
@@ -59,6 +65,7 @@ use super::ui::{
     PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX, XS_BUTTON_HEIGHT_PX, compact_outline_button,
     outline_sm_button, outline_xs_button,
 };
+use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_stream::{
     HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenCandidate, VmConfig, VmDisplayMode, VmEntry,
     VmEvent, VmHello, VmProbeOutcome, VmStatus, VmStreamHandle, candidate_keys, chord_messages,
@@ -88,7 +95,7 @@ pub(super) struct VmState {
     /// session stops, so its end never wakes a GPUI task from a tokio thread.
     stream_tasks: Vec<Task<()>>,
     stream_gen: u64,
-    status: VmStatus,
+    pub(super) status: VmStatus,
     /// The newest decoded frame: the decoder's own pixel buffer, painted as it is.
     frame: Option<SurfaceFrame>,
     /// The epoch of the `config` that `frame` was sent under. Input waits until it is the
@@ -117,7 +124,22 @@ pub(super) struct VmState {
     /// sent only once composed.
     marked: String,
     intercept: Option<Subscription>,
+    /// The viewport holds keyboard focus and its window is the key window, as the last focus,
+    /// blur or window activation change left it.
+    pub(super) in_key_window: bool,
+    /// The focus last announced to the Annotator.
+    announcer: FocusAnnouncer,
+    /// The Annotator's forwarded hotkeys; `None` off macOS.
+    forward: Option<distributed::Observer>,
+    _forward_task: Option<Task<()>>,
     _blur: Option<Subscription>,
+    _focus: Option<Subscription>,
+    _activation: Option<Subscription>,
+    /// What a test session would have sent, and the focus announcements it would have posted.
+    #[cfg(test)]
+    pub(super) sent: std::cell::RefCell<Vec<ScreenClientMessage>>,
+    #[cfg(test)]
+    pub(super) announced: Vec<bool>,
 }
 
 impl std::fmt::Debug for VmState {
@@ -134,9 +156,34 @@ impl std::fmt::Debug for VmState {
 impl VmState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<'_, DevicePanel>) -> Self {
         let focus = cx.focus_handle();
-        let blur = cx.on_blur(&focus, window, |panel, _window, cx| {
+        let blur = cx.on_blur(&focus, window, |panel, window, cx| {
             panel.vm_release_input(cx);
             panel.vm_set_capture(false, cx);
+            panel.vm_track_focus(window);
+        });
+        let focus_in = cx.on_focus(&focus, window, |panel, window, _cx| {
+            panel.vm_track_focus(window);
+        });
+        let activation = cx.observe_window_activation(window, |panel, window, _cx| {
+            panel.vm_track_focus(window);
+        });
+        // The center calls back on the main thread; the chord reaches the panel through a
+        // channel, as the callback cannot hold a GPUI context.
+        let (forward_tx, mut forward_rx) = futures::channel::mpsc::unbounded::<UserInfo>();
+        let forward = distributed::observe(FORWARD_NOTIFICATION, move |info| {
+            let _ = forward_tx.unbounded_send(info);
+        });
+        let forward_task = forward.is_some().then(|| {
+            cx.spawn(async move |this, cx| {
+                while let Some(info) = futures::StreamExt::next(&mut forward_rx).await {
+                    if this
+                        .update(cx, |panel, _cx| panel.vm_forward_hotkey(&info))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
         });
         Self {
             candidates: Vec::new(),
@@ -169,16 +216,40 @@ impl VmState {
             copy_pending: None,
             marked: String::new(),
             intercept: None,
+            in_key_window: false,
+            announcer: FocusAnnouncer::default(),
+            forward,
+            _forward_task: forward_task,
             _blur: Some(blur),
+            _focus: Some(focus_in),
+            _activation: Some(activation),
+            #[cfg(test)]
+            sent: std::cell::RefCell::default(),
+            #[cfg(test)]
+            announced: Vec::new(),
         }
     }
 
-    /// Stops the socket (sending `release_all` first). Panel teardown calls this.
+    /// Stops the socket (sending `release_all` first) and tells the Annotator the viewer lost
+    /// focus. Panel teardown calls this.
     pub(super) fn shutdown(&mut self) {
         self.intercept = None;
+        self.forward = None;
+        self.in_key_window = false;
+        self.announce(false);
         self.stream_tasks.clear();
         if let Some(mut stream) = self.stream.take() {
             stream.stop();
+        }
+    }
+
+    /// Posts `focused` to the Annotator when it differs from what was last posted.
+    fn announce(&mut self, focused: bool) {
+        if let Some(focused) = self.announcer.update(focused) {
+            #[cfg(test)]
+            self.announced.push(focused);
+            #[cfg(not(test))]
+            super::vm_hotkey::post_focus(focused);
         }
     }
 }
@@ -285,6 +356,7 @@ impl DevicePanel {
             self.vm_set_capture(false, cx);
         }
         self.vm_sync_stream(cx);
+        self.vm_announce_focus();
     }
 
     /// Opens `candidate`'s screen in the panel.
@@ -304,6 +376,7 @@ impl DevicePanel {
         self.vm.note = None;
         self.vm_sync_stream(cx);
         window.focus(&self.vm.focus, cx);
+        self.vm_track_focus(window);
         cx.notify();
     }
 
@@ -313,6 +386,7 @@ impl DevicePanel {
         self.vm_stop_stream(cx);
         self.vm.selected = None;
         self.vm.note = None;
+        self.vm_announce_focus();
         cx.notify();
     }
 
@@ -333,6 +407,7 @@ impl DevicePanel {
         self.vm.config = None;
         self.vm.hello = None;
         self.vm.status = VmStatus::Connecting(None);
+        self.vm_announce_focus();
     }
 
     /// Runs the stream exactly while the panel shows a selected VM.
@@ -374,6 +449,7 @@ impl DevicePanel {
                         // frame that drew it is done with it.
                         panel.vm.frame = Some(frame.frame);
                         panel.vm.frame_epoch = Some(frame.epoch);
+                        panel.vm_announce_focus();
                         cx.notify();
                         true
                     })
@@ -469,9 +545,52 @@ impl DevicePanel {
                 self.vm.note = Some(format!("{message} ({code})"));
             }
         }
+        self.vm_announce_focus();
+    }
+
+    /// Whether the session is connected (input may still wait for an epoch).
+    fn vm_connected(&self) -> bool {
+        matches!(
+            self.vm.status,
+            VmStatus::Connected | VmStatus::TccRequired(_)
+        )
+    }
+
+    /// What decides whether the viewer counts as focused for the Annotator.
+    pub(super) fn vm_focus_gate(&self) -> FocusGate {
+        FocusGate {
+            in_key_window: self.vm.in_key_window,
+            showing: self.visible && self.vm.selected.is_some(),
+            connected: self.vm_connected(),
+            epoch: self.vm_epoch(),
+        }
+    }
+
+    /// Posts the viewer's focus to the Annotator when it changed.
+    pub(super) fn vm_announce_focus(&mut self) {
+        let focused = self.vm_focus_gate().focused();
+        self.vm.announce(focused);
+    }
+
+    /// Reads whether the viewport has focus in the key window, after a focus, blur or window
+    /// activation change, and announces the result.
+    pub(super) fn vm_track_focus(&mut self, window: &Window) {
+        self.vm.in_key_window = self.vm.focus.is_focused(window) && window.is_window_active();
+        self.vm_announce_focus();
+    }
+
+    /// Taps a chord the Annotator handed back on the VM: one key press, down then up, while
+    /// the viewer is focused on a connected session; ignored otherwise. Capture shortcuts and
+    /// the safe-key list do not apply: the user pressed the Annotator's own hotkey.
+    pub(super) fn vm_forward_hotkey(&self, info: &UserInfo) {
+        if let Some(chord) = self.vm_focus_gate().forward(info) {
+            self.vm_tap(chord.key, chord.mods);
+        }
     }
 
     fn vm_send(&self, message: ScreenClientMessage) -> bool {
+        #[cfg(test)]
+        self.vm.sent.borrow_mut().push(message.clone());
         self.vm.stream.as_ref().is_some_and(|s| s.send(message))
     }
 

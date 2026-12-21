@@ -7,8 +7,8 @@ every changed path to the surfaces it can affect, across both products:
   workspace's own directory (its toolchain and `.cargo/config.toml` apply). Path dependencies
   cross workspaces (core uses server crates, Desktop uses core crates, decode-check uses
   `conn-ws`), so dependents are followed over the union of the graphs, keyed by package folder.
-- Explicit edges that no Cargo graph shows: schema inputs, the NATS wire Orbit and Conn share,
-  the SDK host, panels, fixtures and the CI definitions themselves.
+- Explicit edges that no Cargo graph shows: schema inputs, the SDK host, panels, shared fixtures
+  and the CI definitions themselves.
 - Unknown paths are conservative: an unknown path inside a Conn workspace selects that whole
   workspace (a deleted or renamed crate lands here), an unknown path elsewhere in `conn/` or a
   new top-level entry selects every check, and so does a change to the selector, the CI
@@ -97,13 +97,11 @@ TRUSTED_PREFIXES = (
 # neither docs site includes it. Exact path only; every other monorepo/ file stays trusted.
 TRUSTED_PROSE = ("monorepo/README.md",)
 
-# Orbit sources that define the NATS wire Conn speaks (subjects, messages, the realtime config).
-# Conn reaches them over the network, not a path dependency: conn-orbit decodes Orbit's record
-# envelopes itself through its own async-nats client (conn-server's TARGET_NOTICES client went
-# with managed mode in 2D-3; the orbit-php orbit-nats pin is retired). So every direct
-# async-nats user is a wire user.
-NATS_WIRE = ("crates/proto/", "crates/gateway-websockets/")
-NATS_CRATE = "async-nats"
+# Orbit's crates under `crates/` (including `crates/proto/` and `crates/gateway-websockets/`) have
+# no Cargo or file-read dependency from `conn/` (`contracts/check_boundaries.py` enforces that the
+# two products meet only in `contracts/` and `docs/openapi.json`). Conn's NATS realtime contract is
+# pinned by `contracts/realtime-auth.json` (picked up via `included_by`), so edits to `crates/proto/`
+# or `crates/gateway-websockets/` do not fan out to Conn core, GPUI, or iOS.
 # Schema inputs: Orbit's API document, the shared fixtures both products decode, and the checker
 # that proves them from served bytes to generated client (contracts/check-gateway-api.sh).
 SCHEMAS = ("docs/openapi.json",)
@@ -571,7 +569,6 @@ class Graphs:
         self.packages: dict[str, set[str]] = defaultdict(set)  # workspace -> path package folders
         self.normal: dict[str, set[str]] = defaultdict(set)  # folder -> dependent folders
         self.dev: dict[str, set[str]] = defaultdict(set)
-        self.nats_users: set[str] = set()
         for key, data in documents.items():
             packages = {p["id"]: p for p in data["packages"]}
 
@@ -591,8 +588,6 @@ class Graphs:
                 for dep in node["deps"]:
                     target = packages[dep["pkg"]]
                     kinds = {kind["kind"] for kind in dep["dep_kinds"]}
-                    if target["name"] == NATS_CRATE and target.get("source") and kinds & {None, "build"}:
-                        self.nats_users.add(dependent)
                     if target.get("source") is not None:
                         continue
                     if kinds & {None, "build"}:
@@ -895,8 +890,6 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
                     if PurePosixPath(path).relative_to(package).parts[0] not in NON_LIBRARY_TARGETS:
                         seeds.add(package)
                     surfaced.append(path)
-            if path.startswith(NATS_WIRE):
-                seeds |= graph().nats_users
             if not any(match(path, pattern) for pattern in ORBIT_KNOWN):
                 result.full.append(f"unknown top-level path: {path}")
                 result.unknown.append(path)
