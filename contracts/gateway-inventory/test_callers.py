@@ -182,6 +182,18 @@ class RealTree(unittest.TestCase):
             self.assertTrue({"id", "method", "path", "client", "source", "problems"} <= set(r))
             self.assertRegex(r["source"], r"^(conn|apps|crates)/.+:\d+$")
 
+    def assert_every_allowlist_arm_in_source_is_a_call_record(self, arms):
+        """The arms parsed from conn-orbit's allowlist source, independently of callers.json, are exactly the sites
+        the `allowlist` call records claim: a row reclassified as a non-call (`transport`, `not-a-call`, ...) drops
+        its arm out of the calls and fails here instead of shrinking the count unseen."""
+        scanned = [s for s in callers.scan(ROOT, callers.load(ROOT)) if s["kind"] == "allowlist" and not s["test"]]
+        self.assertGreater(len(scanned), 0)
+        self.assertEqual([s["shape"] for s in scanned if s["method"] == "?"], [])
+        self.assertEqual([(o["client"], o["source"], o["status"]) for o in self.other if o["kind"] == "allowlist"], [])
+        self.assertEqual(sum(c["sites"] for c in arms), len(scanned))
+        in_source = {(f"{s['file']}:{s['line']}", s["method"]) for s in scanned}
+        self.assertEqual(sorted({(c["source"], c["method"]) for c in arms} - in_source), [])
+
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         """This tree's counts, held to how they partition its call records rather than to live totals, so a new
         caller or Gateway operation changes no number here. `Counts` pins the bucketing on synthetic records."""
@@ -193,6 +205,7 @@ class RealTree(unittest.TestCase):
         # The allowlist arms are permissions, kept apart from the use records; no use is test-only.
         self.assertGreater(len(arms), 0)
         self.assertEqual(counts["allowlist_arms"], len(arms))
+        self.assert_every_allowlist_arm_in_source_is_a_call_record(arms)
         self.assertEqual(counts["use_records"], len(uses))
         self.assertEqual(counts["use_records_test_only"], 0)
         self.assertGreater(counts["use_records_in_shipped_code"], 0)
