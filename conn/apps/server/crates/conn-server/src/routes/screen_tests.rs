@@ -197,7 +197,6 @@ fn config(epoch: u64) -> ScreenServerMessage {
         encoded_height: 900,
         scale: 2.0,
         mode: None,
-        hardware_encoder: None,
     }
 }
 

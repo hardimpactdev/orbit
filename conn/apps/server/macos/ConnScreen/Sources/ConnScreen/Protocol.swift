@@ -89,7 +89,6 @@ struct StreamConfig: Equatable {
     var encodedHeight: UInt32
     var scale: Float
     var mode: DisplayMode
-    var hardwareEncoder: Bool? = nil
 }
 
 /// A JSON message the helper sends (`ScreenServerMessage` in Rust).
@@ -123,7 +122,6 @@ enum HelperMessage: Encodable {
         case encodedHeight = "encoded_height"
         case scale
         case mode
-        case hardwareEncoder = "hardware_encoder"
         case text
         case code
         case message
@@ -155,7 +153,6 @@ enum HelperMessage: Encodable {
             try c.encode(config.encodedHeight, forKey: .encodedHeight)
             try c.encode(config.scale, forKey: .scale)
             try c.encode(config.mode, forKey: .mode)
-            try c.encodeIfPresent(config.hardwareEncoder, forKey: .hardwareEncoder)
         case let .clipboard(text):
             try c.encode("clipboard", forKey: .type)
             try c.encode(text, forKey: .text)

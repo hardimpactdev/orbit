@@ -46,15 +46,23 @@ final class H264Encoder: @unchecked Sendable {
     let width: Int
     let height: Int
     let fps: Int
+    private let preferHardware: Bool
     private(set) var usingHardwareAcceleration = false
     private let output: (Output) -> Void
     private var session: VTCompressionSession?
     private var retainedSelf: Unmanaged<H264Encoder>?
 
-    init(width: Int, height: Int, fps: Int, output: @escaping (Output) -> Void) {
+    init(
+        width: Int,
+        height: Int,
+        fps: Int,
+        preferHardware: Bool = true,
+        output: @escaping (Output) -> Void
+    ) {
         self.width = width
         self.height = height
         self.fps = fps
+        self.preferHardware = preferHardware
         self.output = output
     }
 
@@ -62,7 +70,7 @@ final class H264Encoder: @unchecked Sendable {
     func open() -> OSStatus {
         let refcon = Unmanaged.passRetained(self)
         let spec: [String: Any] = [
-            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: preferHardware,
         ]
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
@@ -88,11 +96,13 @@ final class H264Encoder: @unchecked Sendable {
         set(created, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         set(created, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
         // `0` lets Apple's AVE H.264 encoder pick its default GOP (~30 frames). Use `Int32.max`
-        // with no duration cap so keyframes occur only on stream start, reconfigure, and recovery.
+        // with a 30 s duration backstop so normal keyframes come from start/reconfigure/recovery
+        // while any lost request still recovers within 30 s.
         set(created, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max))
-        set(created, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 0))
+        set(created, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 30.0))
         set(created, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: Self.targetBitRate))
         set(created, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
+        set(created, kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0))
         // The stream's colour, as capture produces it: BT.601 coefficients over sRGB (BT.709)
         // primaries and transfer. Full range follows the `420f` input.
         set(created, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)
@@ -129,7 +139,7 @@ final class H264Encoder: @unchecked Sendable {
             : nil
         let started = DispatchTime.now().uptimeNanoseconds
         let frameRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: started | 1))
-        return VTCompressionSessionEncodeFrame(
+        let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
@@ -138,6 +148,18 @@ final class H264Encoder: @unchecked Sendable {
             sourceFrameRefcon: frameRefcon,
             infoFlagsOut: nil
         )
+        // With RealTime=false, the software H.264 encoder can buffer a frame until a later one
+        // arrives, stalling a single-in-flight pipeline on the first frame. Flush up to `pts`.
+        if status == noErr && !usingHardwareAcceleration {
+            _ = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: pts)
+        }
+        return status
+    }
+
+    /// Blocks until every frame queued so far has been delivered through `output`.
+    func completeFrames() {
+        guard let session else { return }
+        _ = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
     }
 
     /// Flushes pending frames, ends the session and drops its reference to the encoder.

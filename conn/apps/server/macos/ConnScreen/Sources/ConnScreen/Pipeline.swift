@@ -18,8 +18,6 @@ struct FrameGuard<Frame> {
     private(set) var inFlight = false
     private var pending: Frame?
 
-    var hasPending: Bool { pending != nil }
-
     enum Action {
         case encodeNow(Frame)
         case queued(droppedPrevious: Bool)
@@ -92,24 +90,26 @@ struct StreamMetrics {
         guardDropped += 1
     }
 
-    mutating func flushSummary(nowNanos: UInt64, hardwareEncoder: Bool) -> String {
+    mutating func flushSummary(nowNanos: UInt64, hardwareEncoder: Bool) -> String? {
+        defer {
+            framesOut = 0
+            encodeMs.removeAll(keepingCapacity: true)
+            guardDropped = 0
+            keyframesSent = 0
+            outputBytes = 0
+            windowStartNanos = nowNanos
+        }
+        guard framesOut > 0 else { return nil }
         let elapsedSeconds = max(Double(nowNanos &- windowStartNanos) / 1_000_000_000.0, 1e-6)
         let fps = Double(framesOut) / elapsedSeconds
         let mbps = Double(outputBytes) * 8.0 / (elapsedSeconds * 1_000_000.0)
         let sorted = encodeMs.sorted()
         let p50 = Self.percentile(sorted, 0.50)
         let p95 = Self.percentile(sorted, 0.95)
-        let line = String(
+        return String(
             format: "stats: fps=%.1f encode_p50_ms=%.1f encode_p95_ms=%.1f dropped=%d keyframes=%d mbps=%.2f hw=%@",
             fps, p50, p95, guardDropped, keyframesSent, mbps, hardwareEncoder ? "true" : "false"
         )
-        framesOut = 0
-        encodeMs.removeAll(keepingCapacity: true)
-        guardDropped = 0
-        keyframesSent = 0
-        outputBytes = 0
-        windowStartNanos = nowNanos
-        return line
     }
 
     static func percentile(_ sorted: [Double], _ q: Double) -> Double {
@@ -187,6 +187,8 @@ final class VideoPipeline: @unchecked Sendable {
     private var statsTimer: DispatchSourceTimer?
     private var lastPTS = CMTime.invalid
     private var forceKeyFrame = false
+    /// Whether the single frame currently in flight requested a forced keyframe.
+    private var inFlightForcedKeyFrame = false
     private var awaitingKeyFrame = true
     private var lastForcedKeyFrame: UInt64?
     private var keyFrameDeferred = false
@@ -265,6 +267,7 @@ final class VideoPipeline: @unchecked Sendable {
         stopStatsTimer()
         stopCapture()
         frameGuard.reset()
+        inFlightForcedKeyFrame = false
         encoder?.invalidate()
         encoder = nil
         latest = nil
@@ -298,6 +301,7 @@ final class VideoPipeline: @unchecked Sendable {
         // even when both have the same encoded size.
         latest = nil
         frameGuard.reset()
+        inFlightForcedKeyFrame = false
         // Input aimed at the old layout must not land on the new one: release what is held
         // and refuse more until the new `config` is out.
         acceptsInput = false
@@ -377,8 +381,7 @@ final class VideoPipeline: @unchecked Sendable {
             encodedWidth: UInt32(clamping: encodedWidth),
             encodedHeight: UInt32(clamping: encodedHeight),
             scale: display.scale,
-            mode: displayApplied.mode,
-            hardwareEncoder: encoder?.usingHardwareAcceleration
+            mode: displayApplied.mode
         )
     }
 
@@ -401,6 +404,7 @@ final class VideoPipeline: @unchecked Sendable {
         let epochNow = epoch
 
         frameGuard.reset()
+        inFlightForcedKeyFrame = false
         encoder?.invalidate()
         encoder = nil
         var encoderFailed = false
@@ -423,7 +427,7 @@ final class VideoPipeline: @unchecked Sendable {
         forceKeyFrame = true
         awaitingKeyFrame = true
         if let config = currentConfig {
-            let hw = config.hardwareEncoder.map { " hw=\($0)" } ?? ""
+            let hw = encoder.map { " hw=\($0.usingHardwareAcceleration)" } ?? ""
             connLog("epoch \(epochNow): \(displayApplied.mode.rawValue) display \(display.id) "
                 + "\(display.logicalWidth)x\(display.logicalHeight) pt, encoded \(encodedWidth)x\(encodedHeight) at \(request.fps) fps\(hw)")
             sink?.pipelineSend(.config(config))
@@ -586,6 +590,7 @@ final class VideoPipeline: @unchecked Sendable {
     /// always increase, so a re-encoded frame gets a fresh one.
     private func encodeNow(_ pixelBuffer: CVPixelBuffer) {
         guard let encoder else {
+            inFlightForcedKeyFrame = false
             frameGuard.cancelInFlight()
             return
         }
@@ -595,10 +600,12 @@ final class VideoPipeline: @unchecked Sendable {
         }
         lastPTS = pts
         let force = forceKeyFrame
+        inFlightForcedKeyFrame = force
         let status = encoder.encode(pixelBuffer, pts: pts, forceKeyFrame: force)
         if status == noErr {
             if force { forceKeyFrame = false }
         } else {
+            inFlightForcedKeyFrame = false
             frameGuard.cancelInFlight()
             noteEncodeFailure(status)
         }
@@ -606,6 +613,8 @@ final class VideoPipeline: @unchecked Sendable {
 
     private func encoded(_ output: H264Encoder.Output, epoch frameEpoch: UInt64) {
         guard active, frameEpoch == epoch else { return }
+        let wasForcedKeyFrame = inFlightForcedKeyFrame
+        inFlightForcedKeyFrame = false
         defer {
             if active, frameEpoch == epoch, !displayBusy, let next = frameGuard.finish() {
                 encodeNow(next)
@@ -616,7 +625,7 @@ final class VideoPipeline: @unchecked Sendable {
             noteEncodeFailure(status)
             forceKeyFrame = true
         case .dropped:
-            if awaitingKeyFrame { forceKeyFrame = true }
+            if awaitingKeyFrame || wasForcedKeyFrame { forceKeyFrame = true }
         case let .frame(frame):
             let payloadBytes = max(0, frame.frame.count - ScreenProtocol.lengthPrefixBytes - 1)
             if frame.isKeyFrame {
@@ -634,6 +643,7 @@ final class VideoPipeline: @unchecked Sendable {
                 metrics.recordFrame(payloadBytes: payloadBytes, encodeNanos: frame.encodeNanos, isKeyFrame: true)
                 sink?.pipelineSend(.keyFrame, frame: frame.frame)
             } else {
+                if wasForcedKeyFrame { forceKeyFrame = true }
                 guard !awaitingKeyFrame else {
                     forceKeyFrame = true
                     return
@@ -653,7 +663,12 @@ final class VideoPipeline: @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             guard let self, self.active, let encoder = self.encoder else { return }
             let now = DispatchTime.now().uptimeNanoseconds
-            connLog(self.metrics.flushSummary(nowNanos: now, hardwareEncoder: encoder.usingHardwareAcceleration))
+            if let summary = self.metrics.flushSummary(
+                nowNanos: now,
+                hardwareEncoder: encoder.usingHardwareAcceleration
+            ) {
+                connLog(summary)
+            }
         }
         timer.resume()
         statsTimer = timer

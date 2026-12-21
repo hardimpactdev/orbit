@@ -8,7 +8,6 @@ final class FrameGuardTests: XCTestCase {
         var guardState = FrameGuard<Int>()
         XCTAssertFalse(guardState.inFlight)
 
-        // First frame encodes immediately.
         switch guardState.submit(1) {
         case let .encodeNow(frame):
             XCTAssertEqual(frame, 1)
@@ -17,7 +16,6 @@ final class FrameGuardTests: XCTestCase {
         }
         XCTAssertTrue(guardState.inFlight)
 
-        // Second frame queues while first is in flight, no drop yet.
         switch guardState.submit(2) {
         case let .queued(droppedPrevious):
             XCTAssertFalse(droppedPrevious)
@@ -25,7 +23,6 @@ final class FrameGuardTests: XCTestCase {
             XCTFail("second frame must wait for first")
         }
 
-        // Third frame replaces second and records a drop.
         switch guardState.submit(3) {
         case let .queued(droppedPrevious):
             XCTAssertTrue(droppedPrevious)
@@ -36,7 +33,6 @@ final class FrameGuardTests: XCTestCase {
         // Finishing first pops the newest pending frame (3) and keeps inFlight true.
         XCTAssertEqual(guardState.finish(), 3)
         XCTAssertTrue(guardState.inFlight)
-        XCTAssertFalse(guardState.hasPending)
 
         // Finishing third returns nil and marks idle.
         XCTAssertNil(guardState.finish())
@@ -50,7 +46,6 @@ final class FrameGuardTests: XCTestCase {
 
         // While in flight with nothing pending, enqueueIfIdle stores the frame.
         XCTAssertNil(guardState.enqueueIfIdle(20))
-        XCTAssertTrue(guardState.hasPending)
 
         // A newer captured frame replaces 20; a subsequent enqueueIfIdle must not overwrite it.
         if case let .queued(droppedPrevious) = guardState.submit(30) {
@@ -72,11 +67,10 @@ final class FrameGuardTests: XCTestCase {
         _ = guardState.submit(3)
         guardState.reset()
         XCTAssertFalse(guardState.inFlight)
-        XCTAssertFalse(guardState.hasPending)
         XCTAssertNil(guardState.finish())
     }
 
-    func testStreamMetricsSummaryAndReset() {
+    func testStreamMetricsSummaryAndIdleSilence() {
         var metrics = StreamMetrics(startNanos: 1_000_000_000)
         // 20 frames over 1.0 s: encode latencies 1..20 ms, 125_000 bytes total = 1.00 Mbit/s.
         for i in 1...20 {
@@ -95,44 +89,8 @@ final class FrameGuardTests: XCTestCase {
             "stats: fps=20.0 encode_p50_ms=10.0 encode_p95_ms=19.0 dropped=2 keyframes=1 mbps=1.00 hw=true"
         )
 
-        // Next window starts fresh.
-        let empty = metrics.flushSummary(nowNanos: 3_000_000_000, hardwareEncoder: false)
-        XCTAssertEqual(
-            empty,
-            "stats: fps=0.0 encode_p50_ms=0.0 encode_p95_ms=0.0 dropped=0 keyframes=0 mbps=0.00 hw=false"
-        )
-    }
-
-    func testConfigMessageEncodesOptionalHardwareEncoderField() throws {
-        let withHW = StreamConfig(
-            epoch: 1,
-            displayID: 1,
-            logicalWidth: 1440,
-            logicalHeight: 900,
-            encodedWidth: 2880,
-            encodedHeight: 1800,
-            scale: 2.0,
-            mode: .fixed,
-            hardwareEncoder: true
-        )
-        let encodedWithHW = try JSONEncoder().encode(HelperMessage.config(withHW))
-        let dictWithHW = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedWithHW) as? [String: Any])
-        XCTAssertEqual(dictWithHW["hardware_encoder"] as? Bool, true)
-
-        let withoutHW = StreamConfig(
-            epoch: 2,
-            displayID: 1,
-            logicalWidth: 1440,
-            logicalHeight: 900,
-            encodedWidth: 2880,
-            encodedHeight: 1800,
-            scale: 2.0,
-            mode: .fixed,
-            hardwareEncoder: nil
-        )
-        let encodedWithoutHW = try JSONEncoder().encode(HelperMessage.config(withoutHW))
-        let dictWithoutHW = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedWithoutHW) as? [String: Any])
-        XCTAssertNil(dictWithoutHW["hardware_encoder"])
+        // An idle second with no encoded frames produces no log line.
+        XCTAssertNil(metrics.flushSummary(nowNanos: 3_000_000_000, hardwareEncoder: false))
     }
 
     func testEncoderOpensAndReadsHardwareAccelerationFlag() {
@@ -140,9 +98,51 @@ final class FrameGuardTests: XCTestCase {
         let status = encoder.open()
         defer { encoder.invalidate() }
         XCTAssertEqual(status, noErr)
-        #if arch(arm64)
-        XCTAssertTrue(encoder.usingHardwareAcceleration)
-        #endif
+        // Do not assert hardware == true: CI VMs may lack a hardware encoder.
+        connLog("testEncoderOpensAndReadsHardwareAccelerationFlag: hw=\(encoder.usingHardwareAcceleration)")
+    }
+
+    func testSoftwareEncoderDeliversEachFrameWithoutNextFrame() {
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var delivered = 0
+        let encoder = H264Encoder(width: 320, height: 240, fps: 60, preferHardware: false) { output in
+            if case .frame = output {
+                lock.lock()
+                delivered += 1
+                lock.unlock()
+                semaphore.signal()
+            }
+        }
+        XCTAssertEqual(encoder.open(), noErr)
+        defer { encoder.invalidate() }
+        XCTAssertFalse(encoder.usingHardwareAcceleration)
+
+        var pixelBuffer: CVPixelBuffer?
+        XCTAssertEqual(
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                320,
+                240,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                nil,
+                &pixelBuffer
+            ),
+            kCVReturnSuccess
+        )
+        guard let buffer = pixelBuffer else { return }
+
+        for i in 0..<3 {
+            let pts = CMTime(value: Int64(i), timescale: 60)
+            XCTAssertEqual(encoder.encode(buffer, pts: pts, forceKeyFrame: i == 0), noErr)
+            let result = semaphore.wait(timeout: .now() + .seconds(2))
+            XCTAssertEqual(result, .success, "software encoder stalled on frame \(i) without a following frame")
+        }
+
+        lock.lock()
+        let finalDelivered = delivered
+        lock.unlock()
+        XCTAssertEqual(finalDelivered, 3)
     }
 
     func testEncoderDoesNotEmitPeriodicKeyframes() {
@@ -158,6 +158,7 @@ final class FrameGuardTests: XCTestCase {
             }
         }
         XCTAssertEqual(encoder.open(), noErr)
+        defer { encoder.invalidate() }
 
         var pixelBuffer: CVPixelBuffer?
         let createStatus = CVPixelBufferCreate(
@@ -169,12 +170,9 @@ final class FrameGuardTests: XCTestCase {
             &pixelBuffer
         )
         XCTAssertEqual(createStatus, kCVReturnSuccess)
-        guard let buffer = pixelBuffer else {
-            encoder.invalidate()
-            return
-        }
+        guard let buffer = pixelBuffer else { return }
 
-        // Encode 65 moving frames (> old 30/60-frame GOP intervals); only frame 0 should be an IDR.
+        // Encode 65 moving frames (1.08 s at 60 fps, well inside the 30 s backstop); only frame 0 should be an IDR.
         for i in 0..<65 {
             CVPixelBufferLockBaseAddress(buffer, [])
             if let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) {
@@ -187,13 +185,13 @@ final class FrameGuardTests: XCTestCase {
             let pts = CMTime(value: Int64(i), timescale: 60)
             XCTAssertEqual(encoder.encode(buffer, pts: pts, forceKeyFrame: i == 0), noErr)
         }
-        encoder.invalidate()
+        encoder.completeFrames()
 
         lock.lock()
         let finalFrames = frameCount
         let finalKeyframes = keyframeCount
         lock.unlock()
         XCTAssertEqual(finalFrames, 65)
-        XCTAssertEqual(finalKeyframes, 1, "periodic keyframes must stay disabled")
+        XCTAssertEqual(finalKeyframes, 1, "periodic keyframes must stay disabled within the 30 s backstop")
     }
 }
