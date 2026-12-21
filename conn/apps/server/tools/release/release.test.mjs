@@ -727,6 +727,7 @@ test("release-tarball: the linux-x64 binary check refuses dynamic and non-ELF fi
 // run touches the network.
 const TARBALL = NodePath.join(here, "..", "release-tarball.mjs");
 const packager = (binary) => NodeChildProcess.spawnSync(process.execPath, [TARBALL, "--binary", binary, "--out", tmp()], {
+  cwd: NodePath.dirname(binary),
   encoding: "utf8",
   env: { PATH: process.env.PATH, HOME: tmp() },
 });
@@ -752,6 +753,28 @@ test("release-tarball.mjs: a dynamic or non-ELF --binary fails before it runs; a
   NodeAssert.equal(accepted.status, 1, accepted.stderr);
   NodeAssert.doesNotMatch(accepted.stderr, /not a static x86-64/);
   NodeAssert.match(accepted.stderr, /--version printed "conn-server 0\.0\.1\\n", not version/);
+});
+
+test("release-tarball.mjs: rejects a dynamic build result before --version", { skip: !runsHere && "needs Linux x86-64" }, (t) => {
+  const dir = tmp();
+  t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));
+  const release = NodePath.join(dir, "x86_64-unknown-linux-musl", "release");
+  NodeFS.mkdirSync(release, { recursive: true });
+  // Stand in for Cargo so the packager resolves its own build output offline.
+  NodeFS.writeFileSync(NodePath.join(dir, "fixture"), elf({ dynamic: true }), { mode: 0o755 });
+  NodeFS.writeFileSync(NodePath.join(dir, "cargo"), `#!/bin/sh
+set -eu
+test "$1" = build-musl-release
+mv "$CARGO_TARGET_DIR/fixture" "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/conn-server"
+`, { mode: 0o755 });
+  const result = NodeChildProcess.spawnSync(process.execPath, [TARBALL, "--out", dir], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, CARGO_TARGET_DIR: dir },
+  });
+  NodeAssert.equal(result.status, 1, result.stderr);
+  NodeAssert.ok(result.stderr.includes(`${release}/conn-server: dynamically linked: it names a program interpreter`), result.stderr);
+  NodeAssert.doesNotMatch(result.stderr, /--version printed/);
 });
 
 test("station: check-station passes the real packager layout and binds the expected digest", () => {
