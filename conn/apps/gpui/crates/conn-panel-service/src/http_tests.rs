@@ -49,6 +49,14 @@ fn config(root: Option<&std::path::Path>) -> SessionConfig {
         mcp_context: None,
         mcp_editor_visible: false,
         nodes_route: None,
+        owner_panel_key: None,
+        host_compat_fingerprint: None,
+        cef_page_id: None,
+        cef_document_id: None,
+        cef_nav_seq: None,
+        cef_host_incarnation: None,
+        webmcp_console_prefix: None,
+        webmcp_invocation_key: None,
     }
 }
 

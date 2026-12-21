@@ -47,8 +47,9 @@ mod official;
 #[cfg(target_os = "macos")]
 pub use official::{
     AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_CEF_HOST_BUNDLE_ID, OFFICIAL_HOST_BIN_NAME,
-    OFFICIAL_HOST_SIGNING_ID, OfficialCefHost, RuntimeIdentity, current_runtime_identity,
-    verify_official_cef_host,
+    OFFICIAL_HOST_SIGNING_ID, OFFICIAL_PANEL_SERVICE_BIN_NAME, OFFICIAL_PANEL_SERVICE_SIGNING_ID,
+    OfficialCefHost, OfficialPanelService, RuntimeIdentity, current_runtime_identity,
+    verify_official_cef_host, verify_official_panel_service,
 };
 mod popup;
 mod profile;

@@ -577,6 +577,47 @@ impl PanelServiceClient {
         }
     }
 
+    /// Attaches to a service that runs already, within `limit`, and never starts or replaces
+    /// one: `Ok(None)` when nothing answers, when a service of another protocol version or build
+    /// answers (only [`PanelServiceClient::connect_or_start`] replaces it), or when the lock is
+    /// held by a service that does not answer before the deadline. A Commander that recovers its
+    /// sessions after a restart uses it, so recovery alone never spawns a service.
+    ///
+    /// # Errors
+    ///
+    /// As [`PanelServiceClient::connect_or_start`], except that nothing is launched.
+    pub fn connect_existing(
+        options: &ClientOptions,
+        limit: ReadLimit<'_>,
+    ) -> Result<Option<Self>, ClientError> {
+        check_build_channel(options.channel)?;
+        let deadline = limit
+            .deadline
+            .unwrap_or_else(|| Instant::now() + HANDSHAKE_TIMEOUT);
+        let limit = ReadLimit::new(deadline, limit.cancel);
+        if !options.socket_dir.is_dir() {
+            return Ok(None);
+        }
+        loop {
+            if cancelled(limit.cancel) {
+                return Err(ClientError::Cancelled);
+            }
+            match probe(options, limit)? {
+                Probe::Attached(client) => return Ok(Some(client)),
+                Probe::Replace { .. } => return Ok(None),
+                Probe::Absent if !ipc::host_lock_is_held(&options.socket_dir)? => {
+                    return Ok(None);
+                }
+                Probe::Absent | Probe::Busy(_) => {}
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(left.min(PROBE_POLL));
+        }
+    }
+
     /// The service, as authenticated.
     #[must_use]
     pub fn peer(&self) -> &PeerIdentity {

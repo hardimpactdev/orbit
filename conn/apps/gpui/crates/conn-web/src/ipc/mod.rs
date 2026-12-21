@@ -13,6 +13,7 @@
 //! first.
 
 mod auth;
+mod process;
 mod ring;
 mod sys;
 mod transport;
@@ -22,6 +23,7 @@ pub use auth::{
     PeerRejection, PeerRequirement, PeerRole, TEAM_ID, executable_cdhash, own_euid,
     own_signing_identifier,
 };
+pub use process::{ProcessIncarnation, process_incarnation};
 pub use ring::{FrameRingReader, FrameRingWriter, MAX_DIMENSION, ReadOutcome, RingGeometry, SLOTS};
 pub use transport::{
     Connection, FirstFrame, HostLock, IpcServer, LOCK_FILE, MAX_LOCK_PID_BYTES, ReadLimit,

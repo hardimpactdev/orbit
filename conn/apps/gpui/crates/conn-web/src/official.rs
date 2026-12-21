@@ -1413,6 +1413,126 @@ fn check_signed_executable_file(exe_path: &Path) -> Result<(), WebError> {
 }
 
 // ---------------------------------------------------------------------------
+// `Contents/MacOS/conn-panel-service`
+// ---------------------------------------------------------------------------
+
+/// The persistent web-panel service, in Commander's own `Contents/MacOS/`.
+pub const OFFICIAL_PANEL_SERVICE_BIN_NAME: &str = "conn-panel-service";
+/// Code-signing identifier of `Contents/MacOS/conn-panel-service` (zero entitlements).
+pub const OFFICIAL_PANEL_SERVICE_SIGNING_ID: &str = crate::ipc::PANEL_SERVICE_SIGNING_ID;
+
+/// What Commander's own `Contents/MacOS` may hold: `conn-app` (required) and these.
+/// `conn-panel-service` is optional, so an older bundle without it stays valid (rollback).
+const COMMANDER_MACOS_OPTIONAL_ENTRIES: &[&str] = &[
+    "conn-browser-panel",
+    "conn-database-helper",
+    OFFICIAL_PANEL_SERVICE_BIN_NAME,
+];
+
+/// The panel service an official Commander bundle carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfficialPanelService {
+    /// A development Commander: it starts a development service of its own choosing.
+    Dev,
+    /// An official bundle from before the service (valid for rollback): it has none to start.
+    Absent,
+    /// The verified `Contents/MacOS/conn-panel-service`.
+    Verified {
+        /// The executable to launch.
+        exe: PathBuf,
+        /// SHA-256 code directory hash of its signature.
+        cdhash: String,
+    },
+}
+
+/// Verifies the panel service of the official Commander bundle that `commander_exe` runs from.
+///
+/// Commander's `Contents/MacOS` must hold `conn-app` and nothing beyond `conn-browser-panel`,
+/// `conn-database-helper` and `conn-panel-service`. When `conn-panel-service` is there it must
+/// be a regular, non-symlinked file with one link, that group and others can't write, signed by
+/// Developer ID team `9SVJ4SYB9B` as `com.nckrtl.conn.panel-service`, with hardened runtime and
+/// no entitlements at all.
+///
+/// # Errors
+///
+/// Returns [`WebError::Integrity`] when any check fails, with no fallback.
+#[cfg(target_os = "macos")]
+pub fn verify_official_panel_service(
+    commander_exe: &Path,
+) -> Result<OfficialPanelService, WebError> {
+    verify_official_panel_service_for_exe(
+        commander_exe,
+        COMPILED_OFFICIAL_RELEASE,
+        ZipBounds::PRODUCTION,
+        &MacCodesignVerifier,
+    )
+}
+
+/// [`verify_official_panel_service`] with the build marker, bounds and verifier injected.
+pub(crate) fn verify_official_panel_service_for_exe(
+    commander_exe: &Path,
+    compiled_official: bool,
+    bounds: ZipBounds,
+    verifier: &dyn SignatureVerifier,
+) -> Result<OfficialPanelService, WebError> {
+    let commander = match resolve_runtime_mode_for_exe(commander_exe, compiled_official, bounds)? {
+        RuntimeMode::Dev => return Ok(OfficialPanelService::Dev),
+        RuntimeMode::Official(commander) => commander,
+    };
+    if commander.bundle != OfficialBundle::Commander {
+        return Err(WebError::Integrity(format!(
+            "{} is not an official Commander bundle, so it has no panel service",
+            commander.app_bundle_dir.display()
+        )));
+    }
+    let macos_dir = commander.app_bundle_dir.join("Contents").join("MacOS");
+    if !check_commander_macos_entries(&macos_dir)? {
+        return Ok(OfficialPanelService::Absent);
+    }
+    let exe = macos_dir.join(OFFICIAL_PANEL_SERVICE_BIN_NAME);
+    check_signed_executable_file(&exe)?;
+    let spec = SignedTargetSpec {
+        identifier: OFFICIAL_PANEL_SERVICE_SIGNING_ID,
+        entitlements: EntitlementPolicy::None,
+        deep: false,
+        check_embedded_requirement: false,
+    };
+    let signature = verifier.verify_target(&exe, &spec)?;
+    Ok(OfficialPanelService::Verified {
+        exe,
+        cdhash: signature.cdhash,
+    })
+}
+
+/// Checks Commander's `Contents/MacOS` entries against its allowlist; returns whether
+/// `conn-panel-service` is among them.
+fn check_commander_macos_entries(macos_dir: &Path) -> Result<bool, WebError> {
+    let mut has_app = false;
+    let mut has_service = false;
+    for entry in fs::read_dir(macos_dir)? {
+        let name = entry?.file_name();
+        let name = name.to_str().unwrap_or_default();
+        if name == "conn-app" {
+            has_app = true;
+        } else if name == OFFICIAL_PANEL_SERVICE_BIN_NAME {
+            has_service = true;
+        } else if !COMMANDER_MACOS_OPTIONAL_ENTRIES.contains(&name) {
+            return Err(WebError::Integrity(format!(
+                "unexpected entry {name:?} in {}",
+                macos_dir.display()
+            )));
+        }
+    }
+    if !has_app {
+        return Err(WebError::Integrity(format!(
+            "{} holds no conn-app",
+            macos_dir.display()
+        )));
+    }
+    Ok(has_service)
+}
+
+// ---------------------------------------------------------------------------
 // Nested `Commander CEF Host.app`
 // ---------------------------------------------------------------------------
 
@@ -2604,6 +2724,141 @@ Internal requirements count=1 size=180
         verifier: &dyn SignatureVerifier,
     ) -> Result<Option<OfficialCefHost>, WebError> {
         verify_official_cef_host_for_exe(commander_exe, false, ZipBounds::PRODUCTION, verifier)
+    }
+
+    fn write_panel_service(root: &Path) -> Result<PathBuf, WebError> {
+        let exe = root
+            .join("Commander.app/Contents/MacOS")
+            .join(OFFICIAL_PANEL_SERVICE_BIN_NAME);
+        fs::write(&exe, b"service")?;
+        set_unix_mode(&exe, 0o755)?;
+        Ok(exe)
+    }
+
+    fn verify_service(
+        commander_exe: &Path,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<OfficialPanelService, WebError> {
+        verify_official_panel_service_for_exe(commander_exe, false, ZipBounds::PRODUCTION, verifier)
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
+    fn the_panel_service_verifies_with_zero_entitlements_and_legacy_bundles_stay_valid()
+    -> Result<(), WebError> {
+        let tmp = tempfile::tempdir()?;
+        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        // A bundle from before the service is valid: there is just no service to start.
+        assert_eq!(
+            verify_service(&commander_exe, &FakeCodesign::signed_as_built())?,
+            OfficialPanelService::Absent
+        );
+        let exe = write_panel_service(tmp.path())?;
+        let fake = FakeCodesign::signed_as_built();
+        match verify_service(&commander_exe, &fake)? {
+            OfficialPanelService::Verified { exe: verified, .. } => assert_eq!(verified, exe),
+            other => panic!("not verified: {other:?}"),
+        }
+        assert_eq!(
+            fake.calls.borrow().as_slice(),
+            [format!(
+                "{OFFICIAL_PANEL_SERVICE_SIGNING_ID}:{OFFICIAL_PANEL_SERVICE_BIN_NAME}"
+            )],
+            "signed under its own identifier"
+        );
+        let mock = MockVerifier::accepting();
+        verify_service(&commander_exe, &mock)?;
+        assert_eq!(
+            mock.calls.borrow().as_slice(),
+            [(
+                OFFICIAL_PANEL_SERVICE_SIGNING_ID.to_owned(),
+                EntitlementPolicy::None,
+                false,
+                false
+            )],
+            "zero entitlements"
+        );
+        // A development Commander verifies nothing.
+        let dev = tempfile::tempdir()?;
+        let dev_exe = dev.path().join("conn-app");
+        fs::write(&dev_exe, b"exe")?;
+        assert_eq!(
+            verify_service(&dev_exe, &MockVerifier::accepting())?,
+            OfficialPanelService::Dev
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
+    fn a_tampered_linked_entitled_or_foreign_panel_service_is_refused() -> Result<(), WebError> {
+        type Tamper = fn(&Path, &Path) -> std::io::Result<()>;
+        let cases: [(&str, Tamper); 6] = [
+            ("group-writable", |exe, _| {
+                set_unix_mode(exe, 0o775).map_err(std::io::Error::other)
+            }),
+            ("not executable", |exe, _| {
+                set_unix_mode(exe, 0o644).map_err(std::io::Error::other)
+            }),
+            ("hardlinked", |exe, root| {
+                fs::hard_link(exe, root.join("linked"))
+            }),
+            ("a symlink", |exe, root| {
+                let real = root.join("real-service");
+                fs::rename(exe, &real)?;
+                std::os::unix::fs::symlink(&real, exe)
+            }),
+            ("a directory", |exe, _| {
+                fs::remove_file(exe)?;
+                fs::create_dir(exe)
+            }),
+            ("beside an unknown executable", |exe, _| {
+                let other = exe.with_file_name("conn-extra");
+                fs::write(&other, b"x")
+            }),
+        ];
+        for (what, tamper) in cases {
+            let tmp = tempfile::tempdir()?;
+            let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+            let exe = write_panel_service(tmp.path())?;
+            tamper(&exe, tmp.path())?;
+            assert!(
+                matches!(
+                    verify_service(&commander_exe, &MockVerifier::accepting()),
+                    Err(WebError::Integrity(_))
+                ),
+                "{what} must be refused"
+            );
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        write_panel_service(tmp.path())?;
+        let mut entitled = FakeCodesign::signed_as_built();
+        entitled
+            .entitlements
+            .insert(OFFICIAL_PANEL_SERVICE_SIGNING_ID, ALLOW_JIT_XML);
+        assert!(
+            verify_service(&commander_exe, &entitled).is_err(),
+            "any entitlement is refused"
+        );
+        let foreign = FakeCodesign {
+            team: "AAAAAAAAAA",
+            ..FakeCodesign::signed_as_built()
+        };
+        assert!(
+            verify_service(&commander_exe, &foreign).is_err(),
+            "another team"
+        );
+        let failing = MockVerifier {
+            fail_identifier: Some(OFFICIAL_PANEL_SERVICE_SIGNING_ID.to_owned()),
+            ..MockVerifier::accepting()
+        };
+        assert!(
+            verify_service(&commander_exe, &failing).is_err(),
+            "a broken signature"
+        );
+        Ok(())
     }
 
     #[test]

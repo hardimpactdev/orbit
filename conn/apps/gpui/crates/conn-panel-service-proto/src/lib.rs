@@ -37,11 +37,11 @@ pub use relay::{
     is_conn_rpc_allowed, is_http_or_https_url, validate_host_action,
 };
 pub use session::{
-    BridgeSessionId, CloseReason, ErrorCode, McpContextConfig, McpEditorScope, OrbitRoute,
-    RequestId, RequestsScopeConfig, ServiceToShell, SessionCapabilities, SessionConfig,
-    SessionSnapshot, ShellToService,
+    BridgeSessionId, CefHostIncarnation, CloseReason, ErrorCode, McpContextConfig, McpEditorScope,
+    OrbitRoute, RequestId, RequestsScopeConfig, ServiceToShell, SessionCapabilities, SessionConfig,
+    SessionSnapshot, ShellToService, WebMcpInvocationKey,
 };
 
 /// Version of the control-message schema. Bump it with every change to a wire type, and update
 /// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
-pub const PANEL_SERVICE_PROTOCOL_VERSION: u32 = 3;
+pub const PANEL_SERVICE_PROTOCOL_VERSION: u32 = 4;

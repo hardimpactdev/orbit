@@ -560,7 +560,7 @@ class CredentialGuard(unittest.TestCase):
     """
 
     GUARD_SRC = "conn/crates/conn-orbit/src/panels/bridge_guard.rs"
-    GUARD_TESTS_SRC = "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard_tests.rs"
+    GUARD_TESTS_SRC = "conn/apps/gpui/crates/conn-panel-service/src/api_send_guard_tests.rs"
     INTEGER_TOKEN_NAMES = frozenset({
         "tokens",
         "tokens_per_merged_pr",

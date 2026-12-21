@@ -1,17 +1,98 @@
-//! The v3 session types on the wire: the MCP context, the Nodes route and the commands that
-//! carry them.
+//! The v3 session types on the wire (the MCP context, the Nodes route and the commands that
+//! carry them) and the v4 reattachment fields.
 
 use conn_panel_service_proto::{
-    BridgeSessionId, McpContextConfig, McpEditorScope, OrbitRoute, PANEL_SERVICE_PROTOCOL_VERSION,
-    RequestId, SessionConfig, ShellToService,
+    BridgeSessionId, CefHostIncarnation, McpContextConfig, McpEditorScope, OrbitRoute,
+    PANEL_SERVICE_PROTOCOL_VERSION, RequestId, SessionConfig, ShellToService, WebMcpInvocationKey,
 };
 use serde_json::json;
 
 #[test]
-fn the_protocol_is_version_3() {
+fn the_protocol_is_version_4() {
     assert_eq!(
-        PANEL_SERVICE_PROTOCOL_VERSION, 3,
-        "MCP and Nodes arrived in v3"
+        PANEL_SERVICE_PROTOCOL_VERSION, 4,
+        "MCP and Nodes arrived in v3, reattachment metadata in v4"
+    );
+}
+
+#[test]
+fn a_configuration_without_the_v4_fields_records_no_page() {
+    let config: SessionConfig =
+        serde_json::from_value(json!({"panel_id": "p", "is_remote": false})).expect("decode");
+    assert_eq!(config.owner_panel_key, None);
+    assert_eq!(config.host_compat_fingerprint, None);
+    assert_eq!(config.cef_page_id, None);
+    assert_eq!(config.cef_document_id, None);
+    assert_eq!(config.cef_nav_seq, None);
+    assert_eq!(config.cef_host_incarnation, None);
+    assert_eq!(config.webmcp_console_prefix, None);
+    assert_eq!(config.webmcp_invocation_key, None);
+}
+
+#[test]
+fn the_v4_fields_round_trip_and_never_log_the_invocation_key() {
+    let mut config: SessionConfig =
+        serde_json::from_value(json!({"panel_id": "p", "is_remote": false})).expect("decode");
+    config.owner_panel_key = Some("tab:7".into());
+    config.host_compat_fingerprint = Some("f".repeat(64));
+    config.cef_page_id = Some(3);
+    config.cef_document_id = Some(9);
+    config.cef_nav_seq = Some(4);
+    config.cef_host_incarnation = Some(CefHostIncarnation {
+        pid: 501,
+        start_time_us: 1_700_000_000_000_000,
+    });
+    config.webmcp_console_prefix = Some("__conn_webmcp_ab__".into());
+    config.webmcp_invocation_key = Some(WebMcpInvocationKey("secret-key-1234".into()));
+    let encoded = serde_json::to_value(&config).expect("encode");
+    assert_eq!(encoded["cef_host_incarnation"]["pid"], 501);
+    assert_eq!(encoded["webmcp_invocation_key"], "secret-key-1234");
+    let decoded: SessionConfig = serde_json::from_value(encoded).expect("decode");
+    assert_eq!(decoded, config, "round trip");
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("secret-key-1234"), "{debug}");
+}
+
+#[test]
+fn navigation_changes_only_count_against_recorded_values() {
+    let base: SessionConfig =
+        serde_json::from_value(json!({"panel_id": "p", "is_remote": false})).expect("decode");
+    let mut recorded = base.clone();
+    recorded.cef_page_id = Some(1);
+    recorded.cef_document_id = Some(2);
+    recorded.cef_nav_seq = Some(3);
+    recorded.cef_host_incarnation = Some(CefHostIncarnation {
+        pid: 10,
+        start_time_us: 20,
+    });
+    assert!(
+        !base.navigation_changed(&recorded),
+        "recording for the first time is no navigation"
+    );
+    assert!(!recorded.navigation_changed(&recorded.clone()), "unchanged");
+    let mut other = recorded.clone();
+    other.webmcp_console_prefix = Some("x".into());
+    assert!(!recorded.navigation_changed(&other), "other fields");
+    for change in 0..4 {
+        let mut next = recorded.clone();
+        match change {
+            0 => next.cef_page_id = Some(9),
+            1 => next.cef_document_id = Some(9),
+            2 => next.cef_nav_seq = Some(4),
+            _ => {
+                next.cef_host_incarnation = Some(CefHostIncarnation {
+                    pid: 10,
+                    start_time_us: 21,
+                });
+            }
+        }
+        assert!(recorded.navigation_changed(&next), "change {change}");
+    }
+    let mut cleared = recorded.clone();
+    cleared.cef_document_id = None;
+    assert!(
+        recorded.navigation_changed(&cleared),
+        "a forgotten document"
     );
 }
 

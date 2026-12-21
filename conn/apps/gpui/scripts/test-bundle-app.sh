@@ -102,6 +102,9 @@ if [[ "${STUB_CARGO_CREATES:-0}" == "1" ]]; then
   if [[ " $* " == *" conn-cef-host "* && "${STUB_CARGO_SKIP_HOST:-0}" != "1" ]]; then
     write_macho "$target_base/$profile/conn-cef-host" "cef-host"
   fi
+  if [[ " $* " == *" conn-panel-service "* && "${STUB_CARGO_SKIP_PANEL_SERVICE:-0}" != "1" ]]; then
+    write_macho "$target_base/$profile/conn-panel-service" "panel-service"
+  fi
 fi
 STUB
 
@@ -226,6 +229,7 @@ allowed_execs = {
     f"{bundle_name}/Contents/MacOS/conn-app",
     f"{bundle_name}/Contents/MacOS/conn-browser-panel",
     f"{bundle_name}/Contents/MacOS/conn-database-helper",
+    f"{bundle_name}/Contents/MacOS/conn-panel-service",
     f"{host_name}/Contents/MacOS/conn-cef-host",
     f"{host_name}/Contents/MacOS/conn-cef-helper",
     f"{host_name}/Contents/MacOS/conn-cef-renderer",
@@ -302,7 +306,7 @@ with zipfile.ZipFile(zip_path, "r") as zf:
 for req in allowed_execs:
     assert req in files, f"{req}: required approved executable missing"
 outer_macos = sorted(n.rsplit("/", 1)[1] for n in files if n.startswith(f"{bundle_name}/Contents/MacOS/"))
-assert outer_macos == ["conn-app", "conn-browser-panel", "conn-database-helper"], f"outer Contents/MacOS: {outer_macos}"
+assert outer_macos == ["conn-app", "conn-browser-panel", "conn-database-helper", "conn-panel-service"], f"outer Contents/MacOS: {outer_macos}"
 host_macos = sorted(n.rsplit("/", 1)[1] for n in files if n.startswith(f"{host_name}/Contents/MacOS/"))
 assert host_macos == ["conn-cef-helper", "conn-cef-host", "conn-cef-renderer"], f"host Contents/MacOS: {host_macos}"
 helpers = sorted({n.split("/")[3] for n in files if n.startswith(f"{bundle_name}/Contents/Helpers/")})
@@ -489,6 +493,25 @@ for profile in debug release; do
     || fail "$profile: the outer bundle must be signed last, got: $last_sign"
   grep -q -- "--identifier $want_id.cef-host .*Commander CEF Host.app$" "$repo/codesign.log" \
     || fail "$profile: the nested host bundle must be signed: $(cat "$repo/codesign.log")"
+  # The panel service is built, signed under its own identifier and renamed into place, never
+  # rewritten in place: a running service keeps its old inode.
+  service="$repo/apps/gpui/target/$profile/$bundle/Contents/MacOS/conn-panel-service"
+  [[ -x "$service" ]] || fail "$profile: conn-panel-service not in Contents/MacOS"
+  want_service_build="$repo/apps/gpui|build -p conn-panel-service --bin conn-panel-service"
+  [[ "$profile" == "release" ]] && want_service_build+=" --release"
+  grep -qxF "$want_service_build" "$repo/cargo.log" \
+    || fail "$profile: expected '$want_service_build', got: $(cat "$repo/cargo.log")"
+  grep -q -- "--identifier $want_id.panel-service .*/Contents/MacOS/.conn-panel-service\.[0-9]*$" "$repo/codesign.log" \
+    || fail "$profile: the panel service must be signed before it is moved: $(cat "$repo/codesign.log")"
+  old_inode="$(ls -i "$service" | awk '{print $1}')"
+  if ! run_bundle "$repo" "$profile" 1; then
+    fail "$profile: rebuilding over a bundle failed: $(cat "$repo/out.log")"
+  fi
+  new_inode="$(ls -i "$service" | awk '{print $1}')"
+  [[ -n "$old_inode" && "$old_inode" != "$new_inode" ]] \
+    || fail "$profile: conn-panel-service was rewritten in place (inode $old_inode -> $new_inode)"
+  leftovers="$(find "$repo/apps/gpui/target/$profile/$bundle/Contents/MacOS" -name '.conn-panel-service.*' -print -quit)"
+  [[ -z "$leftovers" ]] || fail "$profile: a temporary panel service was left behind: $leftovers"
   verify_plist_keys "$repo/apps/gpui/target/$profile/$bundle/Contents/Info.plist" "0.1.0" "" \
     || fail "$profile: default mode Info.plist version/OrbitSourceCommit changed"
   want_name="Commander Dev"
@@ -562,9 +585,12 @@ else
     || fail "unsigned-happy: expected zip path on stdout, got: $(cat "$repo/out.log")"
   want_cargo="$repo|build --locked --release -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper
 $repo/apps/gpui|build --locked --release -p conn-cef-host --bin conn-cef-host
-$repo/apps/gpui|build --locked --release -p conn-web --features cef --bin conn-cef-helper"
+$repo/apps/gpui|build --locked --release -p conn-web --features cef --bin conn-cef-helper
+$repo/apps/gpui|build --locked --release -p conn-panel-service --bin conn-panel-service"
   [[ "$(cat "$repo/cargo.log" 2>/dev/null)" == "$want_cargo" ]] \
     || fail "unsigned-happy: unexpected cargo invocation: $(cat "$repo/cargo.log" 2>/dev/null)"
+  grep -qxF "build --locked --release -p conn-panel-service --bin conn-panel-service|CONN_WEB_OFFICIAL_RELEASE=1" "$repo/cargo-env.log" \
+    || fail "unsigned-happy: conn-panel-service must build with CONN_WEB_OFFICIAL_RELEASE=1, got: $(cat "$repo/cargo-env.log" 2>/dev/null)"
   grep -qxF "build --locked --release -p conn-web --features cef --bin conn-cef-helper|CONN_WEB_OFFICIAL_RELEASE=1" "$repo/cargo-env.log" \
     || fail "unsigned-happy: conn-cef-helper must build with CONN_WEB_OFFICIAL_RELEASE=1, got: $(cat "$repo/cargo-env.log" 2>/dev/null)"
   grep -qxF "build --locked --release -p conn-cef-host --bin conn-cef-host|CONN_WEB_OFFICIAL_RELEASE=1" "$repo/cargo-env.log" \
@@ -769,6 +795,15 @@ elif ! grep -qF "missing conn-cef-host (release)" "$repo/out.log"; then
   fail "refuse-missing-cef-host: unclear error: $(cat "$repo/out.log")"
 elif [[ -e "$repo/out.zip" ]]; then
   fail "refuse-missing-cef-host: wrote output zip despite missing CEF host"
+fi
+
+repo="$(setup "refuse-missing-panel-service")"
+if STUB_CARGO_SKIP_PANEL_SERVICE=1 run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
+  fail "refuse-missing-panel-service: succeeded without conn-panel-service"
+elif ! grep -qF "missing conn-panel-service (release)" "$repo/out.log"; then
+  fail "refuse-missing-panel-service: unclear error: $(cat "$repo/out.log")"
+elif [[ -e "$repo/out.zip" ]]; then
+  fail "refuse-missing-panel-service: wrote output zip despite missing panel service"
 fi
 
 repo="$(setup "refuse-extra-nested-app")"

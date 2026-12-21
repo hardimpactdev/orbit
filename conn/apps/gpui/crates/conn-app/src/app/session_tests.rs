@@ -1150,3 +1150,114 @@ fn host_quit_mode_follows_how_a_handover_ends(cx: &mut TestAppContext) {
         });
     });
 }
+
+/// A link to a pretend panel service that records how it was let go.
+struct QuitLink(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+impl conn_panel_browser::panel_service::ServiceLink for QuitLink {
+    fn send(
+        &mut self,
+        _command: &conn_panel_browser::panel_service::ShellToService,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn recv(
+        &mut self,
+        wait: std::time::Duration,
+    ) -> Result<
+        conn_panel_browser::panel_service::ServiceToShell,
+        conn_panel_browser::panel_service::LinkError,
+    > {
+        std::thread::sleep(wait);
+        Err(conn_panel_browser::panel_service::LinkError::Timeout)
+    }
+
+    fn service_pid(&self) -> u32 {
+        1
+    }
+
+    fn detach(self: Box<Self>) {
+        self.0.lock().expect("log").push("detach");
+    }
+
+    fn shutdown(self: Box<Self>) {
+        self.0.lock().expect("log").push("shutdown");
+    }
+}
+
+/// A connector that counts its starts.
+struct QuitConnector {
+    starts: std::sync::atomic::AtomicUsize,
+    log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl conn_panel_browser::panel_service::Connector for QuitConnector {
+    fn connect_or_start(
+        &self,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Box<dyn conn_panel_browser::panel_service::ServiceLink>, String> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(Box::new(QuitLink(std::sync::Arc::clone(&self.log))))
+    }
+
+    fn connect_existing(
+        &self,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<Box<dyn conn_panel_browser::panel_service::ServiceLink>>, String> {
+        Ok(None)
+    }
+}
+
+fn quit_runtime() -> (
+    &'static conn_panel_browser::panel_service::PanelServiceRuntime,
+    std::sync::Arc<QuitConnector>,
+) {
+    let runtime: &'static conn_panel_browser::panel_service::PanelServiceRuntime = Box::leak(
+        Box::new(conn_panel_browser::panel_service::PanelServiceRuntime::new()),
+    );
+    let connector = std::sync::Arc::new(QuitConnector {
+        starts: std::sync::atomic::AtomicUsize::new(0),
+        log: std::sync::Arc::default(),
+    });
+    runtime.set_connector(connector.clone());
+    (runtime, connector)
+}
+
+/// The quit mode leaves the panel service beside the CEF host: an update restart or completed
+/// handover detaches, every other quit shuts it down, and a Commander that never started one
+/// starts none to quit it.
+#[test]
+fn host_quit_mode_detaches_or_shuts_down_the_panel_service_only_when_started() {
+    use crate::runtime_warmup::HostQuitMode;
+    for mode in [HostQuitMode::Shutdown, HostQuitMode::Detach] {
+        let (runtime, connector) = quit_runtime();
+        mode.apply_to(runtime);
+        assert_eq!(
+            connector.starts.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "{mode:?}: quitting without a bridge panel starts nothing"
+        );
+        assert!(connector.log.lock().expect("log").is_empty());
+        assert!(!runtime.started());
+    }
+    for (mode, expected) in [
+        (HostQuitMode::Shutdown, "shutdown"),
+        (HostQuitMode::Detach, "detach"),
+    ] {
+        let (runtime, connector) = quit_runtime();
+        runtime.request();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !runtime.is_running() {
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        mode.apply_to(runtime);
+        assert_eq!(
+            connector.log.lock().expect("log").as_slice(),
+            [expected],
+            "{mode:?}"
+        );
+    }
+}

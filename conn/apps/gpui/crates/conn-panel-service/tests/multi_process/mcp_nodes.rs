@@ -11,7 +11,9 @@ use super::{
 };
 use conn_mcp_client::servers::{McpServerDraft, McpTransport, new_mcp_server};
 use conn_mcp_client::store::{McpServerStore, store_lock_path};
-use conn_panel_service_proto::{ErrorCode, McpContextConfig, McpEditorScope, OrbitRoute};
+use conn_panel_service_proto::{
+    CefHostIncarnation, ErrorCode, McpContextConfig, McpEditorScope, OrbitRoute,
+};
 use conn_web::ipc::{self, PeerRequirement, PeerRole};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -1039,6 +1041,72 @@ pub(super) fn the_nodes_relay_pairs_keeps_its_lease_across_a_killed_shell_and_is
     drop(client);
     shutdown(next);
     paired.ended();
+}
+
+/// The crash window: a shell records a navigation with `UpdateSession` and dies before it can
+/// send `RevokeNodes`. The service revoked the old document's lease in the same handler that
+/// recorded the new navigation, so no paired connection survives with new metadata.
+pub(super) fn an_update_that_records_a_navigation_revokes_the_nodes_lease_atomically() {
+    let dir = scratch();
+    let (broker, origin) = Broker::bind();
+    let mut config = nodes_config(&origin);
+    config.cef_page_id = Some(1);
+    config.cef_document_id = Some(5);
+    config.cef_nav_seq = Some(1);
+    config.cef_host_incarnation = Some(CefHostIncarnation {
+        pid: 4242,
+        start_time_us: 7,
+    });
+    let (mut shell, service_pid, session) = spawn_shell(dir.path(), &config, "");
+    let id = session.session_id;
+    tell(&mut shell, &gesture(id, now_ms()));
+    std::thread::sleep(Duration::from_millis(200));
+    let mut paired = pair(&session, &broker, &origin);
+
+    // Unchanged metadata keeps the lease.
+    tell(
+        &mut shell,
+        &ShellToService::UpdateSession {
+            request_id: RequestId(70),
+            session_id: id,
+            config: config.clone(),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    paired.send(&json!({"type": "ping"}));
+    assert_eq!(
+        paired.recv(),
+        Some(json!({"type": "pong"})),
+        "an unchanged (document, nav_seq) keeps the lease"
+    );
+
+    // The page navigated: the shell records it and is killed before any `RevokeNodes`.
+    let mut navigated = config;
+    navigated.cef_document_id = Some(6);
+    navigated.cef_nav_seq = Some(2);
+    tell(
+        &mut shell,
+        &ShellToService::UpdateSession {
+            request_id: RequestId(71),
+            session_id: id,
+            config: navigated,
+        },
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    kill_9(shell);
+    paired.ended();
+    assert_eq!(
+        wait_status(&session, &origin, "detached")["reason"],
+        "Panel navigated",
+        "revoked by the update itself"
+    );
+    // The next shell finds the new metadata recorded: the update and the revocation were one.
+    let mut client = connect(&options(dir.path()));
+    assert_eq!(client.service_pid(), service_pid, "the same service");
+    let attached = attach_with(&mut client, id, None);
+    assert_eq!(attached.config.cef_document_id, Some(6), "the new document");
+    assert_eq!(attached.config.cef_nav_seq, Some(2), "the new navigation");
+    shutdown(client);
 }
 
 pub(super) fn the_nodes_relay_dials_wss_for_an_https_origin() {

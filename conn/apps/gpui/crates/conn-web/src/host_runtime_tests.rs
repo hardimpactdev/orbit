@@ -12,6 +12,11 @@ use std::sync::mpsc;
 
 const ARCHIVE: &str = "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
 
+const INCARNATION: ProcessIncarnation = ProcessIncarnation {
+    pid: 4242,
+    start_time_us: 1_000,
+};
+
 fn hello() -> Hello {
     Hello::new(ARCHIVE, "dev")
 }
@@ -41,6 +46,7 @@ fn fixture(generation: u64) -> Fixture {
         .expect("timeout");
     let live = Arc::new(Live {
         generation,
+        incarnation: Some(INCARNATION),
         proxy,
         session: None,
         router: Arc::new(Router::default()),
@@ -58,6 +64,7 @@ fn snapshot(page: PageId, revision: u64, url: &str, title: &str, locked: bool) -
     PageSnapshot {
         page,
         revision,
+        nav_seq: 1,
         document: Some(DocumentId(1)),
         url: url.into(),
         origin: Some("https://site.test".into()),
@@ -811,4 +818,86 @@ fn a_host_that_drops_the_connection_is_a_failure() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(matches!(runtime.state(), WebRuntimeState::Failed(_)));
+}
+
+#[test]
+fn attaching_by_incarnation_never_hijacks_a_reused_page_id() {
+    let mut fx = fixture(1);
+    let bounds = crate::Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 40.0,
+        height: 20.0,
+    };
+    // Another host process (a reused pid, a later start) holds a PageId(1) too: refused before
+    // anything reaches the host.
+    let replaced = ProcessIncarnation {
+        pid: INCARNATION.pid,
+        start_time_us: INCARNATION.start_time_us + 1,
+    };
+    assert!(matches!(
+        HostView::attach(&fx.live, replaced, PageId(1), bounds, 2.0),
+        Err(ReattachError::IncarnationChanged)
+    ));
+    assert!(matches!(
+        fx.live.close_page_for_incarnation(replaced, PageId(1)),
+        Err(ReattachError::IncarnationChanged)
+    ));
+
+    // The recorded host: the attach goes out, and an unknown page is reported as such.
+    let view = std::thread::scope(|scope| {
+        let live = &fx.live;
+        let pending =
+            scope.spawn(move || HostView::attach(live, INCARNATION, PageId(1), bounds, 2.0));
+        let ClientToHost::Attach {
+            request,
+            page,
+            role,
+        } = recv(&mut fx.host)
+        else {
+            panic!("expected Attach");
+        };
+        assert_eq!((page, role), (PageId(1), Role::Controller));
+        push(
+            &mut fx.host,
+            &HostToClient::Attached {
+                request,
+                role: Role::Controller,
+                epoch: Some(ControllerEpoch(2)),
+                snapshot: snapshot(PageId(1), 7, "https://site.test/", "kept", false),
+                document_blob: None,
+            },
+        );
+        pending.join().expect("attach thread").expect("attach")
+    });
+    assert_eq!(view.page_id(), PageId(1));
+    assert_eq!(view.navigation(), Some((Some(DocumentId(1)), 1)));
+    assert!(matches!(
+        recv(&mut fx.host),
+        ClientToHost::Resize {
+            page: PageId(1),
+            ..
+        }
+    ));
+    std::thread::scope(|scope| {
+        let live = &fx.live;
+        let pending =
+            scope.spawn(move || HostView::attach(live, INCARNATION, PageId(9), bounds, 2.0));
+        let ClientToHost::Attach { request, .. } = recv(&mut fx.host) else {
+            panic!("expected Attach");
+        };
+        push(
+            &mut fx.host,
+            &HostToClient::Rejected {
+                request: Some(request),
+                page: Some(PageId(9)),
+                reason: conn_web_proto::RejectReason::UnknownPage,
+            },
+        );
+        assert!(matches!(
+            pending.join().expect("attach thread"),
+            Err(ReattachError::UnknownPage)
+        ));
+    });
+    view.detach();
 }

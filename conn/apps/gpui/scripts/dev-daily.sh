@@ -222,6 +222,13 @@ done
 CEF_HOST_BIN="$TARGET_DIR/$PROFILE/conn-cef-host"
 [[ -x "$CEF_HOST_BIN" ]] || die "missing $CEF_HOST_BIN after building it"
 
+# The persistent web-panel service Commander starts when a panel needs a bridge. It ships beside
+# conn-app in Contents/MacOS, signed under its own identifier with no entitlements.
+(cd "$ROOT" && cargo build --profile "$PROFILE" -p conn-panel-service --bin conn-panel-service) \
+  || die "failed to build conn-panel-service ($PROFILE)"
+PANEL_SERVICE_BIN="$TARGET_DIR/$PROFILE/conn-panel-service"
+[[ -x "$PANEL_SERVICE_BIN" ]] || die "missing $PANEL_SERVICE_BIN after building it"
+
 pick_signing_identity() {
   if [[ -n "${CONN_DEV_SIGNING_IDENTITY:-}" ]]; then
     echo "$CONN_DEV_SIGNING_IDENTITY"
@@ -263,6 +270,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/conn-app"
 cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
 cp "$DATABASE_HELPER_BIN" "$APP/Contents/MacOS/conn-database-helper"
+cp "$PANEL_SERVICE_BIN" "$APP/Contents/MacOS/conn-panel-service"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/icon.icns"
 # The one minimum macOS entry both the app and its nested CEF host declare.
 MIN_MACOS_ENTRY='  <key>LSMinimumSystemVersion</key><string>27.0</string>'
@@ -343,6 +351,8 @@ codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.cef-host" "$HOST_APP/Conte
 codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.cef-host" "$HOST_APP"
 codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.browser-panel" "$APP/Contents/MacOS/conn-browser-panel"
 codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.database-helper" "$APP/Contents/MacOS/conn-database-helper"
+# The panel service carries no entitlements, development or not.
+codesign --force --sign "$IDENTITY" --timestamp=none --identifier "${BUNDLE_ID}.panel-service" "$APP/Contents/MacOS/conn-panel-service"
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP/Contents/MacOS/conn-app"
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP"
 codesign --verify --deep --strict "$APP" || die "the staged bundle does not verify; $DEST is unchanged"

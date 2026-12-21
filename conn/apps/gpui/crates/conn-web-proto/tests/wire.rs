@@ -214,6 +214,7 @@ fn control_messages_round_trip() {
     let snapshot = PageSnapshot {
         page: PageId(3),
         revision: 2,
+        nav_seq: 1,
         document: Some(DocumentId(5)),
         url: "https://panel.test/".into(),
         origin: Some("https://panel.test".into()),
@@ -503,6 +504,7 @@ fn a_reattach_blob_never_appears_in_debug_output() {
         snapshot: PageSnapshot {
             page: PageId(3),
             revision: 1,
+            nav_seq: 1,
             document: Some(DocumentId(5)),
             url: String::new(),
             origin: None,
@@ -603,7 +605,8 @@ fn snapshots_from_before_the_lock_decode_unlocked() {
     let json = br#"{"page":1,"revision":1,"document":null,"url":"","origin":null,"title":"","loading":{"state":"idle"},"can_go_back":false,"can_go_forward":false,"controller_epoch":null,"frame":null,"devtools_open":false,"devtools":null,"devtools_parent":null}"#;
     let snapshot: PageSnapshot = decode(json).expect("codec");
     assert!(!snapshot.credential_locked);
-    assert_eq!(HOST_PROTOCOL_VERSION, 7);
+    assert_eq!(snapshot.nav_seq, 0);
+    assert_eq!(HOST_PROTOCOL_VERSION, 8);
 }
 
 #[test]

@@ -339,6 +339,9 @@ struct Page {
     document: Option<DocumentId>,
     origin: Option<String>,
     revision: u64,
+    /// Raised by one on every committed navigation and every main-frame load failure, attached
+    /// or not, so a peer that reattaches can tell whether the document it knew is still current.
+    nav_seq: u64,
     last_epoch: u64,
     controller: Option<Controller>,
     observers: BTreeSet<ConnId>,
@@ -380,6 +383,7 @@ impl Page {
         PageSnapshot {
             page: self.id,
             revision: self.revision,
+            nav_seq: self.nav_seq,
             document: self.document,
             url: self.url.clone(),
             origin: self.origin.clone(),
@@ -1166,6 +1170,7 @@ impl<B: PageBackend> Registry<B> {
             document: None,
             origin: None,
             revision: 1,
+            nav_seq: 0,
             last_epoch: 1,
             controller: Some(Controller {
                 conn,
@@ -1842,6 +1847,7 @@ impl<B: PageBackend> Registry<B> {
                 document: None,
                 origin: None,
                 revision: 1,
+                nav_seq: 0,
                 last_epoch: epoch.0,
                 // The parent's controller, under the parent's epoch: the companion's term is
                 // the parent's term, which closes it when it ends.
@@ -2115,6 +2121,11 @@ impl<B: PageBackend> Registry<B> {
             }
             BackendEvent::LoadingChanged { page, loading } => {
                 if let Some(p) = self.pages.get_mut(&page) {
+                    if matches!(loading, LoadingState::Failed { .. })
+                        && !matches!(p.loading, LoadingState::Failed { .. })
+                    {
+                        p.nav_seq += 1;
+                    }
                     p.loading = loading;
                     self.publish(page);
                 }
@@ -2213,12 +2224,25 @@ impl<B: PageBackend> Registry<B> {
                     | conn_web_proto::LoadEvent::End { page, .. }
                     | conn_web_proto::LoadEvent::Error { page, .. } => *page,
                 };
-                let Some(p) = self.pages.get(&page) else {
+                let Some(p) = self.pages.get_mut(&page) else {
                     return;
                 };
+                let failed = matches!(
+                    event,
+                    conn_web_proto::LoadEvent::Error {
+                        main_frame: true,
+                        ..
+                    }
+                );
+                if failed {
+                    p.nav_seq += 1;
+                }
                 let to: Vec<ConnId> = p.attached().collect();
                 for conn in to {
                     self.send(conn, HostToClient::Load(event.clone()));
+                }
+                if failed {
+                    self.publish(page);
                 }
             }
             BackendEvent::Favicon {
@@ -2327,6 +2351,7 @@ impl<B: PageBackend> Registry<B> {
             self.backend.set_document_blob(page, old, None);
         }
         p.tokens.clear();
+        p.nav_seq += 1;
         p.document = Some(document);
         p.url.clone_from(&url);
         p.origin = Some(origin.clone());

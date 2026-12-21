@@ -15,6 +15,8 @@ conn-contract.workspace = true
 conn-desktop.workspace = true
 conn-mcp-client = { workspace = true, optional = true }
 conn-panel-proto.workspace = true
+conn-panel-service.workspace = true
+conn-panel-service-proto.workspace = true
 conn-panel-web-toolbar = { workspace = true, optional = true }
 conn-preview-driver.workspace = true
 conn-process.workspace = true
@@ -30,7 +32,7 @@ log = "0.4"
 raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { workspace = true, optional = true }
+sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"], optional = true }
 url.workspace = true
@@ -59,7 +61,7 @@ gpui-pre-apple = "0.3.11"
 
 [features]
 default = []
-panel-api = ["dep:conn-api-client", "dep:sha2", "dep:tokio-tungstenite"]
+panel-api = ["dep:conn-api-client", "dep:tokio-tungstenite"]
 panel-mcp = ["dep:conn-mcp-client"]
 panel-web-toolbar = ["dep:conn-panel-web-toolbar"]
 automation = ["gpui-kit/test-support"]

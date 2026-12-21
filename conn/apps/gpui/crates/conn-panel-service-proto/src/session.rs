@@ -98,6 +98,72 @@ pub struct SessionConfig {
     /// origin it starts the desktop Nodes relay. Never from a manifest or a page.
     #[serde(default)]
     pub nodes_route: Option<OrbitRoute>,
+    /// The shell's opaque key of the panel that owns the session. A shell reattaches only the
+    /// sessions of panels it restores under the same key.
+    #[serde(default)]
+    pub owner_panel_key: Option<String>,
+    /// The shell's fingerprint of everything that decides whether the panel's host page can be
+    /// kept: a later shell reattaches the session only when its own fingerprint matches.
+    #[serde(default)]
+    pub host_compat_fingerprint: Option<String>,
+    /// The CEF host page that shows the panel.
+    #[serde(default)]
+    pub cef_page_id: Option<u64>,
+    /// The document the page had committed when the shell last recorded it.
+    #[serde(default)]
+    pub cef_document_id: Option<u64>,
+    /// The page's navigation sequence when the shell last recorded it.
+    #[serde(default)]
+    pub cef_nav_seq: Option<u64>,
+    /// The CEF host process the page lives in.
+    #[serde(default)]
+    pub cef_host_incarnation: Option<CefHostIncarnation>,
+    /// The console prefix the page's WebMCP shim reports through.
+    #[serde(default)]
+    pub webmcp_console_prefix: Option<String>,
+    /// The key the page's WebMCP shim accepts invocations under.
+    #[serde(default)]
+    pub webmcp_invocation_key: Option<WebMcpInvocationKey>,
+}
+
+impl SessionConfig {
+    /// Whether `next` changes the page, document, navigation or host incarnation this
+    /// configuration had already recorded: the page navigated (or its host was replaced), so
+    /// anything granted to the old document must end.
+    #[must_use]
+    pub fn navigation_changed(&self, next: &Self) -> bool {
+        fn changed<T: PartialEq>(old: Option<&T>, new: Option<&T>) -> bool {
+            old.is_some() && old != new
+        }
+        changed(self.cef_page_id.as_ref(), next.cef_page_id.as_ref())
+            || changed(self.cef_document_id.as_ref(), next.cef_document_id.as_ref())
+            || changed(self.cef_nav_seq.as_ref(), next.cef_nav_seq.as_ref())
+            || changed(
+                self.cef_host_incarnation.as_ref(),
+                next.cef_host_incarnation.as_ref(),
+            )
+    }
+}
+
+/// One run of a CEF host process: its pid and its start time, so a reused pid is a different
+/// incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CefHostIncarnation {
+    /// The process id.
+    pub pid: u32,
+    /// The process start time, in microseconds since the Unix epoch.
+    pub start_time_us: u64,
+}
+
+/// The key a panel's WebMCP shim accepts invocations under. Never logged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WebMcpInvocationKey(pub String);
+
+impl fmt::Debug for WebMcpInvocationKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WebMcpInvocationKey(<redacted>)")
+    }
 }
 
 /// The Orbit Project and Instance a registration binds: both positive.

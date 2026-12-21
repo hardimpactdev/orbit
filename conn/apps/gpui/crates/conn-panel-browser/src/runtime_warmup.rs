@@ -99,6 +99,8 @@ pub fn requests() -> usize {
 /// After launch, checks on a background thread which host this Commander would launch, so a
 /// bundle whose host does not verify is known before the first use. Starts no process.
 pub fn prepare_after_launch() {
+    // A web-panel service an earlier Commander left running is looked for (never started).
+    crate::panel_service::prepare_after_launch();
     if disabled() {
         return;
     }
@@ -140,11 +142,25 @@ pub enum HostQuitMode {
 }
 
 impl HostQuitMode {
-    /// Leaves the host this way: [`shutdown`] or [`detach`].
+    /// Leaves the host and the web-panel service this way: [`shutdown`] or [`detach`] for the
+    /// CEF host, and [`crate::panel_service::shutdown_if_started`] or
+    /// [`crate::panel_service::detach_if_started`] for the service (nothing when this process
+    /// never reached one).
     pub fn apply(self) {
+        self.apply_to(crate::panel_service::runtime());
+    }
+
+    /// [`HostQuitMode::apply`], with the panel service runtime given.
+    pub fn apply_to(self, panel_service: &crate::panel_service::PanelServiceRuntime) {
         match self {
-            Self::Shutdown => shutdown(),
-            Self::Detach => detach(),
+            Self::Shutdown => {
+                shutdown();
+                panel_service.shutdown_if_started();
+            }
+            Self::Detach => {
+                detach();
+                panel_service.detach_if_started();
+            }
         }
     }
 }
@@ -190,10 +206,12 @@ pub fn begin(cx: &mut App) {
 /// profile. Surfaces that asked meanwhile keep waiting, and start once it is released.
 pub fn hold() {
     HELD.store(true, Ordering::Release);
+    crate::panel_service::hold();
 }
 
 /// Ends [`hold`], and makes the start asked for meanwhile.
 pub fn release_hold(cx: &mut App) {
+    crate::panel_service::release_hold();
     if HELD.swap(false, Ordering::AcqRel) && WANTED.swap(false, Ordering::AcqRel) && !disabled() {
         begin_inner(cx);
     }

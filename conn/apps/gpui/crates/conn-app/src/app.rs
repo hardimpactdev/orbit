@@ -1295,6 +1295,20 @@ impl ConnApp {
         crate::runtime_warmup::on_settled(move |cx| {
             let _ = weak.update(cx, |app, cx| app.browser_runtime_settled(cx));
         });
+        // A recovery pass that found the panel service an earlier Commander left: mount the
+        // panels its sessions belong to, open and parked, so they reattach before their grace
+        // ends.
+        let weak = cx.weak_entity();
+        let window_handle = window.window_handle();
+        conn_panel_browser::panel_session::PanelSessions::on_recovered(cx, move |owners, cx| {
+            let owners = owners.clone();
+            let weak = weak.clone();
+            let _ = window_handle.update(cx, move |_, window, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    app.mount_recovered_panels(&owners, window, cx)
+                });
+            });
+        });
         cx.on_app_quit(|app, cx| {
             app.cancel_handover_on_quit();
             app.preview_host.close_all();

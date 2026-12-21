@@ -46,6 +46,10 @@ static SERVICES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 const SCENARIOS: &[(&str, fn())] = &[
     (
+        "connect_existing_never_starts_or_replaces_a_service",
+        connect_existing_never_starts_or_replaces_a_service,
+    ),
+    (
         "a_session_survives_its_shell_being_killed",
         a_session_survives_its_shell_being_killed,
     ),
@@ -94,8 +98,8 @@ const SCENARIOS: &[(&str, fn())] = &[
         a_service_whose_directory_was_removed_still_exits,
     ),
     (
-        "v1_and_v2_services_are_replaced_by_a_v3_client",
-        relays::v1_and_v2_services_are_replaced_by_a_v3_client,
+        "v1_to_v3_services_are_replaced_by_a_v4_client",
+        relays::v1_to_v3_services_are_replaced_by_a_v4_client,
     ),
     (
         "api_send_survives_a_killed_shell_and_observations_follow_their_owner",
@@ -140,6 +144,10 @@ const SCENARIOS: &[(&str, fn())] = &[
     (
         "the_nodes_relay_pairs_keeps_its_lease_across_a_killed_shell_and_is_revoked",
         mcp_nodes::the_nodes_relay_pairs_keeps_its_lease_across_a_killed_shell_and_is_revoked,
+    ),
+    (
+        "an_update_that_records_a_navigation_revokes_the_nodes_lease_atomically",
+        mcp_nodes::an_update_that_records_a_navigation_revokes_the_nodes_lease_atomically,
     ),
     (
         "the_nodes_relay_dials_wss_for_an_https_origin",
@@ -234,6 +242,14 @@ fn config(root: Option<&Path>) -> SessionConfig {
         mcp_context: None,
         mcp_editor_visible: false,
         nodes_route: None,
+        owner_panel_key: None,
+        host_compat_fingerprint: None,
+        cef_page_id: None,
+        cef_document_id: None,
+        cef_nav_seq: None,
+        cef_host_incarnation: None,
+        webmcp_console_prefix: None,
+        webmcp_invocation_key: None,
     }
 }
 
@@ -676,6 +692,60 @@ fn each_side_refuses_the_other_channel() {
     let (status, err) = run_direct(&args);
     assert_eq!(status.code(), Some(i32::from(EXIT_FAILURE)), "{err}");
     assert!(err.contains("channel release"), "says why: {err}");
+}
+
+fn connect_existing_never_starts_or_replaces_a_service() {
+    let dir = scratch();
+    let options = options(dir.path());
+    // No directory, then an empty one: nothing answers, and nothing is started.
+    assert!(
+        PanelServiceClient::connect_existing(&options, within(2))
+            .expect("connect_existing")
+            .is_none(),
+        "no service"
+    );
+    ipc::ensure_private_dir(&options.socket_dir).expect("dir");
+    assert!(
+        PanelServiceClient::connect_existing(&options, within(2))
+            .expect("connect_existing")
+            .is_none(),
+        "still none"
+    );
+    assert!(
+        !options.socket_dir.join(SOCKET_FILE).exists(),
+        "no service was started"
+    );
+    // A service of another protocol is left alone.
+    let mut old = start_direct(
+        Path::new(SERVICE),
+        &service_args(dir.path(), &["--test-protocol-version", "999"]),
+    );
+    let old_pid = old.id();
+    SERVICES.lock().expect("services").push(old_pid);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !options.socket_dir.join(SOCKET_FILE).exists() {
+        assert!(Instant::now() < deadline, "the old service never bound");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        PanelServiceClient::connect_existing(&options, within(2))
+            .expect("connect_existing")
+            .is_none(),
+        "another protocol is not attached to"
+    );
+    assert!(alive(old_pid), "nor replaced");
+    // `connect_or_start` replaces it; then `connect_existing` attaches to the new one.
+    let started = connect(&options);
+    let pid = started.service_pid();
+    assert_ne!(pid, old_pid, "a new service replaced the old one");
+    let _ = old.wait_timeout(Duration::from_secs(10));
+    started.detach();
+    let attached = PanelServiceClient::connect_existing(&options, within(5))
+        .expect("connect_existing")
+        .expect("the running service");
+    assert_eq!(attached.service_pid(), pid, "the same service");
+    assert!(!attached.spawned_service(), "attached, not started");
+    shutdown(attached);
 }
 
 fn a_service_of_another_protocol_is_replaced() {

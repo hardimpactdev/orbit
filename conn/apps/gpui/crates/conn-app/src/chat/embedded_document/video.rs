@@ -267,7 +267,9 @@ impl EmbeddedVideoCard {
             SurfaceEvent::UserInput
             | SurfaceEvent::OpenTab(_)
             | SurfaceEvent::AddressChanged { .. }
-            | SurfaceEvent::LoadFailed(_) => {}
+            | SurfaceEvent::LoadFailed(_)
+            | SurfaceEvent::Reattached(_)
+            | SurfaceEvent::ReattachFailed => {}
         }
     }
 

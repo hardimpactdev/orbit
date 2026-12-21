@@ -979,7 +979,7 @@ class SelectorTests(unittest.TestCase):
             # OpenAPI & http_only invariants are also enforced on Linux by
             # `contracts/test_gateway_inventory.py::CredentialGuard` whenever
             # `docs/openapi.json`, `crates/*/src/**`, or `conn/**/*.rs` changes.
-            "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard_tests.rs",
+            "conn/apps/gpui/crates/conn-panel-service/src/api_send_guard_tests.rs",
         }
         join_re = re.compile(
             r'env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*\)?\s*\.join\(\s*"([^"]+)"\s*\)'
