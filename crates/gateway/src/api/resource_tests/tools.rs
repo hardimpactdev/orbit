@@ -23,8 +23,14 @@ async fn node(name: &str) {
     db::insert_node(name, "h", &[], Utc::now()).await.unwrap();
 }
 
-/// The node reports `tools` (manager → package → version).
+/// The node reports `tools` (manager → package → version) while online.
 fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
+    let now = Utc::now();
+    if !state.presence.is_online(name) {
+        state
+            .presence
+            .test_put(crate::presence::test_beat(name), now);
+    }
     let mut map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (manager, package, version) in tools {
         map.entry(manager.to_string())
@@ -45,13 +51,14 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
+            vm_observations: Default::default(),
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
             seq: 0,
             node: name.into(),
-            observed_at: Utc::now(),
+            observed_at: now,
             roles: BTreeMap::new(),
             tools: map,
             tool_names: BTreeMap::new(),
@@ -79,7 +86,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             .map(|(p, c)| (p.to_owned(), c.to_owned()))
             .into(),
         },
-        Utc::now(),
+        now,
     );
 }
 
@@ -331,7 +338,10 @@ async fn node_converge_compares_tools_and_skips_the_ones_that_match(app: Applica
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["error"], "n1: node is offline");
 
-    // Converging only roles leaves the Tools out.
+    // Converging only roles on an online node leaves the Tools out.
+    state
+        .presence
+        .test_put(crate::presence::test_beat("n1"), Utc::now());
     let (_, body) = post(&state, "/api/v1/nodes/n1/converge", json!({"roles": []})).await;
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");

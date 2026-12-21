@@ -902,6 +902,7 @@ async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Applic
             wireguard_listen_port: NonZeroU16::new(port),
         }),
         instance_power: BTreeMap::new(),
+        vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
         agent: None,

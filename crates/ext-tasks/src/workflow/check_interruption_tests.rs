@@ -272,3 +272,158 @@ async fn another_hold_stays_untouched_by_an_interrupted_check(_app: Application)
         );
     }
 }
+
+/// Task `group` waits in the check of delivery 1 at `HEAD` for its setup recovery `count`, as a setup failure leaves
+/// it while the Gateway's recovery timer runs.
+async fn awaiting_setup_recovery(group: &Row, count: u8) {
+    let mut workflow = queue(
+        group,
+        group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Fix it.",
+    )
+    .await
+    .unwrap();
+    workflow.step = Step::Checking {
+        handoff: 1,
+        commit: commit(HEAD),
+        operation: None,
+    };
+    workflow.setup_recoveries = Some(SetupRecoveries { handoff: 1, count });
+    store::save(group.id, &workflow).await.unwrap();
+}
+
+async fn recovery_now(task: i64) -> Recovery {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    recovery(task, &workflow, &tasks::find(task).await.unwrap())
+        .await
+        .unwrap()
+}
+
+#[laravel::test(app = app)]
+async fn a_restart_during_a_setup_recovery_backoff_runs_the_pending_check_without_spending_a_recovery(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    awaiting_setup_recovery(&group, 1).await;
+    assert_eq!(recovery_now(group.id).await, Recovery::Check);
+    assert!(check_start_pending(group.id).await.unwrap());
+
+    // The check stays in flight, so its own result does not move the task on.
+    let _gate = gate_next_check(&fake);
+    reconcile(&host).await.unwrap();
+    assert_eq!(fake.check_operations().len(), 1, "the pending check runs");
+    assert_eq!(attention(group.id).await, None, "no check_failed flag");
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert_eq!(
+        workflow.setup_recoveries,
+        Some(SetupRecoveries {
+            handoff: 1,
+            count: 1
+        }),
+        "no recovery is spent"
+    );
+    assert!(matches!(
+        workflow.step,
+        Step::Checking {
+            operation: Some(_),
+            ..
+        }
+    ));
+}
+
+#[laravel::test(app = app)]
+async fn a_setup_recovery_of_another_delivery_is_still_flagged_after_a_restart(_app: Application) {
+    let group = task_with_instance().await;
+    awaiting_setup_recovery(&group, 1).await;
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.setup_recoveries = Some(SetupRecoveries {
+        handoff: 0,
+        count: 1,
+    });
+    store::save(group.id, &workflow).await.unwrap();
+    assert!(matches!(
+        recovery_now(group.id).await,
+        Recovery::Flag {
+            reason: AttentionReason::CheckFailed,
+            ..
+        }
+    ));
+    assert!(!check_start_pending(group.id).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn a_late_observation_does_not_start_a_check_waiting_out_its_setup_recovery(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    awaiting_setup_recovery(&group, 1).await;
+    let late = |id: &str| Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: id.into(),
+        thread_id: "another-thread".into(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: super::super::tests::finished("run-late"),
+    };
+    observe(Arc::clone(&host), &late("late-1")).await.unwrap();
+    assert!(fake.check_operations().is_empty(), "the backoff holds");
+    assert_eq!(setup_recovery_attempt(group.id, 1).await.unwrap(), Some(1));
+
+    // Without a setup recovery the same observation starts the pending check, as before.
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.setup_recoveries = None;
+    store::save(group.id, &workflow).await.unwrap();
+    observe(Arc::clone(&host), &late("late-2")).await.unwrap();
+    assert_eq!(fake.check_operations().len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn a_late_observation_does_not_restart_a_check_whose_setup_recoveries_are_spent(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    // Three setup failures in a row: the recoveries are spent and the task waits for `task:start`.
+    awaiting_setup_recovery(&group, SETUP_FAILURE_RECOVERY_LIMIT + 1).await;
+    check_attention(
+        group.id,
+        "The Project check could not set up 3 times in a row.",
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup_recovery_attempt(group.id, 1).await.unwrap(), None);
+
+    let late = Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: "late-after-cap".into(),
+        thread_id: "another-thread".into(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: super::super::tests::finished("run-late"),
+    };
+    observe(Arc::clone(&host), &late).await.unwrap();
+    assert!(fake.check_operations().is_empty(), "the cap holds");
+    assert_eq!(
+        attention(group.id).await,
+        Some(AttentionReason::CheckFailed)
+    );
+    assert!(matches!(
+        store::workflow(group.id).await.unwrap().unwrap().step,
+        Step::Checking {
+            operation: None,
+            ..
+        }
+    ));
+}

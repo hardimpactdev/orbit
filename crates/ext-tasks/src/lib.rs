@@ -86,6 +86,15 @@ mod publish;
 )]
 #[path = "../database/migrations/2026_12_19_990000_drop_task_publish_modes.rs"]
 mod publish_modes_migration;
+/// The migration that creates the published revision log, for the test of its backfill.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_20_996000_create_task_published_revisions.rs"]
+mod published_revisions_migration;
 mod pulls;
 mod queue;
 mod receipt;

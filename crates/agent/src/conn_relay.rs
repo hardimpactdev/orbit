@@ -1798,7 +1798,7 @@ mod tests {
     }
 
     /// A Conn that answers both metric routes and, when `mcp` is on, the read-only thread tools.
-    async fn metrics_conn(mcp: bool, work_settled: bool) -> String {
+    async fn metrics_conn(mcp: bool, work_settled: bool, progress: Option<&'static str>) -> String {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse as _, routing::get};
         use serde_json::{Value, json};
 
@@ -1833,10 +1833,14 @@ mod tests {
                 }
                 (_, Some("conn_thread_read")) => {
                     assert_eq!(request["params"]["arguments"]["limit"], 1);
-                    json!({"thread": {"threadId": "t1", "status": "running",
+                    let mut read = json!({"thread": {"threadId": "t1", "status": "running",
                         "activeRunId": "run:t1:1", "runCount": 1, "itemCount": 193,
                         "updatedAt": "2026-12-17T22:57:00.000Z", "pendingBackgroundTasks": []},
-                        "items": []})
+                        "items": []});
+                    if let Some(at) = progress {
+                        read["thread"]["lastWorkProgressAt"] = json!(at);
+                    }
+                    read
                 }
                 (_, Some("conn_thread_wait")) => {
                     let arguments = &request["params"]["arguments"];
@@ -1872,8 +1876,12 @@ mod tests {
             instance_id: 7,
             thread_id: "t1".into(),
         };
-        let relay =
-            Relay::new(Observing(metrics_conn(true, false).await), "/srv/workspace").unwrap();
+        let progress = Some("2026-12-17T22:58:00.123Z");
+        let relay = Relay::new(
+            Observing(metrics_conn(true, false, progress).await),
+            "/srv/workspace",
+        )
+        .unwrap();
         let reply = relay.task_metrics(call()).await.unwrap();
         assert_eq!(reply.usage.unwrap().turns_without_usage, 1);
         assert_eq!(reply.line_diff.unwrap().files, 0);
@@ -1886,17 +1894,25 @@ mod tests {
             activity.updated_at.as_deref(),
             Some("2026-12-17T22:57:00.000Z")
         );
+        assert_eq!(activity.last_work_progress_at.as_deref(), progress);
         assert_eq!(activity.work_settled, Some(false));
         assert!(activity.busy());
 
-        let relay =
-            Relay::new(Observing(metrics_conn(true, true).await), "/srv/workspace").unwrap();
+        let relay = Relay::new(
+            Observing(metrics_conn(true, true, None).await),
+            "/srv/workspace",
+        )
+        .unwrap();
         let activity = relay.task_metrics(call()).await.unwrap().activity.unwrap();
+        assert_eq!(activity.last_work_progress_at, None);
         assert_eq!(activity.work_settled, Some(true));
 
         // A Conn without the tools still answers the metrics, without activity.
-        let relay =
-            Relay::new(Observing(metrics_conn(false, true).await), "/srv/workspace").unwrap();
+        let relay = Relay::new(
+            Observing(metrics_conn(false, true, None).await),
+            "/srv/workspace",
+        )
+        .unwrap();
         let reply = relay.task_metrics(call()).await.unwrap();
         assert!(reply.usage.is_ok());
         assert!(reply.activity.is_none());

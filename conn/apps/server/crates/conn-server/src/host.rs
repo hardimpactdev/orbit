@@ -33,6 +33,9 @@ pub struct Host {
     pub settlement_wake: Arc<tokio::sync::Notify>,
     /// Settled-thread cleanups run one at a time, as T3's single event consumer runs them.
     pub settle_cleanups: Arc<tokio::sync::Mutex<()>>,
+    /// The port scanner the `localServers` methods use too ([`Host::with_local_servers`]), so
+    /// the idle session reaper reuses its socket and owner caches.
+    pub local_servers: crate::local_servers::LocalServers,
     hooks: OnceLock<EngineHooks>,
 }
 
@@ -67,6 +70,10 @@ impl Host {
         vcs: VcsShared,
         terminals: TerminalManager,
     ) -> Self {
+        let local_servers = crate::local_servers::LocalServers::new(
+            crate::local_servers::terminal_shells(Some(terminals.clone())),
+            Arc::new(|| false),
+        );
         Self {
             files,
             vcs,
@@ -74,8 +81,16 @@ impl Host {
             environment,
             settlement_wake: Arc::default(),
             settle_cleanups: Arc::default(),
+            local_servers,
             hooks: OnceLock::new(),
         }
+    }
+
+    /// Uses `scanner`, the one the `localServers` methods use, for the idle reaper's checks.
+    #[must_use]
+    pub fn with_local_servers(mut self, scanner: crate::local_servers::LocalServers) -> Self {
+        self.local_servers = scanner;
+        self
     }
 
     /// Gives the host its engine-built services. Once: a second call changes nothing and
@@ -300,9 +315,9 @@ impl EngineHost for Host {
     fn has_listening_agent_server(&self, thread_id: &str) -> BoxFuture<'_, bool> {
         let thread_id = thread_id.to_owned();
         Box::pin(async move {
-            let scanner =
-                crate::local_servers::LocalServers::new(Arc::new(Vec::new), Arc::new(|| false));
-            scanner.has_agent_server_for_thread(&thread_id).await
+            self.local_servers
+                .has_agent_server_for_thread(&thread_id)
+                .await
         })
     }
 
@@ -989,6 +1004,41 @@ mod tests {
             assert!(!idle.waiting(thread), "{close} cancels the waiting timer");
         }
         engine.shutdown().await;
+        drop(host);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The idle reaper's check goes through the shared scanner: the same instance the
+    /// `localServers` methods hold, with its caches kept across checks.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_servers_reaper_check_reuses_the_shared_scanner() {
+        use crate::local_servers::fixture::{FakeSystem, scanner};
+        let dir = std::env::temp_dir().join(format!("conn-host-ports-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = FakeSystem::default();
+        system.listen(5173, "1001", 4001, Some("thread-a"));
+        let shared = scanner(&system);
+        let host = cleanup_host(&dir).with_local_servers(shared.clone());
+        assert!(host.local_servers.same_scanner(&shared));
+
+        assert!(host.has_listening_agent_server("thread-a").await);
+        assert!(!host.has_listening_agent_server("thread-b").await);
+        assert!(shared.has_agent_server_for_thread("thread-a").await);
+        assert_eq!(
+            system.owner_lookups(),
+            1,
+            "one owner walk across the checks"
+        );
+        assert_eq!(
+            system.environ_reads(),
+            1,
+            "one environment read across the checks"
+        );
+
+        // Once the listener goes, the thread may be reaped on the next check.
+        system.close("1001");
+        assert!(!host.has_listening_agent_server("thread-a").await);
         drop(host);
         let _ = std::fs::remove_dir_all(dir);
     }

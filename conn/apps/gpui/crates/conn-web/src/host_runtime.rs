@@ -109,18 +109,27 @@ pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), Arc<AtomicBool>)
 
 /// Commander's host for its executable at `exe`: [`HostCommand::for_commander`] (an official
 /// bundle that does not verify fails closed with [`WebError::Integrity`]), the channel's profile
-/// (`profile` for release, `profile-dev` for development) and a short socket directory of this
-/// process's own.
+/// (`profile` for release, `profile-dev` for development), a short socket directory of this
+/// process's own and the channel's staging directory ([`AppChannel::staged_host_dir`]), where the
+/// start stages a bundled host before it runs it. Computing these touches nothing on disk.
+///
+/// The host's idle exit is off (`--idle-exit-ms 0`): this runtime turns a host that exits on its
+/// own into a failure, so a host must not leave a Commander with no page on purpose until the
+/// runtime knows that exit as idle.
 ///
 /// # Errors
 ///
-/// As [`HostCommand::for_commander`], [`AppChannel::profile_dir`] and [`commander_socket_dir`].
+/// As [`HostCommand::for_commander`], [`AppChannel::profile_dir`],
+/// [`AppChannel::staged_host_dir`] and [`commander_socket_dir`].
 pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebError> {
     let command = HostCommand::for_commander(exe)?;
     let channel = command.channel();
     let profile = channel.profile_dir()?;
     let socket_dir = commander_socket_dir(channel, &std::env::temp_dir(), std::process::id())?;
-    Ok((command, HostOptions::new(socket_dir, profile)))
+    let mut options = HostOptions::new(socket_dir, profile);
+    options.stage_dir = Some(channel.staged_host_dir()?);
+    options.idle_exit_ms = Some(0);
+    Ok((command, options))
 }
 
 enum Phase {

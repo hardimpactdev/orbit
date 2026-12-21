@@ -145,42 +145,70 @@ pub async fn answer(state: &AppState, node: &str, payload: &[u8]) -> PowerNotice
     }
 }
 
-/// Corrects a missed notice from the latest node-state report. In-flight Operations keep their locks.
+/// Corrects a missed notice from the latest node-state report, and applies what a macOS node observed over each VM's
+/// state link: an open link makes the Instance `awake`, a closed one `asleep`, and its address and Remote Control status
+/// follow. An Instance the report does not name keeps what it has, also when `instance_power` is empty. In-flight
+/// Operations keep their locks.
 pub async fn reconcile(state: &AppState, observed: &orbit_proto::state::NodeState) {
     use orbit_proto::PowerState;
-    if observed.instance_power.is_empty() {
+    if observed.instance_power.is_empty() && observed.vm_observations.is_empty() {
         return;
     }
-    let rows = async {
-        crate::db::sql("SELECT id, power FROM instances WHERE node = ?1 AND status = 'active'")?
-            .bind(&observed.node)
-            .select()
-            .await
-    }
-    .await;
-    let rows = match rows {
-        Ok(rows) => rows,
+    let stored = match crate::db::instances::vm_states(&observed.node).await {
+        Ok(stored) => stored,
         Err(error) => {
             tracing::warn!(node = %observed.node, %error, "read Instance power");
             return;
         }
     };
-    for row in rows {
-        let (Ok(id), Ok(stored)) = (row.try_get::<i64>(0), row.try_get::<String>(1)) else {
+    for instance in stored {
+        let id = instance.id;
+        let vm = observed.vm_observations.get(&id.unsigned_abs());
+        let power = observed
+            .instance_power
+            .get(&id.unsigned_abs())
+            .copied()
+            .or_else(|| {
+                vm.map(|vm| {
+                    if vm.running {
+                        PowerState::Awake
+                    } else {
+                        PowerState::Asleep
+                    }
+                })
+            });
+        let Some(power) = power else {
             continue;
         };
-        let Some(&power) = observed.instance_power.get(&id.unsigned_abs()) else {
+        // A report older than the record's last change says nothing about it.
+        if instance.updated_at > observed.observed_at {
             continue;
-        };
+        }
         let desired = match power {
             PowerState::Asleep => crate::db::instances::power::ASLEEP,
             PowerState::Awake => crate::db::instances::power::AWAKE,
         };
-        if stored != desired
+        if instance.power != desired
             && let Err(error) =
                 power::follow_node(state, id, &observed.node, power, observed.observed_at).await
         {
             tracing::debug!(node = %observed.node, instance_id = id, %error, "reconcile Instance power");
+        }
+        if let Some(vm) = vm {
+            let ip = vm.ip.map(|ip| ip.to_string());
+            let remote_control = vm.remote_control.as_str();
+            if (instance.ip.as_deref(), instance.remote_control.as_deref())
+                != (ip.as_deref(), Some(remote_control))
+                && let Err(error) = crate::db::instances::set_vm_observation(
+                    id,
+                    ip.as_deref(),
+                    remote_control,
+                    chrono::Utc::now(),
+                )
+                .await
+            {
+                tracing::warn!(node = %observed.node, instance_id = id, %error, "record the VM observation");
+            }
         }
     }
 }
@@ -297,6 +325,202 @@ mod tests {
         assert_eq!(
             idb::get(i).await.unwrap().unwrap().power,
             idb::power::ASLEEP
+        );
+    }
+
+    /// A macOS node's report that names only what each VM's state link said.
+    fn vm_report(node: &str, observations: serde_json::Value) -> orbit_proto::state::NodeState {
+        serde_json::from_value(serde_json::json!({
+            "node": node,
+            "observed_at": Utc::now(),
+            "roles": {},
+            "tools": {},
+            "settings": "",
+            "vm_observations": observations,
+        }))
+        .unwrap()
+    }
+
+    /// An active Instance on node `n1`, and that node.
+    async fn active(slug: &str) -> (i64, String) {
+        let id = crate::db::schedules::tests::instance(idb::tests::project(slug).await).await;
+        idb::set_status(id, idb::status::ACTIVE, Utc::now())
+            .await
+            .unwrap();
+        let node = idb::get(id).await.unwrap().unwrap().node;
+        (id, node)
+    }
+
+    /// The `instance.updated` snapshots of Instance `id` queued since the last call.
+    async fn instance_updates(state: &AppState, id: i64) -> Vec<serde_json::Value> {
+        let mut updates = Vec::new();
+        crate::realtime::drain(state, |subject, payload| {
+            let event: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            if subject.ends_with(".instance.updated") && event["data"]["id"] == id {
+                updates.push(event["data"].clone());
+            }
+            std::future::ready(true)
+        })
+        .await;
+        updates
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn vm_observations_alone_set_power_ip_and_remote_control(app: Application) {
+        let state = state(&app).await;
+        let (id, node) = active("shop").await;
+        let record = || async { idb::get(id).await.unwrap().unwrap() };
+        assert_eq!(record().await.ip, None);
+        assert_eq!(record().await.remote_control, None);
+
+        // A report with an empty `instance_power` still applies the link's observation.
+        let key = id.to_string();
+        reconcile(
+            &state,
+            &vm_report(
+                &node,
+                serde_json::json!({key.clone(): {"running": true, "ip": "192.168.64.5", "remote_control": "ready"}}),
+            ),
+        )
+        .await;
+        let i = record().await;
+        assert_eq!(i.power, idb::power::AWAKE);
+        assert_eq!(i.ip.as_deref(), Some("192.168.64.5"));
+        assert_eq!(
+            i.remote_control.as_deref(),
+            Some(idb::remote_control::READY)
+        );
+
+        // A closed link stops the VM.
+        reconcile(
+            &state,
+            &vm_report(
+                &node,
+                serde_json::json!({key.clone(): {"running": false, "remote_control": "not_ready"}}),
+            ),
+        )
+        .await;
+        let i = record().await;
+        assert_eq!(i.power, idb::power::ASLEEP);
+        assert_eq!(i.ip, None);
+        assert_eq!(
+            i.remote_control.as_deref(),
+            Some(idb::remote_control::NOT_READY)
+        );
+
+        // A new link wakes it again.
+        reconcile(
+            &state,
+            &vm_report(
+                &node,
+                serde_json::json!({key: {"running": true, "remote_control": "not_ready"}}),
+            ),
+        )
+        .await;
+        assert_eq!(record().await.power, idb::power::AWAKE);
+
+        // Another node's observation changes nothing.
+        reconcile(
+            &state,
+            &vm_report("elsewhere", serde_json::json!({id.to_string(): {"running": false, "remote_control": "not_ready"}})),
+        )
+        .await;
+        assert_eq!(record().await.power, idb::power::AWAKE);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn vm_observations_changing_only_ip_or_readiness_emit_instance_updated(app: Application) {
+        let state = state(&app).await;
+        let (id, node) = active("shop").await;
+        let key = id.to_string();
+        let observe = |ip: &str, ready: &str| {
+            vm_report(
+                &node,
+                serde_json::json!({key.clone(): {"running": true, "ip": ip, "remote_control": ready}}),
+            )
+        };
+        // The fixture's own changes are not the observation's.
+        instance_updates(&state, id).await;
+        reconcile(&state, &observe("192.168.64.5", "not_ready")).await;
+        let updates = instance_updates(&state, id).await;
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0]["ip"], "192.168.64.5");
+        assert_eq!(updates[0]["remote_control"], "not_ready");
+        assert_eq!(updates[0]["power"], "awake");
+
+        // The same observation again is no change.
+        reconcile(&state, &observe("192.168.64.5", "not_ready")).await;
+        assert!(instance_updates(&state, id).await.is_empty());
+
+        // Only the address changes: the power stays awake and the record still announces it.
+        reconcile(&state, &observe("192.168.64.6", "not_ready")).await;
+        let updates = instance_updates(&state, id).await;
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0]["ip"], "192.168.64.6");
+
+        // Only the readiness changes.
+        reconcile(&state, &observe("192.168.64.6", "ready")).await;
+        let updates = instance_updates(&state, id).await;
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0]["remote_control"], "ready");
+        assert_eq!(updates[0]["ip"], "192.168.64.6");
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn vm_observations_leave_an_instance_whose_link_never_opened_alone(app: Application) {
+        let state = state(&app).await;
+        let (linked, node) = active("shop").await;
+        let never = idb::insert(
+            &idb::NewInstance {
+                project_id: idb::tests::project("blog").await,
+                node: node.clone(),
+                worker_node: None,
+                name: "default".into(),
+                branch: None,
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: Default::default(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .id;
+        idb::set_status(never, idb::status::ACTIVE, Utc::now())
+            .await
+            .unwrap();
+        idb::set_power(never, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        instance_updates(&state, never).await;
+
+        reconcile(
+            &state,
+            &vm_report(&node, serde_json::json!({linked.to_string(): {"running": false, "remote_control": "not_ready"}})),
+        )
+        .await;
+        assert_eq!(
+            idb::get(linked).await.unwrap().unwrap().power,
+            idb::power::ASLEEP
+        );
+        let i = idb::get(never).await.unwrap().unwrap();
+        assert_eq!(i.power, idb::power::ASLEEP, "it keeps its power");
+        assert_eq!((i.ip, i.remote_control), (None, None));
+        assert!(instance_updates(&state, never).await.is_empty());
+
+        // An awake Instance without a link stays awake too.
+        idb::set_power(never, idb::power::AWAKE, Utc::now())
+            .await
+            .unwrap();
+        reconcile(
+            &state,
+            &vm_report(&node, serde_json::json!({linked.to_string(): {"running": false, "remote_control": "not_ready"}})),
+        )
+        .await;
+        assert_eq!(
+            idb::get(never).await.unwrap().unwrap().power,
+            idb::power::AWAKE
         );
     }
 

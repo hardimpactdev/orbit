@@ -240,8 +240,8 @@ const INSTANCE_SNAPSHOT: &str = "SELECT json_object(
     'project', COALESCE((SELECT slug FROM projects WHERE id = i.project_id), ''),
     'node', i.node, 'worker_node', i.worker_node, 'name', i.name, 'status', i.status, 'branch', i.branch, 'domain', i.domain,
     'url', CASE WHEN i.domain IS NOT NULL THEN 'https://' || i.domain ELSE NULL END,
-    'container', i.container, 'kind', i.kind, 'power', i.power, 'starting_commit', i.starting_commit,
-    'created_at', i.created_at, 'updated_at', i.updated_at)
+    'container', i.container, 'kind', i.kind, 'power', i.power, 'ip', i.ip, 'remote_control', i.remote_control,
+    'starting_commit', i.starting_commit, 'created_at', i.created_at, 'updated_at', i.updated_at)
     FROM instances i WHERE i.id = ?1";
 
 const ROUTE_SNAPSHOT: &str = "SELECT json_object(
@@ -546,6 +546,10 @@ struct StoredInstance {
     container: Option<String>,
     kind: String,
     power: String,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    remote_control: Option<String>,
     starting_commit: Option<String>,
     created_at: String,
     updated_at: String,
@@ -672,7 +676,6 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
         | "annotation.invalidated" => serde_json::from_str(snapshot).ok(),
         "node.created" | "node.updated" => {
             let n: StoredNode = serde_json::from_str(snapshot).ok()?;
-            let now = Utc::now();
             let created_at = parse_ts(&n.created_at)?;
             let offline_since = parse_opt_ts(n.offline_since.as_deref());
             let liveness = state.presence.liveness_with_offline_since(
@@ -716,16 +719,13 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 offline_since,
             };
             let newest = state.node_states.newest(&n.name);
-            let fresh = newest
-                .as_ref()
-                .filter(|(_, at)| converge::is_fresh(*at, now));
             let items = converge::items(
                 &converge::desired(&db_node, &[], None),
-                fresh.map(|(s, _)| s),
+                newest.as_ref().map(|(s, _)| s),
                 None,
             );
             let health = converge::health(liveness, &items);
-            let reported = state.node_states.reported(&n.name, now);
+            let reported = state.node_states.reported(&n.name);
             // `ORBIT_SERVING_ADDRESS` comes with every serving host, so the zone's `gateway.orbit` answer needs no
             // read here; only a serving host without one falls back to its own VPN address.
             let intended = crate::vpn_zone::gateway_answer(
@@ -742,11 +742,12 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "host": n.host,
                 "roles": roles,
                 "online": liveness.is_online(),
+                "possibly_outdated": liveness.is_offline(),
                 "health": health,
-                "reboot_required": fresh.map(|(report, _)| report.reboot_required),
-                "kernel": fresh.and_then(|(report, _)| converge::kernel_observation(&db_node, report)),
-                "time": fresh.and_then(|(report, _)| converge::time_observation(&db_node, report)),
-                "dns": fresh.and_then(|(report, _)| converge::dns_observation(&db_node, report)),
+                "reboot_required": newest.as_ref().map(|(report, _)| report.reboot_required),
+                "kernel": newest.as_ref().and_then(|(report, _)| converge::kernel_observation(&db_node, report)),
+                "time": newest.as_ref().and_then(|(report, _)| converge::time_observation(&db_node, report)),
+                "dns": newest.as_ref().and_then(|(report, _)| converge::dns_observation(&db_node, report)),
                 "wireguard": converge::wireguard_health(&db_node, liveness, reported.as_ref()),
                 "broker": converge::broker_health(&db_node, liveness, reported.as_ref(), state.broker.agent_url()),
                 "dns_resolution": converge::dns_resolution_health(&db_node, liveness, reported.as_ref()),
@@ -776,6 +777,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "container": i.container,
                 "kind": i.kind,
                 "power": i.power,
+                "ip": i.ip,
+                "remote_control": i.remote_control,
                 "starting_commit": i.starting_commit,
                 "created_at": parse_ts(&i.created_at)?,
                 "updated_at": parse_ts(&i.updated_at)?,

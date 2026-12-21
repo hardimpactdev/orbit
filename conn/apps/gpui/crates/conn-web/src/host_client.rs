@@ -9,6 +9,16 @@
 //!   code directory hash. A development Commander launches `CONN_CEF_HOST_BIN` (an absolute path
 //!   to an executable), else the nested host beside it, else a sibling `conn-cef-host`, with
 //!   [`crate::PINNED_CEF_ARCHIVE_SHA256`] and the `dev` channel.
+//! - **Staging** ([`HostOptions::stage_dir`]). An official Commander, and a development Commander
+//!   bundle (`Commander Dev.app`, whose host holds only `Info.plist` and `conn-cef-host`), stage
+//!   their `Commander CEF Host.app` outside their own bundle and run it from there
+//!   ([`crate::host_staging`]), so the host keeps spawning Chromium processes after Commander's
+//!   bundle is replaced. An unbundled development host runs where it is.
+//! - **Spawn** ([`crate::spawn`]). The host is `posix_spawn`ed detached: its own session,
+//!   responsibility disclaimed, Commander's environment, only `stdin` (`/dev/null`), the
+//!   `stdout`/`stderr` pipes and, when staged, the shared `staging.lock` descriptor
+//!   (`--staging-lock-fd`) the host keeps until it exits. A cancel is checked again after
+//!   staging, right before the spawn.
 //! - **Socket.** Each session gets a clean private socket directory: a directory where a host
 //!   still answers is refused, never shared (persistent hosts that outlive Commander come later).
 //! - **Start** ([`HostSession::start`]). The host's stdout is read line by line. A
@@ -25,19 +35,23 @@
 //!   it up, waits for the exit until the grace deadline, then sends `SIGKILL` and reaps. Dropping
 //!   the session shuts it down.
 
+use crate::host_staging::{self, StageCheck, StagedHost};
 use crate::ipc::{self, PeerRequirement, PeerRole};
+use crate::official::{CefHostPins, MacCodesignVerifier, ZipBounds, verify_official_cef_host_pins};
 use crate::proxy::HostProxy;
+use crate::spawn::{InheritFd, SpawnedChild, spawn_detached};
 use crate::{
     AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_HOST_BIN_NAME, PINNED_CEF_ARCHIVE_SHA256,
-    WebError, WebRuntimeState, verify_official_cef_host,
+    WebError, WebRuntimeState,
 };
 use conn_web_proto::Hello;
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -52,11 +66,25 @@ pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(90);
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// How much of the host's stderr a session keeps.
 pub const STDERR_TAIL_BYTES: usize = 16 * 1024;
+/// The host argument naming its inherited, shared `staging.lock` descriptor.
+pub const STAGING_LOCK_FD_ARG: &str = "--staging-lock-fd";
 /// The longest stdout line a host may print.
 const MAX_STDOUT_LINE: usize = 4096;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The `Commander CEF Host.app` a launch stages before it runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StageSource {
+    /// Commander's verified official host, and what its staged copy must match.
+    Release {
+        bundle: PathBuf,
+        pins: Box<CefHostPins>,
+    },
+    /// A development Commander bundle's host (`Info.plist` and `conn-cef-host`).
+    Dev { bundle: PathBuf },
 }
 
 /// Which host executable to launch and what it must prove.
@@ -66,6 +94,7 @@ pub struct HostCommand {
     hello: Hello,
     requirement: PeerRequirement,
     channel: AppChannel,
+    stage: Option<StageSource>,
 }
 
 impl HostCommand {
@@ -79,9 +108,12 @@ impl HostCommand {
     pub fn for_commander(commander_exe: &Path) -> Result<Self, WebError> {
         match AppChannel::for_exe(commander_exe)? {
             AppChannel::Release => {
-                let host = verify_official_cef_host(commander_exe)?.ok_or_else(|| {
-                    WebError::Integrity("the official Commander has no verified CEF host".into())
-                })?;
+                let (host, pins) =
+                    verify_official_cef_host_pins(commander_exe)?.ok_or_else(|| {
+                        WebError::Integrity(
+                            "the official Commander has no verified CEF host".into(),
+                        )
+                    })?;
                 Ok(Self {
                     exe: host.host_exe,
                     hello: Hello::new(host.archive_sha256, AppChannel::Release.hello_channel()),
@@ -90,11 +122,19 @@ impl HostCommand {
                         &host.host_cdhash,
                     ),
                     channel: AppChannel::Release,
+                    stage: Some(StageSource::Release {
+                        bundle: host.app_bundle_dir,
+                        pins: Box::new(pins),
+                    }),
                 })
             }
-            AppChannel::Dev => Ok(Self::development(dev_host_exe(commander_exe, |name| {
-                std::env::var_os(name)
-            })?)),
+            AppChannel::Dev => {
+                let (exe, bundle) =
+                    dev_host_location(commander_exe, |name| std::env::var_os(name))?;
+                let mut command = Self::development(exe);
+                command.stage = bundle.map(|bundle| StageSource::Dev { bundle });
+                Ok(command)
+            }
         }
     }
 
@@ -107,6 +147,7 @@ impl HostCommand {
             hello: Hello::new(PINNED_CEF_ARCHIVE_SHA256, AppChannel::Dev.hello_channel()),
             requirement: PeerRequirement::for_role(PeerRole::CefHost),
             channel: AppChannel::Dev,
+            stage: None,
         }
     }
 
@@ -123,6 +164,7 @@ impl HostCommand {
             hello,
             requirement,
             channel,
+            stage: None,
         }
     }
 
@@ -149,6 +191,16 @@ impl HostCommand {
     pub fn channel(&self) -> AppChannel {
         self.channel
     }
+
+    /// The `Commander CEF Host.app` a launch with [`HostOptions::stage_dir`] stages and runs
+    /// instead of [`HostCommand::exe`]: Commander's nested host for an official or a bundled
+    /// development Commander, `None` for an unbundled development host.
+    #[must_use]
+    pub fn staged_bundle(&self) -> Option<&Path> {
+        match self.stage.as_ref()? {
+            StageSource::Release { bundle, .. } | StageSource::Dev { bundle } => Some(bundle),
+        }
+    }
 }
 
 /// Whether `path` is a regular file someone may execute (following symlinks).
@@ -168,10 +220,19 @@ pub fn dev_host_exe(
     commander_exe: &Path,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, WebError> {
+    dev_host_location(commander_exe, env).map(|(exe, _)| exe)
+}
+
+/// [`dev_host_exe`] and, when it is the host nested in a development Commander bundle, that
+/// `Commander CEF Host.app` (the one a launch stages).
+fn dev_host_location(
+    commander_exe: &Path,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<(PathBuf, Option<PathBuf>), WebError> {
     if let Some(value) = env(HOST_BIN_ENV).filter(|value| !value.is_empty()) {
         let path = PathBuf::from(value);
         if path.is_absolute() && is_executable_file(&path) {
-            return Ok(path);
+            return Ok((path, None));
         }
         return Err(WebError::InvalidArgument(format!(
             "{HOST_BIN_ENV} must be an absolute path to an executable ({})",
@@ -179,16 +240,31 @@ pub fn dev_host_exe(
         )));
     }
     let dir = commander_exe.parent().ok_or(WebError::NotInstalled)?;
+    // `<app>/Contents/MacOS/<exe>` -> `<app>/Contents/Helpers/Commander CEF Host.app`.
+    let in_bundle = dir.file_name().is_some_and(|name| name == "MacOS")
+        && dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "Contents");
+    let nested_bundle = if in_bundle {
+        dir.parent()
+            .map(|contents| contents.join("Helpers").join(OFFICIAL_CEF_HOST_APP_NAME))
+    } else {
+        None
+    };
     let nested = dir
         .join("../Helpers")
         .join(OFFICIAL_CEF_HOST_APP_NAME)
         .join("Contents/MacOS")
         .join(OFFICIAL_HOST_BIN_NAME);
+    if is_executable_file(&nested) {
+        return Ok((nested, nested_bundle));
+    }
     let sibling = dir.join(OFFICIAL_HOST_BIN_NAME);
-    [nested, sibling]
-        .into_iter()
-        .find(|path| is_executable_file(path))
-        .ok_or(WebError::NotInstalled)
+    if is_executable_file(&sibling) {
+        return Ok((sibling, None));
+    }
+    Err(WebError::NotInstalled)
 }
 
 /// How a session launches its host.
@@ -209,6 +285,17 @@ pub struct HostOptions {
     /// Set from another thread to abandon a start under way: the launch kills and reaps the
     /// child it spawned and fails, so a quit during a start leaves no host behind.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The host's disconnect grace (`--disconnect-grace-ms`): how long it waits with no client
+    /// before it exits, and how long a page may stay unattached while clients are connected.
+    /// `None` keeps the host's default (20 s); `Some(0)` disables it.
+    pub disconnect_grace_ms: Option<u64>,
+    /// The host's idle exit (`--idle-exit-ms`): how long it waits with clients connected but no
+    /// page before it exits. `None` keeps the host's default (60 s); `Some(0)` disables it.
+    pub idle_exit_ms: Option<u64>,
+    /// Where the command's `Commander CEF Host.app` is staged and run from
+    /// ([`crate::AppChannel::staged_host_dir`]; see [`crate::host_staging`]). `None` runs
+    /// [`HostCommand::exe`] where it is. A Release host stages only in the release directory.
+    pub stage_dir: Option<PathBuf>,
 }
 
 impl HostOptions {
@@ -224,7 +311,27 @@ impl HostOptions {
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             cancel: None,
+            disconnect_grace_ms: None,
+            idle_exit_ms: None,
+            stage_dir: None,
         }
+    }
+
+    /// The host arguments for [`HostOptions::disconnect_grace_ms`] and
+    /// [`HostOptions::idle_exit_ms`].
+    #[must_use]
+    pub fn timer_args(&self) -> Vec<OsString> {
+        let mut args = Vec::new();
+        for (flag, value) in [
+            ("--disconnect-grace-ms", self.disconnect_grace_ms),
+            ("--idle-exit-ms", self.idle_exit_ms),
+        ] {
+            if let Some(ms) = value {
+                args.push(flag.into());
+                args.push(ms.to_string().into());
+            }
+        }
+        args
     }
 
     fn cancelled(&self) -> bool {
@@ -313,7 +420,7 @@ impl Tail {
     }
 }
 
-fn keep_tail(mut stderr: ChildStderr, tail: Arc<Mutex<Tail>>) {
+fn keep_tail(mut stderr: File, tail: Arc<Mutex<Tail>>) {
     let _ = std::thread::Builder::new()
         .name("conn-cef-host-stderr".into())
         .spawn(move || {
@@ -353,7 +460,7 @@ enum Out {
     Eof,
 }
 
-fn read_stdout(stdout: ChildStdout, lines: mpsc::Sender<Out>) {
+fn read_stdout(stdout: File, lines: mpsc::Sender<Out>) {
     let _ = std::thread::Builder::new()
         .name("conn-cef-host-stdout".into())
         .spawn(move || {
@@ -393,16 +500,22 @@ fn read_stdout(stdout: ChildStdout, lines: mpsc::Sender<Out>) {
 }
 
 /// Makes `dir` this user's private directory and refuses one where a host still answers.
+///
+/// The directory is created as `0700` when it is absent; an existing one must already be a real
+/// directory of this user with exactly mode `0700` and is never repaired. A directory whose
+/// `host.lock` a host holds, or whose socket still accepts, is refused.
 fn prepare_socket_dir(dir: &Path) -> Result<(), WebError> {
-    std::fs::create_dir_all(dir)?;
-    let meta = std::fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.uid() != ipc::own_euid() {
-        return Err(WebError::InvalidArgument(format!(
-            "{} is not a directory of this user",
+    let insecure = |err: ipc::IpcError| match err {
+        ipc::IpcError::Io(err) => WebError::Io(err),
+        other => WebError::InvalidArgument(other.to_string()),
+    };
+    ipc::ensure_private_dir(dir).map_err(insecure)?;
+    if ipc::host_lock_is_held(dir).map_err(insecure)? {
+        return Err(WebError::Runtime(format!(
+            "a CEF host already serves {} (it holds the directory's lock)",
             dir.display()
         )));
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     let socket = dir.join(ipc::SOCKET_FILE);
     if std::fs::symlink_metadata(&socket).is_ok() {
         if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
@@ -420,7 +533,7 @@ fn prepare_socket_dir(dir: &Path) -> Result<(), WebError> {
 /// The child and what became of it.
 #[derive(Debug)]
 struct Life {
-    child: Option<Child>,
+    child: Option<SpawnedChild>,
     state: WebRuntimeState,
     exit: Option<ExitStatus>,
     shut_down: bool,
@@ -445,8 +558,39 @@ impl std::fmt::Debug for HostSession {
     }
 }
 
+/// Stages the command's host bundle in `stage_dir`, when it has one.
+fn stage(
+    command: &HostCommand,
+    stage_dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<StagedHost>, WebError> {
+    match &command.stage {
+        None => Ok(None),
+        Some(StageSource::Dev { bundle }) => {
+            host_staging::stage_host_bundle(bundle, stage_dir, &StageCheck::Dev, cancel).map(Some)
+        }
+        Some(StageSource::Release { bundle, pins }) => {
+            // The staged host runs only from the one path its own runtime mode allows.
+            let allowed = AppChannel::Release.staged_host_dir()?;
+            if stage_dir != allowed {
+                return Err(WebError::Integrity(format!(
+                    "an official CEF host stages only in {}, not {}",
+                    allowed.display(),
+                    stage_dir.display()
+                )));
+            }
+            let check = StageCheck::Release {
+                pins,
+                bounds: ZipBounds::PRODUCTION,
+                verifier: &MacCodesignVerifier,
+            };
+            host_staging::stage_host_bundle(bundle, stage_dir, &check, cancel).map(Some)
+        }
+    }
+}
+
 /// Kills and reaps `child`.
-fn reap(child: &mut Child) -> Option<ExitStatus> {
+fn reap(child: &mut SpawnedChild) -> Option<ExitStatus> {
     if let Ok(Some(status)) = child.try_wait() {
         return Some(status);
     }
@@ -484,33 +628,55 @@ impl HostSession {
         }
         prepare_socket_dir(&options.socket_dir).map_err(LaunchError::before_spawn)?;
         let socket = options.socket_dir.join(ipc::SOCKET_FILE);
-        let mut cmd = Command::new(&command.exe);
-        cmd.arg("--backend")
-            .arg("cef")
-            .arg("--cef-archive-sha256")
-            .arg(&command.hello.cef_archive_sha256)
-            .arg("--channel")
-            .arg(&command.hello.channel)
-            .arg("--socket-dir")
-            .arg(&options.socket_dir)
-            .arg("--profile-dir")
-            .arg(&options.profile_dir);
-        if options.install_if_missing {
-            cmd.arg("--install-if-missing");
+        let staged = match &options.stage_dir {
+            Some(stage_dir) => stage(command, stage_dir, options.cancel.as_deref())?,
+            None => None,
+        };
+        #[cfg(test)]
+        tests::AFTER_STAGE.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+        // Staging can take a while: a quit meanwhile spawns nothing.
+        if options.cancelled() {
+            return Err(LaunchError::before_spawn(WebError::Runtime(
+                "the CEF host start was cancelled".into(),
+            )));
         }
-        cmd.args(&options.extra_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
+        let exe = staged
+            .as_ref()
+            .map_or(command.exe.as_path(), |staged| &staged.exe);
+        let mut args: Vec<OsString> = vec![
+            "--backend".into(),
+            "cef".into(),
+            "--cef-archive-sha256".into(),
+            command.hello.cef_archive_sha256.clone().into(),
+            "--channel".into(),
+            command.hello.channel.clone().into(),
+            "--socket-dir".into(),
+            options.socket_dir.clone().into(),
+            "--profile-dir".into(),
+            options.profile_dir.clone().into(),
+        ];
+        if options.install_if_missing {
+            args.push("--install-if-missing".into());
+        }
+        args.extend(options.timer_args());
+        args.extend(options.extra_args.iter().cloned());
+        let inherit = staged.as_ref().map(|staged| InheritFd {
+            fd: staged.lock.as_fd(),
+            flag: STAGING_LOCK_FD_ARG,
+        });
+        let spawned = spawn_detached(exe, &args, inherit)
             .map_err(|err| LaunchError::before_spawn(WebError::Io(err)))?;
+        // The host holds the shared staging lock now, through the same open file description.
+        drop(staged);
+        let mut child = spawned.child;
         let pid = child.id();
         let stderr = Arc::new(Mutex::new(Tail::default()));
-        if let Some(pipe) = child.stderr.take() {
-            keep_tail(pipe, Arc::clone(&stderr));
-        }
-        let fail = |child: &mut Child, error: WebError| {
+        keep_tail(spawned.stderr, Arc::clone(&stderr));
+        let fail = |child: &mut SpawnedChild, error: WebError| {
             reap(child);
             LaunchError {
                 error,
@@ -518,11 +684,8 @@ impl HostSession {
                 stderr: lock(&stderr).text(),
             }
         };
-        let Some(stdout) = child.stdout.take() else {
-            return Err(fail(&mut child, WebError::Runtime("no stdout".into())));
-        };
         let (tx, lines) = mpsc::channel();
-        read_stdout(stdout, tx);
+        read_stdout(spawned.stdout, tx);
 
         let mut deadline = Instant::now() + options.stall_timeout;
         let mut high: Option<u8> = None;
@@ -715,6 +878,99 @@ impl Drop for HostSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    thread_local! {
+        /// Runs right after staging, on the launching thread.
+        pub(super) static AFTER_STAGE: RefCell<Option<Box<dyn Fn()>>> = RefCell::new(None);
+    }
+
+    fn dev_source(root: &Path) -> PathBuf {
+        let bundle = root
+            .join("Commander Dev.app/Contents/Helpers")
+            .join(OFFICIAL_CEF_HOST_APP_NAME);
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).expect("dirs");
+        std::fs::write(bundle.join("Contents/Info.plist"), b"<plist/>").expect("plist");
+        let marker = root.join("ran");
+        let host = macos.join(OFFICIAL_HOST_BIN_NAME);
+        std::fs::write(&host, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("host");
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        bundle
+    }
+
+    #[test]
+    fn a_cancel_after_staging_spawns_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundle = dev_source(tmp.path());
+        let mut command = HostCommand::development(bundle.join("Contents/MacOS/conn-cef-host"));
+        command.stage = Some(StageSource::Dev {
+            bundle: bundle.clone(),
+        });
+        assert_eq!(command.staged_bundle(), Some(bundle.as_path()));
+        let stage_dir = tmp.path().join("cef/host-staged-dev");
+        let mut options = HostOptions::new(tmp.path().join("ns"), tmp.path().join("profile"));
+        options.stage_dir = Some(stage_dir.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        options.cancel = Some(Arc::clone(&cancel));
+        let flag = Arc::clone(&cancel);
+        AFTER_STAGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || flag.store(true, Ordering::Release)));
+        });
+        let result = HostSession::start(&command, &options);
+        AFTER_STAGE.with(|hook| hook.borrow_mut().take());
+        let err = result.expect_err("cancelled");
+        assert!(err.pid().is_none(), "nothing was spawned");
+        assert!(
+            err.error().to_string().contains("cancelled"),
+            "{}",
+            err.error()
+        );
+        assert!(
+            stage_dir
+                .join(OFFICIAL_CEF_HOST_APP_NAME)
+                .join("Contents/MacOS")
+                .join(OFFICIAL_HOST_BIN_NAME)
+                .is_file(),
+            "staging happened first"
+        );
+        assert!(!tmp.path().join("ran").exists(), "the host never ran");
+        assert!(
+            crate::host_staging::staging_lock_is_free(&stage_dir).expect("probe"),
+            "and the launch let go of the staging lock"
+        );
+    }
+
+    #[test]
+    fn a_bundled_development_host_is_staged_and_an_unbundled_one_is_not() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundle = dev_source(tmp.path());
+        let commander = tmp.path().join("Commander Dev.app/Contents/MacOS/conn-app");
+        executable(&commander);
+        let none = |_: &str| None;
+        let (exe, staged) = dev_host_location(&commander, none).expect("nested");
+        assert_eq!(
+            staged.as_deref(),
+            Some(bundle.as_path()),
+            "the nested bundle"
+        );
+        assert!(
+            exe.ends_with("Contents/MacOS/conn-cef-host"),
+            "{}",
+            exe.display()
+        );
+        // Unbundled: a sibling, or `CONN_CEF_HOST_BIN`, runs where it is.
+        let bin = tmp.path().join("target/debug");
+        let loose = bin.join("conn-app");
+        executable(&loose);
+        executable(&bin.join(OFFICIAL_HOST_BIN_NAME));
+        assert_eq!(dev_host_location(&loose, none).expect("sibling").1, None);
+        let custom = tmp.path().join("custom-host");
+        executable(&custom);
+        let env = |name: &str| (name == HOST_BIN_ENV).then(|| custom.clone().into_os_string());
+        assert_eq!(dev_host_location(&commander, env).expect("env").1, None);
+    }
 
     #[test]
     fn stdout_lines_are_exact() {
@@ -845,5 +1101,65 @@ mod tests {
         assert!(socket.exists(), "a stale socket file stays behind");
         prepare_socket_dir(&dir).expect("stale");
         assert!(!socket.exists(), "and is cleared");
+    }
+
+    #[test]
+    fn a_socket_dir_is_never_repaired() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for mode in [0o755, 0o750, 0o701, 0o1700, 0o2700, 0o4700, 0o500] {
+            let dir = tmp.path().join(format!("m{mode:o}"));
+            std::fs::create_dir(&dir).expect("mkdir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let actual = std::fs::metadata(&dir).expect("meta").mode() & 0o7777;
+            if actual == 0o700 {
+                // The file system dropped the special bit; nothing to refuse.
+                continue;
+            }
+            assert!(
+                matches!(prepare_socket_dir(&dir), Err(WebError::InvalidArgument(_))),
+                "mode {actual:o} refused"
+            );
+            assert_eq!(
+                std::fs::metadata(&dir).expect("meta").mode() & 0o7777,
+                actual,
+                "mode {actual:o} left as it was"
+            );
+        }
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(
+            matches!(prepare_socket_dir(&link), Err(WebError::InvalidArgument(_))),
+            "a symlinked directory is refused"
+        );
+    }
+
+    #[test]
+    fn a_held_host_lock_refuses_the_socket_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("ns");
+        let lock = ipc::HostLock::acquire(&dir).expect("lock");
+        assert!(
+            matches!(prepare_socket_dir(&dir), Err(WebError::Runtime(_))),
+            "a held lock means a host is there"
+        );
+        drop(lock);
+        prepare_socket_dir(&dir).expect("free again");
+    }
+
+    #[test]
+    fn timer_options_become_host_arguments() {
+        let mut options = HostOptions::new("/s".into(), "/p".into());
+        assert!(options.timer_args().is_empty(), "host defaults by default");
+        options.disconnect_grace_ms = Some(250);
+        options.idle_exit_ms = Some(0);
+        assert_eq!(
+            options.timer_args(),
+            ["--disconnect-grace-ms", "250", "--idle-exit-ms", "0"]
+                .map(OsString::from)
+                .to_vec()
+        );
     }
 }

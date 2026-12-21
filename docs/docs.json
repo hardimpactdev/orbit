@@ -91,12 +91,14 @@
               "concepts/extensions",
               "concepts/upcloud",
               "concepts/ai-router",
+              "concepts/orbit-proxy",
               "concepts/vault",
               "concepts/documents",
               "concepts/conn",
               "concepts/clusters",
               "concepts/tasks",
               "concepts/factory",
+              "concepts/annotations",
               "concepts/metrics",
               "concepts/analytics"
             ]

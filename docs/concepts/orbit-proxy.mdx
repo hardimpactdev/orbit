@@ -1,0 +1,97 @@
+---
+title: "Orbit Proxy"
+description: "One proxy per host that gives every Instance two doors: an internet door on port 3128 and an Orbit-services door on port 8319, with one Instance identity and Hub-managed egress allow lists."
+---
+
+The **Orbit Proxy** is the only way an [Instance](/concepts/projects-and-instances) reaches anything outside its own container or VM. Each host that runs Instances, Linux and Mac, runs one Orbit Proxy with two doors: the **internet door** for public downloads and APIs, and the **Orbit-services door** for model requests and annotations on the Hub. Both doors know which Instance is calling, and the Hub decides which public domains each Instance may reach.
+
+<Note>The single Orbit Proxy is being built. Today each Linux host runs the internet door and the model forwarder as two separate services, and Mac VMs reach the internet without a proxy. Each section below says which parts are planned. See [What runs today](#what-runs-today).</Note>
+
+## The two doors
+
+The two doors listen on the host side of the Instance network and never share a dialer, so a request through one door can never reach what only the other door may reach:
+
+| Door | Port | Requests | Reaches | Credentials |
+| --- | --- | --- | --- | --- |
+| **Internet door** | `3128` | HTTP `CONNECT` and absolute-URI (`http://host/path`) proxy requests | Public IPv4 addresses only | None. The door adds no Orbit credential and strips guest Orbit identity headers. |
+| **Orbit-services door** | `8319` | Origin-form requests (`/v1/...`, `/api/v1/annotations...`) | The Hub origin only, on fixed routes | The Instance's own credential, checked against the source address it arrives from |
+
+The Hub is never an exception in the internet filter. The internet door treats a request for the Hub like any other destination and sends it without Orbit credentials, and the Orbit-services door has no route to anything but the Hub.
+
+### Internet door
+
+The internet door is the Instance's general egress. On Linux it runs today as `orbit-agent proxy` on `<bridge>:3128`:
+
+- **Admission:** It accepts clients only from the Instance network (the bridge subnet on Linux, the VM network on Mac).
+- **Destinations:** It refuses private routing names (`.orbit`, `.test`, `.prod` and `localhost`) before any DNS lookup, resolves each name once, and dials only global IPv4 addresses. Private and special IPv4 ranges and all IPv6 are refused at the socket.
+- **No Orbit credentials:** The door never adds a node proof, Hub token or model key to a request. It removes Orbit identity headers such as `X-Orbit-Instance` that a guest sends, so no upstream service can be told a request comes from Orbit. Removing guest identity headers is planned.
+- **Upstream proxy:** When the node has an `instance_proxy`, the door forwards through that parent proxy without local DNS. See [`node:add`](/api/node/add).
+- **Allow lists:** Before it dials, the door checks the calling Instance's effective allow list. See [Egress allow lists](#egress-allow-lists).
+
+Containers reach loopback, the bridge address and private routing names directly through their static `NO_PROXY`, so those never pass the internet door.
+
+### Orbit-services door
+
+The Orbit-services door is how an Instance reaches Orbit itself. It takes origin-form requests, matches them against a fixed route table, and forwards only matching requests to the Hub origin:
+
+- **Models:** the [AI Router](/concepts/ai-router#container-model-forwarder) model routes. The door checks the Instance's placeholder key, applies its task model guard and budget, and relays to the Hub, which alone adds the real provider credential.
+- **Annotations:** the annotation routes listed in [Routes the door forwards](/concepts/annotations#routes-the-door-forwards). The door forwards each request as the host, with its node proof and the calling Instance's ID, and the Hub narrows the caller to that Instance. Annotation routes are planned.
+
+Any other path is refused at the door. The caller's credential is only accepted from the source address of the Instance it belongs to, so a credential copied into another Instance is refused.
+
+## One Instance identity
+
+Both doors identify the caller the same way. The agent on the host holds the list of Instances that live on it, each with its network address and its credential, and publishes that **owner list** to the Orbit Proxy whenever an Instance is created, moved or destroyed. The proxy trusts only that list:
+
+- A connection's source address names the Instance. An address that belongs to no current Instance is refused, and an address reused by a new Instance never inherits the old Instance's identity.
+- On the Orbit-services door, the credential must belong to the same Instance as the source address.
+- Nothing a guest sends, such as an `X-Orbit-Instance` header, changes who the proxy thinks is calling.
+
+The model forwarder already identifies Linux containers this way. Sharing one owner list between both doors, and using it on Mac, is planned.
+
+## Egress allow lists
+
+The Hub decides which public domains an Instance may reach through the internet door. There are two lists, both planned:
+
+| List | Where it is set | Applies to |
+| --- | --- | --- |
+| **Global allow list** | A Hub setting | Every Instance on every host |
+| **Project allow list** | A Project setting | Every Instance of that [Project](/concepts/projects-and-instances#projects) |
+
+The effective list for an Instance is the union of the global list and its Project's list. Both lists start empty, and an empty union allows every public IPv4 destination. Once either list has an entry, the internet door admits only hostnames that match the union and refuses the rest. There are no deny lists.
+
+Each entry is a hostname. An entry without a leading dot (`api.github.com`) matches that exact name. An entry with a leading dot (`.npmjs.org`) matches the domain and every subdomain (`npmjs.org`, `registry.npmjs.org`). The allow list narrows the internet door only: a listed name that resolves to a private or IPv6 address is still refused.
+
+The Project allow list is separate from the Project's `external_domains`, which tell [annotations](/concepts/annotations) which outside domains belong to the Project's app and grant no network access. Egress allow lists work whether or not [AI Router](/concepts/ai-router) is enabled. Model access and budgets stay with AI Router and its task model guard.
+
+## Mac hosts
+
+On a Mac, the Orbit Proxy serves the VMs on the host's shared VM network (`192.168.64.1`). The Orbit-services door listens on `192.168.64.1:8319`, where the model forwarder runs today. The internet door is planned for `192.168.64.1:3128`, and rolls out in two steps:
+
+1. **Log only:** Guests are pointed at the internet door, and the proxy logs each request and what the allow lists would decide, without refusing anything.
+2. **Block:** A `pf` rule on the host drops VM traffic that does not go to one of the two doors, so a VM cannot bypass the proxy by connecting out directly.
+
+## Restarts and updates
+
+The Orbit Proxy runs in its own service, so agent restarts and updates never touch it: a systemd unit on Linux and a launchd job on Mac. When the proxy itself restarts or updates, it stops accepting new connections and lets open downloads, `CONNECT` tunnels and model streams finish before it exits, instead of dropping them. Draining on restart is planned.
+
+## What runs today
+
+Until the single Orbit Proxy ships, each host runs two separate pieces with different identities and policies:
+
+| Piece | Linux | Mac |
+| --- | --- | --- |
+| Internet egress on `:3128` | `orbit-agent proxy` in `orbit-proxy.service`, as the dedicated `orbit-proxy` user | None |
+| Model forwarder on `:8319` | `orbit-agent ai-forwarder` in `orbit-ai-forwarder.service`, as root | Inside the agent |
+
+These gaps remain:
+
+- **Mac VMs have unrestricted internet.** They reach the internet directly through the host's NAT, without any proxy or filter.
+- **Allow lists have no writer.** The internet door can enforce a per-Instance domain allow list, but nothing on the Hub sets one, so every Instance may reach every public IPv4 destination.
+- **Two identities, two policies.** The model forwarder runs as root in its own unit on Linux and inside the agent on Mac, and it keeps its own list of Instances apart from the internet door.
+
+## Next steps
+
+- See how model requests use the Orbit-services door in [AI Router](/concepts/ai-router#container-model-forwarder).
+- See how Instances will call annotation routes in [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
+- See how `app-dev` prepares the bridge and the internet door in [The `app-dev` host setup and egress proxy](/concepts/nodes-and-roles#the-app-dev-host-setup-and-egress-proxy).

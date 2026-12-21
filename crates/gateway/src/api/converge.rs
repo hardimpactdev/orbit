@@ -356,8 +356,14 @@ mod tests {
         }
     }
 
-    /// The node reports `roles` installed, each in sync or not.
+    /// The node reports `roles` installed, each in sync or not, while online.
     async fn report(state: &TestState, name: &str, roles: &[(&str, bool)]) {
+        let now = Utc::now();
+        if !state.presence.is_online(name) {
+            state
+                .presence
+                .test_put(crate::presence::test_beat(name), now);
+        }
         let roles = roles
             .iter()
             .map(|(r, in_sync)| {
@@ -383,13 +389,14 @@ mod tests {
                 broker: None,
                 dns_resolution: None,
                 instance_power: Default::default(),
+                vm_observations: Default::default(),
                 vm_templates: Vec::new(),
                 lan_addresses: Vec::new(),
                 agent: None,
                 boot_id: None,
                 seq: 0,
                 node: name.into(),
-                observed_at: Utc::now(),
+                observed_at: now,
                 roles,
                 tools: BTreeMap::new(),
                 tool_names: BTreeMap::new(),
@@ -412,7 +419,7 @@ mod tests {
                 }),
                 reserved: BTreeMap::new(),
             },
-            Utc::now(),
+            now,
         );
     }
 
@@ -430,7 +437,7 @@ mod tests {
                 .await
                 .unwrap();
             report(&state, name, &[(role, true)]).await;
-            let mut observed = state.node_states.fresh(name, Utc::now()).unwrap();
+            let mut observed = state.node_states.latest(name).unwrap();
             let firewall = observed.firewall.as_mut().unwrap();
             firewall.transport_ports.as_mut().unwrap().realtime = NonZeroU16::new(4423);
             state.node_states.record(observed, Utc::now());
@@ -639,7 +646,7 @@ mod tests {
     }
 
     fn report_apt(state: &TestState, packages: &[(&str, &str)]) {
-        let mut observed = state.node_states.fresh("n1", Utc::now()).unwrap();
+        let mut observed = state.node_states.latest("n1").unwrap();
         observed.tools.insert(
             "apt".into(),
             packages
@@ -955,7 +962,7 @@ mod tests {
             .await
             .unwrap();
         report(&state, "n1", &[("gateway", true)]).await;
-        let mut observed = state.node_states.fresh("n1", Utc::now()).unwrap();
+        let mut observed = state.node_states.latest("n1").unwrap();
         observed
             .firewall
             .as_mut()
@@ -1000,7 +1007,7 @@ mod tests {
         let doctor_path = "/api/v1/nodes/prod1/doctor";
         let (_, before) = call(&state, Method::GET, doctor_path, None).await;
         assert_eq!(before["data"]["health"], "healthy", "{before}");
-        let mut observed = state.node_states.fresh("prod1", Utc::now()).unwrap();
+        let mut observed = state.node_states.latest("prod1").unwrap();
         observed.fleet_root_ca_sha256 = Some("missing".into());
         state.node_states.record(observed, Utc::now());
 
@@ -1035,7 +1042,12 @@ mod tests {
         let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
         let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "failed");
-        assert_eq!(done["error"], "n1: node is offline");
+        assert!(
+            done["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("has no seal key yet")),
+            "drifted node must attempt to dispatch an order: {done}"
+        );
 
         report(&state, "n1", &[("websocket", true)]).await;
         let (_, body) = post(
@@ -1046,7 +1058,12 @@ mod tests {
         .await;
         assert_eq!(body["data"]["input"], json!({"roles": null, "full": true}));
         let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["error"], "n1: node is offline");
+        assert!(
+            done["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("has no seal key yet")),
+            "full converge must ignore in-sync state and attempt to dispatch an order: {done}"
+        );
         // A failed converge keeps an active role active.
         let roles = db::list_roles("n1").await.unwrap();
         assert_eq!(roles[0].status, "active");
@@ -1549,5 +1566,49 @@ mod tests {
                 format!("Role [{singleton}] is already assigned to node [{a}].")
             );
         }
+    }
+
+    #[laravel::test(app = with_converge_agent)]
+    async fn converge_skips_quiet_online_node_past_75s_and_does_not_skip_offline_node(
+        app: Application,
+    ) {
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        node("n1", &[("websocket", "active")]).await;
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("n1", now).await.unwrap();
+        report(&state, "n1", &[("websocket", true)]).await;
+
+        // Age the recorded state past 75 s while keeping n1 online: converge still skips all work.
+        let old_at = now - chrono::TimeDelta::minutes(10);
+        let mut old_state = state.node_states.latest("n1").unwrap();
+        old_state.observed_at = old_at;
+        state.node_states.record(old_state, old_at);
+
+        let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            done["result"]["nodes"]["n1"]["status"], "unchanged",
+            "{done}"
+        );
+        assert!(agent.runs().is_empty(), "quiet online node needs no order");
+
+        // Take n1 offline: converge must not treat its cached state as unchanged.
+        crate::presence::test_heartbeat("n1", old_at).await.unwrap();
+        let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("node is offline")),
+            "{done}"
+        );
     }
 }

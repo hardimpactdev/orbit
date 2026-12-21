@@ -639,6 +639,11 @@ impl<E: Env> Mapper<E> {
     pub fn stop_background_work(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
         self.end_running_subagents("cancelled", &mut out);
+        self.clear_background_work(&mut out);
+        out
+    }
+
+    fn clear_background_work(&mut self, out: &mut Vec<Out>) {
         let shown = self
             .last_provider_thread
             .as_ref()
@@ -652,9 +657,8 @@ impl<E: Env> Mapper<E> {
         self.wake.clear();
         self.continuation_requested = false;
         if had {
-            self.emit_roster(&mut out);
+            self.emit_roster(out);
         }
-        out
     }
 
     /// The uuid of the prompt written for the running turn: frames before its echo may
@@ -1879,17 +1883,20 @@ impl<E: Env> Mapper<E> {
         self.cancel_all_pending(&mut out);
         let stopped = expected || self.turn.as_ref().is_some_and(|t| t.interrupt_requested);
         out.extend(self.end_process_subagents(self.process_generation, stopped));
+        if self.turn.is_none() {
+            // The CLI owns its background tasks even between turns. Drop owed wakes too,
+            // so the last published roster cannot keep the thread working forever.
+            self.clear_background_work(&mut out);
+            return out;
+        }
         self.wake.clear();
         self.continuation_requested = false;
         self.wakes.clear();
         // An exited process loses its wakeup.
         self.scheduled.clear();
         self.has_session_crons = false;
-        let Some(turn) = &self.turn else {
-            return out;
-        };
-        if !turn.interrupt_requested
-            && let Some(turn) = self.turn.as_mut()
+        if let Some(turn) = self.turn.as_mut()
+            && !turn.interrupt_requested
         {
             // The process can no longer read these prompts. Leave the app messages pending.
             turn.pending_steers.clear();

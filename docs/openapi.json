@@ -2230,7 +2230,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation. A fresh report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
+        "description": "Starts a `node.converge` Operation. While the node is online, its latest state report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -30521,7 +30521,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the state is offline, the last check-in this Gateway saw, or null if it saw none. Null in every other state."
+            "description": "When the state is offline, when the node went offline (persisted across Hub restarts), or null if unknown. Null in every other state."
           }
         }
       },
@@ -31090,7 +31090,7 @@
         "properties": {
           "status": {
             "$ref": "#/components/schemas/HealthStatus",
-            "description": "`ok` when the query resolved, `failing` when a fresh probe got no address, else `unknown`."
+            "description": "`ok` when the query resolved, `failing` when the online node's latest probe got no address, else `unknown`."
           },
           "reason": {
             "oneOf": [
@@ -31249,10 +31249,10 @@
           },
           "verified": {
             "type": "boolean",
-            "description": "Whether fresh evidence shows the intended destination and nothing else. True exactly when `status` is `ok`."
+            "description": "Whether the online node's latest probe shows the intended destination and nothing else. True exactly when `status` is `ok`."
           }
         },
-        "description": "The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read from the private DNS probe; never claimed verified without fresh evidence of the intended destination alone."
+        "description": "The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read from the online node's latest private DNS probe; never claimed verified without live evidence of the intended destination alone."
       },
       "Node": {
         "type": "object",
@@ -31323,7 +31323,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether the OS reports that a reboot is required. Null without a fresh node report."
+            "description": "Whether the OS reports that a reboot is required. Null when the node has not reported state yet."
           },
           "name": {
             "type": "string",
@@ -31366,7 +31366,11 @@
           },
           "online": {
             "type": "boolean",
-            "description": "True when the node agent made a presence put within the last 15 seconds."
+            "description": "True while the node agent holds a live main NATS connection (or is inside its 10-second disconnect grace window)."
+          },
+          "possibly_outdated": {
+            "type": "boolean",
+            "description": "True while a managed node is offline; its last reported state (`reboot_required`, `kernel`, `time`, `dns`, `drift`) is kept and may be outdated since `agent.since`."
           },
           "last_seen": {
             "type": [
@@ -31374,7 +31378,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "UTC timestamp when the NATS server stored the node's last presence put this Gateway saw, or null when it saw none since it started."
+            "description": "UTC timestamp of the latest main NATS connection or state report this Gateway saw for the node, or null when it saw none since it started."
           },
           "version": {
             "type": [
@@ -31397,7 +31401,7 @@
               "offline",
               "agentless"
             ],
-            "description": "Operator nodes report agentless. Agent nodes with no check-in within the last 15 seconds report offline. Online nodes report drifted when an item differs from its desired state, unverified when an item cannot be checked and no drift is known, or healthy when all items match."
+            "description": "Operator nodes report agentless. Offline or unseen agent nodes report offline. Online nodes report drifted when an item differs from its desired state, unverified when an item cannot be checked and no drift is known, or healthy when all items match."
           },
           "drift": {
             "type": "object",
@@ -31924,9 +31928,10 @@
             "enum": [
               "conn_host",
               "conn_instance",
-              "nats"
+              "nats",
+              "remote_control"
             ],
-            "description": "The target: a host Conn Server, an Instance's Conn Server, or the NATS server's connections."
+            "description": "The target: a host Conn Server, an Instance's Conn Server, the NATS server's connections, or a Mac host's live Remote Control connections (`serving_node` names the host)."
           },
           "serving_node": {
             "type": "string",
@@ -32855,6 +32860,8 @@
           "kind",
           "candidate_instance_id",
           "release",
+          "ip",
+          "remote_control",
           "never_sleep",
           "metrics",
           "created_at",
@@ -33067,7 +33074,26 @@
               "awake",
               "asleep"
             ],
-            "description": "Whether the development Instance's container runs (`awake`) or sleeps after `instance:sleep` (`asleep`). A wake, a visit to its Route or a transfer makes it `awake`."
+            "description": "Whether the development Instance's container runs (`awake`) or sleeps after `instance:sleep` (`asleep`). A wake, a visit to its Route or a transfer makes it `awake`. A macOS VM follows its state link: an open link makes it `awake`, a closed one `asleep`; a VM whose link never opened keeps its power."
+          },
+          "ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A macOS VM's IPv4 address, as its state link last reported it. Null for a Linux Instance, before the VM's link reported an address and after it stopped."
+          },
+          "remote_control": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ready",
+              "not_ready",
+              null
+            ],
+            "description": "Whether a macOS VM's Remote Control accepts viewers, as its state link last reported it: `ready`, or `not_ready` while it starts or once the VM stopped. Null for an Instance whose link never opened: a Linux Instance, or a clone created before the link."
           },
           "deployment_branch": {
             "type": [
@@ -37548,6 +37574,424 @@
             },
             "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
             "title": "HubTaskState"
+          },
+          "delivery_revisions": {
+            "type": "array",
+            "description": "Only on `task:show` (`GET /api/v1/tasks/{task}`) and its MCP tool for a top-level task, never on a subtask, `task:list` rows or a broadcast. Each published revision of the task, oldest first, with its delivery stages; empty before the first publication. Read from the Gateway's records only.",
+            "items": {
+              "type": "object",
+              "required": [
+                "revision",
+                "commit",
+                "published_at",
+                "current",
+                "stages"
+              ],
+              "properties": {
+                "revision": {
+                  "type": "integer",
+                  "description": "The revision's number, from 1 for the first published revision, oldest first."
+                },
+                "commit": {
+                  "type": "string",
+                  "description": "The published commit, lowercase hex."
+                },
+                "published_at": {
+                  "type": "string",
+                  "description": "When this revision was published (RFC 3339)."
+                },
+                "current": {
+                  "type": "boolean",
+                  "description": "Whether this is the latest published revision. Only the latest has a live pull request, queue, merge, deployment, verification or preview."
+                },
+                "stages": {
+                  "type": "object",
+                  "required": [
+                    "review",
+                    "checks",
+                    "preview",
+                    "pr",
+                    "queue",
+                    "merge",
+                    "deployment",
+                    "verification"
+                  ],
+                  "properties": {
+                    "review": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The latest review receipt for the commit: `passed` (approved), `failed` (changes requested), `blocked`, or `not_applicable` when none was recorded."
+                    },
+                    "checks": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check the Gateway ran on the delivered commit (`passed`, `failed`, or `pending` while unverified)."
+                    },
+                    "preview": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`."
+                    },
+                    "pr": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The pull request: `active` while open, `passed` once merged, `failed` when closed unmerged or the task was cancelled, and `superseded` for an earlier revision."
+                    },
+                    "queue": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The merge queue: `pending`, `blocked` by a dequeue or an admission refusal, `passed` once merged, and `not_applicable` when the Project has `auto_merge` off or the task was cancelled."
+                    },
+                    "merge": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The merge: `pending` until merged, then `passed` with the merge commit as `detail`."
+                    },
+                    "deployment": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The deployment of the merge commit: `pending` until a deployment outcome is recorded (also when the Project has no production Instance), `passed` when verified, `failed` when failed or rolled back. `not_applicable` for an earlier revision, a cancelled task, or a merge recorded without its merge commit."
+                    },
+                    "verification": {
+                      "type": "object",
+                      "required": [
+                        "state",
+                        "detail",
+                        "url",
+                        "at"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "active",
+                            "pending",
+                            "failed",
+                            "blocked",
+                            "superseded",
+                            "not_applicable"
+                          ],
+                          "description": "The stage's state."
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A short recorded fact about the state, such as a failed check's name or the merge commit, otherwise null."
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "A link for the stage, such as the pull request or the preview, otherwise null."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
+                        }
+                      },
+                      "description": "The verification of the deployed release: `passed` only when a verified deployment settled, `failed` when it failed or was rolled back, otherwise `pending`; `not_applicable` as for `deployment`."
+                    }
+                  },
+                  "description": "Each delivery stage of this revision. Every stage is always present; one that does not apply says `not_applicable`."
+                }
+              },
+              "description": "One published revision of a top-level task, on `GET /api/v1/tasks/{task}` only: the first publication, a correction round or a conflict round that put a new commit on the task's pull request. Read from the Gateway's records only, so it never asks GitHub and never wakes the task instance.",
+              "title": "TaskDeliveryRevision"
+            }
           }
         }
       },

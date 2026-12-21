@@ -50,7 +50,8 @@ fn clone_boot_and_destroy_a_real_template() {
         "conn": {"listen": listen, "port": port, "title": "Smoke"},
     });
     let state = tempfile::tempdir().expect("state folder");
-    let created = create(None, state.path(), &routes, &smoke_model, &params);
+    let links = super::Links::in_dir(&state.path().join("vm-link"));
+    let created = create(None, state.path(), &routes, &links, &smoke_model, &params);
     let output = match created {
         Ok(output) => output,
         Err(error) => {
@@ -78,6 +79,7 @@ fn clone_boot_and_destroy_a_real_template() {
         None,
         state.path(),
         &routes,
+        &links,
         &json!({"instance_id": instance_id}),
     )
     .expect("destroy");
@@ -95,6 +97,7 @@ fn clone_boot_and_destroy_a_real_template() {
         None,
         state.path(),
         &routes,
+        &links,
         &json!({"instance_id": instance_id}),
     )
     .expect("destroy again");
@@ -121,12 +124,13 @@ fn conn_session_round_trips_through_a_real_clone() {
     let instance_id = 9_100_000_000 + u64::from(std::process::id());
     let state = tempfile::tempdir().expect("state folder");
     let (routes, listen) = smoke_routes();
+    let links = super::Links::in_dir(&state.path().join("vm-link"));
     let params = json!({
         "instance_id": instance_id,
         "vm_template": {"name": template},
         "conn": {"listen": listen, "port": port, "title": "Smoke"},
     });
-    create(None, state.path(), &routes, &smoke_model, &params).expect("create");
+    create(None, state.path(), &routes, &links, &smoke_model, &params).expect("create");
     let guest = guest(state.path(), || Ok(None));
     let seal = orbit_proto::seal::SealKey::generate();
     let issue = IssueParams {
@@ -164,6 +168,7 @@ fn conn_session_round_trips_through_a_real_clone() {
         None,
         state.path(),
         &routes,
+        &links,
         &json!({"instance_id": instance_id}),
     )
     .expect("destroy");

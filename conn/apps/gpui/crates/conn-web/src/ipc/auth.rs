@@ -185,6 +185,10 @@ pub struct PeerIdentity {
     pub uid: u32,
     /// The peer's signing identifier, when its requirement looked at its signature.
     pub signing_identifier: Option<String>,
+    /// The code directory hash of the peer's running code (`kSecCodeInfoUnique`), when the
+    /// Security framework reported one. Compare it with [`executable_cdhash`] to tell whether the
+    /// peer runs exactly a given binary.
+    pub cdhash: Option<Vec<u8>>,
 }
 
 /// Why a peer was refused.
@@ -313,9 +317,16 @@ pub(crate) fn authenticate(
             actual: if uid == expected { token.euid() } else { uid },
         });
     }
-    let signing_identifier = match requirement {
+    let (signing_identifier, cdhash) = match requirement {
         #[cfg(not(conn_web_official_release))]
-        PeerRequirement::SameUser => None,
+        PeerRequirement::SameUser => {
+            // Nothing is required of the signature; its hash is reported when there is one.
+            let cdhash = guest_code(&token)
+                .ok()
+                .and_then(|code| signing_info(&code).ok())
+                .and_then(|info| info.cdhash);
+            (None, cdhash)
+        }
         #[cfg(not(conn_web_official_release))]
         PeerRequirement::AdHocIdentifier { identifier } => {
             let code = guest_code(&token)?;
@@ -327,7 +338,7 @@ pub(crate) fn authenticate(
                     actual: info.identifier,
                 });
             }
-            info.identifier
+            (info.identifier, info.cdhash)
         }
         PeerRequirement::DeveloperId { identifier, .. }
         | PeerRequirement::DeveloperIdPinned { identifier, .. } => {
@@ -349,14 +360,41 @@ pub(crate) fn authenticate(
             {
                 return Err(PeerRejection::NotHardened);
             }
-            info.identifier
+            (info.identifier, info.cdhash)
         }
     };
     Ok(PeerIdentity {
         pid: token.pid(),
         uid,
         signing_identifier,
+        cdhash,
     })
+}
+
+/// The code directory hash (`kSecCodeInfoUnique`) of the executable or bundle at `path`, as
+/// signed on disk; `None` when it is unsigned or cannot be read. The signature is not validated
+/// here: compare it with an authenticated [`PeerIdentity::cdhash`].
+#[must_use]
+pub fn executable_cdhash(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = path.as_os_str().as_bytes();
+    let length = sys::CFIndex::try_from(bytes.len()).ok()?;
+    // SAFETY: `bytes` is valid for `length` bytes for the duration of the call; a null allocator
+    // selects the default one. The result is a +1 reference or null.
+    let url = CfOwned::new(unsafe {
+        sys::CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), length, 0)
+    })?;
+    let mut code: sys::CFTypeRef = std::ptr::null();
+    // SAFETY: `url` is a valid `CFURL`; `code` is a writable out-pointer receiving a +1
+    // reference on success.
+    let status = unsafe {
+        sys::SecStaticCodeCreateWithPath(url.as_ptr(), sys::K_SEC_CS_DEFAULT_FLAGS, &raw mut code)
+    };
+    if status != 0 {
+        return None;
+    }
+    let code = CfOwned::new(code)?;
+    signing_info(&code).ok()?.cdhash
 }
 
 /// The signing identifier of this process, as a peer would see it.
@@ -443,6 +481,7 @@ fn check_validity(code: &CfOwned, requirement: Option<&CfOwned>) -> Result<(), i
 struct SigningInfo {
     identifier: Option<String>,
     flags: u64,
+    cdhash: Option<Vec<u8>>,
 }
 
 fn signing_info(code: &CfOwned) -> Result<SigningInfo, PeerRejection> {
@@ -462,14 +501,20 @@ fn signing_info(code: &CfOwned) -> Result<SigningInfo, PeerRejection> {
     let info = CfOwned::new(info).ok_or(PeerRejection::Signature(-1))?;
     // SAFETY: `info` is a valid dictionary and the keys are immutable framework constants; the
     // returned values are borrowed from `info`, which outlives their use below.
-    let (identifier, flags) = unsafe {
+    let (identifier, flags, cdhash) = unsafe {
         let identifier = sys::CFDictionaryGetValue(info.as_ptr(), sys::kSecCodeInfoIdentifier);
         let flags = sys::CFDictionaryGetValue(info.as_ptr(), sys::kSecCodeInfoFlags);
-        (sys::string_value(identifier), sys::number_value(flags))
+        let unique = sys::CFDictionaryGetValue(info.as_ptr(), sys::kSecCodeInfoUnique);
+        (
+            sys::string_value(identifier),
+            sys::number_value(flags),
+            sys::data_value(unique),
+        )
     };
     Ok(SigningInfo {
         identifier,
         flags: flags.and_then(|f| u64::try_from(f).ok()).unwrap_or(0),
+        cdhash: cdhash.filter(|hash| !hash.is_empty()),
     })
 }
 
@@ -573,5 +618,35 @@ mod tests {
             identifier.as_deref().is_some_and(|id| !id.is_empty()),
             "SecCodeCopySelf identifier: {identifier:?}"
         );
+    }
+
+    #[test]
+    fn a_peer_reports_the_cdhash_its_executable_carries_on_disk() {
+        let exe = std::env::current_exe().expect("current exe");
+        let on_disk = executable_cdhash(&exe).expect("the test binary is signed (ad hoc)");
+        assert!(on_disk.len() >= 20, "a code directory hash: {on_disk:?}");
+        assert_eq!(
+            executable_cdhash(std::path::Path::new("/nonexistent/conn-cef-host")),
+            None,
+            "no file, no hash"
+        );
+        // This process is its own peer over a socket pair.
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        use std::os::fd::AsFd as _;
+        #[cfg(not(conn_web_official_release))]
+        {
+            let peer = authenticate(a.as_fd(), &PeerRequirement::SameUser).expect("same user");
+            assert_eq!(
+                peer.cdhash.as_deref(),
+                Some(on_disk.as_slice()),
+                "same user"
+            );
+            let identifier = own_signing_identifier().expect("identifier");
+            let peer = authenticate(a.as_fd(), &PeerRequirement::AdHocIdentifier { identifier })
+                .expect("ad hoc");
+            assert_eq!(peer.cdhash, Some(on_disk), "ad hoc identifier");
+        }
+        #[cfg(conn_web_official_release)]
+        let _ = a;
     }
 }

@@ -35,13 +35,15 @@ pub(crate) enum VmpalCommand {
     /// `clone <template> --name <clone>`: a copy-on-write copy of a shut-down template, which is not changed.
     Clone { template: String, clone: String },
     /// `set <name> --network on --network-mode shared --forward <host_port>:3773 [--forward <remote_control>:3780]
-    /// --clipboard off --drag-and-drop off [--display <preset>]`: NAT networking switched on, the Conn Server forward,
-    /// the Remote Control forward when the Instance has its port, no clipboard or drag-and-drop sharing with the host
-    /// and, for a task VM, its display.
+    /// [--vsock-forward 5780:<vm_link>:to-mac] --clipboard off --drag-and-drop off [--display <preset>]`: NAT
+    /// networking switched on, the Conn Server forward, the Remote Control forward when the Instance has its port, the
+    /// guest's state link into the host socket the Technician listens on ([`orbit_proto::vm_link`]), no clipboard or
+    /// drag-and-drop sharing with the host and, for a task VM, its display.
     Configure {
         name: String,
         host_port: u16,
         remote_control: Option<u16>,
+        vm_link: Option<String>,
         display: Option<DisplayPreset>,
     },
     /// `set <name> --unshare <folder>`: removes one shared folder, named by its path or its name.
@@ -95,6 +97,7 @@ impl VmpalCommand {
                 name,
                 host_port,
                 remote_control,
+                vm_link,
                 display,
             } => {
                 let mut args = vec![
@@ -111,6 +114,12 @@ impl VmpalCommand {
                     args.extend([
                         "--forward".to_owned(),
                         format!("{port}:{}", orbit_proto::remote_control::GUEST_PORT),
+                    ]);
+                }
+                if let Some(socket) = vm_link {
+                    args.extend([
+                        "--vsock-forward".to_owned(),
+                        format!("{}:{socket}:to-mac", orbit_proto::vm_link::VSOCK_PORT),
                     ]);
                 }
                 args.extend([
@@ -280,6 +289,7 @@ mod tests {
                 name: "orbit-task-7".into(),
                 host_port: 41000,
                 remote_control: None,
+                vm_link: None,
                 display: None,
             }
             .args(),
@@ -303,6 +313,7 @@ mod tests {
                 name: "orbit-task-7".into(),
                 host_port: 41000,
                 remote_control: Some(41001),
+                vm_link: Some("/var/run/orbit-vm-link/7.sock".into()),
                 display: Some(DisplayPreset::Retina1440x900),
             }
             .args(),
@@ -317,6 +328,8 @@ mod tests {
                 "41000:3773",
                 "--forward",
                 "41001:3780",
+                "--vsock-forward",
+                "5780:/var/run/orbit-vm-link/7.sock:to-mac",
                 "--clipboard",
                 "off",
                 "--drag-and-drop",

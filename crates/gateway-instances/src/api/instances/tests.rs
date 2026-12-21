@@ -2178,6 +2178,7 @@ fn applied_report(
         broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
+        vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
         agent: None,
@@ -2270,6 +2271,22 @@ async fn a_staged_default_needs_a_fleet_and_a_node_that_applied_nesting(app: App
     );
     s.node_states
         .record(applied_report("dev", &settings, true), Utc::now());
+    // Offline node is refused even with an applied report.
+    let (_, body) = create(&s, stage.clone()).await;
+    assert_eq!(
+        code(&body),
+        "instance.nested_fleet_unavailable",
+        "offline node refused"
+    );
+
+    // Online node with a report older than 75 s still counts as ready.
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let quiet_at = Utc::now() - chrono::TimeDelta::minutes(10);
+    let mut old_applied = applied_report("dev", &settings, true);
+    old_applied.observed_at = quiet_at;
+    s.node_states.record(old_applied, quiet_at);
     let (status, body) = create(&s, stage.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
@@ -3316,3 +3333,45 @@ async fn instance_list_and_show_expose_is_task_and_purpose(app: Application) {
 }
 
 mod replication;
+
+#[laravel::test(app = crate::app::testing)]
+async fn show_and_list_expose_the_vm_observations_ip_and_remote_control(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    let linked = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let never = instance_on("dev", "blog", "laravel-app", status::ACTIVE).await;
+    idb::set_vm_observation(linked, Some("192.168.64.5"), "ready", Utc::now())
+        .await
+        .unwrap();
+
+    let (st, body) = call(&s, Method::GET, &format!("{I}/{linked}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["ip"], "192.168.64.5");
+    assert_eq!(body["data"]["remote_control"], "ready");
+    // An Instance whose link never opened shows neither.
+    let (st, body) = call(&s, Method::GET, &format!("{I}/{never}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["ip"], Value::Null);
+    assert_eq!(body["data"]["remote_control"], Value::Null);
+
+    let (st, list) = call(&s, Method::GET, &format!("{I}?node=dev"), None).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let item = |id: i64| {
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(item(linked)["ip"], "192.168.64.5");
+    assert_eq!(item(linked)["remote_control"], "ready");
+    assert_eq!(item(never)["ip"], Value::Null);
+    assert!(
+        item(never)
+            .as_object()
+            .unwrap()
+            .contains_key("remote_control")
+    );
+}

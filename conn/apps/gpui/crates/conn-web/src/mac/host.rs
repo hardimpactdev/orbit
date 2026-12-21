@@ -24,7 +24,12 @@ unsafe extern "C" {
 
 static STATE: Mutex<WebRuntimeState> = Mutex::new(WebRuntimeState::NotInstalled);
 static INITIALIZE_CALLED: AtomicBool = AtomicBool::new(false);
-/// This process's hold on the browser profile ([`crate::profile_lock`]), kept for its lifetime.
+/// `cef_initialize` succeeded, so `cef::shutdown` is owed.
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// This process's hold on the browser profile ([`crate::profile_lock`]). Taken before CEF
+/// starts and released by [`release_profile_lock`] right after `cef::shutdown()` (or once CEF
+/// can no longer start), never later: the persistent host gives up its socket directory's
+/// `host.lock` only after this, so a successor never finds the profile still held.
 static PROFILE_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
 /// The last start found another process holding the browser profile.
 static PROFILE_BUSY: AtomicBool = AtomicBool::new(false);
@@ -404,13 +409,37 @@ pub(crate) fn pump() {
 }
 
 /// Shuts down CEF started with [`start_pumped`]; every view must be closed and pumped out
-/// first.
+/// first. Then releases the browser profile, also when the start failed after taking it, so the
+/// caller may hand the profile on as soon as this returns. Idempotent.
 pub(crate) fn shutdown_pumped() {
-    if INITIALIZE_CALLED.load(Ordering::Acquire) && !SHUT_DOWN.swap(true, Ordering::AcqRel) {
+    if INITIALIZED.load(Ordering::Acquire) && !SHUT_DOWN.swap(true, Ordering::AcqRel) {
         super::profile::forget_panel_contexts();
+        // Writes every profile's cookies and storage to disk.
         cef::shutdown();
         set_state(WebRuntimeState::Failed("Chromium was shut down".into()));
     }
+    if INITIALIZED.load(Ordering::Acquire) || INITIALIZE_CALLED.load(Ordering::Acquire) {
+        // CEF is done with the profile (or never got to use it) and cannot start again here.
+        release_profile_lock();
+    }
+}
+
+/// Lets go of the browser profile ([`PROFILE_LOCK`]). Idempotent.
+fn release_profile_lock() {
+    let file = PROFILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    // Closing the file releases its lock.
+    drop(file);
+}
+
+/// Whether this process holds the browser profile's lock.
+pub(crate) fn holds_profile_lock() -> bool {
+    PROFILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
 }
 
 fn start_inner(options: StartOptions, pumped: bool) -> Result<(), WebError> {
@@ -543,8 +572,11 @@ fn start_inner(options: StartOptions, pumped: bool) -> Result<(), WebError> {
         if initialized != 1 {
             let why = format!("cef_initialize failed with exit code {}", get_exit_code());
             set_state(WebRuntimeState::Failed(why.clone()));
+            // CEF cannot start again in this process: the profile is free for another.
+            release_profile_lock();
             return Err(WebError::Runtime(why));
         }
+        INITIALIZED.store(true, Ordering::Release);
         return Ok(());
     }
     PENDING.with(|pending| {
@@ -568,10 +600,12 @@ fn start_inner(options: StartOptions, pumped: bool) -> Result<(), WebError> {
                 set_state(WebRuntimeState::Failed(why));
                 return;
             }
+            INITIALIZED.store(true, Ordering::Release);
             run_message_loop();
             if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                 // Writes every profile's cookies and storage to disk.
                 cef::shutdown();
+                release_profile_lock();
                 set_state(WebRuntimeState::Failed("Chromium was shut down".into()));
                 SHUT_DOWN.store(true, Ordering::Release);
             }

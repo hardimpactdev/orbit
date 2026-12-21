@@ -700,21 +700,27 @@ impl CefBackend {
             .map_err(|err| BackendError(format!("{}: {err}", options.profile_dir.display())))?;
         let arm_dir = profile_dir.join("host-arm");
         create_private_dir(&arm_dir)?;
+        // From here on a failure shuts CEF down (when it initialized) and releases the profile
+        // before it returns, so the host's exit hands the profile on cleanly.
+        let failed = |why: String| {
+            runtime.shutdown_pumped();
+            BackendError(why)
+        };
         runtime
             .start_pumped(StartOptions {
                 // Never a DevTools port: CDP stays in-process.
                 remote_debugging_port: None,
                 profile_dir: Some(profile_dir),
             })
-            .map_err(|err| BackendError(format!("start CEF: {err}")))?;
+            .map_err(|err| failed(format!("start CEF: {err}")))?;
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
             pump();
             match runtime.state() {
                 WebRuntimeState::Running => break,
-                WebRuntimeState::Failed(why) => return Err(BackendError(why)),
+                WebRuntimeState::Failed(why) => return Err(failed(why)),
                 _ if Instant::now() > deadline => {
-                    return Err(BackendError("CEF did not start in time".into()));
+                    return Err(failed("CEF did not start in time".into()));
                 }
                 _ => std::thread::sleep(Duration::from_millis(5)),
             }
@@ -744,7 +750,9 @@ impl CefBackend {
         })
     }
 
-    /// Closes every view, pumps while they go, and shuts Chromium down.
+    /// Closes every view, pumps while they go, and shuts Chromium down, which writes every
+    /// profile to disk and then releases the browser profile's lock: when this returns another
+    /// host may start on the same profile.
     pub fn shutdown(mut self) {
         for (_, page) in std::mem::take(&mut self.pages) {
             host_page::disarm(&page.arm);
@@ -756,7 +764,11 @@ impl CefBackend {
             pump();
             std::thread::sleep(Duration::from_millis(5));
         }
-        WebRuntime::global().shutdown_pumped();
+        let runtime = WebRuntime::global();
+        runtime.shutdown_pumped();
+        if runtime.holds_profile_lock() {
+            eprintln!("conn-cef-host: the browser profile is still locked after shutdown");
+        }
     }
 
     fn page(&self, page: PageId) -> Result<&CefPage, BackendError> {

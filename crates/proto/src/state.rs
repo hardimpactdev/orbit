@@ -48,9 +48,6 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 /// How often the observer reads the node again and republishes its state when nothing changed.
 pub const STATE_INTERVAL_SECS: u64 = 30;
 
-/// The Gateway trusts a state younger than this to skip work: two intervals and some slack.
-pub const STATE_FRESH_SECS: i64 = 75;
-
 /// What the agent observed on its node. Older reports may contain extra fields.
 ///
 /// Every serialized report also carries `known_roles`: the [`crate::ROLES`] of the `orbit-proto` the agent was built
@@ -146,6 +143,11 @@ pub struct NodeState {
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
+    /// What a macOS node learned over each clone's state link ([`crate::vm_link`]), by Instance ID: whether the VM
+    /// runs, its address and its Remote Control status. An Instance whose link never opened since the agent started has
+    /// none. Linux nodes and older macOS agents report none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vm_observations: BTreeMap<u64, crate::vm_link::VmObservation>,
     /// A macOS node's sealed VM templates: the names of the stopped VMPal VMs that are not Orbit's ephemeral clones,
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -376,12 +378,46 @@ mod tests {
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
+            vm_observations: Default::default(),
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
             seq: 0,
         }
+    }
+
+    #[test]
+    fn vm_observations_are_optional_and_round_trip() {
+        use crate::vm_link::{RemoteControlStatus, VmObservation};
+        // A report from an agent before the state link carries none.
+        let mut report = serde_json::to_value(state()).unwrap();
+        assert!(report.get("vm_observations").is_none());
+        let decode = |value| serde_json::from_value::<NodeState>(value).unwrap();
+        assert!(decode(report.clone()).vm_observations.is_empty());
+        report["vm_observations"] = serde_json::json!({
+            "7": {"running": true, "ip": "192.168.64.5", "remote_control": "ready"},
+            "8": {"running": false, "remote_control": "not_ready"},
+        });
+        let observed = decode(report.clone());
+        assert_eq!(
+            observed.vm_observations,
+            BTreeMap::from([
+                (
+                    7,
+                    VmObservation {
+                        running: true,
+                        ip: Some(std::net::Ipv4Addr::new(192, 168, 64, 5)),
+                        remote_control: RemoteControlStatus::Ready,
+                    }
+                ),
+                (8, VmObservation::stopped()),
+            ])
+        );
+        assert_eq!(
+            serde_json::to_value(&observed).unwrap()["vm_observations"],
+            report["vm_observations"]
+        );
     }
 
     #[test]

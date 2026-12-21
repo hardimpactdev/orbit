@@ -417,6 +417,7 @@ async fn report(state: &TestState, installed: &[&str]) {
             broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
+            vm_observations: Default::default(),
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
@@ -743,7 +744,7 @@ fn a_resumed_converge_without_a_node_state_rebinds_rather_than_drop_a_rebind() {
         let done = finished(&state, &op.id.to_string()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert!(
-            state.node_states.fresh("n", Utc::now()).is_none(),
+            state.node_states.latest("n").is_none(),
             "converge completed without waiting for a node state report"
         );
         let sent: Vec<_> = agent
@@ -782,7 +783,7 @@ fn node_converge_names_each_database_server_with_its_status() {
             .unwrap();
         // The database role drifted: its server container is down.
         report(&state, &[]).await;
-        let mut drifted = state.node_states.fresh("n", Utc::now()).unwrap();
+        let mut drifted = state.node_states.latest("n").unwrap();
         drifted.roles.get_mut("database").unwrap().drift =
             vec!["database server pg container running".into()];
         state.node_states.record(drifted, Utc::now());

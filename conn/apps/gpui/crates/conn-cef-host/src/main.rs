@@ -2,12 +2,28 @@
 //!
 //! ```text
 //! conn-cef-host --backend stub|cef --cef-archive-sha256 <hex> --channel <name>
-//!               [--socket-dir <dir>] [--frame-interval-ms <ms>]
+//!               [--socket-dir <dir>] [--frame-interval-ms <ms>] [--staging-lock-fd <fd>]
+//!               [--disconnect-grace-ms <ms>] [--idle-exit-ms <ms>]
 //!               [--profile-dir <dir>] [--test-hooks] [--install-if-missing]   (cef only)
 //! ```
 //!
-//! It prints `READY <socket path>` once it accepts clients and exits after a client sends
-//! `ShutdownHost`.
+//! It prints `READY <socket path>` once it accepts clients. It exits with status 0, every page
+//! closed and Chromium shut down cleanly, when a client sends `ShutdownHost`, when a client
+//! replaces it (a first-frame `SHUTDOWN`, `replaced`), on `SIGTERM`, when no client has been
+//! connected for `--disconnect-grace-ms` (default 20000), and when clients are connected but no
+//! page has existed for `--idle-exit-ms` (default 60000); `0` turns either timer off. While
+//! clients are connected, a page nobody has attached for the disconnect grace is closed. See
+//! [`conn_cef_host::daemon`].
+//!
+//! - **Order.** The host takes its socket directory's `host.lock` before anything else that could
+//!   meet another host, Chromium's profile above all: a second host stops there, before Chromium
+//!   starts. It binds `host.sock` once Chromium runs. On the way out it stops accepting and
+//!   removes `host.sock`, shuts Chromium down (which writes the profile and releases its lock),
+//!   and only then lets go of `host.lock`, then of the staging lock. A successor that takes
+//!   `host.lock` finds the profile free.
+//! - **Output.** Errors before `READY` stream to `stderr` for the launcher. Right after `READY`
+//!   is flushed, a `stdout` or `stderr` that is a pipe moves to `/dev/null`, so the launcher may
+//!   close its ends or exit; `SIGPIPE` is ignored.
 //!
 //! - **Identity.** The host resolves its own runtime mode first (a bundle whose official markers
 //!   do not verify exits with status 2). An official host needs `--channel release` and the
@@ -20,6 +36,13 @@
 //!   profile. `--test-hooks` enables the private `ConnHost` CDP domain the live suite uses.
 //!   A missing runtime stops the host unless `--install-if-missing` is given; then it installs
 //!   the runtime first, printing flushed `DOWNLOADING <0..=100>` lines before `READY`.
+//!
+//! - `--staging-lock-fd` names the shared `staging.lock` descriptor Commander handed over when it
+//!   launched this host from its staged copy. The host adopts it before anything else
+//!   (`conn_web::host_staging::AdoptedStagingLock`: it must be the lock beside this bundle and
+//!   still held), marks it close-on-exec so Chromium's processes never inherit it, and keeps it
+//!   until it exits, after the backend shut down, so no Commander replaces the staged copy it
+//!   runs from.
 //!
 //! The same binary is its own CEF helper: development helpers re-execute it with `--type=...`,
 //! so the early malloc zone is registered and helper processes are dispatched before anything
@@ -69,7 +92,9 @@ mod macos {
     use conn_cef_host::launch::{self, RuntimeInstaller};
     use conn_cef_host::stub::StubBackend;
     use conn_web::WebRuntime;
-    use conn_web::ipc;
+    use conn_web::host_process;
+    use conn_web::host_staging::AdoptedStagingLock;
+    use conn_web::ipc::{self, HostLock, IpcError};
     use std::cell::RefCell;
     use std::io::Write as _;
     use std::path::PathBuf;
@@ -92,6 +117,8 @@ mod macos {
     }
 
     pub(crate) fn run(args: Vec<String>) -> Result<(), String> {
+        // A write to a closed pipe or socket fails instead of ending the host.
+        host_process::ignore_sigpipe().map_err(|err| format!("SIGPIPE: {err}"))?;
         let mut backend = None;
         let mut archive = None;
         let mut channel = None;
@@ -100,6 +127,9 @@ mod macos {
         let mut test_hooks = false;
         let mut install_if_missing = false;
         let mut frame_interval = Duration::from_millis(16);
+        let mut disconnect_grace = Some(daemon::DEFAULT_DISCONNECT_GRACE);
+        let mut idle_exit = Some(daemon::DEFAULT_IDLE_EXIT);
+        let mut staging_lock = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -111,12 +141,27 @@ mod macos {
                 "--profile-dir" => profile_dir = Some(PathBuf::from(value()?)),
                 "--test-hooks" => test_hooks = true,
                 "--install-if-missing" => install_if_missing = true,
+                "--staging-lock-fd" => {
+                    if staging_lock.is_some() {
+                        return Err("--staging-lock-fd is given twice".into());
+                    }
+                    let fd: i32 = value()?
+                        .parse()
+                        .map_err(|_| "--staging-lock-fd needs a descriptor number".to_owned())?;
+                    // Adopted at once, so even a later argument error keeps nothing open.
+                    staging_lock = Some(
+                        AdoptedStagingLock::adopt(fd)
+                            .map_err(|err| format!("--staging-lock-fd: {err}"))?,
+                    );
+                }
                 "--frame-interval-ms" => {
                     let ms: u64 = value()?
                         .parse()
                         .map_err(|_| "--frame-interval-ms needs a number".to_owned())?;
                     frame_interval = Duration::from_millis(ms.max(1));
                 }
+                "--disconnect-grace-ms" => disconnect_grace = timer(&flag, &value()?)?,
+                "--idle-exit-ms" => idle_exit = timer(&flag, &value()?)?,
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -127,53 +172,94 @@ mod macos {
         let identity =
             conn_web::current_runtime_identity().map_err(|err| format!("identity: {err}"))?;
         let identity = launch::host_identity(&identity, &archive, &channel)?;
-        let config = DaemonConfig {
-            socket_dir: socket_dir.unwrap_or_else(ipc::default_socket_dir),
-            requirement: identity.requirement,
-            hello: identity.hello,
-            frame_interval,
-            handshake_timeout: Duration::from_secs(10),
-        };
-        let socket = config.socket_dir.join(ipc::SOCKET_FILE);
+        let mut config = DaemonConfig::new(identity.requirement, identity.hello);
+        config.frame_interval = frame_interval;
+        config.disconnect_grace = disconnect_grace;
+        config.idle_exit = idle_exit;
+        config.terminate_requested = host_process::sigterm_received;
+        let socket_dir = socket_dir.unwrap_or_else(ipc::default_socket_dir);
+        let socket = socket_dir.join(ipc::SOCKET_FILE);
         let ready = || {
             println!("READY {}", socket.display());
             let _ = std::io::stdout().flush();
-        };
-        match backend.as_deref() {
-            Some("stub") => {
-                if profile_dir.is_some() || test_hooks || install_if_missing {
-                    return Err(
-                        "--profile-dir, --test-hooks and --install-if-missing need --backend cef"
-                            .into(),
-                    );
-                }
-                daemon::run(&config, StubBackend::new(), ready)
-                    .map(drop)
-                    .map_err(|err| err.to_string())
+            // The launcher may close its ends now: later output must not fail.
+            if let Err(err) = host_process::detach_stdio_pipes() {
+                eprintln!("conn-cef-host: detach output: {err}");
             }
-            Some("cef") => {
-                let profile_dir = profile_dir.ok_or(
-                    "--backend cef needs --profile-dir; the host never uses a live user profile",
-                )?;
-                let profile_dir = std::path::absolute(&profile_dir)
-                    .map_err(|err| format!("--profile-dir: {err}"))?;
+        };
+        let backend_name = backend.ok_or("--backend is required: `stub` or `cef`")?;
+        if backend_name != "stub" && backend_name != "cef" {
+            return Err(format!("unknown backend {backend_name}"));
+        }
+        if backend_name == "stub" && (profile_dir.is_some() || test_hooks || install_if_missing) {
+            return Err(
+                "--profile-dir, --test-hooks and --install-if-missing need --backend cef".into(),
+            );
+        }
+        let profile_dir = if backend_name == "cef" {
+            let profile_dir = profile_dir.ok_or(
+                "--backend cef needs --profile-dir; the host never uses a live user profile",
+            )?;
+            Some(std::path::absolute(&profile_dir).map_err(|err| format!("--profile-dir: {err}"))?)
+        } else {
+            None
+        };
+
+        // First the directory's lock: a second host stops here, before Chromium touches the
+        // profile.
+        let host_lock = HostLock::acquire(&socket_dir).map_err(|err| match err {
+            IpcError::AlreadyRunning => {
+                format!("another CEF host already holds {}", socket_dir.display())
+            }
+            other => format!("{}: {other}", socket_dir.display()),
+        })?;
+        let stopped = match profile_dir {
+            None => {
+                host_process::install_sigterm_flag().map_err(|err| format!("SIGTERM: {err}"))?;
+                let stopped = daemon::run(&config, &host_lock, StubBackend::new(), ready);
+                drop(stopped.backend);
+                stopped.result
+            }
+            Some(profile_dir) => {
                 launch::prepare_runtime(
                     &CefInstaller,
                     install_if_missing,
                     &mut std::io::stdout().lock(),
                 )?;
+                // A start that fails shuts Chromium down and releases the profile itself.
                 let backend = CefBackend::start(&CefOptions {
                     profile_dir,
                     test_hooks,
                 })
                 .map_err(|err| err.to_string())?;
-                let backend =
-                    daemon::run(&config, backend, ready).map_err(|err| err.to_string())?;
-                backend.shutdown();
-                Ok(())
+                // After Chromium's start, so its own handler does not replace this one.
+                let flag = host_process::install_sigterm_flag();
+                let stopped = match flag {
+                    Ok(()) => daemon::run(&config, &host_lock, backend, ready),
+                    Err(err) => {
+                        backend.shutdown();
+                        return Err(format!("SIGTERM: {err}"));
+                    }
+                };
+                // The socket is gone; now Chromium, which releases the profile when it is done.
+                stopped.backend.shutdown();
+                stopped.result
             }
-            Some(other) => Err(format!("unknown backend {other}")),
-            None => Err("--backend is required: `stub` or `cef`".to_owned()),
-        }
+        };
+        // Only now may another host take the directory, and find the profile free.
+        drop(host_lock);
+        // Only now may a Commander replace the staged copy this host ran from.
+        drop(staging_lock);
+        let exit = stopped.map_err(|err| err.to_string())?;
+        eprintln!("conn-cef-host: exiting ({exit:?})");
+        Ok(())
+    }
+
+    /// A timer flag's value in milliseconds; `0` turns the timer off.
+    fn timer(flag: &str, value: &str) -> Result<Option<Duration>, String> {
+        let ms: u64 = value
+            .parse()
+            .map_err(|_| format!("{flag} needs a number of milliseconds"))?;
+        Ok((ms > 0).then(|| Duration::from_millis(ms)))
     }
 }

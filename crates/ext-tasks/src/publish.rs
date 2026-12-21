@@ -246,6 +246,31 @@ async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostRe
     .statement()
     .await
     .map_err(crate::database_error)?;
+    append_revision(task, pull, now).await
+}
+
+/// Appends the published revision to `task_published_revisions` with its own time, unless it is the task's latest
+/// revision already: a publication recorded again for the same commit and pull request is one revision.
+async fn append_revision(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostResult<()> {
+    store::sql(
+        "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+         SELECT ?1, ?2, ?3, ?4, ?5
+         WHERE NOT EXISTS (
+             SELECT 1 FROM (
+                 SELECT commit_sha, pr_number FROM task_published_revisions
+                 WHERE task_id = ?1 ORDER BY id DESC LIMIT 1
+             ) latest
+             WHERE lower(latest.commit_sha) = lower(?2) AND latest.pr_number = ?3
+         )",
+    )?
+    .bind(task)
+    .bind(pull.commit.as_str().to_owned())
+    .bind(i64::try_from(pull.number).unwrap_or(i64::MAX))
+    .bind(pull.url.clone())
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
     Ok(())
 }
 
@@ -387,6 +412,173 @@ mod tests {
         let later = first + TimeDelta::hours(2);
         record(task, &pull(8, 'c'), later).await.unwrap();
         assert_eq!(published_at(task).await, Some(store::ts(later)));
+    }
+
+    async fn revisions(task: i64) -> Vec<(String, i64, String)> {
+        store::sql(
+            "SELECT commit_sha, pr_number, published_at FROM task_published_revisions
+             WHERE task_id = ?1 ORDER BY id",
+        )
+        .unwrap()
+        .bind(task)
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.try_get(0).unwrap(),
+                row.try_get(1).unwrap(),
+                row.try_get(2).unwrap(),
+            )
+        })
+        .collect()
+    }
+
+    async fn project_and_task(status: &str) -> i64 {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        store::insert(
+            &store::New {
+                project_id: 1,
+                parent: None,
+                title: "t",
+                brief: "b",
+                status,
+                deliverables: None,
+                issue: None,
+                runner: None,
+                mode: None,
+                ready_at: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Every published revision is kept in order with its own time: the first publication, a correction round and a
+    /// conflict round on the same pull request (both record through [`published`]), while `task_publications` keeps
+    /// only the latest. A retry of the same commit is one revision.
+    #[laravel::test(app = crate::tests::app)]
+    async fn every_published_revision_is_kept_with_its_own_time(_app: Application) {
+        let task = project_and_task("waiting_for_review").await;
+        let first = Utc::now();
+        let correction = first + TimeDelta::hours(1);
+        let conflict = first + TimeDelta::hours(2);
+        record(task, &pull(7, 'a'), first).await.unwrap();
+        record(task, &pull(7, 'a'), first + TimeDelta::minutes(5))
+            .await
+            .unwrap();
+        record(task, &pull(7, 'b'), correction).await.unwrap();
+        tasks::transaction(async { published(task, &pull(7, 'c')).await })
+            .await
+            .unwrap();
+        // A retry after the conflict round publishes nothing new.
+        record(task, &pull(7, 'c'), conflict).await.unwrap();
+
+        let kept = revisions(task).await;
+        let commits: Vec<_> = kept.iter().map(|(c, n, _)| (c.clone(), *n)).collect();
+        assert_eq!(
+            commits,
+            [
+                ("a".repeat(40), 7),
+                ("b".repeat(40), 7),
+                ("c".repeat(40), 7)
+            ]
+        );
+        assert_eq!(kept[0].2, store::ts(first));
+        assert_eq!(kept[1].2, store::ts(correction));
+        assert_ne!(kept[2].2, kept[1].2);
+        // `task_publications` is unchanged in shape: the latest pull request, its first time.
+        assert_eq!(published_at(task).await, Some(store::ts(first)));
+        assert_eq!(
+            pull_request(task).await.unwrap().unwrap().commit,
+            pull(7, 'c').commit
+        );
+        // Going back to an earlier commit is a new revision too.
+        record(task, &pull(7, 'a'), conflict).await.unwrap();
+        assert_eq!(revisions(task).await.len(), 4);
+    }
+
+    /// The migration backfills each recorded publication as its task's one (latest) revision, a legacy one without a
+    /// publication time at the task's last update.
+    #[laravel::test(app = crate::tests::app)]
+    async fn the_revision_log_backfills_every_publication(_app: Application) {
+        let database = laravel::db::default_connection().unwrap();
+        let task = project_and_task("waiting_for_review").await;
+        let legacy = store::insert(
+            &store::New {
+                project_id: 1,
+                parent: None,
+                title: "legacy",
+                brief: "b",
+                status: "completed",
+                deliverables: None,
+                issue: None,
+                runner: None,
+                mode: None,
+                ready_at: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let first = Utc::now() - TimeDelta::days(1);
+        record(task, &pull(7, 'a'), first).await.unwrap();
+        record(task, &pull(7, 'b'), first + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        store::sql(
+            "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, NULL)",
+        )
+        .unwrap()
+        .bind(legacy)
+        .bind(serde_json::to_string(&pull(9, 'd')).unwrap())
+        .statement()
+        .await
+        .unwrap();
+        let updated: String = store::sql("SELECT updated_at FROM tasks WHERE id = ?1")
+            .unwrap()
+            .bind(legacy)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+
+        database
+            .query("DROP TABLE task_published_revisions")
+            .statement()
+            .await
+            .unwrap();
+        for statement in crate::published_revisions_migration::STATEMENTS {
+            database.query(statement).statement().await.unwrap();
+        }
+
+        // Only the latest overwritten revision survives, at the publication's own (first) time.
+        assert_eq!(
+            revisions(task).await,
+            [("b".repeat(40), 7, store::ts(first))]
+        );
+        assert_eq!(revisions(legacy).await, [("d".repeat(40), 9, updated)]);
+        // The next publication appends revision 2, and a retry of the backfilled one appends nothing.
+        record(task, &pull(7, 'b'), Utc::now()).await.unwrap();
+        record(task, &pull(7, 'e'), Utc::now()).await.unwrap();
+        assert_eq!(revisions(task).await.len(), 2);
+    }
+
+    /// A broadcast (`task:show` without a reader) and a list row never carry `delivery_revisions`.
+    #[laravel::test(app = crate::tests::app)]
+    async fn broadcasts_and_list_rows_omit_delivery_revisions(_app: Application) {
+        let task = project_and_task("waiting_for_review").await;
+        record(task, &pull(7, 'a'), Utc::now()).await.unwrap();
+        let shown = tasks::show(task).await.unwrap();
+        assert!(shown.get("delivery_revisions").is_none(), "{shown}");
+        assert!(shown.get("evidence").is_none(), "{shown}");
     }
 
     /// The forward migration drops the publish modes and keeps every recorded publication as it was.

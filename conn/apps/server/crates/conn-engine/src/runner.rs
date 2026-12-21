@@ -121,6 +121,45 @@ const MAX_BACKGROUND_TURNS: usize = 64;
 /// How many waiting events the pump reads ahead for continuation requests: one channel's worth.
 const LOOKAHEAD: usize = 256;
 
+/// Coalesce successive output chunks in memory. Flush before the next kind of
+/// event, a drain or a barrier, and after LOOKAHEAD chunks even on a busy stream.
+#[derive(Default)]
+struct OutputProgress {
+    latest: std::collections::BTreeMap<(String, Option<String>), u64>,
+    chunks: usize,
+}
+
+impl OutputProgress {
+    fn observe(&mut self, thread: &str, command: Option<&str>, now: u64) {
+        let at = self
+            .latest
+            .entry((thread.to_owned(), command.map(str::to_owned)))
+            .or_default();
+        *at = (*at).max(now);
+        self.chunks += 1;
+    }
+
+    async fn flush(&mut self, inner: &Inner) {
+        let batch = std::mem::take(self);
+        if let Err(error) = inner
+            .write(move |tx| {
+                for ((thread, command), at) in batch.latest {
+                    if let Some(item) = command
+                        && !tx.command_is_work(&thread, &item)?
+                    {
+                        continue;
+                    }
+                    tx.record_work_progress(&thread, at)?;
+                }
+                Ok(())
+            })
+            .await
+        {
+            eprintln!("conn-engine: could not checkpoint command progress: {error}");
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActiveRun {
     run_id: String,
@@ -2691,11 +2730,24 @@ impl Inner {
         // Consecutive pure event drafts already queued in `ahead` commit in one SQLite
         // transaction so bursts avoid per-event lock/WAL/thread_shell amplification.
         let mut pending_drafts: Vec<Draft> = Vec::new();
+        let mut output_progress = OutputProgress::default();
         loop {
-            if !pending_drafts.is_empty()
-                && (ahead.is_empty() || marks.iter().any(|(mark, _)| *mark <= taken))
-            {
+            let drain = ahead.is_empty() || marks.iter().any(|(mark, _)| *mark <= taken);
+            let output_next = matches!(
+                ahead.front(),
+                Some(
+                    ProviderEvent::CommandOutputDelta { .. }
+                        | ProviderEvent::BackgroundTaskProgress
+                )
+            );
+            // An output batch needs the membership and roster published just before it.
+            if !pending_drafts.is_empty() && (drain || output_next) {
                 self.commit(std::mem::take(&mut pending_drafts)).await;
+            }
+            if !output_progress.latest.is_empty()
+                && (drain || !output_next || output_progress.chunks >= LOOKAHEAD)
+            {
+                output_progress.flush(&self).await;
             }
             // A held snapshot is stored once its message was idle long enough. The timer
             // only runs on a clock that moves by itself; on a `ManualClock` a snapshot comes
@@ -2826,13 +2878,20 @@ impl Inner {
                 pending_drafts.extend(streaming.take_idle_flushes(now));
             }
             streaming.set_mode(lock(&live.state).streaming_mode);
-            // Live command output goes to the hub, not the store.
+            if matches!(event, ProviderEvent::BackgroundTaskProgress) {
+                output_progress.observe(&thread_id, None, now);
+                continue;
+            }
+            // Only the observation time is checkpointed. Live bytes stay in the hub.
             if let ProviderEvent::CommandOutputDelta {
                 thread_id: output_thread,
                 item_id,
                 chunk,
             } = &event
             {
+                if !chunk.is_empty() {
+                    output_progress.observe(output_thread.as_str(), Some(item_id.as_str()), now);
+                }
                 self.command_output
                     .append(output_thread.as_str(), item_id.as_str(), chunk);
                 if let Some(tap) = &self.output_tap {
@@ -5049,7 +5108,9 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
             Translated::Event(scoped("plan.updated", to_json(&plan)))
         }
         // The pump sends live command output to the hub before it translates.
-        ProviderEvent::CommandOutputDelta { .. } => Translated::Ignore,
+        ProviderEvent::CommandOutputDelta { .. } | ProviderEvent::BackgroundTaskProgress => {
+            Translated::Ignore
+        }
         // An earlier run's terminal that comes late (an abandoned start's) ends that turn only:
         // T3 routes a terminal to the run whose turn it ends, never to the next one.
         ProviderEvent::TurnTerminal(terminal)

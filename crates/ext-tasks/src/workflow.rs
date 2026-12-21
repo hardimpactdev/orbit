@@ -303,22 +303,14 @@ struct SetupRecoveries {
 /// Period of the periodic active-turn reconciliation & stall watchdog (`Extension::scheduled_work`).
 pub(crate) const ACTIVE_TURN_RECONCILE_PERIOD: std::time::Duration =
     std::time::Duration::from_mins(5);
-/// Bounded startup window before an accepted turn with zero observable token/diff progress is
+/// Bounded startup window before an accepted turn with no observable progress is
 /// flagged `turn_failed` (prevents silent `turns=0, outputTokens=0` freezes from holding slots).
 const ZERO_PROGRESS_STALL: TimeDelta = TimeDelta::minutes(25);
 /// Bounded window after `TurnFinished` (`ended = true`) before a missing `WorkSettled` is flagged
 /// `turn_failed`.
 const SETTLE_STALL: TimeDelta = TimeDelta::minutes(15);
-/// Bounded inactivity window before a turn that previously made progress but stopped advancing
-/// metrics or emitting Conn events is flagged `turn_failed`.
-const INACTIVITY_STALL: TimeDelta = TimeDelta::minutes(45);
-/// Bounded wait after a turn ended (`TurnFinished`) with no live run while Conn still reports
-/// unsettled background work (such as an agent running the Project's task check in the background):
-/// the Project task-check timeout (`orbit_proto::instance_check::TIMEOUT`) plus [`SETTLE_STALL`]
-/// margin so a long check can finish and settle without a false stall.
-const UNSETTLED_WORK_STALL: TimeDelta = TimeDelta::seconds(
-    orbit_proto::instance_check::TIMEOUT.as_secs().cast_signed() + SETTLE_STALL.num_seconds(),
-);
+/// Maximum silence during a live run or while Conn waits for delegated work.
+const INACTIVITY_STALL: TimeDelta = TimeDelta::minutes(30);
 
 #[expect(
     clippy::trivially_copy_pass_by_ref,
@@ -491,22 +483,14 @@ struct ActivityProgress {
     item_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_at: Option<String>,
+    /// Newest work timestamp seen, retained across missing or out-of-order readings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_work_progress_at: Option<DateTime<Utc>>,
     /// Conn's last answer on whether the delegated work is settled, kept across failed waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     work_settled: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     live_run: bool,
-}
-
-/// How busy Conn last reported the turn's thread to be after `TurnFinished`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BusyState {
-    /// Neither a live run nor unsettled background work is reported.
-    Idle,
-    /// A run is live in Conn (keeps [`INACTIVITY_STALL`]).
-    LiveRun,
-    /// No run is live, but Conn still waits on unsettled background work (uses [`UNSETTLED_WORK_STALL`]).
-    UnsettledWork,
 }
 
 impl ActivityProgress {
@@ -515,6 +499,11 @@ impl ActivityProgress {
             run_count: activity.run_count,
             item_count: activity.item_count,
             updated_at: activity.updated_at.clone(),
+            last_work_progress_at: activity
+                .last_work_progress_at
+                .as_deref()
+                .and_then(|at| at.parse::<DateTime<Utc>>().ok())
+                .max(previous.and_then(|p| p.last_work_progress_at)),
             work_settled: activity
                 .work_settled
                 .or(previous.and_then(|p| p.work_settled)),
@@ -522,15 +511,8 @@ impl ActivityProgress {
         }
     }
 
-    /// Classifies Conn's last activity report into live run, unsettled background work, or idle.
-    fn busy_state(&self) -> BusyState {
-        if self.live_run {
-            BusyState::LiveRun
-        } else if self.work_settled == Some(false) {
-            BusyState::UnsettledWork
-        } else {
-            BusyState::Idle
-        }
+    fn busy(&self) -> bool {
+        self.live_run || self.work_settled == Some(false)
     }
 
     /// Whether the thread gained runs or items, or changed, since `earlier`.
@@ -557,7 +539,7 @@ impl TurnProgress {
         activity: Option<&ThreadActivity>,
         previous: Option<&Self>,
     ) -> Option<Self> {
-        if usage.is_none() && line_diff.is_none() {
+        if usage.is_none() && line_diff.is_none() && activity.is_none() {
             return None;
         }
         let prev = previous.cloned().unwrap_or_default();
@@ -577,10 +559,14 @@ impl TurnProgress {
         })
     }
 
-    /// Whether the thread has produced any token or line-diff progress (`turns_without_usage` alone
-    /// with 0 turns and 0 tokens is not progress).
-    fn has_token_progress(&self) -> bool {
-        self.turns > 0
+    fn last_work_progress_at(&self) -> Option<DateTime<Utc>> {
+        self.activity.as_ref()?.last_work_progress_at
+    }
+
+    /// The first work timestamp counts as progress. `turns_without_usage` alone does not.
+    fn has_progress(&self) -> bool {
+        self.last_work_progress_at().is_some()
+            || self.turns > 0
             || self.input_tokens > 0
             || self.output_tokens > 0
             || self.reasoning_tokens > 0
@@ -588,15 +574,14 @@ impl TurnProgress {
             || self.line_diff_files > 0
     }
 
-    /// Whether observable token, completed-turn, diff, or live run/item metrics advanced relative
-    /// to `earlier`. Live activity counts only when both snapshots have it, so a probe that once
-    /// misses it never reads as progress.
+    /// Run and item counts need two readings. The work timestamp can first appear mid-turn.
     fn advanced_since(&self, earlier: &Self) -> bool {
         let activity = matches!(
             (&self.activity, &earlier.activity),
             (Some(now), Some(then)) if now.advanced_since(then)
         );
         activity
+            || self.last_work_progress_at() > earlier.last_work_progress_at()
             || self.turns > earlier.turns
             || self.input_tokens > earlier.input_tokens
             || self.output_tokens > earlier.output_tokens
@@ -2102,7 +2087,10 @@ fn dispatch_inner<'a>(
                         .await?
                         .filter(|pending| pending.operation.is_none())
                     {
-                        if let Some(arc) = arc_host {
+                        // A check after a setup failure starts from its recovery timer or from `task:start`.
+                        if let Some(arc) = arc_host
+                            && !workflow.recovers_setup(pending.handoff_id)
+                        {
                             check::start(arc, task, pending).await?;
                         }
                         return Ok(Ok(first_accepted));
@@ -2288,7 +2276,11 @@ async fn observe_with(
         .await?
         .filter(|pending| pending.operation.is_none())
     {
-        check::start(&host, task, pending).await?;
+        // A check after a setup failure starts from its recovery timer or, once the recoveries are spent and the task is
+        // flagged `check_failed`, from `task:start`: never from a late observation.
+        if !workflow.recovers_setup(pending.handoff_id) {
+            check::start(&host, task, pending).await?;
+        }
     } else if matches!(&workflow.step, Step::Agent(ActiveAgent {
         turn: Turn::Pending { event_id: Some(id), .. },
         ..
@@ -3001,6 +2993,13 @@ impl Workflow {
             .is_some_and(|state| state.finished_commit.is_none())
     }
 
+    /// Whether a setup failure of the check of delivery `handoff` is counted: the Gateway's own recovery runs that check
+    /// again, or, once the recoveries are spent, `task:start` does. Nothing else starts it.
+    fn recovers_setup(&self, handoff: i64) -> bool {
+        self.setup_recoveries
+            .is_some_and(|recoveries| recoveries.handoff == handoff)
+    }
+
     /// Every final approval publishes its ready pull request; nothing holds it back.
     fn publication_candidate(&self) -> Option<&Commit> {
         match &self.step {
@@ -3262,18 +3261,26 @@ pub(crate) async fn same_active_turn(task: i64, agent: i64, run: &str) -> HostRe
     }))
 }
 
-/// Whether task `task`'s correction delivery waits for a Project check that never started ([`Recovery::Check`]).
+/// Whether task `task`'s correction delivery, or a delivery waiting for its setup recovery, waits for a Project check
+/// that never started ([`Recovery::Check`]).
 pub(crate) async fn check_start_pending(task: i64) -> HostResult<bool> {
-    Ok(store::workflow(task).await?.is_some_and(|workflow| {
-        workflow.correction.is_some()
-            && matches!(
-                workflow.step,
-                Step::Checking {
-                    operation: None,
-                    ..
-                }
-            )
-    }))
+    Ok(store::workflow(task)
+        .await?
+        .is_some_and(|workflow| check_waits_to_start(&workflow)))
+}
+
+/// Whether `workflow` waits in [`Step::Checking`] without an Operation for a check that starts by itself: a correction
+/// delivery's, or one a setup recovery of that delivery runs again.
+fn check_waits_to_start(workflow: &Workflow) -> bool {
+    let Step::Checking {
+        handoff,
+        operation: None,
+        ..
+    } = workflow.step
+    else {
+        return false;
+    };
+    workflow.correction.is_some() || workflow.recovers_setup(handoff)
 }
 
 /// What [`reconcile`] does for one active workflow.
@@ -3333,9 +3340,10 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             AttentionReason::TurnFailed,
             "The interactive follow-up prompt was not acknowledged by Conn. Replay task:turn with the same request_id and prompt to reconcile it.",
         ),
+        // A setup recovery whose timer a restart cut off runs its pending check, without spending another recovery.
         Step::Checking {
             operation: None, ..
-        } if workflow.correction.is_some() && attention != Some(AttentionReason::CheckFailed) => {
+        } if check_waits_to_start(workflow) && attention != Some(AttentionReason::CheckFailed) => {
             return Ok(Recovery::Check);
         }
         Step::Checking { operation, .. } => (
@@ -3888,11 +3896,6 @@ pub(crate) async fn reconcile_active_turn(
                     agent_id,
                     run_id: &run_id,
                     ended,
-                    busy: fresh
-                        .as_ref()
-                        .or(stored_progress.as_ref())
-                        .and_then(|f| f.activity.as_ref())
-                        .map_or(BusyState::Idle, ActivityProgress::busy_state),
                     accepted_at,
                     last_progress_at,
                     ended_at,
@@ -3913,8 +3916,6 @@ struct TurnStallContext<'a> {
     agent_id: i64,
     run_id: &'a str,
     ended: bool,
-    /// Conn's last activity classification after `TurnFinished`: live run, unsettled background work, or idle.
-    busy: BusyState,
     accepted_at: Option<DateTime<Utc>>,
     last_progress_at: Option<DateTime<Utc>>,
     ended_at: Option<DateTime<Utc>>,
@@ -3968,7 +3969,7 @@ async fn evaluate_turn_progress(
     let previous = ctx.stored_progress.or(ctx.agent_metrics_before);
     let progressed = match (&fresh, previous) {
         (Some(current), Some(prev)) => current.advanced_since(prev),
-        (Some(current), None) => current.has_token_progress(),
+        (Some(current), None) => current.has_progress(),
         (None, _) => false,
     };
     if progressed {
@@ -3980,7 +3981,10 @@ async fn evaluate_turn_progress(
     let elapsed = ctx.now.signed_duration_since(since);
     let current = fresh.as_ref().or(previous);
 
-    if ctx.ended {
+    let busy = current
+        .and_then(|p| p.activity.as_ref())
+        .is_some_and(ActivityProgress::busy);
+    if ctx.ended && !busy {
         // Bounded from the later of the end and the last progress, never from a stale first end.
         let ended_since = match (ctx.ended_at, ctx.last_progress_at) {
             (Some(ended_at), Some(last)) => Some(ended_at.max(last)),
@@ -3989,43 +3993,31 @@ async fn evaluate_turn_progress(
         .or(ctx.accepted_at)
         .unwrap_or(ctx.now);
         let settle_elapsed = ctx.now.signed_duration_since(ended_since);
-        // A live run keeps `INACTIVITY_STALL` (45 m). Unsettled background work with no live run
-        // (such as a full Project task check running in the background) gets `UNSETTLED_WORK_STALL`
-        // (`instance_check::TIMEOUT` + `SETTLE_STALL`).
-        match ctx.busy {
-            BusyState::Idle if settle_elapsed >= SETTLE_STALL => {
-                let message = format!(
-                    "The agent turn finished in Conn but never settled after {}m (run {}). Use task:start to retry.",
-                    settle_elapsed.num_minutes().max(1),
-                    ctx.run_id,
-                );
-                tracing::warn!(
-                    task = ctx.task,
-                    run_id = ctx.run_id,
-                    minutes = settle_elapsed.num_minutes(),
-                    "Flagging turn whose WorkSettled never arrived"
-                );
-                fail_active_turn(ctx.task, ctx.agent_id, &message, StallRecovery::RetryOnce)
-                    .await?;
-                return Ok(true);
-            }
-            BusyState::LiveRun if elapsed >= INACTIVITY_STALL => {
-                return flag_inactive(ctx, current, elapsed).await;
-            }
-            BusyState::UnsettledWork if elapsed >= UNSETTLED_WORK_STALL => {
-                return flag_inactive(ctx, current, elapsed).await;
-            }
-            _ => {}
+        if settle_elapsed >= SETTLE_STALL {
+            let message = format!(
+                "The agent turn finished in Conn but never settled after {}m (run {}). Use task:start to retry.",
+                settle_elapsed.num_minutes().max(1),
+                ctx.run_id,
+            );
+            tracing::warn!(
+                task = ctx.task,
+                run_id = ctx.run_id,
+                minutes = settle_elapsed.num_minutes(),
+                "Flagging turn whose WorkSettled never arrived"
+            );
+            fail_active_turn(ctx.task, ctx.agent_id, &message, StallRecovery::RetryOnce).await?;
+            return Ok(true);
         }
         save_progress(ctx, fresh, None).await?;
         return Ok(false);
     }
 
-    let zero_progress = match (current, ctx.baseline_progress) {
-        (Some(curr), Some(base)) => !curr.advanced_since(base),
-        (Some(curr), None) => !curr.has_token_progress(),
-        (None, _) => true,
-    };
+    let zero_progress = !ctx.ended
+        && match (current, ctx.baseline_progress) {
+            (Some(curr), Some(base)) => !curr.advanced_since(base),
+            (Some(curr), None) => !curr.has_progress(),
+            (None, _) => true,
+        };
     if zero_progress && elapsed >= ZERO_PROGRESS_STALL {
         let turns = current.map_or(0, |c| c.turns);
         let out = current.map_or(0, |c| c.output_tokens);
@@ -4053,8 +4045,7 @@ async fn evaluate_turn_progress(
     Ok(false)
 }
 
-/// Flags a turn that made progress once but none for [`INACTIVITY_STALL`] (or
-/// [`UNSETTLED_WORK_STALL`] when waiting on unsettled background work after `TurnFinished`).
+/// Flags a turn that stopped making progress for [`INACTIVITY_STALL`].
 async fn flag_inactive(
     ctx: &TurnStallContext<'_>,
     current: Option<&TurnProgress>,
@@ -4110,11 +4101,13 @@ async fn save_progress(
             if progress_at.is_some() {
                 *stored_last = progress_at;
             }
-            if snapshot.activity.is_some() {
+            if let Some(activity) = &snapshot.activity {
                 let base = stored_baseline.get_or_insert_with(Box::default);
-                if base.activity.is_none() {
-                    base.activity.clone_from(&snapshot.activity);
-                }
+                // Only counters need a first reading. Keep the first work timestamp as progress.
+                base.activity.get_or_insert_with(|| ActivityProgress {
+                    last_work_progress_at: None,
+                    ..activity.clone()
+                });
             }
             *stored = Some(Box::new(snapshot));
             store::save(ctx.task, &workflow).await?;
@@ -4317,8 +4310,10 @@ pub(crate) async fn check_finished(
         changed(task).await.map(|()| failure)
     })
     .await?;
-    if failure.is_some() && awaits_setup_recovery(task, handoff).await? {
-        recover_setup_failure(Arc::clone(host), task, handoff, operation);
+    if failure.is_some()
+        && let Some(attempt) = setup_recovery_attempt(task, handoff).await?
+    {
+        recover_setup_failure(Arc::clone(host), task, handoff, operation, attempt);
     }
     dispatch_with_host(host, task).await?;
     if failure.is_some() && needs_park_after_attention(task).await? {
@@ -4502,22 +4497,49 @@ async fn setup_failed(
     Ok(Refusal::conflict("tasks.check_failed", message))
 }
 
-/// Whether task `task` waits in the check of delivery `handoff` for the Gateway to run it again after a setup failure:
-/// no Operation, a recovery counted for this handoff, and no flag.
-async fn awaits_setup_recovery(task: i64, handoff: i64) -> HostResult<bool> {
+/// The setup recovery that task `task` waits for in the check of delivery `handoff` for the Gateway to run, counted from
+/// 1: no Operation, a recovery counted for this handoff, and no flag. `None` when it does not wait for one.
+async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8>> {
     let Some(workflow) = store::workflow(task).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let waits = matches!(workflow.step, Step::Checking { handoff: delivery, operation: None, .. } if delivery == handoff)
-        && workflow
-            .setup_recoveries
-            .is_some_and(|recoveries| recoveries.handoff == handoff);
-    Ok(waits && tasks::find(task).await?.attention.is_none())
+    let checking = matches!(workflow.step, Step::Checking { handoff: delivery, operation: None, .. } if delivery == handoff);
+    let attempt = workflow
+        .setup_recoveries
+        .filter(|_| checking && workflow.recovers_setup(handoff))
+        .map(|recoveries| recoveries.count);
+    match attempt {
+        Some(attempt) if tasks::find(task).await?.attention.is_none() => Ok(Some(attempt)),
+        _ => Ok(None),
+    }
+}
+
+/// How long the Gateway waits before setup recovery `attempt` runs the check again, so a transient disk, slot, host or
+/// proxy condition can clear: 15 seconds per attempt, at most 60 seconds.
+fn setup_recovery_delay(attempt: u8) -> std::time::Duration {
+    std::time::Duration::from_secs(15 * u64::from(attempt.clamp(1, 4)))
+}
+
+/// The wait before setup recovery `attempt`: [`setup_recovery_delay`], and none in unit tests.
+fn setup_recovery_sleep(attempt: u8) -> std::time::Duration {
+    if cfg!(test) {
+        std::time::Duration::ZERO
+    } else {
+        setup_recovery_delay(attempt)
+    }
 }
 
 /// Runs the check of delivery `handoff` again once the check Operation `operation` that failed to set up has ended, so
-/// its lock is free. A check that cannot start flags `check_failed` for `task:start`.
-fn recover_setup_failure(host: Arc<dyn Host>, task: i64, handoff: i64, operation: Option<Uuid>) {
+/// its lock is free, and [`setup_recovery_delay`] for recovery `attempt` has passed without the task lock. A task that
+/// was cancelled, restarted or moved on meanwhile is left alone. A check that cannot start flags `check_failed` for
+/// `task:start`.
+fn recover_setup_failure(
+    host: Arc<dyn Host>,
+    task: i64,
+    handoff: i64,
+    operation: Option<Uuid>,
+    attempt: u8,
+) {
     laravel::task::spawn(async move {
         let run = async {
             if let Some(id) = operation {
@@ -4527,8 +4549,15 @@ fn recover_setup_failure(host: Arc<dyn Host>, task: i64, handoff: i64, operation
                 )
                 .await?;
             }
+            let delay = setup_recovery_sleep(attempt);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let _lock = host.lock(SLUG, &task.to_string()).await?;
-            if !host.extension_enabled(SLUG).await? || !awaits_setup_recovery(task, handoff).await?
+            // Only this recovery's own attempt: a check restarted meanwhile that failed to set up again has its own
+            // timer, and a task cancelled, restarted or moved on is left alone.
+            if !host.extension_enabled(SLUG).await?
+                || setup_recovery_attempt(task, handoff).await? != Some(attempt)
             {
                 return Ok(());
             }

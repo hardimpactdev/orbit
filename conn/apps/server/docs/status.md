@@ -6,6 +6,13 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+`conn_thread_read` includes `thread.lastWorkProgressAt` after Conn observes work. The
+engine checkpoints the latest UTC time per thread, including output from running commands
+and work from children that hold completion. Older databases start without this field.
+A read, a wait or a repeated roster does not advance it. Claude watches file sizes for
+awaited Bash tasks across turns and clears its roster when the CLI exits. Offline tests
+cover these paths with the engine, MCP and a stub Claude host.
+
 The [release verifier](../tools/release/README.md#isolated-rehearsal) checks retained
 `__LINKEDIT.vmsize` against each original arm64 signature allocation. Linux fixtures cover
 the rounding difference and tampering. Real Apple signing still needs a hardware check.
@@ -23,6 +30,16 @@ folder before it makes, claims or rebinds a thread. `engine_tests::existing_work
 `conn-mcp`'s `every_launch_route_applies_the_same_worktree_rule` prove it.
 
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
+
+**Hub annotations reach a Mac VM guest through the Orbit-services door (2026-12-21).** A Mac VM
+guest has no WireGuard, so `https://gateway.orbit` times out there. With `ORBIT_SERVICES_URL`
+set, every Hub annotation call goes to that base, with `ORBIT_MODEL_KEY` as `Authorization:
+Bearer` (`services_door_transport` in `orbit_link.rs`). The URL must be plain http to a private
+IPv4 address with no path. A bad URL, a missing key or a broken connection fails the call; it
+never falls back to the Gateway. Without the variable, calls go to the Gateway exactly as
+before. `ORBIT_INSTANCE_FILE` names the Instance facts file in place of `/etc/orbit/instance`.
+The `services_door_` tests prove this with a fake transport. A live call from a Mac VM guest is
+not proven yet: it needs the door and Hub changes.
 
 **Withdrawn access is told apart from a dropped connection (2026-12-18, plan 227, 2B-8).**
 Revoking or expiring a session now closes its open `/ws` sockets (v2 and binary v3) with

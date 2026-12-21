@@ -76,6 +76,12 @@ const MAX_BODY_BYTES: usize = 12_000;
 /// The conclusion shown for a check of an evicted merge group that never finished.
 const UNFINISHED: &str = "did not finish";
 
+/// The refusal recorded while red CI on the published head is only CI infrastructure, such as a cancelled or timed
+/// out job: the task waits for CI to run again without a fix-up round.
+pub(super) const CI_INFRA_FAILURE: &str = "tasks.pr_merge.ci_infra_failure";
+/// Check run conclusions that GitHub or its runners decided, not the code under test.
+const INFRA_CONCLUSIONS: [&str; 4] = ["cancelled", "timed_out", "startup_failure", "stale"];
+
 /// Where the failing checks of a red CI round were read.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Checked<'a> {
@@ -130,7 +136,8 @@ pub(super) enum Red {
     Not,
     /// A fix-up round for the task itself: whether this read recorded it.
     Round(bool),
-    /// Every concrete failing check is red on the base branch too: the task waits for its shared repairs.
+    /// Every concrete failing check is red on the base branch too, and the task waits for its shared repairs; or red
+    /// CI on the head is only CI infrastructure, and the task waits for CI to run again.
     Held,
 }
 
@@ -143,6 +150,25 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         return Ok(Red::Not);
     };
     let (host, reviews) = resolve_services().await?;
+    if ci_infra_only(red.checked, red.statuses, &failing) {
+        let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+        if !published(&*host, &*reviews, &red).await? {
+            return Ok(Red::Round(false));
+        }
+        // A task that already waits for shared repairs of its base branch keeps that refusal, which releases it.
+        if reviews.admission_refusal(red.task).await?.as_deref() != Some(repairs::MAIN_RED) {
+            reviews
+                .set_admission_refusal(red.task, Some(CI_INFRA_FAILURE.to_owned()))
+                .await?;
+        }
+        tracing::warn!(
+            task = red.task,
+            pr = red.number,
+            head = red.head.as_str(),
+            "CI ended with infrastructure/cancelled status; holding admission without waking the implementer"
+        );
+        return Ok(Red::Held);
+    }
     let mut feedback = GitHubFeedback {
         url: format!(
             "https://github.com/{}/pull/{}/checks",
@@ -164,11 +190,11 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     if !admits {
         return Ok(Red::Round(false));
     }
+    let refusal = reviews.admission_refusal(red.task).await?;
     // An eviction names no check to compare with the base branch: its checks there are not read.
     let shared = if let Checked::Evicted(_) = red.checked {
         Shared::Own
     } else {
-        let refusal = reviews.admission_refusal(red.task).await?;
         repairs::hold(&*host, &red, &failing, refusal.as_deref()).await?
     };
     let released = match shared {
@@ -204,10 +230,32 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         .await;
     }
     let round = handle(red.repository.project, red.number, feedback).await?;
-    if round && released {
+    // A real fix-up round ends a wait for shared repairs or for CI infrastructure.
+    if round && (released || refusal.as_deref() == Some(CI_INFRA_FAILURE)) {
         reviews.set_admission_refusal(red.task, None).await?;
     }
     Ok(Red::Round(round))
+}
+
+/// Whether red CI on the published head is only CI infrastructure, which a fix-up round cannot repair: every concrete
+/// failing job was cancelled, timed out, failed to start or went stale, and no commit status failed. Without a
+/// concrete failing job, every failing check must have such a conclusion, as when a workflow failed to start. A
+/// merge group or an eviction is never infrastructure only: GitHub already decided.
+fn ci_infra_only(checked: Checked<'_>, statuses: &[CommitStatus], failing: &[Failing<'_>]) -> bool {
+    if !matches!(checked, Checked::Head)
+        || statuses
+            .iter()
+            .any(|status| matches!(status.state.as_str(), "failure" | "error"))
+    {
+        return false;
+    }
+    let infra = |check: &&Failing<'_>| INFRA_CONCLUSIONS.contains(&check.conclusion);
+    let concrete: Vec<_> = failing.iter().filter(|check| check.concrete()).collect();
+    if concrete.is_empty() {
+        !failing.is_empty() && failing.iter().all(|check| infra(&check))
+    } else {
+        concrete.iter().all(infra)
+    }
 }
 
 /// Whether `red` was read on the task's publication: its pull request, on the task's branch, at the published head.
@@ -595,5 +643,100 @@ mod tests {
         assert!(!checks[0].concrete() && checks[0].job == Some(9));
         // A details URL that names another job reads no log.
         assert!(checks[1].concrete() && checks[1].job.is_none());
+    }
+
+    /// Whether red CI on `checked` with these runs and statuses is only CI infrastructure.
+    fn infra(runs: &[CheckRun], statuses: &[CommitStatus], checked: Checked<'_>) -> bool {
+        let failing = failing(runs, statuses, checked).expect("red CI");
+        ci_infra_only(checked, statuses, &failing)
+    }
+
+    fn actions(name: &str, conclusion: &str) -> CheckRun {
+        run(name, "completed", Some(conclusion), Some(CHECK_APP))
+    }
+
+    #[test]
+    fn a_cancelled_or_timed_out_concrete_job_under_red_aggregates_is_ci_infrastructure() {
+        for conclusion in INFRA_CONCLUSIONS {
+            let runs = [
+                actions("Gateway API contract and decode-check", conclusion),
+                actions("lint", "success"),
+                actions("Conn checks", "failure"),
+                actions("Checks verdict", "failure"),
+                actions("Required checks", "failure"),
+            ];
+            assert!(infra(&runs, &[], Checked::Head), "{conclusion}");
+            // A passing commit status changes nothing.
+            assert!(
+                infra(&runs, &[status("deploy", "success")], Checked::Head),
+                "{conclusion}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fail_fast_matrix_with_one_real_failure_is_code() {
+        let runs = [
+            actions("test (linux)", "failure"),
+            actions("test (macos)", "cancelled"),
+            actions("Required checks", "failure"),
+        ];
+        assert!(!infra(&runs, &[], Checked::Head));
+    }
+
+    #[test]
+    fn a_workflow_that_failed_before_its_jobs_is_ci_infrastructure() {
+        assert!(infra(
+            &[actions("Plan", "startup_failure")],
+            &[],
+            Checked::Head
+        ));
+        assert!(infra(
+            &[
+                actions("Plan", "timed_out"),
+                actions("Required checks", "cancelled")
+            ],
+            &[],
+            Checked::Head
+        ));
+        // A red summary with no concrete failure stays code: the summary itself decided.
+        assert!(!infra(
+            &[
+                actions("Plan", "cancelled"),
+                actions("Required checks", "failure")
+            ],
+            &[],
+            Checked::Head
+        ));
+        assert!(!infra(
+            &[
+                actions("lint", "success"),
+                actions("Required checks", "failure")
+            ],
+            &[],
+            Checked::Head
+        ));
+    }
+
+    #[test]
+    fn a_failing_commit_status_is_never_ci_infrastructure() {
+        let runs = [actions("lint", "cancelled")];
+        for state in ["failure", "error"] {
+            assert!(
+                !infra(&runs, &[status("build", state)], Checked::Head),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_group_or_an_eviction_is_never_ci_infrastructure() {
+        let group = Commit::parse(&"b".repeat(40)).unwrap();
+        let runs = [
+            actions("lint", "cancelled"),
+            actions("Required checks", "failure"),
+        ];
+        assert!(!infra(&runs, &[], Checked::Group(&group)));
+        assert!(!infra(&runs, &[], Checked::Evicted("CI_TIMEOUT")));
     }
 }

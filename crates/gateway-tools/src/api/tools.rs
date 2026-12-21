@@ -199,17 +199,18 @@ fn check_retryable(tool: &Tool, verb: &str) -> ApiResult<()> {
     }
 }
 
-/// Whether the node's newest fresh report observed after `after` confirms `tool`'s package is gone.
+/// Whether the online node's latest report observed after `after` confirms `tool`'s package is gone.
 fn observed_absent_after(state: &AppState, tool: &Tool, after: DateTime<Utc>) -> bool {
-    state
-        .node_states
-        .fresh(&tool.node, Utc::now())
-        .filter(|s| s.observed_at > after)
-        .is_some_and(|s| {
-            s.tools
-                .get(&tool.manager)
-                .is_some_and(|pkgs| !pkgs.contains_key(&tool.package))
-        })
+    state.presence.is_online(&tool.node)
+        && state
+            .node_states
+            .latest(&tool.node)
+            .filter(|s| s.observed_at > after)
+            .is_some_and(|s| {
+                s.tools
+                    .get(&tool.manager)
+                    .is_some_and(|pkgs| !pkgs.contains_key(&tool.package))
+            })
 }
 
 /// Ported from Orbit's `StartToolOperationAction::unsettledRemoval`: a removal that is still in
@@ -1229,8 +1230,10 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         None => None,
     };
     let node_state = state
-        .node_states
-        .fresh(&b.node, Utc::now())
+        .presence
+        .is_online(&b.node)
+        .then(|| state.node_states.latest(&b.node))
+        .flatten()
         .ok_or_else(|| {
             refuse(
                 "tool.not_observed",

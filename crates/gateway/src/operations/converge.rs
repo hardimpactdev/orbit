@@ -91,7 +91,12 @@ pub fn converge_runtimes<'a>(
             runtimes.add(arriving);
         }
         let digest = runtimes.digest();
-        if !needs_runtime_converge(state.node_states.fresh(node, Utc::now()).as_ref(), &digest) {
+        let observed = state
+            .presence
+            .is_online(node)
+            .then(|| state.node_states.latest(node))
+            .flatten();
+        if !needs_runtime_converge(observed.as_ref(), &digest) {
             return Ok(json!({"runtimes": "unchanged"}));
         }
         let roles: Vec<String> = n
@@ -589,7 +594,11 @@ async fn prepare(
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
-    let observed = state.node_states.fresh(&target.node, Utc::now());
+    let observed = state
+        .presence
+        .is_online(&target.node)
+        .then(|| state.node_states.latest(&target.node))
+        .flatten();
     let agent = state.presence.online_agent(&target.node);
     Ok(Prepared {
         started,
@@ -950,7 +959,12 @@ impl Rebind {
             .into_iter()
             .filter(|s| s.status == "active")
             .collect();
-        let Some(observed) = state.node_states.fresh(&target.node, Utc::now()) else {
+        let Some(observed) = state
+            .presence
+            .is_online(&target.node)
+            .then(|| state.node_states.latest(&target.node))
+            .flatten()
+        else {
             return Ok(Self {
                 websocket: listener.is_some(),
                 servers,

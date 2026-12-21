@@ -599,6 +599,11 @@ async fn serve(
         sync: Arc::clone(&sync),
         runtime_version: agent.runtime_version.clone(),
         awaiting_fixed_path: agent.awaiting_fixed_path,
+        links: Arc::new(vmpal::Links::new(
+            vmpal::link_dir(Path::new(&state_dir), host::is_root()),
+            tokio::runtime::Handle::current(),
+            Arc::clone(&changed),
+        )),
         routes: Arc::new(vmpal::Routes::with_admitter(vmpal::tunnel_admit(
             {
                 let wg = wg.clone();
@@ -750,7 +755,8 @@ async fn serve(
         subject_prefix: subject_prefix.clone(),
     })));
 
-    // The private Conn routes of the clones that outlive this process; each opens once its guest and tunnel are up.
+    // The private Conn routes and state link listeners of the clones that outlive this process; each route opens once
+    // its guest and tunnel are up.
     let _conn_routes = AbortOnDrop(tokio::spawn({
         let ctx = Arc::clone(&ctx);
         async move {
@@ -967,6 +973,7 @@ mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
+            links: Arc::new(vmpal::Links::unused()),
             scaleset: Arc::new(scaleset::NativeRunner::new(
                 Path::new("/tmp/orbit-mac-unused"),
                 scaleset::NativeRunnerConfig::default(),

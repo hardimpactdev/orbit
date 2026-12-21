@@ -28,7 +28,11 @@ mod frame;
 pub mod host_client;
 pub mod host_page;
 #[cfg(target_os = "macos")]
+pub mod host_process;
+#[cfg(target_os = "macos")]
 pub mod host_runtime;
+#[cfg(target_os = "macos")]
+pub mod host_staging;
 #[cfg(target_os = "macos")]
 pub mod ipc;
 mod load_error;
@@ -52,6 +56,8 @@ mod profile_lock;
 #[cfg(target_os = "macos")]
 pub mod proxy;
 mod request_policy;
+#[cfg(target_os = "macos")]
+pub mod spawn;
 mod trace;
 mod wheel;
 mod wire;
@@ -783,10 +789,26 @@ impl WebRuntime {
     }
 
     /// Shuts down CEF started with [`WebRuntime::start_pumped`]. Close every view and pump until
-    /// they are gone first. CEF cannot start again in this process.
+    /// they are gone first. CEF cannot start again in this process. Right after `cef::shutdown()`
+    /// (and also when a start failed once it had taken the profile) this releases the browser
+    /// profile's lock, so the profile is free for another process when this returns. Idempotent.
     pub fn shutdown_pumped(&self) {
         #[cfg(target_os = "macos")]
         mac::host::shutdown_pumped();
+    }
+
+    /// Whether this process holds its browser profile's lock (from a start until
+    /// [`WebRuntime::shutdown_pumped`] or the end of an in-process shutdown).
+    #[must_use]
+    pub fn holds_profile_lock(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            mac::host::holds_profile_lock()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     /// Releases the panel profiles' request contexts and asks Chromium's nested message loop to

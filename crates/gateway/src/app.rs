@@ -519,7 +519,10 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             })
         }),
     };
-    state.access_hooks = Arc::new(vec![Arc::new(operations::conn::AccessRemoval)]);
+    state.access_hooks = Arc::new(vec![
+        Arc::new(operations::conn::AccessRemoval),
+        Arc::new(orbit_gateway_core::remote_control_revoke::AccessRemoval::new()),
+    ]);
     state
 }
 
@@ -1135,6 +1138,8 @@ mod tests {
             "ALTER TABLE nodes DROP COLUMN offline_since".to_owned(),
             "DROP INDEX conn_environments_node_remote_control_port".to_owned(),
             "ALTER TABLE conn_environments DROP COLUMN remote_control_port".to_owned(),
+            "ALTER TABLE instances DROP COLUMN ip".to_owned(),
+            "ALTER TABLE instances DROP COLUMN remote_control".to_owned(),
             "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
             "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
@@ -1220,6 +1225,7 @@ mod tests {
             "DROP TABLE task_wake_requests".to_owned(),
             "DROP TABLE task_conflict_rounds".to_owned(),
             "DROP TABLE task_corrections".to_owned(),
+            "DROP TABLE task_published_revisions".to_owned(),
             "DROP TABLE task_publications".to_owned(),
             "DROP TABLE task_workflows".to_owned(),
             "DROP TABLE task_handoffs".to_owned(),

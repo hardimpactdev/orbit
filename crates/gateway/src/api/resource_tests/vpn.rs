@@ -295,6 +295,43 @@ async fn fast_node_converge_skips_a_peer_with_matching_applied_input(app: Applic
         "a matching node gets no WireGuard orders"
     );
 
+    // An online quiet peer whose matching state is >75 s old still skips with vpn.unchanged.
+    let old_at = now - chrono::TimeDelta::minutes(10);
+    let mut old_report = report.clone();
+    old_report.observed_at = old_at;
+    s.node_states.record(old_report, old_at);
+    let (status, reply) = call(&s, Method::POST, uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    assert_eq!(
+        outcome["result"]["nodes"]["beast"]["vpn"]["skipped"],
+        "vpn.unchanged"
+    );
+    assert_eq!(
+        non_cluster_lan(&agent.runs()),
+        non_cluster_lan(&runs),
+        "a quiet online peer past 75 s still gets no WireGuard orders"
+    );
+
+    // An offline peer with the same cached state must not skip with vpn.unchanged.
+    crate::presence::test_seen("beast", "0.1.0", old_at)
+        .await
+        .unwrap();
+    let (status, reply) = call(&s, Method::POST, uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert!(
+        outcome["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("node is offline")),
+        "{outcome}"
+    );
+    crate::presence::test_seen("beast", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+
     report.wireguard_peer.as_mut().unwrap().input_digest = "0".repeat(64);
     s.node_states.record(report, Utc::now());
     let (status, reply) = call(&s, Method::POST, uri, None).await;

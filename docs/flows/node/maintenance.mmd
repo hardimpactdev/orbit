@@ -52,8 +52,8 @@ sequenceDiagram
         N-->>B: Report with optional kernel and OS reboot flag
         B-->>G: Record the snapshot and refresh node state
         G->>B: Publish node.updated
-        Note over G: Check fresh state and health
-        %%> - Record node.doctor_unhealthy if the state is stale or health is not healthy. Unknown kernel evidence alone does not fail verification.
+        Note over G: Check online state and health
+        %%> - Record node.doctor_unhealthy if the node is offline, has no state report, or health is not healthy. Unknown kernel evidence alone does not fail verification.
       else Missing or invalid reply
         Note over G: Record a doctor failure<br/>kernel and reboot status unknown
       end

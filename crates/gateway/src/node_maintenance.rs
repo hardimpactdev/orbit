@@ -301,17 +301,22 @@ async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> Job
     }
 
     let tools = db::tools::list(&node.name).await.map_err(db_err)?;
-    let newest = state.node_states.newest(&node.name);
-    let fresh = newest
-        .as_ref()
-        .filter(|(_, at)| converge::is_fresh(*at, Utc::now()));
+    let liveness = state.presence.of(node);
+    let newest = liveness
+        .is_online()
+        .then(|| state.node_states.newest(&node.name))
+        .flatten();
     let agent = state.presence.online_agent(&node.name);
     let fleet_root_ca = db::pki::root_certificate().await.map_err(db_err)?;
     let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref());
     desired.runtimes = converge::runtimes_digest(node).await.map_err(db_err)?;
-    let items = converge::items(&desired, fresh.map(|(report, _)| report), agent.as_ref());
-    let health = converge::health(state.presence.of(node), &items);
-    if health != "healthy" || fresh.is_none() {
+    let items = converge::items(
+        &desired,
+        newest.as_ref().map(|(report, _)| report),
+        agent.as_ref(),
+    );
+    let health = converge::health(liveness, &items);
+    if health != "healthy" || newest.is_none() {
         return Err(operations::JobError::coded(
             "node.doctor_unhealthy",
             format!("node health is {health}"),
@@ -700,6 +705,58 @@ mod tests {
             let done = finished(&s, &manual_op).await;
             assert_eq!(done["node"], serving);
             assert_eq!(done["status"], "succeeded");
+        }));
+    }
+
+    #[test]
+    fn verify_accepts_quiet_online_state_past_75s_and_rejects_offline_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let old_at = Utc::now() - chrono::TimeDelta::minutes(10);
+        let agent = Agent::new(move |kind, _| match kind {
+            rpc::kind::NODE_DOCTOR => {
+                let mut facts = report("linux", false, json!({}));
+                facts["observed_at"] = json!(old_at);
+                Ok(facts)
+            }
+            other => panic!("unexpected action {other}"),
+        });
+        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            node(&agent, "linux", "linux").await;
+            let n = db::get_node("linux").await.unwrap().unwrap();
+
+            let blank_receipt = || Receipt {
+                id: Uuid::new_v4(),
+                node_id: "linux".into(),
+                started_at: Utc::now(),
+                completed_at: None,
+                status: Status::Running,
+                os_status: Status::Succeeded,
+                items: Vec::new(),
+                doctor_status: Status::Running,
+                reboot_required: None,
+                kernel: None,
+                errors: Vec::new(),
+            };
+
+            // Online node whose doctor report has observed_at > 75 s ago still verifies healthy.
+            let mut receipt = blank_receipt();
+            verify(&s, &n, &mut receipt)
+                .await
+                .expect("quiet online node past 75 s must verify healthy");
+
+            // Offline node fails verification even with a cached healthy state.
+            crate::presence::test_seen("linux", "0.1.0", old_at)
+                .await
+                .unwrap();
+            let mut offline_receipt = blank_receipt();
+            let err = verify(&s, &n, &mut offline_receipt)
+                .await
+                .expect_err("offline node must fail maintenance verification");
+            assert_eq!(err.code(), "node.doctor_unhealthy");
         }));
     }
 

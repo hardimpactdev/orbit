@@ -262,6 +262,7 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "host",
             "roles",
             "online",
+            "possibly_outdated",
             "health",
             "reboot_required",
             "kernel",
@@ -294,6 +295,8 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "container",
             "kind",
             "power",
+            "ip",
+            "remote_control",
             "starting_commit",
             "created_at",
             "updated_at",
@@ -891,6 +894,7 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].1["type"], "node.updated");
     assert_eq!(events[0].1["data"]["online"], true);
+    assert_eq!(events[0].1["data"]["possibly_outdated"], false);
     assert_eq!(events[0].1["data"]["version"], "0.1.0");
     assert_eq!(events[0].1["data"]["kernel"], json!(report.kernel));
     assert_eq!(events[0].1["data"]["reboot_required"], true);
@@ -908,7 +912,7 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     assert_eq!(events[0].1["data"]["private_route"]["verified"], false);
 
     let since = Utc::now() - chrono::TimeDelta::hours(1);
-    s.node_states.record(report, since);
+    s.node_states.record(report.clone(), since);
     crate::presence::test_heartbeat("n1", since).await.unwrap();
     updated(Record::Node("n1")).await.unwrap();
     let client = Client::default();
@@ -916,12 +920,14 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     let events = client.all();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].1["data"]["online"], false);
+    assert_eq!(events[0].1["data"]["possibly_outdated"], true);
     assert_eq!(events[0].1["data"]["health"], "offline");
     assert_eq!(events[0].1["data"]["agent"]["state"], "offline");
     assert_eq!(events[0].1["data"]["agent"]["since"], json!(since));
-    assert_eq!(events[0].1["data"].get("kernel"), Some(&Value::Null));
-    assert!(events[0].1["data"]["reboot_required"].is_null());
-    // An expired heartbeat and stale report are unknown, never a broker failure.
+    // While offline, last reported kernel and reboot_required are kept and marked possibly outdated.
+    assert_eq!(events[0].1["data"]["kernel"], json!(report.kernel));
+    assert_eq!(events[0].1["data"]["reboot_required"], true);
+    // Live network health remains unknown while offline, never a false broker failure.
     assert_eq!(events[0].1["data"]["broker"]["status"], "unknown");
     assert_eq!(events[0].1["data"]["broker"]["reason"], "offline");
     assert_eq!(events[0].1["data"]["broker"]["state"], Value::Null);

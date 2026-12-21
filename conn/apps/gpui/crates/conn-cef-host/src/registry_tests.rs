@@ -3764,3 +3764,75 @@ fn template_origins_must_run_somewhere_and_any_https_only_in_main_frames() {
     let sent: Vec<String> = tokens_to(&out, A).into_iter().map(|(_, t)| t).collect();
     assert_eq!(sent, ["exact"]);
 }
+
+#[test]
+fn a_page_unattached_for_the_grace_is_evicted() {
+    let grace = Duration::from_millis(400);
+    let start = Instant::now();
+    let mut r = registry();
+    let orphan = create(&mut r, A, "https://a.test/orphan");
+    let watched = create(&mut r, A, "https://a.test/watched");
+    attach(&mut r, B, watched, Role::Observer);
+    // Attached pages run no clock.
+    assert!(r.evict_orphans(start, grace).is_empty());
+    assert_eq!(r.next_orphan_deadline(grace), None, "no clock runs");
+    r.handle(A, ClientToHost::Detach { page: orphan });
+    r.handle(A, ClientToHost::Detach { page: watched });
+    drain(&mut r);
+    assert!(r.evict_orphans(start, grace).is_empty(), "the clock starts");
+    assert_eq!(r.next_orphan_deadline(grace), Some(start + grace));
+    let half = start + grace / 2;
+    assert!(r.evict_orphans(half, grace).is_empty(), "not yet");
+    assert_eq!(r.evict_orphans(start + grace, grace), vec![orphan]);
+    assert_eq!(r.page_ids(), vec![watched], "the observed page lives on");
+    assert_eq!(r.page_count(), 1);
+    assert_eq!(r.next_orphan_deadline(grace), None);
+
+    // An attach stops the clock; a later detach starts it afresh.
+    let page = create(&mut r, A, "https://a.test/again");
+    r.handle(A, ClientToHost::Detach { page });
+    drain(&mut r);
+    assert!(r.evict_orphans(start, grace).is_empty());
+    // A third connection, so the watched page keeps its observer.
+    let c: ConnId = 3;
+    attach(&mut r, c, page, Role::Controller);
+    assert!(r.evict_orphans(half, grace).is_empty(), "attached");
+    r.disconnected(c);
+    drain(&mut r);
+    let later = start + grace;
+    assert!(
+        r.evict_orphans(later, grace).is_empty(),
+        "a disconnect starts a new clock"
+    );
+    assert_eq!(r.next_orphan_deadline(grace), Some(later + grace));
+    // While no client is connected the clocks stop, and start again with the next client.
+    r.reset_orphan_clocks();
+    assert_eq!(r.next_orphan_deadline(grace), None);
+    let back = later + grace * 3;
+    assert!(
+        r.evict_orphans(back, grace).is_empty(),
+        "a full grace again"
+    );
+    assert_eq!(r.evict_orphans(back + grace, grace), vec![page]);
+}
+
+#[test]
+fn shut_down_closes_every_page_and_refuses_new_ones() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.shut_down();
+    let out = drain(&mut r);
+    assert!(
+        out.iter().any(|(to, m)| *to == A
+            && matches!(
+                m,
+                HostToClient::PageClosed {
+                    page: p,
+                    reason: CloseReason::HostShutdown
+                } if *p == page
+            )),
+        "{out:?}"
+    );
+    assert!(r.is_shutting_down());
+    assert_eq!(r.page_count(), 0);
+}

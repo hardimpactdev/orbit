@@ -53,6 +53,11 @@ pub const OFFICIAL_CEF_HOST_APP_NAME: &str = "Commander CEF Host.app";
 /// Commander's directory for nested helper apps, relative to `Commander.app/Contents/`.
 const HELPERS_DIR_NAME: &str = "Helpers";
 
+/// Directory under the release CEF root where Commander stages the host it launches.
+pub(crate) const STAGED_HOST_DIR_RELEASE: &str = "host-staged";
+/// Directory under the development CEF root where Commander stages the host it launches.
+pub(crate) const STAGED_HOST_DIR_DEV: &str = "host-staged-dev";
+
 /// Environment variable overriding the development CEF root (`archive::CEF_DIR_ENV`).
 const CEF_DIR_ENV: &str = "CONN_GPUI_CEF_DIR";
 /// Environment variable overriding the development CEF profile (`archive::CEF_PROFILE_DIR_ENV`).
@@ -342,10 +347,33 @@ pub(crate) fn resolve_current_runtime_mode() -> Result<RuntimeMode, WebError> {
 /// each with a non-empty `OrbitSourceCommit` and valid `OrbitCef*` pins. Any other bundle that
 /// carries an official marker fails closed. This only reads the nested host's own `Info.plist`;
 /// Commander checks that it matches its own with [`verify_official_cef_host`].
+///
+/// A third place is allowed for the host: the staged copy Commander launches,
+/// `<official CEF root>/host-staged/Commander CEF Host.app` ([`AppChannel::staged_host_dir`]),
+/// and no other path.
 pub(crate) fn resolve_runtime_mode_for_exe(
     exe_path: &Path,
     compiled_official: bool,
     bounds: ZipBounds,
+) -> Result<RuntimeMode, WebError> {
+    let staged_root = production_staged_root();
+    resolve_runtime_mode_for_exe_in(exe_path, compiled_official, bounds, staged_root.as_deref())
+}
+
+/// The release staging directory, when the passwd home resolves.
+fn production_staged_root() -> Option<PathBuf> {
+    official_cef_root()
+        .ok()
+        .map(|root| root.join(STAGED_HOST_DIR_RELEASE))
+}
+
+/// [`resolve_runtime_mode_for_exe`] with the one allowed staging directory injected: a host
+/// bundle at exactly `<staged_root>/Commander CEF Host.app` is the CEF host too.
+pub(crate) fn resolve_runtime_mode_for_exe_in(
+    exe_path: &Path,
+    compiled_official: bool,
+    bounds: ZipBounds,
+    staged_root: Option<&Path>,
 ) -> Result<RuntimeMode, WebError> {
     let exe_name = exe_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_standalone_helper_name =
@@ -392,9 +420,6 @@ pub(crate) fn resolve_runtime_mode_for_exe(
     let staged_official_helpers = fs::symlink_metadata(macos_dir.join(OFFICIAL_HELPER_BIN_NAME))
         .is_ok()
         || fs::symlink_metadata(macos_dir.join(OFFICIAL_RENDERER_BIN_NAME)).is_ok();
-    let bundle_id = dict
-        .get(PLIST_KEY_BUNDLE_ID)
-        .and_then(plist::Value::as_string);
     let has_source_commit = dict.contains_key(PLIST_KEY_SOURCE_COMMIT);
     let has_any_cef_key = dict.keys().any(|k| k.starts_with(PLIST_KEY_CEF_PREFIX));
 
@@ -413,13 +438,36 @@ pub(crate) fn resolve_runtime_mode_for_exe(
         return Ok(RuntimeMode::Dev);
     }
 
-    // The bundle's place decides which identifier it must declare: the nested host only at
-    // `<outer>.app/Contents/Helpers/Commander CEF Host.app`, Commander anywhere else.
-    let (bundle, expected_bundle_id) = if is_nested_cef_host_bundle(&app_bundle_dir) {
-        (OfficialBundle::CefHost, OFFICIAL_CEF_HOST_BUNDLE_ID)
+    // The bundle's place decides which identifier it must declare: the host only at
+    // `<outer>.app/Contents/Helpers/Commander CEF Host.app` or at the one staged path,
+    // Commander anywhere else.
+    let bundle = if is_nested_cef_host_bundle(&app_bundle_dir)
+        || is_staged_cef_host_bundle(&app_bundle_dir, staged_root)
+    {
+        OfficialBundle::CefHost
     } else {
-        (OfficialBundle::Commander, OFFICIAL_BUNDLE_ID)
+        OfficialBundle::Commander
     };
+    official_config_from_plist(dict, bundle, app_bundle_dir, macos_dir, bounds)
+        .map(RuntimeMode::Official)
+}
+
+/// The validated official configuration a bundle's `Info.plist` dictionary declares, for a bundle
+/// that must be `bundle`.
+fn official_config_from_plist(
+    dict: &plist::Dictionary,
+    bundle: OfficialBundle,
+    app_bundle_dir: PathBuf,
+    macos_dir: PathBuf,
+    bounds: ZipBounds,
+) -> Result<OfficialRuntimeConfig, WebError> {
+    let expected_bundle_id = match bundle {
+        OfficialBundle::CefHost => OFFICIAL_CEF_HOST_BUNDLE_ID,
+        OfficialBundle::Commander => OFFICIAL_BUNDLE_ID,
+    };
+    let bundle_id = dict
+        .get(PLIST_KEY_BUNDLE_ID)
+        .and_then(plist::Value::as_string);
     if bundle_id != Some(expected_bundle_id) {
         return Err(WebError::Integrity(format!(
             "official release bundle {} must declare {PLIST_KEY_BUNDLE_ID}={expected_bundle_id:?} (got {bundle_id:?})",
@@ -443,7 +491,7 @@ pub(crate) fn resolve_runtime_mode_for_exe(
     let release_url = official_release_url(&parsed.cef_version, platform)?;
     let package_root = package_root_name(&parsed.cef_version, platform);
 
-    Ok(RuntimeMode::Official(OfficialRuntimeConfig {
+    Ok(OfficialRuntimeConfig {
         bundle,
         app_bundle_dir,
         macos_dir,
@@ -454,7 +502,7 @@ pub(crate) fn resolve_runtime_mode_for_exe(
         archive_bytes: parsed.archive_bytes,
         release_url,
         package_root,
-    }))
+    })
 }
 
 fn current_official_platform() -> Result<&'static str, WebError> {
@@ -494,6 +542,14 @@ fn enclosing_app_bundle(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     Some((app_dir.to_path_buf(), macos_dir.to_path_buf()))
+}
+
+/// Whether `app_dir` is exactly `<staged_root>/Commander CEF Host.app` (compared lexically, so
+/// no other spelling of a path is accepted).
+fn is_staged_cef_host_bundle(app_dir: &Path, staged_root: Option<&Path>) -> bool {
+    staged_root.is_some_and(|root| {
+        root.is_absolute() && app_dir == root.join(OFFICIAL_CEF_HOST_APP_NAME).as_path()
+    })
 }
 
 /// Whether `app_dir` is `<outer>.app/Contents/Helpers/Commander CEF Host.app`, by path shape.
@@ -781,6 +837,33 @@ impl AppChannel {
                 Ok(self.cef_root_with(env)?.join("profile-dev"))
             }
         }
+    }
+
+    /// Where Commander stages the `Commander CEF Host.app` it launches, reading the process
+    /// environment.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppChannel::staged_host_dir_with`].
+    pub fn staged_host_dir(self) -> Result<PathBuf, WebError> {
+        self.staged_host_dir_with(|name| std::env::var_os(name))
+    }
+
+    /// Where Commander stages the host it launches, reading environment variables through `env`:
+    /// `<release CEF root>/host-staged` for Release (no override reaches it), and
+    /// `<dev CEF root>/host-staged-dev` for Dev (`CONN_GPUI_CEF_DIR` and `HOME` apply).
+    ///
+    /// # Errors
+    ///
+    /// As [`AppChannel::cef_root_with`].
+    pub fn staged_host_dir_with(
+        self,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<PathBuf, WebError> {
+        Ok(match self {
+            Self::Release => official_cef_root()?.join(STAGED_HOST_DIR_RELEASE),
+            Self::Dev => self.cef_root_with(env)?.join(STAGED_HOST_DIR_DEV),
+        })
     }
 
     /// The CEF host socket directory under the process temporary directory.
@@ -1411,30 +1494,116 @@ pub(crate) fn verify_nested_cef_host(
         .app_bundle_dir
         .join("Contents")
         .join(HELPERS_DIR_NAME);
+    check_bundle_dir(&helpers_dir)?;
     let app_bundle_dir = helpers_dir.join(OFFICIAL_CEF_HOST_APP_NAME);
+    let host_exe = app_bundle_dir
+        .join("Contents")
+        .join("MacOS")
+        .join(OFFICIAL_HOST_BIN_NAME);
+    // The host's own runtime mode re-reads its `Info.plist` (bundle identifier, non-empty
+    // `OrbitSourceCommit`, `OrbitCef*` pins), forced official so nothing falls back to Dev.
+    require_host_runtime_mode(&host_exe, &app_bundle_dir, bounds, None)?;
+    verify_cef_host_bundle_contents(&app_bundle_dir, commander, bounds, verifier)
+}
+
+/// What a staged copy of the host must match: the Commander it belongs to and the host it was
+/// copied from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CefHostPins {
+    /// The verified official Commander.
+    pub(crate) commander: OfficialRuntimeConfig,
+    /// The code directory hash of Commander's verified nested host.
+    pub(crate) host_cdhash: String,
+    /// The `OrbitCefArchiveSha256` both bundles pin.
+    pub(crate) archive_sha256: String,
+}
+
+/// Verifies the nested host of the official Commander at `commander_exe` and returns it with
+/// the pins its staged copies must match (`None` for a development Commander).
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_official_cef_host_pins(
+    commander_exe: &Path,
+) -> Result<Option<(OfficialCefHost, CefHostPins)>, WebError> {
+    match resolve_runtime_mode_for_exe(
+        commander_exe,
+        COMPILED_OFFICIAL_RELEASE,
+        ZipBounds::PRODUCTION,
+    )? {
+        RuntimeMode::Dev => Ok(None),
+        RuntimeMode::Official(commander) => {
+            let host =
+                verify_nested_cef_host(&commander, ZipBounds::PRODUCTION, &MacCodesignVerifier)?;
+            let pins = CefHostPins {
+                commander,
+                host_cdhash: host.host_cdhash.clone(),
+                archive_sha256: host.archive_sha256.clone(),
+            };
+            Ok(Some((host, pins)))
+        }
+    }
+}
+
+/// Requires `host_exe` to resolve, forced official, as the CEF host bundle `app_bundle_dir`.
+fn require_host_runtime_mode(
+    host_exe: &Path,
+    app_bundle_dir: &Path,
+    bounds: ZipBounds,
+    staged_root: Option<&Path>,
+) -> Result<(), WebError> {
+    let RuntimeMode::Official(host) =
+        resolve_runtime_mode_for_exe_in(host_exe, true, bounds, staged_root)?
+    else {
+        return Err(WebError::Integrity(format!(
+            "CEF host {} did not resolve to an official bundle",
+            app_bundle_dir.display()
+        )));
+    };
+    if host.bundle != OfficialBundle::CefHost || host.app_bundle_dir != app_bundle_dir {
+        return Err(WebError::Integrity(format!(
+            "CEF host {} did not resolve as {OFFICIAL_CEF_HOST_BUNDLE_ID} at an allowed path",
+            app_bundle_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies what a `Commander CEF Host.app` holds, wherever it is (a candidate being staged under
+/// `.stage-*` too; its path is never trusted from this check): real directories group and others
+/// can't write, exactly the three executables, a single-link `Info.plist` declaring
+/// `com.nckrtl.conn.cef-host` with Commander's `OrbitSourceCommit` and `OrbitCef*` values, and
+/// independent signature and entitlement checks of `conn-cef-host` (the bundle),
+/// `conn-cef-helper` and `conn-cef-renderer`.
+fn verify_cef_host_bundle_contents(
+    app_bundle_dir: &Path,
+    commander: &OfficialRuntimeConfig,
+    bounds: ZipBounds,
+    verifier: &dyn SignatureVerifier,
+) -> Result<OfficialCefHost, WebError> {
     let contents_dir = app_bundle_dir.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
-    for dir in [&helpers_dir, &app_bundle_dir, &contents_dir, &macos_dir] {
+    for dir in [app_bundle_dir, &contents_dir, &macos_dir] {
         check_bundle_dir(dir)?;
     }
     check_exact_host_executables(&macos_dir)?;
 
-    let host_exe = macos_dir.join(OFFICIAL_HOST_BIN_NAME);
-    // The host's own runtime mode re-reads its `Info.plist` (bundle identifier, non-empty
-    // `OrbitSourceCommit`, `OrbitCef*` pins), forced official so nothing falls back to Dev.
-    let RuntimeMode::Official(host) = resolve_runtime_mode_for_exe(&host_exe, true, bounds)? else {
-        return Err(WebError::Integrity(format!(
-            "nested CEF host {} did not resolve to an official bundle",
-            app_bundle_dir.display()
-        )));
-    };
-    if host.bundle != OfficialBundle::CefHost {
-        return Err(WebError::Integrity(format!(
-            "nested CEF host {} did not resolve as {OFFICIAL_CEF_HOST_BUNDLE_ID}",
-            app_bundle_dir.display()
-        )));
-    }
-    check_info_plist_file(&contents_dir.join("Info.plist"))?;
+    let info_plist = contents_dir.join("Info.plist");
+    check_info_plist_file(&info_plist)?;
+    let value = plist::Value::from_file(&info_plist).map_err(|err| {
+        WebError::Integrity(format!("failed to parse {}: {err}", info_plist.display()))
+    })?;
+    let dict = value.as_dictionary().ok_or_else(|| {
+        WebError::Integrity(format!(
+            "{} root must be a plist dictionary",
+            info_plist.display()
+        ))
+    })?;
+    let host = official_config_from_plist(
+        dict,
+        OfficialBundle::CefHost,
+        app_bundle_dir.to_path_buf(),
+        macos_dir,
+        bounds,
+    )?;
     let pins = [
         (
             PLIST_KEY_SOURCE_COMMIT,
@@ -1457,19 +1626,20 @@ pub(crate) fn verify_nested_cef_host(
     for (key, nested, outer) in pins {
         if nested != outer {
             return Err(WebError::Integrity(format!(
-                "nested CEF host {key} {nested:?} does not match Commander's {outer:?}"
+                "CEF host {key} {nested:?} does not match Commander's {outer:?}"
             )));
         }
     }
     if host.archive_bytes != commander.archive_bytes || host.platform != commander.platform {
         return Err(WebError::Integrity(format!(
-            "nested CEF host {PLIST_KEY_CEF_ARCHIVE_BYTES} or platform does not match Commander's"
+            "CEF host {PLIST_KEY_CEF_ARCHIVE_BYTES} or platform does not match Commander's"
         )));
     }
 
+    let host_exe = host.macos_dir.join(OFFICIAL_HOST_BIN_NAME);
     check_signed_executable_file(&host_exe)?;
     let host_signature = verifier.verify_target(
-        &app_bundle_dir,
+        app_bundle_dir,
         &SignedTargetSpec {
             identifier: OFFICIAL_HOST_SIGNING_ID,
             entitlements: EntitlementPolicy::None,
@@ -1483,7 +1653,7 @@ pub(crate) fn verify_nested_cef_host(
     verify_staged_helper_binary(&renderer_exe, HelperBinaryRole::Renderer, verifier)?;
 
     Ok(OfficialCefHost {
-        app_bundle_dir,
+        app_bundle_dir: app_bundle_dir.to_path_buf(),
         host_exe,
         helper_exe,
         renderer_exe,
@@ -1491,6 +1661,172 @@ pub(crate) fn verify_nested_cef_host(
         host_cdhash: host_signature.cdhash,
         archive_sha256: host.archive_sha256,
     })
+}
+
+/// Requires a verified host to be exactly the one `pins` names.
+fn require_pinned_host(host: &OfficialCefHost, pins: &CefHostPins) -> Result<(), WebError> {
+    if host.host_cdhash != pins.host_cdhash {
+        return Err(WebError::Integrity(format!(
+            "CEF host {} has code directory hash {} instead of Commander's {}",
+            host.app_bundle_dir.display(),
+            host.host_cdhash,
+            pins.host_cdhash
+        )));
+    }
+    if host.archive_sha256 != pins.archive_sha256 {
+        return Err(WebError::Integrity(format!(
+            "CEF host {} pins another CEF archive",
+            host.app_bundle_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies a candidate copy of the host at any path (a `.stage-*` directory) against `pins`:
+/// its contents ([`verify_cef_host_bundle_contents`]) and exactly the pinned host's code
+/// directory hash and archive digest. It does not make the path an allowed runtime location.
+pub(crate) fn verify_cef_host_candidate(
+    app_bundle_dir: &Path,
+    pins: &CefHostPins,
+    bounds: ZipBounds,
+    verifier: &dyn SignatureVerifier,
+) -> Result<OfficialCefHost, WebError> {
+    let host = verify_cef_host_bundle_contents(app_bundle_dir, &pins.commander, bounds, verifier)?;
+    require_pinned_host(&host, pins)?;
+    Ok(host)
+}
+
+/// Verifies the staged host at its final path, `<staged_root>/Commander CEF Host.app`, right
+/// before it is launched: `staged_root` passes the staging directory checks
+/// ([`check_staging_dir`]), the host's own runtime mode resolves it as the CEF host at exactly
+/// that allowed path, its contents verify, and it is exactly the pinned host.
+pub(crate) fn verify_staged_official_cef_host(
+    staged_root: &Path,
+    pins: &CefHostPins,
+    bounds: ZipBounds,
+    verifier: &dyn SignatureVerifier,
+) -> Result<OfficialCefHost, WebError> {
+    check_staging_dir(staged_root)?;
+    let app_bundle_dir = staged_root.join(OFFICIAL_CEF_HOST_APP_NAME);
+    let host_exe = app_bundle_dir
+        .join("Contents")
+        .join("MacOS")
+        .join(OFFICIAL_HOST_BIN_NAME);
+    require_host_runtime_mode(&host_exe, &app_bundle_dir, bounds, Some(staged_root))?;
+    verify_cef_host_candidate(&app_bundle_dir, pins, bounds, verifier)
+}
+
+// ---------------------------------------------------------------------------
+// Staging directory checks
+// ---------------------------------------------------------------------------
+
+/// The effective user id.
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// What a directory on the way to the staging directory is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirFacts {
+    pub(crate) is_symlink: bool,
+    pub(crate) is_dir: bool,
+    pub(crate) uid: u32,
+    pub(crate) mode: u32,
+}
+
+impl DirFacts {
+    fn of(path: &Path) -> Result<Self, WebError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self {
+            is_symlink: meta.file_type().is_symlink(),
+            is_dir: meta.file_type().is_dir(),
+            uid: meta.uid(),
+            mode: meta.mode() & 0o7777,
+        })
+    }
+}
+
+/// Whether an ancestor of the staging directory may stay on the way to it, and whether the walk
+/// goes on: one of this user's real directories that group and others can't write (as existing
+/// `0o755` installs are) continues; a root-owned directory ends the walk as the system's own;
+/// a symlink, a non-directory, a writable one or another user's fails.
+pub(crate) fn check_staging_ancestor(
+    path: &Path,
+    facts: DirFacts,
+    euid: u32,
+) -> Result<bool, WebError> {
+    if facts.uid == euid {
+        if facts.is_symlink || !facts.is_dir {
+            return Err(WebError::Integrity(format!(
+                "CEF host staging ancestor {} must be a real directory, not a symlink",
+                path.display()
+            )));
+        }
+        if facts.mode & 0o022 != 0 {
+            return Err(WebError::Integrity(format!(
+                "CEF host staging ancestor {} is writable by group or others (0o{:o})",
+                path.display(),
+                facts.mode
+            )));
+        }
+        return Ok(true);
+    }
+    if facts.uid == 0 {
+        return Ok(false);
+    }
+    Err(WebError::Integrity(format!(
+        "CEF host staging ancestor {} belongs to another user",
+        path.display()
+    )))
+}
+
+/// Requires `dir` itself to be this user's private (`0o700`), real directory.
+pub(crate) fn check_staging_dir_itself(
+    dir: &Path,
+    facts: DirFacts,
+    euid: u32,
+) -> Result<(), WebError> {
+    if facts.is_symlink || !facts.is_dir {
+        return Err(WebError::Integrity(format!(
+            "CEF host staging directory {} must be a real directory, not a symlink",
+            dir.display()
+        )));
+    }
+    if facts.uid != euid {
+        return Err(WebError::Integrity(format!(
+            "CEF host staging directory {} belongs to another user",
+            dir.display()
+        )));
+    }
+    if facts.mode & 0o077 != 0 {
+        return Err(WebError::Integrity(format!(
+            "CEF host staging directory {} must be private (0o700), not 0o{:o}",
+            dir.display(),
+            facts.mode
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the staging directory `dir` (an absolute path) and the ancestors on the way to it
+/// ([`check_staging_dir_itself`], [`check_staging_ancestor`]).
+pub(crate) fn check_staging_dir(dir: &Path) -> Result<(), WebError> {
+    if !dir.is_absolute() {
+        return Err(WebError::Integrity(format!(
+            "CEF host staging directory {} must be absolute",
+            dir.display()
+        )));
+    }
+    let euid = effective_uid();
+    check_staging_dir_itself(dir, DirFacts::of(dir)?, euid)?;
+    for ancestor in dir.ancestors().skip(1) {
+        if !check_staging_ancestor(ancestor, DirFacts::of(ancestor)?, euid)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a bundle directory that is a symlink, not a directory, or writable by group or others.
@@ -2187,7 +2523,7 @@ Internal requirements count=1 size=180
         official_info_plist(OFFICIAL_BUNDLE_ID, CEF_VERSION, HOST_SHA, HOST_BYTES)
     }
 
-    fn host_plist() -> String {
+    pub(crate) fn host_plist() -> String {
         official_info_plist(
             OFFICIAL_CEF_HOST_BUNDLE_ID,
             CEF_VERSION,
@@ -2197,7 +2533,10 @@ Internal requirements count=1 size=180
     }
 
     /// Writes `<root>/Commander.app` in the nested layout and returns `conn-app`'s path.
-    fn write_nested_commander(root: &Path, host_info_plist: &str) -> Result<PathBuf, WebError> {
+    pub(crate) fn write_nested_commander(
+        root: &Path,
+        host_info_plist: &str,
+    ) -> Result<PathBuf, WebError> {
         let commander_exe = write_app_bundle(
             root,
             "Commander.app",
@@ -2206,15 +2545,20 @@ Internal requirements count=1 size=180
             false,
         );
         let helpers = root.join("Commander.app/Contents/Helpers");
-        let host_app = helpers.join(OFFICIAL_CEF_HOST_APP_NAME);
+        fs::create_dir_all(&helpers)?;
+        set_unix_mode(&helpers, 0o755)?;
+        write_host_bundle(&helpers.join(OFFICIAL_CEF_HOST_APP_NAME), host_info_plist)?;
+        Ok(commander_exe)
+    }
+
+    /// Writes a `Commander CEF Host.app` at `host_app`: its three executables and `Info.plist`.
+    pub(crate) fn write_host_bundle(
+        host_app: &Path,
+        host_info_plist: &str,
+    ) -> Result<(), WebError> {
         let macos = host_app.join("Contents/MacOS");
         fs::create_dir_all(&macos)?;
-        for dir in [
-            helpers.as_path(),
-            host_app.as_path(),
-            &host_app.join("Contents"),
-            &macos,
-        ] {
+        for dir in [host_app, &host_app.join("Contents"), &macos] {
             set_unix_mode(dir, 0o755)?;
         }
         for bin in [
@@ -2228,7 +2572,25 @@ Internal requirements count=1 size=180
         let plist = host_app.join("Contents/Info.plist");
         fs::write(&plist, host_info_plist)?;
         set_unix_mode(&plist, 0o644)?;
-        Ok(commander_exe)
+        Ok(())
+    }
+
+    /// The pins of the verified nested host of the official Commander at `commander_exe`.
+    pub(crate) fn release_pins(
+        commander_exe: &Path,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<CefHostPins, WebError> {
+        let RuntimeMode::Official(commander) =
+            resolve_runtime_mode_for_exe_in(commander_exe, false, ZipBounds::PRODUCTION, None)?
+        else {
+            return Err(WebError::Integrity("not an official Commander".into()));
+        };
+        let host = verify_nested_cef_host(&commander, ZipBounds::PRODUCTION, verifier)?;
+        Ok(CefHostPins {
+            commander,
+            host_cdhash: host.host_cdhash,
+            archive_sha256: host.archive_sha256,
+        })
     }
 
     fn host_macos(root: &Path) -> PathBuf {
@@ -2908,6 +3270,412 @@ Internal requirements count=1 size=180
             AppChannel::for_exe_with(&unbundled, true),
             Err(WebError::Integrity(_))
         ));
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Staged `Commander CEF Host.app`
+    // -----------------------------------------------------------------------
+
+    /// A private staging directory `<tmp>/cef/host-staged`.
+    fn private_stage_dir(tmp: &Path) -> Result<PathBuf, WebError> {
+        let stage = tmp.join("cef").join(STAGED_HOST_DIR_RELEASE);
+        fs::create_dir_all(&stage)?;
+        set_unix_mode(&tmp.join("cef"), 0o755)?;
+        set_unix_mode(&stage, 0o700)?;
+        Ok(stage)
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
+    fn app_channel_staged_host_dirs() -> Result<(), WebError> {
+        let env = env_of(&[("CONN_GPUI_CEF_DIR", "/custom/cef"), ("HOME", "/home/x")]);
+        assert_eq!(
+            AppChannel::Dev.staged_host_dir_with(&env)?,
+            PathBuf::from("/custom/cef/host-staged-dev"),
+            "Dev follows CONN_GPUI_CEF_DIR"
+        );
+        let env = env_of(&[("HOME", "/home/x")]);
+        assert_eq!(
+            AppChannel::Dev.staged_host_dir_with(&env)?,
+            PathBuf::from("/home/x/Library/Application Support/conn-gpui/cef/host-staged-dev"),
+            "Dev defaults under HOME"
+        );
+        let release = AppChannel::Release
+            .staged_host_dir_with(env_of(&[("CONN_GPUI_CEF_DIR", "/evil"), ("HOME", "/evil")]))?;
+        assert_eq!(
+            release,
+            official_cef_root()?.join("host-staged"),
+            "Release ignores the environment"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
+    fn a_staged_host_resolves_only_at_the_allowed_path() -> Result<(), WebError> {
+        let tmp = tempfile::tempdir()?;
+        let stage = private_stage_dir(tmp.path())?;
+        let staged_app = stage.join(OFFICIAL_CEF_HOST_APP_NAME);
+        write_host_bundle(&staged_app, &host_plist())?;
+        let macos = staged_app.join("Contents/MacOS");
+        for exe in [
+            OFFICIAL_HOST_BIN_NAME,
+            OFFICIAL_HELPER_BIN_NAME,
+            OFFICIAL_RENDERER_BIN_NAME,
+        ] {
+            let RuntimeMode::Official(config) = resolve_runtime_mode_for_exe_in(
+                &macos.join(exe),
+                false,
+                ZipBounds::PRODUCTION,
+                Some(&stage),
+            )?
+            else {
+                panic!("{exe} in the staged host must resolve Official mode");
+            };
+            assert_eq!(config.bundle, OfficialBundle::CefHost, "{exe}");
+            assert_eq!(config.app_bundle_dir, staged_app, "{exe}");
+        }
+        // Without the allowance, or with another one, the same bundle is not the host.
+        for root in [None, Some(tmp.path().join("cef/other"))] {
+            assert!(
+                matches!(
+                    resolve_runtime_mode_for_exe_in(
+                        &macos.join(OFFICIAL_HOST_BIN_NAME),
+                        false,
+                        ZipBounds::PRODUCTION,
+                        root.as_deref(),
+                    ),
+                    Err(WebError::Integrity(_))
+                ),
+                "{root:?}"
+            );
+        }
+        // An arbitrary copy elsewhere, or a nested spelling of the path, is refused.
+        let elsewhere = tmp
+            .path()
+            .join("elsewhere")
+            .join(OFFICIAL_CEF_HOST_APP_NAME);
+        write_host_bundle(&elsewhere, &host_plist())?;
+        let dotted = stage.join(".").join(OFFICIAL_CEF_HOST_APP_NAME);
+        for exe in [
+            elsewhere
+                .join("Contents/MacOS")
+                .join(OFFICIAL_HOST_BIN_NAME),
+            stage
+                .join("x/..")
+                .join(OFFICIAL_CEF_HOST_APP_NAME)
+                .join("Contents/MacOS")
+                .join(OFFICIAL_HOST_BIN_NAME),
+        ] {
+            assert!(
+                matches!(
+                    resolve_runtime_mode_for_exe_in(
+                        &exe,
+                        false,
+                        ZipBounds::PRODUCTION,
+                        Some(&stage)
+                    ),
+                    Err(WebError::Integrity(_))
+                ),
+                "{}",
+                exe.display()
+            );
+        }
+        // `.` components normalize away, so this is the allowed path itself.
+        assert!(
+            is_staged_cef_host_bundle(&dotted, Some(&stage)),
+            "a `.` component is the same path"
+        );
+        assert!(
+            !is_staged_cef_host_bundle(&staged_app, Some(Path::new("relative/host-staged"))),
+            "a relative allowance allows nothing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
+    fn staged_host_candidates_and_final_paths_verify_separately() -> Result<(), WebError> {
+        let tmp = tempfile::tempdir()?;
+        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        let verifier = MockVerifier::accepting();
+        let pins = release_pins(&commander_exe, &verifier)?;
+        let stage = private_stage_dir(tmp.path())?;
+
+        // A candidate verifies wherever it is, but that does not make its path a host path.
+        let candidate = stage.join(".stage-1-a").join(OFFICIAL_CEF_HOST_APP_NAME);
+        write_host_bundle(&candidate, &host_plist())?;
+        let host = verify_cef_host_candidate(&candidate, &pins, ZipBounds::PRODUCTION, &verifier)?;
+        assert_eq!(
+            host.host_cdhash, pins.host_cdhash,
+            "pinned code directory hash"
+        );
+        assert!(
+            resolve_runtime_mode_for_exe_in(
+                &host.host_exe,
+                false,
+                ZipBounds::PRODUCTION,
+                Some(&stage)
+            )
+            .is_err(),
+            "a candidate is not an allowed runtime path"
+        );
+        // Its three binaries are checked independently: bundle, helper and renderer.
+        let calls = verifier.calls.borrow().clone();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.0 == OFFICIAL_HOST_SIGNING_ID && c.1 == EntitlementPolicy::None)
+                && calls
+                    .iter()
+                    .any(|c| c.0 == OFFICIAL_HELPER_SIGNING_ID && c.1 == EntitlementPolicy::None)
+                && calls.iter().any(|c| c.0 == OFFICIAL_RENDERER_SIGNING_ID
+                    && c.1 == EntitlementPolicy::AllowJitOnly),
+            "every binary is verified with its own policy: {calls:?}"
+        );
+
+        // The final path verifies in full.
+        let final_app = stage.join(OFFICIAL_CEF_HOST_APP_NAME);
+        assert!(
+            verify_staged_official_cef_host(&stage, &pins, ZipBounds::PRODUCTION, &verifier)
+                .is_err(),
+            "nothing staged yet"
+        );
+        fs::rename(&candidate, &final_app)?;
+        verify_staged_official_cef_host(&stage, &pins, ZipBounds::PRODUCTION, &verifier)?;
+
+        // A helper whose signature does not verify fails the candidate and the final path.
+        let failing = MockVerifier {
+            fail_identifier: Some(OFFICIAL_RENDERER_SIGNING_ID.into()),
+            ..MockVerifier::accepting()
+        };
+        assert!(
+            verify_cef_host_candidate(&final_app, &pins, ZipBounds::PRODUCTION, &failing).is_err()
+        );
+        assert!(
+            verify_staged_official_cef_host(&stage, &pins, ZipBounds::PRODUCTION, &failing)
+                .is_err()
+        );
+        // Wrong renderer entitlements (real parsers) fail too.
+        let no_jit = FakeCodesign {
+            entitlements: BTreeMap::new(),
+            ..FakeCodesign::signed_as_built()
+        };
+        let fake_pins = CefHostPins {
+            host_cdhash: "0123456789abcdef0123456789abcdef01234567".into(),
+            ..pins.clone()
+        };
+        verify_cef_host_candidate(
+            &final_app,
+            &fake_pins,
+            ZipBounds::PRODUCTION,
+            &FakeCodesign::signed_as_built(),
+        )?;
+        assert!(
+            verify_cef_host_candidate(&final_app, &fake_pins, ZipBounds::PRODUCTION, &no_jit)
+                .is_err(),
+            "a renderer without allow-jit fails"
+        );
+
+        // Tampering with the host binary changes its code directory hash.
+        let host_exe = final_app
+            .join("Contents/MacOS")
+            .join(OFFICIAL_HOST_BIN_NAME);
+        fs::write(&host_exe, b"tampered")?;
+        assert!(matches!(
+            verify_staged_official_cef_host(&stage, &pins, ZipBounds::PRODUCTION, &verifier),
+            Err(WebError::Integrity(_))
+        ));
+        fs::write(&host_exe, OFFICIAL_HOST_BIN_NAME.as_bytes())?;
+        verify_staged_official_cef_host(&stage, &pins, ZipBounds::PRODUCTION, &verifier)?;
+
+        // A hardlinked helper or Info.plist fails.
+        let helper = final_app
+            .join("Contents/MacOS")
+            .join(OFFICIAL_HELPER_BIN_NAME);
+        let link = tmp.path().join("helper-link");
+        fs::hard_link(&helper, &link)?;
+        assert!(
+            verify_staged_official_cef_host(&stage, &pins, ZipBounds::PRODUCTION, &verifier)
+                .is_err()
+        );
+        fs::remove_file(&link)?;
+        let plist = final_app.join("Contents/Info.plist");
+        fs::hard_link(&plist, &link)?;
+        assert!(
+            verify_cef_host_candidate(&final_app, &pins, ZipBounds::PRODUCTION, &verifier).is_err()
+        );
+        fs::remove_file(&link)?;
+
+        // Another source commit fails.
+        let other = info_plist_with(
+            OFFICIAL_CEF_HOST_BUNDLE_ID,
+            Some("ffffffffffffffffffffffffffffffffffffffff"),
+            CEF_VERSION,
+            HOST_SHA,
+            HOST_BYTES,
+        );
+        fs::write(&plist, other)?;
+        assert!(
+            verify_cef_host_candidate(&final_app, &pins, ZipBounds::PRODUCTION, &verifier).is_err()
+        );
+        fs::write(&plist, host_plist())?;
+
+        // Another archive pin fails, even with the right code directory hash.
+        let other_archive = CefHostPins {
+            archive_sha256: "cd".repeat(32),
+            ..pins.clone()
+        };
+        assert!(
+            verify_cef_host_candidate(&final_app, &other_archive, ZipBounds::PRODUCTION, &verifier)
+                .is_err()
+        );
+
+        // A staging directory that is not private fails the final path only.
+        set_unix_mode(&stage, 0o755)?;
+        assert!(
+            verify_staged_official_cef_host(&stage, &pins, ZipBounds::PRODUCTION, &verifier)
+                .is_err()
+        );
+        verify_cef_host_candidate(&final_app, &pins, ZipBounds::PRODUCTION, &verifier)?;
+        set_unix_mode(&stage, 0o700)?;
+        verify_staged_official_cef_host(&stage, &pins, ZipBounds::PRODUCTION, &verifier)?;
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
+    fn staging_ancestors_and_the_staging_dir_are_checked() -> Result<(), WebError> {
+        let euid = effective_uid();
+        let dir = |mode| DirFacts {
+            is_symlink: false,
+            is_dir: true,
+            uid: euid,
+            mode,
+        };
+        let path = Path::new("/x");
+        // Ancestors: this user's 0o755 and 0o700 directories continue; root ends the walk.
+        assert!(
+            check_staging_ancestor(path, dir(0o755), euid)?,
+            "0o755 ancestor"
+        );
+        assert!(
+            check_staging_ancestor(path, dir(0o700), euid)?,
+            "0o700 ancestor"
+        );
+        assert!(
+            !check_staging_ancestor(
+                path,
+                DirFacts {
+                    uid: 0,
+                    ..dir(0o755)
+                },
+                euid
+            )?,
+            "root ends the walk"
+        );
+        for (label, facts) in [
+            ("group-writable", dir(0o775)),
+            ("other-writable", dir(0o757)),
+            (
+                "symlink",
+                DirFacts {
+                    is_symlink: true,
+                    is_dir: false,
+                    ..dir(0o755)
+                },
+            ),
+            (
+                "file",
+                DirFacts {
+                    is_dir: false,
+                    ..dir(0o755)
+                },
+            ),
+            (
+                "foreign",
+                DirFacts {
+                    uid: euid + 1,
+                    ..dir(0o755)
+                },
+            ),
+        ] {
+            assert!(
+                check_staging_ancestor(path, facts, euid).is_err(),
+                "{label} ancestor"
+            );
+        }
+        // The staging directory itself must be private.
+        check_staging_dir_itself(path, dir(0o700), euid)?;
+        for (label, facts) in [
+            ("0o755", dir(0o755)),
+            ("0o750", dir(0o750)),
+            ("0o701", dir(0o701)),
+            (
+                "symlink",
+                DirFacts {
+                    is_symlink: true,
+                    is_dir: false,
+                    ..dir(0o700)
+                },
+            ),
+            (
+                "foreign",
+                DirFacts {
+                    uid: euid + 1,
+                    ..dir(0o700)
+                },
+            ),
+        ] {
+            assert!(
+                check_staging_dir_itself(path, facts, euid).is_err(),
+                "{label} staging dir"
+            );
+        }
+
+        // On disk, for both the release and the development directory names.
+        for name in [STAGED_HOST_DIR_RELEASE, STAGED_HOST_DIR_DEV] {
+            let tmp = tempfile::tempdir()?;
+            let cef = tmp.path().join("conn-gpui").join("cef");
+            fs::create_dir_all(&cef)?;
+            set_unix_mode(&tmp.path().join("conn-gpui"), 0o755)?;
+            set_unix_mode(&cef, 0o755)?;
+            let stage = cef.join(name);
+            fs::create_dir(&stage)?;
+            set_unix_mode(&stage, 0o700)?;
+            check_staging_dir(&stage)?;
+            set_unix_mode(&stage, 0o755)?;
+            assert!(
+                check_staging_dir(&stage).is_err(),
+                "{name}: 0o755 staging dir"
+            );
+            set_unix_mode(&stage, 0o700)?;
+            set_unix_mode(&cef, 0o775)?;
+            assert!(
+                check_staging_dir(&stage).is_err(),
+                "{name}: group-writable ancestor"
+            );
+            set_unix_mode(&cef, 0o755)?;
+            // A symlinked ancestor.
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&cef, &link)?;
+            assert!(
+                check_staging_dir(&link.join(name)).is_err(),
+                "{name}: symlinked ancestor"
+            );
+            // A symlink as the staging dir.
+            let staged_link = cef.join(format!("{name}-link"));
+            std::os::unix::fs::symlink(&stage, &staged_link)?;
+            assert!(
+                check_staging_dir(&staged_link).is_err(),
+                "{name}: symlinked staging dir"
+            );
+            assert!(
+                check_staging_dir(Path::new(name)).is_err(),
+                "{name}: relative"
+            );
+        }
         Ok(())
     }
 }

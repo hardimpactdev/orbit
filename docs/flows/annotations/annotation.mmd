@@ -5,7 +5,7 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=policy tone=blue
   %% lane D icon=database pill=records tone=purple
-  participant C as HTTP<br/>calling node
+  participant C as HTTP<br/>calling node · Instance caller
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>annotations · tombstones · requests
   C->>G: Accept, list, claim, complete, release, edit, reassign or remove<br/>/api/v1/annotations[/{annotation}[/claim · /complete · /release · /reassign]]
@@ -19,6 +19,14 @@ sequenceDiagram
   %%> - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): move it to the thread `to` names at `expected_revision`
   %%> - `DELETE /annotations/{annotation}?environment_id&thread_id` (`annotation:delete`): remove it and keep its tombstone
   %%> - HTTP only; the owner is `(environment_id, thread_id)`, because a thread id is unique only within its environment
+  opt an Instance caller (planned)
+    Note over C,G: Through the host's Orbit-services door<br/>bridge address :8319 · node proof · X-Orbit-Instance
+    %%> What it does:
+    %%> - Annotator or Factory inside an Instance sends the Instance credential as `Authorization: Bearer` to the host's door; the host forwards only the annotation routes, as the host node, with node proof and `X-Orbit-Instance: <id>`
+    %%> - Hub narrows the caller to that one Instance: its own environment and the Projects it reaches; `X-Orbit-Instance` without valid node proof is refused
+    %%> - the owner and `capture.environment_id` are optional; with no owner, the owner is the Instance's root task thread, and with no active task the answer is `409 annotations.owner_required`
+    %%> - Mac VMs use the door first; Linux containers keep calling the Hub directly until they move to the same door
+  end
   Note over G: Check the body and the environments<br/>owner · capture · reassignment target
   %%> Requirements:
   %%> - a registered WireGuard peer with a grant to at least one node (`403 peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)

@@ -17,8 +17,8 @@
 )]
 
 use conn_web::ipc::{
-    self, Connection, FrameRingReader, FrameRingWriter, IpcError, IpcServer, PeerRejection,
-    PeerRequirement, ReadOutcome,
+    self, Connection, FirstFrame, FrameRingReader, FrameRingWriter, HostLock, IpcError, IpcServer,
+    PeerRejection, PeerRequirement, ReadOutcome,
 };
 use conn_web_proto::{
     ClientToHost, CloseReason, FrameGeometry, FrameRingAnnouncement, Hello, HostToClient, PageId,
@@ -93,6 +93,26 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_ring_descriptor_survives_the_socket_and_maps_in_the_receiver",
         a_ring_descriptor_survives_the_socket_and_maps_in_the_receiver,
+    ),
+    (
+        "the_host_lock_outlives_the_socket_and_admits_one_holder",
+        the_host_lock_outlives_the_socket_and_admits_one_holder,
+    ),
+    (
+        "every_directory_check_requires_exactly_0700_and_repairs_nothing",
+        every_directory_check_requires_exactly_0700_and_repairs_nothing,
+    ),
+    (
+        "a_send_deadline_is_absolute_across_partial_writes",
+        a_send_deadline_is_absolute_across_partial_writes,
+    ),
+    (
+        "the_server_reads_the_first_frame_before_its_hello",
+        the_server_reads_the_first_frame_before_its_hello,
+    ),
+    (
+        "a_first_frame_replaced_is_read_after_its_sender_left",
+        a_first_frame_replaced_is_read_after_its_sender_left,
     ),
 ];
 
@@ -956,4 +976,322 @@ fn a_ring_descriptor_survives_the_socket_and_maps_in_the_receiver() {
         "frame through a passed descriptor"
     );
     assert!(check_frame(&buf, 1).is_some(), "whole frame");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence substrate: the host lock, private directories, send deadlines, first frames
+// ---------------------------------------------------------------------------------------------
+
+fn the_host_lock_outlives_the_socket_and_admits_one_holder() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = socket_dir(&root);
+    assert!(
+        !ipc::host_lock_is_held(&dir).expect("absent dir"),
+        "nothing holds a directory that does not exist"
+    );
+    assert!(!dir.exists(), "the read-only probe created nothing");
+    let lock = HostLock::acquire(&dir).expect("lock");
+    assert!(ipc::host_lock_is_held(&dir).expect("probe"), "held");
+    assert!(
+        matches!(HostLock::acquire(&dir), Err(IpcError::AlreadyRunning)),
+        "one holder"
+    );
+    assert!(
+        matches!(
+            IpcServer::bind(&dir, PeerRequirement::SameUser),
+            Err(IpcError::AlreadyRunning)
+        ),
+        "a server that takes the lock itself is refused"
+    );
+    let server = IpcServer::bind_with_lock(&lock, PeerRequirement::SameUser).expect("bind");
+    let socket = dir.join(ipc::SOCKET_FILE);
+    assert!(socket.exists(), "bound");
+    drop(server);
+    assert!(!socket.exists(), "the server removed its socket");
+    assert!(
+        ipc::host_lock_is_held(&dir).expect("probe"),
+        "the lock outlives the socket"
+    );
+    assert!(
+        matches!(HostLock::acquire(&dir), Err(IpcError::AlreadyRunning)),
+        "nobody takes the directory while the lock lives"
+    );
+    drop(lock);
+    assert!(!ipc::host_lock_is_held(&dir).expect("probe"), "released");
+    let again = HostLock::acquire(&dir).expect("the next holder");
+    // A lock file swapped under a holder is refused before it binds.
+    std::fs::remove_file(dir.join(ipc::LOCK_FILE)).expect("unlink");
+    std::fs::write(dir.join(ipc::LOCK_FILE), b"").expect("replace");
+    assert!(
+        matches!(
+            IpcServer::bind_with_lock(&again, PeerRequirement::SameUser),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "a replaced lock file"
+    );
+}
+
+fn every_directory_check_requires_exactly_0700_and_repairs_nothing() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut tried = 0;
+    for mode in [0o755, 0o750, 0o705, 0o701, 0o710, 0o1700, 0o2700, 0o4700] {
+        let dir = root.path().join(format!("m{mode:o}"));
+        std::fs::create_dir(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let actual = std::fs::metadata(&dir).expect("meta").mode() & 0o7777;
+        if actual == 0o700 {
+            // The file system dropped the special bit; nothing to refuse.
+            continue;
+        }
+        tried += 1;
+        let checks: [(&str, Result<(), IpcError>); 4] = [
+            (
+                "bind",
+                IpcServer::bind(&dir, PeerRequirement::SameUser).map(drop),
+            ),
+            (
+                "connect",
+                ipc::connect(&dir, &PeerRequirement::SameUser).map(drop),
+            ),
+            ("lock", HostLock::acquire(&dir).map(drop)),
+            ("probe", ipc::host_lock_is_held(&dir).map(drop)),
+        ];
+        for (what, result) in checks {
+            assert!(
+                matches!(result, Err(IpcError::InsecureDirectory(_))),
+                "{what} refuses mode {actual:o}: {result:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&dir).expect("meta").mode() & 0o7777,
+            actual,
+            "mode {actual:o} was not repaired"
+        );
+        assert!(
+            !dir.join(ipc::LOCK_FILE).exists(),
+            "no lock file in a refused directory"
+        );
+    }
+    assert!(tried >= 5, "the plain modes were all tried");
+
+    // A symlink to a private directory is no private directory.
+    let real = root.path().join("real");
+    std::fs::create_dir(&real).expect("mkdir");
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    assert!(
+        matches!(
+            IpcServer::bind(&link, PeerRequirement::SameUser),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "IpcServer::bind refuses a symlinked directory"
+    );
+    assert!(
+        matches!(
+            ipc::connect(&link, &PeerRequirement::SameUser),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "ipc::connect refuses a symlinked directory"
+    );
+    assert!(
+        matches!(
+            HostLock::acquire(&link),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "HostLock::acquire refuses a symlinked directory"
+    );
+    assert!(
+        matches!(
+            ipc::host_lock_is_held(&link),
+            Err(IpcError::InsecureDirectory(_))
+        ),
+        "ipc::host_lock_is_held refuses a symlinked directory"
+    );
+    // A symlinked lock file is never followed.
+    let target = root.path().join("elsewhere");
+    std::fs::write(&target, b"").expect("target");
+    std::os::unix::fs::symlink(&target, real.join(ipc::LOCK_FILE)).expect("symlink lock");
+    assert!(HostLock::acquire(&real).is_err(), "a symlinked lock file");
+    assert!(ipc::host_lock_is_held(&real).is_err(), "probe too");
+}
+
+fn a_send_deadline_is_absolute_across_partial_writes() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = socket_dir(&root);
+    let (_server, mut host, client) = pair(&dir);
+    // The client drains a few bytes at a time, so every write makes some progress and a
+    // timeout per write would never fire.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut raw = std::os::unix::net::UnixStream::from(
+        client.as_fd().try_clone_to_owned().expect("dup client"),
+    );
+    let draining = {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            raw.set_read_timeout(Some(Duration::from_millis(5)))
+                .expect("timeout");
+            let mut chunk = [0u8; 2048];
+            let mut drained = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok(n) = raw.read(&mut chunk) {
+                    drained += n;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drained
+        })
+    };
+    let payload = vec![b'x'; conn_web_proto::MAX_MESSAGE_BYTES];
+    let timeout = Duration::from_millis(300);
+    host.set_write_timeout(Some(timeout));
+    let started = Instant::now();
+    let result = host.send(&payload, None);
+    let took = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let drained = draining.join().expect("drain thread");
+    drop(client);
+    assert!(drained > 0, "the reader made progress");
+    assert!(
+        matches!(result, Err(IpcError::Disconnected)),
+        "a frame that cannot be written in time: {result:?}"
+    );
+    assert!(
+        took >= timeout && took < timeout + Duration::from_millis(250),
+        "the deadline is absolute: {took:?}"
+    );
+
+    // A stalled reader: an explicit deadline bounds the send the same way.
+    let (_server, mut host, _client) = pair(&root.path().join("ns2"));
+    let started = Instant::now();
+    let mut failed = None;
+    for _ in 0..64 {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        if let Err(err) = host.send_until(&payload, None, Some(deadline)) {
+            failed = Some(err);
+            break;
+        }
+    }
+    assert!(
+        matches!(failed, Some(IpcError::Disconnected)),
+        "a stalled reader: {failed:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bounded: {:?}",
+        started.elapsed()
+    );
+}
+
+fn the_server_reads_the_first_frame_before_its_hello() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = socket_dir(&root);
+    let (_server, mut host, mut client) = pair(&dir);
+    let other = std::thread::spawn(move || {
+        let result = client.handshake(&hello());
+        (client, result)
+    });
+    let accepted = host.accept_preamble(&hello(), TIMEOUT);
+    let (_client, client_result) = other.join().expect("client thread");
+    assert_eq!(
+        accepted.expect("host"),
+        FirstFrame::Hello,
+        "a matching HELLO"
+    );
+    client_result.expect("the client's own handshake is unchanged");
+
+    // A mismatched HELLO still gets the server's HELLO, then SHUTDOWN.
+    let (_server, mut host, mut client) = pair(&root.path().join("ns2"));
+    client
+        .send_message(&Preamble::Hello(Hello::new(ARCHIVE, "release")), None)
+        .expect("send");
+    assert!(
+        matches!(
+            host.accept_preamble(&hello(), TIMEOUT),
+            Err(IpcError::Handshake(ShutdownReason::ChannelMismatch))
+        ),
+        "the server refuses the mismatch"
+    );
+    let (first, _) = client.recv_message::<Preamble>().expect("server HELLO");
+    assert_eq!(first, Preamble::Hello(hello()), "the server's HELLO first");
+    let (second, _) = client.recv_message::<Preamble>().expect("server SHUTDOWN");
+    assert_eq!(
+        second,
+        Preamble::Shutdown {
+            reason: ShutdownReason::ChannelMismatch
+        },
+        "then SHUTDOWN"
+    );
+
+    // Silence is a timeout, and nothing was sent.
+    let (_server, mut host, mut client) = pair(&root.path().join("ns3"));
+    let err = host
+        .accept_preamble(&hello(), Duration::from_millis(100))
+        .expect_err("silent client");
+    assert!(
+        matches!(&err, IpcError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock),
+        "{err:?}"
+    );
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("timeout");
+    assert!(client.recv().is_err(), "the server said nothing");
+}
+
+fn a_first_frame_replaced_is_read_after_its_sender_left() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = socket_dir(&root);
+    let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
+
+    // After the server accepted: the sender writes `SHUTDOWN` and is gone at once.
+    let accepted = std::thread::scope(|scope| {
+        let accept = scope.spawn(|| server.accept_timeout(TIMEOUT));
+        let mut client = ipc::connect(&dir, &PeerRequirement::SameUser).expect("connect");
+        let host = accept.join().expect("accept thread").expect("accept");
+        client
+            .send_shutdown(ShutdownReason::Replaced)
+            .expect("send replaced");
+        drop(client);
+        host
+    });
+    let mut host = accepted;
+    assert_eq!(
+        host.accept_preamble(&hello(), TIMEOUT)
+            .expect("first frame"),
+        FirstFrame::Shutdown(ShutdownReason::Replaced),
+        "read although its sender left"
+    );
+    // The acknowledgement cannot land; it fails cleanly instead of raising `SIGPIPE`.
+    let ack = host.send_shutdown(ShutdownReason::HostExiting);
+    let ack_again = host.send_shutdown(ShutdownReason::HostExiting);
+    assert!(
+        ack.is_err() || ack_again.is_err(),
+        "the ack to a closed peer fails"
+    );
+
+    // Before the server accepted: the kernel no longer names the peer, so it cannot be
+    // authenticated and its frame is never read. A replacing client keeps its connection open
+    // until the server accepted it (its own `connect` authenticates the server first).
+    let mut raw =
+        std::os::unix::net::UnixStream::connect(dir.join(ipc::SOCKET_FILE)).expect("raw connect");
+    let bytes = conn_web_proto::encode(&Preamble::Shutdown {
+        reason: ShutdownReason::Replaced,
+    })
+    .expect("encode");
+    let mut frame = header(u32::try_from(bytes.len()).expect("len"), 0);
+    frame.extend(&bytes);
+    raw.write_all(&frame).expect("write");
+    drop(raw);
+    let refused = server
+        .accept_timeout(TIMEOUT)
+        .expect_err("an unidentifiable peer");
+    assert!(
+        matches!(
+            refused,
+            IpcError::PeerRejected(PeerRejection::Credentials(_))
+        ),
+        "fails closed: {refused:?}"
+    );
 }
