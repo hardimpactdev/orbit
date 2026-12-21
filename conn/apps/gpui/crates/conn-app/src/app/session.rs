@@ -20,7 +20,9 @@ use crate::session_state::{
     FocusedSurface, SESSION_STATE_VERSION, SavedSelection, SavedWindowBounds, SessionState,
     capture_window_bounds, sidebar_scroll_to_save,
 };
-use crate::update_check::{UPDATE_CHECK_INTERVAL, spawn_relaunch_after_exit};
+use crate::update_check::UPDATE_CHECK_INTERVAL;
+#[cfg(not(test))]
+use crate::update_check::spawn_relaunch_after_exit;
 
 /// Debounce delay so window dragging/resizing coalesces into a single atomic disk write.
 const SESSION_SAVE_DELAY: Duration = Duration::from_millis(350);
@@ -127,6 +129,27 @@ impl SessionSaves {
     /// Drops the loaded session's view: an update handover applies the live one instead.
     pub(super) fn drop_pending_view(&mut self) {
         self.pending_view = None;
+    }
+}
+
+/// Schedules the relaunch of the updated bundle once this process exits.
+#[cfg(not(test))]
+fn relaunch_after_exit(install_path: &Path, pid: u32) -> std::io::Result<()> {
+    spawn_relaunch_after_exit(install_path, pid)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test's relaunch reports: tests never spawn the real relaunch helper.
+    pub(crate) static RELAUNCH_SUCCEEDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn relaunch_after_exit(_install_path: &Path, _pid: u32) -> std::io::Result<()> {
+    if RELAUNCH_SUCCEEDS.with(std::cell::Cell::get) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("no relaunch in this test"))
     }
 }
 
@@ -527,18 +550,42 @@ impl ConnApp {
         self.sidebar.save();
         self.flush_thread_panels_sync(cx);
 
-        match spawn_relaunch_after_exit(&install_path, std::process::id()) {
+        // The updated Commander reattaches to this one's browser host: leave it running.
+        self.host_quit_mode = crate::runtime_warmup::HostQuitMode::Detach;
+        match relaunch_after_exit(&install_path, std::process::id()) {
             Ok(()) => {
                 cx.quit();
             }
             Err(err) => {
                 self.session_saves.quitting = false;
+                // No relaunch: a later quit is an explicit one again.
+                self.host_quit_mode = crate::runtime_warmup::HostQuitMode::Shutdown;
                 eprintln!(
                     "update_check: could not schedule relaunch of {}: {err}",
                     install_path.display()
                 );
             }
         }
+    }
+
+    /// How quitting will leave the browser host.
+    pub(crate) fn host_quit_mode(&self) -> crate::runtime_warmup::HostQuitMode {
+        self.host_quit_mode
+    }
+
+    /// Quits, leaving the browser host the way `mode` says: [`HostQuitMode::Detach`] when the
+    /// next Commander takes over (a completed handover), [`HostQuitMode::Shutdown`] for every
+    /// explicit quit.
+    ///
+    /// [`HostQuitMode::Detach`]: crate::runtime_warmup::HostQuitMode::Detach
+    /// [`HostQuitMode::Shutdown`]: crate::runtime_warmup::HostQuitMode::Shutdown
+    pub(crate) fn quit_with_host(
+        &mut self,
+        mode: crate::runtime_warmup::HostQuitMode,
+        cx: &mut gpui_kit::App,
+    ) {
+        self.host_quit_mode = mode;
+        cx.quit();
     }
 
     #[cfg(test)]

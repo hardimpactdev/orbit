@@ -21,6 +21,9 @@ pub(crate) fn install(cx: &mut App) {
         KeyBinding::new("cmd-m", MinimizeWindow, None),
     ]);
 
+    // Every quit here is explicit: `on_app_quit` leaves the browser host the way `ConnApp`'s
+    // `host_quit_mode` says, which is `Shutdown` unless an update restart or a completed handover
+    // chose `Detach` right before its own quit.
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &CloseWindow, cx| {
         if let Some(handle) = cx.active_window() {
