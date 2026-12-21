@@ -431,6 +431,7 @@ mod tests {
             ssh_ports: vec![22, 2222],
             wireguard_interface: Some("orbit".into()),
             wireguard_ports: vec![51820],
+            protected_wireguard_ports: Vec::new(),
             incus_bridge: Some("orbitinst0".into()),
             bridge_input_ports: vec![1025, 3128, 8443],
             role_ports: vec![

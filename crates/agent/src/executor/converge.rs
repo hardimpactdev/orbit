@@ -377,6 +377,7 @@ mod tests {
         fs::create_dir_all(&marks).unwrap();
         fs::write(Path::new(&marks).join("gateway"), "installed").unwrap();
 
+        TestKernel::install_vpn(&ctx.roles);
         let kernel = TestKernel::default();
         kernel
             .restore(&ctx.roles, || Ok(PolicyMode::Enforce))

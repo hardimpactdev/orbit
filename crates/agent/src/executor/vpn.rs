@@ -166,6 +166,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut roles = super::super::roles::tests::settings("orbit");
         roles.state = dir.path().to_str().unwrap().into();
+        TestKernel::install_vpn(&roles);
         let kernel = TestKernel::with_wireguard_config(fixture.host.config());
         kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
 
@@ -200,6 +201,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = ctx();
         ctx.roles.state = dir.path().to_str().unwrap().into();
+        TestKernel::install_vpn(&ctx.roles);
         let kernel = TestKernel::with_wireguard_config(fixture.host.config());
         kernel
             .restore(&ctx.roles, || Ok(PolicyMode::Enforce))

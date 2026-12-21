@@ -1646,6 +1646,7 @@ mod tests {
             /// The old hub, as `vpn.converge` left it.
             fn hub() -> Self {
                 let node = Self::new();
+                TestKernel::install_vpn(&node.roles);
                 let input = orbit_agent_vpn::HubInput::parse(&json!({
                     "address": "10.6.0.1/24", "listen_port": 51820,
                     "peers": [{"name": "beast", "public_key": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA=", "address": "10.6.0.5"}],
@@ -1829,6 +1830,7 @@ mod tests {
         #[test]
         fn hub_switch_real_target_stages_the_destination_hub_passively_and_syncs_the_firewall() {
             let node = Node::peer();
+            TestKernel::install_vpn(&node.roles);
             let staged = HubSwitchPrepare {
                 destination: HubEndpoints::nats(PRIOR),
                 wireguard_hub: Some(WireGuardHubPlan {

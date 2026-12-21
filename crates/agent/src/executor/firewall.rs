@@ -141,6 +141,7 @@ pub fn host_policy_for(
     mode: PolicyMode,
     ssh_ports: Vec<u16>,
     ports: TransportPorts,
+    local_wg: Option<NonZeroU16>,
 ) -> HostPolicy {
     if mode == PolicyMode::Coexist {
         return HostPolicy::coexist();
@@ -160,6 +161,20 @@ pub fn host_policy_for(
         roles::access::INSTANCE_REVERB_PORT,
     ];
     let installed_roles = role::installed_roles(&effective.role_marks());
+    // Only the hub accepts unsolicited handshakes from anywhere. Members still reserve both
+    // ports against denies, but rely on Cluster LAN allows and established replies.
+    let wg_ports: Vec<_> = ports
+        .wireguard
+        .into_iter()
+        .chain(local_wg)
+        .map(NonZeroU16::get)
+        .collect();
+    let (wireguard_ports, protected_wireguard_ports) =
+        if installed_roles.iter().any(|role| role == "vpn") {
+            (wg_ports, Vec::new())
+        } else {
+            (Vec::new(), wg_ports)
+        };
     // The `dns` role answers on the WireGuard interface, which the floor admits whole, and on the LAN address its
     // published zone names: only that address's /24 reaches port 53 there.
     let lan_dns = if installed_roles.iter().any(|role| role == "dns") {
@@ -221,7 +236,8 @@ pub fn host_policy_for(
         confined_process_ports: false,
         ssh_ports: ssh.into_iter().collect(),
         wireguard_interface,
-        wireguard_ports: ports.wireguard.into_iter().map(NonZeroU16::get).collect(),
+        wireguard_ports,
+        protected_wireguard_ports,
         incus_bridge,
         bridge_input_ports,
         role_ports,
@@ -651,6 +667,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             mode,
             ssh_ports_from_disk(&self.etc_ssh, self.ssh_port_env),
             ports,
+            local_wg,
         );
         if mode == PolicyMode::Enforce {
             policy.confined_process_ports = (self.process_ports_ready)(self.roles);
@@ -666,8 +683,6 @@ impl<N: Copy> HostFirewall<'_, N> {
                     .extend(records.into_values().collect::<BTreeSet<_>>()),
                 Err(error) => tracing::warn!(%error, "cannot read the LAN peer policy"),
             }
-            // The Gateway supplies the fleet port; the node's WireGuard config owns its local listener.
-            policy.wireguard_ports.extend(local_wg.map(NonZeroU16::get));
         }
         match self.cluster_lan_allows() {
             Ok(records) => policy.cluster_lan_allows = records,
@@ -1487,6 +1502,7 @@ pub(crate) mod tests {
     use orbit_firewall::Failure;
     use orbit_firewall::nft::{Expr, Ruleset, Verdict as NftVerdict};
     use orbit_firewall::store::Live;
+    use orbit_proto::firewall::ClusterLanProtocol;
 
     use super::*;
 
@@ -1529,6 +1545,11 @@ pub(crate) mod tests {
     }
 
     impl TestKernel {
+        pub(crate) fn install_vpn(roles: &roles::Settings) {
+            fs::create_dir_all(roles.role_marks()).unwrap();
+            fs::write(Path::new(&roles.role_marks()).join("vpn"), "installed").unwrap();
+        }
+
         pub(crate) fn with_wireguard_config(path: PathBuf) -> Self {
             Self {
                 wg_config: Some(path),
@@ -1998,6 +2019,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn enforce_wireguard_port_vpn_opens_each_distinct_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        TestKernel::install_vpn(&settings);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        for local in [51821, 51822] {
+            fs::write(
+                &host.wg_config,
+                format!("[Interface]\nListenPort = {local}\n"),
+            )
+            .unwrap();
+            kernel.configure(&settings, Some(test_ports())).unwrap();
+            let text = orbit_firewall::format::ruleset(&kernel.ruleset());
+            let expected = BTreeSet::from([51821, local]);
+            assert_eq!(
+                text.matches(r#"comment "floor:wireguard""#).count(),
+                expected.len()
+            );
+            for port in expected {
+                assert!(
+                    text.contains(&format!(
+                        r#"udp dport {port} counter accept comment "floor:wireguard""#
+                    )),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enforce_wireguard_port_member_keeps_lan_and_replies_without_public_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        for local in [51821, 51822] {
+            fs::write(
+                &host.wg_config,
+                format!("[Interface]\nListenPort = {local}\n"),
+            )
+            .unwrap();
+            host.set_cluster_lan_allows(vec![ClusterLanAllow {
+                source: "192.168.6.40".parse().unwrap(),
+                protocol: ClusterLanProtocol::Udp,
+                port: NonZeroU16::new(local).unwrap(),
+            }])
+            .unwrap();
+            kernel.configure(&settings, Some(test_ports())).unwrap();
+            let table = kernel.ruleset();
+            let text = orbit_firewall::format::ruleset(&table);
+            assert!(!text.contains(r#"comment "floor:wireguard""#), "{text}");
+            let lan = format!(
+                r#"ip saddr 192.168.6.40 udp dport {local} counter accept comment "floor:cluster-lan""#
+            );
+            assert!(text.contains(&lan), "{text}");
+            assert!(table.rules.iter().any(|r| r.chain == "input"
+                && r.comment == "floor:established"
+                && r.exprs.last() == Some(&Expr::Verdict(NftVerdict::Accept))));
+        }
+    }
+
+    #[test]
+    fn enforce_wireguard_port_member_still_rejects_denies_on_both_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        fs::write(&host.wg_config, "[Interface]\nListenPort = 51822\n").unwrap();
+        let firewall = host.firewall(PolicyMode::Enforce, Some(test_ports()));
+        for port in ["51821", "51822"] {
+            let rule = rules::rule_input(
+                Verdict::Deny,
+                RuleInput {
+                    id: 1,
+                    port: port.into(),
+                    protocol: "udp".into(),
+                    source: "any".into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                firewall.ensure(rule).unwrap_err().code,
+                "firewall.protected_port"
+            );
+        }
+    }
+
+    #[test]
     fn first_boot_uses_local_nats_and_wireguard_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(&dir);
@@ -2021,7 +2133,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         let policy = host.firewall(PolicyMode::Enforce, None).policy;
-        assert_eq!(policy.wireguard_ports, [51821]);
+        assert!(policy.wireguard_ports.is_empty());
+        assert_eq!(policy.protected_wireguard_ports, [51821]);
         assert!(
             policy
                 .role_ports
@@ -2102,7 +2215,7 @@ Port invalid
             ..Default::default()
         });
 
-        let policy = host_policy_for(&settings, PolicyMode::Enforce, vec![22], test_ports());
+        let policy = host_policy_for(&settings, PolicyMode::Enforce, vec![22], test_ports(), None);
         let ports: Vec<_> = policy
             .role_ports
             .iter()
@@ -2132,7 +2245,7 @@ Port invalid
             fs::write(format!("{marks}/{r}"), "digest").unwrap();
         }
 
-        let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22, 2222], test_ports());
+        let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22, 2222], test_ports(), None);
         assert_eq!(policy.mode, PolicyMode::Enforce);
         assert_eq!(policy.ssh_ports, vec![22, 2222]);
         assert_eq!(policy.wireguard_interface.as_deref(), Some("orbit"));
@@ -2186,7 +2299,7 @@ Port invalid
             "private DNS must stay on WireGuard interface, never WAN"
         );
 
-        let coexist = host_policy_for(&s, PolicyMode::Coexist, vec![22], test_ports());
+        let coexist = host_policy_for(&s, PolicyMode::Coexist, vec![22], test_ports(), None);
         assert_eq!(coexist, HostPolicy::coexist());
     }
 
@@ -2199,7 +2312,7 @@ Port invalid
         fs::create_dir_all(&marks).unwrap();
         fs::write(format!("{marks}/nats"), "digest").unwrap();
 
-        let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+        let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports(), None);
         let ports: Vec<_> = policy
             .role_ports
             .iter()
@@ -2228,11 +2341,18 @@ Port invalid
             for r in held {
                 fs::write(format!("{marks}/{r}"), "digest").unwrap();
             }
-            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports(), None);
             assert_eq!(policy.role_ports, Vec::new(), "{held:?}");
             assert!(!policy.role_ports.iter().any(|p| p.port == 53), "{held:?}");
             assert_eq!(policy.wireguard_interface.as_deref(), Some("orbit"));
-            assert_eq!(policy.wireguard_ports, vec![51821]);
+            assert_eq!(
+                policy.wireguard_ports,
+                if held.contains(&"vpn") {
+                    vec![51821]
+                } else {
+                    vec![]
+                }
+            );
             assert_eq!(
                 policy.lan_dns,
                 Vec::<std::net::Ipv4Addr>::new(),
@@ -2247,7 +2367,7 @@ Port invalid
                 r#"{"listen":"10.6.0.1","lan":"192.168.6.10","zone":{}}"#,
             )
             .unwrap();
-            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports(), None);
             assert_eq!(policy.role_ports, Vec::new(), "{held:?}");
             let expected: Vec<std::net::Ipv4Addr> = if held.contains(&"dns") {
                 vec!["192.168.6.10".parse().unwrap()]
@@ -2273,7 +2393,7 @@ Port invalid
                 r#"{"listen":"10.6.0.1","zone":{}}"#,
             )
             .unwrap();
-            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports(), None);
             assert_eq!(policy.lan_dns, Vec::<std::net::Ipv4Addr>::new(), "{held:?}");
         }
     }
@@ -2384,7 +2504,7 @@ Port invalid
         assert!(text.contains("2200/tcp ("));
         assert!(text.contains("2222/tcp ("));
         assert!(text.contains("2223/tcp (ORBIT_SSH_PORT)"));
-        assert!(text.contains("# wireguard_ports: 51821/udp, 51822/udp"));
+        assert!(text.contains("# wireguard_ports: (none)"));
         assert!(text.contains("8080/tcp [http]"));
         assert!(text.contains("4252/tcp [nats]"));
         assert!(text.contains("# operator_rules: 2 ("));
@@ -2754,7 +2874,6 @@ Port invalid
 
     #[test]
     fn cluster_lan_allows_apply_in_coexist_mode_sync_ufw_and_survive_restore() {
-        use orbit_proto::firewall::ClusterLanProtocol;
         use std::net::Ipv4Addr;
         use std::sync::Mutex as StdMutex;
 
