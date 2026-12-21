@@ -699,20 +699,9 @@ impl Archive {
         let admindir = apt.join("var/lib/dpkg");
         std::fs::write(admindir.join("status"), status).expect("status");
         std::fs::write(admindir.join("available"), "").expect("available");
-        for deb in debs {
-            build_deb(&repo, deb);
-        }
-        let scanned = Command::new("dpkg-scanpackages")
-            .current_dir(&repo)
-            .args([".", "/dev/null"])
-            .output()
-            .expect("dpkg-scanpackages");
-        assert!(
-            scanned.status.success(),
-            "dpkg-scanpackages: {}",
-            String::from_utf8_lossy(&scanned.stderr)
-        );
-        std::fs::write(repo.join("Packages"), &scanned.stdout).expect("Packages");
+        // The index `dpkg-scanpackages` would write, without needing `dpkg-dev` on the test host.
+        let packages: String = debs.iter().map(|deb| build_deb(&repo, deb)).collect();
+        std::fs::write(repo.join("Packages"), packages).expect("Packages");
         let repo_list = repo.display();
         std::fs::write(
             apt.join("etc/apt/sources.list"),
@@ -784,7 +773,10 @@ impl Archive {
     }
 }
 
-fn build_deb(repo: &Path, deb: &Deb) {
+/// Builds `deb` into `repo` with `dpkg-deb` and answers its `Packages` stanza: the control fields, then where the
+/// file is, its size and its SHA-256.
+fn build_deb(repo: &Path, deb: &Deb) -> String {
+    use sha2::Digest as _;
     let work = tempfile::tempdir().expect("deb work directory");
     let debian = work.path().join("DEBIAN");
     std::fs::create_dir(&debian).expect("DEBIAN");
@@ -797,7 +789,7 @@ fn build_deb(repo: &Path, deb: &Deb) {
         package = deb.package,
         version = deb.version
     );
-    std::fs::write(debian.join("control"), control).expect("control");
+    std::fs::write(debian.join("control"), &control).expect("control");
     let package = repo.join(format!("{}_{}_all.deb", deb.package, deb.version));
     let built = Command::new("dpkg-deb")
         .args(["--root-owner-group", "--build"])
@@ -810,6 +802,22 @@ fn build_deb(repo: &Path, deb: &Deb) {
         "dpkg-deb: {}",
         String::from_utf8_lossy(&built.stderr)
     );
+    let bytes = std::fs::read(&package).expect("built deb");
+    let sha256 = sha2::Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            write!(hex, "{byte:02x}").expect("hex");
+            hex
+        });
+    format!(
+        "{control}Filename: ./{name}\nSize: {size}\nSHA256: {sha256}\n\n",
+        name = package
+            .file_name()
+            .expect("deb file name")
+            .to_string_lossy(),
+        size = bytes.len()
+    )
 }
 
 impl System for Archive {
