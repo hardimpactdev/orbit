@@ -138,7 +138,6 @@ cases:
             agent: false
             platform: macos
             wireguard_ip: "10.232.2.214"
-            wireguard_public_key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
           expect: {status: 201, request: none}
       - api:
           method: PATCH
@@ -148,7 +147,9 @@ cases:
       - api:
           method: PATCH
           path: nodes/proof-lan-mac
-          body: {lan_ip: "192.168.60.12"}
+          body:
+            wireguard_public_key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+            lan_ip: "192.168.60.12"
           expect: {status: 200, request: none}
       - api:
           method: POST
@@ -220,6 +221,21 @@ cases:
             json:
               - {path: data.lan_peers, equals: {}}
     expect:
+      - api:
+          method: POST
+          path: vpn/converge
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - node_sh:
+          on: app-prod
+          cmd: /opt/orbit-agent/current/bin/orbit-agent firewall render --mode coexist
+          lacks:
+            - "cluster_lan_allows"
+            - "floor:cluster-lan"
+            - "192.168.60.12"
       - api:
           method: DELETE
           path: "clusters/${cluster}/nodes/app-prod"

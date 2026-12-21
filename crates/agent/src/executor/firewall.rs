@@ -303,7 +303,8 @@ struct HostFirewall<'a, N> {
     etc_ssh: PathBuf,
     ssh_port_env: Option<u16>,
     process_ports_ready: fn(&roles::Settings) -> bool,
-    sync_ufw_cluster_lan: fn(&str, &[ClusterLanAllow]) -> Result<bool, String>,
+    sync_ufw_cluster_lan:
+        fn(&str, &[ClusterLanAllow]) -> Result<orbit_firewall::ufw_shim::ClusterLanSync, String>,
 }
 
 impl<'a, N> HostFirewall<'a, N> {
@@ -932,10 +933,14 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         let firewall = self.firewall(mode, transport_ports);
         let mut changed = firewall.sync().map_err(|err| err.to_string())?;
         if mode == PolicyMode::Coexist {
-            changed |= (self.sync_ufw_cluster_lan)(
+            let ufw = (self.sync_ufw_cluster_lan)(
                 &self.roles.prefix,
                 &firewall.policy.cluster_lan_allows,
             )?;
+            for diagnostic in &ufw.diagnostics {
+                tracing::warn!("{diagnostic}");
+            }
+            changed |= ufw.changed;
         }
         if Some(next) != current {
             self.save(next)?;
@@ -1130,9 +1135,16 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         let previous =
             std::mem::replace(&mut firewall.policy.cluster_lan_allows, normalized.clone());
         let mut changed = firewall.sync().map_err(|error| error.to_string())?;
+        let mut diagnostics = Vec::new();
         if config.mode == PolicyMode::Coexist {
             match (self.sync_ufw_cluster_lan)(&self.roles.prefix, &normalized) {
-                Ok(ufw_changed) => changed |= ufw_changed,
+                Ok(ufw) => {
+                    for diagnostic in &ufw.diagnostics {
+                        tracing::warn!("{diagnostic}");
+                    }
+                    changed |= ufw.changed;
+                    diagnostics = ufw.diagnostics;
+                }
                 Err(error) => {
                     firewall.policy.cluster_lan_allows = previous;
                     let _ = firewall.sync();
@@ -1169,11 +1181,15 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             }
             return Err(format!("save Cluster LAN firewall policy: {error}"));
         }
-        Ok(json!({
+        let mut out = json!({
             "table": firewall.table,
             "changed": changed,
             "rules": normalized.len(),
-        }))
+        });
+        if !diagnostics.is_empty() {
+            out["diagnostics"] = json!(diagnostics);
+        }
+        Ok(out)
     }
 }
 
@@ -1525,7 +1541,7 @@ pub(crate) mod tests {
                 roles,
                 netfilter: self,
                 process_ports_ready: |_| false,
-                sync_ufw_cluster_lan: |_, _| Ok(false),
+                sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
                 wg_config: self
                     .wg_config
                     .clone()
@@ -2350,7 +2366,7 @@ Port invalid
             etc_ssh: etc_ssh.clone(),
             ssh_port_env: Some(2223),
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _| Ok(false),
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
         let (report, rendered) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -2410,7 +2426,7 @@ Port invalid
             etc_ssh: dir.path().join("etc_ssh"),
             ssh_port_env: None,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _| Ok(false),
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
         let (report, rendered) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -2485,7 +2501,7 @@ Port invalid
             etc_ssh: root.path().join("etc_ssh"),
             ssh_port_env,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _| Ok(false),
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
         let (report, _) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -2571,7 +2587,7 @@ Port invalid
             etc_ssh: dir.path().join("etc_ssh"),
             ssh_port_env: None,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _| Ok(false),
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
 
         // Without --mode on a ufw-active fixture: coexist mode, no table with 0 operator rules.
@@ -2691,7 +2707,7 @@ Port invalid
             etc_ssh: root.path().join("etc_ssh"),
             ssh_port_env,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _| Ok(false),
+            sync_ufw_cluster_lan: |_, _| Ok(orbit_firewall::ufw_shim::ClusterLanSync::default()),
         };
         let err = ro_host
             .render(None, || Ok(PolicyMode::Enforce))
@@ -2743,12 +2759,18 @@ Port invalid
         use std::sync::Mutex as StdMutex;
 
         static UFW_CALLS: StdMutex<Vec<(String, Vec<ClusterLanAllow>)>> = StdMutex::new(Vec::new());
-        fn record_ufw(prefix: &str, allows: &[ClusterLanAllow]) -> Result<bool, String> {
+        fn record_ufw(
+            prefix: &str,
+            allows: &[ClusterLanAllow],
+        ) -> Result<orbit_firewall::ufw_shim::ClusterLanSync, String> {
             UFW_CALLS
                 .lock()
                 .unwrap()
                 .push((prefix.to_owned(), allows.to_vec()));
-            Ok(!allows.is_empty())
+            Ok(orbit_firewall::ufw_shim::ClusterLanSync {
+                changed: !allows.is_empty(),
+                diagnostics: Vec::new(),
+            })
         }
 
         let dir = tempfile::tempdir().unwrap();

@@ -214,7 +214,9 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         port: NonZeroU16::new(51820).unwrap(),
     };
 
-    assert!(sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy, public]).unwrap());
+    let first = sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy, public]).unwrap();
+    assert!(first.changed);
+    assert_eq!(first.diagnostics, Vec::<String>::new());
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
     assert!(rules.contains("ufw allow 22/tcp comment 'host-ssh'"));
     assert!(rules.contains("ufw allow in on orbitinst0 comment 'orbitinst0-in'"));
@@ -228,14 +230,22 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
     assert!(!rules.contains("203.0.113.5"));
 
     // Repeating is a no-op.
-    assert!(!sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy]).unwrap());
+    assert!(
+        !sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy])
+            .unwrap()
+            .changed
+    );
 
     // Replacing removes only stale orbit-cluster-lan rules and keeps unrelated rules intact.
     let wg_new = ClusterLanAllow {
         source: Ipv4Addr::new(192, 168, 6, 41),
         ..wg
     };
-    assert!(sync_cluster_lan_with(&ufw, "orbit", &[wg_new]).unwrap());
+    assert!(
+        sync_cluster_lan_with(&ufw, "orbit", &[wg_new])
+            .unwrap()
+            .changed
+    );
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
     assert!(rules.contains("ufw allow 22/tcp comment 'host-ssh'"));
     assert!(rules.contains("comment 'other-cluster-lan:192.168.6.99:udp:51820'"));
@@ -244,11 +254,117 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
     assert!(rules.contains("192.168.6.41"));
 
     // Clearing removes the remaining orbit-cluster-lan rule only.
-    assert!(sync_cluster_lan_with(&ufw, "orbit", &[]).unwrap());
+    assert!(sync_cluster_lan_with(&ufw, "orbit", &[]).unwrap().changed);
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
     assert!(!rules.contains("orbit-cluster-lan:"));
     assert!(rules.contains("ufw allow 22/tcp comment 'host-ssh'"));
     assert!(rules.contains("comment 'other-cluster-lan:192.168.6.99:udp:51820'"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cluster_lan_ufw_sync_preserves_matching_operator_allow_and_deny_rules() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    let dir = temp_dir("cluster-lan-operator-rules");
+    let ufw = fake_ufw(&dir);
+    let op_allow = "ufw allow from 192.168.6.40 to any port 51820 proto udp comment 'ops-wg'";
+    let op_deny = "ufw deny in proto tcp from 192.168.6.20 to any port 8443 comment 'ops-no-caddy'";
+    let op_iface = "ufw allow in on eth0 proto udp from 192.168.6.41 to any port 51820 comment 'ops-eth0-only'";
+    fs::write(
+        dir.join("rules"),
+        format!("{op_allow}\n{op_deny}\n{op_iface}\n"),
+    )
+    .expect("seed");
+
+    let covered_by_allow = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 40),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    };
+    let blocked_by_deny = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 20),
+        protocol: ClusterLanProtocol::Tcp,
+        port: NonZeroU16::new(8443).unwrap(),
+    };
+    let iface_scoped_peer = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 41),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    };
+    let fresh_peer = ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, 42),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    };
+
+    let sync = sync_cluster_lan_with(
+        &ufw,
+        "orbit",
+        &[
+            covered_by_allow,
+            blocked_by_deny,
+            iface_scoped_peer,
+            fresh_peer,
+        ],
+    )
+    .unwrap();
+    assert!(sync.changed);
+    assert_eq!(sync.diagnostics.len(), 1, "{:?}", sync.diagnostics);
+    assert!(
+        sync.diagnostics[0].contains("192.168.6.20")
+            && sync.diagnostics[0].contains("8443/tcp")
+            && sync.diagnostics[0].contains("deny"),
+        "{:?}",
+        sync.diagnostics
+    );
+
+    let rules = fs::read_to_string(dir.join("rules")).unwrap();
+    let lines: Vec<&str> = rules.lines().collect();
+    assert!(lines.contains(&op_allow), "{rules}");
+    assert!(lines.contains(&op_deny), "{rules}");
+    assert!(lines.contains(&op_iface), "{rules}");
+    assert!(
+        lines.contains(
+            &"ufw allow in proto udp from 192.168.6.41 to any port 51820 comment 'orbit-cluster-lan:192.168.6.41:udp:51820'"
+        ),
+        "interface-scoped operator rule must not block adding Orbit's unscoped tagged rule: {rules}"
+    );
+    assert!(
+        lines.contains(
+            &"ufw allow in proto udp from 192.168.6.42 to any port 51820 comment 'orbit-cluster-lan:192.168.6.42:udp:51820'"
+        ),
+        "{rules}"
+    );
+    assert!(
+        !rules.contains("orbit-cluster-lan:192.168.6.40:udp:51820"),
+        "must not take over matching operator allow rule: {rules}"
+    );
+    assert!(
+        !rules.contains("orbit-cluster-lan:192.168.6.20:tcp:8443"),
+        "must not override matching operator deny rule: {rules}"
+    );
+
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(
+        !calls.contains("192.168.6.40") && !calls.contains("192.168.6.20"),
+        "ufw must never be called to modify or delete operator rules: {calls}"
+    );
+
+    // Cleanup removes only Orbit-tagged rules and leaves both operator allow and deny rules untouched.
+    let cleanup = sync_cluster_lan_with(&ufw, "orbit", &[]).unwrap();
+    assert!(cleanup.changed);
+    assert_eq!(cleanup.diagnostics, Vec::<String>::new());
+    let rules = fs::read_to_string(dir.join("rules")).unwrap();
+    assert_eq!(
+        rules.lines().collect::<Vec<_>>(),
+        vec![op_allow, op_deny, op_iface]
+    );
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(
+        !calls.contains("192.168.6.40") && !calls.contains("192.168.6.20"),
+        "cleanup must never delete operator rules: {calls}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

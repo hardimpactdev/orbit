@@ -446,6 +446,20 @@ fn refuses_upstream(probes: &[Value]) -> bool {
     hit && refused.take().is_some()
 }
 
+/// The Router's next Caddy configure containing this proxy upstream (`address:port`) fails once.
+static REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM: std::sync::Mutex<Option<&'static str>> =
+    std::sync::Mutex::new(None);
+
+fn refuses_router_configure(config: &Value) -> bool {
+    let mut refused = REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap();
+    let hit = refused.is_some_and(|target| {
+        config["proxies"]
+            .as_array()
+            .is_some_and(|proxies| proxies.iter().any(|p| p["upstream"] == target))
+    });
+    hit && refused.take().is_some()
+}
+
 /// Nodes whose agent never answers again. Only `dead_routers_never_wedge_the_cluster` names its own nodes here.
 static DEAD: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
@@ -497,6 +511,14 @@ fn router_agent() -> Application {
                 "wireguard": {"public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="},
                 "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             })),
+            action::CLUSTER_CADDY_CONFIGURE
+                if node == "router" && refuses_router_configure(&params["config"]) =>
+            {
+                Err(orbit_proto::ActionError::coded(
+                    "caddy.apply_failed",
+                    "test refused Router Caddy configure",
+                ))
+            }
             action::CLUSTER_ROUTER_PROBE => {
                 let probes = params["probes"].as_array().unwrap();
                 if let Some(answer) = probe_listeners(node, probes) {
@@ -2902,4 +2924,81 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
     assert!(!sources(&config).contains(&"192.168.6.41"), "{config}");
     assert_eq!(upstream(&config, "existing.prod"), "10.44.0.11:443");
     assert_eq!(upstream(&config, "second.prod"), "192.168.6.12:443");
+}
+
+#[laravel::test(app = router_agent)]
+async fn failed_post_commit_lan_refresh_still_queues_vpn_converge_and_retry_converges(
+    app: Application,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    for (name, byte) in [("router", 10u8), ("existing", 11u8), ("joining", 12u8)] {
+        db::node_settings::set_wireguard_key(name, &STANDARD.encode([byte; 32]))
+            .await
+            .unwrap();
+    }
+    let vpn_ops = || async {
+        db::list_operations(
+            &db::OperationFilter {
+                node: None,
+                kind: Some("vpn.converge"),
+                status: None,
+                before: None,
+            },
+            100,
+        )
+        .await
+        .unwrap()
+        .len()
+    };
+
+    let before_ops = vpn_ops().await;
+    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
+    let body = json!({"lan_ip": "192.168.6.51"});
+    let (status, reply) = patch_node(&s, "existing", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(
+        reply["error"]["code"], "cluster.member_refresh_failed",
+        "{reply}"
+    );
+    let after_fail_ops = vpn_ops().await;
+    assert!(
+        after_fail_ops > before_ops,
+        "vpn.converge must be queued immediately after commit even when cluster_refresh fails"
+    );
+    let (vpn_status, vpn_reply) = call(&s, Method::GET, "/api/v1/vpn", None).await;
+    assert_eq!(vpn_status, StatusCode::OK, "{vpn_reply}");
+    let router_lan_peers = vpn_reply["data"]["lan_peers"]["router"]
+        .as_array()
+        .expect("router lan_peers");
+    assert!(
+        router_lan_peers
+            .iter()
+            .any(|p| p["name"] == "existing" && p["endpoint"] == "192.168.6.51:51820"),
+        "GET /api/v1/vpn must expose the new LAN endpoint after commit: {vpn_reply}"
+    );
+
+    // Repeating the same request retries the Cluster refresh and queues VPN convergence too.
+    let (status, reply) = patch_node(&s, "existing", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let after_retry_ops = vpn_ops().await;
+    assert!(
+        after_retry_ops > after_fail_ops,
+        "lan_retry must also queue vpn.converge"
+    );
+    let converged = last_config(&s, "router");
+    assert_eq!(upstream(&converged, "existing.prod"), "192.168.6.51:443");
+    assert!(
+        !sources(&converged).contains(&"192.168.6.11"),
+        "{converged}"
+    );
+    assert!(
+        db::clusters::lan_refresh("existing")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

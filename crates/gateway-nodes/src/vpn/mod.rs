@@ -1185,8 +1185,18 @@ pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> 
     let desired = desired(&hub.settings, Some(&hub.node.name), None)
         .await
         .map_err(db_err)?;
-    if let Some(allows) = desired.cluster_lan_allows.get(node) {
-        out["cluster_lan_firewall"] = send_cluster_lan_firewall(state, node, allows)
+    if let Some(record) = db::get_node(node).await.map_err(db_err)?
+        && record.agent
+        && record.platform == "linux"
+        && state.presence.is_online(node)
+        && !db::node_removal::claimed(node).await.map_err(db_err)?
+    {
+        let allows = desired
+            .cluster_lan_allows
+            .get(node)
+            .cloned()
+            .unwrap_or_default();
+        out["cluster_lan_firewall"] = send_cluster_lan_firewall(state, node, &allows)
             .await
             .unwrap_or_else(|e| json!({"error": e.message()}));
     }
@@ -1391,14 +1401,25 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
         // Include keys learned by the fan-out, including any saved on an earlier attempt.
         publish_hub(state, Push::Changed).await?;
     }
+    let removing = store::removing_nodes().await.map_err(db_err)?;
     let firewall_targets: Vec<(&str, Vec<ClusterLanAllow>)> = nodes
         .iter()
-        .filter(|n| n.agent && n.platform == "linux" && state.presence.is_online(&n.name))
-        .filter_map(|n| {
-            let allows = desired.cluster_lan_allows.get(&n.name)?;
-            Some((n.name.as_str(), allows.clone()))
+        .filter(|n| {
+            n.agent
+                && n.platform == "linux"
+                && state.presence.is_online(&n.name)
+                && !removing.contains(&n.name)
+        })
+        .map(|n| {
+            let allows = desired
+                .cluster_lan_allows
+                .get(&n.name)
+                .cloned()
+                .unwrap_or_default();
+            (n.name.as_str(), allows)
         })
         .collect();
+    let mut firewall_ok = true;
     if !firewall_targets.is_empty() {
         let fw_results = join_all(
             firewall_targets
@@ -1406,6 +1427,7 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
                 .map(|(node, allows)| send_cluster_lan_firewall(state, node, allows)),
         )
         .await;
+        firewall_ok = fw_results.iter().all(Result::is_ok);
         out["cluster_lan_firewall"] = serde_json::Value::Object(
             firewall_targets
                 .into_iter()
@@ -1419,7 +1441,7 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
                 .collect(),
         );
     }
-    if results.iter().all(Result::is_ok) {
+    if results.iter().all(Result::is_ok) && firewall_ok {
         store::set_peer_policy(&policy).await.map_err(db_err)?;
     }
     out["peers_converged"] = serde_json::Value::Object(

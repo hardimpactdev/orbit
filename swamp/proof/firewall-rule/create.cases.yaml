@@ -617,6 +617,15 @@ cases:
           path: "clusters/${cluster}/nodes/app-prod"
           body: {force: true}
           expect: {status: 200, request: none}
+      - node_sh:
+          on: app-prod
+          cmd: /opt/orbit-agent/current/bin/orbit-agent firewall render --mode coexist
+          contains:
+            - "mode: coexist"
+          lacks:
+            - "cluster_lan_allows"
+            - "floor:cluster-lan"
+            - "192.168.61.10"
       - api:
           method: DELETE
           path: "clusters/${cluster}/nodes/app-dev"

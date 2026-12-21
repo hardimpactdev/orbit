@@ -709,6 +709,8 @@ async fn update_node(
         && address.is_none()
         && lan_ip.is_none()
         && resolver.is_none();
+    let mut committed_lan_ip_none =
+        lan_ip.map_or_else(|| current.lan_ip.is_none(), |next| next.is_none());
     super::transaction(async || {
         let fresh = find_node(&current.name).await?;
         if requested_name.is_none() {
@@ -776,6 +778,8 @@ async fn update_node(
             check_address_available(&current.name, address).await?;
             sdb::set_wireguard_address(&current.name, address).await?;
         }
+        committed_lan_ip_none =
+            lan_ip.map_or_else(|| fresh.lan_ip.is_none(), |next| next.is_none());
         if let Some(lan_ip) = lan_ip {
             if let Some(ip) = lan_ip
                 && let Some(cluster) = db::clusters::for_member(&current.name).await?
@@ -833,7 +837,19 @@ async fn update_node(
             .roles
             .iter()
             .any(|r| r.role == "dns" && r.status == "active");
-    let cluster_lan_changed = member_cluster.is_some() && (lan_ip.is_some() || caddy_ports_changed);
+    let cluster_lan_changed =
+        member_cluster.is_some() && (lan_ip.is_some() || lan_retry || caddy_ports_changed);
+    if member_cluster.is_some() && (lan_ip.is_some() || lan_retry) && committed_lan_ip_none {
+        crate::vpn::sync_cluster_lan_firewall_for(state, &renamed).await;
+    }
+    if key.is_some()
+        || address.is_some()
+        || name.is_some()
+        || dns_lan_changed
+        || cluster_lan_changed
+    {
+        crate::vpn::refresh(state).await;
+    }
     let resolver_converge = match resolver {
         Some((next, proof)) => {
             Some(converge_resolver(state, &current, &renamed, next, proof).await?)
@@ -859,17 +875,6 @@ async fn update_node(
         ),
         _ => None,
     };
-    if lan_ip == Some(None) && member_cluster.is_some() {
-        crate::vpn::sync_cluster_lan_firewall_for(state, &renamed).await;
-    }
-    if key.is_some()
-        || address.is_some()
-        || name.is_some()
-        || dns_lan_changed
-        || cluster_lan_changed
-    {
-        crate::vpn::refresh(state).await;
-    }
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
     let runtimes = orbit_gateway_core::converge::runtimes_digest(&n).await?;
