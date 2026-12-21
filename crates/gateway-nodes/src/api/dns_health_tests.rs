@@ -5,7 +5,7 @@ use axum::http::{Method, StatusCode};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use laravel::Application;
 use orbit_gateway_test_support::{SERVING_IP, TestState, call, record_serving, state};
-use orbit_proto::state::{NodeState, STATE_FRESH_SECS};
+use orbit_proto::state::NodeState;
 use serde_json::{Value, json};
 
 use crate::{db, presence};
@@ -215,17 +215,31 @@ async fn dns_health_expired_evidence_reports_unknown(app: Application) {
     };
 
     // Probes sampled long before their report are stale.
-    let old = now - TimeDelta::seconds(STATE_FRESH_SECS);
+    let old = now - TimeDelta::seconds(75);
     state
         .node_states
         .record(report("connected", healthy(old), now), now);
     assert_unknown(&read(&state).await, "stale_observation");
 
-    // A report from before the freshness window is no report.
+    // A report older than 75 s still counts as current while the node is online.
     let since = now - TimeDelta::hours(1);
     state
         .node_states
         .record(report("connected", healthy(since), since), since);
+    let quiet = read(&state).await;
+    assert_eq!(
+        read_of(&quiet["dns_resolution"]["private"]),
+        ("ok", &Value::Null)
+    );
+    assert_eq!(
+        read_of(&quiet["dns_resolution"]["public"]),
+        ("failing", &json!("resolution_failed"))
+    );
+    assert_eq!(read_of(&quiet["private_route"]), ("ok", &Value::Null));
+    assert_eq!(quiet["private_route"]["verified"], true);
+
+    // Without any stored report at all, the online node reports no_report.
+    state.node_states.forget(NODE);
     assert_unknown(&read(&state).await, "no_report");
 
     // A report without probes, from an older Technician, is not reported.

@@ -70,15 +70,11 @@ pub(super) struct ViewContext<'a> {
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
 /// compared with the node's newest report ([`converge::items`]).
 pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value {
-    let now = Utc::now();
     let liveness = state.presence.of(&n);
     let newest = state.node_states.newest(&n.name);
-    let fresh = newest
-        .as_ref()
-        .filter(|(_, at)| converge::is_fresh(*at, now));
-    let agent = state.presence.online_agent(&n.name);
+    let agent = state.presence.last_agent(&n.name);
     // Observed health reads the bucket report alone: a converge receipt carries no broker observation.
-    let reported = state.node_states.reported(&n.name, now);
+    let reported = state.node_states.reported(&n.name);
     let wireguard = converge::wireguard_health(&n, liveness, reported.as_ref());
     let broker = converge::broker_health(&n, liveness, reported.as_ref(), state.broker.agent_url());
     let dns_resolution = converge::dns_resolution_health(&n, liveness, reported.as_ref());
@@ -86,17 +82,18 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         converge::private_route_health(&n, liveness, reported.as_ref(), ctx.gateway_destination);
     let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca);
     desired.runtimes = ctx.runtimes;
-    let items = converge::items(&desired, fresh.map(|(s, _)| s), agent.as_ref());
+    let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
     let mut out = json!({
         "name": n.name,
         "host": n.host,
         "roles": n.roles,
         "online": liveness.is_online(),
+        "possibly_outdated": liveness.is_offline(),
         "health": converge::health(liveness, &items),
-        "reboot_required": fresh.map(|(report, _)| report.reboot_required),
-        "kernel": fresh.and_then(|(report, _)| converge::kernel_observation(&n, report)),
-        "time": fresh.and_then(|(report, _)| converge::time_observation(&n, report)),
-        "dns": fresh.and_then(|(report, _)| converge::dns_observation(&n, report)),
+        "reboot_required": newest.as_ref().map(|(report, _)| report.reboot_required),
+        "kernel": newest.as_ref().and_then(|(report, _)| converge::kernel_observation(&n, report)),
+        "time": newest.as_ref().and_then(|(report, _)| converge::time_observation(&n, report)),
+        "dns": newest.as_ref().and_then(|(report, _)| converge::dns_observation(&n, report)),
         "wireguard": wireguard,
         "broker": broker,
         "dns_resolution": dns_resolution,

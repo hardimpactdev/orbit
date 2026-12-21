@@ -2269,6 +2269,22 @@ async fn a_staged_default_needs_a_fleet_and_a_node_that_applied_nesting(app: App
     );
     s.node_states
         .record(applied_report("dev", &settings, true), Utc::now());
+    // Offline node is refused even with an applied report.
+    let (_, body) = create(&s, stage.clone()).await;
+    assert_eq!(
+        code(&body),
+        "instance.nested_fleet_unavailable",
+        "offline node refused"
+    );
+
+    // Online node with a report older than 75 s still counts as ready.
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let quiet_at = Utc::now() - chrono::TimeDelta::minutes(10);
+    let mut old_applied = applied_report("dev", &settings, true);
+    old_applied.observed_at = quiet_at;
+    s.node_states.record(old_applied, quiet_at);
     let (status, body) = create(&s, stage.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id = body["data"]["input"]["instance_id"].as_i64().unwrap();

@@ -25,6 +25,7 @@ cases:
               - {path: data.name, equals: app-dev}
               - {path: data.host, type: string, min_len: 1}
               - {path: data.online, equals: true}
+              - {path: data.possibly_outdated, equals: false}
               - {path: data.roles, type: array, min_len: 1}
               - {path: data.platform, equals: linux}
               - {path: data.kernel, has_keys: [running_release, installed_release, installed_version, security_update_available, security_update_version, observed_at, security_checked_at]}
@@ -109,8 +110,12 @@ cases:
                 request: none
                 json:
                   - {path: data.online, equals: false}
+                  - {path: data.possibly_outdated, equals: true}
                   - {path: data.agent.state, equals: offline}
                   - {path: data.agent.since, type: string, min_len: 1}
+                  - {path: data.kernel.running_release, type: string, min_len: 1}
+                  - {path: data.reboot_required, type: boolean}
+                  - {path: data.drift.items, type: array, min_len: 1}
       - act:
           - node_sh: {on: app-prod, cmd: "systemctl start orbit-agent.service"}
           - api:
@@ -122,6 +127,7 @@ cases:
                 request: none
                 json:
                   - {path: data.online, equals: true}
+                  - {path: data.possibly_outdated, equals: false}
                   - {path: data.agent.state, equals: online}
                   - {path: data.agent.since, is_null: true}
 
@@ -168,5 +174,46 @@ cases:
                 request: none
                 json:
                   - {path: data.online, equals: true}
+                  - {path: data.possibly_outdated, equals: false}
                   - {path: data.agent.state, equals: online}
                   - {path: data.agent.since, is_null: true}
+
+  - id: quiet-node-keeps-state-after-75s
+    batch: enrolled-nodes
+    covers: [liveness, quiet, state]
+    timeout: 180
+    summary: >-
+      An online node with no state changes for more than 75 s still shows kernel, time, dns,
+      reboot_required and drift with possibly_outdated false and starts no Operation.
+    act:
+      - api:
+          method: GET
+          path: nodes/app-dev
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.online, equals: true}
+              - {path: data.possibly_outdated, equals: false}
+              - {path: data.kernel.running_release, type: string, min_len: 1}
+              - {path: data.time.service, type: string, min_len: 1}
+              - {path: data.dns.resolver, type: string, min_len: 1}
+              - {path: data.reboot_required, type: boolean}
+              - {path: data.drift.items, type: array, min_len: 1}
+      - node_sh: {on: gateway, cmd: "sleep 80", timeout: 100}
+      - api:
+          method: GET
+          path: nodes/app-dev
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.online, equals: true}
+              - {path: data.possibly_outdated, equals: false}
+              - {path: data.kernel.running_release, type: string, min_len: 1}
+              - {path: data.time.service, type: string, min_len: 1}
+              - {path: data.dns.resolver, type: string, min_len: 1}
+              - {path: data.reboot_required, type: boolean}
+              - {path: data.drift.items, type: array, min_len: 1}
+    expect:
+      - unchanged: {since: act, what: [operations]}

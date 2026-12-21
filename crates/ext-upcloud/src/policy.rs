@@ -11,7 +11,6 @@ use orbit_extension::{HostResult, Refusal};
 use orbit_gateway_core::{
     AppState,
     access::WireGuardNetwork,
-    converge,
     db::{
         self, Node,
         firewall::{self as rules, Rule, status},
@@ -831,17 +830,13 @@ pub(super) async fn observe(
     {
         return Err(unsupported());
     }
-    let observed = state
-        .node_states
-        .fresh(name, Utc::now())
-        .ok_or_else(host_error)?;
+    let observed = state.node_states.latest(name).ok_or_else(host_error)?;
     if observed.roles.keys().any(|role| control(role)) {
         return Err(unsupported());
     }
     let fw = observed.firewall.ok_or_else(host_error)?;
     if node.platform != "linux"
         || !state.presence.is_online(name)
-        || !converge::is_fresh(observed.observed_at, Utc::now())
         || fw.mode != profile.mode
         || fw.detected_mode != Some(fw.mode)
         || fw.needs_reconcile()

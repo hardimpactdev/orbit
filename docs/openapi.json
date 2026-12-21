@@ -30460,7 +30460,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the state is offline, the last check-in this Gateway saw, or null if it saw none. Null in every other state."
+            "description": "When the state is offline, when the node went offline (persisted across Hub restarts), or null if unknown. Null in every other state."
           }
         }
       },
@@ -31243,7 +31243,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether the OS reports that a reboot is required. Null without a fresh node report."
+            "description": "Whether the OS reports that a reboot is required. Null when the node has not reported state yet."
           },
           "name": {
             "type": "string",
@@ -31286,7 +31286,11 @@
           },
           "online": {
             "type": "boolean",
-            "description": "True when the node agent made a presence put within the last 15 seconds."
+            "description": "True while the node agent holds a live main NATS connection (or is inside its 10-second disconnect grace window)."
+          },
+          "possibly_outdated": {
+            "type": "boolean",
+            "description": "True while a managed node is offline; its last reported state (`reboot_required`, `kernel`, `time`, `dns`, `drift`) is kept and may be outdated since `agent.since`."
           },
           "last_seen": {
             "type": [
@@ -31294,7 +31298,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "UTC timestamp when the NATS server stored the node's last presence put this Gateway saw, or null when it saw none since it started."
+            "description": "UTC timestamp of the latest main NATS connection or state report this Gateway saw for the node, or null when it saw none since it started."
           },
           "version": {
             "type": [
@@ -31317,7 +31321,7 @@
               "offline",
               "agentless"
             ],
-            "description": "Operator nodes report agentless. Agent nodes with no check-in within the last 15 seconds report offline. Online nodes report drifted when an item differs from its desired state, unverified when an item cannot be checked and no drift is known, or healthy when all items match."
+            "description": "Operator nodes report agentless. Offline or unseen agent nodes report offline. Online nodes report drifted when an item differs from its desired state, unverified when an item cannot be checked and no drift is known, or healthy when all items match."
           },
           "drift": {
             "type": "object",
