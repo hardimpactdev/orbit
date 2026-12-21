@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS threads (
   thread      TEXT NOT NULL,
   shell       TEXT
 );
+-- Separate from activity_at, which also moves for metadata and unchanged roster frames.
+-- Older databases start with no observation. Never seed this from a visit or a restart.
+CREATE TABLE IF NOT EXISTS thread_work_progress (
+  thread_id TEXT PRIMARY KEY,
+  observed_ms INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS threads_usage_limited ON threads(id)
 WHERE deleted=0 AND json_extract(shell,'$.status')='failed' AND json_extract(shell,'$.lastErrorClass')='usage_limit';
 CREATE INDEX IF NOT EXISTS threads_active_shell ON threads(deleted)
@@ -65,6 +71,9 @@ WHERE kind = 'turnItems';
 -- The runs with a Stop request, for the visibility rule.
 CREATE INDEX IF NOT EXISTS turn_item_interrupts ON entities(thread_id, json_extract(body, '$.runId'))
 WHERE kind = 'turnItems' AND json_extract(body, '$.type') = 'run_interrupt_request';
+-- A child's current and past tasks in its parent, for work progress propagation.
+CREATE INDEX IF NOT EXISTS subagents_by_child ON entities(thread_id, body ->> '$.childThreadId')
+WHERE kind = 'subagents';
 -- Active background turn items (`shell::background_items`).
 CREATE INDEX IF NOT EXISTS entities_active_background_items
 ON entities(thread_id, first_seq)

@@ -20,12 +20,13 @@ A **node** is a machine registered in your fleet. Managed nodes run the Orbit ag
 | `name` | Unique identifier across the fleet: 1 to 63 ASCII letters, digits, `-`, or `_`. |
 | `host` | Hostname or IP address of the machine (up to 255 characters, no whitespace). |
 | `roles` | Assigned roles on this node, each with its own status and timestamp. |
-| `online` | Whether the node's agent made a presence put within the last 15 seconds. |
-| `agent` | Liveness object with `state` and `since`. Operator nodes report `agentless`. Agent nodes report `online`, `offline`, or `not_seen` before the first check-in. In the `offline` state, `since` gives the last presence this Gateway saw, if any. Otherwise, `since` is `null`. |
+| `online` | Whether the node's agent holds a live main NATS connection (or is inside its 10-second disconnect grace window). |
+| `possibly_outdated` | True while a managed node is offline; its last reported state (`reboot_required`, `kernel`, `time`, `dns`, `drift`) is kept and may be outdated since `agent.since`. |
+| `agent` | Liveness object with `state` and `since`. Operator nodes report `agentless`. Agent nodes report `online`, `offline`, or `not_seen` before the first check-in. In the `offline` state, `since` gives when the node went offline (persisted across Gateway restarts), if known. Otherwise, `since` is `null`. |
 | `health` | Operator nodes report `agentless`. Agent nodes report `healthy`, `drifted`, `unverified`, or `offline`. |
-| `kernel` | Optional [kernel status](/concepts/node-maintenance#kernel-status) from a managed Linux node, or `null` without a fresh observation. |
-| `reboot_required` | Whether the OS requests a [manual reboot](/concepts/node-maintenance#reboot-detection), or `null` without a fresh report. |
-| `last_seen` | When the NATS server stored the node's last presence put that this Gateway saw, or `null` when it saw none since it started. |
+| `kernel` | Optional [kernel status](/concepts/node-maintenance#kernel-status) from a managed Linux node, or `null` when none has been reported yet. Kept while offline with `possibly_outdated: true` and `agent.since`. |
+| `reboot_required` | Whether the OS requests a [manual reboot](/concepts/node-maintenance#reboot-detection), or `null` when no state report exists yet. Kept while offline with `possibly_outdated: true` and `agent.since`. |
+| `last_seen` | When the Gateway last saw a main NATS connection or state report for the node, or `null` when it saw none since it started. |
 | `version` | Version reported by `orbit-agent`, recorded when it changes, or `null` before first check-in. |
 | `created_at` | When the node was registered. |
 | `nats_key` | Public half of the NATS nkey the Gateway issued the node. |
@@ -45,13 +46,13 @@ Enrolling a new machine registers it, runs one pinned SSH bootstrap session from
 
 If `node.add` fails at any step—SSH bootstrap error, no presence put within the enrollment timeout (600 seconds by default), `node.setup` error, or a role that fails to apply—roles already installed stay `active` and **every role it did not apply becomes `failed`**, never left stuck in `pending`. If it fails before the node checked in, Orbit also revokes the node's NATS key, so an agent that starts later can never check in with it; add the node again to enroll it. Retry any failed role with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). A machine without issued credentials cannot connect to NATS at all, and presence puts from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
-A node counts as `online` from a presence put until 15 seconds after it. Every 5 seconds the agent puts its heartbeat into the `orbit_presence` JetStream key-value bucket under its own node name. The bucket keeps a put for 15 seconds. The agent also puts its node state into the `orbit_node_state` bucket, which keeps a state for 75 seconds. A node may only put its own two keys: it has no other access to either bucket.
+The Gateway determines node liveness from NATS client connect and disconnect events with a 10-second disconnect grace window, and stores each node's latest state in the `orbit_node_state` JetStream key-value bucket with no max age. On every NATS connect and whenever state changes, the agent puts its full `NodeState` into `orbit_node_state` under its own node name (carrying its roles, Tools, firewall, `vm_templates`, instance power, host observations, and agent metadata). A node may only put its own keys and has no other access to the bucket.
 
-The Gateway makes both buckets when it starts. Before it resumes Operations or serves a request, it reads both buckets into memory, so it knows at once which nodes are online and what state they last reported. It then follows each bucket with a watch:
+The Gateway ensures `orbit_node_state` has no max age when it starts. Before it resumes Operations or serves a request, it reads the bucket into memory, so it knows at once what state each node last reported. It then follows the bucket with a watch:
 
-- **Online.** A presence put makes the node online and sets its offline deadline 15 seconds after the put. Put times come from the NATS server, not from the node's clock.
-- **Offline.** The Gateway keeps each online node's deadline in memory with one timer for the nearest. When a deadline passes without a new put, the node goes offline.
-- **Events.** Clients get one `node.updated` event each time a node comes online or goes offline. A routine heartbeat sends no event and writes nothing to the database.
+- **Online.** A live main NATS connection keeps the node `online`, and its last reported state stays current with no age cutoff.
+- **Offline.** When the agent disconnects and does not reconnect within the 10-second grace window, the node goes `offline` and records `agent.since` (persisted across Gateway restarts). Node reads keep the last reported state and mark it `possibly_outdated: true` alongside `agent.since`.
+- **Events.** Clients get a `node.updated` event when a node comes online, goes offline, or applies a changed `NodeState` (including roles, Tools, firewall, `vm_templates`, and instance power). Unchanged state puts emit no event and write nothing to the database.
 - **Never seen.** A node registered with an agent reports `agent.state: "not_seen"` until its first check-in.
 
 Requests and Operation jobs that need an online node check this view. When the node is not online, a request gets the offline error its endpoint documents, such as `node.offline` or `database.node_offline`. Use [`gateway:status`](/api/gateway/status) to see how many nodes are online.
@@ -88,7 +89,7 @@ A node enrolled before per-node settings existed keeps its Caddy ports: the Gate
 
 Every managed Linux node runs one daemon, `orbit-agent`, as `root` from its own folder, `/opt/orbit-agent/current/bin/orbit-agent`, next to the runtime folders that roles build. It is itself a core [Tool](/concepts/tools) that updates itself with automatic rollback and cannot be removed.
 
-- **Observer.** Puts a heartbeat into the presence bucket every 5 seconds (carrying the node's public seal key) and its node state into the node state bucket after every action, within 5 seconds of a role file or package change, and at least every 30 seconds.
+- **Observer.** Publishes the node's full `NodeState` (including roles, Tools, firewall, host observations, and agent metadata) into the `orbit_node_state` bucket on every NATS connect, after every action, and when a role file, package, or observed host fact changes.
 - **Executor.** Pulls durable whole-action orders from the Gateway, runs each action locally, writes the outcome to a results journal so resent orders never run twice, and returns a receipt.
 
 The Gateway decides **what** should happen across the fleet; each node agent owns **how** to carry out that work on its own machine. Agents never start Operations.

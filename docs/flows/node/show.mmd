@@ -34,34 +34,35 @@ sequenceDiagram
       %%> - no records change and no Operation starts
     else node found
       %% path: node-found
-      Note over GW: Compute health and drift<br/>state report · 75 s window
+      Note over GW: Compute health and drift<br/>latest state · no age cutoff
       %%> What it does:
-      %%> - compares the node's latest state (`orbit_node_state` bucket, kept in memory) with its desired roles and Tools
-      %%> - for agent nodes, projects `agent` (`online`, `offline`, or `not_seen`), `health` (`offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
-      Note over GW: Read the fresh kernel observation<br/>and the separate OS reboot flag
+      %%> - compares the node's latest state (`orbit_node_state` bucket, no max age, kept in memory) with its desired roles and Tools
+      %%> - while the node is online, its last state stays current with no age cutoff; while offline, the response keeps the last reported state and marks `possibly_outdated: true` with `agent.since`
+      %%> - for agent nodes, projects `agent` (`online`, `offline`, or `not_seen`), `possibly_outdated`, `health` (`offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
+      Note over GW: Read the latest kernel observation<br/>and the separate OS reboot flag
       %%> - Return the running release, newest applicable installed image and any newer Ubuntu security image. The agent compares package versions against the installed image.
-      %%> - Keep the observation and security check times separate. Without a report less than 75 seconds old, return null for kernel and reboot_required.
+      %%> - Keep the observation and security check times separate. Before any state report exists, return null for kernel and reboot_required; while offline, keep the last reported values with `possibly_outdated: true` and `agent.since`.
       %%> - This read neither installs a package nor reboots the node.
       alt operator node
         %% path: agentless
-        GW-->>C: 200 Recorded node<br/>online: false · agent.state: agentless · health: agentless
+        GW-->>C: 200 Recorded node<br/>online: false · possibly_outdated: false · agent.state: agentless · health: agentless
         %%> Result:
-        %%> - an operator node reports `agent.state: agentless`, `agent.since: null`, `online: false`, and `health: agentless`
+        %%> - an operator node reports `agent.state: agentless`, `agent.since: null`, `online: false`, `possibly_outdated: false`, and `health: agentless`
       else agent never seen
         %% path: agent-not-seen
-        GW-->>C: 200 Recorded node<br/>online: false · agent.state: not_seen · health: offline
+        GW-->>C: 200 Recorded node<br/>online: false · possibly_outdated: false · agent.state: not_seen · health: offline
         %%> Result:
-        %%> - before the first presence put, `last_seen`, `version`, and `seal_key` are `null`, `online` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
-      else no live presence
+        %%> - before the first check-in, `last_seen`, `version`, and `seal_key` are `null`, `online` is `false`, `possibly_outdated` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
+      else agent offline
         %% path: agent-offline
-        GW-->>C: 200 Recorded node<br/>online: false · agent.state: offline · health: offline
+        GW-->>C: 200 Recorded node<br/>online: false · possibly_outdated: true · agent.state: offline · health: offline
         %%> Result:
-        %%> - the last presence put is older than 15 seconds; `agent` is `offline` with `since` set to the last presence put this Gateway saw (or `null`); stale data is not a refusal
-      else presence put recent
+        %%> - disconnected past the 10 s NATS grace window; `agent` is `offline` with `since` set to when the node went offline (persisted across Gateway restarts, or `null`), `possibly_outdated` is `true`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
+      else agent online
         %% path: agent-online
-        GW-->>C: 200 Recorded node<br/>online: true · agent.state: online · health · drift
+        GW-->>C: 200 Recorded node<br/>online: true · possibly_outdated: false · agent.state: online · health · drift
         %%> Result:
-        %%> - a presence put arrived within the last 15 seconds; `health` is `healthy`, `drifted`, or `unverified`
+        %%> - live main NATS connection (or inside the 10 s disconnect grace window); the last state stays current with `possibly_outdated: false` and `health` is `healthy`, `drifted`, or `unverified`
       end
     end
   end

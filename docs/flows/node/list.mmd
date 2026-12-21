@@ -40,32 +40,32 @@ sequenceDiagram
       %%> - the node list is empty
     else nodes recorded
       %% path: recorded
-      %% deviation: projects 15 s presence liveness and health from the node's state in the orbit_node_state bucket instead of Cluster and reboot/image holds — matches SQLite schema and agent state observer
-      Note over GW: Project recorded state<br/>roles · liveness · health
+      %% deviation: projects NATS connection liveness (10 s grace) and health from the node's latest state in the orbit_node_state bucket (no max age) instead of Cluster and reboot/image holds
+      Note over GW: Project recorded state<br/>roles · liveness · health · possibly_outdated
       %%> What it does:
       %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)
-      %%> - for agent nodes, computes `agent` (`online`, `offline`, or `not_seen`) and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from the Gateway's presence view (a presence put within the last 15 seconds) and the node's latest state (`orbit_node_state` bucket, valid for 75 seconds)
+      %%> - for agent nodes, computes `agent` (`online`, `offline`, or `not_seen`), `possibly_outdated`, and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from NATS connection liveness (10 s disconnect grace) and the node's latest state (`orbit_node_state` bucket, no max age; stays current while online)
       %%> - uses the same role and health projection as `node:show`
       %%> - includes the item-by-item drift report for nodes the caller can read with `node:show`
       Note over GW: Include the reported kernel and OS reboot flag
       %%> - Each node can carry the same kernel observation as `node:show`. A missing observation or an unknown security result stays unknown.
       opt operator node
         %% path: agentless
-        Note over GW: Return operator node<br/>agent.state: agentless · health: agentless
+        Note over GW: Return operator node<br/>agent.state: agentless · possibly_outdated: false · health: agentless
         %%> Result:
-        %%> - an operator node reports `agent.state: agentless`, `agent.since: null`, `online: false`, and `health: agentless`
+        %%> - an operator node reports `agent.state: agentless`, `agent.since: null`, `online: false`, `possibly_outdated: false`, and `health: agentless`
       end
       opt agent node before first check-in
         %% path: agent-missing
-        Note over GW: Keep missing agent fields<br/>last_seen: null · version: null
+        Note over GW: Keep missing agent fields<br/>last_seen: null · version: null · possibly_outdated: false
         %%> Result:
-        %%> - before the first presence put, `last_seen` and `version` are `null`, `online` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
+        %%> - before the first check-in, `last_seen` and `version` are `null`, `online` is `false`, `possibly_outdated` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
       end
-      opt agent node with expired presence
+      opt agent node offline
         %% path: agent-offline
-        Note over GW: Keep offline nodes<br/>no presence put in 15 s
+        Note over GW: Keep offline nodes and last state<br/>possibly_outdated: true · agent.since
         %%> Result:
-        %%> - when the node's last presence put is older than 15 seconds, `online` is `false`, `agent` is `offline` with `since` set to its last presence put this Gateway saw (or `null`), and `health` is `offline`
+        %%> - once disconnected past the 10 s NATS grace window, `online` is `false`, `possibly_outdated` is `true`, `agent` is `offline` with `since` set to when the node went offline (persisted across Gateway restarts, or `null`), `health` is `offline`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
         %%> - no live probe or reachability check runs
       end
       GW-->>C: 200 Nodes<br/>data[] · meta.next_cursor

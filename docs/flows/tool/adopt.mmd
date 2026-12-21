@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`, and macOS managers `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, `npm`) with versions, optional display names, and cached update availability
   B-->>GW: Record node state<br/>KV watch · kept in memory
   %%> What it does:
-  %%> - the Gateway seeds its view from the `orbit_node_state` bucket (max age 75 s) at start and follows it with a KV watch
+  %%> - the Gateway seeds its view from the `orbit_node_state` bucket (no max age) at start and follows it with a KV watch; the last state stays current while the node is online
   C->>GW: tool:adopt<br/>POST /api/v1/tools/adopt
   %%> Request:
   %%> - `node`, `manager` (`apt` on Linux, or `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, `npm` on macOS), `package`, and optional `desired_version`, `version_constraint` and `repository`
@@ -25,9 +25,9 @@ sequenceDiagram
   %%> - WireGuard peer identity and node access (`403`) and known fields (`422 validation_failed`)
   %%> - the node exists (`404 not_found`); `release` and `agent` packages cannot be adopted (`409 tool.adoption_unsupported`, `409 tool.core`)
   %%> - a named repository exists and is `ready` (`422 tool.repository_missing`, `409 tool.repository_not_ready`)
-  Note over GW: Check the newest report<br/>younger than 75 s
+  Note over GW: Check the online node's<br/>latest state report
   %%> Requirements:
-  %%> - a recent report lists the manager (`409 tool.not_observed`) and the package (`409 tool.package_absent`)
+  %%> - the node is online and its latest report lists the manager (`409 tool.not_observed`) and the package (`409 tool.package_absent`)
   %%> - the installed version equals `desired_version` when set (`409 tool.installed_version_mismatch`)
   %%> - the installed version fits `version_constraint` (`409 tool.installed_version_constraint_violated`, `409 tool.installed_version_unparseable`)
   %%> - the package is not reserved: a role's package (`409 tool.package_role_owned`) or a protected one (`409 tool.adoption_unsupported`)

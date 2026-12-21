@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! conn-cef-host --backend stub|cef --cef-archive-sha256 <hex> --channel <name>
-//!               [--socket-dir <dir>] [--frame-interval-ms <ms>]
+//!               [--socket-dir <dir>] [--frame-interval-ms <ms>] [--staging-lock-fd <fd>]
 //!               [--profile-dir <dir>] [--test-hooks] [--install-if-missing]   (cef only)
 //! ```
 //!
@@ -20,6 +20,13 @@
 //!   profile. `--test-hooks` enables the private `ConnHost` CDP domain the live suite uses.
 //!   A missing runtime stops the host unless `--install-if-missing` is given; then it installs
 //!   the runtime first, printing flushed `DOWNLOADING <0..=100>` lines before `READY`.
+//!
+//! - `--staging-lock-fd` names the shared `staging.lock` descriptor Commander handed over when it
+//!   launched this host from its staged copy. The host adopts it before anything else
+//!   (`conn_web::host_staging::AdoptedStagingLock`: it must be the lock beside this bundle and
+//!   still held), marks it close-on-exec so Chromium's processes never inherit it, and keeps it
+//!   until it exits, after the backend shut down, so no Commander replaces the staged copy it
+//!   runs from.
 //!
 //! The same binary is its own CEF helper: development helpers re-execute it with `--type=...`,
 //! so the early malloc zone is registered and helper processes are dispatched before anything
@@ -69,6 +76,7 @@ mod macos {
     use conn_cef_host::launch::{self, RuntimeInstaller};
     use conn_cef_host::stub::StubBackend;
     use conn_web::WebRuntime;
+    use conn_web::host_staging::AdoptedStagingLock;
     use conn_web::ipc;
     use std::cell::RefCell;
     use std::io::Write as _;
@@ -100,6 +108,7 @@ mod macos {
         let mut test_hooks = false;
         let mut install_if_missing = false;
         let mut frame_interval = Duration::from_millis(16);
+        let mut staging_lock = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -111,6 +120,19 @@ mod macos {
                 "--profile-dir" => profile_dir = Some(PathBuf::from(value()?)),
                 "--test-hooks" => test_hooks = true,
                 "--install-if-missing" => install_if_missing = true,
+                "--staging-lock-fd" => {
+                    if staging_lock.is_some() {
+                        return Err("--staging-lock-fd is given twice".into());
+                    }
+                    let fd: i32 = value()?
+                        .parse()
+                        .map_err(|_| "--staging-lock-fd needs a descriptor number".to_owned())?;
+                    // Adopted at once, so even a later argument error keeps nothing open.
+                    staging_lock = Some(
+                        AdoptedStagingLock::adopt(fd)
+                            .map_err(|err| format!("--staging-lock-fd: {err}"))?,
+                    );
+                }
                 "--frame-interval-ms" => {
                     let ms: u64 = value()?
                         .parse()
@@ -170,6 +192,8 @@ mod macos {
                 let backend =
                     daemon::run(&config, backend, ready).map_err(|err| err.to_string())?;
                 backend.shutdown();
+                // Only now may a Commander replace the staged copy this host ran from.
+                drop(staging_lock);
                 Ok(())
             }
             Some(other) => Err(format!("unknown backend {other}")),

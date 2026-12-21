@@ -190,6 +190,10 @@ const SCENARIOS: &[(&str, Scenario)] = &[
         "an_any_https_template_never_reaches_http_or_blob_documents",
         an_any_https_template_never_reaches_http_or_blob_documents,
     ),
+    (
+        "a_staged_host_spawns_renderers_after_commander_is_deleted",
+        a_staged_host_spawns_renderers_after_commander_is_deleted,
+    ),
     // Last: it covers every scenario before it.
     (
         "no_native_window_was_created_or_shown",
@@ -4861,6 +4865,185 @@ fn reaped(pid: u32) -> bool {
         .output()
         .expect("ps");
     !output.status.success() && output.stdout.is_empty()
+}
+
+/// Writes a development `Commander.app` under `root` as `scripts/bundle-app.sh` lays it out
+/// (the nested `Commander CEF Host.app` holds only `Info.plist` and `conn-cef-host`, a copy of
+/// this build's host) and returns Commander's executable path.
+fn write_dev_commander(root: &Path) -> PathBuf {
+    let app = root.join("Commander.app");
+    let macos = app.join("Contents/MacOS");
+    let host_app = app
+        .join("Contents/Helpers")
+        .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
+    std::fs::create_dir_all(&macos).expect("Commander dirs");
+    std::fs::create_dir_all(host_app.join("Contents/MacOS")).expect("host dirs");
+    let plist = |id: &str, exe: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>{id}</string>
+  <key>CFBundleExecutable</key><string>{exe}</string>
+</dict></plist>
+"#
+        )
+    };
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        plist("com.nckrtl.conn.dev", "conn-app"),
+    )
+    .expect("Commander Info.plist");
+    let commander = macos.join("conn-app");
+    std::fs::write(&commander, b"#!/bin/sh\nexit 0\n").expect("conn-app");
+    std::fs::write(
+        host_app.join("Contents/Info.plist"),
+        plist("com.nckrtl.conn.dev.cef-host", "conn-cef-host"),
+    )
+    .expect("host Info.plist");
+    let host = host_app.join("Contents/MacOS/conn-cef-host");
+    std::fs::copy(env!("CARGO_BIN_EXE_conn-cef-host"), &host).expect("copy conn-cef-host");
+    for exe in [&commander, &host] {
+        std::fs::set_permissions(exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+    }
+    commander
+}
+
+/// (35) A bundled development Commander stages its `Commander CEF Host.app` outside its bundle
+/// and `HostSession` launches it from there detached: its own session, holding the shared
+/// staging lock itself after the launcher let go of its descriptor. After the source
+/// `Commander.app` is renamed and deleted, a cross-site navigation still spawns a new renderer
+/// process from the staged copy, scripts run in it, and no native window appeared.
+fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Session) {
+    use conn_web::host_client::{HostCommand, HostSession};
+    use conn_web::host_staging::staging_lock_is_free;
+    use conn_web::spawn::{process_path, session_id};
+
+    let root = session.root();
+    let apps = root.join("apps");
+    let commander = write_dev_commander(&apps);
+    let command = HostCommand::for_commander(&commander).expect("a development Commander");
+    let source = apps
+        .join("Commander.app/Contents/Helpers")
+        .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
+    assert_eq!(
+        command.staged_bundle(),
+        Some(source.as_path()),
+        "the nested host is staged"
+    );
+    let stage_dir = root.join("cef").join("host-staged-dev");
+    let mut options =
+        conn_web::host_client::HostOptions::new(root.join("st-ns"), root.join("st-profile"));
+    options.stage_dir = Some(stage_dir.clone());
+    options.extra_args = ["--test-hooks", "--frame-interval-ms", "16"]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    options.stall_timeout = START_TIMEOUT;
+    let child = HostSession::start(&command, &options).expect("the staged host starts");
+    let pid = child.pid();
+
+    let exe = process_path(pid).expect("the host's executable path");
+    let staged_root = stage_dir.canonicalize().expect("canonical staging dir");
+    assert!(
+        exe.starts_with(&staged_root),
+        "the host runs from the staged copy: {}",
+        exe.display()
+    );
+    assert_eq!(session_id(pid), Some(pid), "the host leads its own session");
+    assert!(
+        !staging_lock_is_free(&stage_dir).expect("probe the staging lock"),
+        "the host itself holds the shared staging lock"
+    );
+
+    let url_a = format!("{}/plain?staged-a", session.site_a);
+    let page = child
+        .proxy()
+        .create_page(PageRequest {
+            url: url_a.clone(),
+            profile: ProfileSelector::Shared,
+            policy: PagePolicy::default(),
+            width: WIDTH,
+            height: HEIGHT,
+            scale_milli: 1000,
+        })
+        .expect("create a page in the staged host");
+    let document_a = wait_event_in(child.proxy(), "site A's commit", |event| match event {
+        HostToClient::DocumentCommitted(commit)
+            if commit.page == page.id() && commit.url == url_a =>
+        {
+            Some(commit.document)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        value(&page, document_a, &session.site_a, &main_world(), "1 + 1"),
+        json!(2),
+        "a script runs on site A"
+    );
+    let renderer_a = hook(&page, "ConnHost.state")["renderer_pid"]
+        .as_u64()
+        .expect("renderer pid on site A");
+
+    // Commander's bundle goes away entirely.
+    let moved = apps.join("Commander-old.app");
+    std::fs::rename(apps.join("Commander.app"), &moved).expect("rename Commander.app");
+    std::fs::remove_dir_all(&moved).expect("delete Commander.app");
+    assert!(!source.exists(), "the source bundle is gone");
+
+    let url_b = format!("{}/plain?staged-b", session.site_b);
+    page.navigate(&url_b).expect("navigate cross-site");
+    let document_b = wait_event_in(child.proxy(), "site B's commit", |event| match event {
+        HostToClient::DocumentCommitted(commit)
+            if commit.page == page.id() && commit.url == url_b =>
+        {
+            Some(commit.document)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        value(
+            &page,
+            document_b,
+            &session.site_b,
+            &main_world(),
+            "location.hostname"
+        ),
+        json!("localhost"),
+        "a script runs in the new renderer"
+    );
+    let renderer_b = hook(&page, "ConnHost.state")["renderer_pid"]
+        .as_u64()
+        .expect("renderer pid on site B");
+    assert_ne!(
+        renderer_a, renderer_b,
+        "the cross-site document has a new renderer process"
+    );
+    let renderer_b = u32::try_from(renderer_b).expect("pid");
+    assert!(!reaped(renderer_b), "and it is alive");
+    // Development renderers run from the helper bundle the host built in the CEF cache (a copy
+    // of the staged host), never from the deleted `Commander.app`.
+    let renderer_exe = process_path(renderer_b).expect("the renderer's executable path");
+    let apps_root = apps.canonicalize().expect("canonical apps dir");
+    assert!(
+        renderer_exe.exists() && !renderer_exe.starts_with(&apps_root),
+        "the renderer runs from outside the deleted bundle: {}",
+        renderer_exe.display()
+    );
+    assert_no_native_windows(&page, "the staged host");
+    page.close().expect("close");
+
+    let status = child.shutdown().expect("exit status");
+    assert!(
+        status.success(),
+        "the staged host exits on ShutdownHost: {status}"
+    );
+    assert!(reaped(pid), "and is reaped");
+    assert!(
+        staging_lock_is_free(&stage_dir).expect("probe the staging lock"),
+        "its staging lock went with it"
+    );
 }
 
 /// Waits for the next frame snapshot of `page` that `want` accepts.

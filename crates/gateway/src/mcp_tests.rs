@@ -84,14 +84,17 @@ fn tool_body(reply: &Value) -> Value {
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn node_reads_share_fresh_kernel_facts_over_http_and_mcp(app: Application) {
+async fn node_reads_share_kernel_facts_and_offline_status_over_http_and_mcp(app: Application) {
     use chrono::{TimeDelta, Utc};
-    use orbit_proto::state::{NodeState, STATE_FRESH_SECS};
+    use orbit_proto::state::NodeState;
 
     record_serving().await;
     let state = api::tests::state(&app).await;
     let now = Utc::now();
     crate::db::insert_node("beast", "host", &[], now)
+        .await
+        .unwrap();
+    crate::presence::test_seen("beast", "0.1.0", now)
         .await
         .unwrap();
     let kernel = json!({
@@ -108,11 +111,21 @@ async fn node_reads_share_fresh_kernel_facts_over_http_and_mcp(app: Application)
         "kernel": kernel, "reboot_required": false
     }))
     .unwrap();
-    for (at, expected) in [
-        (now - TimeDelta::seconds(STATE_FRESH_SECS), Value::Null),
-        (now, kernel),
+
+    // Online with a state older than 75 s: still current, not outdated.
+    let quiet_at = now - TimeDelta::minutes(10);
+    state.node_states.record(report.clone(), quiet_at);
+    // Offline: still shows the last state, marked possibly_outdated with agent.since set.
+    let offline_since = now - TimeDelta::minutes(5);
+    for (offline, expected_outdated, expected_since) in [
+        (false, false, Value::Null),
+        (true, true, json!(offline_since)),
     ] {
-        state.node_states.record(report.clone(), at);
+        if offline {
+            crate::presence::test_seen("beast", "0.1.0", offline_since)
+                .await
+                .unwrap();
+        }
         for (path, name, args) in [
             ("/api/v1/nodes", "node-list", json!({})),
             ("/api/v1/nodes/beast", "node-show", json!({"node":"beast"})),
@@ -138,11 +151,14 @@ async fn node_reads_share_fresh_kernel_facts_over_http_and_mcp(app: Application)
             } else {
                 &http["data"]
             };
-            assert_eq!(node.get("kernel"), Some(&expected), "{path}");
+            assert_eq!(node.get("kernel"), Some(&kernel), "{path}");
+            assert_eq!(node["reboot_required"], json!(false), "{path}");
             assert_eq!(
-                node["reboot_required"],
-                json!(expected.is_object().then_some(false))
+                node["possibly_outdated"],
+                json!(expected_outdated),
+                "{path}"
             );
+            assert_eq!(node["agent"]["since"], expected_since, "{path}");
         }
     }
 }
@@ -152,7 +168,7 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     app: Application,
 ) {
     use chrono::{TimeDelta, Utc};
-    use orbit_proto::state::{NodeState, STATE_FRESH_SECS};
+    use orbit_proto::state::NodeState;
 
     record_serving().await;
     let state = api::tests::state(&app).await;
@@ -326,28 +342,47 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
         "{http}"
     );
 
-    // Stale report returns null for time and dns.
-    state
-        .node_states
-        .record(report, now - TimeDelta::seconds(STATE_FRESH_SECS));
-    let (_, stale) =
+    // A report older than 75 s still stays current while the node is online.
+    let quiet_at = now - TimeDelta::minutes(10);
+    state.node_states.record(report, quiet_at);
+    let (_, quiet) =
         api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
-    assert_eq!(stale["data"]["time"], Value::Null);
-    assert_eq!(stale["data"]["dns"], Value::Null);
-    // A stale report alone never reads as a broker failure: the disconnect it held is now unknown.
+    assert_eq!(quiet["data"]["online"], true);
+    assert_eq!(quiet["data"]["possibly_outdated"], false);
+    assert_eq!(quiet["data"]["time"]["service"], "chrony");
+    assert_eq!(quiet["data"]["dns"]["resolver"], "systemd-resolved");
+    assert_eq!(quiet["data"]["wireguard"]["status"], "ok");
+    assert_eq!(quiet["data"]["broker"]["status"], "failing");
+    assert_eq!(quiet["data"]["private_route"]["verified"], true);
+    assert_eq!(quiet["data"]["health"], "healthy");
+
+    // Once the node goes offline, time and dns stay shown as possibly outdated with agent.since,
+    // while live network health signals become unknown (reason: offline) rather than failing.
+    let offline_since = now - TimeDelta::minutes(5);
+    crate::presence::test_seen("beast", "0.1.0", offline_since)
+        .await
+        .unwrap();
+    let (_, offline) =
+        api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
+    assert_eq!(offline["data"]["online"], false);
+    assert_eq!(offline["data"]["possibly_outdated"], true);
+    assert_eq!(offline["data"]["agent"]["state"], "offline");
+    assert_eq!(offline["data"]["agent"]["since"], json!(offline_since));
+    assert_eq!(offline["data"]["time"]["service"], "chrony");
+    assert_eq!(offline["data"]["dns"]["resolver"], "systemd-resolved");
     for signal in [
-        &stale["data"]["wireguard"],
-        &stale["data"]["broker"],
-        &stale["data"]["dns_resolution"]["private"],
-        &stale["data"]["dns_resolution"]["public"],
-        &stale["data"]["private_route"],
+        &offline["data"]["wireguard"],
+        &offline["data"]["broker"],
+        &offline["data"]["dns_resolution"]["private"],
+        &offline["data"]["dns_resolution"]["public"],
+        &offline["data"]["private_route"],
     ] {
-        assert_eq!(signal["status"], "unknown", "{stale}");
-        assert_eq!(signal["reason"], "no_report", "{stale}");
+        assert_eq!(signal["status"], "unknown", "{offline}");
+        assert_eq!(signal["reason"], "offline", "{offline}");
     }
-    assert_eq!(stale["data"]["private_route"]["verified"], false);
-    assert_eq!(stale["data"]["broker"]["state"], Value::Null);
-    assert_eq!(stale["data"]["health"], "healthy");
+    assert_eq!(offline["data"]["private_route"]["verified"], false);
+    assert_eq!(offline["data"]["broker"]["state"], Value::Null);
+    assert_eq!(offline["data"]["health"], "offline");
 }
 
 #[laravel::test(app = crate::app::testing)]

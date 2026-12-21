@@ -237,6 +237,9 @@ pub(crate) fn thread_detail_from_read(
         page,
         filings,
     );
+    if let Some(at) = &read.last_work_progress_at {
+        detail["lastWorkProgressAt"] = json!(at);
+    }
     detail["pendingRequests"] = Value::Array(read.pending_requests.clone());
     detail["blockedOnThreadWait"] = json!(read.blocked_on_thread_wait);
     detail["pendingBackgroundTasks"] = background_work(&read.pending_background_tasks);
