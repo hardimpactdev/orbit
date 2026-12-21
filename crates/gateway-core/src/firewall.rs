@@ -258,10 +258,11 @@ impl Default for GatewayPorts {
     }
 }
 
-/// The effective SSH, Caddy and Mailpit ports of a node.
+/// The effective SSH, local WireGuard, Caddy and Mailpit ports of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodePorts {
     pub ssh: u16,
+    pub wireguard: Option<NonZeroU16>,
     pub http: u16,
     pub https: u16,
     pub mailpit_smtp: u16,
@@ -272,6 +273,7 @@ impl Default for NodePorts {
     fn default() -> Self {
         Self {
             ssh: 22,
+            wireguard: None,
             http: DEFAULT_CADDY_HTTP_PORT,
             https: DEFAULT_CADDY_HTTPS_PORT,
             mailpit_smtp: DEFAULT_MAILPIT_SMTP_PORT,
@@ -291,6 +293,7 @@ impl NodePorts {
             .unwrap_or(d.ssh);
         Self {
             ssh,
+            wireguard: None,
             http: settings.caddy_http_port.unwrap_or(d.http),
             https: settings.caddy_https_port.unwrap_or(d.https),
             mailpit_smtp: settings.mailpit_smtp_port.unwrap_or(d.mailpit_smtp),
@@ -311,13 +314,21 @@ pub fn protected(
         out.push(entry("ssh", None, ports.ssh, "tcp"));
     }
     out.push(entry("wireguard", None, gateway.wireguard.get(), "udp"));
+    if let Some(port) = ports.wireguard
+        && port != gateway.wireguard
+    {
+        out.push(entry("wireguard", None, port.get(), "udp"));
+    }
     // Broker transport ports already protected on this node. `gateway` keeps its broker agent and WebSocket ports
     // until the broker cutover (`broker_external`), so a node holding both `gateway` and `nats` protects each port once.
     let mut transport = std::collections::BTreeSet::new();
     for role in roles {
         let role = role.as_str();
         let tcp = |name, port| entry(name, Some(role), port, "tcp");
-        if matches!(role, "ingress" | "app-dev" | "app-prod" | "websocket") {
+        if matches!(
+            role,
+            "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket"
+        ) {
             out.extend([tcp("http", ports.http), tcp("https", ports.https)]);
         }
         match role {
@@ -648,6 +659,8 @@ mod tests {
             names(&["gateway"]),
             [
                 ("gateway-api", "8080".to_owned()),
+                ("http", "80".to_owned()),
+                ("https", "443".to_owned()),
                 ("nats", "4252".to_owned())
             ]
         );
@@ -882,9 +895,9 @@ mod tests {
                 .map(|e| e.port.clone())
                 .collect();
             ports.sort();
-            assert_eq!(ports, ["4252", "4253", "4254", "8080"]);
+            assert_eq!(ports, ["4252", "4253", "4254", "443", "80", "8080"]);
             let gateway_only = protected(&["gateway".into()], gateway, NodePorts::default(), &[]);
-            for port in ["4252", "4253", "4254", "8080"] {
+            for port in ["80", "443", "4252", "4253", "4254", "8080"] {
                 assert!(guard(&both, port).is_some(), "{port}");
                 assert!(guard(&gateway_only, port).is_some(), "{port}");
             }
@@ -1011,6 +1024,73 @@ mod tests {
         assert_eq!(ids, [1, 2, 3]);
         assert!(contains("10.0.0.0/8", "10.1.2.3") && !contains("10.0.0.0/8", "any"));
         assert!(contains("any", "::1") && !contains("10.0.0.0/8", "11.0.0.1"));
+    }
+
+    #[test]
+    fn gateway_protects_caddy_ports_and_nodes_protect_local_wireguard_listen_port() {
+        let gw = protected(
+            &["gateway".into()],
+            GatewayPorts::default(),
+            NodePorts::default(),
+            &[],
+        );
+        for (port, want) in [
+            ("80", "http"),
+            ("443", "https"),
+            ("70:90", "http"),
+            ("400:500", "https"),
+            ("1:1000", "ssh"),
+        ] {
+            assert_eq!(guard(&gw, port).map(|e| e.name), Some(want), "{port}");
+        }
+
+        // Custom Caddy ports on `gateway` follow RoleSettings.
+        let custom = NodePorts::for_node(
+            &json!({}),
+            &orbit_proto::RoleSettings {
+                caddy_http_port: Some(8480),
+                caddy_https_port: Some(8443),
+                ..Default::default()
+            },
+        );
+        let custom_gw = protected(&["gateway".into()], GatewayPorts::default(), custom, &[]);
+        assert_eq!(guard(&custom_gw, "8480").map(|e| e.name), Some("http"));
+        assert_eq!(guard(&custom_gw, "8443").map(|e| e.name), Some("https"));
+        assert_eq!(guard(&custom_gw, "443"), None);
+
+        // An ordinary node without `gateway` or web roles can still deny 80 and 443,
+        // while its local WireGuard ListenPort is protected and deduplicated against the fleet port.
+        let local_wg = NodePorts {
+            wireguard: NonZeroU16::new(34106),
+            ..NodePorts::default()
+        };
+        let plain = protected(&[], GatewayPorts::default(), local_wg, &[]);
+        assert_eq!(guard(&plain, "80"), None);
+        assert_eq!(guard(&plain, "443"), None);
+        for port in ["34106", "34000:35000", "51820"] {
+            assert_eq!(
+                guard(&plain, port).map(|e| e.name),
+                Some("wireguard"),
+                "{port}"
+            );
+        }
+        let wg_ports: Vec<&str> = plain
+            .iter()
+            .filter(|e| e.name == "wireguard")
+            .map(|e| e.port.as_str())
+            .collect();
+        assert_eq!(wg_ports, ["51820", "34106"]);
+
+        let same_wg = NodePorts {
+            wireguard: NonZeroU16::new(DEFAULT_WIREGUARD_PORT),
+            ..NodePorts::default()
+        };
+        let dedup = protected(&[], GatewayPorts::default(), same_wg, &[]);
+        assert_eq!(
+            dedup.iter().filter(|e| e.name == "wireguard").count(),
+            1,
+            "local ListenPort matching the fleet port must not duplicate the entry"
+        );
     }
 
     #[test]

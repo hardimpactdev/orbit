@@ -307,6 +307,16 @@ impl HostPolicy {
             })
     }
 
+    /// Whether `port` (a single port or `first:last` range) overlaps any `WireGuard` listen port in the floor.
+    pub(crate) fn covers_wireguard_port(&self, port: &str) -> bool {
+        let Some((start, end)) = port_range(port) else {
+            return false;
+        };
+        self.wireguard_ports
+            .iter()
+            .any(|&wg| (start..=end).contains(&wg))
+    }
+
     /// Validates the host policy's interface names, ports, and labels.
     ///
     /// # Errors

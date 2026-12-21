@@ -204,11 +204,44 @@ pub struct FirewallState {
     pub transport_ports: Option<TransportPorts>,
     /// Whether the live kernel table matches the local configuration and rules, when readable.
     pub in_sync: Option<bool>,
+    /// The node's local WireGuard UDP listen port from its `wg-quick` config, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_listen_port: Option<NonZeroU16>,
 }
 
 impl FirewallState {
     /// Whether the observer found a mismatch that the local firewall can repair.
     pub fn needs_reconcile(self) -> bool {
         self.detected_mode.is_some_and(|mode| mode != self.mode) || self.in_sync != Some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firewall_state_wireguard_listen_port_is_optional_and_round_trips() {
+        let legacy: FirewallState = serde_json::from_value(serde_json::json!({
+            "mode": "enforce",
+            "detected_mode": "enforce",
+            "transport_ports": null,
+            "in_sync": true
+        }))
+        .unwrap();
+        assert_eq!(legacy.wireguard_listen_port, None);
+        let encoded = serde_json::to_value(legacy).unwrap();
+        assert!(encoded.get("wireguard_listen_port").is_none());
+
+        let with_port = FirewallState {
+            wireguard_listen_port: NonZeroU16::new(34106),
+            ..legacy
+        };
+        let encoded = serde_json::to_value(with_port).unwrap();
+        assert_eq!(encoded["wireguard_listen_port"], 34106);
+        assert_eq!(
+            serde_json::from_value::<FirewallState>(encoded).unwrap(),
+            with_port
+        );
     }
 }
