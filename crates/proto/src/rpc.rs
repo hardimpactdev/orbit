@@ -397,6 +397,28 @@ impl Call for WebsocketHealth {
     type Reply = bool;
 }
 
+/// Identifies a capture for the owning Factory without forwarding its contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationDeliver {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    pub environment_id: String,
+    pub thread_id: String,
+    pub annotation_id: i64,
+    pub revision: i64,
+}
+
+/// Both a new post and an idempotent replay acknowledge the delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationDeliverReply {
+    pub posted: bool,
+}
+
+impl Call for AnnotationDeliver {
+    const KIND: &'static str = kind::ANNOTATION_DELIVER;
+    type Reply = AnnotationDeliverReply;
+}
+
 /// A prompt accepted by Conn on a task Instance. The caller owns the role-to-thread binding.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TaskTurn {
@@ -628,6 +650,7 @@ pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
 /// The call kinds.
 pub mod kind {
+    pub const ANNOTATION_DELIVER: &str = "annotation.deliver";
     pub const TASK_TURN: &str = "task:turn";
     pub const TASK_METRICS: &str = "task.metrics";
     pub const TASK_RECEIPT: &str = "task.receipt";
@@ -648,6 +671,7 @@ pub mod kind {
 
     /// Every call kind.
     pub const ALL: &[&str] = &[
+        ANNOTATION_DELIVER,
         TASK_TURN,
         TASK_METRICS,
         TASK_RECEIPT,
@@ -670,6 +694,13 @@ pub mod kind {
 
 /// What the agent does for each call. Synchronous methods run on a blocking thread.
 pub trait Handler: Send + Sync + 'static {
+    fn annotation_deliver(
+        &self,
+        _: AnnotationDeliver,
+    ) -> impl Future<Output = Result<AnnotationDeliverReply, String>> + Send {
+        std::future::ready(Err("rpc.unsupported: no annotation.deliver handler".into()))
+    }
+
     fn task_turn(&self, _: TaskTurn) -> impl Future<Output = Result<TaskTurnReply, String>> + Send {
         std::future::ready(Err("rpc.unknown: no task:turn handler".into()))
     }
@@ -821,6 +852,10 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         };
     }
     match order.kind.as_str() {
+        kind::ANNOTATION_DELIVER => {
+            let call = decode!(AnnotationDeliver);
+            encode(&Answer::from(handler.annotation_deliver(call).await))
+        }
         kind::TASK_TURN => {
             let call = decode!(TaskTurn);
             encode(&Answer::from(handler.task_turn(call).await))
@@ -921,6 +956,73 @@ pub async fn send<C: Call>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn delivery() -> AnnotationDeliver {
+        AnnotationDeliver {
+            instance_id: None,
+            environment_id: "env".into(),
+            thread_id: "thread".into(),
+            annotation_id: 7,
+            revision: 3,
+        }
+    }
+
+    #[test]
+    fn annotation_deliver_wire_shape() {
+        let mut call = delivery();
+        let mut wire =
+            json!({"environment_id":"env","thread_id":"thread","annotation_id":7,"revision":3});
+        assert_eq!(serde_json::to_value(&call).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<AnnotationDeliver>(wire.clone()).unwrap(),
+            call
+        );
+        call.instance_id = Some(42);
+        wire["instance_id"] = json!(42);
+        assert_eq!(serde_json::to_value(call).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(AnnotationDeliverReply { posted: false }).unwrap(),
+            json!({"posted":false})
+        );
+    }
+
+    #[test]
+    fn annotation_deliver_is_in_all_kinds() {
+        assert_eq!(AnnotationDeliver::KIND, "annotation.deliver");
+        assert!(kind::ALL.contains(&AnnotationDeliver::KIND));
+    }
+
+    #[tokio::test]
+    async fn annotation_deliver_handler_default_is_unsupported() {
+        struct DefaultHandler;
+        impl Handler for DefaultHandler {
+            fn process_logs(&self, _: ProcessLogs) -> Result<ProcessLogsReply, String> {
+                unreachable!()
+            }
+            fn schedule_logs(&self, _: ScheduleLogs) -> Result<ScheduleLogsReply, String> {
+                unreachable!()
+            }
+            fn tool_scan(&self, _: ToolScan) -> Result<ToolScanReply, String> {
+                unreachable!()
+            }
+            fn database_tables(&self, _: DatabaseTables) -> Result<TableNames, String> {
+                unreachable!()
+            }
+            fn database_schema(&self, _: DatabaseSchema) -> Result<SchemaTables, String> {
+                unreachable!()
+            }
+            fn database_query(&self, _: DatabaseQuery) -> Result<QueryRows, String> {
+                unreachable!()
+            }
+        }
+        assert!(
+            DefaultHandler
+                .annotation_deliver(delivery())
+                .await
+                .unwrap_err()
+                .starts_with("rpc.unsupported:")
+        );
+    }
 
     fn login() -> DatabaseLogin {
         DatabaseLogin {

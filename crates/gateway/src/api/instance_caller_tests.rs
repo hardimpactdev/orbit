@@ -887,3 +887,221 @@ async fn vouched_without_header_behaves_as_before(app: Application) {
     );
     assert_eq!(count_annotations().await, 2);
 }
+
+mod delivery {
+    use super::*;
+    use crate::bus::{Bus, fake::Agent};
+    use tokio::sync::mpsc;
+
+    struct Calls(mpsc::UnboundedReceiver<(String, Value)>);
+
+    impl Calls {
+        async fn next(&mut self) -> (String, Value) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.0.recv())
+                .await
+                .expect("no delivery call")
+                .unwrap()
+        }
+    }
+
+    fn gateway() -> (Application, Calls) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let agent = Agent::new_with_node(move |node, kind, params| {
+            assert_eq!(kind, "annotation.deliver");
+            tx.send((node.to_owned(), params.clone())).unwrap();
+            if params["thread_id"] == "offline" {
+                return Err(orbit_proto::ActionError::coded(
+                    "rpc.unsupported",
+                    "unknown call",
+                ));
+            }
+            Ok(json!({"posted": true}))
+        });
+        let app = crate::app::testing_builder(move |state| {
+            state.bus = Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(agent.clone())
+                .into();
+        })
+        .create();
+        (app, Calls(rx))
+    }
+
+    async fn keys(app: &Application) {
+        let state = app.resolve::<AppState>().await;
+        for node in ["nick", "sabre"] {
+            db::record_seal_key(node, &state.bus.agent().unwrap().seal_key(node))
+                .await
+                .unwrap();
+        }
+    }
+
+    fn intake(thread: &str) -> Value {
+        let mut body = capture(thread, "cap", "Private", "shop.example.com");
+        body["notify_owner"] = json!(true);
+        body
+    }
+
+    async fn state() -> Option<String> {
+        db::sql("SELECT state FROM annotation_deliveries")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn annotation_delivery_vouched_intake_sends_after_commit() {
+        let (app, mut calls) = gateway();
+        app.scope(async || {
+            let f = vouching_fleet(&app).await;
+            keys(&app).await;
+            let mut call = f.vouched(f.shop);
+            call.json = Some(owned_capture("guest", "cap"));
+            let (status, body) = send(&app, Method::POST, "/api/v1/annotations", call).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(
+                calls.next().await,
+                (
+                    "sabre".into(),
+                    json!({
+                        "environment_id":"env-inst", "thread_id":"guest", "instance_id":f.shop,
+                        "annotation_id":body["data"]["id"], "revision":1
+                    })
+                )
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn annotation_delivery_notify_owner_sends() {
+        let (app, mut calls) = gateway();
+        app.scope(async || {
+            fleet().await;
+            keys(&app).await;
+            let mut body = intake("host");
+            body["environment_id"] = json!("env-host");
+            let (status, answer) = create(&app, None, body).await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            assert_eq!(
+                calls.next().await,
+                (
+                    "nick".into(),
+                    json!({
+                        "environment_id":"env-host", "thread_id":"host",
+                        "annotation_id":answer["data"]["id"], "revision":1
+                    })
+                )
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn annotation_delivery_plain_intake_sends_nothing() {
+        let (app, mut calls) = gateway();
+        app.scope(async || {
+            fleet().await;
+            keys(&app).await;
+            let (status, answer) = create(
+                &app,
+                None,
+                capture("t", "cap", "Private", "shop.example.com"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(answer["data"]["screenshot_state"], "none");
+            assert_eq!(state().await, None);
+            assert!(calls.0.try_recv().is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn annotation_delivery_replay_sends_once() {
+        let (app, mut calls) = gateway();
+        app.scope(async || {
+            fleet().await;
+            keys(&app).await;
+            assert_eq!(
+                create(&app, Some("k"), intake("t")).await.0,
+                StatusCode::CREATED
+            );
+            calls.next().await;
+            assert_eq!(create(&app, Some("k"), intake("t")).await.0, StatusCode::OK);
+            assert!(calls.0.try_recv().is_err());
+        })
+        .await;
+    }
+
+    async fn waiting(app: &Application) -> Value {
+        fleet().await;
+        keys(app).await;
+        let mut body = intake("t");
+        body["screenshot"] = json!("expected");
+        let (status, answer) = create(app, None, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(answer["data"]["screenshot_state"], "expected");
+        assert_eq!(state().await.as_deref(), Some("waiting_screenshot"));
+        answer["data"]["id"].clone()
+    }
+
+    #[tokio::test]
+    async fn annotation_delivery_expected_screenshot_waits_for_upload() {
+        let (app, mut calls) = gateway();
+        app.scope(async || {
+            let id = waiting(&app).await;
+            assert!(calls.0.try_recv().is_err());
+            let uri =
+                format!("/api/v1/annotations/{id}/screenshot?environment_id=env-inst&thread_id=t");
+            let res = app
+                .request(Method::PUT, &uri)
+                .with_ip(MAC)
+                .header("content-type", "image/png")
+                .body(fixtures::png(4, 3))
+                .await;
+            assert_eq!(res.status(), StatusCode::CREATED);
+            assert_eq!(calls.next().await.1["annotation_id"], id);
+            let (_, rows) = list(&app, MAC, "environment_id=env-inst&thread_id=t").await;
+            assert_eq!(rows["data"][0]["screenshot_state"], "stored");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn annotation_delivery_missing_screenshot_sends_text() {
+        let (app, mut calls) = gateway();
+        app.scope(async || {
+            let id = waiting(&app).await;
+            let uri = format!("/api/v1/annotations/{id}");
+            let res = app
+                .request(Method::PATCH, &uri)
+                .with_ip(MAC)
+                .json(json!({
+                    "environment_id":"env-inst","thread_id":"t","screenshot":"missing"
+                }))
+                .await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let answer: Value = serde_json::from_slice(res.bytes()).unwrap();
+            assert_eq!(answer["data"]["screenshot_state"], "missing");
+            assert_eq!(calls.next().await.1["annotation_id"], id);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn annotation_delivery_send_failure_never_fails_the_request() {
+        let (app, mut calls) = gateway();
+        app.scope(async || {
+            fleet().await;
+            keys(&app).await;
+            assert_eq!(
+                create(&app, None, intake("offline")).await.0,
+                StatusCode::CREATED
+            );
+            assert_eq!(calls.next().await.1["thread_id"], "offline");
+            assert_eq!(state().await.as_deref(), Some("ready"));
+        })
+        .await;
+    }
+}

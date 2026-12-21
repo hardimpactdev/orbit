@@ -145,8 +145,7 @@ const CAPTURE_RULE: &str =
 const TARGET_RULE: &str = "target must be an object";
 const ID_FIELD_RULE: &str = "must be a positive integer when sent";
 const ATTEMPT_RULE: &str = "attempt_id needs task_id";
-const BODY_RULE: &str =
-    "only environment_id, thread_id, capture, target, task_id and attempt_id may be sent";
+const BODY_RULE: &str = "only environment_id, thread_id, capture, target, task_id, attempt_id, notify_owner and screenshot may be sent";
 const OBJECT_RULE: &str = "the body must be a JSON object";
 
 /// A display binding's attempt exists only while the Tasks extension is enabled and holds its conversation row.
@@ -254,6 +253,8 @@ fn binding(body: &Map<String, Value>, errors: &mut Vec<(&'static str, &'static s
 /// A validated intake request, before its target is resolved. Only an Instance caller may leave out the owner and the
 /// capture's environment.
 struct CreateRequest {
+    notify_owner: bool,
+    screenshot_expected: bool,
     owner: Option<Owner>,
     capture_environment: Option<String>,
     capture_id: String,
@@ -264,6 +265,8 @@ struct CreateRequest {
 }
 
 const CREATE_FIELDS: &[&str] = &[
+    "notify_owner",
+    "screenshot",
     "environment_id",
     "thread_id",
     "capture",
@@ -288,6 +291,23 @@ fn create_request(
     }
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
     let absent = |value: Option<&Value>| value.is_none_or(Value::is_null);
+    let notify_owner = match body.get("notify_owner") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => {
+            errors.push(("notify_owner", "notify_owner must be a boolean"));
+            false
+        }
+    };
+    let screenshot_expected = match body.get("screenshot") {
+        None => false,
+        Some(Value::String(value)) if value == "none" => false,
+        Some(Value::String(value)) if value == "expected" => true,
+        _ => {
+            errors.push(("screenshot", "screenshot must be expected or none"));
+            false
+        }
+    };
     let default_owner =
         vouched && absent(body.get("environment_id")) && absent(body.get("thread_id"));
     let owner = if default_owner {
@@ -361,6 +381,8 @@ fn create_request(
                 && (capture_environment.is_some() || default_capture_environment) =>
         {
             Ok(CreateRequest {
+                notify_owner: vouched || notify_owner,
+                screenshot_expected,
                 owner,
                 capture_environment,
                 capture_id,
@@ -515,6 +537,7 @@ fn view(a: &Annotation, screenshot: Option<&Asset>) -> Value {
             "thread_id": thread,
             "claimed_at": a.claimed_at,
         })),
+        "screenshot_state": a.screenshot_state,
         "screenshot": screenshot.map(screenshot_view),
         "completed_at": a.completed_at,
         "created_at": a.created_at,
@@ -607,6 +630,8 @@ async fn create(
         payload.insert(context.to_owned(), Value::String(value));
         payload.insert("details".to_owned(), Value::Object(request.details.clone()));
         let new = NewAnnotation {
+            notify_owner: request.notify_owner,
+            screenshot_expected: request.screenshot_expected,
             capture: Capture {
                 environment_id: capture_environment,
                 capture_id: request.capture_id.clone(),
@@ -1131,6 +1156,7 @@ async fn release(
 }
 
 const UPDATE_FIELDS: &[&str] = &[
+    "screenshot",
     "environment_id",
     "thread_id",
     "expected_revision",
@@ -1156,15 +1182,20 @@ async fn update(
     {
         errors.push((
             "body",
-            "only environment_id, thread_id, expected_revision and comment may be sent",
+            "only environment_id, thread_id, expected_revision, screenshot and comment may be sent",
         ));
+    }
+    let missing = body.contains_key("screenshot");
+    if missing && body["screenshot"].as_str() != Some("missing") {
+        errors.push(("screenshot", "screenshot must be missing"));
     }
     let owner = owner_fields(&body, &mut errors);
     let expected = body
         .get("expected_revision")
         .and_then(Value::as_i64)
-        .filter(|revision| *revision > 0);
-    if expected.is_none() {
+        .filter(|r| *r > 0);
+    let editing = body.contains_key("comment") || !missing;
+    if expected.is_none() && (editing || body.contains_key("expected_revision")) {
         errors.push((
             "expected_revision",
             "expected_revision must be a positive integer",
@@ -1174,23 +1205,24 @@ async fn update(
         .get("comment")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|text| !text.is_empty() && text.len() <= COMMENT_MAX)
-        .map(str::to_owned);
-    if comment.is_none() {
+        .filter(|text| !text.is_empty() && text.len() <= COMMENT_MAX);
+    if editing && comment.is_none() {
         errors.push(("comment", UPDATE_COMMENT_RULE));
     }
-    let (owner, expected, comment) = match (owner, expected, comment) {
-        (Some(owner), Some(expected), Some(comment)) if errors.is_empty() => {
-            (owner, expected, comment)
-        }
-        _ => return Err(ApiError::validation_errors(errors)),
+    let Some(owner) = owner.filter(|_| errors.is_empty()) else {
+        return Err(ApiError::validation_errors(errors));
     };
     let id = annotation_id(&raw)?;
     let edited = super::transaction(async || {
         require_environment(&caller, instance, &owner.environment_id).await?;
         let attempts = TaskAttempts::current().await?;
-        owned(&state, &caller, instance, &raw, id, &owner, &attempts).await?;
-        match adb::edit_comment(id, &owner, expected, &comment, &attempts, Utc::now()).await? {
+        let current = owned(&state, &caller, instance, &raw, id, &owner, &attempts).await?;
+        let expected = expected.unwrap_or(current.revision);
+        let patch = adb::Patch {
+            comment,
+            screenshot_missing: missing,
+        };
+        match adb::edit(id, &owner, expected, patch, &attempts, Utc::now()).await? {
             Edit::Edited(a) => shown(&a).await,
             Edit::NotFound => Err(not_found(&raw)),
             Edit::Stale(a) => {

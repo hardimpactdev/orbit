@@ -16,6 +16,8 @@ curl -s -X POST "$GATEWAY/api/v1/annotations/12/reassign" \
 
 ## Behavior
 
+The Hub replaces any pending [delivery](/concepts/annotations#delivery-to-the-owning-thread) with one for the new owner at the new revision.
+
 - **Provenance**: The capture source, creator, Project, Instance and number stay as they are. Only the owner and the display binding change.
 - **Claims end**: A claim on the annotation ends in the same statement. `in_progress` goes back to `todo`.
 - **Revision fence**: When the annotation changed since `expected_revision`, nothing moves and the answer is `409 annotation.revision_conflict` with `details.current_revision`.

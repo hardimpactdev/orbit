@@ -95,10 +95,12 @@ cases:
           body:
             environment_id: "${env_id}"
             thread_id: thread-proof
+            notify_owner: true
+            screenshot: expected
             capture: {environment_id: "${env_id}", capture_id: cap-shot-1, comment: Proof}
             target: {surface: chrome, origin: "https://proof-screenshot.example.com"}
           save: {data.id: annotation_id}
-          expect: {status: 201, request: none, json: [{path: data.screenshot, equals: null}]}
+          expect: {status: 201, request: none, json: [{path: data.screenshot, equals: null}, {path: data.screenshot_state, equals: expected}]}
       - api:
           method: PUT
           path: "annotations/${annotation_id}/screenshot"
@@ -161,6 +163,7 @@ cases:
             request: none
             json:
               - {path: data, len: 1}
+              - {path: data.0.screenshot_state, equals: stored}
               - {path: data.0.screenshot.sha256, equals: 10d0e59e9b8917b35bb2f836f2e3de79ebaebc44c1a0b6eec625a383c2ad2c89}
               - {path: data.0.screenshot.bytes, equals: 69}
               - {path: data.0.screenshot, lacks_keys: [storage_key]}

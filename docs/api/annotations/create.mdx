@@ -41,8 +41,8 @@ curl -s -X POST "$GATEWAY/api/v1/annotations" \
 - **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist. No list count, claim error, replay or conflict names it.
 - **Instance callers** (planned): Annotator and Factory inside an Instance call this route through the host's Orbit-services door, and the Hub narrows them to that one Instance. `X-Orbit-Instance` without valid node proof is refused. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
 - **Default owner** (planned): An Instance caller may leave out `environment_id` and `thread_id`, and `capture.environment_id`. The owner is then the Instance's root task thread, the first implementer conversation of its active task. With no active task the answer is `409 annotations.owner_required`.
-- **Delivery** (planned): An intake from an Instance caller, or one with `notify_owner: true`, is delivered to the owner thread as one user message. See [Delivery to the owning thread](/concepts/annotations#delivery-to-the-owning-thread).
-- **Screenshot timing** (planned): `screenshot` is `"expected"` when an upload follows, or `"none"` (the default). An expected screenshot holds the delivery until the upload succeeds.
+- The Hub queues **delivery** to the owner thread for an Instance caller or an intake with `notify_owner: true`. See [Delivery to the owning thread](/concepts/annotations#delivery-to-the-owning-thread).
+- The answer reports **screenshot_state** as `none`, `expected`, `stored` or `missing`. An expected screenshot holds delivery until the upload succeeds or the owner [reports it missing](/api/annotations/update).
 - **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the capture.
 
 This operation is HTTP only. No MCP tool offers it.
@@ -58,8 +58,8 @@ This operation is HTTP only. No MCP tool offers it.
 | `capture.details` | Optional. A JSON object of every other captured field, such as the page URL, element and geometry, at most 65536 bytes. |
 | `target` | Required. The lookup [`annotation:resolve-target`](/api/annotations/resolve-target) takes: `surface`, its one lookup field and an optional `expected_target`. |
 | `task_id`, `attempt_id` | Optional positive integers. The display binding. |
-| `notify_owner` | Optional boolean, planned. `true` delivers the annotation to the owner thread. An Instance caller's intake is always delivered. |
-| `screenshot` | Optional, planned. `"expected"` or `"none"` (default): whether a screenshot upload follows. |
+| `notify_owner` | Optional boolean, default `false`. Set to `true` to queue delivery. An Instance caller always queues delivery. |
+| `screenshot` | Send `"expected"` when an upload follows. Defaults to `"none"`. |
 
 ## Flow
 

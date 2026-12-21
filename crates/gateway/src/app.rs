@@ -1779,6 +1779,8 @@ mod tests {
                 "DROP TABLE annotation_changes",
                 "DROP TABLE annotation_change_cursor",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_140000_annotation_changes'",
+                "DROP TABLE annotation_deliveries",
+                "DELETE FROM migrations WHERE migration = '2026_12_21_170000_annotation_deliveries'",
                 // A Gateway from before annotation screenshots.
                 "DROP TABLE annotation_assets",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_130000_annotation_assets'",
