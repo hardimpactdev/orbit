@@ -3270,6 +3270,69 @@ fn favicons_reach_clients_only_for_the_committed_unlocked_document() {
     );
 }
 
+/// The engine reports an icon of `document`, whatever the page's lock.
+fn report_favicon(r: &mut Registry<StubBackend>, page: PageId, document: DocumentId, len: usize) {
+    r.backend_mut_for_tests()
+        .report_favicon(page, document, len);
+}
+
+#[test]
+fn favicons_are_suppressed_from_a_provisional_lock_on() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.backend_mut_for_tests().hold_locks = true;
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    drain(&mut r);
+    assert!(r.credential_locked(page), "provisional while sealing");
+    report_favicon(&mut r, page, doc, 4);
+    assert!(favicons(&drain(&mut r), A).is_empty(), "provisional");
+
+    r.backend_mut_for_tests().hold_locks = false;
+    let out = settle(&mut r);
+    assert_eq!(
+        fill_results(&out, A),
+        vec![FillCredentialOutcome::Filled { locked: true }]
+    );
+    report_favicon(&mut r, page, doc, 4);
+    assert!(favicons(&drain(&mut r), A).is_empty(), "locked");
+
+    // The next document ends the lock: the locked one's late icon and a superseded document's
+    // stay dropped; the new document's own icon reaches its clients.
+    r.handle(A, navigate(page, 1, "https://next.test/"));
+    drain(&mut r);
+    let next = document(&r, page);
+    assert!(!r.credential_locked(page));
+    report_favicon(&mut r, page, doc, 4);
+    report_favicon(&mut r, page, DocumentId(next.0 + 1000), 4);
+    assert!(favicons(&drain(&mut r), A).is_empty());
+    report_favicon(&mut r, page, next, 5);
+    assert_eq!(
+        favicons(&drain(&mut r), A),
+        vec![("https://next.test/".to_owned(), 5)]
+    );
+}
+
+#[test]
+fn an_early_unlock_lets_the_same_documents_icons_through_again() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    r.backend_mut_for_tests().fill_answer = Some(FillReport::FieldNotFound);
+    r.handle(
+        A,
+        fill_request(page, 1, doc, CredentialField::Password, true),
+    );
+    report_favicon(&mut r, page, doc, 4);
+    let out = drain(&mut r);
+    assert!(favicons(&out, A).is_empty(), "provisional");
+    settle(&mut r);
+    assert!(!r.credential_locked(page), "released before exposure");
+    report_favicon(&mut r, page, doc, 6);
+    assert_eq!(favicons(&drain(&mut r), A), vec![(LOGIN.to_owned(), 6)]);
+}
+
 fn unmounted(bridge: Option<&str>) -> PagePolicy {
     PagePolicy {
         network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
