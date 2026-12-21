@@ -1,0 +1,43 @@
+sequenceDiagram
+  %% command: annotation:deliver
+  %% kind: annotation.deliver
+  %% scope: one annotation delivered to its owning thread, after an intake from an Instance caller, an intake with `notify_owner: true`, or a reassignment
+  %% not built yet: the pending delivery record, the `annotation.deliver` call, the Factory post, and the `screenshot` and `notify_owner` intake fields
+  autonumber
+  %% lane G icon=gateway pill=hub tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane T icon=server pill=node tone=teal
+  %% lane F icon=workflow pill=factory tone=green
+  participant G as Hub<br/>orbit-gateway
+  participant D as Database<br/>annotations · deliveries
+  participant T as Technician<br/>orbit-agent on the serving node
+  participant F as Factory<br/>Conn Server · owning thread
+  Note over G,D: An intake or reassignment commits<br/>with one pending delivery in the same transaction
+  %%> What it does:
+  %%> - an intake from an Instance caller, an intake with `notify_owner: true`, and a reassignment (for the new owner) each record one pending delivery for `(annotation id, revision)`
+  %%> - a refused, replayed or rolled-back change records none
+  alt screenshot: "expected"
+    Note over G: Wait for the upload<br/>nothing is sent yet
+    %%> What it does:
+    %%> - a successful `PUT /annotations/{annotation}/screenshot` makes the delivery ready
+    %%> - an upload that fails for good is reported with `PATCH` and `screenshot: "missing"`; the delivery becomes ready with a note that the image is missing
+  else screenshot: "none"
+    Note over G: Ready at once
+  end
+  G->>T: annotation.deliver after commit<br/>NATS call to the node that serves the owning environment
+  %%> Request:
+  %%> - the annotation as the owner sees it, its revision, and the owner `(environment_id, thread_id)`
+  alt node offline or Instance asleep
+    G-xT: No answer<br/>the delivery stays pending
+    %%> What it does:
+    %%> - Hub resends every pending delivery for that node when the node reconnects, and for that Instance when it wakes; it never resends on a timer
+  else delivered
+    T->>F: Hand the annotation to the Factory<br/>Instance Factory or host Factory
+    F->>F: Post one user message into the thread<br/>idempotent on annotation id and revision
+    %%> What it does:
+    %%> - the same annotation id and revision posted again changes nothing, so a resend never duplicates the message
+    %%> - a missing screenshot is named in the message
+    F-->>T: Posted
+    T-->>G: Delivered
+    G->>D: Mark the delivery done
+  end

@@ -1,0 +1,104 @@
+---
+title: "Annotations"
+description: "How the Hub keeps every annotation, how callers inside an Instance reach it through their host, and how a new annotation reaches the thread that owns it."
+---
+
+An **annotation** is a numbered note about something on screen: a comment, the captured page or app details, and at most one screenshot. Annotator, a browser, a native app capture or a Conn panel sends it to the Hub for one owner thread, and the agent working in that thread claims it, fixes what it describes and completes it. The [annotation API](/api/annotations/create) lists every route.
+
+This page explains where annotations live, how a caller inside an Instance reaches the Hub, and how the owning thread learns about a new annotation without polling.
+
+<Note>
+The Instance door, the default owner and delivery to the owning thread are being built. Each section below says which parts are planned.
+</Note>
+
+## One store on the Hub
+
+The Hub keeps every annotation in one store, numbered per Project. Each annotation records:
+
+- its owner thread, `(environment_id, thread_id)`, because a thread ID is unique only within its environment;
+- `instance_id`, the Instance its destination resolved to;
+- `capture_environment_id`, the Factory environment where the capture was made.
+
+Every device and thread reads the same list, so a capture made on one machine can be claimed by an agent on another. Conn's own local annotations, which never leave the machine, are separate and unchanged.
+
+## Callers inside an Instance
+
+<Note>
+The Orbit-services door is planned. No annotation route is forwarded through it yet. Mac VMs come first, see [Rollout](#rollout).
+</Note>
+
+A caller on a node reaches the Hub over WireGuard, and the Hub knows it by its WireGuard address. A process inside an Instance has no WireGuard address of its own, so it cannot call the Hub that way. A Mac VM guest (an Instance cloned from a VM template) has no other route to the Hub at all.
+
+Inside an Instance, Annotator and the Instance's Factory (Conn Server) will call the Hub through their host's **Orbit-services door**, the same listener on the bridge address and port `8319` that serves the [container model forwarder](/concepts/ai-router#container-model-forwarder):
+
+1. The caller will send the request to `http://<bridge>:8319` with the Hub path unchanged, and with the Instance credential as `Authorization: Bearer`.
+2. The host will check the credential and forward only the annotation routes below. It will send the request to the Hub as the host node, with its node proof and `X-Orbit-Instance: <id>`.
+3. The Hub will check the node proof and narrow the caller to that one Instance: its own environment and the Projects it reaches. `X-Orbit-Instance` only ever narrows a caller. The Hub will refuse it on a request without valid node proof.
+
+The VM or container will never hold or use the host's identity. The host will prove who forwarded the request, and the Hub alone will decide what the Instance may do.
+
+### Routes the door forwards
+
+Once built, the door will forward these Hub routes and no others. This is planned.
+
+| Method | Path |
+| --- | --- |
+| `POST`, `GET` | `/api/v1/annotations` |
+| `PATCH`, `DELETE` | `/api/v1/annotations/{id}` |
+| `POST` | `/api/v1/annotations/{id}/claim`, `/complete`, `/release`, `/reassign` |
+| `PUT`, `GET` | `/api/v1/annotations/{id}/screenshot`, at most 8 MiB, streamed |
+
+[`annotation:resolve-target`](/api/annotations/resolve-target), annotator task batches and realtime will not be forwarded.
+
+### Rollout
+
+Mac VMs will use the door first, because they have no other way to reach the Hub. Each guest's `~/.config/orbit/model.env` gains `ORBIT_SERVICES_URL=http://192.168.64.1:8319` and `ORBIT_INSTANCE_FILE`, and the guest gets `~/.config/orbit/instance` in the same format as a container's `/etc/orbit/instance`. This is planned.
+
+Linux containers call the Hub directly over their node's identity today. A later switch will move them to the same door. This is planned and follows the merge of the forwarder into the Orbit Proxy.
+
+## Default owner
+
+An Instance caller will be able to leave out the owner thread. The Hub will then file the annotation for the Instance's **root task thread**: the first implementer conversation of the Instance's active task. When the Instance has no active task, the Hub will refuse the request with `409 annotations.owner_required`. This is planned.
+
+An Instance caller will also be able to leave out `capture.environment_id`. The capture then comes from the Instance's own environment. This is planned.
+
+## Delivery to the owning thread
+
+After a change the Hub sends the fleet-wide `annotation.invalidated` event, which carries no payload, so on its own it only tells clients to read their lists again. Delivery will send the annotation itself to the thread that owns it. This is planned.
+
+The Hub will record a pending delivery in the same transaction as the change. After the commit, it will send the NATS call `annotation.deliver` to the node that serves the owning environment. That node's Technician (`orbit-agent`) will hand the annotation to the Factory, which will post it into the thread as one user message.
+
+- **Idempotent**: The Factory posts each annotation id and revision at most once, so a resend never duplicates the message.
+- **Resends**: A delivery that does not arrive stays pending. The Hub resends it when the node reconnects or the Instance wakes, never on a timer.
+- **Any Factory**: The owner can be an Instance's Factory or an ordinary host Factory, such as the one on the `nick` Mac, with or without Orbit Instance facts.
+
+### What is delivered
+
+Once delivery is built, the Hub will deliver:
+
+- an intake from an Instance caller;
+- an intake with `notify_owner: true`;
+- a reassignment, to the new owner.
+
+Other intakes, claims, completions, releases, comment edits and removals will not be delivered. They still send `annotation.invalidated`.
+
+### Screenshot timing
+
+The intake will say whether a screenshot follows (planned), so the thread does not get the text before the image it belongs to:
+
+| `screenshot` | Delivery |
+| --- | --- |
+| `"none"` (default) | Right away, after the intake commits. |
+| `"expected"` | After a successful [screenshot upload](/api/annotations/screenshot-upload). |
+| `"missing"` | Sent with [`PATCH`](/api/annotations/update) when an expected upload has failed for good. The Hub then delivers the text with a note that the image is missing. |
+
+### Captures on a host Mac
+
+On a host Mac such as the `nick` node, outside any Instance, Annotator will send a capture that names its owner thread with `notify_owner: true`, and the capture will join no annotator batch. This is planned. A capture without an owner keeps the batch path to the Project's annotator task.
+
+<div className="flow-at" data-chart="annotations/deliver"></div>
+
+## Next steps
+
+- Send a capture with [`annotation:create`](/api/annotations/create) and read a thread's list with [`annotation:list`](/api/annotations/list).
+- See how the `:8319` door serves model requests in [AI Router](/concepts/ai-router#container-model-forwarder).
