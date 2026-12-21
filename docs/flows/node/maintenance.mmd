@@ -26,7 +26,7 @@ sequenceDiagram
   else New pass
     G-->>C: 202 node.maintenance Operation
     Note over G: Claim the node lock and open a receipt
-    %%> - Scheduled passes use the same job. A stopped Gateway closes unfinished receipts as failed with operation.interrupted on startup.
+    %%> - Nightly scheduled passes use the same job for online managed nodes except the Gateway's serving host (which still accepts on-demand runs). A stopped Gateway closes unfinished receipts as failed with operation.interrupted on startup.
     alt Preparation failed
       Note over G: Record the prepare error
     else Managed node online

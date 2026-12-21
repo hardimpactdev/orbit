@@ -6,7 +6,8 @@
 //! match gets no request. Nodes run concurrently, except that a change of the agent Tool goes to
 //! one node first: the rest follow only when that node runs the new agent and passed its checks. A node whose work
 //! converges `nats` reloads the broker every order travels through, so it goes alone, after every other node, one
-//! broker host at a time; a broker that is in sync gets no order and no reload.
+//! broker host at a time; a broker that is in sync gets no order and no reload. The Gateway's serving host
+//! always converges alone last, only after every other node in the batch has succeeded.
 //! Each request has the role action timeout as its deadline, so the gather ends within it.
 //!
 //! The plans come from the node states in the node state bucket, so the job records them as its `plan` step before it
@@ -240,7 +241,17 @@ pub async fn run_with_pin(
         let orders = orders[i].clone();
         async move { (i, apply(state, target, p, full, orders).await) }
     };
-    for (i, out) in apply_ready(&targets, ready, apply_node).await {
+    let serving = state.serving_node.as_deref();
+    let prior_failure = results.iter().enumerate().find_map(|(i, res)| {
+        if serving == Some(targets[i].node.as_str()) {
+            return None;
+        }
+        res.as_ref()?
+            .as_ref()
+            .err()
+            .map(|e| (i, held_by(&targets, i, e)))
+    });
+    for (i, out) in apply_ready(&targets, serving, prior_failure, ready, apply_node).await {
         results[i] = Some(out);
     }
     let mut out = finish(&targets, results, started).await?;
@@ -252,9 +263,16 @@ pub async fn run_with_pin(
 
 async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
     targets: &[Target],
+    serving_node: Option<&str>,
+    prior_failure: Option<(usize, Value)>,
     ready: Vec<(usize, Prepared)>,
     apply_node: impl Fn((usize, Prepared)) -> F,
 ) -> impl Iterator<Item = (usize, JobResult)> {
+    // The serving host runs the Gateway itself: it converges alone last, only after every other
+    // node in the batch has succeeded.
+    let (serving, ready): (Vec<_>, Vec<_>) = ready
+        .into_iter()
+        .partition(|(i, _)| serving_node == Some(targets[*i].node.as_str()));
     // A broker host reloads `nats-server`, which every other node's orders travel through: it converges alone,
     // after every other node, one broker host at a time.
     let (brokers, ready): (Vec<_>, Vec<_>) =
@@ -301,6 +319,21 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
             out.push(apply_node((j, p)).await);
         }
     }
+    if !serving.is_empty() {
+        let blocker = prior_failure.or(held_by).or_else(|| {
+            out.iter().find_map(|(i, res)| match res {
+                Err(cause) if cause.code() != HELD => Some((*i, self::held_by(targets, *i, cause))),
+                _ => None,
+            })
+        });
+        for (j, p) in serving {
+            if let Some((i, cause)) = &blocker {
+                out.push((j, Err(held_serving(targets, *i, cause))));
+            } else {
+                out.push(apply_node((j, p)).await);
+            }
+        }
+    }
     out.into_iter()
 }
 
@@ -318,6 +351,16 @@ fn held_by(targets: &[Target], i: usize, cause: &JobError) -> Value {
 fn held(targets: &[Target], i: usize, held_by: &Value) -> JobError {
     JobError::from(format!(
         "not converged: the agent change failed on node {} first",
+        targets[i].node
+    ))
+    .with_code(HELD)
+    .with_details(json!({"held_by": held_by}))
+}
+
+/// The error of the serving host held behind another node's failure.
+fn held_serving(targets: &[Target], i: usize, held_by: &Value) -> JobError {
+    JobError::from(format!(
+        "not converged: node {} failed before the serving host",
         targets[i].node
     ))
     .with_code(HELD)
@@ -350,7 +393,11 @@ async fn finish(
             .map(|node| orbit_gateway_core::extensions::node_converged(node)),
     )
     .await;
-    if let Some(first) = failures.first() {
+    if let Some(first) = failures
+        .iter()
+        .find(|err| err.code() != HELD)
+        .or_else(|| failures.first())
+    {
         let detail = failures
             .iter()
             .map(JobError::message)
@@ -1130,7 +1177,7 @@ mod tests {
     };
     use orbit_gateway_core::converge::PlannedTool;
     use orbit_proto::state::NodeState;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::{collections::HashMap, time::Instant};
 
     // Full plans include the agent Tool even when the heartbeat matches the pin.
@@ -1158,7 +1205,7 @@ mod tests {
             .enumerate()
             .collect();
         let started = &std::cell::Cell::new(0);
-        let rollout = apply_ready(&targets, ready, |(i, _)| async move {
+        let rollout = apply_ready(&targets, None, None, ready, |(i, _)| async move {
             started.set(started.get() + 1);
             tokio::task::yield_now().await;
             let result = if i == failing {
@@ -1225,6 +1272,15 @@ mod tests {
         ready: Vec<Prepared>,
         failing: Option<usize>,
     ) -> (HashMap<usize, JobResult>, Vec<String>) {
+        sequence_with_serving(ready, None, None, failing).await
+    }
+
+    async fn sequence_with_serving(
+        ready: Vec<Prepared>,
+        serving: Option<&str>,
+        prior_failure: Option<(usize, Value)>,
+        failing: Option<usize>,
+    ) -> (HashMap<usize, JobResult>, Vec<String>) {
         let targets: Vec<_> = (0..ready.len())
             .map(|i| Target {
                 node: format!("n{i}"),
@@ -1235,6 +1291,8 @@ mod tests {
         let events = &std::cell::RefCell::new(Vec::new());
         let results = apply_ready(
             &targets,
+            serving,
+            prior_failure,
             ready.into_iter().enumerate().collect(),
             |(i, _)| async move {
                 events.borrow_mut().push(format!("start n{i}"));
@@ -1288,6 +1346,110 @@ mod tests {
 
         let (results, _) = sequence(vec![prepared(&["nats"], true)], Some(0)).await;
         assert_eq!(results[&0].as_ref().unwrap_err().message(), "failed");
+    }
+
+    /// The serving host runs alone last, after canary, peer agent changes, ordinary nodes, and
+    /// broker reloads have all succeeded, even when it appears first in the target list.
+    #[tokio::test]
+    async fn serving_host_converges_alone_last_after_every_other_node() {
+        let (results, events) = sequence_with_serving(
+            vec![
+                prepared(&["gateway"], true),
+                prepared(&["app-dev"], true),
+                prepared(&["app-prod"], true),
+                prepared(&["database"], false),
+                prepared(&["nats"], false),
+            ],
+            Some("n0"),
+            None,
+            None,
+        )
+        .await;
+        assert!(results.values().all(Result::is_ok));
+        let serving_start = events.iter().position(|e| e == "start n0").unwrap();
+        assert_eq!(serving_start, events.len() - 2, "{events:?}");
+        assert_eq!(events.last().unwrap(), "end n0");
+    }
+
+    /// Any non-serving failure (peer agent change, non-agent role work, or preparation failure)
+    /// holds the serving host without starting it, naming the failing node in `held_by`.
+    #[tokio::test]
+    async fn serving_host_is_held_when_any_other_node_fails() {
+        // Non-canary peer fails an agent change after the canary succeeded.
+        let (results, events) = sequence_with_serving(
+            vec![
+                prepared(&["app-dev"], true),
+                prepared(&["app-prod"], true),
+                prepared(&[], true),
+            ],
+            Some("n2"),
+            None,
+            Some(1),
+        )
+        .await;
+        assert!(results[&0].is_ok());
+        assert!(results[&1].is_err());
+        let held = failed_outcome(results[&2].as_ref().unwrap_err());
+        assert_eq!(held["status"], "held");
+        assert_eq!(held["error_code"], HELD);
+        assert_eq!(held["held_by"]["node"], "n1");
+        assert!(!events.contains(&"start n2".to_owned()), "{events:?}");
+
+        // Canary fails: both peer and serving host point at the canary, never at a held peer.
+        let (results, events) = sequence_with_serving(
+            vec![
+                prepared(&["app-dev"], true),
+                prepared(&["app-prod"], true),
+                prepared(&["gateway"], true),
+            ],
+            Some("n2"),
+            None,
+            Some(0),
+        )
+        .await;
+        let held = failed_outcome(results[&2].as_ref().unwrap_err());
+        assert_eq!(held["error_code"], HELD);
+        assert_eq!(held["held_by"]["node"], "n0");
+        assert!(!events.contains(&"start n2".to_owned()), "{events:?}");
+
+        // Non-agent node fails role work: serving host is still held.
+        let (results, events) = sequence_with_serving(
+            vec![
+                prepared(&["database"], false),
+                prepared(&["gateway"], false),
+            ],
+            Some("n1"),
+            None,
+            Some(0),
+        )
+        .await;
+        let held = failed_outcome(results[&1].as_ref().unwrap_err());
+        assert_eq!(held["error_code"], HELD);
+        assert_eq!(held["held_by"]["node"], "n0");
+        assert!(!events.contains(&"start n1".to_owned()), "{events:?}");
+
+        // Prior preparation failure on another node holds the serving host too.
+        let (results, events) = sequence_with_serving(
+            vec![prepared(&[], false), prepared(&["gateway"], true)],
+            Some("n1"),
+            Some((
+                0,
+                json!({"node": "n0", "error_code": "node.role_conflict", "busy_reason": null}),
+            )),
+            None,
+        )
+        .await;
+        let held = failed_outcome(results[&1].as_ref().unwrap_err());
+        assert_eq!(held["error_code"], HELD);
+        assert_eq!(held["held_by"]["node"], "n0");
+        assert_eq!(held["held_by"]["error_code"], "node.role_conflict");
+        assert!(!events.contains(&"start n1".to_owned()), "{events:?}");
+
+        // Alone in the batch, the serving host runs normally.
+        let (results, events) =
+            sequence_with_serving(vec![prepared(&["gateway"], true)], Some("n0"), None, None).await;
+        assert!(results[&0].is_ok());
+        assert_eq!(events, ["start n0", "end n0"]);
     }
 
     /// A second pass after the broker converged: it reports `nats` in sync, so the plan holds no role, the node is not
