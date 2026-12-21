@@ -18,6 +18,7 @@ import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 GRAPHS = surfaces.load_graphs(ROOT)
 WORKSPACE = check.ci_plan.metadata(ROOT)
 SHARED_OPERATIONS = "contracts/gateway-operations"
+HUB_OPERATIONS = "contracts/hub-operations"
 EXPORTER = "contracts/gateway-openapi"
 TYPESCRIPT = "contracts/typescript"
 
@@ -562,9 +563,8 @@ class ApiDrift(unittest.TestCase):
     """api-drift reads operations.txt's three kinds: generated, `contract` (defined in
     contracts/gateway-operations) and `unsupported`."""
 
-    def drift(self, listed, served, defined=("operation-show",), pin=True, inventory=None, test_pin=True):
+    def drift(self, listed, served, defined=("operation-show",), inventory=None):
         import contextlib
-        import hashlib
         import io
         import tempfile
         from unittest.mock import patch
@@ -575,10 +575,6 @@ class ApiDrift(unittest.TestCase):
             (root / "docs").mkdir()
             doc = json.dumps({"paths": {f"/{o}": {"get": {"operationId": o}} for o in served}}).encode()
             (root / "docs/openapi.json").write_bytes(doc)
-            digest = hashlib.sha256(doc).hexdigest() if pin else "0" * 64
-            (api / "openapi.source").write_text(f'document = "../../../../../docs/openapi.json"\nsha256 = "{digest}"\n')
-            (api / "tests").mkdir()
-            (api / "tests/openapi.sha256").write_text((hashlib.sha256(doc).hexdigest() if test_pin else "1" * 64) + "\n")
             (api / "operations.txt").write_text(listed)
             src = root / "contracts/gateway-operations/src"
             src.mkdir(parents=True)
@@ -627,19 +623,16 @@ class ApiDrift(unittest.TestCase):
                 code, out = self.drift(listed, served, defined)
                 self.assertEqual(code, 1, out)
                 self.assertIn(problem, out)
-        code, out = self.drift("a\n", ["a"], pin=False)
-        self.assertEqual(code, 1)
-        self.assertIn("pin is not the sha256", out)
-        self.assertIn("dev/regenerate-gateway-api-pins.sh", out)
 
-    def test_a_stale_generated_test_pin_fails(self):
-        # openapi.source is current, but the generated tests/openapi.sha256 still names an older document.
-        code, out = self.drift("a\n", ["a"], test_pin=False)
-        self.assertEqual(code, 1, out)
-        self.assertIn("tests/openapi.sha256 is not the sha256 of the document", out)
-        self.assertIn("dev/regenerate-gateway-api-pins.sh", out)
-        self.assertNotIn("conn-gateway-api's pin is not", out)
-        self.assertIn(f"tests/openapi.sha256 {'1' * 64}", out)
+    def test_no_whole_document_pin_is_read(self):
+        # Nothing pins docs/openapi.json's sha256: with no openapi.source or tests/openapi.sha256,
+        # operations Conn does not list come and go without a failure.
+        for served in (["a"], ["a", "unrelated"], ["a", "other", "unrelated"]):
+            with self.subTest(served=served):
+                code, out = self.drift("a\n", served)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("FAIL", out)
+                self.assertNotIn("pin", out)
 
     def test_the_real_list_keeps_the_historical_46(self):
         import io
@@ -649,13 +642,11 @@ class ApiDrift(unittest.TestCase):
             check.cmd_api_drift()
         self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
         self.assertIn("listed: 46", out.getvalue())
-        # Defined in contracts/gateway-operations; instance-resolve is called by Conn's web toolbar
-        # directly, not through conn-gateway-api, project-destination-resolve has no Conn caller
-        # yet (3H-2), and remote-control-token (PR #824) serves the Hub and guest's Remote Control
-        # verification, not Conn, so operations.txt lists none of them.
-        self.assertEqual(check.shared_operation_ids(),
-                         {"conn-environment-session", "operation-show", "instance-wake", "conn-me",
-                          "instance-resolve", "project-destination-resolve", "remote-control-token"})
+        # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/gateway-operations.
+        # That file also holds ids no Conn crate lists (instance-resolve, project-destination-resolve,
+        # remote-control-token, ...), so the check is a subset and a new Hub-only id changes nothing here.
+        self.assertLessEqual({"conn-environment-session", "operation-show", "instance-wake", "conn-me"},
+                             check.shared_operation_ids())
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
@@ -718,17 +709,41 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 if folder.startswith("contracts/"):
                     shared.add(folder)
         self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr"})
-        # Orbit reaches contracts/ only for the operations its Gateway answers from and the shared
-        # pure PR helpers. The crates sit below the root, so the root workspace resolves them as
-        # members: plan.py plans and releases them like Orbit crates. The exporter (gateway-openapi)
-        # is in no product's graph.
+        # Orbit reaches contracts/ only for the operations its Gateway answers from (the shared ones
+        # and the Hub's own) and the shared pure PR helpers. The crates sit below the root, so the root
+        # workspace resolves them as members: plan.py plans and releases them like Orbit crates. The
+        # exporter (gateway-openapi) is in no product's graph.
         orbit = check.ci_plan.metadata(ROOT)
         self.assertTrue(all(not path.startswith("conn") for path in orbit.paths.values()))
         self.assertEqual({p for p in orbit.paths.values() if p.startswith("contracts")},
-                         {SHARED_OPERATIONS, "contracts/github-pr"})
+                         {SHARED_OPERATIONS, HUB_OPERATIONS, "contracts/github-pr"})
         self.assertEqual(orbit.paths["orbit-gateway-operations"], SHARED_OPERATIONS)
         self.assertTrue({"orbit-gateway", "orbit-gateway-core", "orbit-extension"}
                         <= check.ci_plan.closure({"orbit-gateway-operations"}, orbit.normal))
+
+    def test_the_hub_operations_crate_selects_the_hub_and_no_conn_client(self):
+        """contracts/hub-operations is in no Conn workspace: its sources run the contracts workspace,
+        the Gateway API contract, the TypeScript check and the static inventory (it writes the
+        document's derived slots), and Orbit's users through orbit-proto, never GPUI, conn-core,
+        the Conn Server or iOS."""
+        for key in surfaces.CONN_WORKSPACES:
+            self.assertNotIn(HUB_OPERATIONS, GRAPHS.packages[key.key], key.key)
+        sources = sorted(str(p.relative_to(ROOT)) for p in (ROOT / HUB_OPERATIONS / "src").rglob("*.rs"))
+        self.assertIn(f"{HUB_OPERATIONS}/src/task.rs", sources)
+        for path in sources:
+            with self.subTest(path):
+                result = select(path)
+                self.assertTrue(result.contracts and result.gateway_api and result.typescript
+                                and result.gateway_inventory)
+                self.assertEqual(heavy(result), {"conn-checks"})
+                self.assertFalse(result.gpui or result.core or result.server or result.ios or result.full)
+        orbit, conn = check.selection(sources)
+        self.assertTrue({"orbit-hub-operations", "orbit-proto", "orbit-ext-tasks", "orbit-gateway", "orbit-agent"}
+                        <= set(orbit.packages))
+        self.assertNotIn("orbit-gateway-operations", orbit.packages)
+        selected = json.loads(check.ci_plan.outputs(orbit, conn)["selected"])
+        for job in ("conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci"):
+            self.assertNotIn(job, selected)
 
     def test_the_shared_operations_crate_selects_hub_and_clients(self):
         """contracts/gateway-operations is a path package of Orbit's Gateway and Agent (via
@@ -966,38 +981,28 @@ class SelectorOnRealGraphs(unittest.TestCase):
         for ws in surfaces.PRIMARY:
             self.assertIn(api, GRAPHS.packages[ws], ws)
         self.assertTrue({"conn/crates/conn-orbit", "conn/apps/server/crates/conn-server"} <= GRAPHS.normal[api])
-        # The generator's actual inputs: the files gen.rs opens, and the document openapi.source names.
+        # The generator's actual inputs: the files gen.rs opens, and the document its DOCUMENT names.
         generator = (ROOT / api / "src/bin/gen.rs").read_text()
         inputs = set(re.findall(r'read_text\(&root\.join\("([^"]+)"\)\)', generator))
-        self.assertEqual(inputs, {"openapi.source", "operations.txt"})
-        # What it writes is the library its users build plus the test-only OpenAPI digest pin.
+        self.assertEqual(inputs, {"operations.txt"})
+        # What it writes is the library its users build, and nothing else: no whole-document pin.
         outputs = set(re.findall(r'root\.join\("([^"]+)"\)', generator)) - inputs
-        self.assertEqual(outputs, {"src/ops.rs", "src/types.rs", "tests/openapi.sha256"})
-        named = re.search(r'^document = "([^"]+)"', (ROOT / api / "openapi.source").read_text(), re.M)[1]
+        self.assertEqual(outputs, {"src/ops.rs", "src/types.rs"})
+        named = re.search(r'^const DOCUMENT: &str = "([^"]+)";', generator, re.M)[1]
         self.assertEqual(os.path.normpath(f"{api}/{named}"), surfaces.GATEWAY_API_DOCUMENT)
         # Every file on disk in the crate (new, untracked sources included), the generator and its inputs.
         files = {str(path.relative_to(ROOT)) for path in (ROOT / api).rglob("*")
                  if path.is_file() and "target" not in path.relative_to(ROOT / api).parts}
         self.assertTrue({f"{api}/src/bin/gen.rs", f"{api}/src/held_session.rs", f"{api}/tests/held_session.rs",
-                         f"{api}/tests/openapi.sha256", *(f"{api}/{name}" for name in inputs)} <= files)
-        pin_files = set(surfaces.GATEWAY_API_PIN_FILES)
-        for path in sorted(files - pin_files):
+                         *(f"{api}/{name}" for name in inputs)} <= files)
+        self.assertFalse({f"{api}/openapi.source", f"{api}/tests/openapi.sha256"} & files)
+        for path in sorted(files):
             with self.subTest(path):
                 result = select(path)
                 self.assertEqual(heavy(result), users)
                 self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
                 self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
                 self.assertFalse(result.full or result.unknown)
-                self.assertEqual(result.orbit_paths, set())
-        # Pin-only files (openapi.source, tests/openapi.sha256) never alter compiled library code,
-        # so they select conn-checks (gateway_api) without fanning out to GPUI, iOS, or Server.
-        for path in sorted(pin_files):
-            with self.subTest(pin=path):
-                result = select(path)
-                self.assertEqual(heavy(result), {"conn-checks"})
-                self.assertTrue(result.gateway_api)
-                self.assertEqual(result.core, set())
-                self.assertFalse(result.server or result.gpui or result.ios or result.full or result.unknown)
                 self.assertEqual(result.orbit_paths, set())
         # So Orbit plans nothing and releases nothing for them (one planner run for all).
         orbit, _ = check.selection(sorted(files))
@@ -1039,7 +1044,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
         api = surfaces.GATEWAY_API
         files = [f"{api}/Cargo.toml", f"{api}/src/lib.rs", f"{api}/src/held_session.rs", f"{api}/src/ops.rs",
-                 f"{api}/src/types.rs", f"{api}/src/bin/gen.rs", f"{api}/operations.txt", f"{api}/openapi.source",
+                 f"{api}/src/types.rs", f"{api}/src/bin/gen.rs", f"{api}/operations.txt",
                  surfaces.GATEWAY_API_DOCUMENT]
         for name in ("conn-server-checks.yml", "conn-server-ci.yml"):
             for sparse in checkouts(name):
@@ -1764,7 +1769,7 @@ class LocalSteps(unittest.TestCase):
         self.assertEqual((step.cwd, step.argv), (".", ["contracts/check-gateway-api.sh"]))
 
     def test_mixed_api_change_selects_both_products(self):
-        steps, info = selected("docs/openapi.json", "conn/apps/server/crates/conn-gateway-api/openapi.source")
+        steps, info = selected("docs/openapi.json", "conn/apps/server/crates/conn-gateway-api/src/types.rs")
         groups = {g for g, _ in steps}
         self.assertTrue({"orbit-docs", "orbit-swamp", "api-contract", "orbit"} <= groups)
 
@@ -1802,8 +1807,14 @@ class TaskCheckProfile(unittest.TestCase):
     with a reason; every other step, and plan and run without the flag, are unchanged."""
 
     GATEWAY_API = "contracts/check-gateway-api.sh (served document to generated client, negatives)"
-    PIN_DIFF = ("docs/openapi.json", "conn/apps/server/crates/conn-gateway-api/openapi.source",
-                "conn/apps/server/crates/conn-gateway-api/tests/openapi.sha256", "crates/gateway/src/app.rs")
+    DOCUMENT_DIFF = ("docs/openapi.json", "crates/gateway/src/app.rs")
+
+    def setUp(self):
+        # The Linux profile on any host; MacTaskCheckProfile covers a Mac's.
+        for name, value in (("IS_LINUX", True), ("IS_MAC", False)):
+            patcher = patch.object(check, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def profiled(self, *paths):
         steps, _ = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
@@ -1813,12 +1824,12 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual({s.deferred for s in steps if s.deferred} - {check.DEFERRED_REASON}, set())
         return kept, deferred
 
-    def test_an_openapi_and_pin_diff_defers_the_gateway_api_script_only(self):
-        kept, deferred = self.profiled(*self.PIN_DIFF)
+    def test_an_openapi_diff_defers_the_gateway_api_script_only(self):
+        kept, deferred = self.profiled(*self.DOCUMENT_DIFF)
         self.assertEqual(deferred, {("api-contract", self.GATEWAY_API)})
         self.assertTrue({("api-contract", "operations against docs/openapi.json"),
                          ("orbit", "fmt"), ("orbit", "clippy"), ("orbit", "test")} <= kept, kept)
-        # A pin-only OpenAPI change selects no Conn Server check to defer.
+        # A document-only OpenAPI change selects no Conn Server check to defer.
         self.assertFalse(any(g == "conn-server" for g, _ in kept | deferred))
 
     def test_a_conn_server_diff_defers_flows_and_the_musl_build_and_keeps_rust(self):
@@ -1833,15 +1844,15 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertIn(("api-contract", "operations against docs/openapi.json"), kept)
 
     def test_plan_and_run_without_the_flag_are_unchanged(self):
-        for paths in (self.PIN_DIFF, ("conn/apps/server/src/main.rs",)):
+        for paths in (self.DOCUMENT_DIFF, ("conn/apps/server/src/main.rs",)):
             with self.subTest(paths=paths):
                 steps, info = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
                 self.assertFalse(any(s.deferred for s in steps))
                 self.assertNotIn("deferred", info)
-        out = self.cli("plan", "--paths", *self.PIN_DIFF)
+        out = self.cli("plan", "--paths", *self.DOCUMENT_DIFF)
         self.assertNotIn("deferred", out)
         self.assertIn(f"    [api-contract] {self.GATEWAY_API}", out)
-        out = self.cli("plan", "--task-check", "--paths", *self.PIN_DIFF)
+        out = self.cli("plan", "--task-check", "--paths", *self.DOCUMENT_DIFF)
         self.assertIn(f"SKIP ({check.DEFERRED_REASON})  [api-contract] {self.GATEWAY_API}", out)
         self.assertIn('"deferred": [', out)
 
@@ -1913,25 +1924,25 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual((code, results), (0, [("lint", "skipped")]), out)
 
     def test_platform_steps_stay_inapplicable_on_a_mac(self):
-        # On a Mac the Linux-only steps keep their platform reason; only what could run here is deferred.
+        # On a Mac the Linux-only steps keep their platform reason; only what Linux CI could run is deferred.
         with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
             steps, _ = check.plan(["conn/apps/server/crates/conn-gateway-api/operations.txt"],
                                   graphs=GRAPHS, workspace=WORKSPACE)
-        check.task_check_profile(steps)
-        wanted = {"operations against docs/openapi.json", self.GATEWAY_API, "musl release build",
-                  "tools/check.sh --group flows"}
-        steps = [s for s in steps if s.group in ("api-contract", "conn-server") and s.label in wanted]
-        self.assertEqual({s.label for s in steps}, wanted)
-        code, out, document = StrictRun.run_with_report(self, steps)
+            check.task_check_profile(steps)
+            wanted = {"operations against docs/openapi.json", self.GATEWAY_API, "musl release build",
+                      "tools/check.sh --group flows"}
+            steps = [s for s in steps if s.group in ("api-contract", "conn-server") and s.label in wanted]
+            self.assertEqual({s.label for s in steps}, wanted)
+            code, out, document = MacTaskCheckProfile.task_run(self, steps)
         self.assertEqual(code, 0, out)
         results = {r["step"]: r for r in document["steps"]}
-        self.assertEqual(results["operations against docs/openapi.json"]["result"], "passed")
         for label in (self.GATEWAY_API, "musl release build"):
             self.assertEqual((results[label]["result"], results[label]["kind"]), ("inapplicable", "platform"), label)
             self.assertTrue(results[label]["needs"].startswith("linux"), results[label])
-        self.assertEqual((results["tools/check.sh --group flows"]["result"],
-                          results["tools/check.sh --group flows"]["reason"]), ("skipped", check.DEFERRED_REASON))
-        self.assertIn("1 passed, 2 inapplicable (platform or live), 1 deferred to hosted CI, 0 failed", out)
+        for label in ("operations against docs/openapi.json", "tools/check.sh --group flows"):
+            self.assertEqual((results[label]["result"], results[label]["reason"]),
+                             ("skipped", check.MAC_DEFERRED_REASON), label)
+        self.assertIn("0 passed, 2 inapplicable (platform or live), 2 deferred to hosted CI, 0 failed", out)
 
     def test_strict_failures_and_the_zero_executed_guard_hold(self):
         failing = check.Step("orbit", "test", ".", ["sh", "-c", "exit 3"])
@@ -1943,6 +1954,148 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual([(r["step"], r["result"]) for r in document["steps"]],
                          [("script", "skipped"), ("flows", "skipped"), ("executed", "failed")])
         self.assertIn("no check step ran", out)
+
+
+class MacTaskCheckProfile(unittest.TestCase):
+    """--task-check on a Mac: only the macOS-only steps run locally; every step Linux can run is deferred to hosted
+    Linux CI and reported as skipped with its reason. A run where nothing ran passes only when something was deferred
+    and every other step is Linux-only; a macOS step blocked by a missing Swift or Xcode fails it closed."""
+
+    GPUI = ("conn-desktop", "fmt"), ("conn-desktop", "clippy"), ("conn-desktop", "test")
+
+    def setUp(self):
+        for name, value in (("IS_LINUX", False), ("IS_MAC", True)):
+            patcher = patch.object(check, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def profiled(self, *paths):
+        steps, _ = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
+        check.task_check_profile(steps)
+        self.assertEqual({s.deferred for s in steps if s.deferred} - {check.MAC_DEFERRED_REASON}, set())
+        return steps
+
+    def sets(self, steps):
+        local = {(s.group, s.label) for s in steps if not s.deferred and not s.needs}
+        deferred = {(s.group, s.label) for s in steps if s.deferred}
+        inapplicable = {(s.group, s.label) for s in steps if not s.deferred and s.needs}
+        return local, deferred, inapplicable
+
+    def task_run(self, steps):
+        """A strict --task-check run of `steps` with every local program replaced by `true` (nothing compiles)."""
+        import contextlib
+        import io
+        import tempfile
+        steps = [check.Step(s.group, s.label, ".", ["true"], needs=s.needs, kind=s.kind, deferred=s.deferred)
+                 for s in steps]
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as out:
+            report = Path(directory) / "r.json"
+            code = check.run_steps(steps, str(report), strict=True, task_check=True)
+            document = json.loads(report.read_text())
+        # Report::is_consistent (crates/proto/src/instance_check.rs): the status names the exit code.
+        statuses = {"passed": 0, "check_failure": 1, "setup_failure": 2}
+        self.assertEqual((statuses[document["status"]], document["exit_code"]), (code, code))
+        return code, out.getvalue(), document
+
+    def results(self, document):
+        return {(r["group"], r["step"]): r for r in document["steps"]}
+
+    def test_a_desktop_and_gateway_diff_runs_only_the_desktop_checks(self):
+        steps = self.profiled("conn/apps/gpui/src/main.rs", "crates/gateway/src/app.rs")
+        local, deferred, inapplicable = self.sets(steps)
+        self.assertEqual(local, set(self.GPUI))
+        self.assertEqual(inapplicable, set())
+        self.assertTrue({("orbit", "fmt"), ("orbit", "clippy"), ("orbit", "test")} <= deferred, deferred)
+        self.assertTrue(any(g == "gateway-inventory" for g, _ in deferred), deferred)
+        code, out, document = self.task_run(steps)
+        self.assertEqual((code, document["status"]), (0, "passed"), out)
+        results = self.results(document)
+        self.assertEqual({k for k, r in results.items() if r["result"] == "passed"}, set(self.GPUI))
+        self.assertEqual({k for k, r in results.items() if r["result"] == "skipped"}, deferred)
+        self.assertIn(f"SKIP  [orbit] test: {check.MAC_DEFERRED_REASON}", out)
+
+    def test_an_agent_diff_runs_only_the_macos_agent_tests(self):
+        with patch.dict(os.environ, {"ORBIT_TEST_NATS_SERVER": ""}):
+            steps = self.profiled("crates/agent/src/main.rs")
+        local, deferred, inapplicable = self.sets(steps)
+        self.assertEqual(local, {("orbit", "macOS agent tests")})
+        self.assertTrue({("orbit", "fmt"), ("orbit", "clippy"), ("orbit", "test"), ("orbit", "live NATS tests")}
+                        <= deferred, deferred)
+        self.assertEqual(inapplicable, set())
+        code, out, document = self.task_run(steps)
+        self.assertEqual(code, 0, out)
+        passed = [k for k, r in self.results(document).items() if r["result"] == "passed"]
+        self.assertEqual(passed, [("orbit", "macOS agent tests")])
+
+    def test_a_linux_only_diff_runs_nothing_and_passes_with_every_step_deferred(self):
+        steps = self.profiled("crates/gateway/src/app.rs", "docs/openapi.json")
+        local, deferred, inapplicable = self.sets(steps)
+        self.assertEqual(local, set())
+        self.assertIn(("api-contract", "operations against docs/openapi.json"), deferred)
+        # The Linux-only script stays inapplicable, never deferred: hosted Linux CI runs it as its own job.
+        self.assertEqual(inapplicable, {("api-contract", TaskCheckProfile.GATEWAY_API)})
+        code, out, document = self.task_run(steps)
+        self.assertEqual((code, document["status"], document["failures"]), (0, "passed", {"check": 0, "setup": 0}), out)
+        # Honest: no step claims to have passed, and each deferred step carries its reason.
+        self.assertFalse(any(r["result"] == "passed" for r in document["steps"]), document["steps"])
+        for key in deferred:
+            self.assertEqual(self.results(document)[key]["reason"], check.MAC_DEFERRED_REASON, key)
+        self.assertIn(f"0 steps ran locally: no macOS-only check applies; {len(deferred)} deferred to hosted Linux CI",
+                      out)
+        self.assertNotIn("no check step ran", out)
+
+    def test_a_swift_or_xcode_diff_without_the_tool_fails_closed(self):
+        for path, step in (("apps/macos/Sources/OrbitCore/IPC.swift",
+                            ("orbit-macos", "OrbitCore IPC tests and onboarding state")),
+                           ("conn/apps/ios/Conn/ConnApp.swift", ("conn-ios", "ConnCore.xcframework"))):
+            with self.subTest(path=path), patch.object(check.shutil, "which", return_value=None):
+                steps = self.profiled(path)
+                local, deferred, inapplicable = self.sets(steps)
+                self.assertEqual((local, inapplicable), (set(), {step}))
+                code, out, document = self.task_run(steps)
+                self.assertEqual((code, document["status"]), (2, "setup_failure"), out)
+                results = self.results(document)
+                self.assertEqual(results[step]["result"], "inapplicable")
+                self.assertNotIn("reason", results[step])
+                self.assertEqual(results[("task-check", "executed")]["failure"], "setup")
+                self.assertIn("no check step ran", out)
+
+    def test_a_blocked_macos_step_fails_beside_deferred_and_linux_only_steps(self):
+        steps = [
+            check.Step("orbit", "test", ".", ["true"], deferred=check.MAC_DEFERRED_REASON),
+            check.Step("api-contract", "script", ".", ["true"], needs="linux (script)", kind="platform"),
+            check.Step("orbit-macos", "ipc", ".", ["true"], needs="macos and Swift", kind="platform"),
+        ]
+        code, out, document = self.task_run(steps)
+        self.assertEqual(code, 2, out)
+        # Linux-only beside deferred passes; inapplicable alone, or nothing deferred, still fails.
+        self.assertEqual(self.task_run(steps[:2])[0], 0)
+        self.assertEqual(self.task_run(steps[1:2])[0], 2)
+        self.assertEqual(self.task_run([])[0], 2)
+
+    def test_a_prose_only_diff_still_runs_the_prose_check(self):
+        steps = self.profiled("monorepo/README.md")
+        self.assertEqual(self.sets(steps), ({("prose", "links in the changed prose")}, set(), set()))
+
+    def test_a_failing_macos_step_still_fails(self):
+        steps = [check.Step("conn-desktop", "test", ".", ["true"]),
+                 check.Step("orbit", "test", ".", ["true"], deferred=check.MAC_DEFERRED_REASON)]
+        steps[0].argv = ["sh", "-c", "exit 3"]
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check.run_steps(steps, None, strict=True, task_check=True), 1)
+
+    def test_the_linux_profile_is_unchanged(self):
+        with patch.object(check, "IS_MAC", False), patch.object(check, "IS_LINUX", True):
+            steps, _ = check.plan(["conn/apps/gpui/src/main.rs", "crates/gateway/src/app.rs", "docs/openapi.json"],
+                                  graphs=GRAPHS, workspace=WORKSPACE)
+            check.task_check_profile(steps)
+            self.assertEqual({(s.group, s.label, s.deferred) for s in steps if s.deferred},
+                             {("api-contract", TaskCheckProfile.GATEWAY_API, check.DEFERRED_REASON)})
+            # Only deferred steps on Linux: no executed step, a setup failure.
+            code, out, document = self.task_run([s for s in steps if s.deferred])
+        self.assertEqual((code, document["status"]), (2, "setup_failure"), out)
 
 
 class VerifyImport(unittest.TestCase):

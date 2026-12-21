@@ -113,6 +113,7 @@ name = "orbit-gateway-openapi"
 version = "0.1.0"
 dependencies = [
  "orbit-gateway-operations",
+ "orbit-hub-operations",
  "schemars",
  "serde",
  "serde_json",
@@ -131,6 +132,16 @@ dependencies = [
 name = "orbit-github-pr"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "orbit-hub-operations"
+version = "0.1.0"
+dependencies = [
+ "orbit-gateway-operations",
+ "schemars",
  "serde",
  "serde_json",
 ]

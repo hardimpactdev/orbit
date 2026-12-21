@@ -4,7 +4,8 @@
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_gateway_operations::{InstanceResolution, Reply, instance_resolve};
+use orbit_gateway_operations::Reply;
+use orbit_hub_operations::{InstanceResolution, instance_resolve};
 use serde_json::{Value, json};
 
 use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count};

@@ -132,8 +132,9 @@ class GateNames(unittest.TestCase):
         rel = "conn/apps/server/crates/conn-gateway-api/tests/new_contract.rs"
         (self.copy / rel).write_text("#[test]\nfn a_new_contract_test() {}\n")
         script = self.copy / "contracts/check-gateway-api.sh"
-        script.write_text(script.read_text().replace("  digest_matches_orbits_document \\\n",
-                                                     "  digest_matches_orbits_document \\\n  a_new_contract_test \\\n", 1))
+        script.write_text(script.read_text().replace("  every_release_2214_operation_is_generated_or_unsupported \\\n",
+                                                     "  every_release_2214_operation_is_generated_or_unsupported \\\n"
+                                                     "  a_new_contract_test \\\n", 1))
         problems = self.problems()
         self.assertIn("a_new_contract_test", "\n".join(gate_names.expected(self.copy)["names"]))
         self.assertTrue(any("GATE_TEST_FILES is stale: add " + rel in p for p in problems), problems)

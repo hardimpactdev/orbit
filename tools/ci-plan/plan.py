@@ -22,9 +22,14 @@ import surfaces
 RELEASES_ONLY_FLAG = "--releases-only"
 TARGET = "x86_64-unknown-linux-gnu"
 PROOF = "orbit-slice6-proof"
-# The Linux binaries ci.yml's release-binaries builds. orbit-dns, the hub's standalone private DNS server, reads no
-# NATS and stays out of NATS_PACKAGES and the agent shard.
-BINARIES = ("orbit-gateway", "orbit-agent", "orbit-dns")
+# Published Linux release token -> Cargo package, in release output order.
+RELEASE_PACKAGES = {
+    "orbit-gateway": "orbit-gateway",
+    "orbit-agent": "orbit-agent",
+    "orbit-dns": "orbit-dns",
+}
+BINARIES = tuple(RELEASE_PACKAGES)
+# The standalone DNS server reads no NATS and stays out of the agent shard.
 NATS_PACKAGES = {
     "orbit-agent", "orbit-gateway", "orbit-gateway-core", "orbit-gateway-projects",
     "orbit-gateway-schedules", "orbit-gateway-websockets",
@@ -50,7 +55,6 @@ NIGHTLY_SOURCES = "crates/core-yaml/src/bin/nightly/"
 # Files the agent provisions a node with live in crates/agent/assets; node/ keeps only its map. Anything else
 # added under node/ runs the agent's tests, whose provisioning shell guard reads every file there, and releases
 # nothing.
-AGENT = "orbit-agent"
 NODE_FILES = "node/"
 # Packaging inputs for the macOS `Orbit Agent.app` bundle built by `release-agent-darwin`.
 # Changing either must rebuild Darwin Technician (and triggers `orbit-agent` release selection).
@@ -369,7 +373,7 @@ class Plan:
             "rust_shards": json.dumps(rust_shards(self.packages, self.doctests, self.nightly), separators=(",", ":")),
             "nats_packages": " ".join(p for p in self.packages if p in NATS_PACKAGES),
             "nats_shards": json.dumps(nats_shards(self.packages), separators=(",", ":")),
-            "macos_agent": "orbit-agent" in self.packages,
+            "macos_agent": RELEASE_PACKAGES["orbit-agent"] in self.packages,
             "doctests": " ".join(self.doctests),
             "releases": json.dumps(self.releases, separators=(",", ":")),
             "gateway_changed": "orbit-gateway" in self.releases,
@@ -397,10 +401,11 @@ def plan(current, base, changed, full=False, *, releases_only=False):
         # The Gateway embeds and serves docs/openapi.json, and build.rs reads it to generate the
         # inputs checked by mcp_tests.rs. The fixtures in contracts/ reach Orbit only through
         # test includes (above); the checker scripts and the contracts workspace not at all.
-        sources.add("orbit-gateway")
-        release.add("orbit-gateway")
+        gateway = RELEASE_PACKAGES["orbit-gateway"]
+        sources.add(gateway)
+        release.add(gateway)
     if changed & DARWIN_AGENT_PACKAGING:
-        release.add(AGENT)
+        release.add(RELEASE_PACKAGES["orbit-agent"])
     if changed & CONFIG:
         release.update(current.paths)
 
@@ -409,13 +414,12 @@ def plan(current, base, changed, full=False, *, releases_only=False):
         new_root = read_toml(current.root / "Cargo.toml")
         if root_release_config(old_root) != root_release_config(new_root):
             release.update(current.paths)
-        for binary in BINARIES:
-            # A binary the base does not have yet (the change that introduces it) has nothing to compare
-            # with: the member loop below releases it as a new member.
-            if binary not in base.paths or binary not in current.paths:
+        for package in RELEASE_PACKAGES.values():
+            # The member loop below handles new packages.
+            if package not in base.paths or package not in current.paths:
                 continue
-            if current.release_inputs(binary) != base.release_inputs(binary):
-                release.add(binary)
+            if current.release_inputs(package) != base.release_inputs(package):
+                release.add(package)
 
     for name, folder in current.paths.items():
         paths = {p.removeprefix(folder + "/") for p in changed if p.startswith(folder + "/")}
@@ -433,7 +437,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
                 release.add(name)
 
     release = closure(release, current.normal)
-    binaries = [p for p in BINARIES if p in release]
+    binaries = [token for token, package in RELEASE_PACKAGES.items() if package in release]
     if releases_only:
         return binaries
 
@@ -443,7 +447,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
         for p in changed
     )
     if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
-        sources.add(AGENT)
+        sources.add(RELEASE_PACKAGES["orbit-agent"])
     if all_tests:
         sources.update(current.paths)
     affected = closure(sources, current.normal)

@@ -6,6 +6,9 @@ license.workspace = true
 publish = false
 description = "The AI Router extension and its in-process CLIProxyAPI collector."
 
+[features]
+test-fixtures = ["orbit-gateway-core/test-fixtures"]
+
 [dependencies]
 orbit-gateway-core = { path = "../gateway-core" }
 orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }

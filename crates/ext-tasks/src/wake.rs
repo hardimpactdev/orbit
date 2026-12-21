@@ -24,7 +24,7 @@ use orbit_extension::{
     AdmitOperation, Caller, Host, HostLock, HostResult, InstanceFacts, OperationOutput,
     OperationStatus, Refusal, task_merge::TaskMergeQueue,
 };
-use orbit_gateway_operations::task::TaskInstanceState;
+use orbit_hub_operations::task::TaskInstanceState;
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;

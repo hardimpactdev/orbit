@@ -342,6 +342,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_rollback_discards_candidate_wal_and_reinstates_the_original_file() {
+        use rusqlite::config::DbConfig;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join(DATABASE);
+        let source = dir.path().join("backup");
+        let operation = Uuid::new_v4();
+        let app = app::tool(live.to_str().unwrap(), None);
+        app.scope(async || {
+            app::migrate().await?;
+            snapshot_with_keys(&source, ["test app key", "test seed"])
+                .await
+                .unwrap();
+            laravel::db::default_connection()?.close().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+        drop(app);
+
+        // Model a stopped process with committed writes still in the WAL.
+        let leave_wal = |value: i64| {
+            let db = open_database(&live).unwrap();
+            db.pragma_update(None, "journal_mode", "WAL").unwrap();
+            db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap();
+            db.execute("CREATE TABLE sample (n INTEGER)", []).unwrap();
+            db.execute("INSERT INTO sample VALUES (?)", [value])
+                .unwrap();
+            db.close().unwrap();
+            assert!(live.with_extension("db-wal").is_file());
+        };
+        leave_wal(42);
+        let inode = fs::metadata(&live).unwrap().ino();
+        restore(&live, &source, operation).await.unwrap();
+        assert_ne!(fs::metadata(&live).unwrap().ino(), inode);
+        leave_wal(99);
+
+        undo_restore(&live, operation).await.unwrap();
+        assert_eq!(fs::metadata(&live).unwrap().ino(), inode);
+        assert!(!original_path(&live, operation).exists());
+        assert!(!live.with_extension("db-wal").exists());
+        assert!(!live.with_extension("db-shm").exists());
+        let db = open_database(&live).unwrap();
+        let value: i64 = db
+            .query_row("SELECT n FROM sample", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 42);
+        let integrity: String = db
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[tokio::test]
     async fn explicit_restore_preserves_the_live_release_operation_and_can_restore_the_exact_original()
      {
         let dir = tempfile::tempdir().unwrap();

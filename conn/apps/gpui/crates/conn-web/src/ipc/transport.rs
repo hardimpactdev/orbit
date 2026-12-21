@@ -26,6 +26,14 @@
 //!   whenever the peer drains a little, and xnu ignores `MSG_DONTWAIT` here, so a peer reading a
 //!   few bytes at a time could hold a frame forever. A send that runs out of time fails with
 //!   [`IpcError::Disconnected`]; the frame is then cut, so drop the connection.
+//! - Reads can carry an absolute deadline and a cancel flag too ([`ReadLimit`],
+//!   [`Connection::recv_limited`], [`Connection::handshake_limited`]): before every `recvmsg`
+//!   the socket is polled for `POLLIN` in short slices, so neither a peer that never answers nor
+//!   one that stalls in the middle of a frame can hold the reader past its deadline, and a cancel
+//!   is seen within one slice.
+//! - [`Connection::shutdown_handle`] is an independent handle on the socket that closes it both
+//!   ways without touching the connection itself, so it works while another thread is blocked
+//!   writing on it.
 //! - The server reads the client's first frame before it says anything
 //!   ([`Connection::accept_preamble`]). A client's `HELLO` gets the server's `HELLO` back, as
 //!   before; a first-frame `SHUTDOWN` (`replaced`) is read even when its sender closed the
@@ -48,6 +56,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The socket file inside the socket directory.
@@ -101,9 +110,15 @@ pub(crate) fn check_private_dir(dir: &Path) -> Result<(), IpcError> {
     Ok(())
 }
 
-/// Creates `dir` (and any missing parent) as `0700` when it is absent, then checks it with
-/// [`check_private_dir`]. An existing directory is never repaired.
-pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), IpcError> {
+/// Creates `dir` (and any missing parent) as `0700` when it is absent, then checks it: it must
+/// be a real directory (not a symlink) owned by this user with exactly mode `0700`. An existing
+/// directory is never repaired.
+///
+/// # Errors
+///
+/// [`IpcError::InsecureDirectory`] for a directory that is not private to this user, or the I/O
+/// error.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), IpcError> {
     match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -112,24 +127,95 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), IpcError> {
     check_private_dir(dir)
 }
 
-/// Opens `host.lock` in `dir` without following a symlink, creating it when `create` is set,
-/// and requires a regular file.
-fn open_lock_file(dir: &Path, create: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    if create {
-        options.write(true).create(true).truncate(false).mode(0o600);
+/// The most bytes of `host.lock` read as the holder's pid ([`host_lock_holder_pid`]). The holder
+/// writes its pid in decimal and a newline, far less than this.
+pub const MAX_LOCK_PID_BYTES: usize = 32;
+
+/// Checks an open `host.lock` with `fstat`: a regular file owned by this user with exactly one
+/// link. A symlink never gets this far (`O_NOFOLLOW`); a FIFO, a device, another user's file or a
+/// hard link to a file elsewhere is refused.
+fn check_lock_file(file: &File, path: &Path) -> Result<(), IpcError> {
+    let meta = file.metadata()?;
+    let refuse = |why: &str| {
+        Err(IpcError::InsecureDirectory(format!(
+            "{} {why}",
+            path.display()
+        )))
+    };
+    if !meta.file_type().is_file() {
+        return refuse("is not a regular file");
     }
-    let file = options
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(dir.join(LOCK_FILE))?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", dir.join(LOCK_FILE).display()),
-        ));
+    if meta.uid() != auth::own_euid() {
+        return refuse(&format!("is owned by uid {}", meta.uid()));
     }
+    if meta.nlink() != 1 {
+        return refuse(&format!("has {} links", meta.nlink()));
+    }
+    Ok(())
+}
+
+/// An `open` error, with `ELOOP` (`O_NOFOLLOW` met a symlink) as
+/// [`IpcError::InsecureDirectory`].
+fn refuse_symlink(err: io::Error, path: &Path) -> IpcError {
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        IpcError::InsecureDirectory(format!("{} is a symlink", path.display()))
+    } else {
+        err.into()
+    }
+}
+
+/// Opens `host.lock` in `dir` for the server, creating it as `0600` when absent: without
+/// following a symlink, close-on-exec, and without blocking on a FIFO planted in its place
+/// (`O_NONBLOCK`, which changes nothing for a regular file). Then [`check_lock_file`].
+fn open_lock_file_for_server(dir: &Path) -> Result<File, IpcError> {
+    let path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|err| refuse_symlink(err, &path))?;
+    check_lock_file(&file, &path)?;
     Ok(file)
+}
+
+/// Opens `host.lock` in `dir` read-only for a probe (`O_RDONLY | O_NONBLOCK | O_NOFOLLOW |
+/// O_CLOEXEC`), so a FIFO in its place never blocks the probe, then [`check_lock_file`].
+/// `None` when the directory or the file does not exist; nothing is created.
+fn open_lock_probe(dir: &Path) -> Result<Option<File>, IpcError> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => check_private_dir(dir)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    let path = dir.join(LOCK_FILE);
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(refuse_symlink(err, &path)),
+    };
+    check_lock_file(&file, &path)?;
+    Ok(Some(file))
+}
+
+/// Whether a server holds the lock behind `file`: an exclusive non-blocking `flock` that fails
+/// with `EWOULDBLOCK`. A lock this probe gets is released when `file` closes.
+fn probe_holds(file: &File) -> Result<bool, IpcError> {
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(err.into()),
+    }
 }
 
 /// The server's exclusive hold on a socket directory (`host.lock`, `LOCK_EX | LOCK_NB`).
@@ -138,6 +224,10 @@ fn open_lock_file(dir: &Path, create: bool) -> io::Result<File> {
 /// (Chromium's profile above all), binds its socket under it with [`IpcServer::bind_with_lock`],
 /// and drops it last, after its socket is gone and Chromium released its profile. The lock file
 /// is opened `O_CLOEXEC`, so no helper process ever holds it.
+///
+/// The lock file must be a regular file owned by this user with exactly one link; once the lock
+/// is taken, the file is truncated and the holder's pid is written to it in decimal with a
+/// trailing newline ([`host_lock_holder_pid`]).
 #[derive(Debug)]
 pub struct HostLock {
     /// Holds the lock for as long as it stays open.
@@ -152,16 +242,20 @@ impl HostLock {
     /// # Errors
     ///
     /// [`IpcError::AlreadyRunning`] when another process holds it,
-    /// [`IpcError::InsecureDirectory`] for a directory that is not private to this user, or the
-    /// I/O error.
+    /// [`IpcError::InsecureDirectory`] for a directory that is not private to this user or a lock
+    /// file that is not a single-link regular file of this user, or the I/O error.
     pub fn acquire(dir: &Path) -> Result<Self, IpcError> {
         ensure_private_dir(dir)?;
-        let file = open_lock_file(dir, true)?;
+        let file = open_lock_file_for_server(dir)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(IpcError::AlreadyRunning),
             Err(TryLockError::Error(err)) => return Err(err.into()),
         }
+        // Only the holder writes: a probe that reads a partial pid sees contention, not a pid.
+        file.set_len(0)?;
+        let pid = format!("{}\n", std::process::id());
+        std::os::unix::fs::FileExt::write_all_at(&file, pid.as_bytes(), 0)?;
         let meta = file.metadata()?;
         Ok(Self {
             _file: file,
@@ -192,30 +286,60 @@ impl HostLock {
 }
 
 /// Whether a server holds the lock of `dir`, without creating or changing anything: `false`
-/// when the directory or its lock file does not exist. It takes a shared lock for an instant,
-/// so an [`HostLock::acquire`] racing with it may see [`IpcError::AlreadyRunning`].
+/// when the directory or its lock file does not exist. It takes the lock for an instant
+/// (`LOCK_EX | LOCK_NB`; held means `EWOULDBLOCK`), so an [`HostLock::acquire`] racing with it
+/// may see [`IpcError::AlreadyRunning`]. The answer never depends on the pid in the file.
 ///
 /// # Errors
 ///
-/// [`IpcError::InsecureDirectory`] for an existing directory that is not private to this user,
-/// or the I/O error.
+/// [`IpcError::InsecureDirectory`] for an existing directory that is not private to this user
+/// or a lock file that is not a single-link regular file of this user, or the I/O error.
 pub fn host_lock_is_held(dir: &Path) -> Result<bool, IpcError> {
-    match fs::symlink_metadata(dir) {
-        Ok(_) => check_private_dir(dir)?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
+    match open_lock_probe(dir)? {
+        Some(file) => probe_holds(&file),
+        None => Ok(false),
     }
-    let file = match open_lock_file(dir, false) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
+}
+
+/// The pid of the server holding the lock of `dir`, read from the same descriptor the probe
+/// locked: `None` when nobody holds it, and also while the holder has not finished writing its
+/// pid (an empty or partial file is transient contention, not an answer). At most
+/// [`MAX_LOCK_PID_BYTES`] are read.
+///
+/// # Errors
+///
+/// As [`host_lock_is_held`].
+pub fn host_lock_holder_pid(dir: &Path) -> Result<Option<u32>, IpcError> {
+    let Some(file) = open_lock_probe(dir)? else {
+        return Ok(None);
     };
-    match file.try_lock_shared() {
-        // Dropping `file` releases the shared lock at once.
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(err)) => Err(err.into()),
+    if !probe_holds(&file)? {
+        return Ok(None);
     }
+    let mut buf = [0u8; MAX_LOCK_PID_BYTES];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match std::os::unix::fs::FileExt::read_at(&file, &mut buf[filled..], filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(parse_lock_pid(&buf[..filled]))
+}
+
+/// A complete pid record: decimal digits and one trailing newline, nothing else.
+fn parse_lock_pid(bytes: &[u8]) -> Option<u32> {
+    let digits = bytes.strip_suffix(b"\n")?;
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits)
+        .ok()?
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 0)
 }
 
 /// Whether a socket option failed only because the connection is shut down both ways: macOS
@@ -346,6 +470,29 @@ impl IpcServer {
         Connection::authenticated(stream, &self.requirement)
     }
 
+    /// [`IpcServer::accept`] for a protocol of its own: the client is authenticated against
+    /// this server's requirement and nothing else is read or written, so the caller speaks its
+    /// own preamble over raw frames ([`Connection::recv_raw_frame_limited`],
+    /// [`Connection::send_raw_frame_until`]) instead of the CEF host's
+    /// ([`Connection::accept_preamble`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`IpcServer::accept`].
+    pub fn accept_raw(&self) -> Result<Connection, IpcError> {
+        self.accept()
+    }
+
+    /// [`IpcServer::accept_raw`], waiting at most `timeout` for a client, so a caller can look
+    /// at a stop flag between waits without connecting to its own socket.
+    ///
+    /// # Errors
+    ///
+    /// As [`IpcServer::accept_timeout`].
+    pub fn accept_raw_timeout(&self, timeout: Duration) -> Result<Connection, IpcError> {
+        self.accept_timeout(timeout)
+    }
+
     /// [`IpcServer::accept`], waiting at most `timeout` for a client.
     ///
     /// # Errors
@@ -400,6 +547,51 @@ pub fn connect(dir: &Path, requirement: &PeerRequirement) -> Result<Connection, 
     check_private_dir(dir)?;
     let stream = UnixStream::connect(dir.join(SOCKET_FILE))?;
     Connection::authenticated(stream, requirement)
+}
+
+/// How long a read may take and what may cancel it: an absolute `deadline` (`None`: none) and
+/// a `cancel` flag looked at between poll slices.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadLimit<'a> {
+    /// When the read gives up with [`IpcError::TimedOut`].
+    pub deadline: Option<Instant>,
+    /// Set from another thread to give up with [`IpcError::Cancelled`].
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a> ReadLimit<'a> {
+    /// A read that must finish by `deadline` unless `cancel` is set first.
+    #[must_use]
+    pub fn new(deadline: Instant, cancel: Option<&'a AtomicBool>) -> Self {
+        Self {
+            deadline: Some(deadline),
+            cancel,
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
+}
+
+/// How long one poll slice of a limited read waits before it looks at the cancel flag again.
+const READ_SLICE: Duration = Duration::from_millis(25);
+
+/// An independent handle on a connection's socket that only closes it
+/// ([`Connection::shutdown_handle`]). It shares no lock with the connection, so it closes the
+/// socket even while another thread is blocked writing on it.
+#[derive(Debug)]
+pub struct ShutdownHandle {
+    stream: UnixStream,
+}
+
+impl ShutdownHandle {
+    /// Closes both directions of the socket: a blocked write fails, a blocked read ends, and the
+    /// peer sees end of stream.
+    pub fn shutdown(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 /// One received message.
@@ -464,6 +656,20 @@ impl Connection {
         &self.peer
     }
 
+    /// The code directory hash of the code the peer's process runs, as the kernel validated it
+    /// (not as its executable on disk says now, which [`PeerIdentity::cdhash`] reflects: a
+    /// binary rebuilt at the same path changes that one for a process still running the old
+    /// build). Read through the peer's audit token, so it answers only for the authenticated
+    /// process; `None` when it is gone or unsigned.
+    #[must_use]
+    pub fn peer_running_cdhash(&self) -> Option<Vec<u8>> {
+        let token = auth::peer_audit_token(self.stream.as_fd()).ok()?;
+        if token.pid() != self.peer.pid {
+            return None;
+        }
+        auth::running_cdhash(&token)
+    }
+
     /// A second handle on the same connection, for a dedicated receive thread.
     ///
     /// # Errors
@@ -502,6 +708,18 @@ impl Connection {
     /// Closes both directions; the peer's next `recv` reports [`IpcError::Disconnected`].
     pub fn shutdown(&self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// An independent handle that can close this connection from any thread without the
+    /// connection itself ([`ShutdownHandle`]).
+    ///
+    /// # Errors
+    ///
+    /// The I/O error from duplicating the socket.
+    pub fn shutdown_handle(&self) -> Result<ShutdownHandle, IpcError> {
+        Ok(ShutdownHandle {
+            stream: self.stream.try_clone()?,
+        })
     }
 
     /// Sends `payload` with an optional descriptor.
@@ -559,9 +777,21 @@ impl Connection {
     /// [`IpcError::Malformed`] for a truncated or ill-formed message (its descriptors are closed),
     /// or the I/O error (a timeout as [`io::ErrorKind::WouldBlock`]).
     pub fn recv(&mut self) -> Result<Received, IpcError> {
+        self.recv_limited(ReadLimit::default())
+    }
+
+    /// [`Connection::recv`] within `limit`: the whole frame, header and payload, must arrive by
+    /// its deadline, however the peer splits it, and a cancel ends the wait within a poll slice.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::recv`]; [`IpcError::TimedOut`] once the deadline passes and
+    /// [`IpcError::Cancelled`] once the flag is set. A frame cut short that way leaves the stream
+    /// mid-frame: drop the connection.
+    pub fn recv_limited(&mut self, limit: ReadLimit<'_>) -> Result<Received, IpcError> {
         let mut fds = Vec::new();
         let mut header = [0u8; HEADER_LEN];
-        match recv_exact(self.stream.as_fd(), &mut header, &mut fds)? {
+        match recv_exact(self.stream.as_fd(), &mut header, &mut fds, limit)? {
             0 => return Err(IpcError::Disconnected),
             n if n < HEADER_LEN => return Err(IpcError::Malformed("truncated header")),
             _ => {}
@@ -575,7 +805,7 @@ impl Connection {
         // Read the whole frame before judging the rest of the header, so a refused message
         // leaves the stream aligned on the next one.
         let mut payload = vec![0u8; len];
-        if recv_exact(self.stream.as_fd(), &mut payload, &mut fds)? < len {
+        if recv_exact(self.stream.as_fd(), &mut payload, &mut fds, limit)? < len {
             return Err(IpcError::Malformed("truncated payload"));
         }
         let declared = header[4];
@@ -595,6 +825,37 @@ impl Connection {
             payload,
             fd: fds.pop(),
         })
+    }
+
+    /// Sends one raw frame of `payload` bytes, without a descriptor, that must be written whole
+    /// by `deadline` (`None`: no deadline). The payload is opaque here: another protocol frames
+    /// its own messages in it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_until`]: [`IpcError::Codec`] for a payload over the
+    /// 4 MiB frame limit, [`IpcError::Disconnected`] when the peer is gone or the deadline passed
+    /// (the stream is then cut mid-frame: drop the connection).
+    pub fn send_raw_frame_until(
+        &mut self,
+        payload: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<(), IpcError> {
+        self.send_until(payload, None, deadline)
+    }
+
+    /// Receives one raw frame within `limit` ([`Connection::recv_limited`]) and returns its
+    /// payload. A frame that carries a descriptor is refused (the descriptor is closed).
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::recv_limited`]; [`IpcError::Malformed`] for a frame with a descriptor.
+    pub fn recv_raw_frame_limited(&mut self, limit: ReadLimit<'_>) -> Result<Vec<u8>, IpcError> {
+        let received = self.recv_limited(limit)?;
+        if received.fd.is_some() {
+            return Err(IpcError::Malformed("unexpected descriptor"));
+        }
+        Ok(received.payload)
     }
 
     /// Encodes and sends `message` with an optional descriptor.
@@ -655,8 +916,27 @@ impl Connection {
     /// [`IpcError::Handshake`] on a mismatch or a malformed `HELLO`,
     /// [`IpcError::PeerShutdown`] when the peer refused, or the transport error.
     pub fn handshake(&mut self, local: &Hello) -> Result<(), IpcError> {
-        self.send_message(&Preamble::Hello(local.clone()), None)?;
-        let received = self.recv()?;
+        self.handshake_limited(local, ReadLimit::default())
+    }
+
+    /// [`Connection::handshake`] within `limit`: the `HELLO` must be written and the peer's
+    /// answer read by the deadline, and a cancel ends it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::handshake`]; [`IpcError::TimedOut`] or [`IpcError::Cancelled`] (a
+    /// `HELLO` not written in time as [`IpcError::Disconnected`]).
+    pub fn handshake_limited(
+        &mut self,
+        local: &Hello,
+        limit: ReadLimit<'_>,
+    ) -> Result<(), IpcError> {
+        let message = conn_web_proto::encode(&Preamble::Hello(local.clone()))?;
+        match limit.deadline {
+            Some(deadline) => self.send_until(&message, None, Some(deadline))?,
+            None => self.send(&message, None)?,
+        }
+        let received = self.recv_limited(limit)?;
         if received.fd.is_some() {
             return self.refuse(ShutdownReason::MalformedHello);
         }
@@ -910,15 +1190,60 @@ fn send_frame(
     Ok(())
 }
 
+/// Waits until `socket` has something to read (or the peer hung up) within `limit`, polling in
+/// slices of [`READ_SLICE`] so a cancel is seen promptly.
+fn wait_readable(socket: BorrowedFd<'_>, limit: ReadLimit<'_>) -> Result<(), IpcError> {
+    loop {
+        if limit.cancelled() {
+            return Err(IpcError::Cancelled);
+        }
+        let slice = match limit.deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(IpcError::TimedOut);
+                }
+                left.min(READ_SLICE)
+            }
+            None => READ_SLICE,
+        };
+        // Rounded up, so a slice never ends just before the deadline and spins.
+        let millis =
+            libc::c_int::try_from(slice.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+        let mut poll = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid `pollfd` for an open descriptor.
+        let rc = unsafe { libc::poll(&raw mut poll, 1, millis) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if rc > 0 {
+            // Readable, or hung up: the next `recvmsg` says which, without blocking.
+            return Ok(());
+        }
+    }
+}
+
 /// Fills `buf` from the socket, collecting every descriptor that arrives into `fds` (closed on
 /// close-on-exec). Returns the bytes read: less than `buf.len()` only at end of stream.
 fn recv_exact(
     socket: BorrowedFd<'_>,
     buf: &mut [u8],
     fds: &mut Vec<OwnedFd>,
+    limit: ReadLimit<'_>,
 ) -> Result<usize, IpcError> {
     let mut filled = 0usize;
     while filled < buf.len() {
+        if limit.deadline.is_some() || limit.cancel.is_some() {
+            wait_readable(socket, limit)?;
+        }
         let mut control = [0u64; 16];
         let space = cmsg_space(RECV_FD_CAPACITY);
         debug_assert!(space <= size_of_val(&control), "control buffer fits");
@@ -1029,3 +1354,7 @@ pub fn send_raw_for_tests(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod tests;

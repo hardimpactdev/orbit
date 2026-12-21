@@ -6,13 +6,16 @@
 //! names where the viewer connects: the Instance's Remote Control private route. Three refusals share `409`: branch on
 //! the code.
 
-use crate::{
+use orbit_gateway_operations::{
     Access, Auth, Body, DecodeError, ErrorCode, FORBIDDEN, Header, Location, Method,
-    NOT_FOUND_RESPONSE, Operation, Parameter, RemoteControlToken, Reply, Response, Schema,
+    NOT_FOUND_RESPONSE, Operation, Parameter, Reply, Response, Schema, wire,
 };
 
+use crate::RemoteControlToken;
+
 /// `409 instance.lifecycle_conflict`: the Instance is not active and awake, so no viewer can connect.
-pub const LIFECYCLE_CONFLICT: ErrorCode = crate::instance_wake::LIFECYCLE_CONFLICT;
+pub const LIFECYCLE_CONFLICT: ErrorCode =
+    orbit_gateway_operations::instance_wake::LIFECYCLE_CONFLICT;
 /// `409 node.unsupported_platform`: the Instance is not a macOS `VMPal` Instance, so it has no Remote Control.
 pub const UNSUPPORTED_PLATFORM: ErrorCode = ErrorCode {
     status: 409,
@@ -82,13 +85,13 @@ pub type Answer = RemoteControlToken;
 
 /// The `200` answer's body, `{"data": {"token": ..., "expires_at": ..., "url": ...}}`. Sent with [`NO_STORE`].
 pub fn to_body(answer: &Answer) -> serde_json::Value {
-    crate::wire::data(answer)
+    wire::data(answer)
 }
 
 /// Reads the token or a documented refusal from a status and body.
 pub fn decode(status: u16, body: &[u8]) -> Result<Reply<Answer>, DecodeError> {
-    crate::wire::decode(&OPERATION, status, body, |status, body| match status {
-        200 => crate::wire::data_of(status, body),
+    wire::decode(&OPERATION, status, body, |status, body| match status {
+        200 => wire::data_of(status, body),
         _ => Err(DecodeError::UndocumentedStatus(status)),
     })
 }

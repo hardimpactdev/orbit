@@ -13,7 +13,6 @@
 
 pub mod api;
 pub mod operations;
-use orbit_gateway_core::orbit_gateway_operations;
 pub use orbit_gateway_core::{
     AppState, access, bootstrap, bus, converge, db, extensions, firewall, lan, locks, logs,
     nats_auth, objects, pki, power_notices, presence, realtime, redact, release_alerts, secret,

@@ -52,7 +52,7 @@ The hub answers from its zone:
 
 `gateway.orbit` answers with the Gateway's serving host (`ORBIT_SERVING_NODE`), at `ORBIT_SERVING_ADDRESS` or else that node's WireGuard address, even when it holds no role and runs no agent. No role, Route, imported answer or node name claims it, and without a serving host the zone has no `gateway.orbit`. After a [Hub restore](/guides/restore-a-hub#check-the-restored-hub), check that `gateway.orbit` answers with the new serving host. `reverb.orbit` answers with the node holding the `websocket` role, an active holder before a pending one.
 
-Answers carry a TTL of 30 seconds and the authoritative flag. A requester is the WireGuard address the question comes from. A requester can have its own answers for a name or suffix: this is how members of a Cluster get their Router's LAN address while every other node gets its WireGuard address.
+Answers carry a TTL of 30 seconds and the authoritative flag. A requester is the WireGuard address the question comes from. Cluster names answer with the Router's (or direct owner's) WireGuard address for every requester, including Cluster members; direct LAN WireGuard peers carry same-LAN traffic inside WireGuard, while `overrides` keeps imported requester-specific answers.
 
 ## Error codes
 

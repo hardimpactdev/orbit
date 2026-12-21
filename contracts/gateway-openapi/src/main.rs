@@ -1,6 +1,6 @@
 //! Writes the Gateway's OpenAPI document: `docs/openapi.json` with every operation defined in
-//! `orbit-gateway-operations` and every component schema its wire types derive written into
-//! their slots. Offline; builds without the Gateway.
+//! `orbit-gateway-operations` and `orbit-hub-operations` and every component schema their wire
+//! types derive written into their slots. Offline; builds without the Gateway.
 //!
 //! ```text
 //! orbit-gateway-openapi [--base <file>] [--fixtures <dir>] [--check | --write | --out <file>]
@@ -18,8 +18,7 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
-use orbit_gateway_openapi::{Fixtures, assemble};
-use orbit_gateway_operations::OPERATIONS;
+use orbit_gateway_openapi::{Fixtures, assemble, operations};
 
 const USAGE: &str = "usage: orbit-gateway-openapi [--base <file>] [--fixtures <dir>] [--check | --write | --out <file>]";
 
@@ -69,8 +68,9 @@ fn run() -> Result<ExitCode, String> {
     }
 
     let bytes = std::fs::read(&base).map_err(|e| format!("{}: {e}", base.display()))?;
-    let fixtures = Fixtures::load(&fixtures, OPERATIONS).map_err(|e| e.to_string())?;
-    let assembly = assemble(&bytes, OPERATIONS, &fixtures).map_err(|e| e.to_string())?;
+    let operations = operations();
+    let fixtures = Fixtures::load(&fixtures, &operations).map_err(|e| e.to_string())?;
+    let assembly = assemble(&bytes, &operations, &fixtures).map_err(|e| e.to_string())?;
     let assembled = assembly.to_bytes();
     let write = |path: &PathBuf| {
         std::fs::write(path, &assembled).map_err(|e| format!("{}: {e}", path.display()))

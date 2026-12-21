@@ -11,7 +11,7 @@ use orbit_extension::{
     Caller, ConnEnvironmentAccess, Host, Refusal,
     live::{self, Audience, LiveEvent, RecordId},
 };
-use orbit_gateway_operations::task::{HubTaskState, TaskAction, TaskPower, TaskSetup, TaskStation};
+use orbit_hub_operations::task::{HubTaskState, TaskAction, TaskPower, TaskSetup, TaskStation};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -199,7 +199,15 @@ async fn task_view(
     } else {
         None
     };
-    let runner = runner::effective(r).await?;
+    // A conflicting override must remain readable so it can be cleared.
+    let runner = if instance.is_some() {
+        crate::workflow::store::provisioned_runner(r.id).await?
+    } else {
+        runner::project(r.project_id)
+            .await?
+            .resolve(r.runner.as_ref())
+            .unwrap_or_else(|_| r.runner.clone())
+    };
     let interactive = crate::workflow::interactive_view(r).await?;
     // The private source link is shown only to a caller with Gateway access, never on a broadcast or an unread view.
     let source = match reader {
@@ -259,15 +267,7 @@ async fn task_view(
             view["interactive"]["preview"] = json!(preview);
         }
         let hub = if project.is_some() && !status.ended() {
-            hub_state(
-                reader,
-                r,
-                status,
-                binding.as_ref(),
-                runner.as_ref(),
-                readiness.as_ref(),
-            )
-            .await
+            hub_state(reader, r, status, binding.as_ref(), readiness.as_ref()).await
         } else {
             HubTaskState::default()
         };
@@ -283,7 +283,6 @@ async fn hub_state(
     task: &Row,
     status: TaskStatus,
     binding: Option<&store::TaskInstance>,
-    runner: Option<&Runner>,
     readiness: Option<&brief::Readiness>,
 ) -> HubTaskState {
     let mut hub = HubTaskState::default();
@@ -328,21 +327,19 @@ async fn hub_state(
         }
     }
     // A Station is optional for lifecycle commands, including recovery before the first turn.
-    if readiness.is_some_and(|r| r.ready) {
+    if readiness.is_some_and(|r| r.ready)
+        && (instance.is_some()
+            || lifecycle::admit_start(host, task, lifecycle::StartAdmission::Todo)
+                .await
+                .is_ok())
+    {
         hub.available_actions.push(TaskAction::MoveToTodo);
     }
     if lifecycle::check_start(task, instance).await.is_ok()
         && (instance.is_some()
-            || match runner {
-                Some(runner) => runner::admit(host, runner, task.project_id).await.is_ok(),
-                // An interactive task without a macOS runner starts on Linux only for a web-serving Project.
-                None => {
-                    !task.mode.is_interactive()
-                        || lifecycle::serves_web(host, task.project_id)
-                            .await
-                            .unwrap_or(false)
-                }
-            })
+            || lifecycle::admit_start(host, task, lifecycle::StartAdmission::Start)
+                .await
+                .is_ok())
     {
         hub.available_actions.push(TaskAction::Start);
     }
@@ -402,7 +399,8 @@ pub(crate) fn task_id(value: &Value) -> Result<i64, Refusal> {
 // ---- show ----
 
 /// The authorized GET adds Hub state only to task groups.
-/// It also adds the task's recorded evidence, from stored records only.
+/// It also adds the task's recorded evidence and, for a task group, its published revisions with their delivery
+/// stages ([`crate::evidence::delivery`]), from stored records only.
 pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> {
     let row = find(id).await?;
     let (mut shown, evidence) = match row.parent_id {
@@ -413,6 +411,15 @@ pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> 
         ),
     };
     shown["evidence"] = evidence.await?;
+    // Only a top-level task's read shows its published revisions, from stored records only: never a subtask, a
+    // `task:list` row or a broadcast.
+    if row.parent_id.is_none() {
+        let preview = shown["interactive"]["preview"]["url"]
+            .as_str()
+            .map(str::to_owned);
+        let revisions = crate::evidence::delivery::revisions(reader.host, &row, preview).await?;
+        shown["delivery_revisions"] = json!(revisions);
+    }
     Ok(shown)
 }
 
@@ -717,9 +724,6 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
     let blocked_by = dependencies::parse(&mut e, map.get("blocked_by"));
     let draft = draft::parse(&mut e, map);
     e.finish()?;
-    if let Some(runner) = &runner {
-        runner::check_set("runner", runner).await?;
-    }
     let (Some(project_id), Some(title), Some(brief), Some(status), Some(mode), Some(issue)) =
         (project_id, title, brief, status, mode, issue)
     else {
@@ -746,6 +750,9 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
                 publish(UPDATED, task).await?;
             }
             return created(task).await;
+        }
+        if let Some(runner) = &runner {
+            runner::check_override(project_id, runner).await?;
         }
         let id = create_group(NewTaskGroup {
             project_id,
@@ -1371,7 +1378,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
         }
         let runner = change.runner();
         if let Some(runner) = &runner {
-            runner::check_set("runner", runner).await?;
+            runner::check_override(task.project_id, runner).await?;
         }
         task.runner = runner;
     }

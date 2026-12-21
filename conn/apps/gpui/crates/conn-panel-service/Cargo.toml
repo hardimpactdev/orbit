@@ -1,0 +1,47 @@
+[package]
+name = "conn-panel-service"
+description = "The persistent web-panel service: per-panel loopback HTTP bridges that outlive Commander."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# No GPUI, no CEF, no Commander crates: the service is the panel bridges' daemon and nothing else.
+[dependencies]
+# `/api/send` and `/api/requests`: the request runner and the saved-requests store.
+conn-api-client.workspace = true
+# The shared `2P-2` bridge guard `/api/send` applies (`panels::bridge_guard`).
+conn-orbit.workspace = true
+# `/mcp`: each session's MCP host (stdio, Streamable HTTP and SSE servers, the saved-server store).
+conn-mcp-client.workspace = true
+conn-panel-service-proto.workspace = true
+conn-web.workspace = true
+# The desktop Nodes relay's broker connection.
+futures.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "fs"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+uuid = { version = "=1.18.1", features = ["v4", "serde"] }
+# The Nodes relay checks its broker origin and test gateway with the WHATWG parser.
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "conn-panel-service"
+path = "src/main.rs"
+
+# Multi-process proof: real service daemons and real shell processes (macOS only).
+[[test]]
+name = "multi_process"
+# Its own `main` runs the scenarios one at a time and serves the shell processes it spawns.
+harness = false
+
+[lints]
+workspace = true

@@ -5,6 +5,7 @@ use crate::{
 };
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
+use futures::future::BoxFuture;
 use laravel::{
     Application,
     config::{Env, database::ConnectionConfig},
@@ -14,8 +15,17 @@ use laravel::{
     routing::Router,
     testing::TestRequest,
 };
+use orbit_ai_forwarder::CredentialDecision;
+use orbit_extension::{Host, HostResult};
 use serde_json::{Value, json};
 use std::ops::Deref;
+
+/// The registered Hub credential handler and rotation operation for tests without a NATS server.
+pub struct CredentialFixture {
+    pub answer: for<'a> fn(&'a dyn Host, &'a str, &'a [u8]) -> BoxFuture<'a, CredentialDecision>,
+    pub reissue: fn(&dyn Host, i64) -> BoxFuture<'_, HostResult<()>>,
+}
+
 /// The fixture's serving node. Laravel test requests use a loopback socket peer by default.
 pub const SERVING_NODE: &str = "gateway-host";
 pub const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 7);

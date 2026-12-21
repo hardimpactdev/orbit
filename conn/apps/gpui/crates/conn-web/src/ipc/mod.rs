@@ -17,16 +17,16 @@ mod ring;
 mod sys;
 mod transport;
 
-pub(crate) use auth::own_euid;
 pub use auth::{
-    CEF_HOST_SIGNING_ID, COMMANDER_SIGNING_ID, PeerIdentity, PeerRejection, PeerRequirement,
-    PeerRole, TEAM_ID, executable_cdhash, own_signing_identifier,
+    CEF_HOST_SIGNING_ID, COMMANDER_SIGNING_ID, PANEL_SERVICE_SIGNING_ID, PeerIdentity,
+    PeerRejection, PeerRequirement, PeerRole, TEAM_ID, executable_cdhash, own_euid,
+    own_signing_identifier,
 };
 pub use ring::{FrameRingReader, FrameRingWriter, MAX_DIMENSION, ReadOutcome, RingGeometry, SLOTS};
-pub(crate) use transport::ensure_private_dir;
 pub use transport::{
-    Connection, FirstFrame, HostLock, IpcServer, LOCK_FILE, Received, SOCKET_FILE, connect,
-    default_socket_dir, host_lock_is_held, send_raw_for_tests,
+    Connection, FirstFrame, HostLock, IpcServer, LOCK_FILE, MAX_LOCK_PID_BYTES, ReadLimit,
+    Received, SOCKET_FILE, ShutdownHandle, connect, default_socket_dir, ensure_private_dir,
+    host_lock_holder_pid, host_lock_is_held, send_raw_for_tests,
 };
 
 use thiserror::Error;
@@ -43,6 +43,12 @@ pub enum IpcError {
     /// The peer failed authentication.
     #[error("peer rejected: {0}")]
     PeerRejected(#[from] PeerRejection),
+    /// A limited read ran out of time ([`ReadLimit::deadline`]).
+    #[error("timed out waiting for the peer")]
+    TimedOut,
+    /// A limited read was cancelled ([`ReadLimit::cancel`]).
+    #[error("cancelled")]
+    Cancelled,
     /// The peer closed the connection between messages.
     #[error("peer disconnected")]
     Disconnected,

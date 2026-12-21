@@ -19,8 +19,8 @@ url.workspace = true
 # Safe `killpg` for process groups and `faccessat(AT_EACCESS)` for executable resolution.
 nix = { version = "=0.31.3", default-features = false, features = ["signal", "fs"] }
 
-[dev-dependencies]
-tokio = { workspace = true, features = ["process", "io-util", "rt-multi-thread", "macros"] }
+# No dev-dependencies: the desktop workspace tests this crate as a path dependency, which
+# Cargo allows only without them. The workspace `tokio` already has the runtime and macros.
 
 [features]
 # Lets dependents' tests keep the saved-server store out of the real Application Support.

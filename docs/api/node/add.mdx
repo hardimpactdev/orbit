@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/nodes"
 description: "Register a WireGuard peer as an operator device or bootstrap a Linux node with orbit-agent."
 ---
 
-Every node needs a unique WireGuard address inside the Gateway's configured `ORBIT_WIREGUARD_CIDR`. To register an operator device, send `agent: false`. Orbit returns the node record with `201 Created`. For a managed Linux node, the Gateway starts a `node.add` Operation and returns `202 Accepted`.
+Every node needs a unique WireGuard address inside the Gateway's configured `ORBIT_WIREGUARD_CIDR`. To register an operator device, send `agent: false`. Orbit returns the node record with `201 Created`. For a managed Linux node, the Gateway starts a `node.add` Operation and returns `202 Accepted`. To adopt Technician on an existing agentless Linux node without deleting it (and without SSH from the Gateway), call [`node:self-enroll`](/api/node/self-enroll) from that node.
 
 ```json
 {"name":"studio","wireguard_ip":"10.44.0.15","agent":false,"platform":"macos"}

@@ -221,6 +221,13 @@ pub async fn set_peer_policy(digest: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn clear_peer_policy() -> Result<()> {
+    sql("UPDATE vpn SET peer_policy = NULL WHERE id = 1")?
+        .statement()
+        .await?;
+    Ok(())
+}
+
 pub async fn set_wireguard_ip(node: &str, address: Option<Ipv4Addr>) -> Result<()> {
     sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")?
         .bind(node)

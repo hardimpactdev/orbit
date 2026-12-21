@@ -6,10 +6,13 @@
 //! ([`Gateway::held_session`]). Its bearer stays in memory. This client never pairs: it only
 //! reads.
 //!
-//! Orbit knows callers by their WireGuard address, so the request carries no credential. It
-//! goes through `crate::services::http_client` (`laravel::http::client::Client`), which
-//! trusts the OS CA store natively via `rustls-platform-verifier` (including Orbit's root CA)
-//! and never follows redirects (`Policy::none()`).
+//! Orbit knows callers by their WireGuard address, so the request carries no credential. The
+//! exception is a Mac VM guest, which has no WireGuard: with `ORBIT_SERVICES_URL` set, Hub
+//! annotation calls go to the host's Orbit-services door with `ORBIT_MODEL_KEY` as a bearer
+//! ([`services_door_transport`]). Each request goes through `crate::services::http_client`
+//! (`laravel::http::client::Client`), which trusts the OS CA store natively via
+//! `rustls-platform-verifier` (including Orbit's root CA) and never follows redirects
+//! (`Policy::none()`).
 
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -622,6 +625,27 @@ pub type HubTransport = Arc<
         + Sync,
 >;
 
+/// Sends Hub annotation calls to the host's Orbit-services door instead of the Gateway. A Mac
+/// VM guest has no WireGuard, so the host forwards its calls to the Hub.
+pub const SERVICES_URL_VAR: &str = "ORBIT_SERVICES_URL";
+/// The Instance credential the services door checks, sent as `Authorization: Bearer`.
+pub const MODEL_KEY_VAR: &str = "ORBIT_MODEL_KEY";
+
+/// Sends one prepared request: [`http_client::send`], or a fake in tests.
+type HttpSend = Arc<
+    dyn Fn(
+            HttpRequest,
+        ) -> conn_engine::BoxFuture<
+            'static,
+            Result<http_client::HttpResponse, http_client::HttpError>,
+        > + Send
+        + Sync,
+>;
+
+fn http_send() -> HttpSend {
+    Arc::new(|request| Box::pin(http_client::send(request)))
+}
+
 /// The transport for Hub annotation calls. Orbit knows this machine by its WireGuard address,
 /// which is the call's authentication: `gateway_url` must be protected (https, or plain http
 /// to this machine) and requests never go through `HTTP_PROXY`/`ALL_PROXY`, which would hide
@@ -633,29 +657,64 @@ pub(crate) fn hub_transport(gateway_url: &str) -> Result<HubTransport, String> {
         ));
     }
     let base = gateway_url.trim_end_matches('/').to_owned();
-    Ok(Arc::new(move |request: HubRequest| {
-        let url = format!("{base}{}", request.path);
+    Ok(hub_http_transport(base, None, http_send()))
+}
+
+/// The base of the services door at `services_url`: plain http to a private IPv4 address
+/// (`10/8`, `172.16/12`, `192.168/16`), with no credentials, path, query or fragment. The
+/// error never repeats the value.
+fn services_door_base(services_url: &str) -> Result<String, String> {
+    let refused =
+        || format!("{SERVICES_URL_VAR} must be plain http to a private IPv4 address, with no path");
+    let url = url::Url::parse(services_url.trim()).map_err(|_| refused())?;
+    let bare = url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && matches!(url.path(), "" | "/");
+    if url.scheme() != "http" || !bare {
+        return Err(refused());
+    }
+    let Some(url::Host::Ipv4(ip)) = url.host() else {
+        return Err(refused());
+    };
+    if !ip.is_private() {
+        return Err(refused());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    Ok(format!("http://{ip}:{port}"))
+}
+
+/// The transport for Hub annotation calls through the services door at `services_url`, with
+/// `model_key` as the bearer. It fails closed: a bad address or a missing key is an error,
+/// never the Gateway. Like [`hub_transport`] it bypasses the proxy and bounds the answer.
+pub(crate) fn services_door_transport(
+    services_url: &str,
+    model_key: Option<&str>,
+) -> Result<HubTransport, String> {
+    services_door_transport_with(services_url, model_key, http_send())
+}
+
+fn services_door_transport_with(
+    services_url: &str,
+    model_key: Option<&str>,
+    send: HttpSend,
+) -> Result<HubTransport, String> {
+    let base = services_door_base(services_url)?;
+    let key = model_key.and_then(Secret::non_empty).ok_or_else(|| {
+        format!("{SERVICES_URL_VAR} is set, but {MODEL_KEY_VAR} is missing or empty")
+    })?;
+    Ok(hub_http_transport(base, Some(key), send))
+}
+
+/// The Hub transport to `base`: JSON or upload bodies, `Idempotency-Key`, `bearer` as
+/// `Authorization` when set, no proxy and a bounded answer.
+fn hub_http_transport(base: String, bearer: Option<Secret>, send: HttpSend) -> HubTransport {
+    Arc::new(move |request: HubRequest| {
+        let http = hub_http_request(&base, bearer.as_ref(), request);
+        let send = send.clone();
         Box::pin(async move {
-            let method = Method::from_bytes(request.method.as_bytes())
-                .map_err(|e| format!("Invalid HTTP method: {e}"))?;
-            let mut http = HttpRequest::new(method, url)
-                .header("accept", "application/json")
-                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
-                .max_response_bytes(MAX_RESPONSE_BYTES)
-                .no_proxy();
-            if let Some(key) = request.idempotency_key {
-                http = http.header("idempotency-key", key);
-            }
-            if let Some(body) = request.body {
-                http = http
-                    .header("content-type", "application/json")
-                    .body(body.into_bytes());
-            } else if let Some(upload) = request.upload {
-                http = http
-                    .header("content-type", upload.content_type)
-                    .body(upload.bytes);
-            }
-            let response = http_client::send(http)
+            let response = send(http?)
                 .await
                 .map_err(|e| format!("Orbit is not reachable from this machine: {e}"))?;
             if response.truncated {
@@ -663,7 +722,38 @@ pub(crate) fn hub_transport(gateway_url: &str) -> Result<HubTransport, String> {
             }
             Ok((response.status, response.text()))
         })
-    }))
+    })
+}
+
+fn hub_http_request(
+    base: &str,
+    bearer: Option<&Secret>,
+    request: HubRequest,
+) -> Result<HttpRequest, String> {
+    let url = format!("{base}{}", request.path);
+    let method = Method::from_bytes(request.method.as_bytes())
+        .map_err(|e| format!("Invalid HTTP method: {e}"))?;
+    let mut http = HttpRequest::new(method, url)
+        .header("accept", "application/json")
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
+        .max_response_bytes(MAX_RESPONSE_BYTES)
+        .no_proxy();
+    if let Some(bearer) = bearer {
+        http = http.secret_header("authorization", "Bearer ", bearer.clone());
+    }
+    if let Some(key) = request.idempotency_key {
+        http = http.header("idempotency-key", key);
+    }
+    if let Some(body) = request.body {
+        http = http
+            .header("content-type", "application/json")
+            .body(body.into_bytes());
+    } else if let Some(upload) = request.upload {
+        http = http
+            .header("content-type", upload.content_type)
+            .body(upload.bytes);
+    }
+    Ok(http)
 }
 
 /// Why a Hub annotation call failed. It keeps the status, the Gateway's code and its
@@ -742,11 +832,22 @@ impl HubAnnotationClient {
         Self { transport }
     }
 
-    /// The client for the server in `state_dir`: the configured Gateway, else
+    /// The client for the server in `state_dir`. With [`SERVICES_URL_VAR`] set, every call goes
+    /// through that services door with [`MODEL_KEY_VAR`] as its bearer, and a bad door is an
+    /// error, never the Gateway. Otherwise the configured Gateway, else
     /// `https://gateway.orbit`. Blocking: it reads a state file.
     pub(crate) fn for_server(state_dir: &Path) -> Result<Self, String> {
-        let url = configured_gateway(state_dir).unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
-        Ok(Self::new(hub_transport(&url)?))
+        // A value that is not UTF-8 counts as set and invalid, so it never means "unset".
+        let services_url =
+            std::env::var_os(SERVICES_URL_VAR).map(|url| url.into_string().unwrap_or_default());
+        let model_key = std::env::var(MODEL_KEY_VAR).ok();
+        let transport = match services_url {
+            Some(url) => services_door_transport(&url, model_key.as_deref())?,
+            None => hub_transport(
+                &configured_gateway(state_dir).unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned()),
+            )?,
+        };
+        Ok(Self::new(transport))
     }
 
     /// One call: the `data` of a 2xx answer, or why it failed.
@@ -1183,6 +1284,318 @@ mod tests {
         assert!(hub_transport("https://gateway.orbit").is_ok());
         assert!(hub_transport("http://127.0.0.1:8080").is_ok());
         assert!(hub_transport("http://gateway.orbit").is_err());
+    }
+
+    const DOOR: &str = "http://192.168.64.1:8319";
+    const DOOR_KEY: &str = "orbit-model-key-marker-7f3a";
+
+    type SentLog = Arc<std::sync::Mutex<Vec<HttpRequest>>>;
+
+    /// A sender that records each prepared request and answers from `answer`, never the network.
+    fn recording_send(
+        answer: impl Fn(&HttpRequest) -> Result<(u16, Value), http_client::HttpError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (HttpSend, SentLog) {
+        let seen: SentLog = Arc::default();
+        let log = seen.clone();
+        let send: HttpSend = Arc::new(move |request: HttpRequest| {
+            let reply = answer(&request);
+            log.lock().unwrap().push(request);
+            Box::pin(async move {
+                reply.map(|(status, body)| http_client::HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: body.to_string().into_bytes(),
+                    truncated: false,
+                })
+            })
+        });
+        (send, seen)
+    }
+
+    fn ok_data(_: &HttpRequest) -> Result<(u16, Value), http_client::HttpError> {
+        Ok((200, json!({ "data": [] })))
+    }
+
+    /// Each header as `name: value`, the bearer's value included (only the test sees it).
+    fn header_lines(request: &HttpRequest) -> Vec<String> {
+        request
+            .headers
+            .iter()
+            .map(|(name, value)| match value {
+                http_client::HeaderText::Plain(text) => format!("{name}: {text}"),
+                http_client::HeaderText::Secret { prefix, secret } => {
+                    format!("{name}: {prefix}{}", secret.expose())
+                }
+            })
+            .collect()
+    }
+
+    const OWNER: HubOwner<'static> = HubOwner {
+        environment_id: "env-1",
+        thread_id: "thread-1",
+    };
+
+    /// Every annotation route once, so each one's request can be checked.
+    async fn call_every_route(client: &HubAnnotationClient) -> Vec<Result<(), HubCallError>> {
+        let upload = HubUpload {
+            content_type: "image/png",
+            bytes: vec![1, 2, 3],
+        };
+        vec![
+            client.intake(json!({ "a": 1 }), "key-1").await.map(drop),
+            client.list(OWNER, 7).await.map(drop),
+            client.claim(1, OWNER, None).await.map(drop),
+            client
+                .complete(1, OWNER, None, Some("done"))
+                .await
+                .map(drop),
+            client.release(1, OWNER, None, None, false).await.map(drop),
+            client.update(1, OWNER, 2, "new").await.map(drop),
+            client.reassign(1, OWNER, 2, OWNER).await.map(drop),
+            client.upload_screenshot(1, OWNER, upload).await.map(drop),
+            client.delete(1, OWNER).await.map(drop),
+        ]
+    }
+
+    /// With the door configured, every annotation route goes to the door's base with its own
+    /// `/api/v1/annotations` path and the model key as `Authorization: Bearer`.
+    #[tokio::test]
+    async fn services_door_sends_annotation_calls_with_the_bearer() {
+        let (send, seen) = recording_send(ok_data);
+        let transport = services_door_transport_with(DOOR, Some(DOOR_KEY), send).unwrap();
+        call_every_route(&HubAnnotationClient::new(transport)).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 9, "one request per route");
+        let routes: Vec<_> = seen
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url))
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                "POST http://192.168.64.1:8319/api/v1/annotations",
+                "GET http://192.168.64.1:8319/api/v1/annotations?environment_id=env-1&thread_id=thread-1&project_id=7",
+                "POST http://192.168.64.1:8319/api/v1/annotations/1/claim",
+                "POST http://192.168.64.1:8319/api/v1/annotations/1/complete",
+                "POST http://192.168.64.1:8319/api/v1/annotations/1/release",
+                "PATCH http://192.168.64.1:8319/api/v1/annotations/1",
+                "POST http://192.168.64.1:8319/api/v1/annotations/1/reassign",
+                "PUT http://192.168.64.1:8319/api/v1/annotations/1/screenshot?environment_id=env-1&thread_id=thread-1",
+                "DELETE http://192.168.64.1:8319/api/v1/annotations/1?environment_id=env-1&thread_id=thread-1",
+            ]
+        );
+        for request in seen.iter() {
+            let bearer = format!("authorization: Bearer {DOOR_KEY}");
+            let lines = header_lines(request);
+            assert_eq!(
+                lines.iter().filter(|line| **line == bearer).count(),
+                1,
+                "{lines:?}"
+            );
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .any(|(name, value)| *name == "authorization"
+                        && matches!(value, http_client::HeaderText::Secret { .. })),
+                "the bearer is a secret header"
+            );
+        }
+        // The owner is still this server's own id, as the caller gave it.
+        let body = String::from_utf8(seen[2].body.clone().unwrap()).unwrap();
+        assert!(body.contains(r#""environment_id":"env-1""#), "{body}");
+    }
+
+    /// A trailing slash or the default port still names the same door.
+    #[test]
+    fn services_door_accepts_only_a_private_ipv4_http_base() {
+        for (url, base) in [
+            ("http://192.168.64.1:8319", "http://192.168.64.1:8319"),
+            ("http://192.168.64.1:8319/", "http://192.168.64.1:8319"),
+            (" http://10.0.0.2 ", "http://10.0.0.2:80"),
+            ("http://172.16.5.4:9000", "http://172.16.5.4:9000"),
+        ] {
+            assert_eq!(services_door_base(url).as_deref(), Ok(base), "{url}");
+        }
+    }
+
+    /// A door URL that is not plain http to a private IPv4 address is refused: no client, so
+    /// every annotation call fails, and the value is never echoed.
+    #[test]
+    fn services_door_invalid_url_fails_closed() {
+        for url in [
+            "http://8.8.8.8:8319",
+            "http://gateway.orbit",
+            "http://localhost:8319",
+            "http://127.0.0.1:8319",
+            "http://169.254.1.1:8319",
+            "http://[fd00::1]:8319",
+            "https://192.168.64.1:8319",
+            "https://gateway.orbit",
+            "http://192.168.64.1:8319/api",
+            "http://192.168.64.1:8319/?x=1",
+            "http://192.168.64.1:8319/#f",
+            "http://user:pw@192.168.64.1:8319",
+            "ftp://192.168.64.1",
+            "garbage",
+            "",
+        ] {
+            let (send, seen) = recording_send(ok_data);
+            let refused = services_door_transport_with(url, Some(DOOR_KEY), send);
+            let error = refused
+                .err()
+                .unwrap_or_else(|| panic!("{url} was accepted"));
+            assert!(error.contains(SERVICES_URL_VAR), "{error}");
+            assert!(url.is_empty() || !error.contains(url.trim()), "{error}");
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A door without its key is no client at all: nothing is sent, not even to the Gateway.
+    #[test]
+    fn services_door_missing_credential_fails_closed() {
+        for key in [None, Some(""), Some("   ")] {
+            let (send, seen) = recording_send(ok_data);
+            let error = services_door_transport_with(DOOR, key, send)
+                .err()
+                .unwrap_or_else(|| panic!("{key:?} was accepted"));
+            assert!(error.contains(MODEL_KEY_VAR), "{error}");
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A refused or timed-out door is a Hub error after one request to the door: nothing goes
+    /// to `https://gateway.orbit` instead.
+    #[tokio::test]
+    async fn services_door_broken_connection_fails_closed_without_fallback() {
+        let failures = [
+            http_client::HttpError::Connect {
+                host: "192.168.64.1".into(),
+                message: "Connection refused".into(),
+            },
+            http_client::HttpError::Timeout {
+                host: "192.168.64.1".into(),
+            },
+        ];
+        for failure in failures {
+            let (send, seen) = recording_send(move |_| Err(failure.clone()));
+            let transport = services_door_transport_with(DOOR, Some(DOOR_KEY), send).unwrap();
+            let client = HubAnnotationClient::new(transport);
+            for result in call_every_route(&client).await {
+                assert_eq!(result, Err(HubCallError::Unreachable));
+            }
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 9, "one try per call");
+            assert!(
+                seen.iter().all(|r| r
+                    .url
+                    .starts_with("http://192.168.64.1:8319/api/v1/annotations")),
+                "only the door is asked"
+            );
+        }
+    }
+
+    /// Door calls never go through `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, like direct ones.
+    #[tokio::test]
+    async fn services_door_bypasses_the_http_proxy() {
+        let (send, seen) = recording_send(ok_data);
+        let transport = services_door_transport_with(DOOR, Some(DOOR_KEY), send).unwrap();
+        call_every_route(&HubAnnotationClient::new(transport)).await;
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter().all(|r| r.no_proxy),
+            "every request skips the proxy"
+        );
+    }
+
+    /// Without the door, Hub calls go to the Gateway exactly as before: the same URL, the same
+    /// headers in the same order, no bearer, no proxy.
+    #[tokio::test]
+    async fn services_door_unset_keeps_direct_calls_unchanged() {
+        let (send, seen) = recording_send(ok_data);
+        let transport = hub_http_transport(DEFAULT_GATEWAY_URL.to_owned(), None, send);
+        let client = HubAnnotationClient::new(transport);
+        client.intake(json!({ "a": 1 }), "key-1").await.unwrap();
+        let upload = HubUpload {
+            content_type: "image/png",
+            bytes: vec![1],
+        };
+        let _ = client.upload_screenshot(1, OWNER, upload).await;
+        client.list(OWNER, 7).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].url, "https://gateway.orbit/api/v1/annotations");
+        assert_eq!(
+            header_lines(&seen[0]),
+            [
+                "accept: application/json",
+                "idempotency-key: key-1",
+                "content-type: application/json",
+            ]
+        );
+        assert_eq!(seen[0].body.as_deref(), Some(br#"{"a":1}"#.as_slice()));
+        assert_eq!(
+            header_lines(&seen[1]),
+            ["accept: application/json", "content-type: image/png"]
+        );
+        assert_eq!(header_lines(&seen[2]), ["accept: application/json"]);
+        for request in seen.iter() {
+            assert!(request.no_proxy);
+            assert_eq!(
+                request.timeout,
+                Duration::from_secs(REQUEST_TIMEOUT_SECONDS)
+            );
+            assert_eq!(request.max_response_bytes, MAX_RESPONSE_BYTES);
+        }
+        // The Gateway rule is unchanged: plain http only to this machine.
+        assert!(hub_transport("http://192.168.64.1:8319").is_err());
+        assert!(hub_transport(DEFAULT_GATEWAY_URL).is_ok());
+        if std::env::var_os(SERVICES_URL_VAR).is_none() {
+            let dir =
+                std::env::temp_dir().join(format!("conn-orbit-direct-{}", conn_support::uuid_v4()));
+            assert!(HubAnnotationClient::for_server(&dir).is_ok());
+        }
+    }
+
+    /// The key shows up in no error, debug output or failure: only in the header the door gets.
+    #[tokio::test]
+    async fn services_door_never_logs_the_key() {
+        let mut texts = Vec::new();
+        for url in ["http://8.8.8.8", "garbage", ""] {
+            let (send, _) = recording_send(ok_data);
+            texts.extend(services_door_transport_with(url, Some(DOOR_KEY), send).err());
+        }
+        let (send, _) = recording_send(ok_data);
+        texts.extend(services_door_transport_with(DOOR, None, send).err());
+        let (send, seen) = recording_send(|_| {
+            Err(http_client::HttpError::Connect {
+                host: "192.168.64.1".into(),
+                message: "Connection refused".into(),
+            })
+        });
+        let transport = services_door_transport_with(DOOR, Some(DOOR_KEY), send).unwrap();
+        let request = HubRequest {
+            method: "GET",
+            path: "/api/v1/annotations".into(),
+            body: None,
+            upload: None,
+            idempotency_key: None,
+        };
+        texts.extend(transport(request).await.err());
+        let client = HubAnnotationClient::new(transport);
+        texts.push(format!("{client:?}"));
+        texts.push(format!("{:?}", client.list(OWNER, 7).await));
+        for request in seen.lock().unwrap().iter() {
+            texts.push(format!("{request:?}"));
+            texts.push(format!("{:?}", request.headers));
+        }
+        assert!(texts.len() > 6, "{texts:?}");
+        for text in &texts {
+            assert!(!text.contains(DOOR_KEY), "the key leaked: {text}");
+        }
     }
 
     /// The override wins, then the address an earlier link saved; anything else names none.

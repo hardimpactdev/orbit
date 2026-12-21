@@ -247,9 +247,14 @@ async fn cluster_dns_switch_waits_for_the_hub_and_withdraw_restores_the_zone(app
     vpn::cluster_dns_switch(&s, &answer).await.unwrap();
     let sent = agent.runs();
     assert_eq!(sent[1].params["dns"]["suffixes"]["test"], "10.44.0.6");
-    assert_eq!(
-        sent[1].params["dns"]["overrides"]["beast"]["test"],
-        "192.168.1.1"
+    // Cluster members receive the Router's WireGuard address (10.44.0.6), not a LAN override.
+    assert!(
+        sent[1].params["dns"]["overrides"]
+            .get("beast")
+            .and_then(|o| o.get("test"))
+            .is_none(),
+        "{}",
+        sent[1].params["dns"]
     );
     vpn::cluster_dns_withdraw(&s, id).await.unwrap();
     assert_eq!(
@@ -927,9 +932,13 @@ async fn cluster_dns_reaches_the_dns_holder_while_the_hub_takes_no_orders(app: A
     assert_eq!(sent[0].kind, action::DNS_CONVERGE);
     assert_eq!(sent[0].node, "resolver");
     assert_eq!(sent[0].params["zone"]["suffixes"]["test"], "10.44.0.6");
-    assert_eq!(
-        sent[0].params["zone"]["overrides"]["beast"]["test"],
-        "192.168.1.1"
+    assert!(
+        sent[0].params["zone"]["overrides"]
+            .get("beast")
+            .and_then(|o| o.get("test"))
+            .is_none(),
+        "{}",
+        sent[0].params["zone"]
     );
     vpn::cluster_dns_withdraw(&s, id).await.unwrap();
     let last = agent.runs().last().cloned().unwrap();

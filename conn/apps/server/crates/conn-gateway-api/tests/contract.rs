@@ -24,17 +24,10 @@ use serde_json::{Map, Value, json};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-/// `document = "..."` from `openapi.source`: the pinned Orbit `docs/openapi.json`.
+/// Orbit's `docs/openapi.json` in this monorepo, the document the Gateway serves.
 fn document() -> Value {
-    let source = std::fs::read_to_string(format!("{ROOT}/openapi.source")).expect("openapi.source");
-    let path = source
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split('#').next()?.split_once('=')?;
-            (name.trim() == "document").then(|| value.trim().trim_matches('"').to_owned())
-        })
-        .expect("openapi.source names the document");
-    let text = std::fs::read_to_string(format!("{ROOT}/{path}")).expect("docs/openapi.json");
+    let text = std::fs::read_to_string(format!("{ROOT}/../../../../../docs/openapi.json"))
+        .expect("docs/openapi.json");
     serde_json::from_str(&text).expect("the document is JSON")
 }
 

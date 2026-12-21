@@ -42,7 +42,7 @@ class PlannerTests(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         self.workspace = self.make_workspace(self.root / "head")
 
-    def make_workspace(self, root, extra_manifest=""):
+    def make_workspace(self, root, extra_manifest="", *, gateway="orbit-gateway"):
         root.mkdir()
         (root / "Cargo.toml").write_text('[workspace]\nresolver = "3"\n')
         (root / "Cargo.lock").write_text('version = 4\npackage = []\n')
@@ -55,16 +55,47 @@ class PlannerTests(unittest.TestCase):
             manifest.write_text(f'[package]\nname = "{name}"\n{tail}')
             packages.append({"id": name, "name": name, "version": "0.1.0", "dependencies": [],
                              "manifest_path": str(manifest),
-                             "targets": [{"doctest": name not in ("orbit-gateway", PROOF)}]})
+                             "targets": [{"doctest": name not in (gateway, PROOF)}]})
             nodes.append({"id": name, "deps": [
                 {"pkg": dep, "dep_kinds": [{"kind": kind}]} for dep, kind in EDGES.get(name, [])
             ]})
-        (root / "crates/gateway/lib.rs").write_text(
+        (root / NAMES[gateway] / "lib.rs").write_text(
             'const OPENAPI: &str = include_str!("../../docs/openapi.json");\n'
             'const INPUT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../asset.bin"));\n'
         )
         return Workspace(root, {"packages": packages, "workspace_members": list(NAMES),
                                 "resolve": {"nodes": nodes}})
+
+    def test_renamed_gateway_keeps_its_release_token(self):
+        with patch.dict(NAMES), patch.dict(EDGES), \
+                patch.dict(planner.RELEASE_PACKAGES, {"orbit-gateway": "orbit-hub"}):
+            del NAMES["orbit-gateway"]
+            NAMES["orbit-hub"] = "crates/hub"
+            EDGES["orbit-hub"] = EDGES.pop("orbit-gateway")
+            EDGES[PROOF] = [("orbit-hub", None)]
+            current = self.make_workspace(self.root / "renamed", gateway="orbit-hub")
+            base = self.make_workspace(self.root / "base", gateway="orbit-hub")
+            # Exercise the explicit build-script input without an include_str! selecting it too.
+            (current.root / "crates/hub/lib.rs").write_text("")
+            with (current.root / "crates/hub/Cargo.toml").open("a") as manifest:
+                manifest.write('[dev-dependencies]\ntest-support = "1"\n')
+            for path, expected in (
+                ("crates/hub/src/main.rs", ["orbit-gateway"]),
+                ("docs/openapi.json", ["orbit-gateway"]),
+                ("crates/shared/src/lib.rs", ["orbit-gateway", "orbit-agent"]),
+                ("crates/hub/tests/api.rs", []),
+                ("crates/hub/Cargo.toml", []),
+                ("crates/agent/src/main.rs", ["orbit-agent"]),
+            ):
+                with self.subTest(path=path):
+                    result = plan(current, base, {path})
+                    self.assertIn("orbit-hub", result.packages)
+                    self.assertNotIn("orbit-gateway", result.packages)
+                    self.assertEqual(result.releases, expected)
+                    self.assertEqual(plan(current, base, {path}, releases_only=True), expected)
+
+            current.packages["orbit-hub"]["version"] = "0.2.0"
+            self.assertEqual(plan(current, base, {"Cargo.lock"}).releases, ["orbit-gateway"])
 
     def test_release_only_cli_matches_full_output(self):
         root = self.workspace.root

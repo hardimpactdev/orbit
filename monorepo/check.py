@@ -3,7 +3,8 @@
 
     python3 monorepo/check.py plan  [--diff A..B | --paths P... | --worktree]   # which checks a change needs
     python3 monorepo/check.py run   [--diff A..B | --paths P... | --worktree] [--report out.json]
-                                    # either with --task-check: monorepo/task-check.sh's profile (TASK_CHECK_DEFERRED)
+                                    # either with --task-check: monorepo/task-check.sh's profile (TASK_CHECK_DEFERRED;
+                                    # on a Mac only the macOS-only steps, MAC_TASK_CHECK_GROUPS and _STEPS)
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift [--catalogue F]   # conn-gateway-api's operations and pin against Orbit's
@@ -551,7 +552,8 @@ def write_report(report: str | None, results: list[dict], task_check: bool = Fal
 def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_check: bool = False) -> int:
     """`strict` (task checks): a missing tool fails its step, a platform or live step is reported as
     inapplicable (never as passed), and a run with no step or no executed step fails. `task_check` (the
-    --task-check profile) also fails a run with no executed step, strict or not. The exit code follows
+    --task-check profile) also fails a run with no executed step, strict or not, except on a Mac when every step that
+    did not run was deferred to hosted Linux CI or is Linux-only (mac_all_deferred). The exit code follows
     the contract above; each result carries `failure` ("check", "setup" or None) and, when its program ran,
     `exit_code`, the program's own status (negative: the signal that ended it)."""
     results = []
@@ -614,7 +616,11 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         results.append(setup_failure("lockfiles", "unchanged", files=changed))
     failed = [r for r in results if r["result"] == "failed"]
     passed = sum(r["result"] == "passed" for r in results)
-    if (strict or task_check) and not passed and not failed:
+    if task_check and IS_MAC and not passed and not failed and mac_all_deferred(results):
+        # Nothing here applies to macOS: hosted Linux CI runs every selected step. A pass that claims no step passed.
+        deferred = sum("reason" in r for r in results)
+        print(f"0 steps ran locally: no macOS-only check applies; {deferred} deferred to hosted Linux CI")
+    elif (strict or task_check) and not passed and not failed:
         print("FAIL  no check step ran: every selected step is inapplicable, skipped or deferred here")
         results.append(setup_failure("task-check", "executed", message="no check step ran"))
         failed = [results[-1]]
@@ -661,14 +667,43 @@ TASK_CHECK_DEFERRED = {
 }
 DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
 
+# --task-check on a Mac: a macOS task VM (two slots per host) runs only what needs macOS, plus the offline prose check
+# that a prose-only change selects. Every other step Linux can run is deferred to hosted Linux CI, which runs it for
+# every pull request; compiling Orbit's Linux crates, Conn's core and server or the contracts on a Mac checks nothing
+# CI does not. Whole groups by name, single steps by (group, label).
+MAC_TASK_CHECK_GROUPS = {"conn-desktop", "orbit-macos", "prose"}
+MAC_TASK_CHECK_STEPS = {("orbit", "macOS agent tests"), ("conn-ios", "ConnCore.xcframework")}
+MAC_DEFERRED_REASON = "deferred to hosted Linux CI in macOS --task-check mode"
+
+
+def mac_task_check_step(s: Step) -> bool:
+    return s.group in MAC_TASK_CHECK_GROUPS or (s.group, s.label) in MAC_TASK_CHECK_STEPS
+
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
-    """The task check's selection: TASK_CHECK_DEFERRED steps marked deferred, every other step unchanged. A step this
-    platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
+    """The task check's selection. On Linux: TASK_CHECK_DEFERRED steps marked deferred, every other step unchanged. On a
+    Mac: every step but the macOS-only ones marked deferred (MAC_TASK_CHECK_GROUPS, MAC_TASK_CHECK_STEPS). Either way a
+    step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
     for s in steps:
-        if (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED and not (s.needs and s.kind == "platform"):
+        if s.needs and s.kind == "platform":
+            continue
+        if IS_MAC:
+            if not mac_task_check_step(s):
+                s.deferred = MAC_DEFERRED_REASON
+        elif (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED:
             s.deferred = DEFERRED_REASON
     return steps
+
+
+def mac_all_deferred(results: list[dict]) -> bool:
+    """Whether a macOS --task-check run that executed nothing is still honest: at least one step was deferred to hosted
+    Linux CI, and no step a Mac should run was blocked. Only a Linux-only platform step (`needs` "linux ...", which
+    hosted Linux CI runs) may sit beside the deferred ones; a step that needs macOS, Swift, Xcode or any other missing
+    tool or service fails the run closed."""
+    deferred = any(r["result"] == "skipped" and "reason" in r for r in results)
+    blocked = any(r["result"] in ("inapplicable", "skipped") and "reason" not in r
+                  and not str(r.get("needs", "")).startswith("linux") for r in results)
+    return deferred and not blocked
 
 
 def print_plan(steps: list[Step], info: dict) -> None:
@@ -774,20 +809,14 @@ def load_inventory_module():
 
 
 def cmd_api_drift(catalogue: Path | None = None) -> int:
-    """conn-gateway-api's operation list and pin against the document Orbit's Gateway serves.
+    """conn-gateway-api's operation list against the document Orbit's Gateway serves, docs/openapi.json.
 
-    Generated and `contract` ids must be served, `unsupported` ids must not be, and both pins
-    (openapi.source and the generated tests/openapi.sha256) must be the sha256 of docs/openapi.json.
-    A `contract <id>` is defined once in Rust in contracts/gateway-operations (the Gateway answers
+    Generated and `contract` ids must be served, and `unsupported` ids must not be. Nothing pins the
+    whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/gateway-operations (the Gateway answers
     from it and the exporter writes it into the document), so its definition must name that id. contracts/check-gateway-api.sh proves the same
     from the served bytes; the generator checks each contract's method and path."""
     api = ROOT / "conn/apps/server/crates/conn-gateway-api"
-    source = (api / "openapi.source").read_text()
-    document_rel = re.search(r'^document = "([^"]+)"', source, re.M)
-    document = (api / document_rel.group(1)).resolve() if document_rel else ROOT / "docs/openapi.json"
-    pinned = re.search(r'^sha256 = "([0-9a-f]{64})"', source, re.M)
-    test_pin_file = api / "tests/openapi.sha256"
-    test_pin = test_pin_file.read_text().strip() if test_pin_file.is_file() else ""
+    document = ROOT / "docs/openapi.json"
     raw = document.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     orbit = operation_ids(json.loads(raw))
@@ -809,8 +838,7 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
         else:
             generated.append(words[0])
     defined = shared_operation_ids()
-    print(f"document: {document.relative_to(ROOT)} sha256 {digest}; conn-gateway-api pin {pinned.group(1) if pinned else 'none'}"
-          f", tests/openapi.sha256 {test_pin or 'none'}")
+    print(f"document: {document.relative_to(ROOT)} sha256 {digest}")
     print(f"generated: {len(generated)}; contract ({SHARED_OPERATIONS}): {len(contract)}; "
           f"unsupported: {len(unsupported)}, of them still called by Conn (GAP): {len(gaps)}; "
           f"listed: {len(generated) + len(contract) + len(unsupported)}")
@@ -824,12 +852,6 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     problems += [f"contract but not served: {o}" for o in contract if o not in orbit]
     problems += [f"contract but not defined in {SHARED_OPERATIONS}: {o}" for o in contract if o not in defined]
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
-    if not pinned or pinned.group(1) != digest:
-        problems.append("conn-gateway-api's pin is not the sha256 of the document; from the repository root run "
-                        "dev/regenerate-gateway-api-pins.sh (AGENTS.orbit.md#gateway-api-pins)")
-    if test_pin != digest:
-        problems.append("conn-gateway-api's tests/openapi.sha256 is not the sha256 of the document; from the repository "
-                        "root run dev/regenerate-gateway-api-pins.sh (AGENTS.orbit.md#gateway-api-pins)")
     # The joined inventory of every Gateway operation (contracts/gateway_inventory.py): counts here, the full JSON from
     # its `report`. Without a catalogue it checks the document against the registering source; with the one the
     # Gateway's route export test wrote, against the real router too.
@@ -925,7 +947,8 @@ def main() -> int:
         g.add_argument("--paths", nargs="+")
         g.add_argument("--worktree", action="store_true", help="uncommitted changes only")
         p.add_argument("--task-check", action="store_true",
-                       help="monorepo/task-check.sh's profile: skip the steps hosted CI runs (TASK_CHECK_DEFERRED)")
+                       help="monorepo/task-check.sh's profile: skip the steps hosted CI runs (TASK_CHECK_DEFERRED; "
+                            "on a Mac every step but the macOS-only ones)")
         if name == "run":
             p.add_argument("--report", help="write the outcome and step results as JSON, also on a setup failure")
             p.add_argument("--group", action="append", help="run only these groups")

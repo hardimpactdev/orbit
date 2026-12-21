@@ -5,12 +5,16 @@ use crate::servers::{
     McpRow, McpServerDraft, McpTransport, duplicate_server, new_mcp_server, project_mcp_servers,
 };
 use crate::store::{McpProjectServers, McpServerStore};
+use crate::store::{STORE_LOCK_TIMEOUT, StoreLockWait};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -247,9 +251,52 @@ pub(super) struct Editor {
     path: Option<PathBuf>,
     route: Arc<Mutex<Option<Route>>>,
     visible: Arc<std::sync::atomic::AtomicBool>,
+    /// Moves on every loss of authority (a new owner or project, no context, hidden, a revoked
+    /// confirmation): a store write that waited for the file lock commits only when it has not
+    /// moved since the write began.
+    authority: Arc<AtomicU64>,
 }
 
+/// What a store write was authorized under, checked again under the file lock.
+#[derive(Clone)]
+struct Authority {
+    editor: Editor,
+    epoch: u64,
+    owner: Arc<str>,
+    project: String,
+    needs_visible: bool,
+}
+
+impl Authority {
+    fn holds(&self) -> bool {
+        self.editor.authority.load(Ordering::Acquire) == self.epoch
+            && (!self.needs_visible || self.editor.visible.load(Ordering::Acquire))
+            && self
+                .editor
+                .route
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|r| r.owner == self.owner && r.project == self.project)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.holds() {
+            Ok(())
+        } else {
+            Err(AUTHORITY_LOST.into())
+        }
+    }
+}
+
+/// A store write whose editor, context or attachment changed while it waited.
+pub(crate) const AUTHORITY_LOST: &str = "The MCP panel context changed; nothing was saved.";
+
 impl Editor {
+    fn revoke(&self) {
+        self.authority.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// The outer option distinguishes an unbound test/embedded bridge from a desktop bridge.
     pub(super) fn runtime_root(&self, project: &str) -> Result<Option<Option<String>>, String> {
         if self.path.is_none() {
@@ -296,7 +343,7 @@ impl Editor {
         let _owner = route.as_ref().filter(|r| {
             r.owner.as_ref() == owner
                 && r.project == project
-                && self.visible.load(std::sync::atomic::Ordering::Acquire)
+                && self.visible.load(Ordering::Acquire)
         })?;
         Some(f())
     }
@@ -319,13 +366,47 @@ impl McpBridge {
             .route
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        self.editor.revoke();
     }
 
-    /// Only a visible panel edits settings; agent actions need no visible panel.
+    /// Only a visible panel edits settings; agent actions need no visible panel. Hiding the
+    /// panel also fails a settings write still waiting for the store's lock.
     pub fn set_config_visible(&self, visible: bool) {
+        self.editor.visible.store(visible, Ordering::Release);
+        if !visible {
+            self.editor.revoke();
+        }
+    }
+
+    /// Whether the editor is visible now.
+    pub fn config_visible(&self) -> bool {
+        self.editor.visible.load(Ordering::Acquire)
+    }
+
+    /// Forgets a previewed legacy assignment, so its confirmation must be previewed again, and
+    /// fails an assignment or settings write still waiting for the store's lock. The host calls
+    /// it when the shell that saw the preview is gone.
+    pub fn clear_pending_assignment(&self) {
+        if let Some(route) = self
+            .editor
+            .route
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            route.assignment_previewed = false;
+        }
+        self.editor.revoke();
+    }
+
+    /// Whether a previewed legacy assignment awaits its confirmation.
+    pub fn assignment_pending(&self) -> bool {
         self.editor
-            .visible
-            .store(visible, std::sync::atomic::Ordering::Release);
+            .route
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|route| route.assignment_previewed)
     }
 
     /// Enables native settings edits at the same store as this bridge's loader.
@@ -350,6 +431,7 @@ impl McpBridge {
         {
             route.root = root.map(Path::to_owned);
         } else {
+            self.editor.revoke();
             *bound = Some(Route {
                 assignment_previewed: false,
                 owner: owner.into(),
@@ -359,7 +441,88 @@ impl McpBridge {
         }
     }
 
+    fn authority(&self, needs_visible: bool) -> Option<Authority> {
+        let route = self
+            .editor
+            .route
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let route = route.as_ref()?;
+        Some(Authority {
+            editor: self.editor.clone(),
+            epoch: self.editor.authority.load(Ordering::Acquire),
+            owner: Arc::clone(&route.owner),
+            project: route.project.clone(),
+            needs_visible,
+        })
+    }
+
     pub(super) fn assign_legacy(&self, scope: ConfigScope, confirm: bool) -> Result<Value, String> {
+        let path = self
+            .editor
+            .path
+            .clone()
+            .ok_or("Saved-server store unavailable.")?;
+        // The route lock is never held across the store's file lock: a writer in another process
+        // must not stall a revocation here.
+        let (authority, env, raw, previewed) = {
+            let mut bound = self
+                .editor
+                .route
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let route = bound
+                .as_mut()
+                .filter(|r| r.owner.as_ref() == scope.owner_key && r.project == scope.project_key)
+                .ok_or("The MCP panel context changed.")?;
+            let (env, raw) = route
+                .project
+                .split_once(':')
+                .filter(|(env, raw)| {
+                    !env.is_empty()
+                        && !raw.is_empty()
+                        && route
+                            .owner
+                            .split_once(':')
+                            .is_some_and(|(owner_env, _)| owner_env == *env)
+                })
+                .ok_or("No environment-scoped project is bound.")?;
+            let (env, raw) = (env.to_owned(), raw.to_owned());
+            let previewed = confirm && std::mem::take(&mut route.assignment_previewed);
+            let authority = Authority {
+                editor: self.editor.clone(),
+                epoch: self.editor.authority.load(Ordering::Acquire),
+                owner: Arc::clone(&route.owner),
+                project: route.project.clone(),
+                needs_visible: false,
+            };
+            (authority, env, raw, previewed)
+        };
+        if confirm {
+            if !previewed {
+                return Err("Preview the assignment before confirming.".into());
+            }
+            let cancelled = || !authority.holds();
+            McpServerStore::transact_file_with(
+                &path,
+                &authority.project,
+                StoreLockWait {
+                    timeout: STORE_LOCK_TIMEOUT,
+                    cancelled: &cancelled,
+                },
+                |store, key| {
+                    authority.check()?;
+                    store
+                        .assign_legacy_project(&env, &raw, key)?
+                        .then_some(())
+                        .ok_or_else(|| "No legacy servers available.".into())
+                },
+            )?;
+            return Ok(json!({"assigned": true}));
+        }
+        let count = McpServerStore::load_from_file(&path)?
+            .unclaimed_legacy_project(&env, &raw, &authority.project)
+            .unwrap_or_default();
         let mut bound = self
             .editor
             .route
@@ -367,40 +530,9 @@ impl McpBridge {
             .unwrap_or_else(PoisonError::into_inner);
         let route = bound
             .as_mut()
-            .filter(|r| r.owner.as_ref() == scope.owner_key && r.project == scope.project_key)
+            .filter(|_| authority.editor.authority.load(Ordering::Acquire) == authority.epoch)
+            .filter(|r| r.owner == authority.owner && r.project == authority.project)
             .ok_or("The MCP panel context changed.")?;
-        let (env, raw) = route
-            .project
-            .split_once(':')
-            .filter(|(env, raw)| {
-                !env.is_empty()
-                    && !raw.is_empty()
-                    && route
-                        .owner
-                        .split_once(':')
-                        .is_some_and(|(owner_env, _)| owner_env == *env)
-            })
-            .ok_or("No environment-scoped project is bound.")?;
-        let path = self
-            .editor
-            .path
-            .as_deref()
-            .ok_or("Saved-server store unavailable.")?;
-        if confirm {
-            if !std::mem::take(&mut route.assignment_previewed) {
-                return Err("Preview the assignment before confirming.".into());
-            }
-            McpServerStore::transact_file(path, &route.project, |store, key| {
-                store
-                    .assign_legacy_project(env, raw, key)?
-                    .then_some(())
-                    .ok_or_else(|| "No legacy servers available.".into())
-            })?;
-            return Ok(json!({"assigned": true}));
-        }
-        let count = McpServerStore::load_from_file(path)?
-            .unclaimed_legacy_project(env, raw, &route.project)
-            .unwrap_or_default();
         route.assignment_previewed = count > 0;
         Ok(json!({"count": count, "environment": env, "project": raw, "assigned": false}))
     }
@@ -426,23 +558,31 @@ impl McpBridge {
         scope: ConfigScope,
         change: Option<Change>,
     ) -> Result<(Value, Option<String>), String> {
-        let route = self
-            .editor
-            .route
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let route = route
-            .as_ref()
-            .filter(|r| r.owner.as_ref() == scope.owner_key && r.project == scope.project_key)
-            .ok_or("The panel context changed. Reload the server settings.")?;
-        if change.is_some()
-            && !self
+        // A copy of the route: its lock is never held across the store's file lock.
+        let route = {
+            let route = self
                 .editor
-                .visible
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
+                .route
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let route = route
+                .as_ref()
+                .filter(|r| r.owner.as_ref() == scope.owner_key && r.project == scope.project_key)
+                .ok_or("The panel context changed. Reload the server settings.")?;
+            Route {
+                assignment_previewed: false,
+                owner: Arc::clone(&route.owner),
+                project: route.project.clone(),
+                root: route.root.clone(),
+            }
+        };
+        if change.is_some() && !self.editor.visible.load(Ordering::Acquire) {
             return Err("Open the MCP panel before editing its settings.".into());
         }
+        let authority = self
+            .authority(change.is_some())
+            .filter(|a| a.owner == route.owner && a.project == route.project)
+            .ok_or("The panel context changed. Reload the server settings.")?;
         let path = self
             .editor
             .path
@@ -459,25 +599,37 @@ impl McpBridge {
             } else {
                 Vec::new()
             };
-            McpServerStore::transact_file(path, &route.project, move |store, key| {
-                let project = store.project_mut(key);
-                let id = change.existing_id().map(str::to_owned);
-                let settings = |project: &McpProjectServers| {
-                    id.as_ref()
-                        .and_then(|id| project.servers.iter().find(|row| &row.id == id))
-                        .map(|d| {
-                            crate::servers::to_desktop_mcp_server(d, None)
-                                .map(|s| crate::servers::effective_server_fingerprint(&s))
-                        })
-                };
-                let before = settings(project);
-                change.apply(project, imports)?;
-                Ok(if before != settings(project) {
-                    id
-                } else {
-                    None
-                })
-            })
+            let check = authority.clone();
+            let cancelled = || !authority.holds();
+            McpServerStore::transact_file_with(
+                path,
+                &route.project,
+                StoreLockWait {
+                    timeout: STORE_LOCK_TIMEOUT,
+                    cancelled: &cancelled,
+                },
+                move |store, key| {
+                    // Checked under the lock, before anything is written.
+                    check.check()?;
+                    let project = store.project_mut(key);
+                    let id = change.existing_id().map(str::to_owned);
+                    let settings = |project: &McpProjectServers| {
+                        id.as_ref()
+                            .and_then(|id| project.servers.iter().find(|row| &row.id == id))
+                            .map(|d| {
+                                crate::servers::to_desktop_mcp_server(d, None)
+                                    .map(|s| crate::servers::effective_server_fingerprint(&s))
+                            })
+                    };
+                    let before = settings(project);
+                    change.apply(project, imports)?;
+                    Ok(if before != settings(project) {
+                        id
+                    } else {
+                        None
+                    })
+                },
+            )
             .map_err(|e| {
                 if e.starts_with("could not ") {
                     "Could not save the MCP server settings.".to_owned()

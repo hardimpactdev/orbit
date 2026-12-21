@@ -75,8 +75,10 @@ workspace_version = replaced('license = "MIT"\nversion = "0.1.0"\n', 'license = 
 
 def workspace_lock(old: bytes) -> bytes:
     """The lockfile `cargo metadata --offline` writes for workspace_version: every root member that
-    inherits the version (orbit-gateway-operations and orbit-github-pr keep their own 0.1.0), and no registry package."""
-    new, count = re.subn(rb'(\[\[package\]\]\nname = "(?!orbit-gateway-operations"|orbit-github-pr")[^"]+"\n)'
+    inherits the version (orbit-gateway-operations, orbit-hub-operations and orbit-github-pr keep their own 0.1.0), and
+    no registry package."""
+    new, count = re.subn(rb'(\[\[package\]\]\nname = '
+                         rb'"(?!orbit-gateway-operations"|orbit-hub-operations"|orbit-github-pr")[^"]+"\n)'
                          rb'version = "0\.1\.0"\n(?!source = )', rb'\1version = "0.1.1"\n', old)
     assert count, "no workspace member at 0.1.0"
     return new

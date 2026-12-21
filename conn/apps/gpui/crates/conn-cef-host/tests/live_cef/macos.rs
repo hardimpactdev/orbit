@@ -194,6 +194,18 @@ const SCENARIOS: &[(&str, Scenario)] = &[
         "a_staged_host_spawns_renderers_after_commander_is_deleted",
         a_staged_host_spawns_renderers_after_commander_is_deleted,
     ),
+    (
+        "an_unlocked_page_survives_detach_connect_or_start_and_attach",
+        an_unlocked_page_survives_detach_connect_or_start_and_attach,
+    ),
+    (
+        "a_locked_document_stays_locked_across_detach_and_reattach",
+        a_locked_document_stays_locked_across_detach_and_reattach,
+    ),
+    (
+        "a_stale_dev_bundle_is_replaced_by_a_restaged_host",
+        a_stale_dev_bundle_is_replaced_by_a_restaged_host,
+    ),
     // Last: it covers every scenario before it.
     (
         "a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies",
@@ -825,6 +837,14 @@ fn respond(mut stream: TcpStream) {
         return;
     }
     let (status, body) = match path.as_str() {
+        "/persist" => (
+            "200 OK",
+            "<!doctype html><html><head><title>persist</title></head>\
+             <body style=\"margin:0;height:6000px;background:rgb(255,255,255)\">\
+             <input id=\"field\" value=\"\" \
+             style=\"position:fixed;left:0;top:0;width:300px;height:30px\">\
+             <script>window.__ws = [];</script></body></html>",
+        ),
         "/cursor" => (
             "200 OK",
             "<!doctype html><html><head><title>cursor</title></head>\
@@ -5056,6 +5076,518 @@ fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Sessi
         staging_lock_is_free(&stage_dir).expect("probe the staging lock"),
         "its staging lock went with it"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reattach and replacement through `HostSession::connect_or_start` (CEF Host 3b-ii)
+// ---------------------------------------------------------------------------------------------
+
+/// SHA-1 of `data` (FIPS 180-1), for the WebSocket handshake of [`serve_ws`] only.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let mut message = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bits.to_be_bytes());
+    for chunk in message.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (slot, add) in h.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (chunk, word) in out.chunks_mut(4).zip(h) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Standard base64 with padding.
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(TABLE[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A WebSocket server on `127.0.0.1` for one client: it completes the handshake and then sends
+/// each string the returned sender gets as a text frame, keeping the connection open for as long
+/// as the test runs.
+fn serve_ws() -> (u16, mpsc::Sender<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws");
+    let port = listener.local_addr().expect("addr").port();
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => return,
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let key = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let accept = base64(&sha1(
+            format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+        ));
+        let _ = write!(
+            stream,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        // Drain whatever the client sends, so it never blocks.
+        if let Ok(mut reader) = stream.try_clone() {
+            std::thread::spawn(move || {
+                let mut sink = [0u8; 1024];
+                while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+            });
+        }
+        for text in rx {
+            let mut frame = vec![0x81, u8::try_from(text.len()).expect("short frame")];
+            frame.extend_from_slice(text.as_bytes());
+            if stream.write_all(&frame).is_err() {
+                return;
+            }
+        }
+    });
+    (port, tx)
+}
+
+/// An unbundled development host (this build's `conn-cef-host`), as `connect_or_start` launches
+/// and reattaches to it, on `<root>/<name>-ns` and `<root>/<name>-profile`.
+fn persistent_launch(
+    root: &Path,
+    name: &str,
+) -> (
+    conn_web::host_client::HostCommand,
+    conn_web::host_client::HostOptions,
+) {
+    let command = conn_web::host_client::HostCommand::development(PathBuf::from(env!(
+        "CARGO_BIN_EXE_conn-cef-host"
+    )));
+    let mut options = conn_web::host_client::HostOptions::new(
+        root.join(format!("{name}-ns")),
+        root.join(format!("{name}-profile")),
+    );
+    options.extra_args = ["--test-hooks", "--frame-interval-ms", "16"]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    options.stall_timeout = START_TIMEOUT;
+    (command, options)
+}
+
+fn connect_or_start(
+    command: &conn_web::host_client::HostCommand,
+    options: &conn_web::host_client::HostOptions,
+) -> conn_web::host_client::HostSession {
+    conn_web::host_client::HostSession::connect_or_start(command, options, &mut |_| {})
+        .expect("connect_or_start")
+}
+
+/// Every `Load` event (and document commit) of `page` in `events`: a reattach must cause none.
+fn loads_of(events: &[HostToClient], page: PageId) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            HostToClient::Load(
+                LoadEvent::Start { page: p, .. }
+                | LoadEvent::End { page: p, .. }
+                | LoadEvent::Error { page: p, .. },
+            ) if *p == page => Some(format!("{event:?}")),
+            HostToClient::DocumentCommitted(commit) if commit.page == page => {
+                Some(format!("{event:?}"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Types `text` into the focused element with trusted key events.
+fn type_text(page: &PageHandle, text: &str) {
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    for c in text.chars() {
+        let code = u32::from(c.to_ascii_uppercase());
+        for (phase, text) in [
+            // The character comes once, with `Char`.
+            (conn_web_proto::KeyPhase::Down, None),
+            (conn_web_proto::KeyPhase::Char, Some(c.to_string())),
+            (conn_web_proto::KeyPhase::Up, None),
+        ] {
+            page.input(InputEvent::Key {
+                phase,
+                key_code: code,
+                text,
+                modifiers: Modifiers::default(),
+            })
+            .expect("key");
+        }
+    }
+}
+
+/// (3b-ii a) A Commander detaches from its host, the next one finds it with
+/// `connect_or_start` (attached, same pid) and reattaches the page as controller: the DOM, the
+/// typed input, the scroll position, the JS heap, a session cookie and a live WebSocket all
+/// survive with no load event at all; the controller's emulation is reset with its epoch, and a
+/// command under the old epoch is refused `StaleEpoch`.
+fn an_unlocked_page_survives_detach_connect_or_start_and_attach(session: &mut Session) {
+    let root = session.root();
+    let (command, options) = persistent_launch(&root, "pa");
+    let first = connect_or_start(&command, &options);
+    assert!(!first.is_attached(), "nobody served: launched");
+    let pid = first.pid();
+    let origin = session.site_a.clone();
+    let url = format!("{origin}/persist");
+    let (page, document) = open_page(first.proxy(), &url);
+    let id = page.id();
+    let old_epoch = page.epoch().expect("the creator controls the page");
+
+    let (ws_port, ws) = serve_ws();
+    let run =
+        |page: &PageHandle, source: &str| value(page, document, &origin, &main_world(), source);
+    run(
+        &page,
+        &format!(
+            "window.__sock = new WebSocket('ws://127.0.0.1:{ws_port}/live'); \
+             __sock.onmessage = (e) => __ws.push(e.data); 1"
+        ),
+    );
+    wait_value(&page, document, &origin, "__sock.readyState", &json!(1));
+    ws.send("before".into()).expect("ws send");
+    wait_value(&page, document, &origin, "__ws.join(',')", &json!("before"));
+    run(
+        &page,
+        "window.__heap = { n: 41 }; document.body.dataset.kept = 'yes'; \
+         document.cookie = 'conn_session=alive; Path=/'; \
+         document.getElementById('field').focus(); 1",
+    );
+    type_text(&page, "typed");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "document.getElementById('field').value",
+        &json!("typed"),
+    );
+    run(&page, "window.scrollTo(0, 1234); 1");
+    wait_value(&page, document, &origin, "window.scrollY", &json!(1234));
+    let emulated = page
+        .cdp(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": 320, "height": 200, "deviceScaleFactor": 1, "mobile": false }),
+        )
+        .expect("emulate");
+    assert!(
+        matches!(emulated, conn_web_proto::CdpOutcome::Ok { .. }),
+        "{emulated:?}"
+    );
+    wait_value(&page, document, &origin, "window.innerWidth", &json!(320));
+    assert_no_native_windows(&page, "the persistent host");
+
+    // Commander goes: the session only detaches.
+    drop(page);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!reaped(pid), "the host outlives its Commander");
+
+    // The next Commander finds it.
+    let second = connect_or_start(&command, &options);
+    assert!(second.is_attached(), "attached, not launched");
+    assert_eq!(second.pid(), pid, "the same host");
+    let page = second
+        .proxy()
+        .attach(id, Role::Controller)
+        .expect("reattach as controller");
+    let new_epoch = page.epoch().expect("controller again");
+    assert_ne!(new_epoch, old_epoch, "a new controller epoch");
+    assert_eq!(
+        page.snapshot().and_then(|s| s.document),
+        Some(document),
+        "the same document"
+    );
+    let events = collect(second.proxy(), Duration::from_millis(800));
+    assert_eq!(
+        loads_of(&events, id),
+        Vec::<String>::new(),
+        "no synthetic load across detach, connect_or_start and attach"
+    );
+    assert_eq!(
+        run(
+            &page,
+            "[__heap.n + 1, document.body.dataset.kept, \
+              document.getElementById('field').value, window.scrollY, __sock.readyState, \
+              document.cookie.includes('conn_session=alive')]"
+        ),
+        json!([42, "yes", "typed", 1234, 1, true]),
+        "heap, DOM, typed input, scroll, socket and session cookie survive"
+    );
+    wait_value(&page, document, &origin, "window.innerWidth", &json!(WIDTH));
+    ws.send("after".into()).expect("ws send");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "__ws.join(',')",
+        &json!("before,after"),
+    );
+
+    // The old epoch is refused.
+    second
+        .proxy()
+        .send(&ClientToHost::Navigate {
+            page: id,
+            epoch: old_epoch,
+            url: format!("{origin}/plain?stale-epoch"),
+        })
+        .expect("send");
+    wait_event_in(
+        second.proxy(),
+        "the StaleEpoch refusal",
+        |event| match event {
+            HostToClient::Rejected {
+                page: Some(p),
+                reason: RejectReason::StaleEpoch,
+                ..
+            } if *p == id => Some(()),
+            _ => None,
+        },
+    );
+    let events = collect(second.proxy(), Duration::from_millis(500));
+    assert_eq!(
+        loads_of(&events, id),
+        Vec::<String>::new(),
+        "nothing loaded"
+    );
+    assert_eq!(page.snapshot().expect("snapshot").url, url, "still there");
+    assert_no_native_windows(&page, "the reattached host");
+    page.close().expect("close");
+    assert_eq!(
+        second.shutdown(),
+        None,
+        "an attached host: no status of ours"
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !reaped(pid) {
+        assert!(Instant::now() < deadline, "the host exited and was reaped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// (3b-ii b) A credential-locked document stays locked across detach and reattach: no load,
+/// scripts and locked CDP refused `CredentialLocked`, until the next navigation unlocks.
+fn a_locked_document_stays_locked_across_detach_and_reattach(session: &mut Session) {
+    let root = session.root();
+    let (command, options) = persistent_launch(&root, "pl");
+    let first = connect_or_start(&command, &options);
+    let pid = first.pid();
+    let origin = session.site_a.clone();
+    let url = format!("{origin}/cred/login");
+    let (page, document) = open_page(first.proxy(), &url);
+    let id = page.id();
+    assert_eq!(
+        fill(
+            &page,
+            document,
+            &origin,
+            CredentialField::Password,
+            auto(false),
+            true
+        ),
+        FillCredentialOutcome::Filled { locked: true },
+        "the password fills and locks the document"
+    );
+    assert!(locked(&page), "locked");
+    drop(page);
+    drop(first);
+
+    let second = connect_or_start(&command, &options);
+    assert!(second.is_attached(), "attached");
+    assert_eq!(second.pid(), pid, "the same host");
+    let page = second
+        .proxy()
+        .attach(id, Role::Controller)
+        .expect("reattach");
+    assert!(locked(&page), "still locked after the reattach");
+    assert_eq!(
+        page.snapshot().and_then(|s| s.document),
+        Some(document),
+        "the same document"
+    );
+    let events = collect(second.proxy(), Duration::from_millis(800));
+    assert_eq!(
+        loads_of(&events, id),
+        Vec::<String>::new(),
+        "no synthetic load"
+    );
+    refused_locked(
+        page.execute_js(document, &origin, main_world(), "pw.value", JS_TIMEOUT_MS),
+        "ExecuteJs after the reattach",
+    );
+    for method in [
+        "Runtime.evaluate",
+        "DOM.getDocument",
+        "Page.captureScreenshot",
+    ] {
+        refused_locked(page.cdp(method, json!({"expression": "1"})), method);
+    }
+    // The next navigation unlocks.
+    let next = format!("{origin}/plain?after-lock");
+    page.navigate(&next).expect("navigate");
+    let fresh = wait_event_in(second.proxy(), "the next document", |event| match event {
+        HostToClient::DocumentCommitted(commit) if commit.page == id && commit.url == next => {
+            Some(commit.document)
+        }
+        _ => None,
+    });
+    wait_unlocked(&page, "the next document");
+    assert_eq!(
+        value(&page, fresh, &origin, &main_world(), "1 + 1"),
+        json!(2),
+        "scripts run again"
+    );
+    assert_no_native_windows(&page, "the locked-page host");
+    page.close().expect("close");
+    second.shutdown();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !reaped(pid) {
+        assert!(Instant::now() < deadline, "the host exited and was reaped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// (3b-ii c) A bundled development Commander whose staged host is stale (its source bundle
+/// changed) replaces it: the old host gets `Replaced` and exits, the bundle is staged again, and
+/// a new host runs from it.
+fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
+    use conn_web::host_client::{HostCommand, HostOptions};
+    use conn_web::spawn::process_path;
+
+    let root = session.root();
+    let apps = root.join("reboot-apps");
+    let commander = write_dev_commander(&apps);
+    let command = HostCommand::for_commander(&commander).expect("a development Commander");
+    let source = apps
+        .join("Commander.app/Contents/Helpers")
+        .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
+    let stage_dir = root.join("reboot-cef").join("host-staged-dev");
+    let mut options = HostOptions::new(root.join("rb-ns"), root.join("rb-profile"));
+    options.stage_dir = Some(stage_dir.clone());
+    options.extra_args = ["--test-hooks", "--frame-interval-ms", "16"]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    options.stall_timeout = START_TIMEOUT;
+    let first = connect_or_start(&command, &options);
+    let old = first.pid();
+    let staged = stage_dir.canonicalize().expect("staging dir");
+    assert!(
+        process_path(old).is_some_and(|exe| exe.starts_with(&staged)),
+        "the first host runs from the staged copy"
+    );
+    drop(first);
+    // Reattaching to a current copy keeps the host.
+    let again = connect_or_start(&command, &options);
+    assert!(again.is_attached(), "a current copy is attached to");
+    assert_eq!(again.pid(), old, "the same host");
+    drop(again);
+
+    // The source bundle moves on: the staged copy is stale.
+    let plist = source.join("Contents/Info.plist");
+    let mut text = std::fs::read_to_string(&plist).expect("plist");
+    text.push_str("<!-- rebuilt -->\n");
+    std::fs::write(&plist, text.as_bytes()).expect("plist");
+    let session_b = connect_or_start(&command, &options);
+    assert!(!session_b.is_attached(), "a new host was launched");
+    let new = session_b.pid();
+    assert_ne!(new, old, "a new pid");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !reaped(old) {
+        assert!(Instant::now() < deadline, "the replaced host exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::read_to_string(
+            stage_dir
+                .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME)
+                .join("Contents/Info.plist")
+        )
+        .expect("staged plist"),
+        text,
+        "the bundle was staged again"
+    );
+    assert!(
+        process_path(new).is_some_and(|exe| exe.starts_with(&staged)),
+        "the new host runs from the new staged copy"
+    );
+    let url = format!("{}/plain?rebooted", session.site_a);
+    let (page, document) = open_page(session_b.proxy(), &url);
+    assert_eq!(
+        value(&page, document, &session.site_a, &main_world(), "1 + 1"),
+        json!(2),
+        "the new host runs pages"
+    );
+    assert_no_native_windows(&page, "the rebooted host");
+    page.close().expect("close");
+    let status = session_b.shutdown().expect("our child");
+    assert!(status.success(), "{status}");
 }
 
 /// Waits for the next frame snapshot of `page` that `want` accepts.

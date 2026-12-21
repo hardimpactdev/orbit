@@ -769,7 +769,7 @@ async fn task_teardown_safety_a_merged_parked_task_is_woken_once_read_and_remove
     .await;
     assert_eq!(
         observed.state,
-        orbit_gateway_operations::task::TaskInstanceState::Asleep
+        orbit_hub_operations::task::TaskInstanceState::Asleep
     );
     assert_eq!(calls_of(&fake, "instance_wake"), 0);
 

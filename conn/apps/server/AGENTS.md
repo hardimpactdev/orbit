@@ -148,7 +148,7 @@ Keep provider instructions and composer context in sync.
   pinned checkout of upstream T3 through `CONN_T3_CHECKOUT`. Its checkpoint and commands
   are in `docs/upkeep.md`.
 - Generated files: `crates/conn-gateway-api/src/{types,ops}.rs`, from Orbit's
-  `docs/openapi.json` (pinned in the crate's `openapi.source`); never edit them by hand. The
+  `docs/openapi.json` and the crate's `operations.txt`; never edit them by hand. The
   contract, the `/mcp` catalog and texts, the upstream tables and the instruction texts are
   hand-owned (README.md, "Frozen files").
 - `docs/upkeep.md` says how the Conn Server follows upstream and what to do when a check is red.

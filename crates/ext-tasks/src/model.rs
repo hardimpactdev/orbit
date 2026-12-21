@@ -196,6 +196,18 @@ pub enum AttentionReason {
     BlockerEnded,
 }
 
+/// A Project's declared placement for new task Instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Execution {
+    WebLab,
+    MacRunner,
+}
+
+words!(pub(crate) Execution {
+    WebLab = "web_lab",
+    MacRunner = "mac_runner",
+});
+
 /// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

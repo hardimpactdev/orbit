@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
@@ -37,6 +38,9 @@ const LSOF_MAX_OUTPUT: usize = 1024 * 1024;
 const PS_MAX_OUTPUT: usize = 8 * 1024 * 1024;
 const PROC_FD_WALK_LIMIT: usize = 50_000;
 const SOCKET_OWNER_ATTEMPTS: u32 = 3;
+/// After [`SOCKET_OWNER_ATTEMPTS`] misses, an unowned socket is looked up again once every this
+/// many scans (about a minute at the 3 s poll), so a miss never hides a socket for good.
+const SOCKET_OWNER_RETRY_EVERY: u32 = 20;
 const WEB_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const WEB_PROBE_CACHE_TTL: Duration = Duration::from_secs(15);
 const STOP_GRACE: Duration = Duration::from_secs(3);
@@ -84,10 +88,84 @@ struct ProbeEntry {
     expires: Instant,
 }
 
+/// A listening socket's inode and its owner: (pid, process name).
+pub type SocketOwners = HashMap<String, (i64, Option<String>)>;
+
+/// The host reads a scan makes. [`HostSystem`] reads the machine; tests give fixtures.
+pub trait System: Send + Sync {
+    /// The readable `/proc/net/tcp{,6}` tables; `None` when one exists but cannot be read.
+    fn proc_tcp_tables(&self) -> BoxFuture<'_, Option<Vec<String>>>;
+    /// The owners of `inodes` (`findSocketOwners`); `None` when the walk ran out of budget.
+    fn socket_owners(
+        &self,
+        inodes: HashSet<String>,
+        lsof_missing: bool,
+    ) -> BoxFuture<'_, Option<SocketOwners>>;
+    /// Each pid's agent thread from its launch environment (`readAgentThreads`).
+    fn agent_threads(
+        &self,
+        pids: Vec<i64>,
+        server_pid: i64,
+    ) -> BoxFuture<'_, HashMap<i64, Option<AgentListener>>>;
+    /// The process table; `None` when `ps` fails.
+    fn process_table(&self) -> BoxFuture<'_, Option<BTreeMap<i64, Row>>>;
+}
+
+/// The machine's own process and socket tables.
+#[derive(Debug)]
+pub struct HostSystem;
+
+impl System for HostSystem {
+    fn proc_tcp_tables(&self) -> BoxFuture<'_, Option<Vec<String>>> {
+        Box::pin(async {
+            tokio::task::spawn_blocking(|| {
+                let mut readable = Vec::new();
+                for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+                    match std::fs::read_to_string(path) {
+                        Ok(text) => readable.push(text),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return None,
+                    }
+                }
+                Some(readable)
+            })
+            .await
+            .ok()?
+        })
+    }
+
+    fn socket_owners(
+        &self,
+        inodes: HashSet<String>,
+        lsof_missing: bool,
+    ) -> BoxFuture<'_, Option<SocketOwners>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || find_socket_owners(&inodes, lsof_missing))
+                .await
+                .ok()?
+        })
+    }
+
+    fn agent_threads(
+        &self,
+        pids: Vec<i64>,
+        server_pid: i64,
+    ) -> BoxFuture<'_, HashMap<i64, Option<AgentListener>>> {
+        Box::pin(async move { read_agent_threads(&pids, server_pid).await })
+    }
+
+    fn process_table(&self) -> BoxFuture<'_, Option<BTreeMap<i64, Row>>> {
+        Box::pin(process_table())
+    }
+}
+
 #[derive(Default)]
 struct Caches {
     probes: HashMap<String, ProbeEntry>,
-    socket_owners: HashMap<String, (i64, Option<String>)>,
+    /// Owners of the current listening sockets; a scan drops the sockets that are gone.
+    socket_owners: SocketOwners,
+    /// Scans in a row that found no owner for a current socket; a scan drops the sockets that
+    /// are gone, and a lookup that finds the owner drops the count.
     socket_misses: HashMap<String, u32>,
     /// Each current listener pid's agent thread, or `None` without one; read once per pid.
     agent_threads: HashMap<i64, Option<AgentListener>>,
@@ -96,6 +174,7 @@ struct Caches {
 
 struct Inner {
     terminals: TerminalShells,
+    system: Arc<dyn System>,
     foreground: Foreground,
     discovery: bool,
     server_pid: i64,
@@ -166,8 +245,29 @@ enum RunError {
 impl LocalServers {
     pub fn new(terminals: TerminalShells, foreground: Foreground) -> Self {
         let discovery = std::env::var("T3CODE_PORT_DISCOVERY").as_deref() != Ok("0");
+        Self::build(terminals, foreground, Arc::new(HostSystem), discovery)
+    }
+
+    /// A scanner on fixed host reads, with discovery on.
+    #[cfg(test)]
+    pub(crate) fn with_system(terminals: TerminalShells, system: Arc<dyn System>) -> Self {
+        Self::build(terminals, Arc::new(|| false), system, true)
+    }
+
+    /// Whether `self` and `other` are the same scanner, sharing its caches.
+    pub fn same_scanner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn build(
+        terminals: TerminalShells,
+        foreground: Foreground,
+        system: Arc<dyn System>,
+        discovery: bool,
+    ) -> Self {
         Self(Arc::new(Inner {
             terminals,
+            system,
             foreground,
             discovery,
             server_pid: i64::from(std::process::id()),
@@ -340,11 +440,17 @@ impl LocalServers {
         if !self.0.discovery || cfg!(windows) {
             return self.probe_web(Vec::new(), configured).await;
         }
+        let listeners = self.listeners_unlocked().await;
+        self.probe_web(listeners, configured).await
+    }
+
+    /// The loopback listeners with their owners. The caller holds `scan`.
+    async fn listeners_unlocked(&self) -> Vec<Server> {
         let shells = (self.0.terminals)();
         let table = if shells.is_empty() {
             BTreeMap::new()
         } else {
-            process_table().await.unwrap_or_default()
+            self.0.system.process_table().await.unwrap_or_default()
         };
         let mut terminal_owners: HashMap<i64, Owner> = HashMap::new();
         for (thread, terminal, shell) in shells {
@@ -366,59 +472,26 @@ impl LocalServers {
         } else {
             self.lsof_listeners(&terminal_owners).await
         };
-        let listeners = match listeners {
+        match listeners {
             Some(listeners) => listeners,
             None if lock(&self.0.caches).lsof_missing && cfg!(target_os = "linux") => self
                 .proc_listeners(&terminal_owners)
                 .await
                 .unwrap_or_default(),
             None => Vec::new(),
-        };
-        self.probe_web(listeners, configured).await
+        }
     }
 
     /// Whether `thread_id` owns a listening local server started by an agent (not a terminal),
-    /// matching `PortDiscovery.hasAgentServerForThreads` (T3 #50037).
+    /// matching `PortDiscovery.hasAgentServerForThreads` (T3 #50037). The idle session reaper
+    /// asks it with no subscriber, so it shares the scan's caches and their pruning.
     pub async fn has_agent_server_for_thread(&self, thread_id: &str) -> bool {
         if thread_id.is_empty() || !self.0.discovery || cfg!(windows) {
             return false;
         }
         let _guard = self.0.scan.lock().await;
-        let shells = (self.0.terminals)();
-        let table = if shells.is_empty() {
-            BTreeMap::new()
-        } else {
-            process_table().await.unwrap_or_default()
-        };
-        let mut terminal_owners: HashMap<i64, Owner> = HashMap::new();
-        for (thread, terminal, shell) in shells {
-            for pid in descendants(&table, shell) {
-                terminal_owners.insert(
-                    pid,
-                    Owner {
-                        terminal: Some((thread.clone(), terminal.clone())),
-                        agent: None,
-                    },
-                );
-            }
-        }
-        let listeners = if cfg!(target_os = "linux") {
-            match self.proc_listeners(&terminal_owners).await {
-                Some(listeners) => Some(listeners),
-                None => self.lsof_listeners(&terminal_owners).await,
-            }
-        } else {
-            self.lsof_listeners(&terminal_owners).await
-        };
-        let listeners = match listeners {
-            Some(listeners) => listeners,
-            None if lock(&self.0.caches).lsof_missing && cfg!(target_os = "linux") => self
-                .proc_listeners(&terminal_owners)
-                .await
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-        listeners
+        self.listeners_unlocked()
+            .await
             .iter()
             .any(|s| s.owner.terminal.is_none() && s.owner.agent.as_deref() == Some(thread_id))
     }
@@ -468,7 +541,7 @@ impl LocalServers {
         let read = if unread.is_empty() {
             HashMap::new()
         } else {
-            read_agent_threads(&unread, self.0.server_pid).await
+            self.0.system.agent_threads(unread, self.0.server_pid).await
         };
         let mut owners = terminal_owners.clone();
         let mut caches = lock(&self.0.caches);
@@ -500,19 +573,7 @@ impl LocalServers {
 
     /// `scanProcListeners`: `None` when the tables or the owners cannot be read.
     async fn proc_listeners(&self, terminal_owners: &HashMap<i64, Owner>) -> Option<Vec<Server>> {
-        let tables = tokio::task::spawn_blocking(|| {
-            let mut readable = Vec::new();
-            for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-                match std::fs::read_to_string(path) {
-                    Ok(text) => readable.push(text),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return None,
-                }
-            }
-            Some(readable)
-        })
-        .await
-        .ok()??;
+        let tables = self.0.system.proc_tcp_tables().await?;
         let header = |t: &str| {
             let fields: Vec<&str> = t.split_whitespace().take(4).collect();
             matches!(
@@ -539,8 +600,7 @@ impl LocalServers {
                 .iter()
                 .filter(|i| {
                     !caches.socket_owners.contains_key(*i)
-                        && caches.socket_misses.get(*i).copied().unwrap_or(0)
-                            < SOCKET_OWNER_ATTEMPTS
+                        && owner_lookup_due(caches.socket_misses.get(*i).copied().unwrap_or(0))
                 })
                 .cloned()
                 .collect()
@@ -549,14 +609,16 @@ impl LocalServers {
         let found = if unseen.is_empty() {
             HashMap::new()
         } else {
-            let wanted = unseen.clone();
-            tokio::task::spawn_blocking(move || find_socket_owners(&wanted, lsof_missing))
-                .await
-                .ok()??
+            self.0
+                .system
+                .socket_owners(unseen.clone(), lsof_missing)
+                .await?
         };
-        let owners: HashMap<String, (i64, Option<String>)> = {
+        let owners: SocketOwners = {
             let mut caches = lock(&self.0.caches);
-            let mut owners: HashMap<String, (i64, Option<String>)> = caches
+            // Only the current sockets stay: a socket that is gone loses its owner and its
+            // misses, so a reused inode is looked up afresh.
+            let mut owners: SocketOwners = caches
                 .socket_owners
                 .drain()
                 .chain(found.clone())
@@ -565,12 +627,19 @@ impl LocalServers {
             let mut misses: HashMap<String, u32> = caches
                 .socket_misses
                 .drain()
-                .filter(|(inode, _)| inodes.contains(inode))
+                .filter(|(inode, _)| inodes.contains(inode) && !owners.contains_key(inode))
                 .collect();
-            for inode in &unseen {
-                if !found.contains_key(inode) {
-                    *misses.entry(inode.clone()).or_insert(0) += 1;
+            // Every scan without an owner counts, looked up or not, so the periodic retry
+            // ([`owner_lookup_due`]) comes round.
+            for inode in &inodes {
+                if !owners.contains_key(inode) {
+                    let count = misses.entry(inode.clone()).or_insert(0);
+                    *count = count.saturating_add(1);
                 }
+            }
+            // A socket new to the cache may belong to a reused pid: read its environment again.
+            for (pid, _) in found.values() {
+                caches.agent_threads.remove(pid);
             }
             caches.socket_owners.clone_from(&owners);
             caches.socket_misses = misses;
@@ -718,7 +787,12 @@ impl LocalServers {
         if !listed {
             return Err(StopError::NotFound);
         }
-        let table = process_table().await.ok_or(StopError::SignalFailed)?;
+        let table = self
+            .0
+            .system
+            .process_table()
+            .await
+            .ok_or(StopError::SignalFailed)?;
         if !table.contains_key(&pid) {
             return Ok(());
         }
@@ -736,7 +810,7 @@ impl LocalServers {
         let mut stopped = false;
         while Instant::now() < deadline {
             tokio::time::sleep(STOP_POLL_INTERVAL).await;
-            let running = process_table().await.is_some_and(|current| {
+            let running = self.0.system.process_table().await.is_some_and(|current| {
                 members
                     .iter()
                     .any(|m| current.get(m).is_some_and(|r| r.pgid == group))
@@ -753,6 +827,12 @@ impl LocalServers {
         self.poll_if_retained().await;
         Ok(())
     }
+}
+
+/// Whether an unowned socket with `misses` scans behind it is looked up on this scan: on each
+/// of the first [`SOCKET_OWNER_ATTEMPTS`], then once every [`SOCKET_OWNER_RETRY_EVERY`].
+fn owner_lookup_due(misses: u32) -> bool {
+    misses < SOCKET_OWNER_ATTEMPTS || misses.is_multiple_of(SOCKET_OWNER_RETRY_EVERY)
 }
 
 /// `true` when the group got the signal, `false` when it had already exited.
@@ -1033,8 +1113,151 @@ pub fn terminal_shells(terminals: Option<conn_terminal::TerminalManager>) -> Ter
 /// The settings map for the foreground gate.
 pub type Settings = Arc<dyn Fn() -> Map<String, Value> + Send + Sync>;
 
+/// Host reads from fixed tables, for tests that bind no port and read no live process.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    pub(crate) struct State {
+        /// Listening sockets: (port, inode).
+        pub listeners: Vec<(u16, String)>,
+        /// Socket owners the fd walk can see.
+        pub owners: SocketOwners,
+        /// Each pid's launch thread (`T3CODE_THREAD_ID`); a pid not here has none.
+        pub threads: HashMap<i64, String>,
+        /// The process table: (pid, ppid).
+        pub processes: Vec<(i64, i64)>,
+        /// Inodes the fd walk was asked for, per walk.
+        pub owner_lookups: Vec<Vec<String>>,
+        /// Pids whose environment was read, per read.
+        pub environ_reads: Vec<Vec<i64>>,
+    }
+
+    /// A [`System`] over [`State`].
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct FakeSystem(pub Arc<Mutex<State>>);
+
+    impl FakeSystem {
+        pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            lock(&self.0)
+        }
+
+        /// A listener on `port` with socket `inode`, held by `pid`, launched for `thread`.
+        pub(crate) fn listen(&self, port: u16, inode: &str, pid: i64, thread: Option<&str>) {
+            let mut state = self.state();
+            state.listeners.push((port, inode.to_owned()));
+            state
+                .owners
+                .insert(inode.to_owned(), (pid, Some(format!("server-{pid}"))));
+            if let Some(thread) = thread {
+                state.threads.insert(pid, thread.to_owned());
+            }
+        }
+
+        /// Closes the socket `inode`.
+        pub(crate) fn close(&self, inode: &str) {
+            let mut state = self.state();
+            state.listeners.retain(|(_, i)| i != inode);
+            state.owners.remove(inode);
+        }
+
+        pub(crate) fn owner_lookups(&self) -> usize {
+            self.state().owner_lookups.len()
+        }
+
+        pub(crate) fn environ_reads(&self) -> usize {
+            self.state().environ_reads.len()
+        }
+    }
+
+    fn tcp_table(listeners: &[(u16, String)]) -> String {
+        let mut text = String::from(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  \
+             timeout inode\n",
+        );
+        for (row, (port, inode)) in listeners.iter().enumerate() {
+            text.push_str(&format!(
+                "   {row}: 0100007F:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 \
+                 00000000  1000        0 {inode} 1 0000000000000000 100 0 0 10 0\n"
+            ));
+        }
+        text
+    }
+
+    impl System for FakeSystem {
+        fn proc_tcp_tables(&self) -> BoxFuture<'_, Option<Vec<String>>> {
+            let table = tcp_table(&self.state().listeners);
+            Box::pin(async move { Some(vec![table]) })
+        }
+
+        fn socket_owners(
+            &self,
+            inodes: HashSet<String>,
+            _lsof_missing: bool,
+        ) -> BoxFuture<'_, Option<SocketOwners>> {
+            let mut state = self.state();
+            let mut asked: Vec<String> = inodes.iter().cloned().collect();
+            asked.sort();
+            state.owner_lookups.push(asked);
+            let found = state
+                .owners
+                .iter()
+                .filter(|(inode, _)| inodes.contains(*inode))
+                .map(|(i, o)| (i.clone(), o.clone()))
+                .collect();
+            Box::pin(async move { Some(found) })
+        }
+
+        fn agent_threads(
+            &self,
+            pids: Vec<i64>,
+            _server_pid: i64,
+        ) -> BoxFuture<'_, HashMap<i64, Option<AgentListener>>> {
+            let mut state = self.state();
+            state.environ_reads.push(pids.clone());
+            let read = pids
+                .into_iter()
+                .map(|pid| {
+                    let listener = state.threads.get(&pid).map(|thread_id| AgentListener {
+                        thread_id: thread_id.clone(),
+                        is_agent_cli: false,
+                    });
+                    (pid, listener)
+                })
+                .collect();
+            Box::pin(async move { read })
+        }
+
+        fn process_table(&self) -> BoxFuture<'_, Option<BTreeMap<i64, Row>>> {
+            let table = self
+                .state()
+                .processes
+                .iter()
+                .map(|&(pid, ppid)| {
+                    (
+                        pid,
+                        Row {
+                            pid,
+                            ppid,
+                            pgid: pid,
+                        },
+                    )
+                })
+                .collect();
+            Box::pin(async move { Some(table) })
+        }
+    }
+
+    /// A scanner over `system` with no running terminal.
+    pub(crate) fn scanner(system: &FakeSystem) -> LocalServers {
+        LocalServers::with_system(Arc::new(Vec::new), Arc::new(system.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fixture::{FakeSystem, scanner};
     use super::*;
 
     /// Subscriptions that leave during a slow first scan give their slot and retention back
@@ -1067,5 +1290,164 @@ mod tests {
             .expect("a first list")
             .expect("open");
         assert!(first["servers"].is_array());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_servers_agent_listener_pins_only_its_own_thread() {
+        let system = FakeSystem::default();
+        system.listen(5173, "1001", 4001, Some("thread-a"));
+        let scanner = scanner(&system);
+        assert!(scanner.has_agent_server_for_thread("thread-a").await);
+        assert!(!scanner.has_agent_server_for_thread("thread-b").await);
+        assert!(!scanner.has_agent_server_for_thread("").await);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_servers_listener_without_an_agent_thread_pins_nothing() {
+        let system = FakeSystem::default();
+        system.listen(8080, "1002", 4002, None);
+        let scanner = scanner(&system);
+        assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+    }
+
+    /// A terminal's process tree owns its listeners, even one launched with an agent's thread:
+    /// it never pins an idle agent session.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_servers_terminal_owned_listener_is_excluded() {
+        let system = FakeSystem::default();
+        system.state().processes = vec![(3000, 1), (3001, 3000)];
+        system.listen(3333, "1003", 3001, Some("thread-a"));
+        let shells: TerminalShells = Arc::new(|| vec![("thread-a".into(), "term-1".into(), 3000)]);
+        let scanner = LocalServers::with_system(shells, Arc::new(system.clone()));
+        assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+        let listed = scanner.scan(&[]).await;
+        assert_eq!(listed.len(), 1, "the terminal's listener is still listed");
+        assert!(listed.iter().all(|s| s.owner.terminal.is_some()));
+    }
+
+    /// Repeat checks with no subscriber reuse the owner and environment caches, and a listener
+    /// that goes away frees its thread on the next check and leaves no cache entry behind.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_servers_reuse_caches_and_prune_a_listener_that_disappears() {
+        let system = FakeSystem::default();
+        system.listen(5173, "1001", 4001, Some("thread-a"));
+        let scanner = scanner(&system);
+        assert!(scanner.has_agent_server_for_thread("thread-a").await);
+        assert!(scanner.has_agent_server_for_thread("thread-a").await);
+        assert!(scanner.has_agent_server_for_thread("thread-a").await);
+        assert_eq!(system.owner_lookups(), 1, "the socket's owner is read once");
+        assert_eq!(
+            system.environ_reads(),
+            1,
+            "the pid's environment is read once"
+        );
+
+        system.close("1001");
+        assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+        let caches = lock(&scanner.0.caches);
+        assert!(
+            caches.socket_owners.is_empty(),
+            "the gone socket's owner is pruned"
+        );
+        assert!(caches.socket_misses.is_empty());
+        assert!(
+            caches.agent_threads.is_empty(),
+            "the gone pid's thread is pruned"
+        );
+    }
+
+    /// A reused inode on a new pid is looked up afresh, not answered from a stale owner.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_servers_stale_owner_is_dropped_before_inode_reuse() {
+        let system = FakeSystem::default();
+        system.listen(5173, "1001", 4001, Some("thread-a"));
+        let scanner = scanner(&system);
+        assert!(scanner.has_agent_server_for_thread("thread-a").await);
+        system.close("1001");
+        assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+        system.listen(5174, "1001", 4002, Some("thread-b"));
+        assert!(scanner.has_agent_server_for_thread("thread-b").await);
+        assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+        assert_eq!(system.owner_lookups(), 2);
+    }
+
+    /// A socket whose owner the walk misses is retried, and a later lookup that finds it
+    /// clears the misses: a transient miss never hides it for good.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_servers_transient_owner_misses_recover() {
+        let system = FakeSystem::default();
+        system.listen(5173, "1001", 4001, Some("thread-a"));
+        let hidden = system.state().owners.remove("1001").expect("owner");
+        let scanner = scanner(&system);
+        for _ in 0..SOCKET_OWNER_ATTEMPTS {
+            assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+        }
+        assert_eq!(system.owner_lookups(), SOCKET_OWNER_ATTEMPTS as usize);
+        // Past the attempts, the walk waits for the periodic retry.
+        assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+        assert_eq!(system.owner_lookups(), SOCKET_OWNER_ATTEMPTS as usize);
+
+        system.state().owners.insert("1001".into(), hidden);
+        let mut checks = SOCKET_OWNER_ATTEMPTS + 1;
+        while !scanner.has_agent_server_for_thread("thread-a").await {
+            checks += 1;
+            assert!(
+                checks <= SOCKET_OWNER_RETRY_EVERY + 1,
+                "the retry came round"
+            );
+        }
+        assert!(lock(&scanner.0.caches).socket_misses.is_empty());
+    }
+
+    /// A socket that disappears after misses loses its count, so a new socket with the same
+    /// inode is looked up at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_servers_misses_reset_when_the_socket_disappears() {
+        let system = FakeSystem::default();
+        system.listen(5173, "1001", 4001, Some("thread-a"));
+        let hidden = system.state().owners.remove("1001").expect("owner");
+        let scanner = scanner(&system);
+        for _ in 0..=SOCKET_OWNER_ATTEMPTS {
+            assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+        }
+        system.close("1001");
+        assert!(!scanner.has_agent_server_for_thread("thread-a").await);
+        assert!(lock(&scanner.0.caches).socket_misses.is_empty());
+
+        system.state().listeners.push((5173, "1001".into()));
+        system.state().owners.insert("1001".into(), hidden);
+        assert!(scanner.has_agent_server_for_thread("thread-a").await);
+    }
+
+    #[test]
+    fn local_servers_owner_lookup_due_retries_periodically() {
+        let due: Vec<u32> = (0..=SOCKET_OWNER_RETRY_EVERY * 2)
+            .filter(|m| owner_lookup_due(*m))
+            .collect();
+        assert_eq!(
+            due,
+            vec![
+                0,
+                1,
+                2,
+                SOCKET_OWNER_RETRY_EVERY,
+                SOCKET_OWNER_RETRY_EVERY * 2
+            ]
+        );
+    }
+
+    #[test]
+    fn local_servers_clones_share_one_scanner() {
+        let system = FakeSystem::default();
+        let scanner = scanner(&system);
+        assert!(scanner.same_scanner(&scanner.clone()));
+        assert!(!scanner.same_scanner(&super::fixture::scanner(&system)));
     }
 }

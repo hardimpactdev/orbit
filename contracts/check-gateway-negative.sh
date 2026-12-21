@@ -33,7 +33,7 @@
 #    exactly that call. Python only.
 # n. A production caller after regeneration: the copy's Rust definition renames the held
 #    session's `url` on the wire (`server_url`); the copy's exporter writes its document,
-#    conn-gateway-api is pinned to it and regenerated, and conn-orbit's held-session read
+#    conn-gateway-api is regenerated from it, and conn-orbit's held-session read
 #    (OrbitFleetClient through the shared machine), built on that, refuses the Gateway's recorded
 #    answer in the untouched contracts/conn-session.json: exactly
 #    `held_session::tests::pending_accepted_completed_then_ready`. Conn's production callers read
@@ -42,11 +42,12 @@
 # o. A compatible optional addition on an open shape: every object in the conn-me, conn-session
 #    and instance-wake answers gains an unknown optional field (ConnMe, ConnHeldSession and
 #    Operation are open: no `additionalProperties: false`). The consumers still read them: this
-#    tree's conn-orbit, and the previous ones, pinned at their own digest and built from
-#    `git archive`: 7f3878be (the last supported code before this change: conn-me, wake and the
-#    held session) and 662a67c4 (the held session's first Rust definition). They need those two
-#    commits in the clone (hosted CI fetches just them, named by `--list-previous`);
-#    `--skip-previous` runs this tree only and says so.
+#    tree's conn-orbit, and the previous ones, built from `git archive` with their own document
+#    (and the whole-document pin, openapi.source, they still carried; this tree has none):
+#    7f3878be (the last supported code before this change: conn-me, wake and the held session)
+#    and 662a67c4 (the held session's first Rust definition). They need those two commits in the
+#    clone (hosted CI fetches just them, named by `--list-previous`); `--skip-previous` runs this
+#    tree only and says so.
 #
 # Each of j, k and n: a compile error, any other failing test or a missing diagnostic fails it. l:
 # and m: any exit but 1, a traceback, or any other FAIL line fails it. n: any failure fails it.
@@ -106,12 +107,13 @@ trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
 # What the shared core and conn-gateway-api build from: the conn/ workspace's manifests and crates,
 # the server crates it reaches by path, contracts/gateway-operations, the fixtures and the
-# document. No dependency, target or app beyond those.
+# document, and the rest of the contracts workspace's members (contracts/hub-operations among them),
+# which the exporter builds. No dependency, target or app beyond those.
 copy_paths=(
   docs/openapi.json contracts/conn-me.json contracts/conn-profiles.json contracts/conn-session.json
   contracts/realtime-auth.json contracts/gateway-operations
   contracts/Cargo.toml contracts/Cargo.lock contracts/rust-toolchain.toml contracts/gateway-openapi
-  contracts/github-pr contracts/target-notices
+  contracts/github-pr contracts/hub-operations contracts/target-notices
   conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates
   conn/apps/server/Cargo.toml conn/apps/server/rust-toolchain.toml
   conn/apps/server/crates/conn-gateway-api conn/apps/server/crates/conn-contract
@@ -223,7 +225,7 @@ expect_lines m "$work/m.log" "$code" 1 \
 
 say "n. the held session's url renamed at its Rust definition, exported and regenerated, breaks the production read"
 # The whole chain from the definition: the copy's exporter writes the copy's document from it, the
-# copy's conn-gateway-api is pinned to it and regenerated, and conn-orbit's held-session read, built
+# copy's conn-gateway-api is regenerated from it, and conn-orbit's held-session read, built
 # on that crate, reads the Gateway's recorded answers (contracts/conn-session.json, untouched).
 regen=$(conn_copy regenerated)
 edit_rs "$regen/contracts/gateway-operations/src/wire.rs" \
@@ -238,7 +240,6 @@ held = json.load(open(sys.argv[1]))["components"]["schemas"]["ConnHeldSession"]
 assert "server_url" in held["required"] and "url" not in held["properties"], held["required"]
 EOF2
 cp "$work/n-openapi.json" "$regen/docs/openapi.json"
-sed -i "s/^sha256 = .*/sha256 = \"$(sha "$regen/docs/openapi.json")\"/" "$regen/$crate_rel/openapi.source"
 CARGO_TARGET_DIR="$run_target" run_in "$regen/$crate_rel" run --locked -q "${jobs[@]}" --features gen >"$work/n-gen.log" 2>&1 ||
   { cat "$work/n-gen.log"; fail "n: regeneration failed"; }
 conn_orbit_in "$regen" "$work/n-orbit.log" "${conn_orbit_fixture_tests[@]}" &&
@@ -300,7 +301,14 @@ for consumer in "${consumers[@]}"; do
   [ "${#tests[@]}" -gt 0 ] || fail "o: $consumer has none of the caller tests"
   conn_orbit_in "$dir" "$work/o-$consumer.log" "${tests[@]}" ||
     { cat "$work/o-$consumer.log"; fail "o: $consumer's conn-orbit refused an optional addition"; }
-  expect_ran "$work/o-$consumer.log" "${tests[@]##*::}" | sed "s/^   ok /   ok ($consumer, pin $(sed -n 's/^sha256 = "\(.\{12\}\).*/\1/p' "$dir/$crate_rel/openapi.source")) /"
+  # A previous consumer still carries its whole-document pin (openapi.source); this tree has none.
+  if [ -f "$dir/$crate_rel/openapi.source" ]; then
+    label="pin $(sed -n 's/^sha256 = "\(.\{12\}\).*/\1/p' "$dir/$crate_rel/openapi.source")"
+  else
+    label="document $(sha "$dir/docs/openapi.json" | cut -c1-12)"
+  fi
+  # Grouped, so tools/ci-plan/gate_names.py does not read the filter's words as test names.
+  { expect_ran "$work/o-$consumer.log" "${tests[@]##*::}"; } | sed "s/^   ok /   ok ($consumer, $label) /"
 done
 [ "$previous" = 1 ] || say "o: previous consumers SKIPPED (--skip-previous): run without it where the history is present"
 fi

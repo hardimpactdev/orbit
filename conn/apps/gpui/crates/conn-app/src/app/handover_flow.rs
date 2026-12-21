@@ -260,7 +260,7 @@ impl ConnApp {
                 }
             }
             // The new copy starts what one process may hold once this one has exited.
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |app, cx| {
                 // Still active: the system refused the new copy's own request, so hand it over
                 // once more from here. Behind another app (or a locked screen) nothing is asked.
                 let still_active = go_active && handover::app_active();
@@ -271,7 +271,8 @@ impl ConnApp {
                     "hide_all go_active={go_active} outgoing_still_active={still_active}"
                 ));
                 handover::hide_all();
-                cx.quit();
+                // The new copy took over: it reattaches to this one's browser host.
+                app.quit_with_host(crate::runtime_warmup::HostQuitMode::Detach, cx);
             });
         }));
     }
@@ -693,7 +694,8 @@ impl ConnApp {
         }
         handover::note("left_alone reason=cancelled");
         let _ = std::fs::remove_dir_all(dir);
-        cx.quit();
+        // Nothing was handed over: an explicit quit of this copy.
+        self.quit_with_host(crate::runtime_warmup::HostQuitMode::Shutdown, cx);
         true
     }
 
@@ -730,7 +732,7 @@ impl ConnApp {
         if !handover::commit(dir, std::process::id()) {
             handover::note("commit refused reason=cancelled");
             let _ = std::fs::remove_dir_all(dir);
-            cx.quit();
+            self.quit_with_host(crate::runtime_warmup::HostQuitMode::Shutdown, cx);
             return;
         }
         handover::note("done");

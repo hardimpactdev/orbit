@@ -123,14 +123,15 @@ TYPESCRIPT = "contracts/typescript/"
 # crate's PROVENANCE.md but no source includes it). It selects no Conn check and is no Orbit
 # package's test or release input (plan.py), so a contract crate's provenance releases nothing.
 CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/gateway-inventory/*.md")
-# The crates the document's derived slots come from: the definitions (gateway-operations) and the
-# offline exporter (gateway-openapi) that writes them into docs/openapi.json. A change to either
+# The crates the document's derived slots come from: the definitions (gateway-operations, which Conn
+# shares, and hub-operations, which only Orbit uses) and the offline exporter (gateway-openapi) that
+# writes them into docs/openapi.json. A change to either
 # can change what the document must hold, so it runs every check of the document's consumers, not
 # only their Cargo users: the Gateway API contract (step 0 exports twice and compares, then the
-# served bytes, every pin, Orbit's fixture answers and conn-gateway-api regenerated, and the
+# served bytes and their digest header, Orbit's fixture answers and conn-gateway-api regenerated, and the
 # exporter's check-shape.sh) and the TypeScript bridge's check. The exporter is in no product's
 # Cargo graph, so it builds and releases nothing else.
-DOCUMENT_SOURCES = ("contracts/gateway-operations/", "contracts/gateway-openapi/")
+DOCUMENT_SOURCES = ("contracts/gateway-operations/", "contracts/hub-operations/", "contracts/gateway-openapi/")
 # A Cargo package's top-level folders that only its own workspace builds: a path dependency
 # compiles the library alone, so a change here reaches no user of the package.
 NON_LIBRARY_TARGETS = {"tests", "benches", "examples"}
@@ -138,16 +139,13 @@ NON_LIBRARY_TARGETS = {"tests", "benches", "examples"}
 # checks the export is current) and the shared fixture its runtime tests decode.
 TYPESCRIPT_INPUTS = ("docs/openapi.json", "contracts/conn-session.json")
 # conn-gateway-api is standalone, and conn-orbit and conn-server use its library by path (no
-# `gen`). Pin-only updates (docs/openapi.json, openapi.source, tests/openapi.sha256) never change
-# library source (`src/types.rs`, `src/ops.rs`) unless generated code also changes, so they select
-# conn-gateway-api's own contract checks (`conn-checks / api`) without fanning out to GPUI, iOS,
-# or Conn Server. Any change to `src/`, `operations.txt`, `Cargo.toml`, etc. still seeds dependents.
+# `gen`). Nothing pins the whole document's sha256, so a docs/openapi.json-only edit never changes
+# library source (`src/types.rs`, `src/ops.rs`): when a consumed operation changes, its regenerated
+# src/ is in the same diff. The document alone selects conn-gateway-api's own contract checks
+# (`conn-checks / api`) without fanning out to GPUI, iOS, or Conn Server. Any change to `src/`,
+# `operations.txt`, `Cargo.toml`, etc. still seeds dependents.
 GATEWAY_API = "conn/apps/server/crates/conn-gateway-api"
 GATEWAY_API_DOCUMENT = "docs/openapi.json"
-GATEWAY_API_PIN_FILES = (
-    f"{GATEWAY_API}/openapi.source",
-    f"{GATEWAY_API}/tests/openapi.sha256",
-)
 # Swift-only and Python-script-only paths under conn/apps/ios/ that never require rebuilding
 # conn-ffi Rust bindings or the iOS XCFramework (swiftc typechecks against ConnCore/Generated).
 IOS_SWIFT_ONLY_PREFIXES = (
@@ -174,8 +172,8 @@ CALLERS_DATA = "contracts/gateway-inventory/callers.json"
 CALLER_ROOTS = ("conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "conn/apps/gpui/panels",
                 "conn/apps/ios", "conn/tools", "apps/macos/Sources", "crates/agent/src")
 INVENTORY_INPUTS = (
-    "docs/openapi.json", "crates/*/src/**", "contracts/gateway-operations/src/**", "contracts/*.json",
-    "contracts/gateway-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
+    "docs/openapi.json", "crates/*/src/**", "contracts/gateway-operations/src/**",
+    "contracts/hub-operations/src/**", "contracts/*.json", "contracts/gateway-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
     "conn/apps/server/crates/conn-gateway-api/operations.txt",
     "conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt",
     "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS,
@@ -843,7 +841,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             if api_input:
                 result.gateway_api = True
                 if path == GATEWAY_API_DOCUMENT:
-                    # Pin-only doc edits check conn-gateway-api's own generation & contract tests
+                    # A document-only edit checks conn-gateway-api's own generation & contract tests
                     # without fanning out to GPUI/iOS/Server unless generated src/ also changes.
                     own.add(GATEWAY_API)
                     surfaced.append(path)
@@ -933,14 +931,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path.startswith("conn/apps/server/fixtures/sessions/"):
             result.decode_check = True
             hit = True
-        if path in GATEWAY_API_PIN_FILES:
-            # Pin files (openapi.source, tests/openapi.sha256) are checked by the API contract job;
-            # they do not change library code unless src/types.rs or src/ops.rs also changes.
-            own.add(GATEWAY_API)
-            result.gateway_api = True
-            surfaced.append(path)
-            hit = True
-        elif path.startswith(GATEWAY_API + "/"):
+        if path.startswith(GATEWAY_API + "/"):
             result.gateway_api = True
         if negative_proof_reader(path):
             # conn-orbit's readers that the negative proofs build and run: their own check runs too.
