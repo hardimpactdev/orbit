@@ -17,6 +17,7 @@
 //! One thread; the process lives as long as the agent keeps its stdin open.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -688,22 +689,42 @@ pub async fn run_with_uds(
     Ok(())
 }
 
-/// The bridge's `Authorization` value: Conn's variable (the owning agent process's thread),
-/// else T3's (which a persisted entry of another thread can carry). Empty counts as unset.
-fn authorization(conn: Option<String>, t3: Option<String>) -> Option<String> {
-    conn.filter(|v| !v.is_empty())
-        .or_else(|| t3.filter(|v| !v.is_empty()))
+/// Both ACP commands use the owning process's credential before any persisted T3 entry.
+pub(crate) fn authorization_from_env() -> Option<String> {
+    authorization(
+        std::env::var_os("CONN_ACP_MCP_AUTHORIZATION"),
+        std::env::var_os("T3_ACP_MCP_AUTHORIZATION"),
+    )
+}
+
+fn authorization(conn: Option<OsString>, t3: Option<OsString>) -> Option<String> {
+    for value in [conn, t3].into_iter().flatten() {
+        let value = value.into_string().ok()?;
+        if value.trim().is_empty() {
+            continue;
+        }
+        // Validate the first nonblank value as an RFC 6750 bearer before either
+        // transport opens. A malformed credential must never select another thread.
+        let (scheme, token) = value.split_once(' ')?;
+        let token = token.trim_start_matches(' ').trim_end_matches('=');
+        if !scheme.eq_ignore_ascii_case("bearer")
+            || token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+        {
+            return None;
+        }
+        return Some(value);
+    }
+    None
 }
 
 /// The `acp-mcp-bridge` command: the environment variables, then [`run`] on one thread.
 pub fn main() -> i32 {
-    let var = |name: &str| std::env::var_os(name).and_then(|v| v.into_string().ok());
-    let (Some(endpoint), Some(authorization)) = (
-        var("T3_ACP_MCP_ENDPOINT"),
-        authorization(
-            var("CONN_ACP_MCP_AUTHORIZATION"),
-            var("T3_ACP_MCP_AUTHORIZATION"),
-        ),
+    let (Ok(endpoint), Some(authorization)) = (
+        std::env::var("T3_ACP_MCP_ENDPOINT"),
+        authorization_from_env(),
     ) else {
         eprintln!(
             "acp-mcp-bridge requires T3_ACP_MCP_ENDPOINT and CONN_ACP_MCP_AUTHORIZATION or T3_ACP_MCP_AUTHORIZATION."
@@ -735,17 +756,14 @@ mod tests {
 
     #[test]
     fn prefers_conns_credential_over_t3s() {
-        let some = |v: &str| Some(v.to_owned());
-        assert_eq!(
-            authorization(some("Bearer own"), some("Bearer foreign")),
-            some("Bearer own")
-        );
-        assert_eq!(authorization(None, some("Bearer t3")), some("Bearer t3"));
-        assert_eq!(
-            authorization(some(""), some("Bearer t3")),
-            some("Bearer t3")
-        );
-        assert_eq!(authorization(None, None), None);
+        let conn = format!("Bearer {}", conn_support::uuid_v4());
+        let t3 = format!("Bearer {}", conn_support::uuid_v4());
+        let selected = authorization(Some(conn.clone().into()), Some(t3.clone().into()));
+        assert!(selected == Some(conn));
+        for unset in [None, Some("".into()), Some(" \t".into())] {
+            assert!(authorization(unset, Some(t3.clone().into())).as_ref() == Some(&t3));
+        }
+        assert!(authorization(None, None).is_none());
     }
 
     #[test]

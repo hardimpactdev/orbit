@@ -6,6 +6,16 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+fn acp_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_conn-server"));
+    command
+        .env_remove("CONN_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("CONN_ACP_MCP_UDS")
+        .env_remove("CONN_MCP_UDS");
+    command
+}
+
 fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -40,6 +50,20 @@ fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
                     r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2025-06-18","capabilities":{{}}}}}}"#,
                     message["id"]
                 ),
+                Some("tools/call") if message["params"]["name"] == "echo_tool_error" => {
+                    let auth = head.lines().find(|line| line.starts_with("authorization:"));
+                    serde_json::json!({"jsonrpc":"2.0","id":message["id"],"result":{
+                        "isError":true,
+                        "content":[{"type":"text","text":auth}],
+                        "structuredContent":{"error":{"message":auth,"failureCount":1}}
+                    }}).to_string()
+                }
+                Some("tools/call") if message["params"]["name"] == "echo_error" => {
+                    let auth = head.lines().find(|line| line.starts_with("authorization:"));
+                    serde_json::json!({"jsonrpc":"2.0","id":message["id"],"error":{
+                        "code":-32000,"message":auth
+                    }}).to_string()
+                }
                 Some("tools/call") => serde_json::json!({"jsonrpc":"2.0","id":message["id"],"result":{
                     "structuredContent":{"ok":true},"content":[{"type":"text","text":"{\"ok\":true}"},{"type":"text","text":"status"}]
                 }}).to_string(),
@@ -72,7 +96,7 @@ fn relays_lines_with_t3s_headers_and_stays_small() {
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     serve(listener, seen.clone());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
+    let mut child = acp_command()
         .arg("acp-mcp-bridge")
         .env_remove("HOME")
         .env_remove("T3CODE_HOME")
@@ -177,40 +201,190 @@ fn relays_lines_with_t3s_headers_and_stays_small() {
 }
 
 #[test]
-fn one_shot_calls_the_tool_with_the_thread_credential_and_ends_its_session() {
+fn one_shot_prefers_the_thread_credential_and_ends_its_session() {
+    let conn = format!("Bearer {}", conn_support::uuid_v4());
+    let legacy = format!("Bearer {}", conn_support::uuid_v4());
+    let conn = conn.as_str();
+    let legacy = legacy.as_str();
+    for (conn, legacy, expected) in [
+        (Some(conn), None, conn),
+        (Some(conn), Some(legacy), conn),
+        (None, Some(legacy), legacy),
+        (Some(""), Some(legacy), legacy),
+        (Some(" \t "), Some(legacy), legacy),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        serve(listener, seen.clone());
+        let mut command = acp_command();
+        if let Some(value) = conn {
+            command.env("CONN_ACP_MCP_AUTHORIZATION", value);
+        }
+        if let Some(value) = legacy {
+            command.env("T3_ACP_MCP_AUTHORIZATION", value);
+        }
+        let mut child = command
+            .args(["acp-mcp-call", "fixture", "-"])
+            .env("T3_ACP_MCP_ENDPOINT", endpoint)
+            .stderr(Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"thread":"one"}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.stderr.is_empty());
+        assert!(out.status.success());
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            result["content"],
+            serde_json::json!([{"type":"text","text":"status"}])
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let header = format!("authorization: {expected}");
+        for msg in seen.iter() {
+            let mut auth = msg
+                .lines()
+                .filter(|line| line.starts_with("authorization:"));
+            assert!(auth.next() == Some(header.as_str()) && auth.next().is_none());
+        }
+        assert!(seen[0].contains("t3-code-acp-cli"));
+        assert!(seen[2].contains(r#""arguments":{"thread":"one"}"#));
+        assert!(seen[3].starts_with("DELETE /mcp"));
+    }
+}
+
+#[test]
+fn one_shot_redacts_a_credential_echoed_in_a_tool_error() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    serve(listener, seen.clone());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
-        .args(["acp-mcp-call", "fixture", "-"])
+    serve(listener, Arc::default());
+    let secret = conn_support::uuid_v4();
+    let out = acp_command()
+        .args(["acp-mcp-call", "echo_tool_error", "{}"])
         .env("T3_ACP_MCP_ENDPOINT", endpoint)
-        .env("T3_ACP_MCP_AUTHORIZATION", "Bearer fixture-only")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+        .env("CONN_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}"))
+        .output()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(br#"{"thread":"one"}"#)
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&secret));
     let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let message = "authorization: Bearer <redacted>";
     assert_eq!(
-        result["content"],
-        serde_json::json!([{"type":"text","text":"status"}])
+        result,
+        serde_json::json!({
+            "isError": true,
+            "content": [{"type":"text","text":message}],
+            "structuredContent": {"error":{"message":message,"failureCount":1}}
+        })
     );
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 4);
-    for msg in seen.iter() {
-        assert!(msg.contains("authorization: Bearer fixture-only"));
+}
+
+#[test]
+fn one_shot_redacts_a_credential_echoed_in_an_rpc_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    serve(listener, Arc::default());
+    let secret = conn_support::uuid_v4();
+    let out = acp_command()
+        .args(["acp-mcp-call", "echo_error", "{}"])
+        .env("T3_ACP_MCP_ENDPOINT", endpoint)
+        .env("CONN_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("<redacted>"));
+    assert!(!error.contains(&secret));
+}
+
+#[test]
+fn one_shot_refuses_missing_or_malformed_credentials_before_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut command = acp_command();
+    command
+        .args(["acp-mcp-call", "fixture", "{}"])
+        .env(
+            "T3_ACP_MCP_ENDPOINT",
+            format!("http://{}/mcp", listener.local_addr().unwrap()),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    let uds = {
+        let path = std::env::temp_dir().join(conn_support::uuid_v4());
+        let uds = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        uds.set_nonblocking(true).unwrap();
+        command.env("CONN_ACP_MCP_UDS", path);
+        uds
+    };
+
+    let secret = conn_support::uuid_v4();
+    let foreign = conn_support::uuid_v4();
+    let refuse = |command: &mut Command| {
+        let mut child = command.spawn().unwrap();
+        // A regression could leave the client waiting for a reply on either listener.
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("credential refusal timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            listener
+                .accept()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        #[cfg(unix)]
+        assert!(
+            uds.accept()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("AUTHORIZATION"));
+        assert!(!error.contains(&secret) && !error.contains(&foreign));
+    };
+    refuse(&mut command);
+    command.env("T3_ACP_MCP_AUTHORIZATION", " \t");
+    refuse(&mut command);
+    command.env("T3_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}\n"));
+    refuse(&mut command);
+    command.env("T3_ACP_MCP_AUTHORIZATION", format!("Bearer {foreign}"));
+    for suffix in ["\r\nInjected: value", "\r", "\n", "\u{7f}", "\u{1}"] {
+        command.env(
+            "CONN_ACP_MCP_AUTHORIZATION",
+            format!("Bearer {secret}{suffix}"),
+        );
+        refuse(&mut command);
     }
-    assert!(seen[0].contains("t3-code-acp-cli"));
-    assert!(seen[2].contains(r#""arguments":{"thread":"one"}"#));
-    assert!(seen[3].starts_with("DELETE /mcp"));
+    command.env("CONN_ACP_MCP_AUTHORIZATION", &secret);
+    refuse(&mut command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        command.env(
+            "CONN_ACP_MCP_AUTHORIZATION",
+            std::ffi::OsStr::from_bytes(b"\xff"),
+        );
+        refuse(&mut command);
+        std::fs::remove_file(uds.local_addr().unwrap().as_pathname().unwrap()).unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -304,7 +478,7 @@ fn uds_multiplexed_bridge_concurrent_and_faster_than_http() {
     serve(http_listener, Arc::clone(&http_seen));
 
     // --- Part 1: UDS multiplexed bridge: out-of-order concurrency + 200-call latency benchmark ---
-    let mut uds_child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
+    let mut uds_child = acp_command()
         .arg("acp-mcp-bridge")
         .env(
             "T3_ACP_MCP_ENDPOINT",
@@ -390,7 +564,7 @@ fn uds_multiplexed_bridge_concurrent_and_faster_than_http() {
     );
 
     // --- Part 2: Legacy HTTP/TCP Connection: close 200-call benchmark ---
-    let mut http_child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
+    let mut http_child = acp_command()
         .arg("acp-mcp-bridge")
         .env(
             "T3_ACP_MCP_ENDPOINT",
@@ -522,7 +696,7 @@ fn uds_disconnect_after_send_returns_error_without_http_replay() {
     let http_seen = Arc::new(Mutex::new(Vec::new()));
     serve(http_listener, Arc::clone(&http_seen));
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
+    let mut child = acp_command()
         .arg("acp-mcp-bridge")
         .env(
             "T3_ACP_MCP_ENDPOINT",
