@@ -1,3 +1,5 @@
+# The Gateway tests replica_overlap_defers_the_inner_offer_until_a_slow_root_finishes and
+# replica_cleanup_serializes_each_node_and_generation_only control time and hold individual receipts.
 # The Gateway tests `replica_coalesces_deployments_and_manual_enable_through_finish` and
 # `replica_reenable_waits_for_the_fenced_transfer_even_on_the_same_seed` hold agent receipts to prove serialization.
 # A failed refresh runs again by itself (docs/api/instance/replica-set.mdx, "Refresh and recovery"). The live cases
@@ -184,7 +186,10 @@ cases:
             operation:
               - {path: status, equals: succeeded}
               - {path: result.phases.root_pull.state, equals: done}
+              - {path: result.phases.root_finish.state, equals: done}
+              - {path: result.phases.inner_offer.state, equals: done}
               - {path: result.phases.inner_pull.state, equals: done}
+              - {path: result.phases.inner_finish.state, equals: done}
       - api:
           method: POST
           path: "instances/${staged}/deploy"
