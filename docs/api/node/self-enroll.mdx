@@ -36,7 +36,7 @@ Run the block in an interactive root Bash shell on the node. It makes its own en
 
 Linux resolves the running executable to `/opt/orbit-agent/<commit>/bin/orbit-agent`. The agent reports that commit and checks the version folder during rollouts. A real `current` directory causes persistent `agent/orbit-agent` drift and blocks updates with `tool.agent_not_in_runtime`. The block moves that directory aside before switching the symlink, since a rename cannot replace a directory with a link.
 
-The block stops any active agent before switching versions. Keep the printed backup path. At the read-only firewall preview, check SSH and workload access before typing `yes`. Expect `coexist` when active ufw owns host policy and `enforce` for default-drop policy. An answer other than `yes` stops before enrollment and service replacement.
+The block stops any existing agent unit before switching versions. This cancels pending automatic restarts that could apply firewall rules during the preview. Keep the printed backup path. At the read-only firewall preview, check SSH and workload access before typing `yes`. Expect `coexist` when active ufw owns host policy and `enforce` for default-drop policy. An answer other than `yes` stops before enrollment and service replacement.
 
 ```bash
 (
@@ -61,7 +61,7 @@ cp -- "$archive" "$tmp/agent.tar.gz"
 printf '%s  %s\n' "$agent_sha" "$tmp/agent.tar.gz" | sha256sum -c -
 tar -xOzf "$tmp/agent.tar.gz" orbit-agent > "$tmp/orbit-agent"
 curl -fsS https://gateway.orbit/api/v1/ca/root -o "$tmp/root.crt"
-openssl x509 -in "$tmp/root.crt" -noout
+openssl x509 -inform PEM -in "$tmp/root.crt" -noout
 printf '%s  %s\n' "$ca_sha" "$tmp/root.crt" | sha256sum -c -
 install -o root -g root -m 0644 "$tmp/root.crt" /usr/local/share/ca-certificates/orbit-fleet-root.crt
 update-ca-certificates
@@ -74,7 +74,8 @@ printf 'Rollback directory: %s\n' "$backup"
 for file in "$unit" /etc/orbit/nats.nkey /etc/orbit/agent.env; do
   if [ -e "$file" ]; then cp -a "$file" "$backup/"; fi
 done
-if systemctl is-active --quiet orbit-agent.service; then
+load_state=$(systemctl show --property=LoadState --value orbit-agent.service)
+if [ "$load_state" != not-found ]; then
   systemctl stop orbit-agent.service
 fi
 if [ -d "$root/current" ] && [ ! -L "$root/current" ]; then
@@ -146,9 +147,10 @@ Enabling the unit only configures boot. Restarting loads the selected binary and
 
 If the preview fails, you decline the policy, or startup fails, use the printed backup directory. Leave WireGuard, `conn-server`, and workloads running. Never delete or re-add the node or run `node.setup` to recover.
 
-1. Stop `orbit-agent.service` if running. Under `/opt/orbit-agent`, unlink only the new `current` symlink. If the backup contains the same commit folder, move the replacement aside and restore that folder. Move the saved `current` directory or symlink back if present.
-2. Restore the saved unit to `/etc/systemd/system/orbit-agent.service` and any saved seed and environment to `/etc/orbit` with their original permissions. If there was no previous unit, disable and remove only the unit you installed. Keep any newly issued credentials private for retry. Restoring local files cannot reverse a key change on the Gateway.
-3. Run `systemctl daemon-reload`. If the previous service was running, run `systemctl restart orbit-agent.service` and check `systemctl is-active orbit-agent.service`.
+1. Run `systemctl show --property=LoadState --value orbit-agent.service`. Unless it returns `not-found`, run `systemctl stop orbit-agent.service` and wait for it to finish, even if the agent is between restarts. If either command fails, stop here.
+2. Under `/opt/orbit-agent`, unlink only the new `current` symlink. If the backup contains the same commit folder, move the replacement aside and restore that folder. Move the saved `current` directory or symlink back if present.
+3. Restore the saved unit to `/etc/systemd/system/orbit-agent.service` and any saved seed and environment to `/etc/orbit` with their original permissions. If there was no previous unit, disable and remove only the unit you installed. Keep any newly issued credentials private for retry. Restoring local files cannot reverse a key change on the Gateway.
+4. Run `systemctl daemon-reload`. If the previous service was running, run `systemctl restart orbit-agent.service` and check `systemctl is-active orbit-agent.service`.
 
 ## Flow
 
