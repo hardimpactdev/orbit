@@ -1174,4 +1174,237 @@ fn fenced_former_hub_with_cluster_listen_port_still_boots_as_peer() {
     assert_eq!(f.kernel.listen_port("orbit"), Some(51820));
 }
 
+#[test]
+fn hub_switch_leaves_new_hub_intact_across_probe_settle_and_observation() {
+    use crate::handoff;
+    use crate::health::{Tunnel, tunnel};
+
+    let f = Fixture::new("orbit");
+    let now = std::time::Duration::from_secs(1_800_000_000);
+    let lan_a = other_public();
+    let lan_b = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=".to_owned();
+    let hub_2 = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=".to_owned();
+
+    // Converge with H1 + two LAN peers and promote lan_a.
+    let mut cfg = input(false);
+    cfg.listen_port = Some(51820);
+    cfg.lan_peers = vec![
+        LanPeer {
+            name: "sabre".into(),
+            public_key: lan_a.clone(),
+            endpoint: "192.168.6.20:51820".into(),
+            allowed_ips: "10.6.0.6/32".parse().unwrap(),
+        },
+        LanPeer {
+            name: "shark".into(),
+            public_key: lan_b.clone(),
+            endpoint: "192.168.6.21:51820".into(),
+            allowed_ips: "10.6.0.7/32".parse().unwrap(),
+        },
+    ];
+    converge_at(&f.host, &cfg, "d-h1".into(), now).unwrap();
+    f.kernel.set_traffic(
+        "orbit",
+        &lan_a,
+        Some(now + std::time::Duration::from_secs(2)),
+        10,
+        20,
+    );
+    assert!(settle_lan_peers_at(&f.host, now + LAN_PROBE_DEADLINE).unwrap());
+
+    // Execute staged hub switch from H1 to H2 (leaves peer_input pointing at H1).
+    let prior = handoff::snapshot(&f.host).unwrap();
+    let switched =
+        handoff::render_peer_switch(&f.host, &prior, "203.0.113.9:51820", &hub_2).unwrap();
+    handoff::apply_switch(&f.host, &switched).unwrap();
+
+    // Probe and settle must be complete no-ops and leave H2 untouched.
+    f.kernel.clear_log();
+    let after_switch = now + std::time::Duration::from_secs(20);
+    assert_eq!(
+        probe_lan_peers_at(&f.host, after_switch).unwrap(),
+        ProbeOutcome::Idle
+    );
+    assert!(!settle_lan_peers_at(&f.host, after_switch + LAN_PROBE_DEADLINE).unwrap());
+    assert!(
+        f.kernel.log().is_empty(),
+        "probe/settle must not write to the kernel after a hub switch: {:?}",
+        f.kernel.log()
+    );
+
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    assert_eq!(device.peers.len(), 1);
+    let h2 = device
+        .peer(&keys::decode_public(&hub_2).unwrap())
+        .expect("H2 must remain live");
+    assert_eq!(h2.endpoint, Some("203.0.113.9:51820".parse().unwrap()));
+    assert_eq!(h2.allowed_ips, vec!["10.6.0.0/24".parse().unwrap()]);
+    assert!(device.peer(&keys::decode_public(HUB).unwrap()).is_none());
+
+    // Observation must also ignore stale H1 peer_input and report only H2.
+    let Tunnel::Up { peers, .. } = tunnel(&f.host).unwrap() else {
+        panic!("tunnel up");
+    };
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].public_key, hub_2);
+    assert_eq!(peers[0].path, None);
+}
+
+#[test]
+fn withdrawing_lan_route_demotes_promoted_peer_immediately_while_unrelated_route_keeps_it() {
+    use crate::health::{Tunnel, tunnel};
+    use orbit_proto::lan_route::EndpointRoute;
+    use orbit_proto::state::WireGuardPeerPath;
+
+    let f = Fixture::new("orbit");
+    let t0 = std::time::Duration::from_secs(1_800_000_000);
+    let peer_key = other_public();
+    let peer_ip: std::net::IpAddr = "192.168.6.20".parse().unwrap();
+    let lan_route = EndpointRoute {
+        out_interface: 2,
+        source_ip: Some("192.168.6.10".parse().unwrap()),
+    };
+    f.kernel
+        .set_endpoint_route(peer_ip, Some(lan_route.clone()));
+
+    let mut cfg = input(false);
+    cfg.listen_port = Some(51820);
+    cfg.lan_peers = vec![LanPeer {
+        name: "sabre".into(),
+        public_key: peer_key.clone(),
+        endpoint: "192.168.6.20:51820".into(),
+        allowed_ips: "10.6.0.6/32".parse().unwrap(),
+    }];
+
+    // Converge -> handshake -> settle promotes sabre and records (oif=2, src=192.168.6.10).
+    converge_at(&f.host, &cfg, "d-route".into(), t0).unwrap();
+    f.kernel.set_traffic(
+        "orbit",
+        &peer_key,
+        Some(t0 + std::time::Duration::from_secs(2)),
+        10,
+        20,
+    );
+    assert!(settle_lan_peers_at(&f.host, t0 + LAN_PROBE_DEADLINE).unwrap());
+
+    // Unrelated route change (e.g. Incus/Docker bridge added): LAN endpoint route is unchanged,
+    // so promoted peers stay completely untouched with zero kernel writes.
+    f.kernel
+        .add_link("incusbr0", Some("bridge"), &["10.99.0.1/24"]);
+    f.kernel.clear_log();
+    let t1 = t0 + std::time::Duration::from_secs(15);
+    assert_eq!(
+        probe_lan_peers_at(&f.host, t1).unwrap(),
+        ProbeOutcome::Settled
+    );
+    assert!(f.kernel.log().is_empty());
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    assert_eq!(
+        device
+            .peer(&keys::decode_public(&peer_key).unwrap())
+            .unwrap()
+            .allowed_ips,
+        vec!["10.6.0.6/32".parse().unwrap()]
+    );
+
+    // Withdraw the LAN route right after a fresh handshake (only 13 s old, well under 180 s!):
+    // peer must be demoted immediately to empty AllowedIPs so traffic goes back to the hub.
+    f.kernel.withdraw_endpoint_route(peer_ip);
+    let t2 = t0 + std::time::Duration::from_secs(16);
+    assert_eq!(
+        probe_lan_peers_at(&f.host, t2).unwrap(),
+        ProbeOutcome::NeedsSettle
+    );
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    let demoted = device
+        .peer(&keys::decode_public(&peer_key).unwrap())
+        .unwrap();
+    assert!(
+        demoted.allowed_ips.is_empty(),
+        "withdrawn LAN route must immediately clear /32 so traffic falls back to hub"
+    );
+    assert_eq!(
+        demoted.last_handshake, None,
+        "stale handshake must be cleared so settle requires a fresh handshake"
+    );
+    // Hub peer remains untouched and observation immediately reports path = "hub".
+    assert_eq!(
+        device
+            .peer(&keys::decode_public(HUB).unwrap())
+            .unwrap()
+            .allowed_ips,
+        vec!["10.6.0.0/24".parse().unwrap()]
+    );
+    let Tunnel::Up { peers, .. } = tunnel(&f.host).unwrap() else {
+        panic!("tunnel up");
+    };
+    assert_eq!(
+        peers
+            .iter()
+            .find(|p| p.public_key == peer_key)
+            .and_then(|p| p.path),
+        Some(WireGuardPeerPath::Hub)
+    );
+
+    // After the 10 s settle with no route / no handshake, the peer is removed completely.
+    assert!(settle_lan_peers_at(&f.host, t2 + LAN_PROBE_DEADLINE).unwrap());
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    assert!(
+        device
+            .peer(&keys::decode_public(&peer_key).unwrap())
+            .is_none()
+    );
+
+    // Route returns on a different interface/source, peer re-promotes, then source IP changes:
+    // source-IP change also demotes immediately and re-probes.
+    let route_a = EndpointRoute {
+        out_interface: 3,
+        source_ip: Some("192.168.7.10".parse().unwrap()),
+    };
+    f.kernel.set_endpoint_route(peer_ip, Some(route_a));
+    let t3 = t2 + std::time::Duration::from_secs(20);
+    assert_eq!(
+        probe_lan_peers_at(&f.host, t3).unwrap(),
+        ProbeOutcome::NeedsSettle
+    );
+    f.kernel.set_traffic(
+        "orbit",
+        &peer_key,
+        Some(t3 + std::time::Duration::from_secs(1)),
+        5,
+        5,
+    );
+    assert!(settle_lan_peers_at(&f.host, t3 + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        f.kernel
+            .device("orbit")
+            .unwrap()
+            .unwrap()
+            .peer(&keys::decode_public(&peer_key).unwrap())
+            .unwrap()
+            .allowed_ips,
+        vec!["10.6.0.6/32".parse().unwrap()]
+    );
+
+    // Preferred source IP changes on the same interface -> immediate demote.
+    let route_b = EndpointRoute {
+        out_interface: 3,
+        source_ip: Some("192.168.7.99".parse().unwrap()),
+    };
+    f.kernel.set_endpoint_route(peer_ip, Some(route_b));
+    let t4 = t3 + std::time::Duration::from_secs(15);
+    assert_eq!(
+        probe_lan_peers_at(&f.host, t4).unwrap(),
+        ProbeOutcome::NeedsSettle
+    );
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    assert!(
+        device
+            .peer(&keys::decode_public(&peer_key).unwrap())
+            .unwrap()
+            .allowed_ips
+            .is_empty()
+    );
+}
+
 use std::os::unix::fs::PermissionsExt;

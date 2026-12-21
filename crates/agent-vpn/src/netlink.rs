@@ -16,6 +16,7 @@ use std::{
 };
 
 use orbit_firewall::nl;
+use orbit_proto::lan_route::EndpointRoute;
 use zeroize::Zeroizing;
 
 use super::kernel::{
@@ -58,6 +59,7 @@ const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
+const RTA_PREFSRC: u16 = 7;
 const RTA_TABLE: u16 = 15;
 
 const GENL_ID_CTRL: u16 = 0x10;
@@ -339,6 +341,18 @@ pub(crate) fn route(seq: u32, kind: u16, index: u32, route: &Route) -> Zeroizing
     r.finish()
 }
 
+/// `RTM_GETROUTE` lookup for a single destination address (`ip route get <dst>`).
+pub(crate) fn get_route(seq: u32, dst: IpAddr) -> Zeroizing<Vec<u8>> {
+    let (family, prefix) = match dst {
+        IpAddr::V4(_) => (2u8, 32u8),
+        IpAddr::V6(_) => (10u8, 128u8),
+    };
+    let header = [family, prefix, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut r = Request::new(RTM_GETROUTE, nl::F_REQUEST | nl::F_ACK, seq, &header, 96);
+    r.attr(RTA_DST, &ip_bytes(dst));
+    r.finish()
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 // rtnetlink answers
 
@@ -410,6 +424,27 @@ pub(crate) fn parse_route(payload: &[u8]) -> Result<Option<(u32, Route)>, &'stat
             kind: header[7],
         },
     )))
+}
+
+/// Parses one `RTM_NEWROUTE` reply to a single-destination `RTM_GETROUTE` lookup (`ip route get`),
+/// returning its output interface (`RTA_OIF`) and preferred source (`RTA_PREFSRC`) for usable
+/// unicast routes (`RTN_UNICAST`).
+pub(crate) fn parse_endpoint_route(payload: &[u8]) -> Result<Option<EndpointRoute>, &'static str> {
+    let header = payload.get(..12).ok_or("short rtmsg")?;
+    let family = header[0];
+    let kind = header[7];
+    if kind != super::kernel::RTN_UNICAST {
+        return Ok(None);
+    }
+    let attrs = nl::attrs(&payload[12..])?;
+    let Some(out_interface) = nl::find(&attrs, RTA_OIF).and_then(ne32) else {
+        return Ok(None);
+    };
+    let source_ip = nl::find(&attrs, RTA_PREFSRC).and_then(|bytes| ip_from(family, bytes));
+    Ok(Some(EndpointRoute {
+        out_interface,
+        source_ip,
+    }))
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -955,6 +990,28 @@ impl KernelWg for Netlink {
         match Self::route_change(&route(seq(), RTM_DELROUTE, index, r)) {
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
             other => other,
+        }
+    }
+
+    fn endpoint_route(&self, dst: IpAddr) -> io::Result<Option<EndpointRoute>> {
+        match request(NETLINK_ROUTE, &get_route(seq(), dst)) {
+            Ok(answers) => {
+                for (kind, payload) in &answers {
+                    if *kind == RTM_NEWROUTE {
+                        return parse_endpoint_route(payload).map_err(malformed);
+                    }
+                }
+                Ok(None)
+            }
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::ESRCH)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 

@@ -1,0 +1,99 @@
+//! Platform-neutral endpoint route tracking for Cluster LAN WireGuard peers.
+//!
+//! Shared between the Linux Technician (`orbit-agent-vpn`) and the macOS Technician so both apply
+//! the exact same rule when a host address or route changes: keep a promoted LAN peer untouched
+//! while its LAN endpoint still resolves through the same output interface and preferred source,
+//! and demote it immediately back to the hub if the route disappeared or moved.
+
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+/// The host route chosen by the OS routing table to reach a Cluster LAN peer's UDP endpoint
+/// (`RTM_GETROUTE` / `ip route get <lan_ip>` on Linux, routing-table lookup on macOS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointRoute {
+    /// Output interface index selected by the OS for packets to the LAN endpoint.
+    pub out_interface: u32,
+    /// Preferred source IP selected by the OS for packets to the LAN endpoint, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<IpAddr>,
+}
+
+/// Decision for an already-promoted Cluster LAN WireGuard peer when the host's routes or
+/// addresses change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromotedRouteAction {
+    /// Endpoint route is still present with the same output interface and preferred source: keep
+    /// the peer's `/32` route untouched.
+    Keep,
+    /// Endpoint route disappeared, or its output interface or preferred source changed: demote the
+    /// peer immediately to empty `AllowedIPs` (falling back to the hub) and re-probe it.
+    Demote,
+}
+
+/// Given the endpoint route recorded when a LAN peer was promoted (`recorded`) and the current OS
+/// route lookup for that endpoint (`current`), decides whether to keep the promoted `/32` route or
+/// demote the peer immediately back to the hub for re-probing.
+#[must_use]
+pub fn decide_promoted_peer_route(
+    recorded: Option<&EndpointRoute>,
+    current: Option<&EndpointRoute>,
+) -> PromotedRouteAction {
+    match (recorded, current) {
+        (_, None) => PromotedRouteAction::Demote,
+        (Some(before), Some(after)) if before == after => PromotedRouteAction::Keep,
+        (Some(_), Some(_)) => PromotedRouteAction::Demote,
+        (None, Some(_)) => PromotedRouteAction::Keep,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(oif: u32, src: Option<&str>) -> EndpointRoute {
+        EndpointRoute {
+            out_interface: oif,
+            source_ip: src.map(|ip| ip.parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn keeps_when_route_unchanged_and_demotes_on_loss_or_change() {
+        let lan = route(2, Some("192.168.6.10"));
+        assert_eq!(
+            decide_promoted_peer_route(Some(&lan), Some(&lan)),
+            PromotedRouteAction::Keep
+        );
+        // Withdrawn route -> demote immediately.
+        assert_eq!(
+            decide_promoted_peer_route(Some(&lan), None),
+            PromotedRouteAction::Demote
+        );
+        // Output interface changed -> demote.
+        assert_eq!(
+            decide_promoted_peer_route(Some(&lan), Some(&route(3, Some("192.168.6.10")))),
+            PromotedRouteAction::Demote
+        );
+        // Preferred source IP changed -> demote.
+        assert_eq!(
+            decide_promoted_peer_route(Some(&lan), Some(&route(2, Some("192.168.6.99")))),
+            PromotedRouteAction::Demote
+        );
+        // Preferred source disappeared -> demote.
+        assert_eq!(
+            decide_promoted_peer_route(Some(&lan), Some(&route(2, None))),
+            PromotedRouteAction::Demote
+        );
+        // No baseline recorded yet: keep while a route exists, demote if gone.
+        assert_eq!(
+            decide_promoted_peer_route(None, Some(&lan)),
+            PromotedRouteAction::Keep
+        );
+        assert_eq!(
+            decide_promoted_peer_route(None, None),
+            PromotedRouteAction::Demote
+        );
+    }
+}

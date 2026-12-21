@@ -122,6 +122,11 @@ impl Host {
         self.path(&format!("{}.peer-input.json", self.interface))
     }
 
+    /// Recorded host endpoint routes (`out_interface`, `source_ip`) for promoted Cluster LAN peers.
+    pub fn lan_routes(&self) -> PathBuf {
+        self.path(&format!("{}.lan-routes.json", self.interface))
+    }
+
     /// `orbit-vpn@<interface>.service`: the boot unit. It is keyed by the interface, so two installations that share
     /// one interface share one unit.
     pub fn service(&self) -> String {

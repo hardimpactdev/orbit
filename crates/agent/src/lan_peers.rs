@@ -172,15 +172,19 @@ async fn run_loop<P, PFut, S, SFut>(
                     }
                     return;
                 }
-                if settle_at.is_some() {
-                    // A probe is already in flight; mark one follow-up pass so we do not starve
-                    // the deadline on route bursts or miss a route that came up near the end.
-                    recheck_after_settle = true;
-                    continue;
-                }
+                // Always run `probe` immediately on a network event so any promoted LAN peer whose
+                // endpoint route disappeared or changed is demoted to empty AllowedIPs straight
+                // away (routing back to the hub without waiting for another peer's settle window).
                 match probe().await {
                     Ok(ProbeOutcome::NeedsSettle) => {
-                        settle_at = Some(Instant::now() + deadline);
+                        if settle_at.is_none() {
+                            settle_at = Some(Instant::now() + deadline);
+                        } else {
+                            // Keep the existing settle deadline from starving on route bursts, and
+                            // run one follow-up probe/settle pass afterwards so any newly demoted
+                            // peer still gets a full probe window.
+                            recheck_after_settle = true;
+                        }
                         state_changed.notify_one();
                     }
                     Ok(ProbeOutcome::Idle | ProbeOutcome::Settled) => {}
@@ -299,6 +303,134 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         tokio::task::yield_now().await;
         assert_eq!(settles.load(Ordering::SeqCst), 2);
+
+        drop(net_tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_and_netlink_events_preserve_switched_hub_peer() {
+        use orbit_agent_vpn::fixture::{Fixture, other_public};
+        use orbit_agent_vpn::handoff;
+        use orbit_agent_vpn::kernel::KernelWg;
+        use serde_json::json;
+
+        const HUB_1: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHA=";
+        const HUB_2: &str = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=";
+
+        let f = Fixture::new("orbit");
+        let params = json!({
+            "address": "10.6.0.5/24",
+            "listen_port": 51820,
+            "hub": {"public_key": HUB_1, "endpoint": "vpn.example.net:51820", "allowed_ips": "10.6.0.0/24"},
+            "lan_peers": [{
+                "name": "sabre",
+                "public_key": other_public(),
+                "endpoint": "192.168.6.20:51820",
+                "allowed_ips": "10.6.0.6/32"
+            }],
+            "dns": null
+        });
+        let input = orbit_agent_vpn::parse_peer(&params).unwrap();
+        orbit_agent_vpn::converge_peer(&f.host, &input, &params).unwrap();
+
+        let prior = handoff::snapshot(&f.host).unwrap();
+        let switched =
+            handoff::render_peer_switch(&f.host, &prior, "203.0.113.9:51820", HUB_2).unwrap();
+        handoff::apply_switch(&f.host, &switched).unwrap();
+        f.kernel.clear_log();
+
+        let converge = Arc::new(Notify::new());
+        let state_changed = Arc::new(Notify::new());
+        let (net_tx, net_rx) = mpsc::channel(1);
+        let probe_host = f.host.clone();
+        let settle_host = f.host.clone();
+        let handle = tokio::spawn(run_loop(
+            Arc::clone(&converge),
+            net_rx,
+            Arc::clone(&state_changed),
+            Duration::from_secs(10),
+            move || {
+                let host = probe_host.clone();
+                async move { orbit_agent_vpn::probe_lan_peers(&host) }
+            },
+            move || {
+                let host = settle_host.clone();
+                async move { orbit_agent_vpn::settle_lan_peers(&host) }
+            },
+        ));
+
+        // Startup probe runs; then a netlink event arrives. Neither may disturb H2.
+        tokio::task::yield_now().await;
+        net_tx.send(()).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+
+        drop(net_tx);
+        handle.await.unwrap();
+
+        assert!(
+            f.kernel.log().is_empty(),
+            "startup and netlink events must not touch H2: {:?}",
+            f.kernel.log()
+        );
+        let device = f.kernel.device("orbit").unwrap().unwrap();
+        assert_eq!(device.peers.len(), 1);
+        assert_eq!(
+            f.live_peers(),
+            vec![(HUB_2.to_owned(), "10.6.0.0/24".to_owned())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn netlink_event_during_pending_settle_still_probes_immediately() {
+        let converge = Arc::new(Notify::new());
+        let state_changed = Arc::new(Notify::new());
+        let (net_tx, net_rx) = mpsc::channel(1);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let settles = Arc::new(AtomicUsize::new(0));
+
+        let probes_c = Arc::clone(&probes);
+        let settles_c = Arc::clone(&settles);
+        let handle = tokio::spawn(run_loop(
+            Arc::clone(&converge),
+            net_rx,
+            Arc::clone(&state_changed),
+            Duration::from_secs(10),
+            move || {
+                let n = probes_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(if n < 2 {
+                        ProbeOutcome::NeedsSettle
+                    } else {
+                        ProbeOutcome::Settled
+                    })
+                }
+            },
+            move || {
+                settles_c.fetch_add(1, Ordering::SeqCst);
+                async { Ok(true) }
+            },
+        ));
+
+        // Startup arms a 10 s settle deadline.
+        tokio::task::yield_now().await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Netlink event at +2 s must run `probe` immediately (e.g. to demote a route-less peer)
+        // without waiting 8 s for the pending settle.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        net_tx.send(()).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(settles.load(Ordering::SeqCst), 0);
+
+        // Original settle fires on schedule at +10 s, followed by the queued follow-up probe.
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(settles.load(Ordering::SeqCst), 1);
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
 
         drop(net_tx);
         handle.await.unwrap();

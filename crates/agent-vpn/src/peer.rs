@@ -5,10 +5,11 @@
 //! public key (this replaces Orbit's `node:agent:rekey`); the Gateway then sends the hub the new key. The tunnel is the
 //! kernel's WireGuard interface, changed in place over netlink, so neither a converge nor an agent restart drops it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use orbit_proto::lan_route::{EndpointRoute, PromotedRouteAction, decide_promoted_peer_route};
 use orbit_proto::state::WireGuardPeerState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -185,27 +186,58 @@ pub(super) fn network(cidr: Cidr) -> Cidr {
     }
 }
 
-/// The interface the peer input wants for a given LAN selection phase, with endpoints resolved.
-///
-/// The hub peer, its endpoint, keepalive and `AllowedIPs` are always preserved unchanged.
-pub(crate) fn desired_for_phase(
+/// Computed LAN-peer-only target state for one probe or settle pass.
+struct LanPlan {
+    /// Desired LAN peers (never contains the hub peer).
+    peers: Vec<live::Peer>,
+    /// Existing LAN peers whose kernel session must be removed before re-adding (changed endpoint,
+    /// or promoted peer whose endpoint route disappeared or changed) so stale handshakes cannot
+    /// cause a false re-promotion.
+    reset_keys: Vec<Key>,
+    /// Recorded endpoint routes to persist for promoted LAN peers.
+    routes: BTreeMap<String, EndpointRoute>,
+}
+
+fn read_lan_routes(host: &Host) -> BTreeMap<String, EndpointRoute> {
+    fs::read(host.lan_routes())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_lan_routes(host: &Host, routes: &BTreeMap<String, EndpointRoute>) {
+    if routes.is_empty() {
+        let _ = remove(&host.lan_routes());
+        return;
+    }
+    let saved = serde_json::to_vec(routes)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| host.publish_private(&host.lan_routes(), &bytes));
+    if let Err(error) = saved {
+        tracing::warn!(%error, "could not save recorded WireGuard LAN endpoint routes");
+    }
+}
+
+fn lan_key_set(input: &Input) -> BTreeSet<Key> {
+    input
+        .lan_peers
+        .iter()
+        .filter_map(|lan| keys::decode_public(&lan.public_key))
+        .collect()
+}
+
+/// Computes the LAN-peer-only plan for `phase` without ever including or mutating the hub peer.
+fn plan_lan_peers(
     host: &Host,
     input: &Input,
     live: Option<&DeviceState>,
     now: Duration,
     phase: LanPhase,
-) -> Result<Desired, String> {
-    let endpoint = host
-        .resolve(&input.hub.endpoint, 1)
-        .map_err(|error| format!("wireguard.peer_endpoint_unresolved: {error}"))?;
-    let hub = keys::decode_public(&input.hub.public_key)
-        .ok_or("wireguard.input_invalid: hub.public_key")?;
-    let mut peers = vec![live::Peer {
-        public_key: hub,
-        endpoint,
-        keepalive: 25,
-        allowed_ips: vec![IpNet::from(network(input.hub.allowed_ips))],
-    }];
+    recorded_routes: &BTreeMap<String, EndpointRoute>,
+) -> LanPlan {
+    let mut peers = Vec::new();
+    let mut reset_keys = Vec::new();
+    let mut routes = BTreeMap::new();
     for lan in &input.lan_peers {
         let Some(lan_key) = keys::decode_public(&lan.public_key) else {
             continue;
@@ -224,38 +256,107 @@ pub(crate) fn desired_for_phase(
         };
         let lan_allowed = vec![IpNet::from(lan.allowed_ips)];
         let existing = live.and_then(|device| device.peer(&lan_key));
+        let current_route =
+            lan_endpoint
+                .first()
+                .and_then(|sa| match host.kernel.endpoint_route(sa.ip()) {
+                    Ok(route) => route,
+                    Err(error) => {
+                        tracing::warn!(
+                            peer = %lan.name,
+                            endpoint = %sa,
+                            %error,
+                            "could not look up OS route to WireGuard LAN endpoint"
+                        );
+                        None
+                    }
+                });
         match phase {
             LanPhase::Probe => {
-                // Keep an already-promoted peer on its `/32` route when its endpoint still matches
-                // and its handshake is fresh so triggers never disrupt healthy LAN traffic.
-                let keep_promoted = existing.is_some_and(|peer| {
-                    peer.allowed_ips == lan_allowed
-                        && peer.endpoint.is_some_and(|ep| lan_endpoint.contains(&ep))
-                        && handshake_fresh(peer.last_handshake, now)
-                });
-                peers.push(live::Peer {
-                    public_key: lan_key,
-                    endpoint: lan_endpoint,
-                    keepalive: 25,
-                    allowed_ips: if keep_promoted {
-                        lan_allowed
-                    } else {
-                        Vec::new()
-                    },
-                });
-            }
-            LanPhase::Settle => {
-                if existing.is_some_and(|peer| handshake_fresh(peer.last_handshake, now)) {
+                let endpoint_matches = existing
+                    .is_some_and(|peer| peer.endpoint.is_some_and(|ep| lan_endpoint.contains(&ep)));
+                let is_promoted = existing.is_some_and(|peer| peer.allowed_ips == lan_allowed);
+                let route_ok = decide_promoted_peer_route(
+                    recorded_routes.get(&lan.public_key),
+                    current_route.as_ref(),
+                ) == PromotedRouteAction::Keep;
+                // Keep an already-promoted peer on its `/32` route only when its endpoint matches,
+                // its handshake is fresh, and the OS route to its LAN endpoint has not disappeared
+                // or changed interface/source.
+                let keep_promoted = is_promoted
+                    && endpoint_matches
+                    && handshake_fresh(existing.and_then(|peer| peer.last_handshake), now)
+                    && route_ok;
+                if keep_promoted {
                     peers.push(live::Peer {
                         public_key: lan_key,
                         endpoint: lan_endpoint,
                         keepalive: 25,
                         allowed_ips: lan_allowed,
                     });
+                    if let Some(route) = recorded_routes
+                        .get(&lan.public_key)
+                        .cloned()
+                        .or(current_route)
+                    {
+                        routes.insert(lan.public_key.clone(), route);
+                    }
+                } else {
+                    // Wipe the kernel peer before re-probing whenever its endpoint changed or it
+                    // was promoted (e.g. route lost or changed, or handshake expired) so WireGuard
+                    // drops any stale session/handshake and sends a fresh handshake immediately.
+                    if existing.is_some() && (!endpoint_matches || is_promoted) {
+                        reset_keys.push(lan_key);
+                    }
+                    peers.push(live::Peer {
+                        public_key: lan_key,
+                        endpoint: lan_endpoint,
+                        keepalive: 25,
+                        allowed_ips: Vec::new(),
+                    });
+                }
+            }
+            LanPhase::Settle => {
+                if existing.is_some_and(|peer| handshake_fresh(peer.last_handshake, now))
+                    && let Some(route) = current_route
+                {
+                    peers.push(live::Peer {
+                        public_key: lan_key,
+                        endpoint: lan_endpoint,
+                        keepalive: 25,
+                        allowed_ips: lan_allowed,
+                    });
+                    routes.insert(lan.public_key.clone(), route);
                 }
             }
         }
     }
+    LanPlan {
+        peers,
+        reset_keys,
+        routes,
+    }
+}
+
+/// Builds the full desired interface for `node.wireguard_converge`: the hub peer (unchanged) plus
+/// the computed LAN peers and optional `listen_port`.
+fn desired_with_lan_peers(
+    host: &Host,
+    input: &Input,
+    lan_peers: Vec<live::Peer>,
+) -> Result<Desired, String> {
+    let endpoint = host
+        .resolve(&input.hub.endpoint, 1)
+        .map_err(|error| format!("wireguard.peer_endpoint_unresolved: {error}"))?;
+    let hub = keys::decode_public(&input.hub.public_key)
+        .ok_or("wireguard.input_invalid: hub.public_key")?;
+    let mut peers = vec![live::Peer {
+        public_key: hub,
+        endpoint,
+        keepalive: 25,
+        allowed_ips: vec![IpNet::from(network(input.hub.allowed_ips))],
+    }];
+    peers.extend(lan_peers);
     Ok(Desired {
         addresses: host::addresses(input.address),
         listen_port: input.listen_port,
@@ -263,48 +364,45 @@ pub(crate) fn desired_for_phase(
     })
 }
 
-/// Removes live LAN peers whose configured LAN endpoint changed, clearing any stale session and
-/// handshake timestamp so the subsequent probe triggers a fresh handshake to the new endpoint.
-fn remove_changed_endpoint_peers(
+/// The interface the peer input wants for a given LAN selection phase, with endpoints resolved.
+///
+/// The hub peer, its endpoint, keepalive and `AllowedIPs` are always preserved unchanged.
+#[cfg(test)]
+pub(crate) fn desired_for_phase(
     host: &Host,
-    private_key: &Zeroizing<Key>,
     input: &Input,
     live: Option<&DeviceState>,
-) {
-    let Some(device) = live else {
-        return;
-    };
-    let mut removals = Vec::new();
-    for lan in &input.lan_peers {
-        let Some(lan_key) = keys::decode_public(&lan.public_key) else {
-            continue;
-        };
-        let Some(existing) = device.peer(&lan_key) else {
-            continue;
-        };
-        let Ok(resolved) = host.resolve(&lan.endpoint, 1) else {
-            continue;
-        };
-        if existing.endpoint.is_some_and(|ep| !resolved.contains(&ep)) {
-            removals.push(PeerConfig {
-                public_key: lan_key,
-                remove: true,
-                ..PeerConfig::default()
-            });
-        }
-    }
-    if removals.is_empty() {
+    now: Duration,
+    phase: LanPhase,
+) -> Result<Desired, String> {
+    let recorded = read_lan_routes(host);
+    let plan = plan_lan_peers(host, input, live, now, phase, &recorded);
+    desired_with_lan_peers(host, input, plan.peers)
+}
+
+/// Removes only the named LAN peers from the kernel device (never touching the hub peer or
+/// `listen_port`) so a subsequent probe starts with a clean session and cleared handshake time.
+fn reset_lan_peers(host: &Host, private_key: &Zeroizing<Key>, keys: &[Key]) {
+    if keys.is_empty() {
         return;
     }
+    let removals: Vec<PeerConfig> = keys
+        .iter()
+        .map(|&public_key| PeerConfig {
+            public_key,
+            remove: true,
+            ..PeerConfig::default()
+        })
+        .collect();
     if let Err(error) = host.kernel.configure(
         &host.interface,
         &DeviceConfig {
             private_key: private_key.clone(),
-            listen_port: input.listen_port,
+            listen_port: None,
             peers: removals,
         },
     ) {
-        tracing::warn!(%error, "could not clear LAN WireGuard peer with changed endpoint before probe");
+        tracing::warn!(%error, "could not reset LAN WireGuard peers before probe");
     }
 }
 
@@ -338,13 +436,17 @@ pub(crate) fn converge_at(
         return Err("wireguard.peer_dns_uplink_missing".into());
     }
     let existing = host.kernel.device(&host.interface).ok().flatten();
-    remove_changed_endpoint_peers(host, &private_key, input, existing.as_ref());
-    let live_after = if existing.is_some() && !input.lan_peers.is_empty() {
-        host.kernel.device(&host.interface).ok().flatten()
-    } else {
-        existing
-    };
-    let desired = desired_for_phase(host, input, live_after.as_ref(), now, LanPhase::Probe)?;
+    let recorded_routes = read_lan_routes(host);
+    let lan_plan = plan_lan_peers(
+        host,
+        input,
+        existing.as_ref(),
+        now,
+        LanPhase::Probe,
+        &recorded_routes,
+    );
+    reset_lan_peers(host, &private_key, &lan_plan.reset_keys);
+    let desired = desired_with_lan_peers(host, input, lan_plan.peers)?;
 
     let config = host.config();
     let previous = fs::read(&config).ok();
@@ -416,6 +518,9 @@ pub(crate) fn converge_at(
     if let Err(error) = saved {
         tracing::warn!(%error, "could not save applied WireGuard peer input");
     }
+    if lan_plan.routes != recorded_routes {
+        save_lan_routes(host, &lan_plan.routes);
+    }
     Ok(json!({
         "interface": host.interface,
         "public_key": applied_state.public_key,
@@ -436,29 +541,38 @@ pub(crate) fn converge_at(
     }))
 }
 
-/// Reads the persisted peer input when this host is configured as a peer (never as a hub).
-pub(crate) fn read_saved(host: &Host) -> Option<(WireGuardPeerState, Input)> {
+/// Reads the persisted peer input only when it matches the running peer config and live device:
+/// `<interface>.conf` must be a non-hub peer file with exactly one hub peer whose public key
+/// equals `input.hub.public_key`, and that hub peer must be live on `live`.
+///
+/// This guarantees that after a staged hub switch (`handoff::apply_switch`), stale `peer_input`
+/// pointing at the previous hub is ignored rather than re-applied.
+pub(crate) fn read_saved(host: &Host, live: &DeviceState) -> Option<(WireGuardPeerState, Input)> {
     let conf = fs::read_to_string(host.config()).ok()?;
-    if config::parse(&conf).ok()?.is_hub() {
+    let stored = config::parse(&conf).ok()?;
+    if stored.is_hub() {
         return None;
     }
+    let [hub_peer] = stored.peers.as_slice() else {
+        return None;
+    };
     let record = fs::read(host.peer_input()).ok()?;
     let (applied, input): (WireGuardPeerState, Input) = serde_json::from_slice(&record).ok()?;
     input.validate().ok()?;
+    let hub_key = keys::decode_public(&input.hub.public_key)?;
+    if hub_peer.public_key != hub_key || live.peer(&hub_key).is_none() {
+        return None;
+    }
     Some((applied, input))
 }
 
-/// Phase 1 of event-driven LAN peer selection: ensures any non-promoted (or expired) Cluster LAN
-/// peer is present with empty `AllowedIPs` and `PersistentKeepalive = 25` so WireGuard initiates a
-/// handshake without carrying traffic yet. Already-promoted peers with a fresh handshake stay on
-/// their `/32` route untouched.
+/// Phase 1 of event-driven LAN peer selection: ensures any non-promoted, route-changed, or expired
+/// Cluster LAN peer is present with empty `AllowedIPs` and `PersistentKeepalive = 25` so WireGuard
+/// initiates a handshake without carrying traffic yet. Already-promoted peers whose endpoint,
+/// freshness, and OS endpoint route are unchanged stay on their `/32` route untouched.
+///
+/// Touches only LAN peers (`input.lan_peers`) and never adds, modifies, or removes the hub peer.
 pub(crate) fn probe_lan_peers_at(host: &Host, now: Duration) -> Result<ProbeOutcome, String> {
-    let Some((_, input)) = read_saved(host) else {
-        return Ok(ProbeOutcome::Idle);
-    };
-    if input.lan_peers.is_empty() {
-        return Ok(ProbeOutcome::Idle);
-    }
     let Some(link) = host
         .kernel
         .link(&host.interface)
@@ -469,32 +583,56 @@ pub(crate) fn probe_lan_peers_at(host: &Host, now: Duration) -> Result<ProbeOutc
     if !link.up {
         return Ok(ProbeOutcome::Idle);
     }
-    let private_key = host::private_key(host).map_err(String::from)?;
-    let existing = host
+    let Some(live) = host
         .kernel
         .device(&host.interface)
-        .map_err(|error| format!("wireguard.lan_probe_failed: {error}"))?;
-    if existing.is_none() {
+        .map_err(|error| format!("wireguard.lan_probe_failed: {error}"))?
+    else {
+        return Ok(ProbeOutcome::Idle);
+    };
+    let Some((_, input)) = read_saved(host, &live) else {
+        return Ok(ProbeOutcome::Idle);
+    };
+    if input.lan_peers.is_empty() {
         return Ok(ProbeOutcome::Idle);
     }
-    remove_changed_endpoint_peers(host, &private_key, &input, existing.as_ref());
-    let live_after = host
-        .kernel
-        .device(&host.interface)
-        .map_err(|error| format!("wireguard.lan_probe_failed: {error}"))?;
-    let desired = desired_for_phase(host, &input, live_after.as_ref(), now, LanPhase::Probe)?;
-    live::apply(
+    let private_key = host::private_key(host).map_err(String::from)?;
+    let recorded_routes = read_lan_routes(host);
+    let plan = plan_lan_peers(
+        host,
+        &input,
+        Some(&live),
+        now,
+        LanPhase::Probe,
+        &recorded_routes,
+    );
+    reset_lan_peers(host, &private_key, &plan.reset_keys);
+    let live_after = if plan.reset_keys.is_empty() {
+        live
+    } else {
+        let Some(refreshed) = host
+            .kernel
+            .device(&host.interface)
+            .map_err(|error| format!("wireguard.lan_probe_failed: {error}"))?
+        else {
+            return Ok(ProbeOutcome::Idle);
+        };
+        refreshed
+    };
+    let managed = lan_key_set(&input);
+    live::apply_peer_subset(
         host.kernel.as_ref(),
         &host.interface,
         &private_key,
-        &desired,
+        &live_after,
+        &managed,
+        &plan.peers,
     )
     .map_err(|error| format!("wireguard.lan_probe_failed: {error}"))?;
-    let probing = desired
-        .peers
-        .iter()
-        .skip(1)
-        .any(|peer| peer.allowed_ips.is_empty());
+    if plan.routes != recorded_routes {
+        save_lan_routes(host, &plan.routes);
+    }
+    let probing = plan.peers.iter().any(|peer| peer.allowed_ips.is_empty());
     Ok(if probing {
         ProbeOutcome::NeedsSettle
     } else {
@@ -503,15 +641,10 @@ pub(crate) fn probe_lan_peers_at(host: &Host, now: Duration) -> Result<ProbeOutc
 }
 
 /// Phase 2 of event-driven LAN peer selection (run once after [`LAN_PROBE_DEADLINE`]): promotes
-/// LAN peers with a fresh handshake to their `/32` `AllowedIPs`, and removes LAN peers without one
-/// so traffic keeps going through the hub. Answers whether any peer changed.
+/// LAN peers with a fresh handshake and active OS endpoint route to their `/32` `AllowedIPs`
+/// (recording their endpoint route), and removes LAN peers without one so traffic keeps going
+/// through the hub. Touches only LAN peers and never modifies or removes the hub peer.
 pub(crate) fn settle_lan_peers_at(host: &Host, now: Duration) -> Result<bool, String> {
-    let Some((_, input)) = read_saved(host) else {
-        return Ok(false);
-    };
-    if input.lan_peers.is_empty() {
-        return Ok(false);
-    }
     let Some(link) = host
         .kernel
         .link(&host.interface)
@@ -522,23 +655,43 @@ pub(crate) fn settle_lan_peers_at(host: &Host, now: Duration) -> Result<bool, St
     if !link.up {
         return Ok(false);
     }
-    let private_key = host::private_key(host).map_err(String::from)?;
-    let live = host
+    let Some(live) = host
         .kernel
         .device(&host.interface)
-        .map_err(|error| format!("wireguard.lan_settle_failed: {error}"))?;
-    if live.is_none() {
+        .map_err(|error| format!("wireguard.lan_settle_failed: {error}"))?
+    else {
+        return Ok(false);
+    };
+    let Some((_, input)) = read_saved(host, &live) else {
+        return Ok(false);
+    };
+    if input.lan_peers.is_empty() {
         return Ok(false);
     }
-    let desired = desired_for_phase(host, &input, live.as_ref(), now, LanPhase::Settle)?;
-    let applied = live::apply(
+    let private_key = host::private_key(host).map_err(String::from)?;
+    let recorded_routes = read_lan_routes(host);
+    let plan = plan_lan_peers(
+        host,
+        &input,
+        Some(&live),
+        now,
+        LanPhase::Settle,
+        &recorded_routes,
+    );
+    let managed = lan_key_set(&input);
+    let changed = live::apply_peer_subset(
         host.kernel.as_ref(),
         &host.interface,
         &private_key,
-        &desired,
+        &live,
+        &managed,
+        &plan.peers,
     )
     .map_err(|error| format!("wireguard.lan_settle_failed: {error}"))?;
-    Ok(!applied.added.is_empty() || !applied.changed.is_empty() || !applied.removed.is_empty())
+    if plan.routes != recorded_routes {
+        save_lan_routes(host, &plan.routes);
+    }
+    Ok(changed)
 }
 
 /// Checks that every peer on `device` is either `hub` (whose allowed IPs are verified separately)

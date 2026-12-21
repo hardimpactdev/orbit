@@ -62,11 +62,7 @@ pub(super) fn traffic(device: &DeviceState) -> Vec<PeerTraffic> {
 /// is reported with `path: "lan" | "hub"` even when removed from the kernel device to route via the
 /// hub.
 fn traffic_with_lan_paths(host: &Host, device: &DeviceState) -> Vec<PeerTraffic> {
-    let lan_peers: BTreeMap<String, IpNet> = peer::read_saved(host)
-        .filter(|(_, input)| {
-            super::keys::decode_public(&input.hub.public_key)
-                .is_some_and(|hub| device.peer(&hub).is_some())
-        })
+    let lan_peers: BTreeMap<String, IpNet> = peer::read_saved(host, device)
         .map(|(_, input)| {
             input
                 .lan_peers
