@@ -408,3 +408,54 @@ async fn an_older_seed_waits_for_a_newer_one_that_holds_every_merge() {
     })
     .await;
 }
+
+/// `project:destroy` of the blocker's Project leaves the dependency unresolved for good: a new task that SQLite gives
+/// the deleted blocker's ID, and its completion, never release the task that waits.
+#[laravel::test(app = crate::app::testing)]
+async fn a_blocker_deleted_with_its_project_never_releases_through_a_reused_id(app: Application) {
+    let s = state(&app).await;
+    let (_, project) = waiting_fixture(&s, "deleted", 7400).await;
+    let other = db::sql(
+        "INSERT INTO projects (name, slug, code, type, source_access, created_at, updated_at)
+         VALUES ('doomed', 'doomed', 'DOO', 'generic', 'github_app', ?1, ?1) RETURNING id",
+    )
+    .unwrap()
+    .bind(db::ts(chrono::Utc::now()))
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    // The waiting task first, so the blocker holds the highest task ID.
+    let id = backlog_task(&s, project).await;
+    let blocker = backlog_task(&s, other).await;
+    let (status, body) = update(&s, &id, json!({"blocked_by": [blocker]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = update(&s, &id, json!({"status": "todo"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&s, Method::POST, &format!("{T}/{blocker}/cancel"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/projects/doomed", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    crate::extensions::settle_background().await;
+
+    // An unrelated task takes the deleted blocker's ID and completes.
+    let reused = backlog_task(&s, project).await;
+    assert_eq!(
+        reused, blocker,
+        "the new task reuses the deleted blocker's ID"
+    );
+    complete(&app, &s, &reused, C2).await;
+    crate::extensions::reconcile_runtime("tasks").await;
+    task_settled(&app, &id).await;
+
+    assert_eq!(provisions().await, 0, "the waiting task never starts");
+    assert_eq!(copies(project, &id).await, 0);
+    let shown = show(&s, &id).await;
+    assert_eq!(shown["start_waiting"]["code"], BLOCKED, "{shown}");
+    assert_eq!(shown["attention"]["reason"], "blocker_ended", "{shown}");
+    assert_eq!(
+        shown["blocked_by"],
+        json!([{"id": blocker, "project_id": null, "status": null}])
+    );
+}

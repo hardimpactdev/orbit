@@ -73,7 +73,8 @@ impl Blocker {
 pub(crate) async fn blockers(task: i64) -> store::Result<Vec<Blocker>> {
     sql(
         "SELECT d.blocker_id, t.project_id, t.status, t.merge_commit_sha
-         FROM task_dependencies d LEFT JOIN tasks t ON t.id = d.blocker_id
+         FROM task_dependencies d
+         LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
          WHERE d.task_id = ?1 ORDER BY d.position, d.blocker_id",
     )?
     .bind(task)
@@ -156,9 +157,26 @@ pub(crate) fn parse(e: &mut Errors, value: Option<&Value>) -> Option<Vec<i64>> {
 /// that names the task itself, a subtask, an unknown task, or a task that already waits for `task`, directly or
 /// through other tasks.
 pub(crate) async fn validate(task: Option<i64>, ids: &[i64]) -> HostResult<()> {
+    // A blocker the task already waits for that is gone with its Project may stay in the list, still gone.
+    let gone: Vec<i64> = match task {
+        Some(task) => sql(
+            "SELECT blocker_id FROM task_dependencies WHERE task_id = ?1 AND blocker_deleted_at IS NOT NULL",
+        )?
+        .bind(task)
+        .select()
+        .await
+        .map_err(store::Error::from)?
+        .iter()
+        .map(|r| r.try_get(0).map_err(store::Error::from))
+        .collect::<store::Result<_>>()?,
+        None => Vec::new(),
+    };
     let mut e = Errors::default();
     for (i, id) in ids.iter().enumerate() {
         let at = format!("blocked_by.{i}");
+        if gone.contains(id) {
+            continue;
+        }
         if Some(*id) == task {
             e.add(at, "a task cannot wait for itself");
             continue;
@@ -209,21 +227,41 @@ async fn reaches(from: i64, to: i64) -> HostResult<bool> {
     Ok(false)
 }
 
-/// Replaces `task`'s blockers with `ids`, in the caller's transaction.
+/// Replaces `task`'s blockers with `ids`, in the caller's transaction. A blocker the list keeps that is gone with its
+/// Project stays gone, even when a later task took its ID: only removing it from the list resolves it.
 pub(crate) async fn set(task: i64, ids: &[i64]) -> HostResult<()> {
+    let gone: Vec<(i64, String)> = sql(
+        "SELECT blocker_id, blocker_deleted_at FROM task_dependencies
+         WHERE task_id = ?1 AND blocker_deleted_at IS NOT NULL",
+    )?
+    .bind(task)
+    .select()
+    .await
+    .map_err(store::Error::from)?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect::<store::Result<_>>()?;
     sql("DELETE FROM task_dependencies WHERE task_id = ?1")?
         .bind(task)
         .statement()
         .await
         .map_err(store::Error::from)?;
     for (position, id) in (1_i64..).zip(ids) {
-        sql("INSERT INTO task_dependencies (task_id, blocker_id, position) VALUES (?1, ?2, ?3)")?
-            .bind(task)
-            .bind(*id)
-            .bind(position)
-            .statement()
-            .await
-            .map_err(store::Error::from)?;
+        let deleted = gone
+            .iter()
+            .find(|(blocker, _)| blocker == id)
+            .map(|(_, at)| at.clone());
+        sql(
+            "INSERT INTO task_dependencies (task_id, blocker_id, position, blocker_deleted_at)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .bind(task)
+        .bind(*id)
+        .bind(position)
+        .bind(deleted)
+        .statement()
+        .await
+        .map_err(store::Error::from)?;
     }
     Ok(())
 }
@@ -446,7 +484,8 @@ pub(crate) async fn reevaluate(host: &Arc<dyn Host>, id: i64, then: Then) -> Hos
 async fn dependants(blocker: i64) -> HostResult<Vec<i64>> {
     Ok(sql(
         "SELECT t.id FROM task_dependencies d JOIN tasks t ON t.id = d.task_id
-         WHERE d.blocker_id = ?1 AND t.parent_id IS NULL AND t.status = 'todo'
+         WHERE d.blocker_id = ?1 AND d.blocker_deleted_at IS NULL
+           AND t.parent_id IS NULL AND t.status = 'todo'
          ORDER BY t.ready_at, t.id",
     )?
     .bind(blocker)
@@ -534,6 +573,15 @@ pub(crate) async fn recover(host: &Arc<dyn Host>) -> HostResult<()> {
 /// The `todo` tasks in other Projects that wait for a task of `project`, which is being deleted: they are looked at
 /// again once the deletion commits, and each finds its blocker gone and is flagged.
 pub(crate) async fn project_deleting(project: i64) -> HostResult<()> {
+    // Durable, whatever the dependant's status: the blocker is gone for good, even once a new task takes its ID.
+    sql("UPDATE task_dependencies SET blocker_deleted_at = ?2
+         WHERE blocker_deleted_at IS NULL
+           AND blocker_id IN (SELECT id FROM tasks WHERE project_id = ?1 AND parent_id IS NULL)")?
+    .bind(project)
+    .bind(store::ts(Utc::now()))
+    .statement()
+    .await
+    .map_err(store::Error::from)?;
     let ids = sql("SELECT DISTINCT d.task_id FROM task_dependencies d
          JOIN tasks b ON b.id = d.blocker_id JOIN tasks t ON t.id = d.task_id
          WHERE b.project_id = ?1 AND t.project_id != ?1 AND t.status = 'todo'

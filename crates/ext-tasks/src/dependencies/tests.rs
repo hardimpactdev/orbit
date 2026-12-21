@@ -468,3 +468,72 @@ async fn a_gateway_start_releases_a_task_whose_blocker_completed_while_it_was_do
     assert_eq!(fake.clone_calls(), 1);
     let _ = id;
 }
+
+#[laravel::test(app = app)]
+async fn a_blocker_deleted_with_its_project_stays_gone_when_a_new_task_takes_its_id(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let id = backlog(1).await;
+    // The blocker holds the highest task ID, so SQLite gives it to the next task once it is deleted.
+    let blocker = backlog(2).await;
+    tasks::update(id, &json!({"blocked_by": [blocker], "status": "todo"}))
+        .await
+        .unwrap();
+    end(blocker, TaskStatus::Cancelled).await;
+    tasks::transaction(async {
+        project_deleting(2).await?;
+        sql("DELETE FROM tasks WHERE project_id = 2")?
+            .statement()
+            .await
+            .map_err(store::Error::from)?;
+        sql("DELETE FROM projects WHERE id = 2")?
+            .statement()
+            .await
+            .map_err(store::Error::from)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    settled(&fake).await;
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(shown["attention"]["reason"], "blocker_ended", "{shown}");
+
+    // An unrelated task takes the same ID and completes.
+    let reused = backlog(1).await;
+    assert_eq!(
+        reused, blocker,
+        "the new task reuses the deleted blocker's ID"
+    );
+    end(reused, TaskStatus::Completed).await;
+    released(&host(&fake), reused).await;
+    recover(&host(&fake)).await.unwrap();
+    crate::lifecycle::resume_waiting(&host(&fake), None, crate::lifecycle::Claim::Try)
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0, "the dependant never starts");
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(shown["start_waiting"]["code"], BLOCKED, "{shown}");
+    assert_eq!(shown["start_waiting"]["blocker_ids"], json!([blocker]));
+    assert_eq!(shown["attention"]["reason"], "blocker_ended", "{shown}");
+    assert_eq!(
+        shown["blocked_by"],
+        json!([{"id": blocker, "project_id": null, "status": null}])
+    );
+
+    // Keeping the gone blocker in an edited list keeps it gone; removing it starts the task once.
+    let other = backlog(1).await;
+    tasks::update(id, &json!({"blocked_by": [blocker, other]}))
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0);
+    assert_eq!(
+        tasks::show(id).await.unwrap()["blocked_by"][0]["status"],
+        Value::Null
+    );
+    tasks::update(id, &json!({"blocked_by": []})).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+}
