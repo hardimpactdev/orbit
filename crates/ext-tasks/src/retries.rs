@@ -514,7 +514,12 @@ pub(crate) async fn run(
         return Ok(());
     }
     if retry.attempts >= policy.max_attempts {
-        return exhausted(&task, retry).await;
+        exhausted(&task, retry).await?;
+        drop(lock);
+        if retry.kind == RetryKind::StalledTurn {
+            crate::park::schedule(id).await;
+        }
+        return Ok(());
     }
     // Claimed before the attempt, so a failure that records again or another tick never runs it twice.
     if !claim(retry, now).await? {

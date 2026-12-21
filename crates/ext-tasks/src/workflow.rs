@@ -3474,6 +3474,15 @@ fn has_interactive_followup(workflow: &Workflow) -> bool {
 /// Resends a stalled terminal agent turn through the same `prepare_start` + `wake::ready` +
 /// `dispatch_with_host` path as `task:start`. Called with the task lock by [`crate::retries::run`].
 pub(crate) async fn retry_stalled_turn(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+    // Check instance lookup before `prepare_start` moves the turn to `Turn::Pending` so a
+    // transient `host.instance()` error leaves the terminal turn intact for the next retry tick
+    // to exhaust and park rather than stranding an unsent `Turn::Pending`.
+    if let Some(instance) = crate::store::task_instance(task)
+        .await?
+        .and_then(|binding| binding.instance_id)
+    {
+        let _ = host.instance(instance).await?;
+    }
     let prepared = tasks::transaction(async {
         let prepared = prepare_start(task, None).await?;
         if prepared {

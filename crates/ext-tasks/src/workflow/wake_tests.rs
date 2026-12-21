@@ -137,6 +137,8 @@ pub(crate) struct Fake {
     pub(crate) annotation_purge_refusal: Mutex<Option<Refusal>>,
     pub(crate) annotation_drain_refusal: Mutex<Option<Refusal>>,
     pub(crate) instance_override: Mutex<Option<InstanceOverride>>,
+    /// How `Host::instance` refuses the next lookups, while set.
+    pub(crate) instance_refusal: Mutex<Option<Refusal>>,
     /// The Route core answers for a domain, while set: an interactive Linux task's private preview.
     pub(super) preview_route: Mutex<Option<RouteFacts>>,
     /// Projects `project_by_id` finds no longer, and each Conn environment's access; one not set is missing.
@@ -614,6 +616,9 @@ impl Host for Fake {
     }
 
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+        if let Some(refusal) = self.instance_refusal.lock().unwrap().clone() {
+            return Box::pin(async move { Err(refusal) });
+        }
         let power = self.power();
         let busy = *self.sleeping.lock().unwrap();
         let mut facts = InstanceFacts {
@@ -3824,6 +3829,97 @@ async fn stalled_turn_retries_once_waking_asleep_instance_then_parks_on_second_s
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert!(
+        task.attention
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(crate::retries::EXHAUSTED)
+    );
+    assert!(
+        crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+}
+
+/// If a claimed `stalled_turn` resend fails before the turn is sent, the next tick takes the
+/// `exhausted()` path, keeps the `TurnFailed` attention flag (with the exhausted note), and
+/// schedules freeze-parking so the Linux instance does not stay awake indefinitely.
+#[laravel::test(app = app)]
+async fn stalled_turn_failed_resend_after_claim_exhausts_and_parks_on_next_tick(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, group.id, None).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    let base = Utc::now();
+
+    turn_status(
+        &fake,
+        sample_usage(&thread, 1, 0, 900),
+        Some(activity(
+            1,
+            10,
+            "2026-12-21T00:10:00.000Z",
+            Some("run:1"),
+            None,
+        )),
+    );
+    assert!(!reconcile_active_turn(&host, group.id, base).await.unwrap());
+    fake.calls.lock().unwrap().clear();
+
+    // First stall records the 1-attempt `stalled_turn` retry and leaves the instance awake.
+    let stall1 = base + TimeDelta::minutes(46);
+    reconcile_active_turns(&host, stall1).await.unwrap();
+    crate::park::settled().await;
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+    assert_eq!(fake.power(), "awake");
+
+    // Simulate a transient `host.instance()` failure after `claim` during the retry tick.
+    *fake.instance_refusal.lock().unwrap() = Some(Refusal::new(
+        503,
+        "instance.unavailable",
+        "Transient instance lookup error.",
+    ));
+    crate::retries::tick_at(&host, stall1 + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    *fake.instance_refusal.lock().unwrap() = None;
+
+    let claimed = crate::retries::get(group.id, crate::retries::RetryKind::StalledTurn)
+        .await
+        .unwrap()
+        .expect("failed resend after claim must leave the spent row for the next tick");
+    assert_eq!(claimed.attempts, 1);
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(fake.power(), "awake");
+
+    // The next tick sees the budget is spent, exhausts the row, keeps `TurnFailed`, and parks.
+    crate::retries::tick_at(&host, stall1 + TimeDelta::minutes(4))
+        .await
+        .unwrap();
+    crate::park::settled().await;
+    for _ in 0..400 {
+        if fake.power() == "asleep" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
     assert!(
