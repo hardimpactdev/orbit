@@ -66,6 +66,29 @@ class PlannerTests(unittest.TestCase):
         return Workspace(root, {"packages": packages, "workspace_members": list(NAMES),
                                 "resolve": {"nodes": nodes}})
 
+    def test_renamed_gateway_keeps_its_release_token(self):
+        with patch.dict(NAMES), patch.dict(EDGES), \
+                patch.dict(planner.RELEASE_PACKAGES, {"orbit-gateway": "orbit-hub"}):
+            NAMES["orbit-hub"] = NAMES.pop("orbit-gateway")
+            EDGES["orbit-hub"] = EDGES.pop("orbit-gateway")
+            EDGES[PROOF] = [("orbit-hub", None)]
+            current = self.make_workspace(self.root / "renamed")
+            base = self.make_workspace(self.root / "base")
+            for path, expected in (
+                ("crates/gateway/src/main.rs", ["orbit-gateway"]),
+                ("crates/shared/src/lib.rs", ["orbit-gateway", "orbit-agent"]),
+                ("crates/gateway/tests/api.rs", []),
+                ("crates/agent/src/main.rs", ["orbit-agent"]),
+            ):
+                with self.subTest(path=path):
+                    result = plan(current, base, {path})
+                    self.assertIn("orbit-hub", result.packages)
+                    self.assertEqual(result.releases, expected)
+                    self.assertEqual(plan(current, base, {path}, releases_only=True), expected)
+
+            current.packages["orbit-hub"]["version"] = "0.2.0"
+            self.assertEqual(plan(current, base, {"Cargo.lock"}).releases, ["orbit-gateway"])
+
     def test_release_only_cli_matches_full_output(self):
         root = self.workspace.root
         (root / "crates/agent/lib.rs").write_text('const SCRIPT: &str = include_str!("../../conn/script.py");')
