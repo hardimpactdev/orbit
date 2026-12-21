@@ -23,16 +23,23 @@
 //!   [`PageHandle::set_document_blob`], so the cache holds only what an attach recovered. It is
 //!   cleared when a new document commits, when control is revoked or given up (an observer
 //!   attach), when the page closes, and when the connection closes.
+//! - **Credentials.** [`PageHandle::fill_credential`] writes one credential through the host's
+//!   atomic fill and waits for its result, which must name this page. The credential travels only
+//!   inside [`CredentialSecret`], whose `Debug` output never shows it.
+//!   [`PageHandle::credential_locked`] reads the lock from the cached snapshot; while it is set
+//!   the host refuses scripts, DevTools and most CDP (`ProxyError::Rejected(CredentialLocked)`).
 
 use crate::ipc::{
     self, Connection, FrameRingReader, IpcError, PeerRequirement, ReadOutcome, RingGeometry,
 };
 use conn_web_proto::{
-    CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuReply, ControllerEpoch, Cursor,
-    DialogId, DialogReply, DocumentBlob, DocumentId, ExecuteJs, FrameRingAnnouncement, Hello,
-    HiddenMode, HostToClient, InputEnvelope, InputEvent, InputSeq, JsOutcome, MenuId, OpaqueBlob,
-    PageId, PagePolicy, PageSnapshot, PickerId, PickerReply, Preamble, ProfileSelector,
-    RejectReason, RequestId, Role, ScriptTokenTemplate, ScriptWorld, ShutdownReason,
+    CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuReply, ControllerEpoch,
+    CredentialField, CredentialSecret, CredentialTarget, Cursor, DialogId, DialogReply,
+    DocumentBlob, DocumentId, ExecuteJs, FillCredential, FillCredentialOutcome,
+    FrameRingAnnouncement, Hello, HiddenMode, HostToClient, InputEnvelope, InputEvent, InputSeq,
+    JsOutcome, MenuId, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerReply,
+    Preamble, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate, ScriptWorld,
+    ShutdownReason,
 };
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -528,6 +535,19 @@ fn apply(state: &Mutex<State>, message: HostToClient, fd: Option<OwnedFd>) -> Op
                 outcome,
             },
         ),
+        HostToClient::FillCredentialResult {
+            req_id,
+            page,
+            outcome,
+        } => reply_to(
+            &mut state,
+            req_id,
+            HostToClient::FillCredentialResult {
+                req_id,
+                page,
+                outcome,
+            },
+        ),
         HostToClient::Rejected {
             request: Some(request),
             page,
@@ -949,6 +969,53 @@ impl PageHandle {
         )?;
         match reply {
             HostToClient::CdpResult { outcome, .. } => Ok(outcome),
+            _ => Err(ProxyError::UnexpectedReply),
+        }
+    }
+
+    /// Whether the page's committed document is credential-locked, as the newest snapshot says.
+    #[must_use]
+    pub fn credential_locked(&self) -> bool {
+        self.snapshot().is_some_and(|s| s.credential_locked)
+    }
+
+    /// Writes `value` into `document` (still committed at `expected_origin`, an `http` or
+    /// `https` origin) and waits for the outcome. With `lock_document` and any field but
+    /// [`CredentialField::Username`], the host locks the document first.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Rejected`] when the host refuses the sender, [`ProxyError::UnexpectedReply`]
+    /// when the result names another page, or a transport error.
+    pub fn fill_credential(
+        &self,
+        document: DocumentId,
+        expected_origin: &str,
+        field: CredentialField,
+        target: CredentialTarget,
+        value: CredentialSecret,
+        lock_document: bool,
+    ) -> Result<FillCredentialOutcome, ProxyError> {
+        let epoch = self.controller_epoch()?;
+        let req_id = self.inner.request_id();
+        let reply = self.inner.call(
+            req_id,
+            &ClientToHost::FillCredential(FillCredential {
+                req_id,
+                page: self.page,
+                epoch,
+                document,
+                expected_origin: expected_origin.to_owned(),
+                field,
+                target,
+                value,
+                lock_document,
+            }),
+        )?;
+        match reply {
+            HostToClient::FillCredentialResult { page, outcome, .. } if page == self.page => {
+                Ok(outcome)
+            }
             _ => Err(ProxyError::UnexpectedReply),
         }
     }

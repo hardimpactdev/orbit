@@ -10,6 +10,10 @@ use conn_web_proto::{
     ScriptTokenTemplate, ScriptWorld, ShutdownReason, Verdict, decode, encode, negotiate,
 };
 use conn_web_proto::{
+    CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
+    MAX_CREDENTIAL_SELECTOR_BYTES, MAX_CREDENTIAL_VALUE_BYTES,
+};
+use conn_web_proto::{
     Cursor, DocumentBlob, HiddenMode, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE,
     PanelNetworkPolicy, ToolbarResponse,
 };
@@ -206,6 +210,7 @@ fn control_messages_round_trip() {
         devtools_open: false,
         devtools: None,
         devtools_parent: None,
+        credential_locked: true,
     };
     let companion = PageSnapshot {
         page: PageId(4),
@@ -494,6 +499,7 @@ fn a_reattach_blob_never_appears_in_debug_output() {
             devtools_open: false,
             devtools: None,
             devtools_parent: None,
+            credential_locked: false,
         },
         document_blob: Some(DocumentBlob {
             document: DocumentId(5),
@@ -505,4 +511,81 @@ fn a_reattach_blob_never_appears_in_debug_output() {
         !debug.contains("bridge-secret") && !debug.contains("98, 114"),
         "{debug}"
     );
+}
+
+#[test]
+fn fill_credential_round_trips_and_never_shows_the_secret() {
+    let fill = ClientToHost::FillCredential(FillCredential {
+        req_id: RequestId(7),
+        page: PageId(3),
+        epoch: ControllerEpoch(2),
+        document: DocumentId(5),
+        expected_origin: "https://login.test".into(),
+        field: CredentialField::Password,
+        target: CredentialTarget::Selector("#pw".into()),
+        value: CredentialSecret::new("hunter2-\u{1F511}"),
+        lock_document: true,
+    });
+    let encoded = encode(&fill).expect("codec");
+    assert_eq!(decode::<ClientToHost>(&encoded).expect("codec"), fill);
+    let text = String::from_utf8(encoded).expect("utf8");
+    assert!(
+        text.contains(r#""type":"fill_credential""#)
+            && text.contains(r##""target":{"selector":"#pw"}"##),
+        "{text}"
+    );
+    let debug = format!("{fill:?}");
+    assert!(
+        !debug.contains("hunter2") && debug.contains("[REDACTED]"),
+        "{debug}"
+    );
+    let auto = CredentialTarget::Auto {
+        prefer_focused: true,
+    };
+    assert_eq!(
+        decode::<CredentialTarget>(&encode(&auto).expect("codec")).expect("codec"),
+        auto
+    );
+
+    for outcome in [
+        FillCredentialOutcome::Filled { locked: true },
+        FillCredentialOutcome::Busy,
+        FillCredentialOutcome::DocumentChanged,
+        FillCredentialOutcome::OriginMismatch,
+        FillCredentialOutcome::FieldNotFound,
+        FillCredentialOutcome::IncompatibleField,
+        FillCredentialOutcome::InsertFailed,
+        FillCredentialOutcome::TimedOut,
+        FillCredentialOutcome::Rejected {
+            reason: RejectReason::CredentialLocked,
+        },
+    ] {
+        let reply = HostToClient::FillCredentialResult {
+            req_id: RequestId(7),
+            page: PageId(3),
+            outcome,
+        };
+        assert_eq!(
+            decode::<HostToClient>(&encode(&reply).expect("codec")).expect("codec"),
+            reply
+        );
+    }
+}
+
+#[test]
+fn credential_values_are_bounded_and_free_of_nul() {
+    assert!(CredentialSecret::new("x").is_acceptable());
+    assert!(CredentialSecret::new("é".repeat(MAX_CREDENTIAL_VALUE_BYTES / 2)).is_acceptable());
+    assert!(!CredentialSecret::new("x".repeat(MAX_CREDENTIAL_VALUE_BYTES + 1)).is_acceptable());
+    assert!(!CredentialSecret::new("").is_acceptable());
+    assert!(!CredentialSecret::new("a\0b").is_acceptable());
+    assert_eq!(MAX_CREDENTIAL_SELECTOR_BYTES, 1024);
+}
+
+#[test]
+fn snapshots_from_before_the_lock_decode_unlocked() {
+    let json = br#"{"page":1,"revision":1,"document":null,"url":"","origin":null,"title":"","loading":{"state":"idle"},"can_go_back":false,"can_go_forward":false,"controller_epoch":null,"frame":null,"devtools_open":false,"devtools":null,"devtools_parent":null}"#;
+    let snapshot: PageSnapshot = decode(json).expect("codec");
+    assert!(!snapshot.credential_locked);
+    assert_eq!(HOST_PROTOCOL_VERSION, 5);
 }

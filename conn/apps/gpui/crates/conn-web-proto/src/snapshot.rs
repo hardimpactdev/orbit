@@ -35,6 +35,12 @@ pub struct PageSnapshot {
     pub devtools: Option<PageId>,
     /// For a DevTools companion page: the page it inspects. Its controller is always that page's.
     pub devtools_parent: Option<PageId>,
+    /// Whether the committed document holds a host credential lock: from the moment a locking
+    /// `FillCredential` is accepted until a new top-level document commits. While it is set the
+    /// host refuses scripts, DevTools, CDP (but for a few `Page` methods) and raw console output
+    /// for the page.
+    #[serde(default)]
+    pub credential_locked: bool,
 }
 
 /// Load progress of a page.

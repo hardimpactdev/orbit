@@ -1,5 +1,14 @@
 //! The renderer side of host pages (`crate::host_page`): document-start injection, context
-//! binding and atomic `ExecuteJs`.
+//! binding, atomic `ExecuteJs` and atomic `FillCredential`.
+//!
+//! **Credential fill.** When a host document's main-world context is created, before any page or
+//! document-start script, the renderer compiles [`CREDENTIAL_FILL_SOURCE`] there: it captures the
+//! native DOM accessors (the `window.origin` getter among them) and yields the fill function,
+//! kept beside the binding and never reachable from the page. A `FillCredential` runs in one
+//! renderer task: it checks the nonce, that the bound context is still the frame's live main
+//! world, the URL's origin, and then (inside the function) the native security origin, so a
+//! sandboxed (`null`) or replaced document refuses it. The credential reaches V8 only as a string
+//! argument, never as source, and is never retried in another context.
 //!
 //! [`RendererApp`] is the `App` every CEF helper process runs (`helper.rs`). Its render process
 //! handler does nothing for a browser unless that browser was created with the host's
@@ -14,9 +23,10 @@
 //! thread-local.
 
 use crate::host_page::{
-    self, BrowserMessage, DEVTOOLS_BRIDGE_SOURCE, DEVTOOLS_MESSAGE_NAME, DOCUMENT_START_URL,
-    EXECUTE_URL, EXTRA_ARM_PATH, EXTRA_DEVTOOLS_FRONTEND, MESSAGE_NAME, RendererMessage,
-    RendererOutcome, SEAL_GLOBAL,
+    self, BrowserMessage, CREDENTIAL_FILL_SOURCE, DEVTOOLS_BRIDGE_SOURCE, DEVTOOLS_MESSAGE_NAME,
+    DOCUMENT_START_URL, EXECUTE_URL, EXTRA_ARM_PATH, EXTRA_DEVTOOLS_FRONTEND, FillField,
+    FillOutcome, FillTarget, MESSAGE_NAME, RendererMessage, RendererOutcome, RendererSecret,
+    SEAL_GLOBAL,
 };
 use cef::*;
 use std::cell::RefCell;
@@ -35,6 +45,8 @@ struct BoundContext {
     context: V8Context,
     origin: String,
     seal: String,
+    /// The document's credential fill function, compiled before any page script.
+    fill: Option<V8Value>,
 }
 
 struct HostBrowser {
@@ -185,8 +197,11 @@ fn send(frame: &Frame, message: &RendererMessage) {
     else {
         return;
     };
-    if let Some(args) = process_message.argument_list() {
-        args.set_string(0, Some(&CefString::from(json.as_str())));
+    let Some(args) = process_message.argument_list() else {
+        return;
+    };
+    if args.set_string(0, Some(&CefString::from(json.as_str()))) != 1 {
+        return;
     }
     frame.send_process_message(ProcessId::BROWSER, Some(&mut process_message));
 }
@@ -311,12 +326,18 @@ fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
     let origin = host_page::origin_of(&url);
     let armed = host_page::claim_arm(&arm, &nonce);
     let mut injected = Vec::new();
-    if let Some(armed) = armed.as_ref()
-        && context.enter() == 1
-    {
-        for script in host_page::scripts_for(armed, &origin) {
-            if eval(context, &script.source, DOCUMENT_START_URL).is_ok() {
-                injected.push(script.id.clone());
+    let mut fill = None;
+    if context.enter() == 1 {
+        // First, before the controller's document-start scripts and the page's own.
+        fill = eval(context, CREDENTIAL_FILL_SOURCE, DOCUMENT_START_URL)
+            .ok()
+            .flatten()
+            .filter(|fill| fill.is_function() == 1);
+        if let Some(armed) = armed.as_ref() {
+            for script in host_page::scripts_for(armed, &origin) {
+                if eval(context, &script.source, DOCUMENT_START_URL).is_ok() {
+                    injected.push(script.id.clone());
+                }
             }
         }
         context.exit();
@@ -328,6 +349,7 @@ fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
                 context: context.clone(),
                 origin: origin.clone(),
                 seal: seal.clone(),
+                fill,
             });
         }
     });
@@ -419,6 +441,106 @@ fn execute(browser: &Browser, ticket: u64, nonce: &str, origin: &str, source: &s
         _ => RendererOutcome::DocumentChanged,
     };
     send(&frame, &RendererMessage::Result { ticket, outcome });
+}
+
+/// One accepted credential fill.
+struct FillRequest {
+    ticket: u64,
+    nonce: String,
+    origin: String,
+    field: FillField,
+    target: FillTarget,
+    value: RendererSecret,
+    lock: bool,
+}
+
+/// Whether `origin` is a serialized `http` or `https` tuple origin.
+fn is_web_origin(origin: &str) -> bool {
+    url::Url::parse(origin).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.origin().is_tuple()
+            && url.origin().ascii_serialization() == origin
+    })
+}
+
+/// Runs an accepted `FillCredential` in one task, only in the context and origin it was accepted
+/// for, and answers it.
+fn fill_credential(browser: &Browser, request: FillRequest) {
+    let Some(frame) = browser.main_frame() else {
+        return;
+    };
+    let live = frame.v8_context();
+    let browser_id = browser.identifier();
+    let bound = BROWSERS.with(|b| {
+        b.borrow().get(&browser_id).and_then(|h| {
+            h.current.as_ref().map(|c| {
+                (
+                    c.nonce.clone(),
+                    c.context.clone(),
+                    c.origin.clone(),
+                    c.fill.clone(),
+                )
+            })
+        })
+    });
+    let current = bound.filter(|(bound_nonce, context, _, _)| {
+        *bound_nonce == request.nonce
+            && context.is_valid() == 1
+            && live
+                .clone()
+                .is_some_and(|mut live| context.is_same(Some(&mut live)) == 1)
+    });
+    let outcome = match current {
+        None => FillOutcome::DocumentChanged,
+        Some((_, mut context, bound_origin, fill)) => {
+            let actual = host_page::origin_of(&frame_url(&frame));
+            if !is_web_origin(&request.origin)
+                || actual != request.origin
+                || bound_origin != request.origin
+            {
+                FillOutcome::OriginMismatch
+            } else {
+                match fill {
+                    // Without the function compiled before the page's scripts, nothing runs.
+                    None => FillOutcome::InsertFailed,
+                    Some(fill) => run_fill(&fill, &mut context, &request),
+                }
+            }
+        }
+    };
+    send(
+        &frame,
+        &RendererMessage::FillResult {
+            ticket: request.ticket,
+            nonce: request.nonce,
+            outcome,
+        },
+    );
+}
+
+/// Calls the document's fill function; the credential is a V8 string argument only.
+fn run_fill(fill: &V8Value, context: &mut V8Context, request: &FillRequest) -> FillOutcome {
+    let string = |text: &str| v8_value_create_string(Some(&CefString::from(text)));
+    let (selector, prefer_focused) = match &request.target {
+        FillTarget::Selector { css } => (string(css), false),
+        FillTarget::Auto { prefer_focused } => (v8_value_create_null(), *prefer_focused),
+    };
+    let arguments = [
+        v8_value_create_string(Some(&CefString::from(request.value.expose()))),
+        string(request.field.as_str()),
+        selector,
+        v8_value_create_bool(c_int::from(prefer_focused)),
+        v8_value_create_bool(c_int::from(request.lock)),
+        string(&request.origin),
+    ];
+    if arguments.iter().any(Option::is_none) {
+        return FillOutcome::InsertFailed;
+    }
+    let result = fill.execute_function_with_context(Some(context), None, Some(&arguments));
+    match result.filter(|value| value.is_string() == 1) {
+        Some(code) => FillOutcome::from_code(&CefString::from(&code.string_value()).to_string()),
+        None => FillOutcome::InsertFailed,
+    }
 }
 
 wrap_render_process_handler! {
@@ -596,6 +718,26 @@ wrap_render_process_handler! {
                     origin,
                     source,
                 }) => execute(browser, ticket, &nonce, &origin, &source),
+                Ok(BrowserMessage::FillCredential {
+                    ticket,
+                    nonce,
+                    origin,
+                    field,
+                    target,
+                    value,
+                    lock,
+                }) => fill_credential(
+                    browser,
+                    FillRequest {
+                        ticket,
+                        nonce,
+                        origin,
+                        field,
+                        target,
+                        value,
+                        lock,
+                    },
+                ),
                 Err(_) => {}
             }
             1

@@ -257,6 +257,9 @@ pub enum ClientToHost {
         /// The template's id.
         id: String,
     },
+    /// Writes one credential into one document, checked and inserted atomically in its renderer
+    /// (see [`FillCredential`]).
+    FillCredential(FillCredential),
 }
 
 /// What hiding a page does to it.
@@ -666,6 +669,135 @@ pub struct FrameRingAnnouncement {
     pub geometry: FrameGeometry,
 }
 
+/// The longest CSS selector [`CredentialTarget::Selector`] may hold, in bytes.
+pub const MAX_CREDENTIAL_SELECTOR_BYTES: usize = 1024;
+
+/// The longest credential [`FillCredential::value`] may hold, in bytes.
+pub const MAX_CREDENTIAL_VALUE_BYTES: usize = 4096;
+
+/// A credential on its way into a document. Its `Debug` output never shows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CredentialSecret(String);
+
+impl CredentialSecret {
+    /// Wraps `value`.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The credential itself. Hand it only to the renderer that inserts it; never log it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the host accepts it: 1 to [`MAX_CREDENTIAL_VALUE_BYTES`] bytes and no NUL.
+    #[must_use]
+    pub fn is_acceptable(&self) -> bool {
+        (1..=MAX_CREDENTIAL_VALUE_BYTES).contains(&self.0.len()) && !self.0.contains('\0')
+    }
+}
+
+impl fmt::Debug for CredentialSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Which credential [`FillCredential`] writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialField {
+    /// A user name or email address. Never locks the document.
+    Username,
+    /// A password: only an `<input type="password">` takes it.
+    Password,
+    /// A one-time code.
+    Otp,
+}
+
+/// Which input [`FillCredential`] writes into.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialTarget {
+    /// The main document's first match of this CSS selector (at most
+    /// [`MAX_CREDENTIAL_SELECTOR_BYTES`]); shadow roots are not searched and nothing else is
+    /// tried.
+    Selector(String),
+    /// The one visible, editable input of the field's kind in the main document or its open
+    /// shadow roots. With `prefer_focused`, the focused input wins when it qualifies. Several
+    /// equally good inputs are `FieldNotFound`: the host never falls back to the first one.
+    Auto {
+        /// Prefer the focused input.
+        prefer_focused: bool,
+    },
+}
+
+/// Credential insertion, checked atomically: the host confirms the controller epoch, that
+/// `document` is the page's committed document and that its origin is `expected_origin` (an
+/// `http` or `https` origin), and the renderer confirms the same document, its URL origin and its
+/// own security origin, finds and checks the input, and inserts `value`, all in one task.
+///
+/// With `lock_document` and any field but [`CredentialField::Username`], the host locks the
+/// document before `value` leaves it: it closes DevTools, ends the page's debugging and network
+/// capture, cancels pending scripts and CDP commands, and from then on refuses scripts, DevTools,
+/// cross-page CDP and raw console output for the page until a new top-level document commits.
+/// The lock is released early only when the fill fails before anything was written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillCredential {
+    /// Correlates [`HostToClient::FillCredentialResult`].
+    pub req_id: RequestId,
+    /// The page.
+    pub page: PageId,
+    /// The sender's controller epoch.
+    pub epoch: ControllerEpoch,
+    /// The document to fill.
+    pub document: DocumentId,
+    /// The origin that document must have.
+    pub expected_origin: String,
+    /// Which credential.
+    pub field: CredentialField,
+    /// Which input.
+    pub target: CredentialTarget,
+    /// The credential.
+    pub value: CredentialSecret,
+    /// Lock the document (ignored for [`CredentialField::Username`]).
+    pub lock_document: bool,
+}
+
+/// The outcome of [`FillCredential`]. It never carries a script exception.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum FillCredentialOutcome {
+    /// The input holds the credential.
+    Filled {
+        /// Whether the document is now credential-locked.
+        locked: bool,
+    },
+    /// Another fill of the page is still in progress; nothing happened.
+    Busy,
+    /// The document is no longer the page's committed document; nothing was written.
+    DocumentChanged,
+    /// The document's origin is not the expected one; nothing was written.
+    OriginMismatch,
+    /// No input matched the target; nothing was written.
+    FieldNotFound,
+    /// The input cannot take this field (wrong type, hidden, disabled or read-only); nothing
+    /// was written.
+    IncompatibleField,
+    /// Writing failed part way; the document stays locked if the fill locked it.
+    InsertFailed,
+    /// The renderer did not answer in time; the document stays locked if the fill locked it.
+    TimedOut,
+    /// The host refused the fill.
+    Rejected {
+        /// Why.
+        reason: RejectReason,
+    },
+}
+
 /// Why the host refused a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -690,6 +822,8 @@ pub enum RejectReason {
     DocumentMismatch,
     /// The engine refused or failed the command.
     BackendFailed,
+    /// The page's document is credential-locked and the command could expose it.
+    CredentialLocked,
 }
 
 /// A message from the host to a client.
@@ -835,5 +969,14 @@ pub enum HostToClient {
         template: String,
         /// The token, exactly as substituted for the placeholder.
         token: OpaqueBlob,
+    },
+    /// The result of [`ClientToHost::FillCredential`].
+    FillCredentialResult {
+        /// The request this answers.
+        req_id: RequestId,
+        /// The page.
+        page: PageId,
+        /// The outcome.
+        outcome: FillCredentialOutcome,
     },
 }

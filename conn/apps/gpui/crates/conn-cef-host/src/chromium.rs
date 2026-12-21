@@ -59,34 +59,47 @@
 //!   [`BackendEvent::ContextMenuOpened`]; the registry's one answer runs or cancels it. Inspect is
 //!   never run engine-side.
 //!
+//! - **Credential lock.** [`PageBackend::begin_credential_lock`] closes the page's CDP event gate
+//!   (only `Page.domContentEventFired` and `Page.loadEventFired` pass, and every event is tagged
+//!   with the gate's generation, so nothing from before a lock change is reported after it),
+//!   drops the page's queued and in-flight `ExecuteJs` (held, pending and isolated-world steps)
+//!   and its Inspect, and sends the seal ([`SEAL_COMMANDS`]) on the page's session without
+//!   waiting. Each reply is collected from the pump; the page is sealed only when every command
+//!   that must succeed did, within [`SEAL_TIMEOUT`]. A `FillCredential` then goes to the renderer
+//!   bound to `(ticket, page, document nonce)`; an answer for anything else is dropped, and none
+//!   in time is `TimedOut`.
+//!
 //! With test hooks on (`--test-hooks`), a private `ConnHost` CDP domain pauses and resumes
 //! script dispatch after the registry accepted a request, so the live suite can land a
 //! navigation in between, reports the backend's per-page state (visibility, hidden mode, audio
 //! and Chromium's current frame rate included), and reports the native windows
 //! the process created or showed (`ConnHost.nativeWindows`), and reports a page's DevTools bridge
-//! and its last Inspect (`ConnHost.devtools`).
+//! and its last Inspect (`ConnHost.devtools`), and reports the page's CDP gate and its last seal
+//! (`ConnHost.credentialLock`). A credential-locked page refuses every hook.
 
-use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
+use crate::backend::{
+    ArmedScript, BackendError, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
+};
 use crate::panel::PanelRules;
 use conn_web::devtools::{self as web_devtools, BridgeOutcome, DevToolsBridge, Teardown};
 use conn_web::host_page::{
-    self, ArmedDocument, BrowserMessage, ConsoleSeverity, HostSignal, RendererMessage,
-    RendererOutcome,
+    self, ArmedDocument, BrowserMessage, ConsoleSeverity, FillField, FillOutcome, FillTarget,
+    HostSignal, RendererMessage, RendererOutcome, RendererSecret,
 };
 use conn_web::{
     BrowserProfile, BrowserView, CursorKind, KeyEvent, KeyEventKind, ProfileStatus, Rect,
     RequestKind, RequestPolicy, StartOptions, WebRuntime, WebRuntimeState,
 };
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DocumentId, HiddenMode, INSPECT_COMMAND_ID,
-    InputEvent, JsOutcome, KeyPhase, LoadEvent, LoadingState, MenuId, NetworkPolicy, OpaqueBlob,
-    PageId, PagePolicy, PickerId, PointerPhase, PopupPolicy, ProfileSelector, RuleNetworkPolicy,
-    ScriptWorld, Verdict,
+    CdpOutcome, CloseReason, ConsoleLevel, CredentialField, CredentialTarget, DialogId, DocumentId,
+    HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome, KeyPhase, LoadEvent, LoadingState,
+    MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PickerId, PointerPhase, PopupPolicy,
+    ProfileSelector, RuleNetworkPolicy, ScriptWorld, Verdict,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -102,6 +115,74 @@ const HOOK_DOMAIN: &str = "ConnHost.";
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many of the frontend's requests `ConnHost.devtools` reports.
 const HOOK_RECORDS: usize = 400;
+/// How long the credential-lock seal may take before it counts as failed.
+const SEAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The credential-lock seal, in order: `(method, params, must succeed)`. A command that may fail
+/// fails harmlessly when its agent is off (`Debugger.resume` of a running debugger, the `Overlay`
+/// commands of a page nobody inspected); each one that must succeed ends a debugging or capture
+/// channel, and its success is the confirmation.
+pub const SEAL_COMMANDS: &[(&str, &str, bool)] = &[
+    (
+        "Debugger.setBreakpointsActive",
+        r#"{"active":false}"#,
+        false,
+    ),
+    ("Debugger.resume", "{}", false),
+    ("Debugger.disable", "{}", true),
+    (
+        "Overlay.setInspectMode",
+        r#"{"mode":"none","highlightConfig":{}}"#,
+        false,
+    ),
+    ("Overlay.hideHighlight", "{}", false),
+    ("Overlay.disable", "{}", false),
+    ("DOMDebugger.removeXHRBreakpoint", r#"{"url":""}"#, false),
+    ("Runtime.disable", "{}", true),
+    ("Log.disable", "{}", true),
+    ("Network.disable", "{}", true),
+    ("Fetch.disable", "{}", true),
+    ("Page.stopScreencast", "{}", false),
+    (
+        "Target.setAutoAttach",
+        r#"{"autoAttach":false,"waitForDebuggerOnStart":false,"flatten":true}"#,
+        false,
+    ),
+];
+
+/// CDP events a gated page still reports.
+const GATED_EVENTS: &[&str] = &["Page.domContentEventFired", "Page.loadEventFired"];
+
+/// A page's CDP event gate: closed while its document is credential-locked. Every event is tagged
+/// with the generation it was seen in, and dropped if the gate changed before it is reported.
+#[derive(Debug, Default)]
+struct CdpGate {
+    closed: AtomicBool,
+    generation: AtomicU64,
+}
+
+impl CdpGate {
+    fn set(&self, closed: bool) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.closed.store(closed, Ordering::Release);
+    }
+}
+
+/// One credential-lock seal in progress.
+struct SealRun {
+    page: PageId,
+    deadline: Instant,
+    waiting: usize,
+    failed: bool,
+    log: Vec<Value>,
+}
+
+/// A credential fill waiting for its renderer.
+struct PendingFill {
+    page: PageId,
+    nonce: String,
+    deadline: Instant,
+}
 
 /// How the backend starts.
 #[derive(Clone, Debug)]
@@ -213,6 +294,7 @@ struct PendingJs {
 enum Dispatch {
     Main {
         page: PageId,
+        ticket: Ticket,
         message: BrowserMessage,
     },
     Isolated {
@@ -242,7 +324,10 @@ enum Arrival {
     IsolatedThrew(Ticket, String),
     /// The isolated script did not run: the seal refused it, or the world could not be made.
     IsolatedRefused(Ticket),
-    CdpEvent(PageId, String, Value),
+    /// A CDP event, with the gate generation it was seen in.
+    CdpEvent(PageId, u64, String, Value),
+    /// One seal command's answer.
+    Seal(Ticket, &'static str, Result<(), String>),
     NewTab(PageId, String),
     /// A page event reported as it is.
     Event(BackendEvent),
@@ -290,6 +375,8 @@ struct CefPage {
     visible: bool,
     /// The cursor last reported.
     cursor: CursorKind,
+    /// The page's CDP event gate.
+    gate: Arc<CdpGate>,
 }
 
 /// The Chromium backend. Not `Send`: it lives on the main thread with CEF.
@@ -318,6 +405,12 @@ pub struct CefBackend {
     /// What automation's own CDP keeps on each page's session, which a closing frontend's
     /// teardown must leave in place.
     automation: BTreeMap<PageId, Teardown>,
+    /// Credential-lock seals in progress.
+    seals: HashMap<Ticket, SealRun>,
+    /// Credential fills waiting for their renderer.
+    fills: HashMap<Ticket, PendingFill>,
+    /// Each page's last seal, for the test hooks.
+    last_seal: BTreeMap<PageId, Value>,
 }
 
 impl std::fmt::Debug for CefBackend {
@@ -555,6 +648,9 @@ impl CefBackend {
             last_inspect: BTreeMap::new(),
             retired: BTreeMap::new(),
             automation: BTreeMap::new(),
+            seals: HashMap::new(),
+            fills: HashMap::new(),
+            last_seal: BTreeMap::new(),
         })
     }
 
@@ -580,14 +676,17 @@ impl CefBackend {
 
     fn send_dispatch(&mut self, dispatch: Dispatch) {
         match dispatch {
-            Dispatch::Main { page, message } => {
+            Dispatch::Main {
+                page,
+                ticket,
+                message,
+            } => {
                 let sent = self
                     .pages
                     .get(&page)
                     .is_some_and(|p| p.view.send_host_message(&message));
-                let BrowserMessage::Execute { ticket, .. } = message;
                 if !sent {
-                    self.finish_js(Ticket(ticket), JsOutcome::DocumentChanged { current: None });
+                    self.finish_js(ticket, JsOutcome::DocumentChanged { current: None });
                 }
             }
             Dispatch::Isolated {
@@ -665,6 +764,16 @@ impl CefBackend {
                 }
             }
             "ConnHost.devtools" => self.devtools_hook(page),
+            "ConnHost.credentialLock" => CdpOutcome::Ok {
+                result: json!({
+                    "gated": self
+                        .pages
+                        .get(&page)
+                        .map(|p| p.gate.closed.load(Ordering::Acquire)),
+                    "last_seal": self.last_seal.get(&page),
+                    "fills": self.fills.values().filter(|f| f.page == page).count(),
+                }),
+            },
             "ConnHost.state" => match self.pages.get(&page) {
                 Some(p) => CdpOutcome::Ok {
                     result: json!({
@@ -740,13 +849,22 @@ impl CefBackend {
                 };
                 self.finish_js(ticket, outcome);
             }
-            Arrival::CdpEvent(page, method, params) => {
-                self.events.push(BackendEvent::CdpEvent {
-                    page,
-                    method,
-                    params,
+            Arrival::CdpEvent(page, generation, method, params) => {
+                // Seen before the gate last changed: never reported after.
+                let current = self.pages.get(&page).is_some_and(|p| {
+                    p.gate.generation.load(Ordering::Acquire) == generation
+                        && (!p.gate.closed.load(Ordering::Acquire)
+                            || GATED_EVENTS.contains(&method.as_str()))
                 });
+                if current {
+                    self.events.push(BackendEvent::CdpEvent {
+                        page,
+                        method,
+                        params,
+                    });
+                }
             }
+            Arrival::Seal(ticket, method, outcome) => self.seal_step(ticket, method, outcome),
             Arrival::NewTab(page, url) => {
                 self.events
                     .push(BackendEvent::NewTabRequested { page, url });
@@ -976,6 +1094,25 @@ impl CefBackend {
                 };
                 self.finish_js(Ticket(ticket), outcome);
             }
+            HostSignal::Renderer(RendererMessage::FillResult {
+                ticket,
+                nonce,
+                outcome,
+            }) => {
+                // Only the answer of the fill sent to this page's document.
+                let ticket = Ticket(ticket);
+                if self
+                    .fills
+                    .get(&ticket)
+                    .is_some_and(|fill| fill.page == page && fill.nonce == nonce)
+                {
+                    self.fills.remove(&ticket);
+                    self.events.push(BackendEvent::FillCompleted {
+                        ticket,
+                        report: fill_report(outcome),
+                    });
+                }
+            }
             HostSignal::RendererGone => {
                 if let Some(p) = self.pages.get_mut(&page) {
                     for binding in p.documents.values_mut().chain(p.latest.iter_mut()) {
@@ -1087,13 +1224,73 @@ impl CefBackend {
             .collect();
         for ticket in expired {
             self.held.retain(|dispatch| match dispatch {
-                Dispatch::Main {
-                    message: BrowserMessage::Execute { ticket: t, .. },
-                    ..
-                } => *t != ticket.0,
-                Dispatch::Isolated { ticket: t, .. } => *t != ticket,
+                Dispatch::Main { ticket: t, .. } | Dispatch::Isolated { ticket: t, .. } => {
+                    *t != ticket
+                }
             });
             self.finish_js(ticket, JsOutcome::Timeout);
+        }
+        let late: Vec<Ticket> = self
+            .fills
+            .iter()
+            .filter(|(_, fill)| fill.deadline <= now)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in late {
+            self.fills.remove(&ticket);
+            self.events.push(BackendEvent::FillCompleted {
+                ticket,
+                report: FillReport::TimedOut,
+            });
+        }
+        let overdue: Vec<Ticket> = self
+            .seals
+            .iter()
+            .filter(|(_, run)| run.deadline <= now)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in overdue {
+            if let Some(mut run) = self.seals.remove(&ticket) {
+                run.failed = true;
+                run.log.push(json!({ "timeout": true }));
+                self.finish_seal(ticket, run);
+            }
+        }
+    }
+
+    fn finish_seal(&mut self, ticket: Ticket, run: SealRun) {
+        let sealed = !run.failed;
+        self.last_seal.insert(
+            run.page,
+            json!({ "ticket": ticket.0, "sealed": sealed, "steps": run.log }),
+        );
+        self.events.push(BackendEvent::CredentialLockReady {
+            page: run.page,
+            ticket,
+            sealed,
+        });
+    }
+
+    fn seal_step(&mut self, ticket: Ticket, method: &str, outcome: Result<(), String>) {
+        let Some(run) = self.seals.get_mut(&ticket) else {
+            return;
+        };
+        let must = SEAL_COMMANDS
+            .iter()
+            .any(|(m, _, must)| *m == method && *must);
+        if outcome.is_err() && must {
+            run.failed = true;
+        }
+        run.log.push(json!({
+            "method": method,
+            "ok": outcome.is_ok(),
+            "required": must,
+        }));
+        run.waiting = run.waiting.saturating_sub(1);
+        if run.waiting == 0
+            && let Some(run) = self.seals.remove(&ticket)
+        {
+            self.finish_seal(ticket, run);
         }
     }
 }
@@ -1202,17 +1399,30 @@ impl PageBackend for CefBackend {
             });
         }
         self.watch_page(page, &view);
+        let gate = Arc::new(CdpGate::default());
         if let Some(cdp) = view.cdp() {
             let arrivals = Arc::clone(&self.arrivals);
+            let gate = Arc::clone(&gate);
             let _listener = cdp.add_raw_event_listener(Arc::new(move |envelope: &Value| {
                 // Events of the DevTools frontend's child sessions are the frontend's alone.
                 if envelope.get("sessionId").is_some() {
                     return;
                 }
-                if let Some(method) = envelope.get("method").and_then(Value::as_str) {
-                    let params = envelope.get("params").cloned().unwrap_or(Value::Null);
-                    lock(&arrivals).push(Arrival::CdpEvent(page, method.to_owned(), params));
+                let Some(method) = envelope.get("method").and_then(Value::as_str) else {
+                    return;
+                };
+                // Read the generation first: a gate that changes after it drops the event.
+                let generation = gate.generation.load(Ordering::Acquire);
+                if gate.closed.load(Ordering::Acquire) && !GATED_EVENTS.contains(&method) {
+                    return;
                 }
+                let params = envelope.get("params").cloned().unwrap_or(Value::Null);
+                lock(&arrivals).push(Arrival::CdpEvent(
+                    page,
+                    generation,
+                    method.to_owned(),
+                    params,
+                ));
             }));
         }
         self.pages.insert(
@@ -1235,6 +1445,7 @@ impl PageBackend for CefBackend {
                 blob_len: None,
                 visible: true,
                 cursor: CursorKind::Default,
+                gate,
             },
         );
         Ok(())
@@ -1285,6 +1496,9 @@ impl PageBackend for CefBackend {
         }
         self.held.retain(|dispatch| dispatch.page() != page);
         self.paused.remove(&page);
+        self.fills.retain(|_, fill| fill.page != page);
+        self.seals.retain(|_, run| run.page != page);
+        self.last_seal.remove(&page);
     }
 
     fn navigate(&mut self, page: PageId, url: &str) -> Result<(), BackendError> {
@@ -1520,6 +1734,7 @@ impl PageBackend for CefBackend {
                 blob_len: None,
                 visible: true,
                 cursor: CursorKind::Default,
+                gate: Arc::new(CdpGate::default()),
             },
         );
         Ok(())
@@ -1599,6 +1814,7 @@ impl PageBackend for CefBackend {
         let dispatch = match world {
             ScriptWorld::Main => Dispatch::Main {
                 page,
+                ticket,
                 message: BrowserMessage::Execute {
                     ticket: ticket.0,
                     nonce: binding.nonce.clone(),
@@ -1798,6 +2014,137 @@ impl PageBackend for CefBackend {
         self.expire();
         self.drive_inspects();
         std::mem::take(&mut self.events)
+    }
+
+    fn begin_credential_lock(&mut self, page: PageId, _document: DocumentId, ticket: Ticket) {
+        let Some(p) = self.pages.get(&page) else {
+            self.events.push(BackendEvent::CredentialLockReady {
+                page,
+                ticket,
+                sealed: false,
+            });
+            return;
+        };
+        p.gate.set(true);
+        let cdp = p.view.cdp();
+        // Nothing queued for the page may run after this: the registry already refused it.
+        let dropped: Vec<Ticket> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.page == page)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for dropped in dropped {
+            self.pending.remove(&dropped);
+            self.isolated.remove(&dropped);
+        }
+        self.isolated.retain(|_, run| run.page != page);
+        self.held.retain(|dispatch| dispatch.page() != page);
+        self.inspects.remove(&page);
+        self.automation.remove(&page);
+        let Some(cdp) = cdp else {
+            self.last_seal.insert(
+                page,
+                json!({ "ticket": ticket.0, "sealed": false, "steps": [] }),
+            );
+            self.events.push(BackendEvent::CredentialLockReady {
+                page,
+                ticket,
+                sealed: false,
+            });
+            return;
+        };
+        self.seals.insert(
+            ticket,
+            SealRun {
+                page,
+                deadline: Instant::now() + SEAL_TIMEOUT,
+                waiting: SEAL_COMMANDS.len(),
+                failed: false,
+                log: Vec::new(),
+            },
+        );
+        for &(method, params, _) in SEAL_COMMANDS {
+            let params = serde_json::from_str(params).unwrap_or_else(|_| json!({}));
+            let arrivals = Arc::clone(&self.arrivals);
+            cdp.send(
+                method,
+                params,
+                Box::new(move |reply| {
+                    lock(&arrivals).push(Arrival::Seal(ticket, method, reply.map(|_| ())));
+                }),
+            );
+        }
+    }
+
+    fn end_credential_lock(&mut self, page: PageId) {
+        if let Some(p) = self.pages.get(&page) {
+            p.gate.set(false);
+        }
+    }
+
+    fn fill_credential(
+        &mut self,
+        ticket: Ticket,
+        spec: FillSpec<'_>,
+        timeout: Duration,
+    ) -> Option<FillReport> {
+        let binding = self
+            .pages
+            .get(&spec.page)
+            .and_then(|p| p.documents.get(&spec.document))
+            .filter(|binding| !binding.released)
+            .cloned();
+        let Some(binding) = binding else {
+            return Some(FillReport::DocumentChanged);
+        };
+        let message = BrowserMessage::FillCredential {
+            ticket: ticket.0,
+            nonce: binding.nonce.clone(),
+            origin: spec.origin.to_owned(),
+            field: match spec.field {
+                CredentialField::Username => FillField::Username,
+                CredentialField::Password => FillField::Password,
+                CredentialField::Otp => FillField::Otp,
+            },
+            target: match spec.target {
+                CredentialTarget::Selector(css) => FillTarget::Selector { css: css.clone() },
+                CredentialTarget::Auto { prefer_focused } => FillTarget::Auto {
+                    prefer_focused: *prefer_focused,
+                },
+            },
+            value: RendererSecret::new(spec.value.expose()),
+            lock: spec.lock,
+        };
+        // Never held for the test hooks' pause: a fill goes now or not at all.
+        let sent = self
+            .pages
+            .get(&spec.page)
+            .is_some_and(|p| p.view.send_host_message(&message));
+        if !sent {
+            // Nothing reached the renderer, but the host cannot prove why: fail closed.
+            return Some(FillReport::InsertFailed);
+        }
+        self.fills.insert(
+            ticket,
+            PendingFill {
+                page: spec.page,
+                nonce: binding.nonce,
+                deadline: Instant::now() + timeout,
+            },
+        );
+        None
+    }
+}
+
+fn fill_report(outcome: FillOutcome) -> FillReport {
+    match outcome {
+        FillOutcome::Filled => FillReport::Filled,
+        FillOutcome::DocumentChanged => FillReport::DocumentChanged,
+        FillOutcome::OriginMismatch => FillReport::OriginMismatch,
+        FillOutcome::FieldNotFound => FillReport::FieldNotFound,
+        FillOutcome::IncompatibleField => FillReport::IncompatibleField,
+        FillOutcome::InsertFailed => FillReport::InsertFailed,
     }
 }
 
