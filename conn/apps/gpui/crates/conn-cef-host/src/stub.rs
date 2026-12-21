@@ -12,17 +12,30 @@
 //! - `Stub.console { level, message }` logs a console message.
 //! - `Stub.emitEvent { method, params }` emits a CDP event.
 //! - `Stub.crash` kills the page's renderer.
+//! - `Stub.openMenu { x, y }` opens a right-click menu (Back disabled, Reload, Inspect);
+//!   `Stub.dismissMenu { menu }` dismisses it engine-side, unanswered.
+//! - `Stub.frontendEmulation` records an emulation override set by the page's DevTools
+//!   frontend.
+//!
+//! A DevTools companion ([`PageBackend::open_devtools`]) is a stub page on the frontend URL that
+//! remembers its parent; `Stub.state` of the parent lists every point inspected (`inspected`).
 //!
 //! `Emulation.set*` methods record an override that `Emulation.clear*` or
 //! [`PageBackend::reset_emulation`] removes.
 
 use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DialogKind, DocumentId, InputEvent, JsOutcome,
-    LoadingState, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode, ScriptWorld,
+    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, DialogId, DialogKind, DocumentId,
+    INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadingState, MenuId, OpaqueBlob, PageId,
+    PagePolicy, PickerId, PickerMode, ScriptWorld,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The stub menu's Reload command.
+pub const STUB_RELOAD_COMMAND: i32 = 103;
+/// The stub menu's disabled Back command.
+pub const STUB_BACK_COMMAND: i32 = 100;
 
 #[derive(Debug, Default)]
 struct StubPage {
@@ -40,6 +53,10 @@ struct StubPage {
     size: (u32, u32, u32),
     answered_dialogs: Vec<(u64, bool)>,
     answered_pickers: Vec<(u64, usize)>,
+    /// For a DevTools companion: the page it inspects.
+    devtools_of: Option<PageId>,
+    /// Points inspected in this page's DevTools.
+    inspected: Vec<(f32, f32)>,
 }
 
 /// One answer the registry gave the backend.
@@ -63,6 +80,15 @@ pub enum StubAnswer {
         /// How many paths; zero cancelled it.
         paths: usize,
     },
+    /// [`PageBackend::answer_context_menu`].
+    Menu {
+        /// The page.
+        page: PageId,
+        /// The menu.
+        menu: MenuId,
+        /// The command run, or `None` when cancelled.
+        command: Option<i32>,
+    },
 }
 
 /// The deterministic backend.
@@ -74,7 +100,10 @@ pub struct StubBackend {
     events: Vec<BackendEvent>,
     next_dialog: u64,
     next_picker: u64,
+    next_menu: u64,
     next_commit: u64,
+    /// Pages whose DevTools frontend set emulation overrides since their last reset.
+    frontend_emulation: BTreeSet<PageId>,
     /// Pages whose first document commits at the next poll, after the registry armed it.
     initial: Vec<PageId>,
 }
@@ -170,6 +199,32 @@ impl StubBackend {
         picker
     }
 
+    /// Opens a right-click menu on `page` at (`x`, `y`), as a right-click would.
+    pub fn open_menu(&mut self, page: PageId, x: f32, y: f32) -> MenuId {
+        self.next_menu += 1;
+        let menu = MenuId(self.next_menu);
+        let item = |command_id, label: &str, enabled| ContextMenuEntry::Item {
+            command_id,
+            label: label.to_owned(),
+            enabled,
+            checked: None,
+            depth: 0,
+        };
+        self.events.push(BackendEvent::ContextMenuOpened {
+            page,
+            menu,
+            x,
+            y,
+            entries: vec![
+                item(STUB_BACK_COMMAND, "Back", false),
+                item(STUB_RELOAD_COMMAND, "Reload", true),
+                ContextMenuEntry::Separator,
+                item(INSPECT_COMMAND_ID, "Inspect", true),
+            ],
+        });
+        menu
+    }
+
     /// Dismisses an open dialog engine-side (as CEF's dialog reset does), unanswered.
     pub fn dismiss_dialog(&mut self, page: PageId, dialog: DialogId) {
         self.events
@@ -190,6 +245,11 @@ impl StubBackend {
                     picker,
                     paths,
                 } => json!({"page": page.0, "picker": picker.0, "paths": paths}),
+                StubAnswer::Menu {
+                    page,
+                    menu,
+                    command,
+                } => json!({"page": page.0, "menu": menu.0, "command": command}),
             })
             .collect()
     }
@@ -212,6 +272,9 @@ impl StubBackend {
             "size": [p.size.0, p.size.1, p.size.2],
             "answered_dialogs": p.answered_dialogs,
             "answered_pickers": p.answered_pickers,
+            "devtools_of": p.devtools_of.map(|parent| parent.0),
+            "inspected": p.inspected.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>(),
+            "frontend_emulation": self.frontend_emulation.contains(&page),
             "answers": self.answers_json(),
         })
     }
@@ -280,6 +343,28 @@ impl StubBackend {
             "Stub.dismissDialog" => {
                 let dialog = DialogId(params.get("dialog").and_then(Value::as_u64).unwrap_or(0));
                 self.dismiss_dialog(page, dialog);
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.openMenu" => {
+                let coordinate = |key: &str| {
+                    params
+                        .get(key)
+                        .and_then(Value::as_f64)
+                        .map_or(0.0, |v| v as f32)
+                };
+                let menu = self.open_menu(page, coordinate("x"), coordinate("y"));
+                CdpOutcome::Ok {
+                    result: json!({ "menu": menu.0 }),
+                }
+            }
+            "Stub.dismissMenu" => {
+                let menu = MenuId(params.get("menu").and_then(Value::as_u64).unwrap_or(0));
+                self.events
+                    .push(BackendEvent::ContextMenuDismissed { page, menu });
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.frontendEmulation" => {
+                self.frontend_emulation.insert(page);
                 CdpOutcome::Ok { result: json!({}) }
             }
             "Stub.crash" => {
@@ -374,16 +459,50 @@ impl PageBackend for StubBackend {
         Ok(())
     }
 
-    fn set_devtools(
+    fn open_devtools(
         &mut self,
-        page: PageId,
-        _open: bool,
-        _inspect_at: Option<(f32, f32)>,
+        parent: PageId,
+        devtools: PageId,
+        width: u32,
+        height: u32,
+        scale_milli: u32,
     ) -> Result<(), BackendError> {
-        self.pages
-            .get(&page)
-            .map(|_| ())
-            .ok_or_else(|| missing(page))
+        let profile = self
+            .pages
+            .get(&parent)
+            .ok_or_else(|| missing(parent))?
+            .profile
+            .clone();
+        self.pages.insert(
+            devtools,
+            StubPage {
+                history: vec![conn_web::host_page::DEVTOOLS_FRONTEND_URL.to_owned()],
+                profile,
+                visible: true,
+                size: (width, height, scale_milli),
+                devtools_of: Some(parent),
+                ..StubPage::default()
+            },
+        );
+        Ok(())
+    }
+
+    fn inspect(&mut self, parent: PageId, x: f32, y: f32) {
+        if let Some(p) = self.pages.get_mut(&parent) {
+            p.inspected.push((x, y));
+        }
+    }
+
+    fn devtools_emulation(&self, page: PageId) -> bool {
+        self.frontend_emulation.contains(&page)
+    }
+
+    fn answer_context_menu(&mut self, page: PageId, menu: MenuId, command: Option<i32>) {
+        self.answers.push(StubAnswer::Menu {
+            page,
+            menu,
+            command,
+        });
     }
 
     fn execute_js(
@@ -429,6 +548,7 @@ impl PageBackend for StubBackend {
     }
 
     fn reset_emulation(&mut self, page: PageId) {
+        self.frontend_emulation.remove(&page);
         if let Some(p) = self.pages.get_mut(&page) {
             p.emulation.clear();
         }

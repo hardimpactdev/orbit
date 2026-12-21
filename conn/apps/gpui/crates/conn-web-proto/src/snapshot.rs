@@ -31,6 +31,10 @@ pub struct PageSnapshot {
     pub frame: Option<FrameGeometry>,
     /// Whether DevTools are open for the page.
     pub devtools_open: bool,
+    /// The page's DevTools companion page, while DevTools are open.
+    pub devtools: Option<PageId>,
+    /// For a DevTools companion page: the page it inspects. Its controller is always that page's.
+    pub devtools_parent: Option<PageId>,
 }
 
 /// Load progress of a page.

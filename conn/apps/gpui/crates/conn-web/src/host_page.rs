@@ -23,6 +23,14 @@
 //!   `Runtime.evaluate`) runs the controller's script only behind [`sealed_isolated_source`], so
 //!   a context that is the main world, or belongs to another document, refuses to run it.
 //!
+//! A host page's **DevTools companion** is a browser created with [`EXTRA_DEVTOOLS_FRONTEND`]
+//! instead of an arm file. It loads [`DEVTOOLS_FRONTEND_URL`] offscreen; its renderer installs
+//! [`DEVTOOLS_BRIDGE_SOURCE`] in that main frame before the frontend's own scripts run, so the
+//! frontend's `InspectorFrontendHost.sendMessageToBackend` reaches the browser process as a
+//! [`DEVTOOLS_MESSAGE_NAME`] message instead of the embedder, and the browser answers through
+//! `DevToolsAPI.dispatchMessage` (`crate::devtools`). Both directions are refused for any other
+//! browser, frame or URL ([`is_devtools_frontend_url`]).
+//!
 //! Everything here is plain data; the CEF glue lives in `mac/renderer.rs` and `mac/view.rs`.
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +49,62 @@ pub const DOCUMENT_START_URL: &str = "conn://document-start";
 pub const EXECUTE_URL: &str = "conn://execute";
 /// Prefix of the exception a seal check throws.
 pub const SEAL_ERROR: &str = "conn-host-seal";
+/// `extra_info` key marking a DevTools companion browser (its value is ignored).
+pub const EXTRA_DEVTOOLS_FRONTEND: &str = "conn.host.devtools";
+/// Name of the DevTools bridge's process messages; the payload is one string argument holding
+/// one CDP envelope.
+pub const DEVTOOLS_MESSAGE_NAME: &str = "conn.devtools";
+/// The frontend a DevTools companion loads: Chromium's bundled DevTools, from the pinned CEF's
+/// own resources.
+pub const DEVTOOLS_FRONTEND_URL: &str = "devtools://devtools/bundled/devtools_app.html";
+
+/// Whether `url` is the bundled DevTools frontend (any query or fragment): the only document the
+/// DevTools bridge serves.
+#[must_use]
+pub fn is_devtools_frontend_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "devtools"
+            && u.host_str() == Some("devtools")
+            && u.port().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.path() == "/bundled/devtools_app.html"
+    })
+}
+
+/// Installed by the renderer in a DevTools companion's frontend document before any of its
+/// scripts run: a function of the native `send` that routes the frontend's protocol messages to
+/// the browser process. Whenever the embedder's `InspectorFrontendHost` appears (now, or when
+/// it is assigned later), its `sendMessageToBackend` becomes a fixed, non-configurable function
+/// that hands the message to `send`; replies and events come back through the embedder's
+/// `DevToolsAPI.dispatchMessage`.
+pub const DEVTOOLS_BRIDGE_SOURCE: &str = r"(function (send) {
+  'use strict';
+  const own = (host) => {
+    if (host !== null && (typeof host === 'object' || typeof host === 'function')) {
+      try {
+        Object.defineProperty(host, 'sendMessageToBackend', {
+          value: function sendMessageToBackend(message) { send(String(message)); },
+          writable: false, enumerable: false, configurable: false,
+        });
+      } catch (_) {}
+    }
+    return host;
+  };
+  const existing = Object.getOwnPropertyDescriptor(globalThis, 'InspectorFrontendHost');
+  if (existing && 'value' in existing) {
+    own(existing.value);
+    return true;
+  }
+  let current;
+  Object.defineProperty(globalThis, 'InspectorFrontendHost', {
+    configurable: true,
+    enumerable: true,
+    get() { return current; },
+    set(value) { current = own(value); },
+  });
+  return true;
+})";
 
 /// The next main-frame document of a page, as the host arms it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +243,26 @@ pub enum HostSignal {
     DialogsReset {
         /// The dismissed dialogs.
         ids: Vec<u64>,
+    },
+    /// The page opened a right-click menu. No native menu is shown: the view holds CEF's menu
+    /// callback under `id` until [`crate::BrowserView::answer_host_menu`] answers it once (or
+    /// it is cancelled), or CEF dismisses it ([`HostSignal::ContextMenuDismissed`]). The view
+    /// never runs Inspect itself.
+    ContextMenu {
+        /// The view's id for the menu, unique within the process.
+        id: u64,
+        /// Where the right-click landed, in view coordinates (logical points).
+        x: i32,
+        /// Where the right-click landed, in view coordinates (logical points).
+        y: i32,
+        /// The rows to show.
+        entries: Vec<conn_web_proto::ContextMenuEntry>,
+    },
+    /// CEF dismissed a held menu itself (a navigation or a closing page): its callback is
+    /// released and answering it does nothing.
+    ContextMenuDismissed {
+        /// The menu.
+        id: u64,
     },
     /// The page opened a file picker (`<input type="file">`, a File System Access picker), or a
     /// download asks where to save (mode [`conn_web_proto::PickerMode::Save`]). No native panel is
@@ -378,6 +462,34 @@ mod tests {
         assert_eq!(origin_of("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
         assert_eq!(origin_of("about:blank"), "null");
         assert_eq!(origin_of("not a url"), "null");
+    }
+
+    #[test]
+    fn only_the_bundled_frontend_is_a_devtools_frontend() {
+        assert!(is_devtools_frontend_url(DEVTOOLS_FRONTEND_URL));
+        assert!(is_devtools_frontend_url(
+            "devtools://devtools/bundled/devtools_app.html?panel=elements#x"
+        ));
+        for url in [
+            "devtools://devtools/bundled/inspector.html",
+            "devtools://evil/bundled/devtools_app.html",
+            "devtools://user@devtools/bundled/devtools_app.html",
+            "https://devtools/bundled/devtools_app.html",
+            "http://127.0.0.1/bundled/devtools_app.html",
+            "devtools://devtools/bundled/devtools_app.html/..",
+            "about:blank",
+            "not a url",
+        ] {
+            assert!(!is_devtools_frontend_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_bridge_source_owns_send_message_to_backend() {
+        assert!(DEVTOOLS_BRIDGE_SOURCE.starts_with("(function (send)"));
+        assert!(DEVTOOLS_BRIDGE_SOURCE.contains("'sendMessageToBackend'"));
+        assert!(DEVTOOLS_BRIDGE_SOURCE.contains("configurable: false"));
+        assert!(DEVTOOLS_BRIDGE_SOURCE.contains("'InspectorFrontendHost'"));
     }
 
     #[test]
