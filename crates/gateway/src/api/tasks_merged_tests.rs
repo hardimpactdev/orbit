@@ -113,11 +113,12 @@ fn order_with(
 
 /// A test Gateway whose node removes containers unless `destroy_fails` is set.
 fn app_with(destroy_fails: Arc<AtomicBool>) -> Application {
-    crate::app::testing_mcp_with(move |state| {
+    crate::app::testing_builder(move |state| {
         let fails = Arc::clone(&destroy_fails);
         let agent = Agent::new(move |kind, _| order(&fails, kind));
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
     })
+    .create()
 }
 
 fn app() -> Application {
@@ -126,16 +127,17 @@ fn app() -> Application {
 
 /// A test Gateway whose Station reports unsaved work in the task checkout while `dirty` is set.
 fn app_dirty(dirty: Arc<AtomicBool>) -> Application {
-    crate::app::testing_mcp_with(move |state| {
+    crate::app::testing_builder(move |state| {
         let dirty = Arc::clone(&dirty);
         let agent = Agent::new(move |kind, _| order_with(&AtomicBool::new(false), &dirty, kind));
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
     })
+    .create()
 }
 
 /// A test Gateway whose Station reports [`published_work`].
 fn app_published() -> Application {
-    crate::app::testing_mcp_with(|state| {
+    crate::app::testing_with(|state| {
         let agent = Agent::new(|kind, _| match kind {
             rpc::kind::TASK_WORK => Ok(published_work()),
             _ => order(&AtomicBool::new(false), kind),
@@ -1095,7 +1097,7 @@ const CAPTURE_THREAD: &str = "thread-capture";
 /// A test Gateway whose node answers `task.history` with one complete page of the agent's thread, or refuses it when
 /// `history_fails`.
 fn app_capture(history_fails: bool) -> Application {
-    crate::app::testing_mcp_with(move |state| {
+    crate::app::testing_builder(move |state| {
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_HISTORY if history_fails => Err(ActionError::from_parts(
                 "conn.unavailable: Conn did not answer the task history request".into(),
@@ -1130,6 +1132,7 @@ fn app_capture(history_fails: bool) -> Application {
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
     })
+    .create()
 }
 
 /// Gives the task instance its Conn environment and the task an implementer with one recorded conversation; answers
