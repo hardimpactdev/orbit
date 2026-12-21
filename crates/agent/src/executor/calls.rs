@@ -4,12 +4,12 @@
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    BrokerInspect, BrokerInspection, CaddyMetricsDiscovery, CancelOrder, CancelOrderReply,
-    DatabaseQuery, DatabaseSchema, DatabaseTables, DependencyScan, DockerProcessState,
-    FirewallList, Handler, NodeDoctor, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs,
-    ScheduleLogsReply, SchemaTables, TableNames, TaskHistory, TaskHistoryReply, TaskMetrics,
-    TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply,
-    WebsocketHealth,
+    AnnotationDeliver, AnnotationDeliverReply, BrokerInspect, BrokerInspection,
+    CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
+    DatabaseTables, DependencyScan, DockerProcessState, FirewallList, Handler, NodeDoctor,
+    ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply, SchemaTables,
+    TableNames, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt,
+    TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -27,6 +27,30 @@ fn redacted<T>(result: Result<T, String>) -> Result<T, String> {
 }
 
 impl Handler for Calls {
+    async fn annotation_deliver(
+        &self,
+        call: AnnotationDeliver,
+    ) -> Result<AnnotationDeliverReply, String> {
+        use orbit_agent::conn_guest::{self, host};
+        use orbit_agent::conn_relay::Access;
+
+        let roles = self.0.roles.clone();
+        self.3
+            .annotation_deliver(call, move |environment| {
+                let station = host::locate(&host::LiveHost::default(), environment)?;
+                // Reach the same listener the host Station registers with Hub.
+                let address =
+                    orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
+                        .address()
+                        .ok()
+                        .flatten()
+                        .ok_or("no WireGuard address")?;
+                let origin = format!("http://{}:{}", address.ip, station.port);
+                conn_guest::relay_session(&|args| station.cli(args), origin, Access::Prompt)
+            })
+            .await
+    }
+
     async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
         self.3.task_turn(call).await
     }
