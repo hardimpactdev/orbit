@@ -1228,7 +1228,7 @@ mod tests {
         let shell = dir.join("test-shell");
         conn_support::test_util::executable(
             &shell,
-            "#!/bin/sh\nexport HISTFILE=/dev/null\nexec /bin/sh \"$@\"\n",
+            "#!/bin/sh\nexport HISTFILE=/dev/null PS1='\x1b[?2004h'\nexec /bin/sh \"$@\"\n",
         )
         .unwrap();
         shell.to_string_lossy().into_owned()

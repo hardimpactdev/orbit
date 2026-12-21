@@ -48,11 +48,44 @@ else
   done
 fi
 
+check_tests() {
+  local status=0 packages pkg
+  local docs=()
+  cargo test --locked "${cargo_selection[@]}" --lib --bins --tests --no-fail-fast || status=$?
+
+  # Rustdoc expands even crates with no examples. Let it decide which fences are Rust.
+  packages=$(cargo metadata --locked --no-deps --format-version 1 | node -e '
+    const fs = require("node:fs"), path = require("node:path");
+    const selected = process.argv.slice(1);
+    const fence = /^\s*\/\/[\/!].*(```|~~~)/m;
+    for (const {name, manifest_path, targets} of JSON.parse(fs.readFileSync(0)).packages) {
+      if (!selected.includes("--workspace") && !selected.includes(name)) continue;
+      if (!targets.some(t => t.doctest)) continue;
+      const src = path.join(path.dirname(manifest_path), "src");
+      if (fs.readdirSync(src, {recursive: true}).some(file =>
+        file.endsWith(".rs") && fence.test(fs.readFileSync(path.join(src, file), "utf8"))
+      )) console.log(name);
+    }
+  ' -- "${cargo_selection[@]}") || return 1
+  for pkg in $packages; do docs+=(-p "$pkg"); done
+  if [ "${#docs[@]}" -gt 0 ]; then
+    cargo test --locked "${docs[@]}" --doc --no-fail-fast || status=$?
+  fi
+  return "$status"
+}
+
+rust_checks() {
+  # Avoid SQLite's process-wide allocation counter lock in parallel tests. Keep the
+  # parent Cargo config's macOS flag and scope both checks together, away from releases.
+  local -x LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
+  run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets --all-features -- -D warnings
+  run test 900 "cargo test" check_tests
+}
+
 run lint 30 "timeout wrapper" bash tools/check-timeout.test.sh
 run lint 60 "toolchain pin" toolchain_pin
 run lint 120 "cargo fmt --check" cargo fmt --check
-run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets --all-features -- -D warnings
-run test 900 "cargo test" cargo test --locked "${cargo_selection[@]}" --no-fail-fast
+rust_checks
 run lint 300 "decode check" decode_check
 gateway_api_check() {
   CARGO_TARGET_DIR="$target_dir" cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
