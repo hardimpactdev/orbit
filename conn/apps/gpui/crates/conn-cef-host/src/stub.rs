@@ -14,7 +14,7 @@
 //! `Emulation.set*` methods record an override that `Emulation.clear*` or
 //! [`PageBackend::reset_emulation`] removes.
 
-use crate::backend::{BackendError, BackendEvent, PageBackend, PageSpec};
+use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, DialogId, DialogKind, DocumentId, InputEvent, JsOutcome,
     LoadingState, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode, ScriptWorld,
@@ -29,6 +29,9 @@ struct StubPage {
     profile: String,
     emulation: BTreeMap<String, Value>,
     blob: Option<(DocumentId, usize)>,
+    /// The armed next document.
+    armed: Option<(DocumentId, Vec<ArmedScript>)>,
+    /// Scripts injected into the current document.
     scripts: Vec<(DocumentId, String)>,
     inputs: u64,
     visible: bool,
@@ -44,6 +47,9 @@ pub struct StubBackend {
     events: Vec<BackendEvent>,
     next_dialog: u64,
     next_picker: u64,
+    next_commit: u64,
+    /// Pages whose first document commits at the next poll, after the registry armed it.
+    initial: Vec<PageId>,
 }
 
 fn origin_of(url: &str) -> String {
@@ -75,14 +81,31 @@ impl StubBackend {
         Self::default()
     }
 
+    /// Commits the current history entry, claiming the arm and running its matching scripts.
     fn commit(&mut self, page: PageId) {
-        let Some(p) = self.pages.get(&page) else {
+        self.next_commit += 1;
+        let commit = self.next_commit;
+        let Some(p) = self.pages.get_mut(&page) else {
             return;
         };
         let url = p.history.get(p.index).cloned().unwrap_or_default();
+        let origin = origin_of(&url);
+        let armed = p.armed.take();
+        let document = armed.as_ref().map(|(document, _)| *document);
+        p.scripts.clear();
+        let mut injected = Vec::new();
+        if let Some((document, scripts)) = armed {
+            for script in scripts.iter().filter(|s| s.origins.contains(&origin)) {
+                injected.push(script.id.clone());
+                p.scripts.push((document, script.source.clone()));
+            }
+        }
         self.events.push(BackendEvent::DocumentCommitted {
             page,
-            origin: origin_of(&url),
+            commit,
+            armed: document,
+            injected,
+            origin,
             can_go_back: p.index > 0,
             can_go_forward: p.index + 1 < p.history.len(),
             url: url.clone(),
@@ -206,7 +229,7 @@ impl PageBackend for StubBackend {
                 ..StubPage::default()
             },
         );
-        self.commit(page);
+        self.initial.push(page);
         Ok(())
     }
 
@@ -284,36 +307,44 @@ impl PageBackend for StubBackend {
 
     fn execute_js(
         &mut self,
+        _ticket: Ticket,
         page: PageId,
         document: DocumentId,
+        _origin: &str,
         _world: &ScriptWorld,
         source: &str,
         _timeout_ms: u32,
-    ) -> JsOutcome {
+    ) -> Option<JsOutcome> {
         if !self.pages.contains_key(&page) {
-            return JsOutcome::DocumentChanged { current: None };
+            return Some(JsOutcome::DocumentChanged { current: None });
         }
-        JsOutcome::Value {
+        Some(JsOutcome::Value {
             json: json!({ "document": document.0, "source_len": source.len() }).to_string(),
-        }
+        })
     }
 
-    fn cdp(&mut self, page: PageId, method: &str, params: &Value) -> CdpOutcome {
+    fn cdp(
+        &mut self,
+        _ticket: Ticket,
+        page: PageId,
+        method: &str,
+        params: &Value,
+    ) -> Option<CdpOutcome> {
         if method.starts_with("Stub.") {
-            return self.stub_command(page, method, params);
+            return Some(self.stub_command(page, method, params));
         }
         let Some(p) = self.pages.get_mut(&page) else {
-            return CdpOutcome::Error {
+            return Some(CdpOutcome::Error {
                 code: -32000,
                 message: "no page".into(),
-            };
+            });
         };
         if let Some(name) = method.strip_prefix("Emulation.set") {
             p.emulation.insert(name.to_owned(), params.clone());
         } else if let Some(name) = method.strip_prefix("Emulation.clear") {
             p.emulation.remove(name);
         }
-        CdpOutcome::Ok { result: json!({}) }
+        Some(CdpOutcome::Ok { result: json!({}) })
     }
 
     fn reset_emulation(&mut self, page: PageId) {
@@ -328,19 +359,18 @@ impl PageBackend for StubBackend {
         }
     }
 
-    fn inject_document_start(
+    fn arm_document(
         &mut self,
         page: PageId,
         document: DocumentId,
-        source: &str,
-        _world: &ScriptWorld,
-        _all_frames: bool,
+        scripts: &[ArmedScript],
     ) -> Result<(), BackendError> {
         let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
-        p.scripts.retain(|(doc, _)| *doc == document);
-        p.scripts.push((document, source.to_owned()));
+        p.armed = Some((document, scripts.to_vec()));
         Ok(())
     }
+
+    fn bind_document(&mut self, _page: PageId, _commit: u64, _document: DocumentId) {}
 
     fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, _text: Option<&str>) {
         if let Some(p) = self.pages.get_mut(&page) {
@@ -366,6 +396,9 @@ impl PageBackend for StubBackend {
     }
 
     fn poll_events(&mut self) -> Vec<BackendEvent> {
+        for page in std::mem::take(&mut self.initial) {
+            self.commit(page);
+        }
         std::mem::take(&mut self.events)
     }
 }

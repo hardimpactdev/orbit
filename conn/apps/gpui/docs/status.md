@@ -8,6 +8,35 @@ Keep this file accurate. Update it whenever a milestone lands, a proof passes, o
 
 The annotation popover's rows get **Move to…** (`ann-move-<id>`, `annotations.item.<n>.move`) for a pin the Orbit Hub keeps. It opens a list of the other live threads of the same Orbit Project, on this environment or another one that serves the Project, and a pick sends Hub's `annotation:reassign` through conn-orbit's new `OrbitAnnotationsClient::reassign_annotation` and its own allowlist arm (`POST /api/v1/annotations/{id}/reassign`, JSON object body only). The app decides that a thread's pins live in the Hub as Station does. The thread's environment reports its own `environmentId`, its Instance's Orbit Project (`orbitInstance.projectId`) and its served folder (`cwd`) in its server config, which `ServerConfigState` now keeps, and the thread's project is that folder. Both ends are named by the server-reported id, never the Orbit target id. A draft, an unmanaged project, an environment whose id is not known yet, a pin whose id is not a plain decimal Hub id and a revision that is not an integer of at least 1 offer no Move to…. On success the pin leaves the thread's list at once, and the destination thread gets it from its own server's list. On a `422`, `404`, `409` (`annotation.revision_conflict`, `annotations.task_archived`), `node_access.required` or no answer, the pin stays and the chat says why. Proven by `conn-orbit` `annotations::tests` and `gateway::tests::admits_annotation_reassign_only_with_a_json_object_body`, `conn-state` `the_orbit_project_and_served_folder_come_from_the_config`, `conn-annotations` tests and `conn-app` `ui_tests::annotation_queue::annotation_queue_*move*`. A live move between two threads of a managed project in the packaged app is pending.
 
+## CEF host on real Chromium with renderer-bound ExecuteJs (CEF Host 2b-ii), 20 December 2026
+
+`conn-cef-host --backend cef` runs real Chromium from the pinned CEF runtime. As in 2b-i, nothing in `conn-app`, `conn-panel-browser`, `conn-panel-web-toolbar` or `bundle-app.sh` uses it yet. The wire protocol is unchanged (still v2).
+
+- **Startup.** The binary is its own CEF helper. It registers the early malloc zone at slot zero, then dispatches helper processes (`--type=…`) before any AppKit or CEF work, as `cef_smoke` does. `--profile-dir` is required, so the host never opens a live user profile. `remote_debugging_port` stays 0. CEF runs on the main thread with an external message pump (`WebRuntime::start_pumped` / `pump`) that the daemon loop drives through `PageBackend::poll_events`. All unsafe CEF and AppKit FFI stays in `conn-web`.
+- **`CefBackend`** (`conn-cef-host/src/chromium.rs`):
+  - Profiles: `Shared` or a named `Persistent` panel profile.
+  - Off-screen BGRA frames go into `FrameRingWriter`.
+  - Title and loading changes, console messages and the renderer crash come from real CEF callbacks. `NetworkPolicy` runs through the view's request hooks and can be replaced while it holds. `PopupPolicy::RequestTab` becomes `NewTabRequested`.
+  - Keys go through CDP `Input.dispatchKeyEvent`, falling back to native key events.
+  - `reset_emulation` clears the `Emulation.*` overrides.
+  - DevTools, dialogs, pickers and downloads are left for #787.
+- **Document start before the first inline script.** The registry arms each page's *next* document with its `DocumentId` and its token-substituted templates. They are written atomically to a private arm file named in the browser's `extra_info`. The renderer (`conn-web/src/mac/renderer.rs`, installed in every helper including `helper.rs`'s standalone path, inert for browsers without that `extra_info`) claims the arm by `rename` in the main world's `on_context_created`. It forces that context at commit and runs the matching scripts before any page script. It then reports the binding: a random context nonce, the document's isolated-world seal, and its renderer pid. A claimed arm keeps its id and the tokens of the scripts that ran. Any other commit gets a fresh id and no tokens. Isolated-world templates cannot run at document start, so they are not injected and get no token.
+- **Atomic `ExecuteJs`.** `ExecuteJs` and CDP no longer block the registry loop: requests carry a `Ticket`, and the backend answers through `BackendEvent::JsCompleted` / `CdpCompleted`. Main-world scripts go to the renderer by process message. The renderer runs a script only if the frame's live main-world context is still the bound nonce at the expected origin, checked just before a synchronous `V8Context::eval`. Isolated-world scripts run through CDP (`Page.createIsolatedWorld` + `Runtime.evaluate`) behind the seal, which the renderer defines read-only only in that document's non-main worlds. In the main world or another document the seal check fails and the script never runs; there is no fallback. Context release, a renderer crash (the page closes and every pending request is answered `DocumentChanged`), stale requests and timeouts all fail closed. Late answers are dropped.
+- Proven offline by `cargo test -p conn-web-proto -p conn-cef-host` (new registry tests for deferred tickets, fail-closed close and arm claiming; the 11 stub multi-process scenarios unchanged), `cargo test -p conn-web --lib` (`host_page` tests) and `--test ipc_shm`, with clippy `-D warnings`. Proven live in `studio-vm` by `CONN_REQUIRE_CEF_HOST_LIVE=1 cargo test -p conn-cef-host --test live_cef`: one bounded `--backend cef` session passes 6 scenarios:
+  1. Real JS execution and changing BGRA frames.
+  2. Heap and DOM surviving detach plus a new connection, with blob and token wiped on navigation.
+  3. Template setup and token visible to the first inline `<script>` across 3 navigations.
+  4. Isolated and main globals invisible to each other, with a forged main-world seal ignored.
+  5. A paused, accepted script refused by the renderer after a same-origin replacement and after a cross-origin one (asserted to live in another renderer process), in both worlds.
+  6. A renderer crash and a hung script failing closed.
+
+  Without the runtime the suite reports itself skipped, unless `CONN_REQUIRE_CEF_HOST_LIVE=1`.
+- Limits:
+  - Document-start templates run in the main frame only.
+  - Two navigations that commit faster than the host re-arms leave the second document without tokens.
+  - The arm file holds the next document's tokens on disk (0600, in the private profile folder) until claimed.
+  - A slow client can still stall the daemon's single send loop.
+
 ## CEF host daemon, Page Registry and client proxy (CEF Host 2b-i), 20 December 2026
 
 The host process and its client exist now, with a deterministic engine; nothing in `conn-app`, `conn-panel-browser`, `conn-panel-web-toolbar` or `bundle-app.sh` uses them yet.

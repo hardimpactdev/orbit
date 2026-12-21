@@ -6,8 +6,17 @@
 //! reports what they do. Every call reaches the backend after the registry has checked the
 //! sender's connection, role and epoch, so a backend never sees a refused command.
 //!
-//! This PR ships [`crate::stub::StubBackend`], a deterministic backend for the offline
-//! multi-process proof. The Chromium backend lands with the pinned-CEF proof.
+//! Two backends exist: [`crate::stub::StubBackend`], a deterministic one for the offline
+//! multi-process proof, and `crate::cef::CefBackend`, Chromium itself.
+//!
+//! - **Documents.** The registry arms each page's *next* main-frame document before it exists
+//!   ([`PageBackend::arm_document`]): its [`DocumentId`] and its document-start scripts, tokens
+//!   already substituted. The backend injects them before the document's first script and
+//!   reports, in [`BackendEvent::DocumentCommitted`], which armed document it was and which
+//!   scripts ran. The registry then names the commit with [`PageBackend::bind_document`].
+//! - **Requests.** `ExecuteJs` and CDP commands carry a [`Ticket`]. A backend answers at once
+//!   (`Some`) or later with [`BackendEvent::JsCompleted`] / [`BackendEvent::CdpCompleted`], so
+//!   the registry loop never blocks on a renderer.
 
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, DialogId, DialogKind, DocumentId, InputEvent, JsOutcome,
@@ -20,6 +29,25 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[error("backend: {0}")]
 pub struct BackendError(pub String);
+
+/// Correlates a deferred `ExecuteJs` or CDP answer with its request. Unique within one host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ticket(pub u64);
+
+/// One document-start script of an armed document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArmedScript {
+    /// The template id.
+    pub id: String,
+    /// The source with its token substituted.
+    pub source: String,
+    /// The world it runs in.
+    pub world: ScriptWorld,
+    /// Exact serialized origins it runs in.
+    pub origins: Vec<String>,
+    /// Whether it runs in subframes too.
+    pub all_frames: bool,
+}
 
 /// Everything a backend needs to create a page.
 #[derive(Clone, Copy, Debug)]
@@ -41,10 +69,16 @@ pub struct PageSpec<'a> {
 /// Something a page did, reported by [`PageBackend::poll_events`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendEvent {
-    /// A new main-frame document committed. The registry gives it a fresh [`DocumentId`].
+    /// A new main-frame document committed, its document-start scripts already run.
     DocumentCommitted {
         /// The page.
         page: PageId,
+        /// The backend's key for this commit, echoed in [`PageBackend::bind_document`].
+        commit: u64,
+        /// The armed document it claimed, if any; with none the registry mints a fresh id.
+        armed: Option<DocumentId>,
+        /// Ids of the armed scripts that ran in it.
+        injected: Vec<String>,
         /// The document's URL.
         url: String,
         /// Its serialized origin.
@@ -121,6 +155,20 @@ pub enum BackendEvent {
         /// The page.
         page: PageId,
     },
+    /// A deferred `ExecuteJs` finished.
+    JsCompleted {
+        /// The request's ticket.
+        ticket: Ticket,
+        /// Its outcome.
+        outcome: JsOutcome,
+    },
+    /// A deferred CDP command finished.
+    CdpCompleted {
+        /// The request's ticket.
+        ticket: Ticket,
+        /// Its outcome.
+        outcome: CdpOutcome,
+    },
 }
 
 /// A browser engine as the Page Registry drives it.
@@ -195,19 +243,33 @@ pub trait PageBackend {
         inspect_at: Option<(f32, f32)>,
     ) -> Result<(), BackendError>;
 
-    /// Runs `source` in `document`. The registry has already confirmed, in the same step, that
-    /// `document` is the page's committed document at the expected origin.
+    /// Runs `source` in `document`. The registry has confirmed that `document` is the page's
+    /// committed document at `origin`; the backend must still refuse to run it anywhere but in
+    /// that document (a navigation may commit before the script reaches the renderer), and never
+    /// in the main world when `world` is isolated. `None` defers the answer to
+    /// [`BackendEvent::JsCompleted`] with `ticket`, which the backend must send, within
+    /// `timeout_ms`, unless the page closes first.
+    #[expect(clippy::too_many_arguments, reason = "one request's fields")]
     fn execute_js(
         &mut self,
+        ticket: Ticket,
         page: PageId,
         document: DocumentId,
+        origin: &str,
         world: &ScriptWorld,
         source: &str,
         timeout_ms: u32,
-    ) -> JsOutcome;
+    ) -> Option<JsOutcome>;
 
-    /// Sends one CDP command to the page's DevTools target.
-    fn cdp(&mut self, page: PageId, method: &str, params: &serde_json::Value) -> CdpOutcome;
+    /// Sends one CDP command to the page's DevTools target. `None` defers the answer to
+    /// [`BackendEvent::CdpCompleted`] with `ticket`.
+    fn cdp(
+        &mut self,
+        ticket: Ticket,
+        page: PageId,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Option<CdpOutcome>;
 
     /// Clears every emulation override (`Emulation.*`) of the page's view, because its controller
     /// epoch ended.
@@ -216,19 +278,25 @@ pub trait PageBackend {
     /// Hands the backend the blob of `document`, or `None` when it is wiped. Never log it.
     fn set_document_blob(&mut self, page: PageId, document: DocumentId, blob: Option<&OpaqueBlob>);
 
-    /// Injects a document-start script into `document` (already token-substituted).
+    /// Arms the page's next main-frame document: it becomes `document` and runs `scripts` (whose
+    /// origins match its own) before any of its own scripts. Replaces the previous arm. A
+    /// backend that cannot inject a script (an isolated-world script at document start, say)
+    /// must leave it out of [`BackendEvent::DocumentCommitted::injected`] rather than run it
+    /// anywhere else.
     ///
     /// # Errors
     ///
-    /// The engine's refusal.
-    fn inject_document_start(
+    /// The engine's refusal; the registry then mints the next document's id itself and issues
+    /// it no tokens.
+    fn arm_document(
         &mut self,
         page: PageId,
         document: DocumentId,
-        source: &str,
-        world: &ScriptWorld,
-        all_frames: bool,
+        scripts: &[ArmedScript],
     ) -> Result<(), BackendError>;
+
+    /// Names the commit `commit` of [`BackendEvent::DocumentCommitted`] as `document`.
+    fn bind_document(&mut self, page: PageId, commit: u64, document: DocumentId);
 
     /// Answers a dialog the backend opened.
     fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, text: Option<&str>);

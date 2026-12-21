@@ -56,7 +56,7 @@ enum Event {
 }
 
 /// Binds the socket and serves clients until one sends `ShutdownHost`. `ready` runs once the
-/// socket accepts connections.
+/// socket accepts connections. Returns the backend, every page closed, for its own shutdown.
 ///
 /// # Errors
 ///
@@ -65,7 +65,7 @@ pub fn run<B: PageBackend>(
     config: &DaemonConfig,
     backend: B,
     ready: impl FnOnce(),
-) -> Result<(), DaemonError> {
+) -> Result<B, DaemonError> {
     let server = IpcServer::bind(&config.socket_dir, config.requirement.clone())
         .map_err(DaemonError::Bind)?;
     let (tx, rx) = mpsc::channel::<Event>();
@@ -129,7 +129,7 @@ pub fn run<B: PageBackend>(
         conn.close(ShutdownReason::HostExiting);
     }
     let _ = acceptor.join();
-    Ok(())
+    Ok(registry.into_backend())
 }
 
 /// Sends what the registry queued; a client that cannot be reached is detached.

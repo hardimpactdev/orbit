@@ -29,5 +29,10 @@ name = "multi_process"
 # Its own `main` runs the scenarios one at a time and serves the client processes it spawns.
 harness = false
 
+# Opt-in live proof on real Chromium (macOS, pinned CEF installed; see the file's docs).
+[[test]]
+name = "live_cef"
+harness = false
+
 [lints]
 workspace = true

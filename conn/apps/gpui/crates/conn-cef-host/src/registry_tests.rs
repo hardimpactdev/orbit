@@ -666,3 +666,351 @@ fn invalid_profiles_and_sizes_are_refused() {
         "named profile kept"
     );
 }
+
+/// The stub, except that scripts and CDP commands answer later and tests can add events.
+#[derive(Default)]
+struct Deferring {
+    stub: StubBackend,
+    js: Vec<Ticket>,
+    cdp: Vec<Ticket>,
+    extra: Vec<BackendEvent>,
+}
+
+impl PageBackend for Deferring {
+    fn create_page(
+        &mut self,
+        page: PageId,
+        spec: PageSpec<'_>,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.create_page(page, spec)
+    }
+    fn close_page(&mut self, page: PageId, reason: CloseReason) {
+        self.stub.close_page(page, reason);
+    }
+    fn navigate(&mut self, page: PageId, url: &str) -> Result<(), crate::backend::BackendError> {
+        self.stub.navigate(page, url)
+    }
+    fn history(&mut self, page: PageId, delta: i32) -> Result<(), crate::backend::BackendError> {
+        self.stub.history(page, delta)
+    }
+    fn set_policy(
+        &mut self,
+        page: PageId,
+        policy: &PagePolicy,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.set_policy(page, policy)
+    }
+    fn input(
+        &mut self,
+        page: PageId,
+        event: &InputEvent,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.input(page, event)
+    }
+    fn resize(
+        &mut self,
+        page: PageId,
+        w: u32,
+        h: u32,
+        s: u32,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.resize(page, w, h, s)
+    }
+    fn set_visible(
+        &mut self,
+        page: PageId,
+        visible: bool,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.set_visible(page, visible)
+    }
+    fn set_devtools(
+        &mut self,
+        page: PageId,
+        open: bool,
+        at: Option<(f32, f32)>,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.set_devtools(page, open, at)
+    }
+    fn execute_js(
+        &mut self,
+        ticket: Ticket,
+        _page: PageId,
+        _document: DocumentId,
+        _origin: &str,
+        _world: &ScriptWorld,
+        _source: &str,
+        _timeout_ms: u32,
+    ) -> Option<JsOutcome> {
+        self.js.push(ticket);
+        None
+    }
+    fn cdp(
+        &mut self,
+        ticket: Ticket,
+        _page: PageId,
+        _m: &str,
+        _p: &serde_json::Value,
+    ) -> Option<CdpOutcome> {
+        self.cdp.push(ticket);
+        None
+    }
+    fn reset_emulation(&mut self, page: PageId) {
+        self.stub.reset_emulation(page);
+    }
+    fn set_document_blob(&mut self, page: PageId, document: DocumentId, blob: Option<&OpaqueBlob>) {
+        self.stub.set_document_blob(page, document, blob);
+    }
+    fn arm_document(
+        &mut self,
+        page: PageId,
+        document: DocumentId,
+        scripts: &[ArmedScript],
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.arm_document(page, document, scripts)
+    }
+    fn bind_document(&mut self, page: PageId, commit: u64, document: DocumentId) {
+        self.stub.bind_document(page, commit, document);
+    }
+    fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, text: Option<&str>) {
+        self.stub.answer_dialog(page, dialog, accept, text);
+    }
+    fn answer_picker(&mut self, page: PageId, picker: PickerId, paths: &[String]) {
+        self.stub.answer_picker(page, picker, paths);
+    }
+    fn has_new_frame(&mut self, page: PageId) -> bool {
+        self.stub.has_new_frame(page)
+    }
+    fn paint(&mut self, page: PageId, frame_no: u64, w: u32, h: u32, bgra: &mut [u8]) {
+        self.stub.paint(page, frame_no, w, h, bgra);
+    }
+    fn poll_events(&mut self) -> Vec<BackendEvent> {
+        let mut events = self.stub.poll_events();
+        events.append(&mut self.extra);
+        events
+    }
+}
+
+fn deferring() -> Registry<Deferring> {
+    let mut n = 0u32;
+    Registry::with_token_source(
+        Deferring::default(),
+        Box::new(move || {
+            n += 1;
+            Some(format!("tok{n}"))
+        }),
+    )
+}
+
+fn pump(r: &mut Registry<Deferring>) -> Vec<(ConnId, HostToClient)> {
+    r.pump_backend();
+    r.take_outbound()
+        .into_iter()
+        .map(|o| (o.to, o.message))
+        .collect()
+}
+
+fn js_results(out: &[(ConnId, HostToClient)]) -> Vec<(RequestId, JsOutcome)> {
+    out.iter()
+        .filter_map(|(_, m)| match m {
+            HostToClient::JsResult { request, outcome } => Some((*request, outcome.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn deferred_page(r: &mut Registry<Deferring>) -> (PageId, DocumentId) {
+    r.handle(
+        A,
+        ClientToHost::CreatePage {
+            request: RequestId(1),
+            url: "https://a.test/".into(),
+            profile: ProfileSelector::Shared,
+            policy: PagePolicy::default(),
+            width: 32,
+            height: 16,
+            scale_milli: 1000,
+        },
+    );
+    pump(r);
+    let page = r.page_ids()[0];
+    let document = r.snapshot(page).and_then(|s| s.document).expect("document");
+    (page, document)
+}
+
+fn run_js(r: &mut Registry<Deferring>, page: PageId, document: DocumentId, request: u64) {
+    r.handle(
+        A,
+        ClientToHost::ExecuteJs(ExecuteJs {
+            request: RequestId(request),
+            page,
+            epoch: ControllerEpoch(1),
+            document,
+            expected_origin: "https://a.test".into(),
+            world: ScriptWorld::Main,
+            source: "1".into(),
+            timeout_ms: 100,
+        }),
+    );
+}
+
+#[test]
+fn deferred_scripts_answer_by_ticket_and_fail_closed_when_their_page_closes() {
+    let mut r = deferring();
+    let (page, doc) = deferred_page(&mut r);
+
+    run_js(&mut r, page, doc, 10);
+    assert!(
+        js_results(&pump(&mut r)).is_empty(),
+        "no answer before the backend's"
+    );
+    let ticket = r.backend().js[0];
+    r.backend_mut_for_tests()
+        .extra
+        .push(BackendEvent::JsCompleted {
+            ticket,
+            outcome: JsOutcome::Value { json: "1".into() },
+        });
+    assert_eq!(
+        js_results(&pump(&mut r)),
+        vec![(RequestId(10), JsOutcome::Value { json: "1".into() })]
+    );
+    r.backend_mut_for_tests()
+        .extra
+        .push(BackendEvent::JsCompleted {
+            ticket,
+            outcome: JsOutcome::Value { json: "2".into() },
+        });
+    assert!(
+        js_results(&pump(&mut r)).is_empty(),
+        "a ticket answers once"
+    );
+
+    // The backend knows only that the document changed; the registry names the current one.
+    run_js(&mut r, page, doc, 11);
+    pump(&mut r);
+    let ticket = r.backend().js[1];
+    r.handle(A, navigate(page, 1, "https://a.test/2"));
+    pump(&mut r);
+    let current = r.snapshot(page).and_then(|s| s.document);
+    r.backend_mut_for_tests()
+        .extra
+        .push(BackendEvent::JsCompleted {
+            ticket,
+            outcome: JsOutcome::DocumentChanged { current: None },
+        });
+    assert_eq!(
+        js_results(&pump(&mut r)),
+        vec![(RequestId(11), JsOutcome::DocumentChanged { current })]
+    );
+
+    // Pending requests of a page that closes are answered at once, and closed.
+    let current = current.expect("document");
+    run_js(&mut r, page, current, 12);
+    r.handle(
+        A,
+        ClientToHost::Cdp(CdpRequest {
+            request: RequestId(13),
+            page,
+            epoch: ControllerEpoch(1),
+            method: "Runtime.evaluate".into(),
+            params: json!({}),
+        }),
+    );
+    r.handle(
+        A,
+        ClientToHost::ClosePage {
+            page,
+            epoch: ControllerEpoch(1),
+        },
+    );
+    let out = pump(&mut r);
+    assert_eq!(
+        js_results(&out),
+        vec![(RequestId(12), JsOutcome::DocumentChanged { current: None })]
+    );
+    assert!(out.iter().any(|(_, m)| matches!(
+        m,
+        HostToClient::CdpResult {
+            request: RequestId(13),
+            outcome: CdpOutcome::Error { .. },
+            ..
+        }
+    )));
+    let late = r.backend().js[2];
+    r.backend_mut_for_tests()
+        .extra
+        .push(BackendEvent::JsCompleted {
+            ticket: late,
+            outcome: JsOutcome::Value {
+                json: "late".into(),
+            },
+        });
+    assert!(
+        js_results(&pump(&mut r)).is_empty(),
+        "a late answer is dropped"
+    );
+}
+
+#[test]
+fn only_the_commit_that_claimed_the_arm_gets_its_id_and_tokens() {
+    let mut r = deferring();
+    let (page, _) = deferred_page(&mut r);
+    for (id, origin) in [("a", "https://a.test"), ("b", "https://b.test")] {
+        r.handle(
+            A,
+            ClientToHost::RegisterScriptTemplate {
+                page,
+                epoch: ControllerEpoch(1),
+                template: ScriptTokenTemplate {
+                    id: id.into(),
+                    source: "start(__T__)".into(),
+                    placeholder: "__T__".into(),
+                    world: ScriptWorld::Main,
+                    origins: vec![origin.into()],
+                    all_frames: false,
+                },
+            },
+        );
+    }
+    pump(&mut r);
+    let tokens = |out: &[(ConnId, HostToClient)]| -> Vec<(DocumentId, String)> {
+        out.iter()
+            .filter_map(|(_, m)| match m {
+                HostToClient::DocumentToken {
+                    document, template, ..
+                } => Some((*document, template.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // A commit that claimed the arm: its id, and tokens only for the scripts that ran.
+    r.handle(A, navigate(page, 1, "https://a.test/claimed"));
+    let out = pump(&mut r);
+    let claimed = r.snapshot(page).and_then(|s| s.document).expect("document");
+    assert_eq!(tokens(&out), vec![(claimed, "a".into())]);
+
+    // A commit that found no arm, or a stale one: a fresh id and no token.
+    for armed in [None, Some(DocumentId(1))] {
+        r.backend_mut_for_tests()
+            .extra
+            .push(BackendEvent::DocumentCommitted {
+                page,
+                commit: 99,
+                armed,
+                injected: vec!["a".into()],
+                url: "https://a.test/unarmed".into(),
+                origin: "https://a.test".into(),
+                can_go_back: true,
+                can_go_forward: false,
+            });
+        let out = pump(&mut r);
+        let fresh = r.snapshot(page).and_then(|s| s.document).expect("document");
+        assert!(fresh > claimed, "{armed:?}");
+        assert!(
+            tokens(&out).is_empty(),
+            "{armed:?}: no token for an unarmed document"
+        );
+        assert_eq!(r.token_count(page), 0);
+    }
+}

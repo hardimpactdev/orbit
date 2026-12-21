@@ -42,6 +42,9 @@ type OpenTabCallback = Arc<dyn Fn(crate::NewTabRequest) + Send + Sync>;
 pub(crate) type OpenTabSlot = Arc<Mutex<Option<OpenTabCallback>>>;
 /// The origin a view's main frame is held to, shared with the request handler.
 pub(crate) type NavigationOriginSlot = Arc<Mutex<Option<String>>>;
+/// Where a host page's renderer messages, crash and console go (`crate::host_page`); empty for
+/// every other view.
+pub(crate) type HostSignalSlot = Arc<Mutex<Option<crate::host_page::HostSignalSink>>>;
 /// The network policy a view was made with (a web panel's); fixed for the view's life.
 pub(crate) type SharedRequestPolicy = Option<Arc<dyn crate::RequestPolicy>>;
 
@@ -160,9 +163,18 @@ struct Shared {
     on_dialog_change: Mutex<Option<DialogChangeListener>>,
     /// A hidden view that keeps running drops its paints here instead of storing them.
     paint_suppressed: AtomicBool,
+    /// A host page's signal sink (`crate::host_page`); `None` for every other view.
+    host_signals: HostSignalSlot,
 }
 
 impl Shared {
+    fn host_signal(&self, signal: crate::host_page::HostSignal) {
+        let sink = self.host_signals.lock().ok().and_then(|slot| slot.clone());
+        if let Some(sink) = sink {
+            sink(signal);
+        }
+    }
+
     fn notify_dialog_change(&self) {
         let cb = self
             .on_dialog_change
@@ -339,6 +351,31 @@ impl MacBrowserView {
         profile: &crate::BrowserProfile,
         policy: SharedRequestPolicy,
     ) -> Result<Self, WebError> {
+        Self::create_inner(bounds, scale, url, profile, policy, None)
+    }
+
+    /// A host page's view (`crate::host_page`): its renderer is told its arm file through the
+    /// browser's `extra_info`, and its renderer messages, crash and console reach `signals`.
+    pub(crate) fn create_hosted(
+        bounds: Rect,
+        scale: f32,
+        url: &str,
+        profile: &crate::BrowserProfile,
+        policy: SharedRequestPolicy,
+        arm: &std::path::Path,
+        signals: crate::host_page::HostSignalSink,
+    ) -> Result<Self, WebError> {
+        Self::create_inner(bounds, scale, url, profile, policy, Some((arm, signals)))
+    }
+
+    fn create_inner(
+        bounds: Rect,
+        scale: f32,
+        url: &str,
+        profile: &crate::BrowserProfile,
+        policy: SharedRequestPolicy,
+        hosted: Option<(&std::path::Path, crate::host_page::HostSignalSink)>,
+    ) -> Result<Self, WebError> {
         if super::host::state() != WebRuntimeState::Running {
             return Err(WebError::NotRunning);
         }
@@ -392,7 +429,22 @@ impl MacBrowserView {
             intercept_file_dialogs: AtomicBool::new(false),
             pending_file_chooser: Mutex::new(None),
             on_dialog_change: Mutex::new(None),
+            host_signals: Arc::new(Mutex::new(None)),
         });
+        let mut extra_info = None;
+        if let Some((arm, signals)) = hosted {
+            let dict = dictionary_value_create().ok_or_else(|| {
+                WebError::Runtime("CEF could not allocate a host page's extra_info".into())
+            })?;
+            dict.set_string(
+                Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
+                Some(&CefString::from(arm.to_string_lossy().as_ref())),
+            );
+            extra_info = Some(dict);
+            if let Ok(mut slot) = shared.host_signals.lock() {
+                *slot = Some(signals);
+            }
+        }
 
         let window_info = WindowInfo {
             runtime_style: RuntimeStyle::ALLOY,
@@ -418,9 +470,11 @@ impl MacBrowserView {
                 shared.on_open_tab.clone(),
                 shared.navigation_origin.clone(),
                 policy,
+                shared.host_signals.clone(),
             ),
             ViewJsDialogHandler::new(shared.clone()),
             ViewDialogHandler::new(shared.clone()),
+            shared.clone(),
         );
 
         let browser = browser_host_create_browser_sync(
@@ -428,7 +482,7 @@ impl MacBrowserView {
             Some(&mut client),
             Some(&CefString::from(url)),
             Some(&settings),
-            None,
+            extra_info.as_mut(),
             Some(&mut context),
         )
         .ok_or_else(|| WebError::Runtime("CEF failed to create offscreen browser view".into()))?;
@@ -957,6 +1011,31 @@ impl MacBrowserView {
         host.send_dev_tools_message(Some(bytes.as_slice())) != 0
     }
 
+    /// Sends a host page's renderer one message through its current main frame. Must run on
+    /// CEF's UI thread. Returns `false` when the view is closed or has no main frame.
+    pub(crate) fn send_host_message(&self, message: &crate::host_page::BrowserMessage) -> bool {
+        if self.closed.get() {
+            return false;
+        }
+        let Some(frame) = self.browser.main_frame() else {
+            return false;
+        };
+        let Ok(json) = serde_json::to_string(message) else {
+            return false;
+        };
+        let Some(mut process_message) =
+            process_message_create(Some(&CefString::from(crate::host_page::MESSAGE_NAME)))
+        else {
+            return false;
+        };
+        let Some(args) = process_message.argument_list() else {
+            return false;
+        };
+        args.set_string(0, Some(&CefString::from(json.as_str())));
+        frame.send_process_message(ProcessId::RENDERER, Some(&mut process_message));
+        true
+    }
+
     pub(crate) fn execute_edit_command(&self, command: EditCommand) {
         if self.closed.get() {
             return;
@@ -1046,6 +1125,9 @@ impl MacBrowserView {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_dialog_change.lock() {
+            slot.take();
+        }
+        if let Ok(mut slot) = self.shared.host_signals.lock() {
             slot.take();
         }
         if let Some(host) = self.browser.host() {
@@ -1235,9 +1317,39 @@ wrap_client! {
         requests: RequestHandler,
         jsdialog: JsdialogHandler,
         dialogs: DialogHandler,
+        shared: Arc<Shared>,
     }
 
     impl Client {
+        // Only host pages' renderers send these (`crate::host_page`); other views ignore them.
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> c_int {
+            let Some(message) = message else {
+                return 0;
+            };
+            // Only the main frame's renderer speaks for the page, never a subframe's.
+            if !frame.is_some_and(|f| f.is_main() == 1) {
+                return 0;
+            }
+            if CefString::from(&message.name()).to_string() != crate::host_page::MESSAGE_NAME {
+                return 0;
+            }
+            let json = message
+                .argument_list()
+                .map(|args| CefString::from(&args.string(0)).to_string())
+                .unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_str::<crate::host_page::RendererMessage>(&json) {
+                self.shared
+                    .host_signal(crate::host_page::HostSignal::Renderer(parsed));
+            }
+            1
+        }
+
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(self.requests.clone())
         }
@@ -2237,7 +2349,7 @@ wrap_display_handler! {
         fn on_console_message(
             &self,
             _browser: Option<&mut Browser>,
-            _level: LogSeverity,
+            level: LogSeverity,
             message: Option<&CefString>,
             _source: Option<&CefString>,
             _line: c_int,
@@ -2245,6 +2357,19 @@ wrap_display_handler! {
             let Some(msg) = message.map(|m| m.to_string()) else {
                 return 0;
             };
+            if self.shared.host_signals.lock().is_ok_and(|slot| slot.is_some()) {
+                let level = match level.get_raw() {
+                    0 | 1 => crate::host_page::ConsoleSeverity::Debug,
+                    3 => crate::host_page::ConsoleSeverity::Warning,
+                    4 | 5 => crate::host_page::ConsoleSeverity::Error,
+                    _ => crate::host_page::ConsoleSeverity::Info,
+                };
+                self.shared.host_signal(crate::host_page::HostSignal::Console {
+                    level,
+                    message: msg,
+                });
+                return 1;
+            }
             let cb = self
                 .shared
                 .on_console_message
