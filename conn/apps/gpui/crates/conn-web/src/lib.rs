@@ -709,6 +709,20 @@ impl WebRuntime {
         }
     }
 
+    /// Forgets an [`BrowserProfile::Ephemeral`] profile once its views are closed: Chromium
+    /// frees its memory-only cookies, storage and cache with the last view, and a later profile
+    /// of the same id starts empty. Other profiles are left alone. Call on the main thread.
+    pub fn close_profile(&self, profile: &BrowserProfile) {
+        #[cfg(target_os = "macos")]
+        {
+            mac::profile::close(profile);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = profile;
+        }
+    }
+
     /// Closes Chromium for good: exits its message loop, then shuts CEF down, which writes every
     /// profile's cookies and storage to disk. Close every view first. CEF cannot start again in
     /// this process. Returns `false` when Chromium is not running.

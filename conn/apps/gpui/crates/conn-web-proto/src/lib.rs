@@ -42,11 +42,12 @@ pub use input::{InputEnvelope, InputEvent, KeyPhase, Modifiers, MouseButton, Poi
 pub use policy::{
     ConsoleAction, ConsoleLevel, ConsoleRule, DownloadPolicy, NetworkPolicy, NetworkRule,
     PagePolicy, PanelNetworkPolicy, PermissionKind, PermissionPolicy, PopupPolicy, RequestKind,
-    RuleNetworkPolicy, ScriptRunAt, ScriptTokenTemplate, ScriptWorld, UserScript, Verdict,
+    RuleNetworkPolicy, ScriptOrigins, ScriptRunAt, ScriptTokenTemplate, ScriptWorld, UserScript,
+    Verdict,
 };
 pub use preamble::{Hello, Preamble, ShutdownReason, negotiate};
 pub use snapshot::{FrameGeometry, LoadingState, PageSnapshot};
 
 /// Version of the control-message schema. Bump it with every change to a wire type, and update
 /// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
-pub const HOST_PROTOCOL_VERSION: u32 = 6;
+pub const HOST_PROTOCOL_VERSION: u32 = 7;

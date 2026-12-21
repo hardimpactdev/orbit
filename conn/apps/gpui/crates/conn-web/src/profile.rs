@@ -5,7 +5,9 @@
 //! their logins carry across tabs and restarts. Each web panel gets a profile of its own, keyed by
 //! its panel id: its cookies, storage and cache are invisible to other panels and to Browser
 //! tabs, and Chromium never puts its page in their processes. Every host of one panel id shares
-//! that panel's profile, and it persists across restarts.
+//! that panel's profile, and it persists across restarts. An ephemeral profile belongs to one
+//! page alone: Chromium keeps it in memory, nothing of it reaches disk, and it ends when its
+//! owner closes it ([`crate::WebRuntime::close_profile`]).
 
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
@@ -25,6 +27,10 @@ pub enum BrowserProfile {
     Shared,
     /// A web panel's own profile, by panel id. Every host of that id shares it.
     Panel(String),
+    /// A memory-only profile of one page's own, by an id its owner keeps unique while the
+    /// profile lives. No other page sees its cookies, storage or cache, it never touches disk, and
+    /// [`crate::WebRuntime::close_profile`] ends it.
+    Ephemeral(u64),
 }
 
 impl BrowserProfile {
