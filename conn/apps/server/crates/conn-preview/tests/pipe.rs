@@ -102,7 +102,10 @@ async fn frame_acks_reach_chrome_when_regular_commands_fill_the_pending_budget()
         .await
         .unwrap();
     assert_eq!(events.recv().await.unwrap()["method"], "Fixture.acked");
+    // The full pending queue blocks Browser.close, so advance its grace period.
+    tokio::time::pause();
     browser.close().await;
+    tokio::time::resume();
     for request in requests {
         assert!(request.await.unwrap().is_err());
     }

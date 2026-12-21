@@ -845,7 +845,7 @@ async fn handoff_setup_runs_in_a_thread_terminal_with_the_project_environment() 
     let shell = f.dir.join("shell");
     conn_support::test_util::executable(
         &shell,
-        "#!/bin/sh\nexport HISTFILE=/dev/null\nexec /bin/sh \"$@\"\n",
+        "#!/bin/sh\nexport HISTFILE=/dev/null PS1='\x1b[?2004h'\nexec /bin/sh \"$@\"\n",
     )
     .unwrap();
     let terminals = conn_terminal::TerminalManager::new(conn_terminal::TerminalConfig {
@@ -1203,7 +1203,7 @@ async fn a_settled_worktree_thread_runs_its_settle_script_in_its_own_checkout() 
     let shell = f.dir.join("shell");
     conn_support::test_util::executable(
         &shell,
-        "#!/bin/sh\nexport HISTFILE=/dev/null\nexec /bin/sh \"$@\"\n",
+        "#!/bin/sh\nexport HISTFILE=/dev/null PS1='\x1b[?2004h'\nexec /bin/sh \"$@\"\n",
     )
     .unwrap();
     let terminals = conn_terminal::TerminalManager::new(conn_terminal::TerminalConfig {
