@@ -96,13 +96,13 @@ python3 -m unittest discover -s docs/flows && node --test docs/flows/render_test
 
 ### Gateway API pins
 
-A change to an API route, schema, error code or attention reason changes `docs/openapi.json`, and two generated files pin its sha256: Conn's `conn/apps/server/crates/conn-gateway-api/openapi.source` (with its generated `src/`) and `contracts/typescript/gateway-bridge.export.ts`. CI fails until both match. When a Rust API definition changed, including anything under `contracts/gateway-operations`, first export the document with `cargo run --locked -p orbit-gateway-openapi -- --write` from `contracts/`; the script does not. After every change to the document, and again after every rebase or merge of `main`, run from the repository root:
+A change to an API route, schema, error code or attention reason changes `docs/openapi.json`. Two generated consumers hold the operations they use from it: Conn's `conn/apps/server/crates/conn-gateway-api/src/` and `contracts/typescript/gateway-bridge.export.ts`. Nothing pins the whole document's sha256, so an edit to an operation neither consumes changes neither file. CI fails when a consumed operation changed and its consumer was not regenerated. When a Rust API definition changed, including anything under `contracts/gateway-operations`, first export the document with `cargo run --locked -p orbit-gateway-openapi -- --write` from `contracts/`; the script does not. After every change to the document, and again after every rebase or merge of `main`, run from the repository root:
 
 ```sh
 dev/regenerate-gateway-api-pins.sh
 ```
 
-It sets the new sha256 in `openapi.source`, runs `cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen` in `conn/apps/server/`, and runs `bun install --frozen-lockfile` and `node export.mjs` in `contracts/typescript/`. No README quotes the digest: read it from `openapi.source`. Commit what it changes, then run `contracts/check-gateway-api.sh`, `contracts/typescript/check.sh` and `conn/apps/server/tools/check.sh --group rust`.
+It runs `cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen` in `conn/apps/server/`, and runs `bun install --frozen-lockfile` and `node export.mjs` in `contracts/typescript/`. When no consumed operation changed, it leaves the tree as it was. Commit what it changes, then run `contracts/check-gateway-api.sh`, `contracts/typescript/check.sh` and `conn/apps/server/tools/check.sh --group rust`.
 
 `contracts/check-gateway-api.sh` runs only on Linux, as the [cross-product verification guide](monorepo/README.md#checks) says. On macOS, report it as `INAPPLICABLE (platform)`.
 
