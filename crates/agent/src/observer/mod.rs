@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallRecord};
+use orbit_proto::{HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallOutcome, InstallRecord};
 use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::executor::Context;
 
@@ -119,13 +120,42 @@ fn install_record(state: &Path) -> Option<InstallRecord> {
     serde_json::from_slice(&std::fs::read(agent_install::record_path(state)).ok()?).ok()
 }
 
-/// Puts a heartbeat on the node's presence key subject `subject` every `HEARTBEAT_INTERVAL_SECS` seconds. After each
-/// heartbeat the presence bucket stored, it writes the health file an `agent.install` swap waits for.
+/// Publishes periodic heartbeats and reports a startup swap as soon as it finishes.
+/// Writes the swap's health file only after the presence bucket stores the heartbeat.
 pub async fn run(js: async_nats::jetstream::Context, subject: String, facts: Facts) {
+    run_with(facts, |payload| {
+        orbit_proto::kv::put(&js, subject.clone(), payload)
+    })
+    .await;
+}
+
+async fn run_with<F: Future<Output = Result<(), String>>>(
+    facts: Facts,
+    put: impl Fn(Vec<u8>) -> F,
+) {
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+    // The swap runs in another process. Watch its atomic rename only while a startup
+    // swap is pending, and bound the extra reads if the helper never finishes.
+    let watch_until = Instant::now() + Duration::from_secs(15);
+    let mut pending = None;
     loop {
-        tick.tick().await;
+        let early = tokio::select! {
+            biased;
+            _ = tick.tick() => false,
+            _ = tokio::time::sleep(Duration::from_millis(250)),
+                if pending.is_some() && Instant::now() < watch_until => true,
+        };
         let hb = facts.heartbeat();
+        if early
+            && !hb.install.as_ref().is_some_and(|record| {
+                Some(record.id) == pending && record.outcome != InstallOutcome::Swapping
+            })
+        {
+            continue;
+        }
+        if let Some(record) = &hb.install {
+            pending = (record.outcome == InstallOutcome::Swapping).then_some(record.id);
+        }
         let payload = match serde_json::to_vec(&hb) {
             Ok(payload) => payload,
             Err(err) => {
@@ -133,8 +163,13 @@ pub async fn run(js: async_nats::jetstream::Context, subject: String, facts: Fac
                 continue;
             }
         };
-        match orbit_proto::kv::put(&js, subject.clone(), payload).await {
-            Ok(()) => facts.write_health(hb.sent_at),
+        match put(payload).await {
+            Ok(()) => {
+                if early {
+                    tick.reset();
+                }
+                facts.write_health(hb.sent_at);
+            }
             Err(err) => tracing::warn!(%err, "heartbeat put failed"),
         }
     }
@@ -144,29 +179,84 @@ pub async fn run(js: async_nats::jetstream::Context, subject: String, facts: Fac
 mod tests {
     use super::*;
 
-    #[test]
-    fn agent_state_and_heartbeat_carry_the_same_facts() {
-        let dir = tempfile::tempdir().unwrap();
+    fn fixture(state: &Path, outcome: InstallOutcome) -> (Facts, InstallRecord) {
         let record = InstallRecord {
             id: uuid::Uuid::new_v4(),
             version: "v2".into(),
             previous: "v1".into(),
-            outcome: orbit_proto::InstallOutcome::Installed,
+            outcome,
             error: None,
             error_code: None,
             busy_reason: None,
             at: Utc::now(),
         };
-        agent_install::write_json(&agent_install::record_path(dir.path()), &record).unwrap();
+        agent_install::write_json(&agent_install::record_path(state), &record).unwrap();
 
         let facts = Facts {
             node: "n1".into(),
             started_at: Utc::now(),
-            state: dir.path().to_path_buf(),
+            state: state.to_path_buf(),
             runtime_version: Some("v2".into()),
             sha256: Some("b".repeat(64)),
             seal_key: "seal-pub".into(),
         };
+        (facts, record)
+    }
+
+    fn observe(facts: Facts) -> tokio::sync::mpsc::UnboundedReceiver<Heartbeat> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            run_with(facts, |payload| {
+                tx.send(serde_json::from_slice::<Heartbeat>(&payload).unwrap())
+                    .unwrap();
+                std::future::ready(Ok(()))
+            })
+            .await;
+        });
+        rx
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_install_gets_one_prompt_heartbeat_then_normal_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (facts, mut record) = fixture(dir.path(), InstallOutcome::Swapping);
+        let mut rx = observe(facts);
+        assert_eq!(rx.recv().await.unwrap().install.as_ref(), Some(&record));
+        let start = Instant::now();
+        // Keep the normal heartbeat while the swap verifies five seconds of health.
+        assert_eq!(rx.recv().await.unwrap().install.as_ref(), Some(&record));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        record.outcome = InstallOutcome::Installed;
+        agent_install::write_json(&agent_install::record_path(dir.path()), &record).unwrap();
+        let written = Instant::now();
+        assert_eq!(rx.recv().await.unwrap().install.as_ref(), Some(&record));
+        assert!(written.elapsed() <= Duration::from_millis(500));
+
+        let sent = Instant::now();
+        assert_eq!(rx.recv().await.unwrap().install, Some(record));
+        assert_eq!(sent.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_swapping_record_stops_fast_checks_after_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (facts, mut record) = fixture(dir.path(), InstallOutcome::Swapping);
+        let mut rx = observe(facts);
+        let start = Instant::now();
+        for seconds in [0, 5, 10, 15] {
+            assert_eq!(rx.recv().await.unwrap().install.as_ref(), Some(&record));
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        }
+        record.outcome = InstallOutcome::RolledBack;
+        agent_install::write_json(&agent_install::record_path(dir.path()), &record).unwrap();
+        assert_eq!(rx.recv().await.unwrap().install, Some(record));
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn agent_state_and_heartbeat_carry_the_same_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (facts, record) = fixture(dir.path(), InstallOutcome::Installed);
         let state = facts.agent_state();
         let hb = facts.heartbeat();
         assert_eq!(state.version, hb.version);

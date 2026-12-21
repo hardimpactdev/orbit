@@ -82,11 +82,11 @@ struct StreamRequest: Equatable {
     /// The largest encoded frame: H.264 level 5.2's 36,864 macroblocks. A larger display is
     /// encoded scaled down to fit, rather than not at all.
     static let maxEncodedPixels = 36_864 * 256
-    /// The main display at its full pixel size (2x on a Retina display), 30 fps.
+    /// The main display at its full pixel size (2x on a Retina display), 60 fps.
     static let `default` = StreamRequest(
         maxWidth: widthRange.upperBound,
         maxHeight: heightRange.upperBound,
-        fps: 30,
+        fps: 60,
         target: .main
     )
 

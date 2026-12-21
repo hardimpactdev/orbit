@@ -1922,6 +1922,13 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
     // Cancelling the task that holds the slot destroys its copy: the Linux queue wakes, and the oldest waiter takes the
     // slot while the others keep their places.
     let holder = waiting_task(project, held).await;
+    // This fixture has no GitHub: a published pull request would hold the cancel (`tasks_merge::cancel` covers it).
+    db::sql("DELETE FROM task_publications WHERE task_id = ?1")
+        .unwrap()
+        .bind(holder)
+        .statement()
+        .await
+        .unwrap();
     let (st, body) = call(&s, Method::POST, &format!("{T}/{holder}/cancel"), None).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
     let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;

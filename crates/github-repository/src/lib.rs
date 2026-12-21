@@ -216,6 +216,24 @@ impl RepositoryClient {
         Ok(pull)
     }
 
+    /// Closes pull request `number` without merging it. Requires Pull requests write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the number is invalid or GitHub refuses the update, such as `422` for a pull request that
+    /// merged meanwhile.
+    pub async fn close_pull_request(&self, number: u64) -> Result<()> {
+        let url = path(&self.repository, &["pulls", &pull_number(number)?])?;
+        let request = self
+            .request(Method::PATCH, url)
+            .json(&PullUpdate { state: "closed" });
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            return Err(Error::Http(response.status()));
+        }
+        Ok(())
+    }
+
     /// Lists the repository's open pull requests, most recently updated first. Requires Pull requests read.
     ///
     /// # Errors
@@ -775,6 +793,11 @@ struct QueueData {
 struct QueuePull {
     head_ref_oid: String,
     merge_queue_entry: Option<MergeQueueEntry>,
+}
+
+#[derive(Serialize)]
+struct PullUpdate {
+    state: &'static str,
 }
 
 #[derive(Serialize)]

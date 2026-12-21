@@ -237,6 +237,13 @@ fn touch(kind: &str, delivery: &Delivery) -> Option<u64> {
         .flatten()
 }
 
+/// The pull request a `pull_request` `closed` delivery closed without merging.
+fn closed_unmerged(kind: &str, delivery: &Delivery) -> Option<u64> {
+    let pull = delivery.pull_request.as_ref()?;
+    (kind == "pull_request" && delivery.action.as_deref() == Some("closed") && !pull.merged)
+        .then_some(pull.number)
+}
+
 fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
     match (kind, delivery.action.as_deref()) {
         ("check_suite" | "check_run", Some("completed")) => {
@@ -406,8 +413,9 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
         return Ok(0);
     };
     let touched = touch(kind, &delivery);
+    let closed = closed_unmerged(kind, &delivery);
     let event = signal(kind, delivery);
-    if event.is_none() && touched.is_none() {
+    if event.is_none() && touched.is_none() && closed.is_none() {
         return Ok(0);
     }
     let identity = format!("github.com/{}/{}", repository.owner, repository.name);
@@ -433,10 +441,30 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
             }
         }
     }
+    // Tasks cancels the task whose pull request closed without merging, with or without Factory; a standalone pull
+    // request matches no task.
+    let mut cancelled = 0;
+    if let Some(number) = closed
+        && let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await
+    {
+        for &project in &projects {
+            match tasks.closed_unmerged(project, number).await {
+                Ok(matched) => cancelled += matched,
+                Err(error) => {
+                    tracing::warn!(
+                        project,
+                        code = error.code,
+                        "Tasks could not react to its pull request closed unmerged"
+                    );
+                    tasks_failed.get_or_insert(error);
+                }
+            }
+        }
+    }
     let Some(event) = event else {
         return match tasks_failed {
             Some(error) => Err(error.into()),
-            None => Ok(0),
+            None => Ok(cancelled),
         };
     };
     if let MergeEvent::Merged {
@@ -548,6 +576,21 @@ mod tests {
         assert!(
             closed(json!({"number": 7, "head": {"sha": SHA}, "merge_commit_sha": merge})).is_none()
         );
+    }
+
+    #[test]
+    fn only_a_pull_request_closed_without_a_merge_is_closed_unmerged() {
+        let closed = |kind: &str, action: &str, merged: bool| {
+            let body = json!({
+                "repository": {"full_name": "acme/shop"}, "action": action,
+                "pull_request": {"number": 7, "head": {"sha": SHA}, "merged": merged},
+            });
+            closed_unmerged(kind, &serde_json::from_value(body).unwrap())
+        };
+        assert_eq!(closed("pull_request", "closed", false), Some(7));
+        assert_eq!(closed("pull_request", "closed", true), None);
+        assert_eq!(closed("pull_request", "reopened", false), None);
+        assert_eq!(closed("pull_request_review", "closed", false), None);
     }
 
     #[test]

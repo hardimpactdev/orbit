@@ -349,15 +349,18 @@ pub(crate) async fn schedule(state: AppState) {
     }
 }
 
+fn nightly_eligible(state: &AppState, node: &db::Node) -> bool {
+    managed(node)
+        && state.serving_node.as_deref() != Some(node.name.as_str())
+        && state.presence.is_online(&node.name)
+}
+
 async fn start_fleet(state: &AppState) -> db::Result<()> {
     let mut cursor = None;
     const BATCH: usize = 100;
     loop {
         let nodes = db::list_nodes(cursor.as_deref(), BATCH).await?;
-        for node in nodes
-            .iter()
-            .filter(|node| managed(node) && state.presence.is_online(&node.name))
-        {
+        for node in nodes.iter().filter(|node| nightly_eligible(state, node)) {
             if let Err(error) = start(state, &node.name, "nightly").await {
                 tracing::error!(%error, node = %node.name, "could not start node maintenance");
             }
@@ -629,6 +632,75 @@ mod tests {
         assert!(saved[0].get("kernel").is_none());
         assert_eq!(saved[0]["errors"][0]["code"], "operation.interrupted");
         assert!(saved[0]["completed_at"].is_string());
+    }
+
+    #[test]
+    fn nightly_fleet_skips_serving_host_while_manual_run_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let serving = crate::api::tests::SERVING_NODE;
+        let agent = Agent::new_with_node(move |node_name, kind, _| match kind {
+            action::NODE_APT_UPGRADE => Ok(Value::Null),
+            rpc::kind::NODE_DOCTOR => {
+                let mut facts = report(node_name, false, json!({}));
+                facts["apt_auto_upgrades_disabled"] = json!(true);
+                Ok(facts)
+            }
+            other => panic!("unexpected action {other}"),
+        });
+        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            // Adopt the pre-seeded serving host as an online managed Linux node while keeping its
+            // WireGuard IP so test HTTP requests continue to authenticate as the serving host.
+            db::sql("UPDATE nodes SET agent = 1, platform = 'linux' WHERE name = ?1")
+                .unwrap()
+                .bind(serving)
+                .statement()
+                .await
+                .unwrap();
+            db::record_seal_key(serving, &agent.seal_key(serving))
+                .await
+                .unwrap();
+            crate::presence::test_seen(serving, "test", Utc::now())
+                .await
+                .unwrap();
+            node(&agent, "worker", "linux").await;
+
+            start_fleet(&s).await.unwrap();
+
+            let worker_op: String =
+                db::sql("SELECT id FROM operations WHERE node = ?1 AND kind = 'node.maintenance'")
+                    .unwrap()
+                    .bind("worker")
+                    .scalar::<String>()
+                    .await
+                    .unwrap()
+                    .expect("ordinary node should get a nightly maintenance Operation");
+            assert_eq!(finished(&s, &worker_op).await["status"], "succeeded");
+
+            let serving_ops: i64 = db::sql(
+                "SELECT COUNT(*) FROM operations WHERE node = ?1 AND kind = 'node.maintenance'",
+            )
+            .unwrap()
+            .bind(serving)
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                serving_ops, 0,
+                "nightly maintenance must exclude the serving host"
+            );
+            assert_eq!(query(&s, serving).await, json!([]));
+
+            // Explicit on-demand maintenance on the serving host is still allowed.
+            let manual_op = start_manual(&s, serving).await;
+            let done = finished(&s, &manual_op).await;
+            assert_eq!(done["node"], serving);
+            assert_eq!(done["status"], "succeeded");
+        }));
     }
 
     #[test]

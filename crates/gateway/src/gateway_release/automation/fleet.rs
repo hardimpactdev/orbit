@@ -1477,7 +1477,10 @@ pub(super) fn converges(node: &db::Node) -> bool {
     Platform::for_node(&node.platform) == Some(Platform::LinuxX86_64)
 }
 
-fn risk(node: &db::Node) -> u8 {
+fn risk(node: &db::Node, serving_node: Option<&str>) -> u8 {
+    if serving_node == Some(node.name.as_str()) {
+        return u8::MAX;
+    }
     node.roles
         .iter()
         .map(|role| match role.role.as_str() {
@@ -1538,9 +1541,10 @@ impl Batch {
         let mut nodes = db::list_nodes(None, i64::MAX as usize).await?;
         nodes.retain(|node| eligible(gateway, node));
         let busy_replica_sources = active_replica_source_nodes().await?;
+        let serving = gateway.serving_node.as_deref();
         nodes.sort_by(|a, b| {
-            risk(a)
-                .cmp(&risk(b))
+            risk(a, serving)
+                .cmp(&risk(b, serving))
                 .then_with(|| {
                     busy_replica_sources
                         .contains(&a.name)

@@ -1,8 +1,6 @@
 sequenceDiagram
   %% command: task:cancel
   %% kind: tasks.cancel
-  %% not built yet: closing the task's open pull request on GitHub, and withdrawing it from the merge queue, before the Instance is destroyed; today `task:cancel` leaves the pull request open, and the merge queue then treats it as outside any task
-  %% not built yet: the same teardown runs when the task's pull request closes without merging (see `task/publish-and-merge`)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -28,22 +26,31 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
     G-->>C: 202 Accepted<br/>tasks.cancel Operation
-    opt a Project check runs
-      G->>I: Cancel the check and wait for it to end<br/>tasks.check
-    end
     opt the task published a pull request
       G->>GH: Close the pull request<br/>withdrawn from the merge queue · Gateway's GitHub App
       %%> What it does:
-      %%> - runs before the Instance is destroyed, so no open pull request outlives its task; the pull request is withdrawn from GitHub's merge queue when it is queued, then closed
-      %%> - a pull request GitHub already reports closed needs nothing; the closed webhook that follows finds the task cancelling or cancelled and changes nothing
+      %%> - runs first, before the start attempt, a running Project check or the Instance is touched, so no open pull request outlives its task; the pull request is withdrawn from GitHub's merge queue when it is queued, then closed; `force: true` never skips it
+      %%> - a pull request GitHub already reports closed needs nothing; the closed webhook that follows waits for the task lock, finds the task cancelled, or its cancel waiting for its safety wake, and changes nothing
+      %%> - a pull request Orbit can never close (the Project has no GitHub App repository, GitHub answers `404`, or the pull request is outside the Project's repository or not opened by the Orbit GitHub App) is logged as a warning and the cancel goes on, so a task is never left uncancellable
+      %%> - a repeated `task:cancel` on a cancelled task asks GitHub nothing
       alt pull request closed
         GH-->>G: Closed<br/>or already closed
-      else GitHub refuses or is unreachable
-        GH--xG: Refused or unreachable
+      else GitHub shows it merged into the default branch
+        GH-->>G: Merged<br/>or the close was refused 422 and a read shows the merge
+        G->>D: Record the merge<br/>merged_at · merge commit · reservation released
+        G--xC: Operation failed<br/>tasks.not_cancellable
+        %%> What it does:
+        %%> - the merge wins over the cancel: it is recorded as its webhook would record it, and the task's end is scheduled as `tasks.complete` (see `task/publish-and-merge`); a task that only waits ends completed, a task still at work keeps its merge held and flagged `pull_request_merged`
+        %%> - nothing is torn down by the cancel; a merge into another branch than the default is no merge of the task, and the cancel goes on
+      else GitHub is unreachable or fails
+        GH--xG: Unreachable · 5xx · rate limited<br/>or merge-queue access could not be minted
         G--xC: Operation failed<br/>github.unavailable
         %%> Errors:
-        %%> - nothing is torn down: the task keeps its status, its Instance and its macOS slot; repeat `task:cancel` to retry
+        %%> - nothing is torn down: the task keeps its status, its start attempt, its running Project check, its Instance and its macOS slot, also with `force: true`; repeat `task:cancel` to retry
       end
+    end
+    opt a Project check runs
+      G->>I: Cancel the check and wait for it to end<br/>tasks.check
     end
     G->>D: Read the task's Instance<br/>reservation · recorded ID or reserved name
     %%> What it does:

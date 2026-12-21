@@ -543,6 +543,141 @@ async fn batch_uses_highest_role_risk_and_breaks_ties_by_node_name(app: Applicat
 }
 
 #[laravel::test(app = testing)]
+async fn serving_host_always_ranks_last_for_every_role_combination(app: Application) {
+    let mut gateway = (*gateway_state(&app).await).clone();
+    // Pick a lexicographically first name so only serving-host precedence can place it last.
+    gateway.serving_node = Some("aaa-hub".into());
+    for (name, roles) in [
+        ("zzz-ingress", &["ingress"][..]),
+        ("app-prod", &["app-prod"]),
+        ("database", &["database"]),
+        ("app-dev", &["app-dev"]),
+        ("bare", &[]),
+    ] {
+        node(&gateway, name, roles, true).await;
+    }
+    node(&gateway, "aaa-hub", &[], true).await;
+    for roles in [
+        &[][..],
+        &["app-dev"][..],
+        &["gateway"][..],
+        &["gateway", "nats"][..],
+        &["database", "vpn", "dns", "websocket"][..],
+        &["app-prod"][..],
+        &["ingress"][..],
+        &["gateway", "ingress"][..],
+    ] {
+        db::sql("DELETE FROM node_roles WHERE node = ?1")
+            .unwrap()
+            .bind("aaa-hub")
+            .statement()
+            .await
+            .unwrap();
+        let now = Utc::now();
+        for role in roles {
+            db::set_role("aaa-hub", role, "active", now).await.unwrap();
+        }
+        let batch = Batch::select(&gateway, Some(AGENT), Some(AGENT))
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.nodes.last().map(String::as_str),
+            Some("aaa-hub"),
+            "serving host must be last for roles {roles:?}, got {:?}",
+            batch.nodes
+        );
+        assert_eq!(
+            batch.nodes,
+            [
+                "app-dev",
+                "bare",
+                "database",
+                "app-prod",
+                "zzz-ingress",
+                "aaa-hub"
+            ],
+            "ordinary nodes keep their role-risk order for serving roles {roles:?}"
+        );
+    }
+}
+
+#[laravel::test(app = testing)]
+async fn fleet_rollout_converges_serving_host_last_after_other_nodes_succeed(app: Application) {
+    let gateway = gateway_state(&app).await;
+    let serving = crate::api::tests::SERVING_NODE;
+    change(Change::Enable).await.unwrap();
+    // Replace the test fixture's agentless serving row with an adopted managed serving host.
+    db::sql("DELETE FROM nodes WHERE name = ?1")
+        .unwrap()
+        .bind(serving)
+        .statement()
+        .await
+        .unwrap();
+    node(&gateway, serving, &["gateway"], true).await;
+    node(&gateway, "dev", &["app-dev"], true).await;
+    node(&gateway, "prod", &["app-prod"], true).await;
+
+    let Work::Gateway(release) = check(&gateway, ORIGINAL, Some(GATEWAY), Some(AGENT)).await else {
+        panic!("Gateway release must be first");
+    };
+    verify(release).await;
+
+    let Work::Fleet(rollout) = check(&gateway, GATEWAY, None, Some(AGENT)).await else {
+        panic!("expected fleet rollout");
+    };
+    assert_eq!(
+        rollout.operation.input["nodes"],
+        json!(["dev", "prod", serving])
+    );
+
+    let id = rollout.operation.id;
+    let agent = gateway.bus.agent().unwrap();
+    agent.hold_kind(action::TOOL_CONVERGE);
+    rollout.start(&gateway);
+
+    let held_tool_order = || {
+        agent
+            .wire_orders()
+            .into_iter()
+            .rev()
+            .find(|run| run.order.kind == action::TOOL_CONVERGE)
+            .map(|run| run.order.id)
+            .expect("expected a held tool.converge order")
+    };
+
+    // Phase 1: canary `dev` runs alone first.
+    while agent.pending_count() < 1 {
+        agent.wait_for_held_receipt().await;
+    }
+    let tool_nodes = || {
+        agent
+            .runs()
+            .into_iter()
+            .filter(|run| run.kind == action::TOOL_CONVERGE)
+            .map(|run| run.node)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tool_nodes(), ["dev"]);
+
+    // Phase 2: once `dev` succeeds, `prod` runs while the serving host still waits.
+    assert!(gateway.bus.release_order(&held_tool_order()));
+    while agent.pending_count() < 1 {
+        agent.wait_for_held_receipt().await;
+    }
+    assert_eq!(tool_nodes(), ["dev", "prod"]);
+
+    // Phase 3: only after `prod` succeeds does the serving host swap its agent.
+    assert!(gateway.bus.release_order(&held_tool_order()));
+    while agent.pending_count() < 1 {
+        agent.wait_for_held_receipt().await;
+    }
+    assert_eq!(tool_nodes(), ["dev", "prod", serving]);
+
+    gateway.bus.release_held();
+    finish(&gateway, id, db::Status::Succeeded).await;
+}
+
+#[laravel::test(app = testing)]
 async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume(app: Application) {
     record_serving().await;
     let gateway = gateway_state(&app).await;

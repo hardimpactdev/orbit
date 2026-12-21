@@ -1236,6 +1236,13 @@ async fn task_history_capture_that_fails_never_holds_task_cancel() {
         let (s, project) = gateway(&app, false).await;
         let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
         let conversation = capture_fixture(task, instance).await;
+        // This fixture has no GitHub: a published pull request would hold the cancel (`tasks_merge::cancel` covers it).
+        db::sql("DELETE FROM task_publications WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/cancel"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;

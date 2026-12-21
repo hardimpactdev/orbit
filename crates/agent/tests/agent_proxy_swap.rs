@@ -267,7 +267,7 @@ fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
     );
     assert_proxy_serves_http(listen);
 
-    let record = swap::run(&plan, &mut host);
+    let record = swap::run(&plan, &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::Installed, "{record:?}");
     assert_eq!(runtime::current(&root).unwrap().as_deref(), Some("v2"));
 
@@ -322,7 +322,7 @@ fn real_proxy_failure_rolls_back_agent_and_restores_previous_proxy() {
     host.wait_initial_proxy_ready();
     assert_proxy_serves_http(listen);
 
-    let record = swap::run(&plan, &mut host);
+    let record = swap::run(&plan, &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::RolledBack, "{record:?}");
     assert_eq!(
         record.error_code.as_deref(),
@@ -381,7 +381,7 @@ fn real_agent_failure_rolls_back_without_disrupting_live_proxy() {
     let original_pid = host.proxy_alive_pid().expect("v1 proxy alive");
     assert_proxy_serves_http(listen);
 
-    let record = swap::run(&plan, &mut host);
+    let record = swap::run(&plan, &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::RolledBack, "{record:?}");
     assert_eq!(
         record.error_code.as_deref(),

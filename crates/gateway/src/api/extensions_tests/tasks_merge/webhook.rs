@@ -844,7 +844,7 @@ pub(super) async fn feedback_group(s: &TestState, github: &MockGitHub) -> [(i64,
     tasks
 }
 
-async fn build_node_online(s: &TestState) {
+pub(super) async fn build_node_online(s: &TestState) {
     let node = s.bus.agent().unwrap();
     db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
         .await
@@ -856,7 +856,7 @@ async fn build_node_online(s: &TestState) {
     );
 }
 
-async fn awaiting_feedback(task: i64, instance: i64, number: u64) {
+pub(super) async fn awaiting_feedback(task: i64, instance: i64, number: u64) {
     let now = Utc::now();
     db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now)
         .await
