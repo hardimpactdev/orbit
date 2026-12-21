@@ -30,7 +30,7 @@ CRASHING_PLANNER = (b"raise FileNotFoundError(2, 'No such file or directory', "
                     b"'conn/apps/gpui/panels/bundled-panels.txt')")
 
 
-def fake_git(planners, timeouts=()):
+def fake_git(planners, timeouts=(), target=b"PLANNER_LAYOUT_VERSION = 0"):
     """Serve each candidate's standalone plan.py from `planners`; run it for real unless it times out."""
     real_run = subprocess.run
 
@@ -40,6 +40,10 @@ def fake_git(planners, timeouts=()):
         if command[:2] == ["git", "show"]:
             sha, path = command[2].split(":", 1)
             assert path == "tools/ci-plan/plan.py", path
+            if sha == "HEAD":
+                if target is None:
+                    raise subprocess.CalledProcessError(128, command)
+                return subprocess.CompletedProcess(command, 0, stdout=target)
             return subprocess.CompletedProcess(command, 0, stdout=planners[sha])
         if command[-1] in timeouts:
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
@@ -74,25 +78,37 @@ class PlannerTests(unittest.TestCase):
                     self.assertEqual(gate.releases(OLD, self.deadline), [])
 
     def test_candidate_planner_ignores_dns_only_changes(self):
-        real_run = subprocess.run
+        for package, expected in [(GATEWAY, [GATEWAY]), ("orbit-dns", [])]:
+            with self.subTest(package=package), fake_git({OLD: planner([package])}):
+                gate.releases.cache_clear()
+                self.assertEqual(gate.releases(OLD, self.deadline), expected)
+                if package == "orbit-dns":
+                    self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
 
-        def run(command, **kwargs):
-            if command[:2] == ["git", "cat-file"]:
-                return subprocess.CompletedProcess(command, 1)  # Older standalone planner.
-            if command[:2] == ["git", "show"]:
-                self.assertEqual(command[2], f"{OLD}:tools/ci-plan/plan.py")
-                return subprocess.CompletedProcess(command, 0, stdout=planner)
-            return real_run(command, **kwargs)
-
-        with patch.object(subprocess, "run", side_effect=run):
-            for package, expected in [(GATEWAY, [GATEWAY]), ("orbit-dns", [])]:
-                with self.subTest(package=package):
+    def test_layout_checked_before_accepting_empty_or_dns_only_plans(self):
+        bumped = b"PLANNER_LAYOUT_VERSION = 1\n"
+        for base, target, compatible in [
+            (b"", bumped, False),
+            (bumped, bumped, True),
+            (bumped, b"pass", False),
+            (b"", None, False),
+            (b"", b"\xff", False),
+            (b"", b"PLANNER_LAYOUT_VERSION = False", False),
+            (b"PLANNER_LAYOUT_VERSION = -1\n", b"pass", False),
+            (b"", bumped * 2, False),
+            (b"", b"PLANNER_LAYOUT_VERSION", False),
+            (b"", b"PLANNER_LAYOUT_VERSION = 'synthetic-secret'", False),
+            (b"", b"PLANNER_LAYOUT_VERSION =", False),
+        ]:
+            for changes in ([], ["orbit-dns"]):
+                with self.subTest(base=base, target=target, changes=changes):
                     gate.releases.cache_clear()
-                    planner = (f"import sys; assert sys.argv[1] == '{OLD}'; "
-                               f"""print('releases=["{package}"]')""").encode()
-                    self.assertEqual(gate.releases(OLD, self.deadline), expected)
-                    if package == "orbit-dns":
-                        self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
+                    log = io.StringIO()
+                    with fake_git({OLD: base + planner(changes)}, target=target), contextlib.redirect_stderr(log):
+                        assets = pair(GATEWAY, HEAD) + OLD_PAIRS
+                        self.assertEqual(gate.missing_pairs(CHAIN, assets, self.deadline),
+                                         {} if compatible else {AGENT: 2})
+                    self.assertNotIn("synthetic-secret", log.getvalue())
 
     def test_crashed_or_timed_out_planner_makes_both_binaries_incompatible(self):
         planners = {OLD: CRASHING_PLANNER, PARENT: b"raise SystemExit(3)", HEAD: planner([])}

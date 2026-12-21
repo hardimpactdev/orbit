@@ -584,14 +584,23 @@ pub(super) const PLANNER_MODULES: [&str; 3] = ["surfaces.py", "publishing.py", "
 /// [`PLANNER_MODULES`] are copied from `base`'s Git objects (`git show <commit>:<path>`, raw blobs) into a private
 /// `mktemp -d` folder. Python runs isolated (`-I`: no environment, user site, working directory or script folder on the
 /// path; `-B`: no bytecode) with only that folder added, so nothing of the checked-out branch is imported. `base` is a
-/// checked commit id. Only planners declaring the flag in that private copy receive it.
+/// checked commit id. The embedded check reads HEAD only as data and rejects incompatible package layouts
+/// before the historical planner can authorize reuse. Only planners declaring the flag in that private copy receive it.
 pub(super) fn planner_command(base: &str) -> String {
     let modules = PLANNER_MODULES.join(" ");
+    let layout_check =
+        include_str!("../../../../../../tools/planner_layout.py").replace('\'', "'\\''");
     format!(
         "d=$(mktemp -d) && git show {base}:tools/ci-plan/plan.py > \"$d/plan.py\" && ok=1 \
+         && git show HEAD:tools/ci-plan/plan.py > \"$d/target\" \
          && for f in {modules}; do if git cat-file -e {base}:tools/ci-plan/$f 2>/dev/null; then \
          git show {base}:tools/ci-plan/$f > \"$d/$f\" || ok=0; fi; done \
-         && test \"$ok\" = 1 && python3 -I -B -c 'import runpy, sys; p = sys.argv[1]; sys.path.insert(0, p); \
+         && test \"$ok\" = 1 && python3 -I -B -c '{layout_check}\n\
+         import sys, pathlib\n\
+         folder = pathlib.Path(sys.argv[1])\n\
+         if not layouts_match((folder / \"plan.py\").read_bytes(), (folder / \"target\").read_bytes()): \
+         sys.exit(\"incompatible or unreadable planner layout\")\n\
+         import runpy, sys; p = sys.argv[1]; sys.path.insert(0, p); \
          sys.argv = [p + \"/plan.py\"] + sys.argv[2:]; \
          import json, pathlib; flag = \"--releases-only\"; \
          declaration = (\"RELEASES_ONLY_FLAG = \" + json.dumps(flag)).encode(); \
@@ -772,6 +781,33 @@ fn install(sh: &mut impl Inside, binary: BinaryNames) -> Result<(), String> {
     .map(drop)
 }
 
+/// Run the isolated launcher with two synthetic Git blobs and no sibling modules.
+#[cfg(test)]
+pub(super) fn run_planner(base: &str, source: &str, target: &str) -> Result<String, String> {
+    let script = format!(
+        r#"git() {{
+            test "$1" = show || return 1
+            case "$2" in
+                HEAD:*) printf '%s' "$TARGET_PLAN" ;;
+                *) printf '%s' "$BASE_PLAN" ;;
+            esac
+        }}
+        {}"#,
+        planner_command(base)
+    );
+    let output = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .env("BASE_PLAN", source)
+        .env("TARGET_PLAN", target)
+        .output()
+        .unwrap();
+    if output.status.success() {
+        Ok(String::from_utf8(output.stdout).unwrap())
+    } else {
+        Err(String::from_utf8(output.stderr).unwrap())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,21 +825,27 @@ mod tests {
                 format!("{COMMIT} --releases-only\n"),
             ),
         ] {
-            // Supply the trusted blob and no siblings. Run the actual isolated bootstrap.
-            let script = format!(
-                "git() {{ test \"$1\" = show && printf '%s\\n' '{declaration}' 'import sys' 'print(*sys.argv[1:])'; }}\n{}",
-                planner_command(COMMIT)
-            );
-            let output = std::process::Command::new("bash")
-                .args(["-c", &script])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+            let source = format!("{declaration}\nimport sys\nprint(*sys.argv[1:])");
+            assert_eq!(run_planner(COMMIT, &source, "pass").unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn only_matching_readable_layouts_allow_a_historical_empty_plan() {
+        let legacy = "print('releases=[]')";
+        let bumped = "PLANNER_LAYOUT_VERSION = 1\nprint('releases=[]')";
+        for (base, target) in [(legacy, "PLANNER_LAYOUT_VERSION = 0"), (bumped, bumped)] {
+            assert_eq!(run_planner(COMMIT, base, target).unwrap(), "releases=[]\n");
+        }
+        for (base, target) in [
+            (legacy, bumped),
+            (bumped, legacy),
+            (legacy, ""),
+            (legacy, "PLANNER_LAYOUT_VERSION = True"),
+            ("PLANNER_LAYOUT_VERSION = '0'\nprint('releases=[]')", legacy),
+        ] {
+            let error = run_planner(COMMIT, base, target).unwrap_err();
+            assert!(error.contains("incompatible or unreadable"), "{error}");
         }
     }
 
@@ -848,7 +890,7 @@ mod tests {
         builds: Vec<String>,
         /// The first-parent chain `git rev-list` lists; just [`COMMIT`] when empty.
         chain: Vec<&'static str>,
-        /// The bases whose own planner ran; each one crashes, as a planner from before a deleted manifest does.
+        planner_error: &'static str,
         planned: Vec<String>,
     }
 
@@ -899,7 +941,7 @@ mod tests {
                         .find(|c| cmd.ends_with(&planner_command(c)))
                         .expect("the planner is a chain commit's own");
                     self.planned.push((*base).to_owned());
-                    return Err("exited with 1: FileNotFoundError: bundled-panels.txt".into());
+                    return Err(self.planner_error.into());
                 }
                 ["su", .., cmd] if cmd.contains("cargo build") => self.builds.push(cmd.to_string()),
                 [
@@ -1057,11 +1099,21 @@ mod tests {
     /// locally, while the current `orbit-gateway` pair still installs.
     #[test]
     fn a_crashed_historical_planner_rejects_the_old_agent_and_keeps_the_current_gateway() {
+        for error in [
+            "exited with 1: FileNotFoundError: bundled-panels.txt",
+            "timed out",
+        ] {
+            check_planner_failure(error);
+        }
+    }
+
+    fn check_planner_failure(error: &'static str) {
         let mut releases = StaleAgent {
             fetched: Vec::new(),
         };
         let mut sh = Container {
             chain: vec![COMMIT, OLD],
+            planner_error: error,
             ..Container::default()
         };
         let runtime = ensure(
@@ -1102,7 +1154,7 @@ mod tests {
             runtime
                 .notes
                 .iter()
-                .any(|n| n.starts_with("orbit-agent: exited with 1"))
+                .any(|n| n.starts_with(&format!("orbit-agent: {error}")))
         );
     }
 }
