@@ -3,6 +3,9 @@
 //! its life. A file lock in the profile directory finds the other process first, so the start
 //! fails with its process id and can try again once that process quits.
 
+// Only the embedded CEF runtime (`cef` on macOS) holds a profile itself.
+#![cfg(any(all(target_os = "macos", feature = "cef"), test))]
+
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;

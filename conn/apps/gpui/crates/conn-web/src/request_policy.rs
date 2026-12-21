@@ -60,11 +60,13 @@ pub trait RequestPolicy: Send + Sync + fmt::Debug {
     }
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// What a policy view's worker scripts may be: blobs only. A worker loaded from a URL (or a
 /// service worker, whose script Chromium fetches past the request hooks) would carry none of the
 /// page's policy.
 pub(crate) const WORKER_SRC: &str = "worker-src blob:";
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// The Content-Security-Policy a policy view adds to each HTML document: the policy's own, then
 /// [`WORKER_SRC`].
 pub(crate) fn document_csp(policy: &dyn RequestPolicy) -> String {
@@ -76,6 +78,7 @@ pub(crate) fn document_csp(policy: &dyn RequestPolicy) -> String {
     }
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// What a policy view does to a document a frame loads, by its MIME type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DocumentTreatment {
@@ -88,6 +91,7 @@ pub(crate) enum DocumentTreatment {
     Leave,
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// How a policy view treats a frame document of MIME type `mime`.
 pub(crate) fn document_treatment(mime: &str) -> DocumentTreatment {
     let mime = mime
@@ -109,6 +113,7 @@ pub(crate) fn document_treatment(mime: &str) -> DocumentTreatment {
     }
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// The `<meta>` element that carries `policy` into a document.
 pub(crate) fn csp_meta(policy: &str) -> String {
     let mut escaped = String::with_capacity(policy.len());
@@ -124,6 +129,7 @@ pub(crate) fn csp_meta(policy: &str) -> String {
     format!(r#"<meta http-equiv="Content-Security-Policy" content="{escaped}">"#)
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// Where in a document's first bytes `meta` goes: right after a leading `<!doctype …>`, so the
 /// document keeps its rendering mode, or at the very start (after a byte-order mark) when the
 /// document has none. Either way the HTML parser opens the head for it, and the page's own
@@ -154,6 +160,7 @@ pub(crate) fn insert_csp_meta(head: &[u8], meta: &str) -> Vec<u8> {
     out
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// The kind of a request Chromium is about to send, from its scheme and Chromium's resource
 /// type. A `ws:`/`wss:` URL is a WebSocket handshake whatever type Chromium gives it.
 pub(crate) fn classify(url: &str, resource: ResourceClass) -> RequestKind {
@@ -172,6 +179,7 @@ pub(crate) fn classify(url: &str, resource: ResourceClass) -> RequestKind {
     }
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// The part of Chromium's resource type the policy cares about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResourceClass {

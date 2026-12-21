@@ -46,9 +46,19 @@
 //! (which reuses it). It closes with `CloseDevTools`, with its parent, and whenever the
 //! parent's controller epoch ends (takeover, detach, disconnect).
 //!
-//! Each page also holds per-document secrets: the blob a controller hands a document and the
-//! tokens minted for its document-start script templates. They are keyed by `(PageId,
-//! DocumentId)`, never logged, and wiped when the next document commits.
+//! Each page also holds per-document secrets: the blob a controller hands a document (at most
+//! [`MAX_DOCUMENT_BLOB_BYTES`], in memory only) and the tokens minted for its document-start
+//! script templates. They are keyed by `(PageId, DocumentId)`, never logged, never in a snapshot,
+//! and wiped when the next document commits. A controller that attaches gets the committed
+//! document's blob back in its `Attached`; an observer never does.
+//!
+//! **Network policies** are checked before the engine sees them. A panel policy
+//! ([`NetworkPolicy::Panel`]) is validated and normalized ([`PanelRules`]), needs a persistent
+//! profile, and may share that profile only with pages whose panel policy is the same: a rule or
+//! unrestricted page and a panel page never share one, whichever came first, because a profile's
+//! workers are held to one policy. A page keeps its policy mode for life: `SetPolicy` may replace
+//! a rule policy, but may not add or remove a network policy, switch modes, or change a panel's
+//! origins.
 //!
 //! Document identity is decided **before** a document exists: the registry arms each page's next
 //! main-frame document with its [`DocumentId`] and its token-carrying document-start scripts
@@ -65,15 +75,16 @@
 //! daemon to send; frame ring announcements carry a duplicate of the ring's descriptor.
 
 use crate::backend::{ArmedScript, BackendEvent, PageBackend, PageSpec, Ticket};
+use crate::panel::PanelRules;
 use conn_web::ipc::{FrameRingWriter, MAX_DIMENSION};
 use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
-    ContextMenuEntry, ContextMenuReply, ContextMenuRequest, ControllerEpoch, DialogId, DialogKind,
-    DialogReply, DialogRequest, DocumentCommitted, DocumentId, ExecuteJs, FrameGeometry,
-    FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, InputEnvelope, InputSeq, JsOutcome,
-    LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerMode,
-    PickerReply, PickerRequest, ProfileSelector, RejectReason, RequestId, Role,
-    ScriptTokenTemplate,
+    ContextMenuEntry, ContextMenuReply, ContextMenuRequest, ControllerEpoch, Cursor, DialogId,
+    DialogKind, DialogReply, DialogRequest, DocumentBlob, DocumentCommitted, DocumentId, ExecuteJs,
+    FrameGeometry, FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, InputEnvelope,
+    InputSeq, JsOutcome, LoadingState, MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE, MenuId,
+    NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerMode, PickerReply,
+    PickerRequest, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -187,6 +198,8 @@ struct Page {
     devtools: Option<PageId>,
     /// For a DevTools companion: the page it inspects.
     parent: Option<PageId>,
+    /// The cursor the page last asked for.
+    cursor: Cursor,
 }
 
 impl Page {
@@ -229,6 +242,17 @@ impl Page {
 
     fn controller_conn(&self) -> Option<ConnId> {
         self.controller.as_ref().map(|c| c.conn)
+    }
+
+    /// The committed document's blob, for its controller.
+    fn document_blob(&self) -> Option<DocumentBlob> {
+        self.blob
+            .as_ref()
+            .filter(|(document, _)| Some(*document) == self.document)
+            .map(|(document, blob)| DocumentBlob {
+                document: *document,
+                blob: blob.clone(),
+            })
     }
 
     fn announcement(&self) -> (HostToClient, Option<OwnedFd>) {
@@ -300,6 +324,51 @@ fn valid_profile(profile: &ProfileSelector) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         }
     }
+}
+
+/// Checks `policy` for a page in `profile` and returns it with a panel policy's origins
+/// normalized. A panel policy needs valid origins and a persistent profile.
+fn checked_policy(profile: &ProfileSelector, mut policy: PagePolicy) -> Option<PagePolicy> {
+    if let Some(NetworkPolicy::Panel(panel)) = &policy.network {
+        if !matches!(profile, ProfileSelector::Persistent { .. }) {
+            return None;
+        }
+        let rules = PanelRules::new(panel)?;
+        policy.network = Some(NetworkPolicy::Panel(rules.to_policy()));
+    }
+    Some(policy)
+}
+
+/// Whether a page whose network policy is `current` may take `next` (both checked): rule
+/// policies may be replaced, panel policies only by themselves, and nothing else changes.
+fn policy_transition_allowed(
+    current: Option<&NetworkPolicy>,
+    next: Option<&NetworkPolicy>,
+) -> bool {
+    match (current, next) {
+        (None, None) | (Some(NetworkPolicy::Rules(_)), Some(NetworkPolicy::Rules(_))) => true,
+        (Some(NetworkPolicy::Panel(current)), Some(NetworkPolicy::Panel(next))) => current == next,
+        _ => false,
+    }
+}
+
+/// The panel policy a page's profile is held to, if any (checked, so normalized).
+fn panel_of(policy: &PagePolicy) -> Option<&conn_web_proto::PanelNetworkPolicy> {
+    match &policy.network {
+        Some(NetworkPolicy::Panel(panel)) => Some(panel),
+        _ => None,
+    }
+}
+
+/// The normalized serialized origin of `raw`, for `SetNavigationOrigin`: a tuple origin of a URL
+/// with a host and no userinfo.
+fn navigation_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let origin = url.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
 fn valid_size(width: u32, height: u32, scale_milli: u32) -> bool {
@@ -582,6 +651,7 @@ impl<B: PageBackend> Registry<B> {
             ClientToHost::Navigate { page, .. }
             | ClientToHost::History { page, .. }
             | ClientToHost::SetPolicy { page, .. }
+            | ClientToHost::SetNavigationOrigin { page, .. }
             | ClientToHost::SetDocumentBlob { page, .. }
             | ClientToHost::RegisterScriptTemplate { page, .. }
             | ClientToHost::UnregisterScriptTemplate { page, .. }
@@ -611,15 +681,24 @@ impl<B: PageBackend> Registry<B> {
                 epoch,
                 policy,
             } => {
-                if self.authorized(conn, None, page, epoch).is_some() {
-                    match self.backend.set_policy(page, &policy) {
-                        Ok(()) => {
-                            if let Some(p) = self.pages.get_mut(&page) {
-                                p.policy = policy;
-                            }
+                let Some(p) = self.authorized(conn, None, page, epoch) else {
+                    return;
+                };
+                // Chromium fixes a view's request hooks when it is made: a page keeps its mode.
+                let policy = checked_policy(&p.profile, policy).filter(|policy| {
+                    policy_transition_allowed(p.policy.network.as_ref(), policy.network.as_ref())
+                });
+                let Some(policy) = policy else {
+                    self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
+                    return;
+                };
+                match self.backend.set_policy(page, &policy) {
+                    Ok(()) => {
+                        if let Some(p) = self.pages.get_mut(&page) {
+                            p.policy = policy;
                         }
-                        Err(err) => self.backend_failed(conn, None, page, &err),
                     }
+                    Err(err) => self.backend_failed(conn, None, page, &err),
                 }
             }
             ClientToHost::SetDocumentBlob {
@@ -642,9 +721,10 @@ impl<B: PageBackend> Registry<B> {
                 page,
                 epoch,
                 visible,
+                hidden_mode,
             } => {
                 if self.authorized(conn, None, page, epoch).is_some() {
-                    match self.backend.set_visible(page, visible) {
+                    match self.backend.set_visible(page, visible, hidden_mode) {
                         Ok(()) => {
                             if let Some(p) = self.pages.get_mut(&page) {
                                 p.visible = visible;
@@ -652,6 +732,40 @@ impl<B: PageBackend> Registry<B> {
                         }
                         Err(err) => self.backend_failed(conn, None, page, &err),
                     }
+                }
+            }
+            ClientToHost::SetFrameRate {
+                page,
+                epoch,
+                frames_per_second,
+            } => {
+                if self.authorized(conn, None, page, epoch).is_none() {
+                    return;
+                }
+                if !(1..=MAX_FRAME_RATE).contains(&frames_per_second) {
+                    self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
+                } else if let Err(err) = self.backend.set_frame_rate(page, frames_per_second) {
+                    self.backend_failed(conn, None, page, &err);
+                }
+            }
+            ClientToHost::SetNavigationOrigin {
+                page,
+                epoch,
+                origin,
+            } => {
+                if self.authorized(conn, None, page, epoch).is_none() {
+                    return;
+                }
+                let origin = match origin.as_deref().map(navigation_origin) {
+                    None => None,
+                    Some(Some(origin)) => Some(origin),
+                    Some(None) => {
+                        self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
+                        return;
+                    }
+                };
+                if let Err(err) = self.backend.set_navigation_origin(page, origin.as_deref()) {
+                    self.backend_failed(conn, None, page, &err);
                 }
             }
             ClientToHost::DialogReply(reply) => self.dialog_reply(conn, reply),
@@ -726,11 +840,16 @@ impl<B: PageBackend> Registry<B> {
         policy: PagePolicy,
         (width, height, scale_milli): (u32, u32, u32),
     ) {
-        if self.shutting_down || !valid_profile(&profile) || !valid_size(width, height, scale_milli)
-        {
+        let policy = checked_policy(&profile, policy);
+        let Some(policy) = policy.filter(|policy| {
+            !self.shutting_down
+                && valid_profile(&profile)
+                && valid_size(width, height, scale_milli)
+                && self.profile_admits(&profile, policy)
+        }) else {
             self.reject(conn, Some(request), None, RejectReason::InvalidArgument);
             return;
-        }
+        };
         let id = PageId(self.next_page);
         let ring = match FrameRingWriter::create(width, height, 1) {
             Ok(ring) => ring,
@@ -785,6 +904,7 @@ impl<B: PageBackend> Registry<B> {
             armed: None,
             devtools: None,
             parent: None,
+            cursor: Cursor::Default,
         };
         let snapshot = page.snapshot();
         self.pages.insert(id, page);
@@ -796,9 +916,36 @@ impl<B: PageBackend> Registry<B> {
                 role: Role::Controller,
                 epoch: Some(ControllerEpoch(1)),
                 snapshot,
+                document_blob: None,
             },
         );
         self.announce_ring_to(id, &[conn]);
+        self.send_cursor(id, conn);
+    }
+
+    /// Whether a new page with `policy` (checked) may live in `profile`. A persistent profile's
+    /// workers are held to one policy, so a panel page shares its profile only with pages of the
+    /// same panel policy, and a page without one never joins a panel's profile. DevTools
+    /// companions hold no policy of their own and are not counted.
+    fn profile_admits(&self, profile: &ProfileSelector, policy: &PagePolicy) -> bool {
+        if !matches!(profile, ProfileSelector::Persistent { .. }) {
+            return true;
+        }
+        let panel = panel_of(policy);
+        self.pages
+            .values()
+            .filter(|p| p.parent.is_none() && &p.profile == profile)
+            .all(|p| {
+                let existing = panel_of(&p.policy);
+                (existing.is_none() && panel.is_none()) || existing == panel
+            })
+    }
+
+    /// Sends `conn` the page's current cursor.
+    fn send_cursor(&mut self, page: PageId, conn: ConnId) {
+        if let Some(cursor) = self.pages.get(&page).map(|p| p.cursor) {
+            self.send(conn, HostToClient::CursorChanged { page, cursor });
+        }
     }
 
     fn attach(&mut self, conn: ConnId, request: RequestId, page: PageId, role: Role) {
@@ -848,6 +995,8 @@ impl<B: PageBackend> Registry<B> {
         };
         p.revision += 1;
         let snapshot = p.snapshot();
+        // Only a controller recovers the document's blob; an observer never sees it.
+        let document_blob = epoch.and_then(|_| p.document_blob());
         let others: Vec<ConnId> = p.attached().filter(|&c| c != conn).collect();
         if let (Some(previous), Some(epoch)) = (previous.as_ref(), epoch)
             && previous.conn != conn
@@ -861,9 +1010,11 @@ impl<B: PageBackend> Registry<B> {
                 role,
                 epoch,
                 snapshot: snapshot.clone(),
+                document_blob,
             },
         );
         self.announce_ring_to(page, &[conn]);
+        self.send_cursor(page, conn);
         for other in others {
             self.send(other, HostToClient::Snapshot(snapshot.clone()));
         }
@@ -1087,6 +1238,11 @@ impl<B: PageBackend> Registry<B> {
         let Some(p) = self.authorized(conn, None, page, epoch) else {
             return;
         };
+        // Bounded, and refused whole: the document keeps its previous blob.
+        if blob.0.len() > MAX_DOCUMENT_BLOB_BYTES {
+            self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
+            return;
+        }
         if p.document != Some(document) || p.origin.as_deref() != Some(expected_origin) {
             self.reject(conn, None, Some(page), RejectReason::DocumentMismatch);
             return;
@@ -1280,6 +1436,7 @@ impl<B: PageBackend> Registry<B> {
             },
         );
         self.announce_ring_to(companion, &[conn]);
+        self.send_cursor(companion, conn);
         if let Some((x, y)) = inspect_at {
             self.backend.inspect(page, x, y);
         }
@@ -1347,6 +1504,7 @@ impl<B: PageBackend> Registry<B> {
                 armed: None,
                 devtools: None,
                 parent: Some(parent),
+                cursor: Cursor::Default,
             },
         );
         if let Some(p) = self.pages.get_mut(&parent) {
@@ -1629,6 +1787,43 @@ impl<B: PageBackend> Registry<B> {
             BackendEvent::NewTabRequested { page, url } => {
                 if let Some(to) = self.pages.get(&page).and_then(Page::controller_conn) {
                     self.send(to, HostToClient::NewTabRequested { page, url });
+                }
+            }
+            BackendEvent::CursorChanged { page, cursor } => {
+                let Some(p) = self.pages.get_mut(&page) else {
+                    return;
+                };
+                if p.cursor == cursor {
+                    return;
+                }
+                p.cursor = cursor;
+                let to: Vec<ConnId> = p.attached().collect();
+                for conn in to {
+                    self.send(conn, HostToClient::CursorChanged { page, cursor });
+                }
+            }
+            BackendEvent::ToolbarResponse(response) => {
+                // Toolbar data describes the app's internals: the controller's alone.
+                if let Some(to) = self
+                    .pages
+                    .get(&response.page)
+                    .and_then(Page::controller_conn)
+                {
+                    self.send(to, HostToClient::ToolbarResponse(response));
+                }
+            }
+            BackendEvent::Load(event) => {
+                let page = match &event {
+                    conn_web_proto::LoadEvent::Start { page, .. }
+                    | conn_web_proto::LoadEvent::End { page, .. }
+                    | conn_web_proto::LoadEvent::Error { page, .. } => *page,
+                };
+                let Some(p) = self.pages.get(&page) else {
+                    return;
+                };
+                let to: Vec<ConnId> = p.attached().collect();
+                for conn in to {
+                    self.send(conn, HostToClient::Load(event.clone()));
                 }
             }
             BackendEvent::Crashed { page } => self.close(page, CloseReason::Crashed),

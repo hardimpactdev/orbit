@@ -479,7 +479,7 @@ fn start_inner(options: StartOptions, pumped: bool) -> Result<(), WebError> {
     unsafe { conn_cef_install_app_hooks() };
 
     let args = Args::new();
-    let mut app = BrowserApp::new(targets.renderer_subprocess.clone());
+    let mut app = BrowserApp::new(targets.renderer_subprocess.clone(), pumped);
     if timed("start: execute_process", || {
         execute_process(
             Some(args.as_main_args()),
@@ -624,7 +624,11 @@ pub extern "C" fn conn_cef_run_message_loop() {
     }
 }
 
-fn browser_switches(command_line: &mut CommandLine) {
+/// The browser process's switches. The persistent CEF host (`host`, the pumped runtime) also
+/// turns off the back/forward cache: each history step must commit a new document, so the host's
+/// document identity, its per-document secrets and its script bindings never come back with a
+/// restored one.
+fn browser_switches(command_line: &mut CommandLine, host: bool) {
     for switch in [
         "use-mock-keychain",
         "disable-background-networking",
@@ -633,11 +637,15 @@ fn browser_switches(command_line: &mut CommandLine) {
     ] {
         command_line.append_switch(Some(&CefString::from(switch)));
     }
+    if host {
+        command_line.append_switch(Some(&CefString::from("disable-back-forward-cache")));
+    }
 }
 
 wrap_app! {
     struct BrowserApp {
         renderer_subprocess: Option<PathBuf>,
+        host: bool,
     }
 
     impl App {
@@ -648,7 +656,7 @@ wrap_app! {
         ) {
             let is_browser = process_type.is_none_or(|t| t.to_string().is_empty());
             if let (true, Some(command_line)) = (is_browser, command_line) {
-                browser_switches(command_line);
+                browser_switches(command_line, self.host);
             }
         }
 

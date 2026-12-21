@@ -27,9 +27,10 @@ mod snapshot;
 pub use codec::{CodecError, MAX_MESSAGE_BYTES, decode, encode};
 pub use control::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuEntry, ContextMenuReply,
-    ContextMenuRequest, DialogKind, DialogReply, DialogRequest, DocumentCommitted, ExecuteJs,
-    FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, JsOutcome, OpaqueBlob, PickerMode,
-    PickerReply, PickerRequest, ProfileSelector, RejectReason, Role,
+    ContextMenuRequest, Cursor, DialogKind, DialogReply, DialogRequest, DocumentBlob,
+    DocumentCommitted, ExecuteJs, FrameRingAnnouncement, HiddenMode, HostToClient,
+    INSPECT_COMMAND_ID, JsOutcome, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, MAX_FRAME_RATE, OpaqueBlob,
+    PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, Role, ToolbarResponse,
 };
 pub use ids::{
     ControllerEpoch, DialogId, DocumentId, InputSeq, MenuId, PageId, PickerId, RequestId,
@@ -37,12 +38,12 @@ pub use ids::{
 pub use input::{InputEnvelope, InputEvent, KeyPhase, Modifiers, MouseButton, PointerPhase};
 pub use policy::{
     ConsoleAction, ConsoleLevel, ConsoleRule, DownloadPolicy, NetworkPolicy, NetworkRule,
-    PagePolicy, PermissionKind, PermissionPolicy, PopupPolicy, RequestKind, ScriptRunAt,
-    ScriptTokenTemplate, ScriptWorld, UserScript, Verdict,
+    PagePolicy, PanelNetworkPolicy, PermissionKind, PermissionPolicy, PopupPolicy, RequestKind,
+    RuleNetworkPolicy, ScriptRunAt, ScriptTokenTemplate, ScriptWorld, UserScript, Verdict,
 };
 pub use preamble::{Hello, Preamble, ShutdownReason, negotiate};
 pub use snapshot::{FrameGeometry, LoadingState, PageSnapshot};
 
 /// Version of the control-message schema. Bump it with every change to a wire type, and update
 /// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
-pub const HOST_PROTOCOL_VERSION: u32 = 3;
+pub const HOST_PROTOCOL_VERSION: u32 = 4;

@@ -998,6 +998,15 @@ impl MacBrowserView {
         self.hidden_mode.get()
     }
 
+    pub(crate) fn windowless_frame_rate(&self) -> i32 {
+        if self.closed.get() {
+            return 0;
+        }
+        self.browser
+            .host()
+            .map_or(0, |host| host.windowless_frame_rate())
+    }
+
     pub(crate) fn is_audio_muted(&self) -> bool {
         !self.closed.get()
             && self

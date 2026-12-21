@@ -26,9 +26,9 @@
 //!   backend never runs Inspect from a menu itself.
 
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, DialogId, DialogKind, DocumentId,
-    InputEvent, JsOutcome, LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PickerId,
-    PickerMode, ProfileSelector, ScriptWorld,
+    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, Cursor, DialogId, DialogKind,
+    DocumentId, HiddenMode, InputEvent, JsOutcome, LoadEvent, LoadingState, MenuId, OpaqueBlob,
+    PageId, PagePolicy, PickerId, PickerMode, ProfileSelector, ScriptWorld, ToolbarResponse,
 };
 use thiserror::Error;
 
@@ -187,6 +187,17 @@ pub enum BackendEvent {
         /// The URL.
         url: String,
     },
+    /// The cursor the page asks for changed. The backend reports changes only.
+    CursorChanged {
+        /// The page.
+        page: PageId,
+        /// The new cursor.
+        cursor: Cursor,
+    },
+    /// A document or fetch/XHR response that may carry Laravel Toolbar data.
+    ToolbarResponse(ToolbarResponse),
+    /// A load milestone (main-frame start and end, any frame's failure).
+    Load(LoadEvent),
     /// The page's renderer died; the registry closes the page.
     Crashed {
         /// The page.
@@ -261,12 +272,39 @@ pub trait PageBackend {
         scale_milli: u32,
     ) -> Result<(), BackendError>;
 
-    /// Shows or hides the page.
+    /// Sets what hiding does to the page, then shows or hides it, so a page that is already hidden
+    /// switches mode. A page shown again after hiding with [`HiddenMode::KeepRunning`] paints at
+    /// its own frame rate again.
     ///
     /// # Errors
     ///
     /// The engine's refusal.
-    fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError>;
+    fn set_visible(
+        &mut self,
+        page: PageId,
+        visible: bool,
+        mode: HiddenMode,
+    ) -> Result<(), BackendError>;
+
+    /// Sets the most frames per second the page paints, already checked to be in
+    /// `1..=MAX_FRAME_RATE`.
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal.
+    fn set_frame_rate(&mut self, page: PageId, frames_per_second: u32) -> Result<(), BackendError>;
+
+    /// Holds the main frame's navigations and redirects to `origin` (a normalized serialized
+    /// origin), or lifts the hold.
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal.
+    fn set_navigation_origin(
+        &mut self,
+        page: PageId,
+        origin: Option<&str>,
+    ) -> Result<(), BackendError>;
 
     /// Creates `devtools`, the DevTools companion page of `parent`: an offscreen frontend linked
     /// to `parent` in process, with a frame of `width`×`height` device pixels. Never a native

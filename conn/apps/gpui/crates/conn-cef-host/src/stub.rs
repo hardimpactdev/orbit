@@ -16,6 +16,11 @@
 //!   `Stub.dismissMenu { menu }` dismisses it engine-side, unanswered.
 //! - `Stub.frontendEmulation` records an emulation override set by the page's DevTools
 //!   frontend.
+//! - `Stub.cursor { cursor }` changes the cursor the page asks for (`"pointer"`, `"text"`, …).
+//! - `Stub.toolbar { document, method, url, full, summary }` reports a toolbar response.
+//! - `Stub.loadError { url, code, text, main_frame }` reports a failed load.
+//!
+//! Every navigation reports its main-frame load start and end (status 200).
 //!
 //! A DevTools companion ([`PageBackend::open_devtools`]) is a stub page on the frontend URL that
 //! remembers its parent; `Stub.state` of the parent lists every point inspected (`inspected`).
@@ -25,9 +30,9 @@
 
 use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, DialogId, DialogKind, DocumentId,
-    INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadingState, MenuId, OpaqueBlob, PageId,
-    PagePolicy, PickerId, PickerMode, ScriptWorld,
+    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, Cursor, DialogId, DialogKind,
+    DocumentId, HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadEvent, LoadingState,
+    MenuId, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode, ScriptWorld, ToolbarResponse,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +55,11 @@ struct StubPage {
     scripts: Vec<(DocumentId, String)>,
     inputs: u64,
     visible: bool,
+    hidden_mode: HiddenMode,
+    frame_rate: u32,
+    navigation_origin: Option<String>,
+    /// The page's network policy, as the registry handed it over.
+    network: Option<conn_web_proto::NetworkPolicy>,
     size: (u32, u32, u32),
     answered_dialogs: Vec<(u64, bool)>,
     answered_pickers: Vec<(u64, usize)>,
@@ -146,6 +156,10 @@ impl StubBackend {
         };
         let url = p.history.get(p.index).cloned().unwrap_or_default();
         let origin = origin_of(&url);
+        self.events.push(BackendEvent::Load(LoadEvent::Start {
+            page,
+            url: url.clone(),
+        }));
         let armed = p.armed.take();
         let document = armed.as_ref().map(|(document, _)| *document);
         p.scripts.clear();
@@ -166,8 +180,20 @@ impl StubBackend {
             can_go_forward: p.index + 1 < p.history.len(),
             url: url.clone(),
         });
-        self.events
-            .push(BackendEvent::TitleChanged { page, title: url });
+        self.events.push(BackendEvent::TitleChanged {
+            page,
+            title: url.clone(),
+        });
+        self.events.push(BackendEvent::Load(LoadEvent::End {
+            page,
+            url,
+            status: 200,
+        }));
+    }
+
+    /// Queues `event` as if the page did it.
+    pub fn emit(&mut self, event: BackendEvent) {
+        self.events.push(event);
     }
 
     /// Every dialog and picker answer so far, in order.
@@ -269,6 +295,13 @@ impl StubBackend {
             })).collect::<Vec<_>>(),
             "inputs": p.inputs,
             "visible": p.visible,
+            "hidden_mode": match p.hidden_mode {
+                HiddenMode::Suspend => "suspend",
+                HiddenMode::KeepRunning => "keep_running",
+            },
+            "frame_rate": p.frame_rate,
+            "navigation_origin": p.navigation_origin,
+            "network": serde_json::to_value(&p.network).unwrap_or(Value::Null),
             "size": [p.size.0, p.size.1, p.size.2],
             "answered_dialogs": p.answered_dialogs,
             "answered_pickers": p.answered_pickers,
@@ -367,6 +400,48 @@ impl StubBackend {
                 self.frontend_emulation.insert(page);
                 CdpOutcome::Ok { result: json!({}) }
             }
+            "Stub.cursor" => {
+                let cursor = serde_json::from_value::<Cursor>(
+                    params.get("cursor").cloned().unwrap_or(Value::Null),
+                )
+                .unwrap_or_default();
+                self.events
+                    .push(BackendEvent::CursorChanged { page, cursor });
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.toolbar" => {
+                let header = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
+                self.events
+                    .push(BackendEvent::ToolbarResponse(ToolbarResponse {
+                        page,
+                        document: params
+                            .get("document")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        method: text("method").to_owned(),
+                        url: text("url").to_owned(),
+                        full: header("full"),
+                        summary: header("summary"),
+                    }));
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.loadError" => {
+                self.events.push(BackendEvent::Load(LoadEvent::Error {
+                    page,
+                    url: text("url").to_owned(),
+                    code: params
+                        .get("code")
+                        .and_then(Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok())
+                        .unwrap_or(-2),
+                    text: text("text").to_owned(),
+                    main_frame: params
+                        .get("main_frame")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                }));
+                CdpOutcome::Ok { result: json!({}) }
+            }
             "Stub.crash" => {
                 self.events.push(BackendEvent::Crashed { page });
                 CdpOutcome::Ok { result: json!({}) }
@@ -391,6 +466,8 @@ impl PageBackend for StubBackend {
                 history: vec![spec.url.to_owned()],
                 profile,
                 visible: true,
+                frame_rate: 60,
+                network: spec.policy.network.clone(),
                 size: (spec.width, spec.height, spec.scale_milli),
                 ..StubPage::default()
             },
@@ -428,11 +505,10 @@ impl PageBackend for StubBackend {
         Ok(())
     }
 
-    fn set_policy(&mut self, page: PageId, _policy: &PagePolicy) -> Result<(), BackendError> {
-        self.pages
-            .get(&page)
-            .map(|_| ())
-            .ok_or_else(|| missing(page))
+    fn set_policy(&mut self, page: PageId, policy: &PagePolicy) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.network.clone_from(&policy.network);
+        Ok(())
     }
 
     fn input(&mut self, page: PageId, _event: &InputEvent) -> Result<(), BackendError> {
@@ -453,9 +529,31 @@ impl PageBackend for StubBackend {
         Ok(())
     }
 
-    fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError> {
+    fn set_visible(
+        &mut self,
+        page: PageId,
+        visible: bool,
+        mode: HiddenMode,
+    ) -> Result<(), BackendError> {
         let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.hidden_mode = mode;
         p.visible = visible;
+        Ok(())
+    }
+
+    fn set_frame_rate(&mut self, page: PageId, frames_per_second: u32) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.frame_rate = frames_per_second;
+        Ok(())
+    }
+
+    fn set_navigation_origin(
+        &mut self,
+        page: PageId,
+        origin: Option<&str>,
+    ) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.navigation_origin = origin.map(str::to_owned);
         Ok(())
     }
 
@@ -479,6 +577,7 @@ impl PageBackend for StubBackend {
                 history: vec![conn_web::host_page::DEVTOOLS_FRONTEND_URL.to_owned()],
                 profile,
                 visible: true,
+                frame_rate: 60,
                 size: (width, height, scale_milli),
                 devtools_of: Some(parent),
                 ..StubPage::default()
