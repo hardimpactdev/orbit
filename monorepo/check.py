@@ -458,33 +458,7 @@ def run_program(s: Step, argv: list[str], timings: bool) -> tuple[int, list[dict
                 env["CONN_CHECK_TIMINGS_FILE"] = str(path)
                 rc = subprocess.run(argv, cwd=ROOT / s.cwd, env=env).returncode
                 return rc, conn_timings(path, rc)
-    # TEMPORARY DIAGNOSTIC (task 806): tee each step's output and keep a failing step's in $XDG_RUNTIME_DIR.
-    proc = subprocess.Popen(argv, cwd=ROOT / s.cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    captured = bytearray()
-    for chunk in iter(lambda: proc.stdout.read1(65536), b""):
-        out = getattr(sys.stdout, "buffer", None)
-        if out is None:
-            sys.stdout.write(chunk.decode("utf-8", "replace"))
-            sys.stdout.flush()
-        else:
-            out.write(chunk)
-            out.flush()
-        captured += chunk
-    rc = proc.wait()
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if rc != 0 and runtime:
-        lines = captured.decode("utf-8", "replace").splitlines()
-        marks = [i for i, line in enumerate(lines)
-                 if "FAILED" in line or "panicked at" in line or line.startswith(("error", "failures:"))]
-        keep = sorted({j for i in marks for j in range(max(0, i - 3), min(len(lines), i + 25))})
-        try:
-            with open(Path(runtime) / "orbit-fail.log", "a", encoding="utf-8") as log:
-                log.write(f"=== {s.group} {s.label} rc={rc} at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
-                log.write("--- marked lines\n" + "\n".join(lines[j] for j in keep) + "\n")
-                log.write("--- full output\n" + "\n".join(lines) + "\n")
-        except OSError:
-            pass
-    return rc, []
+    return subprocess.run(argv, cwd=ROOT / s.cwd, env=env).returncode, []
 
 
 def outcome(results: list[dict]) -> int:
