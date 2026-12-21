@@ -733,7 +733,14 @@ impl Push {
 }
 
 /// Automatic pushes are gated by the first acknowledged explicit VPN converge.
+/// Takes `claim_dns` before `claim` (`hub`) so a legacy hub that carries private DNS inside `vpn.converge` never
+/// interleaves between a `cluster_dns_*` write and its publication.
 async fn publish_hub(state: &AppState, push: Push) -> JobResult {
+    let _dns = claim_dns(state).await;
+    publish_hub_under_dns(state, push).await
+}
+
+async fn publish_hub_under_dns(state: &AppState, push: Push) -> JobResult {
     let _claim = claim(state).await;
     publish_claimed(state, push).await
 }
@@ -1103,7 +1110,7 @@ async fn publish_dns_claimed(state: &AppState, push: Push) -> JobResult {
     let hub = store::active_hub().await.map_err(db_err)?;
     if hub.as_deref() == Some(destination.node.as_str()) {
         // The older agent's DNS path: the hub's own converge carries the zone.
-        let mut out = publish_hub(state, Push::Changed).await?;
+        let mut out = publish_hub_under_dns(state, Push::Changed).await?;
         out["via"] = json!(action::VPN_CONVERGE);
         return Ok(out);
     }
@@ -1114,12 +1121,6 @@ async fn publish_dns_claimed(state: &AppState, push: Push) -> JobResult {
             destination.node
         ),
     ))
-}
-
-/// [`publish_dns_claimed`] under the DNS claim.
-async fn publish_dns(state: &AppState, push: Push) -> JobResult {
-    let _claim = claim_dns(state).await;
-    publish_dns_claimed(state, push).await
 }
 
 /// Keep both the node table and the imported peer table unique.
@@ -1276,6 +1277,16 @@ pub async fn sync_cluster_lan_firewall_for(state: &AppState, node: &str) {
 }
 
 async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobResult {
+    converge_peer_inner(state, node, mode)
+        .await
+        .map(|(out, _)| out)
+}
+
+async fn converge_peer_inner(
+    state: &AppState,
+    node: &str,
+    mode: PeerConverge,
+) -> Result<(Value, bool), JobError> {
     let _peer = state
         .locks
         .claim(
@@ -1285,10 +1296,10 @@ async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobR
         .await
         .expect("an untimed peer claim waits until free");
     let Some(hub) = hub().await.map_err(db_err)? else {
-        return Ok(json!({"skipped": "vpn.inactive"}));
+        return Ok((json!({"skipped": "vpn.inactive"}), false));
     };
     let Some(n) = db::get_node(node).await.map_err(db_err)? else {
-        return Ok(json!({"skipped": "node.not_found"}));
+        return Ok((json!({"skipped": "node.not_found"}), false));
     };
     if !n.agent
         || n.platform != "linux"
@@ -1296,10 +1307,10 @@ async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobR
         || node == hub.node.name
         || db::node_removal::claimed(node).await.map_err(db_err)?
     {
-        return Ok(json!({"skipped": "vpn.peer_unmanaged"}));
+        return Ok((json!({"skipped": "vpn.peer_unmanaged"}), false));
     }
     let Some(input) = peer_input(&hub, &n).await? else {
-        return Ok(json!({"skipped": "vpn.peer_address_missing"}));
+        return Ok((json!({"skipped": "vpn.peer_address_missing"}), false));
     };
     let input_digest = wireguard_peer_input_digest(&input).map_err(|_| {
         JobError::coded(
@@ -1317,7 +1328,7 @@ async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobR
                     && n.wireguard_public_key.as_deref() == Some(&applied.public_key)
             })
     {
-        return Ok(json!({"skipped": "vpn.unchanged"}));
+        return Ok((json!({"skipped": "vpn.unchanged"}), false));
     }
     let step = format!(
         "{:x}",
@@ -1337,24 +1348,39 @@ async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobR
             "The Node reply is missing its public key.",
         )
     })?;
-    if n.wireguard_public_key.as_deref() != Some(&reply.public_key) {
+    let key_recorded = n.wireguard_public_key.as_deref() != Some(&reply.public_key);
+    if key_recorded {
         db::transaction(async |_| record_key(node, &reply.public_key).await)
             .await
             .map_err(db_err)?;
     }
-    Ok(out)
+    Ok((out, key_recorded))
 }
 
 async fn publish(state: &AppState, push: Push) -> JobResult {
-    // The hub first: an older hub that is the `dns` holder takes the zone in its own converge. The DNS publisher runs
-    // even when the hub cannot take orders, so a DNS-only change still reaches the `dns` holder.
-    let hub_update = publish_hub(state, push).await;
-    let dns = publish_dns(state, push).await;
+    // Hold the DNS claim across both the hub converge and DNS publish so a legacy hub carrying DNS inside
+    // `vpn.converge` cannot interleave with a `cluster_dns_*` write and publication. The DNS publisher runs even when
+    // the hub cannot take orders, so a DNS-only change still reaches the `dns` holder.
+    let (hub_update, dns) = {
+        let _dns = claim_dns(state).await;
+        let hub_update = publish_hub_under_dns(state, push).await;
+        let dns = publish_dns_claimed(state, push).await;
+        (hub_update, dns)
+    };
     let mut out = hub_update?;
     out["dns_update"] = dns?;
     if out["skipped"] == "vpn.inactive" {
         return Ok(out);
     }
+    publish_peer_policy(state, push, out, true).await
+}
+
+async fn publish_peer_policy(
+    state: &AppState,
+    push: Push,
+    mut out: Value,
+    notify_hub_on_any_converge: bool,
+) -> JobResult {
     // Serialize policy runs separately from hub sends. A peer can record a new key during fan-out.
     let _policy = state
         .locks
@@ -1364,6 +1390,9 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
     let Some(hub) = hub().await.map_err(db_err)? else {
         return Ok(out);
     };
+    if push == Push::Changed && hub.settings.converged_at.is_none() {
+        return Ok(json!({"skipped": "vpn.inactive"}));
+    }
     let desired = desired(&hub.settings, Some(&hub.node.name), None)
         .await
         .map_err(db_err)?;
@@ -1393,11 +1422,13 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
         .map(|n| n.name.as_str())
         .collect();
     let mode = push.peer_mode();
-    let results = join_all(targets.iter().map(|n| converge_peer(state, n, mode))).await;
-    if results
-        .iter()
-        .any(|r| r.as_ref().is_ok_and(|o| o.get("skipped").is_none()))
-    {
+    let results = join_all(targets.iter().map(|n| converge_peer_inner(state, n, mode))).await;
+    let should_notify_hub = results.iter().any(|r| {
+        r.as_ref().is_ok_and(|(o, key_recorded)| {
+            *key_recorded || (notify_hub_on_any_converge && o.get("skipped").is_none())
+        })
+    });
+    if should_notify_hub {
         // Include keys learned by the fan-out, including any saved on an earlier attempt.
         publish_hub(state, Push::Changed).await?;
     }
@@ -1451,7 +1482,9 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
             .map(|(node, result)| {
                 (
                     node.to_owned(),
-                    result.unwrap_or_else(|e| json!({"error": e.message()})),
+                    result
+                        .map(|(o, _)| o)
+                        .unwrap_or_else(|e| json!({"error": e.message()})),
                 )
             })
             .collect(),
@@ -1517,6 +1550,41 @@ pub async fn refresh(state: &AppState) {
     .await;
     if let Err(error) = result {
         tracing::error!(%error, "could not queue VPN convergence");
+    }
+}
+
+/// Queues a peer-policy-only `vpn.converge` operation for Cluster LAN peer and firewall updates, without republishing
+/// the hub or private DNS zone (which Cluster Router refreshes publish separately).
+pub async fn refresh_peers(state: &AppState) {
+    let result = async {
+        if store::settings()
+            .await?
+            .is_none_or(|s| s.converged_at.is_none())
+        {
+            return Ok(());
+        }
+        if let Some(hub) = hub().await? {
+            operations::start(state, &hub.node.name, KIND, json!({}), |s| async move {
+                publish_peer_policy(&s, Push::Changed, json!({}), false).await
+            })
+            .await?;
+        }
+        Ok::<(), laravel::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::error!(%error, "could not queue Cluster LAN peer convergence");
+    }
+}
+
+/// Converges Cluster LAN peers and firewall rules synchronously inside an in-flight Cluster operation so peer and
+/// firewall updates complete before the operation finishes rather than racing subsequent Cluster operations.
+pub async fn sync_cluster_peers_now(state: &AppState) {
+    if let Err(error) = publish_peer_policy(state, Push::Changed, json!({}), false).await {
+        tracing::warn!(
+            error = %error.message(),
+            "could not converge Cluster LAN peers after Cluster change"
+        );
     }
 }
 

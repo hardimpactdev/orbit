@@ -842,13 +842,10 @@ async fn update_node(
     if member_cluster.is_some() && (lan_ip.is_some() || lan_retry) && committed_lan_ip_none {
         crate::vpn::sync_cluster_lan_firewall_for(state, &renamed).await;
     }
-    if key.is_some()
-        || address.is_some()
-        || name.is_some()
-        || dns_lan_changed
-        || cluster_lan_changed
-    {
+    if key.is_some() || address.is_some() || name.is_some() || dns_lan_changed {
         crate::vpn::refresh(state).await;
+    } else if cluster_lan_changed {
+        crate::vpn::refresh_peers(state).await;
     }
     let resolver_converge = match resolver {
         Some((next, proof)) => {

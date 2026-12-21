@@ -856,7 +856,7 @@ async fn finish_cutover(
     };
     record(c, Some(&router.name), Some("active"), None, State::Active).await?;
     end_lan_refreshes(c.id).await?;
-    vpn::refresh(state).await;
+    vpn::sync_cluster_peers_now(state).await;
     Ok(json!({"router": router.name, "dns": dns, "withdrawn": withdrawn}))
 }
 
@@ -964,7 +964,7 @@ async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) 
         c.state
     };
     record(c, remains, remains.map(|_| "active"), None, state_after).await?;
-    vpn::refresh(state).await;
+    vpn::sync_cluster_peers_now(state).await;
     Ok(json!({"router": remains, "withdrawn": withdrawn}))
 }
 
@@ -1104,7 +1104,7 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
             )
             .await?;
         }
-        vpn::refresh(&state).await;
+        vpn::sync_cluster_peers_now(&state).await;
         Ok(json!({"cluster_id": id, "node": member, "router": router}))
     })
     .await
@@ -1183,7 +1183,7 @@ pub async fn node_remove_job(
             vpn::publish_cluster_dns(&state).await?;
         }
         vpn::sync_cluster_lan_firewall_for(&state, &member).await;
-        vpn::refresh(&state).await;
+        vpn::sync_cluster_peers_now(&state).await;
         Ok(json!({"cluster_id": id, "node": member, "router": router}))
     })
     .await
