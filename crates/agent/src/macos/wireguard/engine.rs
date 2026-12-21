@@ -294,9 +294,10 @@ impl Engine {
     async fn rebind_port(&mut self, port: Option<u16>, out: &mut [u8]) -> Result<u16, String> {
         let target_port = port.or(self.config_listen_port);
         let current_port = self.udp.socket.local_addr().ok().map(|a| a.port());
-        if target_port == self.bound_fixed_port
-            && (target_port.is_none() || current_port == target_port)
+        if (target_port == self.bound_fixed_port && target_port.is_none())
+            || (target_port.is_some() && current_port == target_port)
         {
+            self.bound_fixed_port = target_port;
             return Ok(current_port.unwrap_or(0));
         }
         let std_sock = (self.bind_socket)(target_port)?;
@@ -1061,7 +1062,19 @@ mod tests {
         engine
             .inbound(&handshook_resp, handshook_addr, &mut out)
             .await;
-        // Drain the keepalive sent to handshook_udp on handshake completion.
+        assert!(
+            engine
+                .peers
+                .iter()
+                .find(|p| p.public_key == handshook_pub)
+                .unwrap()
+                .tunn
+                .time_since_last_handshake()
+                .is_some(),
+            "dynamic peer must have an established handshake before rebind"
+        );
+        // Drain every packet flushed to handshook_udp on handshake completion (both the
+        // HandshakeResponse keepalive and the queued empty probe packet).
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             handshook_udp.recv_from(&mut recv_buf),
@@ -1069,6 +1082,25 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        while let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_millis(25),
+            handshook_udp.recv_from(&mut recv_buf),
+        )
+        .await
+        {}
+
+        // Rebinding to the port the socket already holds (even when `bound_fixed_port` was `None`)
+        // must skip the bind rather than failing with EADDRINUSE.
+        let already_bound = engine.udp.socket.local_addr().unwrap().port();
+        assert_eq!(
+            engine
+                .rebind_port(Some(already_bound), &mut out)
+                .await
+                .unwrap(),
+            already_bound
+        );
+        assert_eq!(engine.bound_fixed_port, Some(already_bound));
+        engine.bound_fixed_port = None;
 
         // Rebind to a new fixed port.
         let new_port = {

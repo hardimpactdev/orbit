@@ -783,14 +783,6 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
     let lan_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let lan_addr = lan_udp.local_addr().unwrap();
 
-    // Pick a free UDP port for the Mac's fixed `listen_port` on the same stack `bind_udp` uses.
-    let fixed_port = {
-        let probe_sock = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-            .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
-            .unwrap();
-        probe_sock.local_addr().unwrap().port()
-    };
-
     let hub_cfg = format!(
         "[Interface]\nPrivateKey = {KEY_B}\nAddress = 10.44.0.1/32\n\
          [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
@@ -832,6 +824,14 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
     let ping_hub = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"via-hub-initial");
     mac_in.send(ping_hub.clone()).await.unwrap();
     assert_eq!(&next(&mut hub).await[4..], ping_hub.as_slice());
+
+    // Pick a free UDP port right before rebinding so parallel tests cannot claim it first.
+    let fixed_port = {
+        let probe_sock = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+            .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
+            .unwrap();
+        probe_sock.local_addr().unwrap().port()
+    };
 
     // Apply `node.wireguard_lan_peers`: rebinds UDP socket to `fixed_port` and probes `lan_peer_side`.
     let order = WireGuardLanPeers {
