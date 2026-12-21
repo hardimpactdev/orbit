@@ -1,0 +1,76 @@
+sequenceDiagram
+  %% command: node:agent:remove
+  %% kind: node.agent_remove
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=executes tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant N as Serving host<br/>orbit-agent
+  C->>GW: node:agent:remove<br/>DELETE /api/v1/nodes/{node}/agent
+  %%> Request:
+  %%> - `DELETE /api/v1/nodes/{node}/agent` (no body)
+  %%> What it does:
+  %%> - removes Technician (`orbit-agent`) from the serving host while it is reachable and returns its Node record to agentless
+  %%> - keeps the Node record, its WireGuard address and public key, roles, and access grants intact
+  Note over GW: Validate and record Operation<br/>node.agent_remove · status: running
+  %%> Requirements:
+  %%> - requires Gateway authority (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
+  %%> - checks that the node exists (`404 not_found`), is the Gateway's serving host (`409 node.not_serving_host`), currently runs a Linux agent (`409 node.executor_unavailable`), is online (`409 node.unreachable`), and has no running node lifecycle, role, or converge Operation (`409 operation.target_busy`)
+  %%> - returns `500` (`internal`) on a database error
+  %%> Result:
+  %%> - records a `node.agent_remove` Operation (`status: running`) and spawns the background job
+  alt refused
+    %% path: refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
+    %%> Errors:
+    %%> - `403`, `404`, `409` (`node.not_serving_host`, `node.executor_unavailable`, `node.unreachable`, `operation.target_busy`, or `operation.idempotency_conflict`), or `422` (`validation.failed`); no Operation starts
+  else admitted
+    %% path: admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Next:
+    %%> - poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
+    Note over GW: Check node liveness<br/>15 s presence window
+    %%> What it does:
+    %%> - fails with `node.unreachable` when the serving host's agent is no longer online
+    GW->>B: Publish node.remove order<br/>orbit.agent.{node}.orders · remove_firewall: true
+    %%> What it does:
+    %%> - publishes a sealed JetStream `Order` (`node.remove`, params `{"remove_firewall": true}`, 30-second timeout) with order ID `<operation>.node.remove.0`
+    B->>N: Pull node.remove order
+    Note over N: Validate & answer first<br/>keep state intact
+    %%> What it does:
+    %%> - checks preconditions without deleting any agent state (refuses with `node.busy` if an agent update is running under systemd)
+    %%> - journals the result (`unit`, `systemd`, `stopping`, `remove_firewall`), publishes the receipt, acknowledges the order, and flushes NATS before stopping itself
+    N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
+    B-->>GW: Deliver receipt
+    Note over N: Short-lived removal unit<br/>stop · delete orbit_firewall · clean agent files
+    %%> What it does:
+    %%> - under systemd, launches a short-lived unit (`orbit-agent-remove`) outside the agent's cgroup to stop `orbit-agent.service` and verify its state is `inactive` or `failed`
+    %%> - if stopping fails or the unit stays active, removes nothing so `node:agent:remove` can be retried
+    %%> - once stopped: disables and removes `/etc/systemd/system/orbit-agent.service`, reloads systemd, deletes the `inet <prefix>_firewall` nftables table via netlink when present (leaving external firewalls such as `ufw` untouched), removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent` (`seal.key`, `journal/`, firewall state), and removes `/etc/orbit` and `/var/lib/orbit` only if empty
+    %%> Kept on the host:
+    %%> - Gateway files (`/etc/orbit/gateway.env`, `/var/lib/orbit/gateway.db`), `/opt/orbit-agent`, WireGuard configuration, `ufw`, login user, sudoers rule, and SSH config stay
+    alt contact succeeded
+      Note over GW: Return record to agentless<br/>agent: false · clear NATS key & Tools
+      %%> Result:
+      %%> - sets `agent = 0`, clears `nats_key`, `seal_key`, and `version`, deletes the node's Tool rows, and keeps the node's WireGuard address, WireGuard public key, roles, and access grants
+      %%> - forgets in-memory presence and node state and disconnects the node's NATS connections
+      %%> - marks `node.agent_remove` as `succeeded` with `agent` output
+    else agent fails or times out
+      B--xGW: Receipt error or timeout
+      %%> When:
+      %%> - the agent returns an error receipt or does not answer within 30 seconds
+      Note over GW: Keep agent record intact<br/>status: failed
+      %%> Result:
+      %%> - leaves the serving host's record and credentials unchanged so `node:agent:remove` can be retried
+    end
+    loop poll after poll_after_seconds until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: 200 Operation<br/>status + result
+      %%> Returns:
+      %%> - `poll_after_seconds` starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds (capped at `15`), and is `null` once `succeeded` or `failed`
+    end
+  end

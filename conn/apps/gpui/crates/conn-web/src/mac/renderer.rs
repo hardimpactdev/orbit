@@ -5,12 +5,18 @@
 //! handler does nothing for a browser unless that browser was created with the host's
 //! `extra_info` ([`EXTRA_ARM_PATH`]); Commander's in-process views carry none and are untouched.
 //!
+//! It also serves DevTools companions (`crate::host_page::EXTRA_DEVTOOLS_FRONTEND`): in such a
+//! browser's main frame, and only while that frame is the bundled frontend, it installs the
+//! DevTools bridge before the frontend's first script, and hands the frontend what the browser
+//! process sends it (`DevToolsAPI.dispatchMessage`).
+//!
 //! Every callback here runs on the renderer main thread, so the per-browser state lives in a
 //! thread-local.
 
 use crate::host_page::{
-    self, BrowserMessage, DOCUMENT_START_URL, EXECUTE_URL, EXTRA_ARM_PATH, MESSAGE_NAME,
-    RendererMessage, RendererOutcome, SEAL_GLOBAL,
+    self, BrowserMessage, DEVTOOLS_BRIDGE_SOURCE, DEVTOOLS_MESSAGE_NAME, DOCUMENT_START_URL,
+    EXECUTE_URL, EXTRA_ARM_PATH, EXTRA_DEVTOOLS_FRONTEND, MESSAGE_NAME, RendererMessage,
+    RendererOutcome, SEAL_GLOBAL,
 };
 use cef::*;
 use std::cell::RefCell;
@@ -39,8 +45,136 @@ struct HostBrowser {
     objects: usize,
 }
 
+/// A DevTools companion browser in this process.
+struct FrontendBrowser {
+    /// The frontend document's main-world context the bridge was installed in.
+    context: Option<V8Context>,
+    /// Live browser objects with this id in this process.
+    objects: usize,
+}
+
 thread_local! {
     static BROWSERS: RefCell<HashMap<c_int, HostBrowser>> = RefCell::new(HashMap::new());
+    static FRONTENDS: RefCell<HashMap<c_int, FrontendBrowser>> = RefCell::new(HashMap::new());
+}
+
+/// Whether `frame` is a companion's main frame on the bundled frontend.
+fn is_frontend_frame(browser_id: c_int, frame: &Frame) -> bool {
+    frame.is_main() == 1
+        && host_page::is_devtools_frontend_url(&frame_url(frame))
+        && FRONTENDS.with(|f| f.borrow().contains_key(&browser_id))
+}
+
+// The bridge's native `send`: one frontend message to the browser process.
+wrap_v8_handler! {
+    struct FrontendSend;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> c_int {
+            let Some(text) = arguments
+                .and_then(|args| args.first())
+                .and_then(Option::as_ref)
+                .filter(|value| value.is_string() == 1)
+                .map(|value| CefString::from(&value.string_value()).to_string())
+            else {
+                return 1;
+            };
+            let Some(context) = v8_context_get_current_context() else {
+                return 1;
+            };
+            let (Some(browser), Some(frame)) = (context.browser(), context.frame()) else {
+                return 1;
+            };
+            if !is_frontend_frame(browser.identifier(), &frame) {
+                return 1;
+            }
+            let Some(mut message) =
+                process_message_create(Some(&CefString::from(DEVTOOLS_MESSAGE_NAME)))
+            else {
+                return 1;
+            };
+            if let Some(args) = message.argument_list() {
+                args.set_string(0, Some(&CefString::from(text.as_str())));
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+/// Installs the DevTools bridge in a companion's frontend document, before its first script.
+fn install_frontend_bridge(browser_id: c_int, context: &V8Context) {
+    if context.enter() != 1 {
+        return;
+    }
+    let installed = eval(context, DEVTOOLS_BRIDGE_SOURCE, DOCUMENT_START_URL)
+        .ok()
+        .flatten()
+        .filter(|install| install.is_function() == 1)
+        .and_then(|install| {
+            let mut handler = FrontendSend::new();
+            let send =
+                v8_value_create_function(Some(&CefString::from("send")), Some(&mut handler))?;
+            install.execute_function(None, Some(&[Some(send)]))
+        })
+        .is_some_and(|result| result.is_bool() == 1 && result.bool_value() == 1);
+    context.exit();
+    if installed {
+        FRONTENDS.with(|f| {
+            if let Some(frontend) = f.borrow_mut().get_mut(&browser_id) {
+                frontend.context = Some(context.clone());
+            }
+        });
+    }
+}
+
+/// Hands a companion's frontend one CDP envelope from the browser process, only in the document
+/// the bridge was installed in.
+fn dispatch_to_frontend(browser: &Browser, text: &str) {
+    let Some(frame) = browser.main_frame() else {
+        return;
+    };
+    let id = browser.identifier();
+    if !is_frontend_frame(id, &frame) {
+        return;
+    }
+    let live = frame.v8_context();
+    let context = FRONTENDS.with(|f| f.borrow().get(&id).and_then(|b| b.context.clone()));
+    let Some(context) = context.filter(|c| {
+        c.is_valid() == 1
+            && live
+                .clone()
+                .is_some_and(|mut live| c.is_same(Some(&mut live)) == 1)
+    }) else {
+        return;
+    };
+    if context.enter() != 1 {
+        return;
+    }
+    if let Some(global) = context.global() {
+        // The embedder's queueing `DevToolsAPI`, or the frontend's own API when it has none.
+        let target = ["DevToolsAPI", "InspectorFrontendAPI"]
+            .into_iter()
+            .find_map(|name| {
+                let mut api = global
+                    .value_bykey(Some(&CefString::from(name)))
+                    .filter(|api| api.is_object() == 1)?;
+                let dispatch = api
+                    .value_bykey(Some(&CefString::from("dispatchMessage")))
+                    .filter(|f| f.is_function() == 1)?;
+                let argument = v8_value_create_string(Some(&CefString::from(text)));
+                dispatch.execute_function(Some(&mut api), Some(&[argument]))
+            });
+        let _ = target;
+    }
+    context.exit();
 }
 
 fn send(frame: &Frame, message: &RendererMessage) {
@@ -301,6 +435,18 @@ wrap_render_process_handler! {
             let (Some(browser), Some(extra)) = (browser, extra_info) else {
                 return;
             };
+            if extra.has_key(Some(&CefString::from(EXTRA_DEVTOOLS_FRONTEND))) == 1 {
+                FRONTENDS.with(|f| {
+                    f.borrow_mut()
+                        .entry(browser.identifier())
+                        .or_insert(FrontendBrowser {
+                            context: None,
+                            objects: 0,
+                        })
+                        .objects += 1;
+                });
+                return;
+            }
             let key = CefString::from(EXTRA_ARM_PATH);
             if extra.has_key(Some(&key)) != 1 {
                 return;
@@ -325,6 +471,15 @@ wrap_render_process_handler! {
         fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
                 let id = browser.identifier();
+                FRONTENDS.with(|f| {
+                    let mut frontends = f.borrow_mut();
+                    if let Some(frontend) = frontends.get_mut(&id) {
+                        frontend.objects = frontend.objects.saturating_sub(1);
+                        if frontend.objects == 0 {
+                            frontends.remove(&id);
+                        }
+                    }
+                });
                 BROWSERS.with(|b| {
                     let mut browsers = b.borrow_mut();
                     if let Some(host) = browsers.get_mut(&id) {
@@ -351,6 +506,12 @@ wrap_render_process_handler! {
                 return;
             };
             let id = browser.identifier();
+            if is_frontend_frame(id, frame) {
+                if is_main_world(frame, context) {
+                    install_frontend_bridge(id, context);
+                }
+                return;
+            }
             if frame.is_main() != 1 || !BROWSERS.with(|b| b.borrow().contains_key(&id)) {
                 return;
             }
@@ -405,7 +566,19 @@ wrap_render_process_handler! {
             if source_process != ProcessId::BROWSER {
                 return 0;
             }
-            if CefString::from(&message.name()).to_string() != MESSAGE_NAME {
+            let name = CefString::from(&message.name()).to_string();
+            if name == DEVTOOLS_MESSAGE_NAME {
+                if !FRONTENDS.with(|f| f.borrow().contains_key(&browser.identifier())) {
+                    return 0;
+                }
+                let text = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .unwrap_or_default();
+                dispatch_to_frontend(browser, &text);
+                return 1;
+            }
+            if name != MESSAGE_NAME {
                 return 0;
             }
             let id = browser.identifier();

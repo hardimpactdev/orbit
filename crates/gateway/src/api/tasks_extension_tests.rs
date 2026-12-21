@@ -5952,6 +5952,8 @@ mod interactive;
 #[path = "tasks_request_changes_tests.rs"]
 mod tasks_request_changes_tests;
 
+#[path = "tasks_dependencies_tests.rs"]
+mod dependencies;
 #[path = "tasks_model_set_tests.rs"]
 mod model_set;
 #[path = "tasks_merged_tests.rs"]

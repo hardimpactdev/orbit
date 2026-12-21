@@ -2620,6 +2620,11 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             AgentState::Idle,
             "The task Instance was kept for its unsaved work.",
         ),
+        // Flagged by a blocker's end before the task starts, never by an agent's event.
+        AttentionReason::BlockerEnded => (
+            AgentState::Idle,
+            "A task this task waits for ended without completing.",
+        ),
     };
     flag_agent(task, agent, state, reason, message).await
 }

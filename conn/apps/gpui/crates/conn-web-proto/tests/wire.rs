@@ -1,12 +1,13 @@
 //! Encoding of the frozen preamble and round trips of control messages.
 
 use conn_web_proto::{
-    CdpOutcome, CdpRequest, ClientToHost, CloseReason, CodecError, ControllerEpoch, DocumentId,
-    ExecuteJs, HOST_PROTOCOL_VERSION, Hello, HostToClient, InputEnvelope, InputEvent, InputSeq,
-    JsOutcome, LoadingState, MAX_MESSAGE_BYTES, Modifiers, NetworkPolicy, NetworkRule, OpaqueBlob,
-    PageId, PagePolicy, PageSnapshot, PointerPhase, Preamble, ProfileSelector, RejectReason,
-    RequestId, RequestKind, Role, ScriptTokenTemplate, ScriptWorld, ShutdownReason, Verdict,
-    decode, encode, negotiate,
+    CdpOutcome, CdpRequest, ClientToHost, CloseReason, CodecError, ContextMenuEntry,
+    ContextMenuReply, ContextMenuRequest, ControllerEpoch, DocumentId, ExecuteJs,
+    HOST_PROTOCOL_VERSION, Hello, HostToClient, INSPECT_COMMAND_ID, InputEnvelope, InputEvent,
+    InputSeq, JsOutcome, LoadingState, MAX_MESSAGE_BYTES, MenuId, Modifiers, NetworkPolicy,
+    NetworkRule, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PointerPhase, Preamble,
+    ProfileSelector, RejectReason, RequestId, RequestKind, Role, ScriptTokenTemplate, ScriptWorld,
+    ShutdownReason, Verdict, decode, encode, negotiate,
 };
 
 #[test]
@@ -199,9 +200,55 @@ fn control_messages_round_trip() {
         controller_epoch: Some(ControllerEpoch(4)),
         frame: None,
         devtools_open: false,
+        devtools: None,
+        devtools_parent: None,
+    };
+    let companion = PageSnapshot {
+        page: PageId(4),
+        url: "devtools://devtools/bundled/devtools_app.html".into(),
+        devtools_parent: Some(PageId(3)),
+        ..snapshot.clone()
     };
     let replies = vec![
         HostToClient::Snapshot(snapshot),
+        HostToClient::DevToolsAttached {
+            parent: PageId(3),
+            epoch: ControllerEpoch(4),
+            snapshot: companion,
+        },
+        HostToClient::ContextMenu(ContextMenuRequest {
+            id: MenuId(9),
+            page: PageId(3),
+            document: DocumentId(5),
+            epoch: ControllerEpoch(4),
+            x: 12.5,
+            y: 300.0,
+            entries: vec![
+                ContextMenuEntry::Item {
+                    command_id: 100,
+                    label: "Back".into(),
+                    enabled: false,
+                    checked: None,
+                    depth: 0,
+                },
+                ContextMenuEntry::Heading {
+                    label: "Spelling".into(),
+                    depth: 0,
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Item {
+                    command_id: INSPECT_COMMAND_ID,
+                    label: "Inspect".into(),
+                    enabled: true,
+                    checked: Some(false),
+                    depth: 1,
+                },
+            ],
+        }),
+        HostToClient::ContextMenuClosed {
+            page: PageId(3),
+            id: MenuId(9),
+        },
         HostToClient::JsResult {
             request: RequestId(2),
             outcome: JsOutcome::OriginMismatch {
@@ -258,6 +305,47 @@ fn v2_encodings_are_stable() {
         String::from_utf8_lossy(&encode(&profile).expect("codec")),
         r#"{"kind":"shared"}"#,
         "shared profile encoding"
+    );
+}
+
+#[test]
+fn v3_menu_and_devtools_messages_round_trip_and_encode_stably() {
+    let replies = [
+        ClientToHost::ContextMenuReply(ContextMenuReply {
+            id: MenuId(9),
+            epoch: ControllerEpoch(4),
+            command: Some(INSPECT_COMMAND_ID),
+        }),
+        ClientToHost::ContextMenuReply(ContextMenuReply {
+            id: MenuId(9),
+            epoch: ControllerEpoch(4),
+            command: None,
+        }),
+    ];
+    for message in replies {
+        let decoded: ClientToHost = decode(&encode(&message).expect("codec")).expect("codec");
+        assert_eq!(decoded, message, "menu reply round trip");
+    }
+    assert_eq!(
+        String::from_utf8_lossy(
+            &encode(&ClientToHost::ContextMenuReply(ContextMenuReply {
+                id: MenuId(9),
+                epoch: ControllerEpoch(4),
+                command: None,
+            }))
+            .expect("codec")
+        ),
+        r#"{"type":"context_menu_reply","id":9,"epoch":4,"command":null}"#,
+        "a cancelled menu reply"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&encode(&ContextMenuEntry::Separator).expect("codec")),
+        r#"{"kind":"separator"}"#,
+        "separator encoding"
+    );
+    assert_eq!(
+        INSPECT_COMMAND_ID, 26_500,
+        "Inspect keeps Conn's first command id"
     );
 }
 

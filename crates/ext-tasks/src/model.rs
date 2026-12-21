@@ -113,6 +113,7 @@ words!(pub AttentionReason {
     PullRequestMerged = "pull_request_merged",
     NodeOffline = "node_offline",
     UnsavedWork = "unsaved_work",
+    BlockerEnded = "blocker_ended",
 });
 
 words!(pub AgentScope {
@@ -190,6 +191,9 @@ pub enum AttentionReason {
     /// uncommitted, untracked, unpushed or unknown work, or could not be read. Saving the work and repeating the end, or
     /// repeating it with `force: true`, removes it.
     UnsavedWork,
+    /// A task in `blocked_by` ended `cancelled` or `failed`, or is gone with its Project: the task keeps waiting until
+    /// the blocker is removed from `blocked_by`.
+    BlockerEnded,
 }
 
 /// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.

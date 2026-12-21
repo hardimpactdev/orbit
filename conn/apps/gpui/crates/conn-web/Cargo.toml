@@ -73,6 +73,11 @@ name = "sqlite_across_cef"
 harness = false
 
 # Multi-process proof of the CEF host socket and shared-memory frame ring (macOS only).
+# The native window observer sees a real window (macOS only; AppKit wants the main thread).
+[[test]]
+name = "native_windows"
+harness = false
+
 [[test]]
 name = "ipc_shm"
 # Its own `main` runs the tests one at a time and serves the child processes it spawns.

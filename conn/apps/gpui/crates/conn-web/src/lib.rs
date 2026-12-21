@@ -12,6 +12,7 @@ mod archive;
 mod cdp;
 #[cfg(any(target_os = "macos", test))]
 mod context_menu;
+pub mod devtools;
 mod download;
 mod frame;
 pub mod host_page;
@@ -21,6 +22,7 @@ mod load_error;
 #[cfg(target_os = "macos")]
 mod mac;
 mod menu;
+pub mod native_windows;
 #[cfg(any(target_os = "macos", test))]
 mod official;
 mod popup;
@@ -35,6 +37,7 @@ mod wheel;
 
 pub use cdp::{
     CdpEventListener, CdpHandle, CdpReply, DialogChangeListener, FileChooserInfo, JsDialogInfo,
+    RawCdpEventListener, RawCdpReply,
 };
 pub use frame::{DEFAULT_FRAME_RATE, MAX_FRAME_RATE, frame_rate_for_refresh_interval};
 pub use load_error::{
@@ -962,6 +965,56 @@ impl BrowserView {
         }
     }
 
+    /// A host page's DevTools companion ([`devtools`]): an offscreen view on the bundled DevTools
+    /// frontend, linked to `inspected`'s in-process DevTools session by the returned bridge. It
+    /// never opens a native window or a debugging port. Its dialogs, pickers, menus and console
+    /// reach `signals` like a host page's. Call on the main (CEF UI) thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`], or [`WebError::NotRunning`] when `inspected` is closed.
+    pub fn create_devtools_frontend(
+        bounds: Rect,
+        scale: f32,
+        profile: &BrowserProfile,
+        inspected: &Self,
+        signals: host_page::HostSignalSink,
+    ) -> Result<(Self, devtools::DevToolsBridge), WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            let (inner, bridge) = mac::view::MacBrowserView::create_devtools_frontend(
+                bounds,
+                scale,
+                profile,
+                &inspected.inner,
+                signals,
+            )?;
+            Ok((Self { inner }, bridge))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (bounds, scale, profile, inspected, signals);
+            Err(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))
+        }
+    }
+
+    /// Answers a host page's right-click menu ([`host_page::HostSignal::ContextMenu`]) exactly
+    /// once: `Some(command)` runs it, `None` cancels. Returns `false`, doing nothing, when `id`
+    /// is unknown, already answered, or dismissed by CEF.
+    pub fn answer_host_menu(&self, id: u64, command: Option<i32>) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.answer_host_menu(id, command)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (id, command);
+            false
+        }
+    }
+
     /// Sends a host page's renderer one [`host_page::BrowserMessage`] through the current main
     /// frame. Call on the main (CEF UI) thread. Returns `false` when it could not be sent.
     #[must_use]
@@ -973,6 +1026,37 @@ impl BrowserView {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = message;
+            false
+        }
+    }
+
+    /// Answers a host page's dialog ([`host_page::HostSignal::Dialog`]) exactly once. Returns
+    /// `false`, doing nothing, when `id` is unknown, already answered, or dismissed by CEF
+    /// ([`host_page::HostSignal::DialogsReset`]).
+    pub fn answer_host_dialog(&self, id: u64, accept: bool, text: Option<&str>) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.answer_host_dialog(id, accept, text)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (id, accept, text);
+            false
+        }
+    }
+
+    /// Answers a host page's picker or download ([`host_page::HostSignal::Picker`]) exactly
+    /// once; empty `paths` cancels it. A download continues to `paths[0]` with no Save panel; a
+    /// cancelled one is dropped without writing anything. Returns `false`, doing nothing, when
+    /// `id` is unknown or already answered.
+    pub fn answer_host_picker(&self, id: u64, paths: &[String]) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.answer_host_picker(id, paths)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (id, paths);
             false
         }
     }

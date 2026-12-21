@@ -11,15 +11,21 @@
 //!   buffer the handle reuses, and moves to a new ring when the host announces one (a resize).
 //! - Dropping a [`PageHandle`] sends `Detach` and nothing else. A live page is destroyed only by
 //!   an explicit [`PageHandle::close`] or [`PageHandle::evict`].
+//! - **DevTools.** [`PageHandle::open_devtools`] (or choosing Inspect in a right-click menu,
+//!   [`PageHandle::reply_menu`]) makes the host announce the page's DevTools companion with
+//!   `DevToolsAttached` *before* its frame ring, so the receive thread caches the companion as a
+//!   page this client controls (with the parent's epoch) and keeps its ring.
+//!   [`HostProxy::devtools_handle`] and [`PageHandle::devtools`] then give a usable handle on it.
 
 use crate::ipc::{
     self, Connection, FrameRingReader, IpcError, PeerRequirement, ReadOutcome, RingGeometry,
 };
 use conn_web_proto::{
-    CdpOutcome, CdpRequest, ClientToHost, CloseReason, ControllerEpoch, DialogId, DialogReply,
-    DocumentId, ExecuteJs, FrameRingAnnouncement, Hello, HostToClient, InputEnvelope, InputEvent,
-    InputSeq, JsOutcome, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerReply,
-    Preamble, ProfileSelector, RejectReason, RequestId, Role, ScriptWorld, ShutdownReason,
+    CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuReply, ControllerEpoch, DialogId,
+    DialogReply, DocumentId, ExecuteJs, FrameRingAnnouncement, Hello, HostToClient, InputEnvelope,
+    InputEvent, InputSeq, JsOutcome, MenuId, OpaqueBlob, PageId, PagePolicy, PageSnapshot,
+    PickerId, PickerReply, Preamble, ProfileSelector, RejectReason, RequestId, Role, ScriptWorld,
+    ShutdownReason,
 };
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -86,6 +92,8 @@ struct PageState {
     closed: Option<CloseReason>,
     /// Live [`PageHandle`]s for the page; the last one to drop detaches.
     handles: usize,
+    /// For a DevTools companion: the page it inspects.
+    parent: Option<PageId>,
 }
 
 #[derive(Default)]
@@ -287,6 +295,32 @@ impl HostProxy {
         })
     }
 
+    /// A handle on the DevTools companion `page`, once the host announced it
+    /// (`DevToolsAttached`). It drives the companion with its parent's controller epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Rejected`] (`UnknownPage`) when this client holds no such companion.
+    pub fn devtools_handle(&self, page: PageId) -> Result<PageHandle, ProxyError> {
+        {
+            let mut state = lock(&self.inner.state);
+            let companion = state
+                .pages
+                .get_mut(&page)
+                .filter(|p| p.parent.is_some() && p.closed.is_none())
+                .ok_or(ProxyError::Rejected(RejectReason::UnknownPage))?;
+            companion.handles += 1;
+        }
+        Ok(PageHandle {
+            inner: Arc::clone(&self.inner),
+            page,
+            reader: None,
+            buf: Vec::new(),
+            next_seq: 1,
+            detached: false,
+        })
+    }
+
     /// Asks the host to close every page and exit.
     ///
     /// # Errors
@@ -399,6 +433,25 @@ fn apply(state: &Mutex<State>, message: HostToClient, fd: Option<OwnedFd>) -> Op
                 page.pending_ring = Some((announcement, fd));
             }
             Some(HostToClient::FrameRing(announcement))
+        }
+        // Before its frame ring: the companion is a page this client controls from now on.
+        HostToClient::DevToolsAttached {
+            parent,
+            epoch,
+            snapshot,
+        } => {
+            let page = state.pages.entry(snapshot.page).or_default();
+            page.role = Some(Role::Controller);
+            page.epoch = Some(epoch);
+            page.closed = None;
+            page.parent = Some(parent);
+            page.scale_milli = snapshot.frame.map_or(page.scale_milli, |f| f.scale_milli);
+            page.snapshot = Some(Arc::new(snapshot.clone()));
+            Some(HostToClient::DevToolsAttached {
+                parent,
+                epoch,
+                snapshot,
+            })
         }
         HostToClient::ControlRevoked { page, epoch } => {
             if let Some(state_page) = state.pages.get_mut(&page) {
@@ -725,6 +778,75 @@ impl PageHandle {
         let epoch = self.controller_epoch()?;
         self.inner
             .send(&ClientToHost::PickerReply(PickerReply { id, epoch, paths }))
+    }
+
+    /// Opens (or reuses and refreshes) the page's DevTools companion, inspecting the element at
+    /// `inspect_at` (view coordinates) when given. The host answers with `DevToolsAttached` and
+    /// the companion's frame ring; [`Self::devtools`] then gives a handle on it.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn open_devtools(&self, inspect_at: Option<(f32, f32)>) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::OpenDevTools {
+            page: self.page,
+            epoch,
+            inspect_at,
+        })
+    }
+
+    /// Closes the page's DevTools companion.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn close_devtools(&self) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner.send(&ClientToHost::CloseDevTools {
+            page: self.page,
+            epoch,
+        })
+    }
+
+    /// A handle on this page's DevTools companion, once the host announced it.
+    #[must_use]
+    pub fn devtools(&self) -> Option<PageHandle> {
+        let companion = {
+            let state = lock(&self.inner.state);
+            state
+                .pages
+                .iter()
+                .find(|(_, p)| p.parent == Some(self.page) && p.closed.is_none())
+                .map(|(id, _)| *id)
+        }?;
+        HostProxy {
+            inner: Arc::clone(&self.inner),
+        }
+        .devtools_handle(companion)
+        .ok()
+    }
+
+    /// For a DevTools companion: the page it inspects.
+    #[must_use]
+    pub fn devtools_parent(&self) -> Option<PageId> {
+        self.with_state(|page| page.and_then(|p| p.parent))
+    }
+
+    /// Answers a right-click menu: `Some(command)` runs that enabled command (Inspect opens
+    /// DevTools on the menu's point), `None` cancels it.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageHandle::navigate`].
+    pub fn reply_menu(&self, id: MenuId, command: Option<i32>) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        self.inner
+            .send(&ClientToHost::ContextMenuReply(ContextMenuReply {
+                id,
+                epoch,
+                command,
+            }))
     }
 
     /// Sends a command built from this client's current controller epoch.

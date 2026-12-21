@@ -22,11 +22,37 @@
 //!   cannot run at document start (CEF exposes no world creation), so it is not injected and
 //!   receives no token.
 //!
+//! - **No native windows.** Every page's JavaScript dialogs (`alert`, `confirm`, `prompt`,
+//!   `beforeunload`), file pickers and downloads are intercepted from the page's creation: they
+//!   become [`BackendEvent::DialogOpened`] and [`BackendEvent::PickerOpened`] (a download is a
+//!   [`conn_web_proto::PickerMode::Save`] picker), and CEF's callback waits in the view until
+//!   [`PageBackend::answer_dialog`] or [`PageBackend::answer_picker`] answers it, once. A download
+//!   continues to the chosen path with no Save panel; a cancelled one is released unexecuted and
+//!   writes nothing. The process watches AppKit for windows from start to exit
+//!   (`conn_web::native_windows`).
+//!
+//! - **DevTools, offscreen.** Pinned CEF refuses `show_dev_tools` for a windowless browser, and
+//!   the host never opens a native window or a debugging port (`remote_debugging_port: None`,
+//!   never `--remote-debugging-port`). A page's DevTools is a companion view on the bundled
+//!   frontend ([`BrowserView::create_devtools_frontend`]) whose protocol traffic a
+//!   [`DevToolsBridge`] multiplexes onto the page's own in-process DevTools session beside
+//!   automation's CDP. Inspect converts the view point to document CSS coordinates
+//!   (`Page.getLayoutMetrics`: scroll, page zoom, pinch), finds the node
+//!   (`DOM.getNodeForLocation`), and once the frontend's DOM and Overlay agents are enabled hands
+//!   it `Overlay.inspectNodeRequested` on the page's root session, which reveals the node in
+//!   Elements. Automation's CDP events skip the frontend's child sessions.
+//! - **Menus.** A right-click menu is held in the view and reported as
+//!   [`BackendEvent::ContextMenuOpened`]; the registry's one answer runs or cancels it. Inspect is
+//!   never run engine-side.
+//!
 //! With test hooks on (`--test-hooks`), a private `ConnHost` CDP domain pauses and resumes
 //! script dispatch after the registry accepted a request, so the live suite can land a
-//! navigation in between, and reports the backend's per-page state.
+//! navigation in between, reports the backend's per-page state, and reports the native windows
+//! the process created or showed (`ConnHost.nativeWindows`), and reports a page's DevTools bridge
+//! and its last Inspect (`ConnHost.devtools`).
 
 use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
+use conn_web::devtools::{self as web_devtools, BridgeOutcome, DevToolsBridge, Teardown};
 use conn_web::host_page::{
     self, ArmedDocument, BrowserMessage, ConsoleSeverity, HostSignal, RendererMessage,
     RendererOutcome,
@@ -36,12 +62,12 @@ use conn_web::{
     RequestPolicy, StartOptions, WebRuntime, WebRuntimeState,
 };
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DocumentId, InputEvent, JsOutcome, KeyPhase,
-    LoadingState, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PickerId, PointerPhase,
-    PopupPolicy, ProfileSelector, ScriptWorld, Verdict,
+    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DocumentId, INSPECT_COMMAND_ID, InputEvent,
+    JsOutcome, KeyPhase, LoadingState, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy,
+    PickerId, PointerPhase, PopupPolicy, ProfileSelector, ScriptWorld, Verdict,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -55,6 +81,10 @@ const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_millis(1500);
 /// The private CDP domain of the test hooks.
 const HOOK_DOMAIN: &str = "ConnHost.";
+/// How long an Inspect waits for the frontend to become ready.
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many of the frontend's requests `ConnHost.devtools` reports.
+const HOOK_RECORDS: usize = 400;
 
 /// How the backend starts.
 #[derive(Clone, Debug)]
@@ -167,12 +197,33 @@ enum Arrival {
     IsolatedRefused(Ticket),
     CdpEvent(PageId, String, Value),
     NewTab(PageId, String),
+    /// `Page.getLayoutMetrics` for the Inspect run `.1` of page `.0`.
+    InspectMetrics(PageId, u64, Result<Value, String>),
+    /// `DOM.getNodeForLocation` for the Inspect run `.1` of page `.0`.
+    InspectNode(PageId, u64, Result<Value, String>),
+}
+
+/// One Inspect of a page, from view point to revealed node.
+struct InspectRun {
+    generation: u64,
+    x: f32,
+    y: f32,
+    deadline: Instant,
+    /// The document point, once the metrics arrived.
+    point: Option<(f64, f64)>,
+    /// `(backendNodeId, frameId)`, once found: waiting for the frontend.
+    node: Option<(i64, String)>,
 }
 
 type Arrivals = Arc<Mutex<Vec<Arrival>>>;
 
 struct CefPage {
     view: BrowserView,
+    profile: BrowserProfile,
+    /// For a DevTools companion: its bridge to the page it inspects.
+    bridge: Option<DevToolsBridge>,
+    /// For a DevTools companion: the page it inspects.
+    devtools_of: Option<PageId>,
     arm: PathBuf,
     network: Option<Arc<HostNetworkPolicy>>,
     popups_to_tabs: Arc<AtomicBool>,
@@ -203,6 +254,19 @@ pub struct CefBackend {
     /// Pages whose script dispatch the test hooks paused.
     paused: std::collections::BTreeSet<PageId>,
     held: Vec<Dispatch>,
+    /// Open companions, by the page they inspect.
+    devtools: BTreeMap<PageId, PageId>,
+    /// Pages whose closed frontend left emulation overrides behind.
+    frontend_emulation: BTreeSet<PageId>,
+    inspects: BTreeMap<PageId, InspectRun>,
+    next_inspect: u64,
+    /// The last Inspect of each page, for the test hooks.
+    last_inspect: BTreeMap<PageId, Value>,
+    /// What the last closed bridge of each page left behind, for the test hooks.
+    retired: BTreeMap<PageId, Value>,
+    /// What automation's own CDP keeps on each page's session, which a closing frontend's
+    /// teardown must leave in place.
+    automation: BTreeMap<PageId, Teardown>,
 }
 
 impl std::fmt::Debug for CefBackend {
@@ -395,6 +459,8 @@ impl CefBackend {
                 "the pinned CEF runtime is not installed".into(),
             ));
         }
+        // Before Chromium starts, and for the life of the process: no AppKit window, ever.
+        conn_web::native_windows::install_observer();
         create_private_dir(&options.profile_dir)?;
         // CEF compares cache paths textually: resolve symlinks such as `/tmp`.
         let profile_dir = std::fs::canonicalize(&options.profile_dir)
@@ -431,6 +497,13 @@ impl CefBackend {
             test_hooks: options.test_hooks,
             paused: std::collections::BTreeSet::new(),
             held: Vec::new(),
+            devtools: BTreeMap::new(),
+            frontend_emulation: BTreeSet::new(),
+            inspects: BTreeMap::new(),
+            next_inspect: 0,
+            last_inspect: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            automation: BTreeMap::new(),
         })
     }
 
@@ -527,6 +600,20 @@ impl CefBackend {
                     result: json!({ "dispatched": count }),
                 }
             }
+            "ConnHost.nativeWindows" => {
+                let seen = conn_web::native_windows::counts();
+                CdpOutcome::Ok {
+                    result: json!({
+                        "created": seen.created,
+                        "ordered": seen.ordered,
+                        "modal": seen.modal,
+                        "sheets": seen.sheets,
+                        "notified": seen.notified,
+                        "total": seen.total(),
+                    }),
+                }
+            }
+            "ConnHost.devtools" => self.devtools_hook(page),
             "ConnHost.state" => match self.pages.get(&page) {
                 Some(p) => CdpOutcome::Ok {
                     result: json!({
@@ -608,6 +695,166 @@ impl CefBackend {
                 self.events
                     .push(BackendEvent::NewTabRequested { page, url });
             }
+            Arrival::InspectMetrics(page, generation, metrics) => {
+                self.inspect_metrics(page, generation, metrics);
+            }
+            Arrival::InspectNode(page, generation, found) => {
+                self.inspect_node(page, generation, found);
+            }
+        }
+    }
+
+    fn bridge_of(&self, parent: PageId) -> Option<&DevToolsBridge> {
+        let companion = self.devtools.get(&parent)?;
+        self.pages.get(companion)?.bridge.as_ref()
+    }
+
+    fn inspect_failed(&mut self, page: PageId, why: &str) {
+        self.inspects.remove(&page);
+        if let Some(last) = self.last_inspect.get_mut(&page) {
+            last["error"] = Value::from(why);
+        }
+        eprintln!("conn-cef-host: inspect page {}: {why}", page.0);
+    }
+
+    fn inspect_metrics(&mut self, page: PageId, generation: u64, metrics: Result<Value, String>) {
+        let Some(run) = self
+            .inspects
+            .get_mut(&page)
+            .filter(|run| run.generation == generation)
+        else {
+            return;
+        };
+        let metrics = match metrics {
+            Ok(metrics) => metrics,
+            Err(why) => return self.inspect_failed(page, &why),
+        };
+        let (x, y) = web_devtools::document_point(&metrics, run.x, run.y);
+        run.point = Some((x, y));
+        if let Some(last) = self.last_inspect.get_mut(&page) {
+            last["document_point"] = json!([x, y]);
+        }
+        let Some(cdp) = self.pages.get(&page).and_then(|p| p.view.cdp()) else {
+            return self.inspect_failed(page, "the page is gone");
+        };
+        let arrivals = Arc::clone(&self.arrivals);
+        cdp.send(
+            "DOM.getNodeForLocation",
+            json!({
+                "x": x.floor(),
+                "y": y.floor(),
+                "includeUserAgentShadowDOM": false,
+                "ignorePointerEventsNone": true,
+            }),
+            Box::new(move |found| {
+                lock(&arrivals).push(Arrival::InspectNode(page, generation, found));
+            }),
+        );
+    }
+
+    fn inspect_node(&mut self, page: PageId, generation: u64, found: Result<Value, String>) {
+        let Some(run) = self
+            .inspects
+            .get_mut(&page)
+            .filter(|run| run.generation == generation)
+        else {
+            return;
+        };
+        let node = found.and_then(|found| {
+            let backend = found
+                .get("backendNodeId")
+                .and_then(Value::as_i64)
+                .ok_or("no backendNodeId")?;
+            let frame = found
+                .get("frameId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Ok((backend, frame))
+        });
+        match node {
+            Ok((backend, frame)) => {
+                if let Some(last) = self.last_inspect.get_mut(&page) {
+                    last["backend_node_id"] = Value::from(backend);
+                    last["frame_id"] = Value::from(frame.clone());
+                }
+                run.node = Some((backend, frame));
+                self.drive_inspects();
+            }
+            Err(why) => self.inspect_failed(page, &why),
+        }
+    }
+
+    /// Hands every found node to its frontend once that frontend is ready, and gives up on
+    /// runs past their deadline.
+    fn drive_inspects(&mut self) {
+        let now = Instant::now();
+        let pages: Vec<PageId> = self.inspects.keys().copied().collect();
+        for page in pages {
+            let Some(run) = self.inspects.get(&page) else {
+                continue;
+            };
+            if run.deadline <= now {
+                self.inspect_failed(page, "the DevTools frontend did not become ready in time");
+                continue;
+            }
+            let Some((backend, _)) = run.node.clone() else {
+                continue;
+            };
+            let Some(bridge) = self.bridge_of(page) else {
+                self.inspect_failed(page, "DevTools closed");
+                continue;
+            };
+            if !bridge.is_ready() {
+                continue;
+            }
+            let delivered = bridge.deliver_event(&web_devtools::inspect_node_event(backend));
+            self.inspects.remove(&page);
+            if let Some(last) = self.last_inspect.get_mut(&page) {
+                last["delivered"] = Value::from(delivered);
+            }
+        }
+    }
+
+    /// `ConnHost.devtools`: the page's DevTools bridge and its last Inspect.
+    fn devtools_hook(&self, page: PageId) -> CdpOutcome {
+        let bridge = self.bridge_of(page).map(|bridge| {
+            let stats = bridge.stats();
+            let records = bridge.records();
+            let skip = records.len().saturating_sub(HOOK_RECORDS);
+            json!({
+                "requests": stats.requests,
+                "replies": stats.replies,
+                "events": stats.events,
+                "delivered": stats.delivered,
+                "undelivered": stats.undelivered,
+                "pending": bridge.pending(),
+                "ready": bridge.is_ready(),
+                "emulation": bridge.emulation_overridden(),
+                "records": records.iter().skip(skip).map(|r| json!({
+                    "method": r.method,
+                    "id": r.frontend_id,
+                    "upstream": r.upstream_id,
+                    "session": r.session,
+                    "outcome": match &r.outcome {
+                        None => Value::Null,
+                        Some(BridgeOutcome::Ok) => json!("ok"),
+                        Some(BridgeOutcome::Error { code, message }) =>
+                            json!({"code": code, "message": message}),
+                    },
+                })).collect::<Vec<_>>(),
+            })
+        });
+        CdpOutcome::Ok {
+            result: json!({
+                "open": self.devtools.contains_key(&page),
+                "companion": self.devtools.get(&page).map(|c| c.0),
+                "bridge": bridge,
+                "inspect": self.last_inspect.get(&page),
+                "inspecting": self.inspects.contains_key(&page),
+                "retired": self.retired.get(&page),
+                "frontend_emulation": self.devtools_emulation(page),
+            }),
         }
     }
 
@@ -685,6 +932,52 @@ impl CefBackend {
                     page,
                     level: console_level(level),
                     message,
+                });
+            }
+            HostSignal::Dialog { id, kind } => {
+                self.events.push(BackendEvent::DialogOpened {
+                    page,
+                    dialog: DialogId(id),
+                    kind,
+                });
+            }
+            HostSignal::DialogsReset { ids } => {
+                for id in ids {
+                    self.events.push(BackendEvent::DialogDismissed {
+                        page,
+                        dialog: DialogId(id),
+                    });
+                }
+            }
+            HostSignal::ContextMenu { id, x, y, entries } => {
+                #[expect(clippy::cast_precision_loss, reason = "view coordinates are small")]
+                let (x, y) = (x as f32, y as f32);
+                self.events.push(BackendEvent::ContextMenuOpened {
+                    page,
+                    menu: MenuId(id),
+                    x,
+                    y,
+                    entries,
+                });
+            }
+            HostSignal::ContextMenuDismissed { id } => {
+                self.events.push(BackendEvent::ContextMenuDismissed {
+                    page,
+                    menu: MenuId(id),
+                });
+            }
+            HostSignal::Picker {
+                id,
+                mode,
+                accept_types,
+                default_name,
+            } => {
+                self.events.push(BackendEvent::PickerOpened {
+                    page,
+                    picker: PickerId(id),
+                    mode,
+                    accept_types,
+                    default_name,
                 });
             }
         }
@@ -805,14 +1098,24 @@ impl PageBackend for CefBackend {
         }
         if let Some(cdp) = view.cdp() {
             let arrivals = Arc::clone(&self.arrivals);
-            let _listener = cdp.add_event_listener(Arc::new(move |method, params| {
-                lock(&arrivals).push(Arrival::CdpEvent(page, method.to_owned(), params.clone()));
+            let _listener = cdp.add_raw_event_listener(Arc::new(move |envelope: &Value| {
+                // Events of the DevTools frontend's child sessions are the frontend's alone.
+                if envelope.get("sessionId").is_some() {
+                    return;
+                }
+                if let Some(method) = envelope.get("method").and_then(Value::as_str) {
+                    let params = envelope.get("params").cloned().unwrap_or(Value::Null);
+                    lock(&arrivals).push(Arrival::CdpEvent(page, method.to_owned(), params));
+                }
             }));
         }
         self.pages.insert(
             page,
             CefPage {
                 view,
+                profile,
+                bridge: None,
+                devtools_of: None,
                 arm,
                 network,
                 popups_to_tabs,
@@ -831,7 +1134,35 @@ impl PageBackend for CefBackend {
     }
 
     fn close_page(&mut self, page: PageId, _reason: CloseReason) {
+        self.inspects.remove(&page);
+        self.automation.remove(&page);
         if let Some(p) = self.pages.remove(&page) {
+            if let (Some(parent), Some(bridge)) = (p.devtools_of, p.bridge.as_ref()) {
+                // Nothing in flight may reach a later companion: end the link first, and undo
+                // the pause, breakpoints, inspect mode and child sessions the frontend left on
+                // the page's session (CloseDevTools, the parent's close, the end of its term).
+                let keep = self.automation.get(&parent).copied().unwrap_or_default();
+                let teardown = bridge.close(keep);
+                if bridge.emulation_overridden() {
+                    self.frontend_emulation.insert(parent);
+                }
+                let stats = bridge.stats();
+                self.retired.insert(
+                    parent,
+                    json!({
+                        "companion": page.0,
+                        "requests": stats.requests,
+                        "replies": stats.replies,
+                        "pending": bridge.pending(),
+                        "open": bridge.is_open(),
+                        "teardown": teardown,
+                    }),
+                );
+                if self.devtools.get(&parent) == Some(&page) {
+                    self.devtools.remove(&parent);
+                }
+                self.inspects.remove(&parent);
+            }
             host_page::disarm(&p.arm);
             p.view.close();
         }
@@ -999,17 +1330,114 @@ impl PageBackend for CefBackend {
         Ok(())
     }
 
-    fn set_devtools(
+    fn open_devtools(
         &mut self,
-        page: PageId,
-        _open: bool,
-        _inspect_at: Option<(f32, f32)>,
+        parent: PageId,
+        devtools: PageId,
+        width: u32,
+        height: u32,
+        scale_milli: u32,
     ) -> Result<(), BackendError> {
-        self.page(page)?;
-        // Offscreen DevTools comes with its own change (#787).
-        Err(BackendError(
-            "DevTools is not available in the host yet".into(),
-        ))
+        if self.devtools.contains_key(&parent) {
+            return Err(BackendError("DevTools is already open".into()));
+        }
+        let inspected = self.page(parent)?;
+        let profile = inspected.profile.clone();
+        let scale = scale_milli as f32 / 1000.0;
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32 / scale,
+            height: height as f32 / scale,
+        };
+        let arrivals = Arc::clone(&self.arrivals);
+        let signals: host_page::HostSignalSink = Arc::new(move |signal| {
+            lock(&arrivals).push(Arrival::Signal(devtools, signal));
+        });
+        let (view, bridge) = BrowserView::create_devtools_frontend(
+            bounds,
+            scale,
+            &profile,
+            &inspected.view,
+            signals,
+        )
+        .map_err(|err| BackendError(format!("create DevTools: {err}")))?;
+        self.devtools.insert(parent, devtools);
+        self.pages.insert(
+            devtools,
+            CefPage {
+                view,
+                profile,
+                bridge: Some(bridge),
+                devtools_of: Some(parent),
+                // Never written: a companion binds no documents.
+                arm: self.arm_dir.join(format!("devtools-{}.arm", devtools.0)),
+                network: None,
+                popups_to_tabs: Arc::new(AtomicBool::new(false)),
+                commits: HashMap::new(),
+                documents: HashMap::new(),
+                latest: None,
+                state_generation: 0,
+                title: String::new(),
+                loading: true,
+                painted: 0,
+                blob_len: None,
+                visible: true,
+            },
+        );
+        Ok(())
+    }
+
+    fn inspect(&mut self, parent: PageId, x: f32, y: f32) {
+        let Some(cdp) = self
+            .devtools
+            .contains_key(&parent)
+            .then(|| self.pages.get(&parent).and_then(|p| p.view.cdp()))
+            .flatten()
+        else {
+            return;
+        };
+        self.next_inspect += 1;
+        let generation = self.next_inspect;
+        // A newer Inspect replaces a pending one.
+        self.inspects.insert(
+            parent,
+            InspectRun {
+                generation,
+                x,
+                y,
+                deadline: Instant::now() + INSPECT_TIMEOUT,
+                point: None,
+                node: None,
+            },
+        );
+        self.last_inspect.insert(
+            parent,
+            json!({ "generation": generation, "view_point": [x, y], "delivered": false }),
+        );
+        let arrivals = Arc::clone(&self.arrivals);
+        cdp.send(
+            "Page.getLayoutMetrics",
+            json!({}),
+            Box::new(move |metrics| {
+                lock(&arrivals).push(Arrival::InspectMetrics(parent, generation, metrics));
+            }),
+        );
+    }
+
+    fn devtools_emulation(&self, page: PageId) -> bool {
+        self.frontend_emulation.contains(&page)
+            || self
+                .bridge_of(page)
+                .is_some_and(DevToolsBridge::emulation_overridden)
+    }
+
+    fn answer_context_menu(&mut self, page: PageId, menu: MenuId, command: Option<i32>) {
+        // Inspect never runs engine-side, whoever asks.
+        let command = command.filter(|&c| c != INSPECT_COMMAND_ID);
+        if let Some(p) = self.pages.get(&page) {
+            p.view.answer_host_menu(menu.0, command);
+        }
     }
 
     fn execute_js(
@@ -1093,11 +1521,27 @@ impl PageBackend for CefBackend {
                 message: "no page".into(),
             });
         };
+        let keep = self.automation.entry(page).or_default();
+        match method {
+            "Debugger.enable" => keep.keep_debugger = true,
+            "Debugger.disable" => keep.keep_debugger = false,
+            "Target.setAutoAttach" => {
+                keep.keep_auto_attach = params
+                    .get("autoAttach")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            _ => {}
+        }
         cdp.send(method, params.clone(), cdp_reply(&self.arrivals, ticket));
         None
     }
 
     fn reset_emulation(&mut self, page: PageId) {
+        self.frontend_emulation.remove(&page);
+        if let Some(bridge) = self.bridge_of(page) {
+            bridge.clear_emulation();
+        }
         let Some(cdp) = self.pages.get(&page).and_then(|p| p.view.cdp()) else {
             return;
         };
@@ -1176,18 +1620,18 @@ impl PageBackend for CefBackend {
         }
     }
 
-    fn answer_dialog(
-        &mut self,
-        _page: PageId,
-        _dialog: DialogId,
-        _accept: bool,
-        _text: Option<&str>,
-    ) {
-        // This backend opens no dialogs yet (#787).
+    fn answer_dialog(&mut self, page: PageId, dialog: DialogId, accept: bool, text: Option<&str>) {
+        // The view answers each held dialog once and ignores one CEF already dismissed.
+        if let Some(p) = self.pages.get(&page) {
+            p.view.answer_host_dialog(dialog.0, accept, text);
+        }
     }
 
-    fn answer_picker(&mut self, _page: PageId, _picker: PickerId, _paths: &[String]) {
-        // This backend opens no pickers yet (#787).
+    fn answer_picker(&mut self, page: PageId, picker: PickerId, paths: &[String]) {
+        // A download continues to `paths[0]` with no Save panel, or is released unexecuted.
+        if let Some(p) = self.pages.get(&page) {
+            p.view.answer_host_picker(picker.0, paths);
+        }
     }
 
     fn has_new_frame(&mut self, page: PageId) -> bool {
@@ -1215,6 +1659,7 @@ impl PageBackend for CefBackend {
         }
         self.page_state();
         self.expire();
+        self.drive_inspects();
         std::mem::take(&mut self.events)
     }
 }

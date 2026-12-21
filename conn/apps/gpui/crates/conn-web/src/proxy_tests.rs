@@ -63,6 +63,8 @@ fn snapshot(revision: u64, title: &str, generation: u64) -> PageSnapshot {
             scale_milli: 2000,
         }),
         devtools_open: false,
+        devtools: None,
+        devtools_parent: None,
     }
 }
 
@@ -350,5 +352,119 @@ fn only_the_last_handle_for_a_page_detaches() {
         recv(&mut fx.host),
         ClientToHost::Detach { page: PAGE },
         "the last handle detaches"
+    );
+}
+
+#[test]
+fn a_devtools_companion_is_attached_before_its_ring_and_driven_with_the_parent_epoch() {
+    const COMPANION: PageId = PageId(8);
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    page.open_devtools(Some((10.0, 20.0))).expect("open");
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::OpenDevTools {
+            page: PAGE,
+            epoch: ControllerEpoch(1),
+            inspect_at: Some((10.0, 20.0)),
+        }
+    );
+    // A ring for a page the client does not know is dropped; the companion's is announced first.
+    let companion = PageSnapshot {
+        page: COMPANION,
+        url: "devtools://devtools/bundled/devtools_app.html".into(),
+        devtools_parent: Some(PAGE),
+        ..snapshot(1, "DevTools", 1)
+    };
+    fx.host
+        .send_message(
+            &HostToClient::DevToolsAttached {
+                parent: PAGE,
+                epoch: ControllerEpoch(1),
+                snapshot: companion,
+            },
+            None,
+        )
+        .expect("attached");
+    let mut writer = FrameRingWriter::create(64, 32, 1).expect("ring");
+    let geometry = writer.geometry();
+    fx.host
+        .send_message(
+            &HostToClient::FrameRing(FrameRingAnnouncement {
+                page: COMPANION,
+                geometry: FrameGeometry {
+                    generation: geometry.generation,
+                    width: geometry.width,
+                    height: geometry.height,
+                    scale_milli: 2000,
+                },
+            }),
+            Some(writer.fd()),
+        )
+        .expect("ring");
+    fill(&mut writer, 0x44);
+    wait_for(
+        &fx.proxy,
+        |e| matches!(e, HostToClient::FrameRing(r) if r.page == COMPANION),
+    );
+
+    let mut devtools = page.devtools().expect("companion handle");
+    assert_eq!(devtools.id(), COMPANION);
+    assert_eq!(devtools.devtools_parent(), Some(PAGE));
+    assert_eq!(
+        devtools.epoch(),
+        Some(ControllerEpoch(1)),
+        "the parent's epoch"
+    );
+    let frame = devtools
+        .read_frame()
+        .expect("the companion's ring was kept");
+    assert!(frame.bgra.iter().all(|&b| b == 0x44));
+    devtools.resize(64, 64, 2000).expect("resize companion");
+    assert!(matches!(
+        recv(&mut fx.host),
+        ClientToHost::Resize {
+            page: COMPANION,
+            epoch: ControllerEpoch(1),
+            ..
+        }
+    ));
+    assert!(
+        fx.proxy.devtools_handle(PAGE).is_err(),
+        "an ordinary page is no companion"
+    );
+
+    page.reply_menu(MenuId(3), Some(conn_web_proto::INSPECT_COMMAND_ID))
+        .expect("menu reply");
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::ContextMenuReply(ContextMenuReply {
+            id: MenuId(3),
+            epoch: ControllerEpoch(1),
+            command: Some(conn_web_proto::INSPECT_COMMAND_ID),
+        })
+    );
+    page.close_devtools().expect("close devtools");
+    assert_eq!(
+        recv(&mut fx.host),
+        ClientToHost::CloseDevTools {
+            page: PAGE,
+            epoch: ControllerEpoch(1),
+        }
+    );
+    fx.host
+        .send_message(
+            &HostToClient::PageClosed {
+                page: COMPANION,
+                reason: CloseReason::Closed,
+            },
+            None,
+        )
+        .expect("closed");
+    wait_for(&fx.proxy, |e| matches!(e, HostToClient::PageClosed { .. }));
+    assert_eq!(devtools.closed(), Some(CloseReason::Closed));
+    assert!(
+        page.devtools().is_none(),
+        "a closed companion has no new handles"
     );
 }

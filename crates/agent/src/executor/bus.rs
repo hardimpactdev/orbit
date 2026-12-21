@@ -520,9 +520,15 @@ impl OrderHandler for LinuxOrderHandler {
         // too (`fresh == false`): if an earlier delivery journaled `node.remove` but failed to store
         // its receipt, the agent stayed running and must stop once the receipt finally lands.
         if should_stop_self(&order.kind, result) {
-            let _ = self.bus.client.flush().await;
+            if acked {
+                // Best-effort flush before stopping; never block forever if the Gateway has
+                // already revoked this node's NATS key and kicked its connection.
+                let _ = tokio::time::timeout(Duration::from_secs(2), self.bus.client.flush()).await;
+            }
             let ctx = Arc::clone(&self.ctx);
-            let _ = tokio::task::spawn_blocking(move || node_remove::stop_self(&ctx)).await;
+            let firewall = node_remove::FirewallCleanup::from_result(result);
+            let _ =
+                tokio::task::spawn_blocking(move || node_remove::stop_self(&ctx, firewall)).await;
         }
     }
 }

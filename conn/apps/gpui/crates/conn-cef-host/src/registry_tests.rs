@@ -1,7 +1,7 @@
 //! The registry's control and security rules, driven in-process with the stub backend.
 
 use super::*;
-use crate::stub::StubBackend;
+use crate::stub::{STUB_BACK_COMMAND, STUB_RELOAD_COMMAND, StubAnswer, StubBackend};
 use conn_web_proto::{ConsoleRule, DialogReply, InputEvent, PickerReply, ScriptWorld};
 use serde_json::json;
 
@@ -490,8 +490,270 @@ fn dialogs_and_pickers_reach_the_controller_and_stale_replies_are_refused() {
     );
     assert_eq!(
         stub_state(&mut r, A, page, 1)["answered_pickers"],
-        json!([]),
-        "never reached the backend"
+        json!([[picker.0, 0]]),
+        "the commit cancelled it once; the late reply never reached the backend"
+    );
+}
+
+/// The answers the backend got for `page`, in order: `(dialog or picker id, accepted or path
+/// count)`, dialogs as `("d", id, accept as 0/1)` and pickers as `("p", id, paths)`.
+fn answers(r: &Registry<StubBackend>, page: PageId) -> Vec<(&'static str, u64, usize)> {
+    r.backend()
+        .answers()
+        .iter()
+        .filter_map(|answer| match answer {
+            crate::stub::StubAnswer::Dialog {
+                page: p,
+                dialog,
+                accept,
+            } if *p == page => Some(("d", dialog.0, usize::from(*accept))),
+            crate::stub::StubAnswer::Picker {
+                page: p,
+                picker,
+                paths,
+            } if *p == page => Some(("p", picker.0, *paths)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Opens a confirm dialog and a save picker (a download) on `page` and returns their ids and the
+/// messages they produced.
+fn open_both(
+    r: &mut Registry<StubBackend>,
+    page: PageId,
+) -> (DialogId, PickerId, Vec<(ConnId, HostToClient)>) {
+    let dialog = r.backend_mut_for_tests().open_dialog(
+        page,
+        DialogKind::Confirm {
+            message: "leave?".into(),
+        },
+    );
+    let picker = r
+        .backend_mut_for_tests()
+        .open_picker(page, PickerMode::Save);
+    (dialog, picker, drain(r))
+}
+
+fn dialog_reply(id: DialogId, epoch: u64) -> ClientToHost {
+    ClientToHost::DialogReply(DialogReply {
+        id,
+        epoch: ControllerEpoch(epoch),
+        accept: true,
+        text: None,
+    })
+}
+
+fn picker_reply(id: PickerId, epoch: u64) -> ClientToHost {
+    ClientToHost::PickerReply(PickerReply {
+        id,
+        epoch: ControllerEpoch(epoch),
+        paths: vec!["/tmp/chosen".into()],
+    })
+}
+
+#[test]
+fn a_takeover_moves_pending_dialogs_and_pickers_to_the_new_controller() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let (dialog, picker, out) = open_both(&mut r, page);
+    let save = out
+        .iter()
+        .find_map(|(c, m)| match m {
+            HostToClient::Picker(p) if *c == A => Some(p.clone()),
+            _ => None,
+        })
+        .expect("save picker routed");
+    assert_eq!(save.mode, PickerMode::Save, "a download is a save picker");
+    assert_eq!(save.default_name.as_deref(), Some("download.bin"));
+
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert!(
+        out.contains(&(B, HostToClient::Picker(save))),
+        "the picker moves to the new controller"
+    );
+    assert!(
+        out.iter()
+            .any(|(c, m)| *c == B && matches!(m, HostToClient::Dialog(d) if d.id == dialog)),
+        "the dialog moves to the new controller"
+    );
+    assert!(
+        answers(&r, page).is_empty(),
+        "nothing cancelled by a takeover"
+    );
+
+    r.handle(A, dialog_reply(dialog, 1));
+    r.handle(B, dialog_reply(dialog, 2));
+    r.handle(B, picker_reply(picker, 2));
+    r.handle(B, picker_reply(picker, 2));
+    let out = drain(&mut r);
+    assert_eq!(rejections(&out, A), vec![RejectReason::NotController]);
+    assert_eq!(rejections(&out, B), vec![RejectReason::StaleReply]);
+    assert_eq!(
+        answers(&r, page),
+        vec![("d", dialog.0, 1), ("p", picker.0, 1)],
+        "each answered exactly once, by the new epoch"
+    );
+}
+
+#[test]
+fn losing_control_without_a_successor_cancels_pending_dialogs_and_pickers() {
+    // Detach, disconnect, and stepping down to observer all leave no one to answer.
+    for how in ["detach", "disconnect", "observe"] {
+        let mut r = registry();
+        let page = create(&mut r, A, "https://a.test/");
+        attach(&mut r, B, page, Role::Observer);
+        let (dialog, picker, _) = open_both(&mut r, page);
+        match how {
+            "detach" => r.handle(A, ClientToHost::Detach { page }),
+            "disconnect" => r.disconnected(A),
+            _ => {
+                attach(&mut r, A, page, Role::Observer);
+            }
+        }
+        drain(&mut r);
+        assert_eq!(
+            answers(&r, page),
+            vec![("d", dialog.0, 0), ("p", picker.0, 0)],
+            "{how}: cancelled exactly once"
+        );
+        // The next controller inherits nothing and cannot answer the cancelled requests.
+        let out = attach(&mut r, B, page, Role::Controller);
+        assert!(
+            !out.iter()
+                .any(|(_, m)| matches!(m, HostToClient::Dialog(_) | HostToClient::Picker(_))),
+            "{how}: nothing re-delivered"
+        );
+        r.handle(B, dialog_reply(dialog, 2));
+        r.handle(B, picker_reply(picker, 2));
+        assert_eq!(
+            rejections(&drain(&mut r), B),
+            vec![RejectReason::StaleReply, RejectReason::StaleReply],
+            "{how}: late replies are stale"
+        );
+        assert_eq!(answers(&r, page).len(), 2, "{how}: never answered twice");
+    }
+}
+
+#[test]
+fn a_document_commit_cancels_its_dialogs_and_pickers() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let (dialog, picker, _) = open_both(&mut r, page);
+    r.handle(A, navigate(page, 1, "https://a.test/next"));
+    drain(&mut r);
+    assert_eq!(
+        answers(&r, page),
+        vec![("d", dialog.0, 0), ("p", picker.0, 0)],
+        "the replaced document's requests are cancelled once"
+    );
+    r.handle(A, dialog_reply(dialog, 1));
+    r.handle(A, picker_reply(picker, 1));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::StaleReply, RejectReason::StaleReply]
+    );
+    assert_eq!(answers(&r, page).len(), 2, "never answered twice");
+}
+
+#[test]
+fn closing_evicting_crashing_or_shutting_down_cancels_dialogs_and_pickers() {
+    for how in ["close", "evict", "crash", "shutdown"] {
+        let mut r = registry();
+        let page = create(&mut r, A, "https://a.test/");
+        let (dialog, picker, _) = open_both(&mut r, page);
+        let epoch = ControllerEpoch(1);
+        match how {
+            "close" => r.handle(A, ClientToHost::ClosePage { page, epoch }),
+            "evict" => r.handle(A, ClientToHost::EvictPage { page, epoch }),
+            "crash" => {
+                r.handle(
+                    A,
+                    ClientToHost::Cdp(CdpRequest {
+                        request: RequestId(9),
+                        page,
+                        epoch,
+                        method: "Stub.crash".into(),
+                        params: json!({}),
+                    }),
+                );
+            }
+            _ => r.handle(
+                A,
+                ClientToHost::ShutdownHost {
+                    request: RequestId(9),
+                },
+            ),
+        }
+        drain(&mut r);
+        assert!(r.page_ids().is_empty(), "{how}: the page is gone");
+        assert_eq!(
+            answers(&r, page),
+            vec![("d", dialog.0, 0), ("p", picker.0, 0)],
+            "{how}: cancelled exactly once before the page went"
+        );
+        r.handle(A, dialog_reply(dialog, 1));
+        assert_eq!(
+            rejections(&drain(&mut r), A),
+            vec![RejectReason::StaleReply],
+            "{how}: a late reply is stale"
+        );
+    }
+}
+
+#[test]
+fn a_request_with_no_controller_is_cancelled_at_once() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    attach(&mut r, B, page, Role::Observer);
+    r.handle(A, ClientToHost::Detach { page });
+    drain(&mut r);
+    let (dialog, picker, out) = open_both(&mut r, page);
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::Dialog(_) | HostToClient::Picker(_))),
+        "no one is told: observers never see dialogs or pickers"
+    );
+    assert_eq!(
+        answers(&r, page),
+        vec![("d", dialog.0, 0), ("p", picker.0, 0)],
+        "cancelled at once, never queued"
+    );
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::Dialog(_) | HostToClient::Picker(_))),
+        "a later controller inherits nothing"
+    );
+    r.handle(B, dialog_reply(dialog, 2));
+    assert_eq!(
+        rejections(&drain(&mut r), B),
+        vec![RejectReason::StaleReply]
+    );
+    assert_eq!(answers(&r, page).len(), 2, "never answered twice");
+}
+
+#[test]
+fn a_dialog_the_engine_dismissed_is_forgotten_unanswered() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let (dialog, picker, _) = open_both(&mut r, page);
+    r.backend_mut_for_tests().dismiss_dialog(page, dialog);
+    drain(&mut r);
+    r.handle(A, dialog_reply(dialog, 1));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::StaleReply],
+        "a late reply to a dismissed dialog is stale"
+    );
+    // Neither a later commit nor a lost controller answers it again.
+    r.handle(A, navigate(page, 1, "https://a.test/next"));
+    r.disconnected(A);
+    drain(&mut r);
+    assert_eq!(
+        answers(&r, page),
+        vec![("p", picker.0, 0)],
+        "the dismissed dialog is never answered; the picker is cancelled once"
     );
 }
 
@@ -723,13 +985,25 @@ impl PageBackend for Deferring {
     ) -> Result<(), crate::backend::BackendError> {
         self.stub.set_visible(page, visible)
     }
-    fn set_devtools(
+    fn open_devtools(
         &mut self,
-        page: PageId,
-        open: bool,
-        at: Option<(f32, f32)>,
+        parent: PageId,
+        devtools: PageId,
+        width: u32,
+        height: u32,
+        scale_milli: u32,
     ) -> Result<(), crate::backend::BackendError> {
-        self.stub.set_devtools(page, open, at)
+        self.stub
+            .open_devtools(parent, devtools, width, height, scale_milli)
+    }
+    fn inspect(&mut self, parent: PageId, x: f32, y: f32) {
+        self.stub.inspect(parent, x, y);
+    }
+    fn devtools_emulation(&self, page: PageId) -> bool {
+        self.stub.devtools_emulation(page)
+    }
+    fn answer_context_menu(&mut self, page: PageId, menu: MenuId, command: Option<i32>) {
+        self.stub.answer_context_menu(page, menu, command);
     }
     fn execute_js(
         &mut self,
@@ -1013,4 +1287,401 @@ fn only_the_commit_that_claimed_the_arm_gets_its_id_and_tokens() {
         );
         assert_eq!(r.token_count(page), 0);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DevTools companions and right-click menus
+// ---------------------------------------------------------------------------------------------
+
+fn open_devtools(page: PageId, epoch: u64, at: Option<(f32, f32)>) -> ClientToHost {
+    ClientToHost::OpenDevTools {
+        page,
+        epoch: ControllerEpoch(epoch),
+        inspect_at: at,
+    }
+}
+
+/// The companion `DevToolsAttached` announced to `to`, and whether its ring followed it.
+fn attached_companion(
+    out: &[(ConnId, HostToClient)],
+    to: ConnId,
+) -> (PageId, ControllerEpoch, bool) {
+    let at = out
+        .iter()
+        .position(|(c, m)| *c == to && matches!(m, HostToClient::DevToolsAttached { .. }))
+        .expect("DevToolsAttached");
+    let HostToClient::DevToolsAttached {
+        snapshot, epoch, ..
+    } = &out[at].1
+    else {
+        unreachable!()
+    };
+    let ring_after = out[at..].iter().any(|(c, m)| {
+        *c == to && matches!(m, HostToClient::FrameRing(r) if r.page == snapshot.page)
+    });
+    let ring_before = out[..at]
+        .iter()
+        .any(|(_, m)| matches!(m, HostToClient::FrameRing(r) if r.page == snapshot.page));
+    (snapshot.page, *epoch, ring_after && !ring_before)
+}
+
+fn menus(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<ContextMenuRequest> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::ContextMenu(menu) => Some(menu.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn closed_menus(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<MenuId> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::ContextMenuClosed { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn menu_answers(r: &Registry<StubBackend>) -> Vec<(MenuId, Option<i32>)> {
+    r.backend()
+        .answers()
+        .iter()
+        .filter_map(|a| match a {
+            StubAnswer::Menu { menu, command, .. } => Some((*menu, *command)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reply_menu(id: MenuId, epoch: u64, command: Option<i32>) -> ClientToHost {
+    ClientToHost::ContextMenuReply(ContextMenuReply {
+        id,
+        epoch: ControllerEpoch(epoch),
+        command,
+    })
+}
+
+#[test]
+fn devtools_is_a_companion_announced_before_its_ring_and_reused() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    drain(&mut r);
+    r.handle(A, open_devtools(page, 1, None));
+    let out = drain(&mut r);
+    let (companion, epoch, ordered) = attached_companion(&out, A);
+    assert!(ordered, "the ring follows the announcement");
+    assert_eq!(epoch, ControllerEpoch(1), "the parent's epoch");
+    let parent = r.snapshot(page).expect("parent");
+    assert!(parent.devtools_open);
+    assert_eq!(parent.devtools, Some(companion));
+    let snapshot = r.snapshot(companion).expect("companion");
+    assert_eq!(snapshot.devtools_parent, Some(page));
+    assert_eq!(snapshot.controller_epoch, Some(ControllerEpoch(1)));
+    assert_eq!(snapshot.url, conn_web::host_page::DEVTOOLS_FRONTEND_URL);
+
+    // The companion takes input and resizes under the parent's epoch.
+    r.handle(
+        A,
+        ClientToHost::Resize {
+            page: companion,
+            epoch: ControllerEpoch(1),
+            width: 40,
+            height: 20,
+            scale_milli: 2000,
+        },
+    );
+    assert!(rejections(&drain(&mut r), A).is_empty());
+    // It cannot be navigated, or given DevTools of its own.
+    r.handle(A, navigate(companion, 1, "https://evil.test/"));
+    r.handle(A, open_devtools(companion, 1, None));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        [RejectReason::InvalidArgument, RejectReason::InvalidArgument]
+    );
+
+    // A repeat open reuses it, announces it again, and inspects.
+    r.handle(A, open_devtools(page, 1, Some((5.0, 6.0))));
+    let out = drain(&mut r);
+    let (again, _, ordered) = attached_companion(&out, A);
+    assert_eq!(again, companion, "the same companion");
+    assert!(ordered);
+    assert_eq!(r.page_ids(), [page, companion], "no second companion");
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["inspected"],
+        json!([[5.0, 6.0]])
+    );
+
+    // Detaching the companion's handle keeps it; CloseDevTools closes it.
+    r.handle(A, ClientToHost::Detach { page: companion });
+    assert!(r.snapshot(companion).is_some());
+    r.handle(
+        A,
+        ClientToHost::CloseDevTools {
+            page,
+            epoch: ControllerEpoch(1),
+        },
+    );
+    let out = drain(&mut r);
+    assert!(out.iter().any(|(c, m)| *c == A
+        && matches!(m, HostToClient::PageClosed { page: p, .. } if *p == companion)));
+    assert!(r.snapshot(companion).is_none());
+    let parent = r.snapshot(page).expect("parent");
+    assert!(!parent.devtools_open);
+    assert_eq!(parent.devtools, None);
+    r.handle(A, open_devtools(page, 1, None));
+    let (reopened, _, _) = attached_companion(&drain(&mut r), A);
+    assert_ne!(reopened, companion, "a reopened companion is a new page");
+}
+
+#[test]
+fn a_companion_has_no_authority_of_its_own() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(A, open_devtools(page, 1, None));
+    let (companion, _, _) = attached_companion(&drain(&mut r), A);
+    // B cannot take the companion's control, and cannot drive it with the parent's epoch.
+    let out = attach(&mut r, B, companion, Role::Controller);
+    assert_eq!(rejections(&out, B), [RejectReason::InvalidArgument]);
+    r.handle(
+        B,
+        ClientToHost::Resize {
+            page: companion,
+            epoch: ControllerEpoch(1),
+            width: 40,
+            height: 20,
+            scale_milli: 2000,
+        },
+    );
+    assert_eq!(
+        rejections(&drain(&mut r), B),
+        [RejectReason::WrongConnection]
+    );
+    // Watching is allowed.
+    let out = attach(&mut r, B, companion, Role::Observer);
+    assert!(rejections(&out, B).is_empty());
+
+    // Taking over the parent closes the companion; its ring is retired.
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert!(out.iter().any(|(c, m)| *c == A
+        && matches!(m, HostToClient::PageClosed { page: p, .. } if *p == companion)));
+    assert!(r.snapshot(companion).is_none());
+    r.handle(
+        A,
+        ClientToHost::Resize {
+            page: companion,
+            epoch: ControllerEpoch(1),
+            width: 40,
+            height: 20,
+            scale_milli: 2000,
+        },
+    );
+    assert_eq!(rejections(&drain(&mut r), A), [RejectReason::UnknownPage]);
+}
+
+#[test]
+fn companions_close_with_their_parent_and_its_controller() {
+    for end in ["close", "detach", "disconnect"] {
+        let mut r = registry();
+        let page = create(&mut r, A, "https://a.test/");
+        r.handle(A, open_devtools(page, 1, None));
+        let (companion, _, _) = attached_companion(&drain(&mut r), A);
+        match end {
+            "close" => r.handle(
+                A,
+                ClientToHost::ClosePage {
+                    page,
+                    epoch: ControllerEpoch(1),
+                },
+            ),
+            "detach" => r.handle(A, ClientToHost::Detach { page }),
+            _ => r.disconnected(A),
+        }
+        drain(&mut r);
+        assert!(
+            r.snapshot(companion).is_none(),
+            "{end} closes the companion"
+        );
+    }
+}
+
+#[test]
+fn frontend_emulation_is_reset_at_takeover() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(A, open_devtools(page, 1, None));
+    drain(&mut r);
+    // The frontend set an override; the registry's own record of the controller's is empty.
+    stub_state(&mut r, A, page, 1);
+    r.handle(
+        A,
+        ClientToHost::Cdp(CdpRequest {
+            request: RequestId(5),
+            page,
+            epoch: ControllerEpoch(1),
+            method: "Stub.frontendEmulation".into(),
+            params: json!({}),
+        }),
+    );
+    drain(&mut r);
+    assert!(r.backend().devtools_emulation(page));
+    attach(&mut r, B, page, Role::Controller);
+    assert!(
+        !r.backend().devtools_emulation(page),
+        "takeover resets the frontend's emulation too"
+    );
+}
+
+#[test]
+fn menus_route_to_the_controller_and_are_answered_exactly_once() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    drain(&mut r);
+    let menu = r.backend_mut_for_tests().open_menu(page, 10.0, 20.0);
+    let out = drain(&mut r);
+    let offered = menus(&out, A);
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].id, menu);
+    assert_eq!(offered[0].epoch, ControllerEpoch(1));
+    assert_eq!((offered[0].x, offered[0].y), (10.0, 20.0));
+    assert_eq!(r.pending_menus(), 1);
+
+    // An observer, a disabled command and an unknown one are refused.
+    attach(&mut r, B, page, Role::Observer);
+    r.handle(B, reply_menu(menu, 1, Some(STUB_RELOAD_COMMAND)));
+    assert_eq!(
+        rejections(&drain(&mut r), B),
+        [RejectReason::WrongConnection]
+    );
+    assert_eq!(r.pending_menus(), 1, "a refused sender consumes nothing");
+    r.handle(A, reply_menu(menu, 1, Some(STUB_RELOAD_COMMAND)));
+    r.handle(A, reply_menu(menu, 1, Some(STUB_RELOAD_COMMAND)));
+    assert_eq!(rejections(&drain(&mut r), A), [RejectReason::StaleReply]);
+    assert_eq!(menu_answers(&r), [(menu, Some(STUB_RELOAD_COMMAND))]);
+
+    let disabled = r.backend_mut_for_tests().open_menu(page, 1.0, 1.0);
+    drain(&mut r);
+    r.handle(A, reply_menu(disabled, 1, Some(STUB_BACK_COMMAND)));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        [RejectReason::InvalidArgument]
+    );
+    assert_eq!(menu_answers(&r)[1], (disabled, None), "cancelled, once");
+
+    let cancelled = r.backend_mut_for_tests().open_menu(page, 1.0, 1.0);
+    drain(&mut r);
+    r.handle(A, reply_menu(cancelled, 1, None));
+    drain(&mut r);
+    assert_eq!(menu_answers(&r)[2], (cancelled, None));
+    assert_eq!(r.pending_menus(), 0);
+}
+
+#[test]
+fn inspect_from_a_menu_opens_devtools_without_running_the_command() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    drain(&mut r);
+    let menu = r.backend_mut_for_tests().open_menu(page, 30.0, 40.0);
+    drain(&mut r);
+    r.handle(A, reply_menu(menu, 1, Some(INSPECT_COMMAND_ID)));
+    let out = drain(&mut r);
+    let (companion, _, ordered) = attached_companion(&out, A);
+    assert!(ordered);
+    assert_eq!(
+        menu_answers(&r),
+        [(menu, None)],
+        "the menu is consumed, never run engine-side"
+    );
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["inspected"],
+        json!([[30.0, 40.0]])
+    );
+    // Again: the same companion, a second inspect.
+    let menu = r.backend_mut_for_tests().open_menu(page, 1.0, 2.0);
+    drain(&mut r);
+    r.handle(A, reply_menu(menu, 1, Some(INSPECT_COMMAND_ID)));
+    let (again, _, _) = attached_companion(&drain(&mut r), A);
+    assert_eq!(again, companion);
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["inspected"],
+        json!([[30.0, 40.0], [1.0, 2.0]])
+    );
+}
+
+#[test]
+fn menus_are_cancelled_when_their_controller_or_document_goes() {
+    // Takeover.
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    drain(&mut r);
+    let menu = r.backend_mut_for_tests().open_menu(page, 1.0, 1.0);
+    drain(&mut r);
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert_eq!(closed_menus(&out, A), [menu], "the old controller is told");
+    assert!(menus(&out, B).is_empty(), "menus are not inherited");
+    assert_eq!(menu_answers(&r), [(menu, None)]);
+    r.handle(B, reply_menu(menu, 2, Some(STUB_RELOAD_COMMAND)));
+    r.handle(A, reply_menu(menu, 1, Some(STUB_RELOAD_COMMAND)));
+    let out = drain(&mut r);
+    assert_eq!(rejections(&out, B), [RejectReason::StaleReply]);
+    assert_eq!(rejections(&out, A), [RejectReason::StaleReply]);
+
+    // Navigation, then close; and a menu with no controller is cancelled at once.
+    let menu = r.backend_mut_for_tests().open_menu(page, 1.0, 1.0);
+    drain(&mut r);
+    r.handle(B, navigate(page, 2, "https://b.test/"));
+    assert_eq!(closed_menus(&drain(&mut r), B), [menu]);
+    let menu = r.backend_mut_for_tests().open_menu(page, 1.0, 1.0);
+    drain(&mut r);
+    r.handle(
+        B,
+        ClientToHost::ClosePage {
+            page,
+            epoch: ControllerEpoch(2),
+        },
+    );
+    assert_eq!(closed_menus(&drain(&mut r), B), [menu]);
+    assert_eq!(r.pending_menus(), 0);
+
+    let page = create(&mut r, A, "https://c.test/");
+    r.handle(A, ClientToHost::Detach { page });
+    drain(&mut r);
+    let orphan = r.backend_mut_for_tests().open_menu(page, 1.0, 1.0);
+    let out = drain(&mut r);
+    assert!(menus(&out, A).is_empty());
+    assert_eq!(menu_answers(&r).last(), Some(&(orphan, None)));
+
+    // Disconnect, and an engine-side dismissal.
+    let page = create(&mut r, A, "https://d.test/");
+    drain(&mut r);
+    let menu = r.backend_mut_for_tests().open_menu(page, 1.0, 1.0);
+    drain(&mut r);
+    r.disconnected(A);
+    drain(&mut r);
+    assert_eq!(menu_answers(&r).last(), Some(&(menu, None)));
+    let page = create(&mut r, B, "https://e.test/");
+    drain(&mut r);
+    let menu = r.backend_mut_for_tests().open_menu(page, 1.0, 1.0);
+    drain(&mut r);
+    r.handle(
+        B,
+        ClientToHost::Cdp(CdpRequest {
+            request: RequestId(9),
+            page,
+            epoch: ControllerEpoch(1),
+            method: "Stub.dismissMenu".into(),
+            params: json!({ "menu": menu.0 }),
+        }),
+    );
+    assert_eq!(closed_menus(&drain(&mut r), B), [menu]);
+    let answered = menu_answers(&r).len();
+    r.handle(B, reply_menu(menu, 1, None));
+    assert_eq!(rejections(&drain(&mut r), B), [RejectReason::StaleReply]);
+    assert_eq!(
+        menu_answers(&r).len(),
+        answered,
+        "a dismissed menu is never answered"
+    );
 }

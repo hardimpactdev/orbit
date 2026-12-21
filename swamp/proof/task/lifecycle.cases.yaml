@@ -278,6 +278,83 @@ cases:
                   - {path: data.hub.instance_id, is_null: true}
                   - {path: data.hub.available_actions, equals: []}
 
+  - id: blocked-by-is-validated-shown-and-replaced
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks and PATCH /api/v1/tasks/{task} take blocked_by, a list of top-level task IDs, and task:show returns each blocker with its status"
+      - "PATCH /api/v1/tasks/{task} refuses blocked_by naming the task itself, an unknown task, an ID twice or a cycle with 422 validation_failed"
+      - "PATCH /api/v1/tasks/{task} blocked_by [] clears the list and records no new brief version"
+    summary: Set, refuse and clear blocked_by on backlog tasks.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-blocked-by}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${proj.id}", title: Proof blocker, brief: The work another task builds on.}
+              save: {data.id: blocker_id}
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${proj.id}", title: Proof dependant, brief: Builds on the blocker., blocked_by: ["${blocker_id}"]}
+              save: {data.id: task_id}
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.blocked_by.0.id, equals: "${blocker_id}"}
+                  - {path: data.blocked_by.0.status, equals: backlog}
+                  - {path: data.brief_review.version, equals: 1}
+        expect: []
+      - act:
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: ["${task_id}"]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: [999999999]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: ["${blocker_id}", "${blocker_id}"]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${blocker_id}"
+              body: {blocked_by: ["${task_id}"]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: []}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.blocked_by, equals: []}
+                  - {path: data.brief_review.version, equals: 1}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task_id}/cancel"
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - api:
+              method: POST
+              path: "tasks/${blocker_id}/cancel"
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+        expect: []
+
   - id: backlog-draft-keeps-provenance-and-answers-retries-once
     batch: enrolled-nodes
     exclusive: true

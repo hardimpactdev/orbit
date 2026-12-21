@@ -4,7 +4,7 @@
 /** The exported document and its sha256, as on disk when this file was written. */
 export const source = {
   "document": "docs/openapi.json",
-  "sha256": "b0c4a6c66226cf23a973e32f43e47d2d23e86a72625c99ae19c5a8e000378b7b",
+  "sha256": "e084f923707b737fee71f955948027acd696f895f71ea79501dce5b6e12dca84",
   "openapi": "3.1.0",
   "version": "0.1.0"
 } as const;
@@ -209,7 +209,7 @@ export const document = {
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.agent_remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
             "description": "Public input parameters for the Operation with internal fields removed and secret patterns in string values redacted to `[REDACTED]`. `operation:show` returns a compact view keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes; `202 Accepted` responses return the full public input. An object for most kinds; a `node.action` may carry any JSON value."

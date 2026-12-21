@@ -12,7 +12,9 @@
 //!
 //! - `/srv/workspace`, writable by the guest account (the template maps `/srv` through `/etc/synthetic.conf`). It may
 //!   be absent or empty; `instance.create` makes it and checks the repository out there.
-//! - Conn Server at [`GUEST_CONN_BINARY`] with its state in [`GUEST_CONN_STATE`], run by the per-user LaunchAgent
+//! - Conn Server, the signed released bundle at `~/`[`GUEST_CONN_USER_BINARY`] (or [`GUEST_CONN_SYSTEM_BINARY`]; a
+//!   template from before the bundle may still carry [`GUEST_CONN_LEGACY_BINARY`]), with its state in
+//!   [`GUEST_CONN_STATE`], run by the per-user LaunchAgent
 //!   [`GUEST_CONN_LAUNCH_AGENT`] on `127.0.0.1:3773`. The agent's job reads `~/.config/orbit/model.env` when it
 //!   starts; `instance.create` writes that file and then restarts the job with `launchctl kickstart -k`. The state
 //!   folder's parent, `/opt/conn-server`, is owned by the guest account: the restart removes and recreates the state
@@ -47,8 +49,16 @@ use super::names::clone_name;
 use super::parse::parse_list;
 use super::ports::Ports;
 
-/// The server the template carries, run as the guest user.
-pub(crate) const GUEST_CONN_BINARY: &str = "/opt/conn-server/current/conn-server";
+/// The server of the signed released bundle in the guest account's own `~/Applications`, relative to its home. The
+/// CLI runs the first of this, [`GUEST_CONN_SYSTEM_BINARY`] and [`GUEST_CONN_LEGACY_BINARY`] that is an executable
+/// file.
+pub(crate) const GUEST_CONN_USER_BINARY: &str =
+    "Applications/Conn Server.app/Contents/MacOS/conn-server";
+/// The server of the signed released bundle installed for every account.
+pub(crate) const GUEST_CONN_SYSTEM_BINARY: &str =
+    "/Applications/Conn Server.app/Contents/MacOS/conn-server";
+/// The server a template from before the released bundle carries.
+pub(crate) const GUEST_CONN_LEGACY_BINARY: &str = "/opt/conn-server/current/conn-server";
 /// The server's state folder in the guest. A clone is one Instance, so it holds one server. `instance.create` empties
 /// it before the server's restart, so the template's state never reaches a clone.
 pub(crate) const GUEST_CONN_STATE: &str = "/opt/conn-server/state";
@@ -157,7 +167,8 @@ fn conn_cli(
     if timeout < Duration::from_secs(1) {
         return Err(format!("{step}: timed out"));
     }
-    let argv = [GUEST_CONN_BINARY]
+    let script = resolver_script(&GUEST_CONN_CANDIDATES);
+    let argv = ["/bin/sh", "-c", script.as_str(), "_"]
         .into_iter()
         .chain(args.iter().copied())
         .chain(["--base-dir", GUEST_CONN_STATE])
@@ -170,6 +181,61 @@ fn conn_cli(
         command: argv,
     };
     session_output(host, &command, step, deadline)
+}
+
+/// Where the guest's server may be, in the order the CLI tries them.
+struct Candidates<'a> {
+    /// Relative to the guest account's home. Skipped when no absolute home resolves.
+    home_relative: &'a str,
+    system: &'a str,
+    legacy: &'a str,
+}
+
+const GUEST_CONN_CANDIDATES: Candidates<'static> = Candidates {
+    home_relative: GUEST_CONN_USER_BINARY,
+    system: GUEST_CONN_SYSTEM_BINARY,
+    legacy: GUEST_CONN_LEGACY_BINARY,
+};
+
+/// A `/bin/sh -c` script, run as `sh -c <script> _ <args>...`, that execs the first candidate that is an executable
+/// regular file with the arguments verbatim, or exits 125 when none is. The arguments are never part of the script
+/// and never reach the shell's parser; only the fixed candidate paths are, single-quoted.
+///
+/// The home is `HOME` when it is absolute, else the account's passwd entry (`dscl` on macOS, `getent` elsewhere);
+/// without an absolute home the home candidate is skipped.
+fn resolver_script(candidates: &Candidates<'_>) -> String {
+    let home_relative = sh_quote(candidates.home_relative);
+    let system = sh_quote(candidates.system);
+    let legacy = sh_quote(candidates.legacy);
+    format!(
+        r#"runnable() {{ [ -f "$1" ] && [ -x "$1" ]; }}
+home=
+case "${{HOME-}}" in
+/*) home=$HOME ;;
+*)
+  user=$(/usr/bin/id -un 2>/dev/null) || user=
+  if [ -n "$user" ]; then
+    if [ -x /usr/bin/dscl ]; then
+      home=$(/usr/bin/dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory: *//p')
+    elif command -v getent >/dev/null 2>&1; then
+      home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6)
+    fi
+  fi
+  case "$home" in /*) ;; *) home= ;; esac
+  ;;
+esac
+if [ -n "$home" ] && runnable "$home"/{home_relative}; then exec "$home"/{home_relative} "$@"; fi
+for cand in {system} {legacy}; do
+  if runnable "$cand"; then exec "$cand" "$@"; fi
+done
+exit 125
+"#
+    )
+}
+
+/// `text` as one single-quoted shell word.
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 // Only fixed labels may enter a receipt. Arguments can include a client label or a session id.
@@ -391,6 +457,9 @@ fn path_text(path: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
     use super::super::lifecycle::fake::{FakeHost, exit_error, ok};
     use super::*;
 
@@ -427,7 +496,10 @@ mod tests {
                 "--timeout",
                 args[3].as_str(),
                 "--",
-                GUEST_CONN_BINARY,
+                "/bin/sh",
+                "-c",
+                resolver_script(&GUEST_CONN_CANDIDATES).as_str(),
+                "_",
                 "auth",
                 "session",
                 "list",
@@ -436,6 +508,193 @@ mod tests {
                 GUEST_CONN_STATE
             ]
         );
+    }
+
+    /// Candidate servers in a temporary folder. The home candidate's relative path is unique, so a home the test does
+    /// not control (the passwd fallback) never holds it, and no candidate names a real install.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        home_relative: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home_relative = format!(
+                "orbit-test-{}/Conn Server.app/Contents/MacOS/conn-server",
+                Uuid::new_v4()
+            );
+            Self { dir, home_relative }
+        }
+
+        fn home(&self) -> PathBuf {
+            self.dir.path().join("home")
+        }
+
+        fn user(&self) -> PathBuf {
+            self.home().join(&self.home_relative)
+        }
+
+        fn system(&self) -> PathBuf {
+            self.dir
+                .path()
+                .join("Applications/Conn Server.app/Contents/MacOS/conn-server")
+        }
+
+        fn legacy(&self) -> PathBuf {
+            self.dir.path().join("opt/conn-server/current/conn-server")
+        }
+
+        /// A server at `path` that prints its name and then each argument on its own line.
+        fn server(&self, path: &Path, name: &str) {
+            self.file(
+                path,
+                &format!("#!/bin/sh\nprintf '%s\\n' {name} \"$@\"\n"),
+                0o755,
+            );
+        }
+
+        fn file(&self, path: &Path, content: &str, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+            std::fs::write(path, content).expect("write");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        }
+
+        /// A searchable directory where a server would be.
+        fn directory(&self, path: &Path) {
+            std::fs::create_dir_all(path).expect("directory");
+        }
+
+        /// Runs the resolver as `vmpal exec` would, with `home` as `HOME` (`None` unsets it).
+        fn run(&self, home: Option<&str>, args: &[&str]) -> std::process::Output {
+            let system = self.system().display().to_string();
+            let legacy = self.legacy().display().to_string();
+            let script = resolver_script(&Candidates {
+                home_relative: &self.home_relative,
+                system: &system,
+                legacy: &legacy,
+            });
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", script.as_str(), "_"])
+                .args(args)
+                .current_dir(self.dir.path())
+                .stdin(Stdio::null());
+            match home {
+                Some(home) => command.env("HOME", home),
+                None => command.env_remove("HOME"),
+            };
+            command.output().expect("sh runs")
+        }
+
+        fn home_text(&self) -> String {
+            self.home().display().to_string()
+        }
+    }
+
+    fn printed(output: &std::process::Output) -> Vec<String> {
+        assert!(
+            output.status.success(),
+            "{output:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout.clone())
+            .expect("utf8")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn the_cli_prefers_the_users_bundle_then_the_system_bundle_then_the_legacy_server() {
+        let fixture = Fixture::new();
+        let home = fixture.home_text();
+        fixture.server(&fixture.legacy(), "legacy");
+        assert_eq!(printed(&fixture.run(Some(&home), &["x"])), ["legacy", "x"]);
+        fixture.server(&fixture.system(), "system");
+        assert_eq!(printed(&fixture.run(Some(&home), &["x"])), ["system", "x"]);
+        fixture.server(&fixture.user(), "user");
+        assert_eq!(printed(&fixture.run(Some(&home), &["x"])), ["user", "x"]);
+    }
+
+    #[test]
+    fn the_cli_gets_its_arguments_verbatim_and_none_reach_the_shell() {
+        let fixture = Fixture::new();
+        let home = fixture.home_text();
+        fixture.server(&fixture.user(), "user");
+        let marker = fixture.dir.path().join("pwned");
+        let touch = format!("$(touch {})", marker.display());
+        let args = [
+            "auth",
+            "two words",
+            touch.as_str(),
+            "`id`",
+            "; touch pwned",
+            "'single' \"double\"",
+            "$HOME",
+            "*",
+            "",
+            "--base-dir",
+            GUEST_CONN_STATE,
+        ];
+        let mut expected = vec!["user"];
+        expected.extend(args);
+        assert_eq!(printed(&fixture.run(Some(&home), &args)), expected);
+        assert!(!marker.exists());
+        assert!(!fixture.dir.path().join("pwned").exists());
+    }
+
+    #[test]
+    fn the_cli_skips_what_cannot_run_and_exits_125_when_nothing_can() {
+        let fixture = Fixture::new();
+        let home = fixture.home_text();
+        fixture.file(&fixture.user(), "#!/bin/sh\necho user\n", 0o644);
+        fixture.directory(&fixture.system());
+        fixture.directory(&fixture.legacy());
+        let output = fixture.run(Some(&home), &["x"]);
+        assert_eq!(output.status.code(), Some(125));
+        assert!(output.stdout.is_empty());
+
+        std::fs::remove_dir(fixture.legacy()).expect("rmdir");
+        fixture.server(&fixture.legacy(), "legacy");
+        assert_eq!(printed(&fixture.run(Some(&home), &["x"])), ["legacy", "x"]);
+    }
+
+    #[test]
+    fn a_relative_or_unset_home_skips_the_home_candidate() {
+        let fixture = Fixture::new();
+        // A relative `HOME` would find this from the working directory; it must not be used.
+        fixture.server(
+            &fixture.dir.path().join("home").join(&fixture.home_relative),
+            "relative",
+        );
+        fixture.server(&fixture.legacy(), "legacy");
+        for home in [Some("home"), Some(""), None] {
+            assert_eq!(
+                printed(&fixture.run(home, &["x"])),
+                ["legacy", "x"],
+                "{home:?}"
+            );
+        }
+        std::fs::remove_file(fixture.legacy()).expect("rm");
+        for home in [Some("home"), None] {
+            assert_eq!(
+                fixture.run(home, &["x"]).status.code(),
+                Some(125),
+                "{home:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_production_candidates_are_quoted_whole() {
+        let script = resolver_script(&GUEST_CONN_CANDIDATES);
+        assert!(script.contains(&format!("\"$home\"/'{GUEST_CONN_USER_BINARY}'")));
+        assert!(script.contains(&format!(
+            "'{GUEST_CONN_SYSTEM_BINARY}' '{GUEST_CONN_LEGACY_BINARY}'"
+        )));
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
     }
 
     #[test]

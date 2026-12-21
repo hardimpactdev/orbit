@@ -15,7 +15,36 @@
 //!
 //! A new controller epoch starts clean: input ordering restarts, CDP subscriptions are dropped,
 //! and the previous epoch's emulation overrides are cleared from the view before the new
-//! controller's first command. Pending dialogs and pickers move to the new controller.
+//! controller's first command.
+//!
+//! Dialogs and pickers (downloads asking where to save included) hold the page's engine until
+//! they are answered, so each one is answered **exactly once**, and never left waiting:
+//!
+//! - A controller that takes over from another inherits them: they are sent again, and only its
+//!   epoch can answer them.
+//! - They are cancelled (`answer_dialog(false)`, `answer_picker([])`) when control ends with no
+//!   successor (the controller detaches, disconnects or becomes an observer), when the page's
+//!   document is replaced, and when the page closes, is evicted or crashes. One that opens while
+//!   the page has no controller is cancelled at once.
+//! - One the engine dismissed itself ([`BackendEvent::DialogDismissed`]) is forgotten unanswered.
+//!
+//! Every reply to a dialog or picker that is no longer pending is refused as `StaleReply`.
+//!
+//! Right-click menus also hold the engine until answered exactly once, but they never outlive
+//! the controller they were offered to: a menu is cancelled (and the controller told,
+//! `ContextMenuClosed`) when control changes hands or ends, when the document changes, and when
+//! the page closes; one that opens with no controller or no document is cancelled at once. A
+//! reply must carry the menu's epoch from its controller and name an enabled command. Choosing
+//! Inspect never reaches the engine as a menu command: the registry consumes the menu
+//! (cancelling it engine-side) and opens or reuses DevTools on the menu's point itself.
+//!
+//! **DevTools** is a companion page ([`PageBackend::open_devtools`]): a page of its own in the
+//! registry, with its own frame ring, input and snapshots, but no authority of its own. Its
+//! controller is always its parent's controller, under the parent's epoch; an `Attach` asking
+//! for its control is refused. The host announces it to that controller with
+//! `DevToolsAttached` *before* its frame ring, on the first open and again on every repeat open
+//! (which reuses it). It closes with `CloseDevTools`, with its parent, and whenever the
+//! parent's controller epoch ends (takeover, detach, disconnect).
 //!
 //! Each page also holds per-document secrets: the blob a controller hands a document and the
 //! tokens minted for its document-start script templates. They are keyed by `(PageId,
@@ -39,10 +68,11 @@ use crate::backend::{ArmedScript, BackendEvent, PageBackend, PageSpec, Ticket};
 use conn_web::ipc::{FrameRingWriter, MAX_DIMENSION};
 use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
-    ControllerEpoch, DialogId, DialogKind, DialogReply, DialogRequest, DocumentCommitted,
-    DocumentId, ExecuteJs, FrameGeometry, FrameRingAnnouncement, HostToClient, InputEnvelope,
-    InputSeq, JsOutcome, LoadingState, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId,
-    PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, RequestId, Role,
+    ContextMenuEntry, ContextMenuReply, ContextMenuRequest, ControllerEpoch, DialogId, DialogKind,
+    DialogReply, DialogRequest, DocumentCommitted, DocumentId, ExecuteJs, FrameGeometry,
+    FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, InputEnvelope, InputSeq, JsOutcome,
+    LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerMode,
+    PickerReply, PickerRequest, ProfileSelector, RejectReason, RequestId, Role,
     ScriptTokenTemplate,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,6 +127,18 @@ struct PendingPicker {
     request: PickerRequest,
 }
 
+/// A right-click menu offered to one controller epoch.
+struct PendingMenu {
+    page: PageId,
+    document: DocumentId,
+    conn: ConnId,
+    epoch: ControllerEpoch,
+    x: f32,
+    y: f32,
+    /// Its enabled commands.
+    enabled: BTreeSet<i32>,
+}
+
 /// A request a backend answers later.
 struct PendingRequest {
     conn: ConnId,
@@ -141,6 +183,10 @@ struct Page {
     templates: BTreeMap<String, ScriptTokenTemplate>,
     /// The next document, armed in the backend.
     armed: Option<Armed>,
+    /// The page's open DevTools companion.
+    devtools: Option<PageId>,
+    /// For a DevTools companion: the page it inspects.
+    parent: Option<PageId>,
 }
 
 impl Page {
@@ -164,6 +210,8 @@ impl Page {
                 scale_milli: self.scale_milli,
             }),
             devtools_open: self.devtools_open,
+            devtools: self.devtools,
+            devtools_parent: self.parent,
         }
     }
 
@@ -204,6 +252,7 @@ pub struct Registry<B> {
     pages: BTreeMap<PageId, Page>,
     dialogs: BTreeMap<DialogId, PendingDialog>,
     pickers: BTreeMap<PickerId, PendingPicker>,
+    menus: BTreeMap<MenuId, PendingMenu>,
     next_page: u64,
     next_document: u64,
     next_ticket: u64,
@@ -220,6 +269,7 @@ impl<B> std::fmt::Debug for Registry<B> {
             .field("pages", &self.pages.keys().collect::<Vec<_>>())
             .field("dialogs", &self.dialogs.len())
             .field("pickers", &self.pickers.len())
+            .field("menus", &self.menus.len())
             .field("pending", &self.pending.len())
             .field("shutting_down", &self.shutting_down)
             .finish_non_exhaustive()
@@ -301,6 +351,7 @@ impl<B: PageBackend> Registry<B> {
             pages: BTreeMap::new(),
             dialogs: BTreeMap::new(),
             pickers: BTreeMap::new(),
+            menus: BTreeMap::new(),
             next_page: 1,
             next_document: 1,
             next_ticket: 1,
@@ -348,6 +399,11 @@ impl<B: PageBackend> Registry<B> {
             .get(&page)
             .and_then(|p| p.blob.as_ref())
             .is_some_and(|(doc, _)| *doc == document)
+    }
+
+    /// How many menus wait for an answer.
+    pub fn pending_menus(&self) -> usize {
+        self.menus.len()
     }
 
     /// How many tokens the registry holds for `page`.
@@ -408,16 +464,50 @@ impl<B: PageBackend> Registry<B> {
         }
     }
 
-    /// Ends the page's current controller epoch, if any: clears its emulation and per-epoch
-    /// state. Returns the controller that held it.
+    /// Ends the page's current controller epoch, if any: closes its DevTools companion, cancels
+    /// its menus, and clears its emulation (the controller's and the DevTools frontend's) and
+    /// per-epoch state. Returns the controller that held it.
     fn end_term(&mut self, page: PageId) -> Option<Controller> {
+        let dirty =
+            !self.pages.get(&page)?.emulation.is_empty() || self.backend.devtools_emulation(page);
+        self.close_devtools(page);
+        self.cancel_menus(page);
         let p = self.pages.get_mut(&page)?;
         let previous = p.controller.take();
-        if !p.emulation.is_empty() {
-            p.emulation.clear();
+        p.emulation.clear();
+        if dirty {
             self.backend.reset_emulation(page);
         }
         previous
+    }
+
+    /// Whether `page` is a DevTools companion.
+    fn is_companion(&self, page: PageId) -> bool {
+        self.pages.get(&page).is_some_and(|p| p.parent.is_some())
+    }
+
+    /// Closes `parent`'s DevTools companion, if it has one.
+    fn close_devtools(&mut self, parent: PageId) {
+        if let Some(companion) = self.pages.get(&parent).and_then(|p| p.devtools) {
+            self.close(companion, CloseReason::Closed);
+        }
+    }
+
+    /// Cancels the page's menus engine-side, each exactly once, and tells the controller each
+    /// was offered to.
+    fn cancel_menus(&mut self, page: PageId) {
+        let ids: Vec<MenuId> = self
+            .menus
+            .iter()
+            .filter(|(_, m)| m.page == page)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(menu) = self.menus.remove(&id) {
+                self.backend.answer_context_menu(page, id, None);
+                self.send(menu.conn, HostToClient::ContextMenuClosed { page, id });
+            }
+        }
     }
 
     /// Checks a mutating command; on refusal queues `Rejected` and returns `None`.
@@ -464,7 +554,19 @@ impl<B: PageBackend> Registry<B> {
                 request,
                 page,
                 role,
-            } => self.attach(conn, request, page, role),
+            } => {
+                if role == Role::Controller && self.is_companion(page) {
+                    // A companion's authority is its parent's; it cannot be taken on its own.
+                    self.reject(
+                        conn,
+                        Some(request),
+                        Some(page),
+                        RejectReason::InvalidArgument,
+                    );
+                } else {
+                    self.attach(conn, request, page, role);
+                }
+            }
             ClientToHost::Detach { page } => self.detach(conn, page),
             ClientToHost::ClosePage { page, epoch } => {
                 if self.authorized(conn, None, page, epoch).is_some() {
@@ -475,6 +577,19 @@ impl<B: PageBackend> Registry<B> {
                 if self.authorized(conn, None, page, epoch).is_some() {
                     self.close(page, CloseReason::Evicted);
                 }
+            }
+            // The frontend's document is fixed, and a companion has no DevTools of its own.
+            ClientToHost::Navigate { page, .. }
+            | ClientToHost::History { page, .. }
+            | ClientToHost::SetPolicy { page, .. }
+            | ClientToHost::SetDocumentBlob { page, .. }
+            | ClientToHost::RegisterScriptTemplate { page, .. }
+            | ClientToHost::UnregisterScriptTemplate { page, .. }
+            | ClientToHost::OpenDevTools { page, .. }
+            | ClientToHost::CloseDevTools { page, .. }
+                if self.is_companion(page) =>
+            {
+                self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
             }
             ClientToHost::ShutdownHost { request: _ } => self.shutdown(),
             ClientToHost::Navigate { page, epoch, url } => {
@@ -545,10 +660,19 @@ impl<B: PageBackend> Registry<B> {
                 page,
                 epoch,
                 inspect_at,
-            } => self.devtools(conn, page, epoch, true, inspect_at),
-            ClientToHost::CloseDevTools { page, epoch } => {
-                self.devtools(conn, page, epoch, false, None);
+            } => {
+                if inspect_at.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) {
+                    self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
+                } else if self.authorized(conn, None, page, epoch).is_some() {
+                    self.open_devtools(conn, page, inspect_at);
+                }
             }
+            ClientToHost::CloseDevTools { page, epoch } => {
+                if self.authorized(conn, None, page, epoch).is_some() {
+                    self.close_devtools(page);
+                }
+            }
+            ClientToHost::ContextMenuReply(reply) => self.menu_reply(conn, reply),
             ClientToHost::Cdp(request) => self.cdp(conn, request),
             ClientToHost::CdpSubscribe {
                 page,
@@ -659,6 +783,8 @@ impl<B: PageBackend> Registry<B> {
             tokens: Vec::new(),
             templates: BTreeMap::new(),
             armed: None,
+            devtools: None,
+            parent: None,
         };
         let snapshot = page.snapshot();
         self.pages.insert(id, page);
@@ -743,6 +869,34 @@ impl<B: PageBackend> Registry<B> {
         }
         if epoch.is_some() {
             self.route_pending_to_controller(page);
+        } else if previous.is_some() {
+            // The controller stepped down to observer: no one is left to answer.
+            self.cancel_pending(page);
+        }
+    }
+
+    /// Cancels the page's pending dialogs and pickers in the backend, each exactly once, and
+    /// forgets them; later replies to them are stale.
+    fn cancel_pending(&mut self, page: PageId) {
+        let dialogs: Vec<DialogId> = self
+            .dialogs
+            .iter()
+            .filter(|(_, d)| d.page == page)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dialogs {
+            self.dialogs.remove(&id);
+            self.backend.answer_dialog(page, id, false, None);
+        }
+        let pickers: Vec<PickerId> = self
+            .pickers
+            .iter()
+            .filter(|(_, p)| p.page == page)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in pickers {
+            self.pickers.remove(&id);
+            self.backend.answer_picker(page, id, &[]);
         }
     }
 
@@ -787,8 +941,14 @@ impl<B: PageBackend> Registry<B> {
         if p.observers.remove(&conn) {
             return;
         }
+        if p.parent.is_some() {
+            // A companion's control is its parent's: it ends with the parent's epoch.
+            return;
+        }
         if p.controller_conn() == Some(conn) {
             self.end_term(page);
+            // No one is left to answer the page's dialogs and pickers.
+            self.cancel_pending(page);
             self.publish(page);
         }
     }
@@ -807,13 +967,27 @@ impl<B: PageBackend> Registry<B> {
     }
 
     fn close(&mut self, page: PageId, reason: CloseReason) {
+        if !self.pages.contains_key(&page) {
+            return;
+        }
+        // Its DevTools first: the companion inspects nothing once the page is gone.
+        self.close_devtools(page);
+        // Release what the engine holds for the page before it goes.
+        self.cancel_pending(page);
+        self.cancel_menus(page);
         let Some(p) = self.pages.remove(&page) else {
             return;
         };
         self.backend.close_page(page, reason);
         p.ring.retire();
-        self.dialogs.retain(|_, d| d.page != page);
-        self.pickers.retain(|_, d| d.page != page);
+        if let Some(parent) = p.parent
+            && let Some(parent_page) = self.pages.get_mut(&parent)
+            && parent_page.devtools == Some(page)
+        {
+            parent_page.devtools = None;
+            parent_page.devtools_open = false;
+            self.publish(parent);
+        }
         // Nothing more can run in this page: fail its pending requests closed.
         let orphaned: Vec<Ticket> = self
             .pending
@@ -1078,25 +1252,197 @@ impl<B: PageBackend> Registry<B> {
         self.publish(page);
     }
 
-    fn devtools(
+    /// Opens `page`'s DevTools companion, or reuses the open one, and announces it to `conn`
+    /// (the page's controller) before its frame ring; then inspects `inspect_at`, if given.
+    fn open_devtools(&mut self, conn: ConnId, page: PageId, inspect_at: Option<(f32, f32)>) {
+        let Some(p) = self.pages.get(&page) else {
+            return;
+        };
+        let Some(epoch) = p.controller.as_ref().map(|c| c.epoch) else {
+            return;
+        };
+        let companion = match p.devtools {
+            Some(companion) => companion,
+            None => match self.create_companion(conn, page, epoch) {
+                Some(companion) => companion,
+                None => return,
+            },
+        };
+        let Some(snapshot) = self.pages.get(&companion).map(Page::snapshot) else {
+            return;
+        };
+        self.send(
+            conn,
+            HostToClient::DevToolsAttached {
+                parent: page,
+                epoch,
+                snapshot,
+            },
+        );
+        self.announce_ring_to(companion, &[conn]);
+        if let Some((x, y)) = inspect_at {
+            self.backend.inspect(page, x, y);
+        }
+    }
+
+    fn create_companion(
         &mut self,
         conn: ConnId,
-        page: PageId,
+        parent: PageId,
         epoch: ControllerEpoch,
-        open: bool,
-        inspect_at: Option<(f32, f32)>,
+    ) -> Option<PageId> {
+        let p = self.pages.get(&parent)?;
+        let geometry = p.ring.geometry();
+        let (width, height, scale_milli) = (geometry.width, geometry.height, p.scale_milli);
+        let profile = p.profile.clone();
+        let id = PageId(self.next_page);
+        let ring = match FrameRingWriter::create(width, height, 1) {
+            Ok(ring) => ring,
+            Err(err) => {
+                eprintln!("conn-cef-host: frame ring for DevTools {}: {err}", id.0);
+                self.reject(conn, None, Some(parent), RejectReason::BackendFailed);
+                return None;
+            }
+        };
+        if let Err(err) = self
+            .backend
+            .open_devtools(parent, id, width, height, scale_milli)
+        {
+            self.backend_failed(conn, None, parent, &err);
+            return None;
+        }
+        self.next_page += 1;
+        self.pages.insert(
+            id,
+            Page {
+                id,
+                profile,
+                policy: PagePolicy::default(),
+                url: conn_web::host_page::DEVTOOLS_FRONTEND_URL.to_owned(),
+                title: String::new(),
+                loading: LoadingState::Loading { progress: 0.0 },
+                can_go_back: false,
+                can_go_forward: false,
+                document: None,
+                origin: None,
+                revision: 1,
+                last_epoch: epoch.0,
+                // The parent's controller, under the parent's epoch: the companion's term is
+                // the parent's term, which closes it when it ends.
+                controller: Some(Controller {
+                    conn,
+                    epoch,
+                    last_input: None,
+                    cdp_domains: BTreeSet::new(),
+                }),
+                observers: BTreeSet::new(),
+                ring,
+                scale_milli,
+                visible: true,
+                devtools_open: false,
+                emulation: BTreeSet::new(),
+                blob: None,
+                tokens: Vec::new(),
+                templates: BTreeMap::new(),
+                armed: None,
+                devtools: None,
+                parent: Some(parent),
+            },
+        );
+        if let Some(p) = self.pages.get_mut(&parent) {
+            p.devtools = Some(id);
+            p.devtools_open = true;
+        }
+        self.publish(parent);
+        Some(id)
+    }
+
+    fn menu_opened(
+        &mut self,
+        page: PageId,
+        menu: MenuId,
+        (x, y): (f32, f32),
+        entries: Vec<ContextMenuEntry>,
     ) {
-        if self.authorized(conn, None, page, epoch).is_none() {
+        let held = self.pages.get(&page).and_then(|p| {
+            let controller = p.controller.as_ref()?;
+            Some((p.document?, controller.conn, controller.epoch))
+        });
+        let Some((document, conn, epoch)) = held else {
+            // No document to hold it, or no controller to answer it: cancel it at once.
+            self.backend.answer_context_menu(page, menu, None);
+            return;
+        };
+        let enabled = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ContextMenuEntry::Item {
+                    command_id,
+                    enabled: true,
+                    ..
+                } => Some(*command_id),
+                _ => None,
+            })
+            .collect();
+        self.menus.insert(
+            menu,
+            PendingMenu {
+                page,
+                document,
+                conn,
+                epoch,
+                x,
+                y,
+                enabled,
+            },
+        );
+        self.send(
+            conn,
+            HostToClient::ContextMenu(ContextMenuRequest {
+                id: menu,
+                page,
+                document,
+                epoch,
+                x,
+                y,
+                entries,
+            }),
+        );
+    }
+
+    fn menu_reply(&mut self, conn: ConnId, reply: ContextMenuReply) {
+        let ContextMenuReply { id, epoch, command } = reply;
+        let Some(menu) = self.menus.get(&id) else {
+            self.reject(conn, None, None, RejectReason::StaleReply);
+            return;
+        };
+        let (page, document, menu_epoch, point) =
+            (menu.page, menu.document, menu.epoch, (menu.x, menu.y));
+        let Some(p) = self.authorized(conn, None, page, epoch) else {
+            return;
+        };
+        let current = p.document == Some(document) && menu_epoch == epoch;
+        let Some(menu) = self.menus.remove(&id) else {
+            return;
+        };
+        if !current {
+            // Unreachable while commits and term ends cancel menus; cancel it all the same.
+            self.backend.answer_context_menu(page, id, None);
+            self.reject(conn, None, Some(page), RejectReason::StaleReply);
             return;
         }
-        match self.backend.set_devtools(page, open, inspect_at) {
-            Ok(()) => {
-                if let Some(p) = self.pages.get_mut(&page) {
-                    p.devtools_open = open;
-                }
-                self.publish(page);
+        match command {
+            None => self.backend.answer_context_menu(page, id, None),
+            Some(command) if !menu.enabled.contains(&command) => {
+                self.backend.answer_context_menu(page, id, None);
+                self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
             }
-            Err(err) => self.backend_failed(conn, None, page, &err),
+            Some(INSPECT_COMMAND_ID) => {
+                // Consumed here, never run engine-side: offscreen DevTools on the menu's point.
+                self.backend.answer_context_menu(page, id, None);
+                self.open_devtools(conn, page, Some(point));
+            }
+            Some(command) => self.backend.answer_context_menu(page, id, Some(command)),
         }
     }
 
@@ -1154,7 +1500,9 @@ impl<B: PageBackend> Registry<B> {
             return;
         };
         if p.document != Some(document) {
+            // Unreachable while commits cancel their page's dialogs; cancel it all the same.
             self.dialogs.remove(&id);
+            self.backend.answer_dialog(page, id, false, None);
             self.reject(conn, None, Some(page), RejectReason::StaleReply);
             return;
         }
@@ -1174,7 +1522,9 @@ impl<B: PageBackend> Registry<B> {
             return;
         };
         if p.document != Some(document) {
+            // Unreachable while commits cancel their page's pickers; cancel it all the same.
             self.pickers.remove(&id);
+            self.backend.answer_picker(page, id, &[]);
             self.reject(conn, None, Some(page), RejectReason::StaleReply);
             return;
         }
@@ -1222,6 +1572,11 @@ impl<B: PageBackend> Registry<B> {
             BackendEvent::DialogOpened { page, dialog, kind } => {
                 self.dialog_opened(page, dialog, kind)
             }
+            BackendEvent::DialogDismissed { page, dialog } => {
+                if self.dialogs.get(&dialog).is_some_and(|d| d.page == page) {
+                    self.dialogs.remove(&dialog);
+                }
+            }
             BackendEvent::PickerOpened {
                 page,
                 picker,
@@ -1229,6 +1584,20 @@ impl<B: PageBackend> Registry<B> {
                 accept_types,
                 default_name,
             } => self.picker_opened(page, picker, mode, accept_types, default_name),
+            BackendEvent::ContextMenuOpened {
+                page,
+                menu,
+                x,
+                y,
+                entries,
+            } => self.menu_opened(page, menu, (x, y), entries),
+            BackendEvent::ContextMenuDismissed { page, menu } => {
+                if self.menus.get(&menu).is_some_and(|m| m.page == page)
+                    && let Some(m) = self.menus.remove(&menu)
+                {
+                    self.send(m.conn, HostToClient::ContextMenuClosed { page, id: menu });
+                }
+            }
             BackendEvent::Console {
                 page,
                 level,
@@ -1304,9 +1673,9 @@ impl<B: PageBackend> Registry<B> {
             }
         };
         self.backend.bind_document(page, commit, document);
-        // Dialogs and pickers of the old document can no longer be answered.
-        self.dialogs.retain(|_, d| d.page != page);
-        self.pickers.retain(|_, d| d.page != page);
+        // Dialogs, pickers and menus of the old document can no longer be answered: cancel them.
+        self.cancel_pending(page);
+        self.cancel_menus(page);
         let Some(p) = self.pages.get_mut(&page) else {
             return;
         };
@@ -1363,7 +1732,10 @@ impl<B: PageBackend> Registry<B> {
             self.backend.answer_dialog(page, dialog, false, None);
             return;
         };
-        let (Some(document), Some(origin)) = (p.document, p.origin.clone()) else {
+        let (Some(document), Some(origin), Some(to)) =
+            (p.document, p.origin.clone(), p.controller_conn())
+        else {
+            // No document to hold it, or no controller to answer it: cancel it at once.
             self.backend.answer_dialog(page, dialog, false, None);
             return;
         };
@@ -1374,7 +1746,6 @@ impl<B: PageBackend> Registry<B> {
             origin,
             kind,
         };
-        let to = p.controller_conn();
         self.dialogs.insert(
             dialog,
             PendingDialog {
@@ -1383,10 +1754,7 @@ impl<B: PageBackend> Registry<B> {
                 request: request.clone(),
             },
         );
-        // Without a controller the dialog waits; the next controller receives it on attach.
-        if let Some(to) = to {
-            self.send(to, HostToClient::Dialog(request));
-        }
+        self.send(to, HostToClient::Dialog(request));
     }
 
     fn picker_opened(
@@ -1397,7 +1765,12 @@ impl<B: PageBackend> Registry<B> {
         accept_types: Vec<String>,
         default_name: Option<String>,
     ) {
-        let Some(document) = self.pages.get(&page).and_then(|p| p.document) else {
+        let held = self
+            .pages
+            .get(&page)
+            .and_then(|p| Some((p.document?, p.controller_conn()?)));
+        let Some((document, to)) = held else {
+            // No document to hold it, or no controller to answer it: cancel it at once.
             self.backend.answer_picker(page, picker, &[]);
             return;
         };
@@ -1408,7 +1781,6 @@ impl<B: PageBackend> Registry<B> {
             accept_types,
             default_name,
         };
-        let to = self.pages.get(&page).and_then(Page::controller_conn);
         self.pickers.insert(
             picker,
             PendingPicker {
@@ -1417,9 +1789,7 @@ impl<B: PageBackend> Registry<B> {
                 request: request.clone(),
             },
         );
-        if let Some(to) = to {
-            self.send(to, HostToClient::Picker(request));
-        }
+        self.send(to, HostToClient::Picker(request));
     }
 
     fn console(&mut self, page: PageId, level: ConsoleLevel, message: &str) {

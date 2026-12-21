@@ -9,8 +9,8 @@ use crate::{
     table::MethodTable,
 };
 use conn_ws::screen::{
-    KeyPhase, MouseButton, PointerKind, ScreenDisplayMode, ScreenTccStatus, decode_uds_frame,
-    encode_uds_frame,
+    KeyPhase, MouseButton, PointerKind, ScreenCodec, ScreenDisplayMode, ScreenTccStatus,
+    decode_uds_frame, encode_uds_frame,
 };
 use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpStream, UnixListener};
@@ -197,6 +197,7 @@ fn config(epoch: u64) -> ScreenServerMessage {
         encoded_height: 900,
         scale: 2.0,
         mode: None,
+        codec: None,
     }
 }
 
@@ -457,6 +458,7 @@ fn display_changes() -> [ScreenClientMessage; 3] {
         mode,
         logical_width,
         logical_height,
+        codecs: None,
     };
     [
         configure(Some(ScreenDisplayMode::Dynamic), Some(920), Some(1100)),
@@ -473,6 +475,7 @@ fn encoding_only() -> ScreenClientMessage {
         mode: None,
         logical_width: None,
         logical_height: None,
+        codecs: None,
     }
 }
 
@@ -588,15 +591,27 @@ async fn an_operator_controls_input_clipboard_and_video() {
         mode: Some(ScreenDisplayMode::Dynamic),
         logical_width: Some(920),
         logical_height: Some(1100),
+        codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
     };
     send(&mut socket, &configure).await;
     assert_eq!(helper.recv().await, configure);
-    helper.send(json_frame(&config(2)));
-    helper.send(video_frame(ScreenTag::AvcConfig, b"avcc-2"));
+    let hevc_config = ScreenServerMessage::Config {
+        epoch: 2,
+        display_id: 1,
+        logical_width: 920,
+        logical_height: 1100,
+        encoded_width: 1840,
+        encoded_height: 2200,
+        scale: 2.0,
+        mode: Some(ScreenDisplayMode::Dynamic),
+        codec: Some(ScreenCodec::Hevc),
+    };
+    helper.send(json_frame(&hevc_config));
+    helper.send(video_frame(ScreenTag::AvcConfig, b"hvcc-2"));
     helper.send(video_frame(ScreenTag::KeyFrame, b"idr-2"));
     helper.send(video_frame(ScreenTag::DeltaFrame, b"d"));
-    assert_eq!(next_json(&mut socket).await, config(2));
-    assert_eq!(next_binary(&mut socket).await, b"\x01avcc-2");
+    assert_eq!(next_json(&mut socket).await, hevc_config);
+    assert_eq!(next_binary(&mut socket).await, b"\x01hvcc-2");
     assert_eq!(next_binary(&mut socket).await, b"\x02idr-2");
     assert_eq!(next_binary(&mut socket).await, b"\x03d");
 }

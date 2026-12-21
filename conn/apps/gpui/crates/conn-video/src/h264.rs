@@ -1,14 +1,16 @@
-//! Hardware H.264 decoding via macOS VideoToolbox (`VideoToolbox.framework`,
+//! Hardware H.264 and HEVC decoding via macOS VideoToolbox (`VideoToolbox.framework`,
 //! `CoreMedia.framework`, `CoreVideo.framework`, `CoreFoundation.framework`).
 //!
-//! Decodes 4-byte length-prefixed AVCC H.264 access units in one of two ways, chosen when the
+//! Decodes 4-byte length-prefixed AVCC/HVCC access units in one of two ways, chosen when the
 //! decoder is made:
 //!
-//! - [`VideoToolboxDecoder::new`]: into 32-bit BGRA [`DecodedFrame`] buffers, copied out for
-//!   `gpui_kit::RenderImage` (the mobile streams, which rotate them with [`rotate_bgra`]).
-//! - [`VideoToolboxDecoder::new_surface`]: into VideoToolbox's own `420f` `CVPixelBuffer`s,
-//!   `IOSurface` backed and Metal compatible, as [`SurfaceFrame`]s for GPUI's
-//!   `Window::paint_surface`. No pixel is copied or converted on the CPU.
+//! - [`VideoToolboxDecoder::new`] / [`VideoToolboxDecoder::new_hevc`]: into 32-bit BGRA
+//!   [`DecodedFrame`] buffers, copied out for `gpui_kit::RenderImage` (the mobile streams, which
+//!   rotate them with [`rotate_bgra`]).
+//! - [`VideoToolboxDecoder::new_surface`] / [`VideoToolboxDecoder::new_hevc_surface`]: into
+//!   VideoToolbox's own `420f` `CVPixelBuffer`s, `IOSurface` backed and Metal compatible, as
+//!   [`SurfaceFrame`]s for GPUI's `Window::paint_surface`. No pixel is copied or converted on the
+//!   CPU.
 //!
 //! On non-macOS targets, provides a safe unavailable stub so callers fall back to MJPEG
 //! cleanly.
@@ -16,7 +18,8 @@
 //! A failed decode is a [`DecodeError`]. Most are not the end of the stream: after the host
 //! sleeps and wakes, VideoToolbox answers `kVTInvalidSessionErr` for a session that was fine
 //! before. [`DecodeError::is_recoverable`] says so; the caller then drops the decoder, makes a
-//! new one from the last `avcC`, skips deltas until the next IDR and asks the sender for one.
+//! new one from the last `avcC`/`hvcC`, skips deltas until the next keyframe and asks the sender
+//! for one.
 
 use crate::frame::DecodedFrame;
 
@@ -256,6 +259,16 @@ mod macos {
             format_description_out: *mut CMFormatDescriptionRef,
         ) -> OSStatus;
 
+        fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            allocator: CFAllocatorRef,
+            parameter_set_count: usize,
+            parameter_set_pointers: *const *const u8,
+            parameter_set_sizes: *const usize,
+            nal_unit_header_length: i32,
+            extensions: CFDictionaryRef,
+            format_description_out: *mut CMFormatDescriptionRef,
+        ) -> OSStatus;
+
         fn CMBlockBufferCreateWithMemoryBlock(
             structure_allocator: CFAllocatorRef,
             memory_block: *mut c_void,
@@ -422,8 +435,22 @@ mod macos {
         })
     }
 
-    /// Synchronous macOS VideoToolbox H.264 decoder producing 32-bit BGRA frames
-    /// ([`Self::new`]) or `420f` surface frames ([`Self::new_surface`]).
+    /// Codec-specific parameter sets used to build a `CMFormatDescription`.
+    enum FormatConfig<'a> {
+        H264 {
+            sps: &'a [Vec<u8>],
+            pps: &'a [Vec<u8>],
+        },
+        Hevc {
+            vps: &'a [Vec<u8>],
+            sps: &'a [Vec<u8>],
+            pps: &'a [Vec<u8>],
+        },
+    }
+
+    /// Synchronous macOS VideoToolbox H.264/HEVC decoder producing 32-bit BGRA frames
+    /// ([`Self::new`], [`Self::new_hevc`]) or `420f` surface frames
+    /// ([`Self::new_surface`], [`Self::new_hevc_surface`]).
     pub struct VideoToolboxDecoder {
         format_desc: CMFormatDescriptionRef,
         session: VTDecompressionSessionRef,
@@ -472,7 +499,13 @@ mod macos {
         /// (without Annex-B start codes or length prefixes) configured for 4-byte AVCC samples,
         /// decoding into BGRA for [`Self::decode_avcc`].
         pub fn new(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]) -> Result<Self, DecodeError> {
-            Self::create(sps_list, pps_list, Output::Bgra)
+            Self::create(
+                FormatConfig::H264 {
+                    sps: sps_list,
+                    pps: pps_list,
+                },
+                Output::Bgra,
+            )
         }
 
         /// Like [`Self::new`], but decoding into `420f` (full-range 4:2:0) pixel buffers that
@@ -481,48 +514,52 @@ mod macos {
             sps_list: &[Vec<u8>],
             pps_list: &[Vec<u8>],
         ) -> Result<Self, DecodeError> {
-            Self::create(sps_list, pps_list, Output::Surface)
+            Self::create(
+                FormatConfig::H264 {
+                    sps: sps_list,
+                    pps: pps_list,
+                },
+                Output::Surface,
+            )
         }
 
-        fn create(
+        /// Creates a VideoToolbox decompression session from HEVC VPS, SPS, and PPS NAL units
+        /// (without Annex-B start codes or length prefixes) configured for 4-byte HVCC samples,
+        /// decoding into BGRA for [`Self::decode_avcc`].
+        pub fn new_hevc(
+            vps_list: &[Vec<u8>],
             sps_list: &[Vec<u8>],
             pps_list: &[Vec<u8>],
-            output: Output,
         ) -> Result<Self, DecodeError> {
-            if sps_list.is_empty() || pps_list.is_empty() {
-                return Err(DecodeError::new("missing H.264 SPS or PPS", None));
-            }
-            let mut ptrs: Vec<*const u8> = Vec::with_capacity(sps_list.len() + pps_list.len());
-            let mut sizes: Vec<usize> = Vec::with_capacity(sps_list.len() + pps_list.len());
-            for nal in sps_list.iter().chain(pps_list.iter()) {
-                if !nal.is_empty() {
-                    ptrs.push(nal.as_ptr());
-                    sizes.push(nal.len());
-                }
-            }
-            if ptrs.len() < 2 {
-                return Err(DecodeError::new("insufficient H.264 parameter sets", None));
-            }
+            Self::create(
+                FormatConfig::Hevc {
+                    vps: vps_list,
+                    sps: sps_list,
+                    pps: pps_list,
+                },
+                Output::Bgra,
+            )
+        }
 
-            let mut format_desc: CMFormatDescriptionRef = ptr::null();
-            // SAFETY: `ptrs` and `sizes` have identical length >= 2 and point to valid slices
-            // alive for the duration of this call; `format_desc` receives a retained reference.
-            let fmt_status = unsafe {
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    ptr::null(),
-                    ptrs.len(),
-                    ptrs.as_ptr(),
-                    sizes.as_ptr(),
-                    4,
-                    &mut format_desc,
-                )
-            };
-            if fmt_status != 0 || format_desc.is_null() {
-                return Err(DecodeError::new(
-                    "CMVideoFormatDescriptionCreateFromH264ParameterSets",
-                    Some(fmt_status),
-                ));
-            }
+        /// Like [`Self::new_hevc`], but decoding into `420f` (full-range 4:2:0) pixel buffers that
+        /// are `IOSurface` backed and Metal compatible, for [`Self::decode_avcc_surface`].
+        pub fn new_hevc_surface(
+            vps_list: &[Vec<u8>],
+            sps_list: &[Vec<u8>],
+            pps_list: &[Vec<u8>],
+        ) -> Result<Self, DecodeError> {
+            Self::create(
+                FormatConfig::Hevc {
+                    vps: vps_list,
+                    sps: sps_list,
+                    pps: pps_list,
+                },
+                Output::Surface,
+            )
+        }
+
+        fn create(format: FormatConfig<'_>, output: Output) -> Result<Self, DecodeError> {
+            let format_desc = create_format_description(format)?;
             let fmt_guard = CfGuard(format_desc);
 
             let dest_attrs = destination_attributes(output)?;
@@ -677,6 +714,88 @@ mod macos {
         }
     }
 
+    /// Builds a retained `CMFormatDescription` from H.264 or HEVC parameter sets with 4-byte NAL
+    /// length prefixes.
+    fn create_format_description(
+        format: FormatConfig<'_>,
+    ) -> Result<CMFormatDescriptionRef, DecodeError> {
+        let mut format_desc: CMFormatDescriptionRef = ptr::null();
+        match format {
+            FormatConfig::H264 { sps, pps } => {
+                if sps.is_empty() || pps.is_empty() {
+                    return Err(DecodeError::new("missing H.264 SPS or PPS", None));
+                }
+                let mut ptrs: Vec<*const u8> = Vec::with_capacity(sps.len() + pps.len());
+                let mut sizes: Vec<usize> = Vec::with_capacity(sps.len() + pps.len());
+                for nal in sps.iter().chain(pps.iter()) {
+                    if !nal.is_empty() {
+                        ptrs.push(nal.as_ptr());
+                        sizes.push(nal.len());
+                    }
+                }
+                if ptrs.len() < 2 {
+                    return Err(DecodeError::new("insufficient H.264 parameter sets", None));
+                }
+                // SAFETY: `ptrs` and `sizes` have identical length >= 2 and point to valid slices
+                // alive for the duration of this call; `format_desc` receives a retained reference.
+                let fmt_status = unsafe {
+                    CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        ptr::null(),
+                        ptrs.len(),
+                        ptrs.as_ptr(),
+                        sizes.as_ptr(),
+                        4,
+                        &mut format_desc,
+                    )
+                };
+                if fmt_status != 0 || format_desc.is_null() {
+                    return Err(DecodeError::new(
+                        "CMVideoFormatDescriptionCreateFromH264ParameterSets",
+                        Some(fmt_status),
+                    ));
+                }
+            }
+            FormatConfig::Hevc { vps, sps, pps } => {
+                if vps.is_empty() || sps.is_empty() || pps.is_empty() {
+                    return Err(DecodeError::new("missing HEVC VPS, SPS, or PPS", None));
+                }
+                let total = vps.len() + sps.len() + pps.len();
+                let mut ptrs: Vec<*const u8> = Vec::with_capacity(total);
+                let mut sizes: Vec<usize> = Vec::with_capacity(total);
+                for nal in vps.iter().chain(sps.iter()).chain(pps.iter()) {
+                    if !nal.is_empty() {
+                        ptrs.push(nal.as_ptr());
+                        sizes.push(nal.len());
+                    }
+                }
+                if ptrs.len() < 3 {
+                    return Err(DecodeError::new("insufficient HEVC parameter sets", None));
+                }
+                // SAFETY: `ptrs` and `sizes` have identical length >= 3 and point to valid slices
+                // alive for the duration of this call; `extensions` is NULL; `format_desc`
+                // receives a retained reference.
+                let fmt_status = unsafe {
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        ptr::null(),
+                        ptrs.len(),
+                        ptrs.as_ptr(),
+                        sizes.as_ptr(),
+                        4,
+                        ptr::null(),
+                        &mut format_desc,
+                    )
+                };
+                if fmt_status != 0 || format_desc.is_null() {
+                    return Err(DecodeError::new(
+                        "CMVideoFormatDescriptionCreateFromHEVCParameterSets",
+                        Some(fmt_status),
+                    ));
+                }
+            }
+        }
+        Ok(format_desc)
+    }
+
     /// A retained `CFNumber` holding `value` (`kCFNumberSInt32Type`), owned by the guard.
     fn sint32(value: i32) -> Result<CfGuard, DecodeError> {
         // SAFETY: `&value` points to a valid `i32` matching `kCFNumberSInt32Type`.
@@ -774,6 +893,22 @@ mod fallback {
         }
 
         pub fn new_surface(
+            _sps_list: &[Vec<u8>],
+            _pps_list: &[Vec<u8>],
+        ) -> Result<Self, DecodeError> {
+            Err(UNSUPPORTED)
+        }
+
+        pub fn new_hevc(
+            _vps_list: &[Vec<u8>],
+            _sps_list: &[Vec<u8>],
+            _pps_list: &[Vec<u8>],
+        ) -> Result<Self, DecodeError> {
+            Err(UNSUPPORTED)
+        }
+
+        pub fn new_hevc_surface(
+            _vps_list: &[Vec<u8>],
             _sps_list: &[Vec<u8>],
             _pps_list: &[Vec<u8>],
         ) -> Result<Self, DecodeError> {
@@ -884,7 +1019,15 @@ mod tests {
                 Some(-12710)
             )
             .is_recoverable(),
-            "refused parameter sets fail the same way again"
+            "refused H.264 parameter sets fail the same way again"
+        );
+        assert!(
+            !DecodeError::new(
+                "CMVideoFormatDescriptionCreateFromHEVCParameterSets",
+                Some(-12710)
+            )
+            .is_recoverable(),
+            "refused HEVC parameter sets fail the same way again"
         );
         assert_eq!(
             sleep_wake.to_string(),
@@ -1000,6 +1143,101 @@ mod tests {
                 && decoded.bgra[2] < 40
                 && decoded.bgra[3] == 255,
             "expected solid blue BGRA pixel, got {:?}",
+            &decoded.bgra[..4]
+        );
+    }
+
+    /// Real 16x16 solid-blue HEVC Main `hvcC` record and 4-byte length-prefixed HVCC keyframe
+    /// emitted by macOS VideoToolbox (ConnScreen's HEVC encoder settings).
+    #[cfg(target_os = "macos")]
+    fn blue_hevc_fixture() -> (Vec<u8>, Vec<u8>) {
+        let hvcc = vec![
+            0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0,
+            0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0b, 0x03, 0xa0, 0x00, 0x01, 0x00, 0x18,
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x0b, 0xc0, 0x90, 0xa1, 0x00, 0x01, 0x00,
+            0x2a, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x14, 0x20, 0x41, 0xc0, 0x93, 0x0c, 0xe2, 0x02,
+            0xfb, 0x91, 0x64, 0x52, 0xff, 0xcb, 0x9f, 0xc4, 0xfe, 0xa6, 0xe0, 0x20, 0x20, 0xc0,
+            0x10, 0xa2, 0x00, 0x01, 0x00, 0x07, 0x44, 0x01, 0xc0, 0x72, 0xf0, 0x53, 0x24,
+        ];
+        let hvcc_sample = vec![
+            0x00, 0x00, 0x00, 0x3b, 0x4e, 0x01, 0x05, 0x32, 0x47, 0x56, 0x4a, 0xdc, 0x5c, 0x4c,
+            0x43, 0x3f, 0x94, 0xef, 0xc5, 0x11, 0x3c, 0xd1, 0x43, 0xa8, 0x01, 0x00, 0x00, 0x03,
+            0x00, 0x01, 0x03, 0x00, 0x00, 0x03, 0x00, 0x01, 0x02, 0x00, 0x00, 0x87, 0x00, 0x0b,
+            0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x3b, 0x60, 0x0c, 0x03, 0x91, 0x3f,
+            0x01, 0x0d, 0xff, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x3f, 0x28, 0x01, 0xaf,
+            0x32, 0x34, 0x90, 0xf5, 0x7e, 0x89, 0xbf, 0xfe, 0xad, 0xc8, 0x7f, 0x65, 0xf0, 0xfd,
+            0x41, 0xd0, 0x5d, 0x89, 0xd4, 0xcd, 0xe6, 0xfb, 0xf0, 0x3b, 0xfa, 0x96, 0x2d, 0x46,
+            0xe0, 0xb1, 0x6e, 0x43, 0x1a, 0x63, 0xff, 0x40, 0x00, 0x00, 0x06, 0xdc, 0x90, 0x81,
+            0xf5, 0x90, 0xed, 0xfa, 0x3f, 0xca, 0x9a, 0x03, 0xe7, 0xfa, 0x4e, 0x4a, 0xcd, 0xf2,
+            0x45, 0x31, 0x75, 0x26,
+        ];
+        (hvcc, hvcc_sample)
+    }
+
+    /// Minimal ISO/IEC 14496-15 `hvcC` extractor for the crate's own HEVC decode tests.
+    #[cfg(target_os = "macos")]
+    fn extract_hvcc_parameter_sets(hvcc: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        assert!(hvcc.len() >= 23 && hvcc[0] == 1, "valid hvcC header");
+        let num_arrays = usize::from(hvcc[22]);
+        let mut offset = 23;
+        let (mut vps, mut sps, mut pps) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..num_arrays {
+            let nal_type = hvcc[offset] & 0x3f;
+            let count = usize::from(u16::from_be_bytes([hvcc[offset + 1], hvcc[offset + 2]]));
+            offset += 3;
+            for _ in 0..count {
+                let len = usize::from(u16::from_be_bytes([hvcc[offset], hvcc[offset + 1]]));
+                offset += 2;
+                let nal = hvcc[offset..offset + len].to_vec();
+                offset += len;
+                match nal_type {
+                    32 => vps.push(nal),
+                    33 => sps.push(nal),
+                    34 => pps.push(nal),
+                    _ => {}
+                }
+            }
+        }
+        (vps, sps, pps)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_decodes_real_hevc_keyframe_from_hvcc_to_420f_iosurface_and_bgra() {
+        let (hvcc, hvcc_sample) = blue_hevc_fixture();
+        let (vps, sps, pps) = extract_hvcc_parameter_sets(&hvcc);
+
+        let mut surface_decoder = VideoToolboxDecoder::new_hevc_surface(&vps, &sps, &pps)
+            .expect("VideoToolbox must create an HEVC surface session from a real hvcC");
+        let frame = surface_decoder
+            .decode_avcc_surface(&hvcc_sample)
+            .expect("VideoToolbox must decode a real HEVC keyframe")
+            .expect("synchronous HEVC decode must produce a SurfaceFrame");
+        assert_eq!((frame.width(), frame.height()), (16, 16));
+        assert_eq!(frame.pixel_format(), crate::PIXEL_FORMAT_420F);
+        assert!(frame.is_iosurface_backed());
+        let [r, g, b] = frame.rgb_at(8, 8).expect("the planes are readable");
+        assert!(
+            b > 200 && r < 40 && g < 40,
+            "HEVC 420f decode must recover solid blue, got {:?}",
+            [r, g, b]
+        );
+
+        let mut bgra_decoder = VideoToolboxDecoder::new_hevc(&vps, &sps, &pps)
+            .expect("VideoToolbox must create an HEVC BGRA session from a real hvcC");
+        let decoded = bgra_decoder
+            .decode_avcc(&hvcc_sample)
+            .expect("VideoToolbox must decode HEVC keyframe to BGRA")
+            .expect("synchronous HEVC decode must produce a DecodedFrame");
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        assert!(
+            decoded.bgra[0] > 200
+                && decoded.bgra[1] < 40
+                && decoded.bgra[2] < 40
+                && decoded.bgra[3] == 255,
+            "expected solid blue BGRA pixel from HEVC, got {:?}",
             &decoded.bgra[..4]
         );
     }

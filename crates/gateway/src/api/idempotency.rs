@@ -306,6 +306,7 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     // Nodes & roles & converge & Caddy & firewall
     endpoint("POST", "/api/v1/nodes", "node.add"),
     endpoint("DELETE", "/api/v1/nodes/{}", "node.remove"),
+    endpoint("DELETE", "/api/v1/nodes/{}/agent", "node.agent_remove"),
     endpoint("POST", "/api/v1/nodes/{}/roles", "node.role_add"),
     endpoint("DELETE", "/api/v1/nodes/{}/roles/{}", "node.role_remove"),
     endpoint("POST", "/api/v1/nodes/{}/actions", "node.action"),

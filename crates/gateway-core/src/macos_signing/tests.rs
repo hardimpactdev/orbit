@@ -218,10 +218,68 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
             &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnPanelService,
+            ][..],
+            &[
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
                 ApprovedHelper::ConnCefHostHelper,
                 ApprovedHelper::ConnCefHostRenderer,
                 ApprovedHelper::ConnCefHost,
             ][..],
+            &[
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnPanelService,
+                ApprovedHelper::ConnCefHostHelper,
+                ApprovedHelper::ConnCefHostRenderer,
+                ApprovedHelper::ConnCefHost,
+            ][..],
+        ]
+    );
+    commander
+        .verify_requirements()
+        .expect("commander policy with all four layouts valid");
+    // Every layout lists its helpers in inside-out signing order (derived `Ord`).
+    for layout in commander.helper_layouts {
+        let mut sorted = layout.to_vec();
+        sorted.sort();
+        assert_eq!(&sorted, layout);
+    }
+    // The optional panel service daemon is hardened-runtime only: never allow-jit, never part of
+    // an identical pre-sign pair.
+    assert!(
+        ApprovedHelper::ConnPanelService
+            .allowed_entitlements()
+            .is_empty()
+    );
+    assert_eq!(
+        ApprovedHelper::ConnPanelService.identifier(),
+        "com.nckrtl.conn.panel-service"
+    );
+    assert_eq!(
+        ApprovedHelper::ConnPanelService.relative_path(),
+        "Contents/MacOS/conn-panel-service"
+    );
+    let jit_helpers: Vec<ApprovedHelper> = commander
+        .helper_layouts
+        .iter()
+        .flat_map(|layout| layout.iter().copied())
+        .filter(|helper| {
+            helper
+                .allowed_entitlements()
+                .contains(&ALLOW_JIT_ENTITLEMENT)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        jit_helpers,
+        vec![
+            ApprovedHelper::ConnCefRenderer,
+            ApprovedHelper::ConnCefHostRenderer
         ]
     );
     assert_eq!(
@@ -262,6 +320,14 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         ..*commander
     };
     assert!(drifted.verify_requirements().is_err());
+    let drifted_without_panel_service = ApprovedPolicy {
+        helper_layouts: &[
+            COMMANDER_FLAT_CEF_HELPERS,
+            COMMANDER_NESTED_CEF_HOST_HELPERS,
+        ],
+        ..*commander
+    };
+    assert!(drifted_without_panel_service.verify_requirements().is_err());
     assert_eq!(
         commander.cef_distribution_plist_keys(),
         Some(COMMANDER_CEF_PLIST_KEYS)
@@ -3519,9 +3585,15 @@ fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_in
     let output = ObjectKey::parse("out-object").expect("key");
     for layout in [
         COMMANDER_FLAT_CEF_HELPERS,
+        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
         COMMANDER_NESTED_CEF_HOST_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
     ] {
-        let release = approved_commander_with_layout(UNSIGNED_ZIP, cef.clone(), layout);
+        // Helper order in the caller's set is not significant; the release binds the canonical
+        // inside-out layout.
+        let mut reversed = layout.to_vec();
+        reversed.reverse();
+        let release = approved_commander_with_layout(UNSIGNED_ZIP, cef.clone(), &reversed);
         assert_eq!(release.helpers(), layout);
         let artifact = ApprovedArtifact::App(release);
         let order = build_sign_order(&artifact, input.clone(), output.clone());
@@ -3563,6 +3635,33 @@ fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_in
         [
             COMMANDER_NESTED_CEF_HOST_HELPERS,
             &[ApprovedHelper::ConnCefHost],
+        ]
+        .concat(),
+        // conn-panel-service only ever completes a full flat or nested layout.
+        vec![ApprovedHelper::ConnPanelService],
+        [
+            &COMMANDER_FLAT_CEF_HELPERS[..3],
+            &[ApprovedHelper::ConnPanelService],
+        ]
+        .concat(),
+        [
+            &COMMANDER_NESTED_CEF_HOST_HELPERS[..4],
+            &[ApprovedHelper::ConnPanelService],
+        ]
+        .concat(),
+        [
+            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+            &[ApprovedHelper::ConnPanelService],
+        ]
+        .concat(),
+        [
+            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+            &[ApprovedHelper::ConnCefHost],
+        ]
+        .concat(),
+        [
+            COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+            &[ApprovedHelper::ConnCefHelper],
         ]
         .concat(),
     ] {

@@ -216,38 +216,49 @@ impl ApprovedMacApp {
 
     /// Selects the helper layout an extracted or installed bundle must satisfy exactly.
     ///
-    /// `nested_bundle_exists` reports whether a bundle-relative nested `.app` directory is
-    /// present. A layout that ships a nested helper bundle is selected when that bundle exists;
-    /// otherwise the layout without nested bundles applies. Apps with a single layout always use
-    /// it. The caller then verifies the selected layout exactly, so a mixed bundle (flat CEF helpers
-    /// plus the nested CEF host) fails as unexpected `Contents/MacOS` entries.
+    /// `path_exists` reports whether a bundle-relative path is present on disk. It is probed for
+    /// every nested helper `.app` directory of every layout and, independently, for every
+    /// [`ApprovedBundle::optional_helpers`] executable path (Commander's outer
+    /// `Contents/MacOS/conn-panel-service`). The selected layout ships a nested helper bundle exactly
+    /// when one exists and ships each optional helper exactly when it exists. Apps with a single
+    /// layout always use it. The caller then verifies the selected layout exactly, so a mixed bundle
+    /// (flat CEF helpers plus the nested CEF host) fails as unexpected `Contents/MacOS` entries and
+    /// an empty or non-regular optional helper fails its executable checks.
     #[must_use]
     pub fn select_helper_layout(
         self,
-        nested_bundle_exists: impl Fn(&str) -> bool,
+        path_exists: impl Fn(&str) -> bool,
     ) -> &'static [ApprovedHelper] {
         let layouts = self.helper_layouts();
         if let [only] = layouts {
             return only;
         }
-        let nested_bundles = |layout: &[ApprovedHelper]| -> Vec<&'static str> {
+        let ships_nested_bundle = |layout: &[ApprovedHelper]| {
             layout
                 .iter()
-                .filter_map(|helper| helper.nested_bundle_path())
-                .collect()
+                .any(|helper| helper.nested_bundle_path().is_some())
+        };
+        let nested_present = layouts
+            .iter()
+            .flat_map(|layout| layout.iter())
+            .filter_map(|helper| helper.nested_bundle_path())
+            .any(&path_exists);
+        let optional = self.bundle().optional_helpers();
+        let optional_present: Vec<ApprovedHelper> = optional
+            .iter()
+            .copied()
+            .filter(|helper| path_exists(helper.relative_path()))
+            .collect();
+        let matches_optional = |layout: &[ApprovedHelper]| {
+            optional
+                .iter()
+                .all(|helper| layout.contains(helper) == optional_present.contains(helper))
         };
         layouts
             .iter()
             .copied()
             .find(|layout| {
-                let nested = nested_bundles(layout);
-                !nested.is_empty() && nested.iter().any(|path| nested_bundle_exists(path))
-            })
-            .or_else(|| {
-                layouts
-                    .iter()
-                    .copied()
-                    .find(|layout| nested_bundles(layout).is_empty())
+                ships_nested_bundle(layout) == nested_present && matches_optional(layout)
             })
             .unwrap_or(layouts[0])
     }
@@ -1027,13 +1038,38 @@ mod tests {
         assert!(app.matches_icon_plist_value("Conn.icns"));
         assert!(!app.matches_icon_plist_value("AppIcon"));
         assert_eq!(app.source_commit_plist_key(), "OrbitSourceCommit");
-        assert_eq!(app.helper_layouts().len(), 2);
+        assert_eq!(app.helper_layouts().len(), 4);
+        const HOST: &str = "Contents/Helpers/Commander CEF Host.app";
+        const PANEL: &str = "Contents/MacOS/conn-panel-service";
         assert_eq!(
             app.select_helper_layout(|_| false),
             crate::macos_signing::COMMANDER_FLAT_CEF_HELPERS
         );
         assert_eq!(
-            app.select_helper_layout(|path| path == "Contents/Helpers/Commander CEF Host.app"),
+            app.select_helper_layout(|path| path == PANEL),
+            crate::macos_signing::COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS
+        );
+        assert_eq!(
+            app.select_helper_layout(|path| path == HOST),
+            crate::macos_signing::COMMANDER_NESTED_CEF_HOST_HELPERS
+        );
+        assert_eq!(
+            app.select_helper_layout(|path| path == HOST || path == PANEL),
+            crate::macos_signing::COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
+        );
+        // A misplaced panel service inside the nested host is not the outer optional helper.
+        assert_eq!(
+            app.select_helper_layout(|path| path == HOST
+                || path
+                    == "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-panel-service"),
+            crate::macos_signing::COMMANDER_NESTED_CEF_HOST_HELPERS
+        );
+        // Mixed flat + nested selects the nested layout; exact inventory verification then
+        // rejects the stray flat CEF helpers.
+        assert_eq!(
+            app.select_helper_layout(|path| path == HOST
+                || path == "Contents/MacOS/conn-cef-helper"
+                || path == "Contents/MacOS/conn-cef-renderer"),
             crate::macos_signing::COMMANDER_NESTED_CEF_HOST_HELPERS
         );
         assert_eq!(

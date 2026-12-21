@@ -5,10 +5,10 @@ import VideoToolbox
 
 /// One encoded access unit.
 struct EncodedFrame {
-    /// The frame, already framed for the socket: length prefix, tag (0x02 or 0x03), AVCC bytes.
+    /// The frame, already framed for the socket: length prefix, tag (0x02 or 0x03), AVCC/HVCC bytes.
     let frame: Data
     let isKeyFrame: Bool
-    /// The stream's format, which holds the SPS and PPS.
+    /// The stream's format, which holds the parameter sets (SPS/PPS or VPS/SPS/PPS).
     let format: CMFormatDescription?
     /// Wall-clock time from `VTCompressionSessionEncodeFrame` until the output callback ran.
     let encodeNanos: UInt64
@@ -25,43 +25,46 @@ private let encoderOutputCallback: VTCompressionOutputCallback = { refcon, sourc
     } else {
         encodeNanos = 0
     }
-    let encoder = Unmanaged<H264Encoder>.fromOpaque(refcon).takeUnretainedValue()
+    let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
     encoder.deliver(status: status, flags: flags, sampleBuffer: sampleBuffer, encodeNanos: encodeNanos)
 }
 
-/// An H.264 VTCompressionSession for one stream size.
+/// A VTCompressionSession (H.264 High or HEVC Main) for one stream size.
 ///
 /// `output` runs on a VideoToolbox thread. Call `invalidate()` before dropping the encoder:
 /// the session holds a reference to it until then.
-final class H264Encoder: @unchecked Sendable {
+final class VideoEncoder: @unchecked Sendable {
     enum Output {
         case frame(EncodedFrame)
         case dropped
         case failed(OSStatus)
     }
 
-    /// Target average bit rate for screen content (20 Mbit/s); text and UI typically emit 7–11 Mbit/s.
+    /// Target average bit rate for screen content (20 Mbit/s); text and UI typically emit less.
     static let targetBitRate = 20_000_000
 
     let width: Int
     let height: Int
     let fps: Int
+    let codec: VideoCodec
     private let preferHardware: Bool
     private(set) var usingHardwareAcceleration = false
     private let output: (Output) -> Void
     private var session: VTCompressionSession?
-    private var retainedSelf: Unmanaged<H264Encoder>?
+    private var retainedSelf: Unmanaged<VideoEncoder>?
 
     init(
         width: Int,
         height: Int,
         fps: Int,
+        codec: VideoCodec = .h264,
         preferHardware: Bool = true,
         output: @escaping (Output) -> Void
     ) {
         self.width = width
         self.height = height
         self.fps = fps
+        self.codec = codec
         self.preferHardware = preferHardware
         self.output = output
     }
@@ -72,12 +75,13 @@ final class H264Encoder: @unchecked Sendable {
         let spec: [String: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: preferHardware,
         ]
+        let codecType: CMVideoCodecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: Int32(width),
             height: Int32(height),
-            codecType: kCMVideoCodecType_H264,
+            codecType: codecType,
             encoderSpecification: spec as CFDictionary,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
@@ -92,14 +96,19 @@ final class H264Encoder: @unchecked Sendable {
         session = created
         retainedSelf = refcon
 
+        let profileLevel: CFString = codec == .hevc
+            ? kVTProfileLevel_HEVC_Main_AutoLevel
+            : kVTProfileLevel_H264_High_AutoLevel
         set(created, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse)
         set(created, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-        set(created, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
-        // `0` lets Apple's AVE H.264 encoder pick its default GOP (~30 frames). Use `Int32.max`
+        set(created, kVTCompressionPropertyKey_ProfileLevel, profileLevel)
+        // `0` lets Apple's AVE encoder pick its default GOP (~30 frames). Use `Int32.max`
         // with a 30 s duration backstop so normal keyframes come from start/reconfigure/recovery
         // while any lost request still recovers within 30 s.
         set(created, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max))
         set(created, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 30.0))
+        // Do not set `DataRateLimits`: even a loose 2×/1 s cap drops HEVC static-text PSNR
+        // measurably on Apple's hardware encoder.
         set(created, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: Self.targetBitRate))
         set(created, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         set(created, kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0))
@@ -148,7 +157,7 @@ final class H264Encoder: @unchecked Sendable {
             sourceFrameRefcon: frameRefcon,
             infoFlagsOut: nil
         )
-        // With RealTime=false, the software H.264 encoder can buffer a frame until a later one
+        // With RealTime=false, the software encoder can buffer a frame until a later one
         // arrives, stalling a single-in-flight pipeline on the first frame. Flush up to `pts`.
         if status == noErr && !usingHardwareAcceleration {
             _ = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: pts)
@@ -189,15 +198,14 @@ final class H264Encoder: @unchecked Sendable {
             output(.dropped)
             return
         }
-        let isKeyFrame = Self.isSync(sampleBuffer)
         let length = CMBlockBufferGetDataLength(blockBuffer)
         guard length > 0, length + 1 <= ScreenProtocol.maxFrameBytes else {
             output(.dropped)
             return
         }
-        // Prefix and tag, then the AVCC bytes VideoToolbox produced, copied once.
+        // Prefix and tag, then the AVCC/HVCC bytes VideoToolbox produced, copied once.
         var frame = Data(capacity: ScreenProtocol.lengthPrefixBytes + 1 + length)
-        Framing.appendHeader(to: &frame, tag: isKeyFrame ? .keyFrame : .deltaFrame, len: length + 1)
+        Framing.appendHeader(to: &frame, tag: .deltaFrame, len: length + 1)
         let headerBytes = frame.count
         frame.count = headerBytes + length
         let copied = frame.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) -> OSStatus in
@@ -213,12 +221,52 @@ final class H264Encoder: @unchecked Sendable {
             output(.failed(copied))
             return
         }
+        let isKeyFrame: Bool
+        switch codec {
+        case .h264:
+            isKeyFrame = Self.isSync(sampleBuffer)
+        case .hevc:
+            isKeyFrame = frame.withUnsafeBytes { buffer in
+                Self.containsHEVCKeyFrameNAL(UnsafeRawBufferPointer(rebasing: buffer[headerBytes...]))
+            }
+        }
+        if isKeyFrame {
+            frame[ScreenProtocol.lengthPrefixBytes] = FrameTag.keyFrame.rawValue
+        }
         output(.frame(EncodedFrame(
             frame: frame,
             isKeyFrame: isKeyFrame,
             format: CMSampleBufferGetFormatDescription(sampleBuffer),
             encodeNanos: encodeNanos
         )))
+    }
+
+    /// Returns true when 4-byte length-prefixed HEVC NAL units contain an IRAP slice:
+    /// BLA (16–18), IDR (19–20), or CRA (21). Works even when VideoToolbox marks CRA with
+    /// `NotSync` (with reordering off, there are no leading pictures depending on prior frames).
+    static func containsHEVCKeyFrameNAL(_ hvccPayload: UnsafeRawBufferPointer) -> Bool {
+        var offset = 0
+        let count = hvccPayload.count
+        while offset + 4 <= count {
+            let nalLen = (Int(hvccPayload[offset]) << 24)
+                | (Int(hvccPayload[offset + 1]) << 16)
+                | (Int(hvccPayload[offset + 2]) << 8)
+                | Int(hvccPayload[offset + 3])
+            offset += 4
+            guard nalLen > 0, nalLen <= count - offset else {
+                return false
+            }
+            let nalType = (hvccPayload[offset] >> 1) & 0x3F
+            if (16...21).contains(nalType) {
+                return true
+            }
+            offset += nalLen
+        }
+        return false
+    }
+
+    static func containsHEVCKeyFrameNAL(_ hvccPayload: Data) -> Bool {
+        hvccPayload.withUnsafeBytes { Self.containsHEVCKeyFrameNAL($0) }
     }
 
     /// A frame is an IDR unless its attachments say `NotSync`.
@@ -306,5 +354,49 @@ enum AvcConfig {
             record.append(set)
         }
         return record
+    }
+}
+
+/// Extracts the `hvcC` decoder configuration record (ISO/IEC 14496-15) from an HEVC format
+/// description, confirming 4-byte NAL length prefixes (`lengthSizeMinusOne = 3`) and VPS/SPS/PPS.
+enum HevcConfig {
+    static func record(from format: CMFormatDescription) -> Data? {
+        var count = 0
+        var nalHeaderLength: Int32 = 0
+        let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            format,
+            parameterSetIndex: 0,
+            parameterSetPointerOut: nil,
+            parameterSetSizeOut: nil,
+            parameterSetCountOut: &count,
+            nalUnitHeaderLengthOut: &nalHeaderLength
+        )
+        guard status == noErr, count >= 3 else { return nil }
+        if nalHeaderLength != 4 {
+            connLog("the HEVC encoder uses \(nalHeaderLength)-byte NAL lengths, not 4")
+            return nil
+        }
+        guard let atoms = CMFormatDescriptionGetExtension(
+            format,
+            extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+        ) as? [String: Any],
+            let record = atoms["hvcC"] as? Data,
+            record.count >= 23,
+            record[record.startIndex] == 1,
+            (record[record.startIndex + 21] & 0x03) == 3
+        else {
+            return nil
+        }
+        return record
+    }
+}
+
+/// Builds the decoder configuration record (`avcC` or `hvcC`) for a negotiated codec.
+enum DecoderConfig {
+    static func record(for codec: VideoCodec, from format: CMFormatDescription) -> Data? {
+        switch codec {
+        case .h264: return AvcConfig.record(from: format)
+        case .hevc: return HevcConfig.record(from: format)
+        }
     }
 }

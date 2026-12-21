@@ -421,8 +421,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (351, 261, 87, 6, 46))
-        self.assertEqual(c["swamp_exercised"], 351)
+                         (352, 262, 87, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 352)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])
@@ -491,8 +491,9 @@ class RealTree(unittest.TestCase):
         # batches.
         self.assertEqual(ops["task-annotator-batch-create"]["use"]["in_tree"], "none")
         # 8D-1a Pt2c-i: Station's eight Hub annotation routes leave the uncalled set (290 before); 8D-1a Pt2c-ii: its
-        # screenshot upload too (282 before); 8C-1b adds task:annotator-batch:create, which nothing in the tree calls yet.
-        self.assertEqual(k["no_in_tree_client_ids"], 282)
+        # screenshot upload too (282 before); 8C-1b adds task:annotator-batch:create; hub-adopt adds node:agent:remove,
+        # which nothing in the tree calls yet.
+        self.assertEqual(k["no_in_tree_client_ids"], 283)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

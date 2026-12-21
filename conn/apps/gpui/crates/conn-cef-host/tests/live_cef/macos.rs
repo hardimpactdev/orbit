@@ -1,7 +1,10 @@
 //! One bounded `conn-cef-host --backend cef --test-hooks` session in disposable socket and
 //! profile directories, a local HTTP server on two sites (`127.0.0.1` and `localhost`, so a
-//! navigation between them swaps renderer processes), and five scenarios run in order through
-//! one [`HostProxy`].
+//! navigation between them swaps renderer processes), and the scenarios run in order through
+//! one [`HostProxy`]. The host watches AppKit for its whole life; the last scenario proves it never
+//! created or showed a native window, through every dialog, picker, download, right-click menu
+//! and offscreen DevTools companion before it. The DevTools scenarios also prove the host never
+//! listens on a TCP debugging port.
 
 #![expect(
     clippy::expect_used,
@@ -12,8 +15,10 @@
 use conn_web::ipc::PeerRequirement;
 use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
 use conn_web_proto::{
-    ClientToHost, DocumentId, ExecuteJs, Hello, HostToClient, JsOutcome, OpaqueBlob, PageId,
-    PagePolicy, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate, ScriptWorld,
+    ClientToHost, ContextMenuEntry, ContextMenuReply, ContextMenuRequest, DialogKind,
+    DialogRequest, DocumentId, ExecuteJs, Hello, HostToClient, INSPECT_COMMAND_ID, InputEvent,
+    JsOutcome, Modifiers, MouseButton, OpaqueBlob, PageId, PagePolicy, PickerMode, PickerRequest,
+    PointerPhase, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate, ScriptWorld,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -35,6 +40,8 @@ const JS_TIMEOUT_MS: u32 = 10_000;
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 400;
 const TOKEN_PLACEHOLDER: &str = "__CONN_TOKEN__";
+/// What `/download` serves.
+const DOWNLOAD_BODY: &str = "conn-live-download-body";
 
 type Scenario = fn(&mut Session);
 
@@ -62,6 +69,47 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     (
         "a_crashed_or_hung_renderer_fails_closed",
         a_crashed_or_hung_renderer_fails_closed,
+    ),
+    (
+        "js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled",
+        js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled,
+    ),
+    (
+        "file_pickers_route_to_the_controller",
+        file_pickers_route_to_the_controller,
+    ),
+    (
+        "downloads_save_where_the_controller_says_or_nowhere",
+        downloads_save_where_the_controller_says_or_nowhere,
+    ),
+    (
+        "devtools_opens_offscreen_and_bridges_real_frontend_cdp",
+        devtools_opens_offscreen_and_bridges_real_frontend_cdp,
+    ),
+    (
+        "right_click_inspect_reveals_the_node_under_a_scrolled_point",
+        right_click_inspect_reveals_the_node_under_a_scrolled_point,
+    ),
+    (
+        "automation_and_the_frontend_share_the_session_without_cross_talk",
+        automation_and_the_frontend_share_the_session_without_cross_talk,
+    ),
+    (
+        "devtools_and_menus_follow_the_controller_lifecycle",
+        devtools_and_menus_follow_the_controller_lifecycle,
+    ),
+    (
+        "closing_devtools_never_leaves_the_page_paused_or_inspecting",
+        closing_devtools_never_leaves_the_page_paused_or_inspecting,
+    ),
+    (
+        "devtools_opens_no_debugging_port",
+        devtools_opens_no_debugging_port,
+    ),
+    // Last: it covers every scenario before it.
+    (
+        "no_native_window_was_created_or_shown",
+        no_native_window_was_created_or_shown,
     ),
 ];
 
@@ -147,7 +195,7 @@ struct Session {
     /// `http://localhost:<port>`: another site, so another renderer process.
     site_b: String,
     next_request: u64,
-    _root: tempfile::TempDir,
+    root_dir: tempfile::TempDir,
 }
 
 impl Session {
@@ -203,8 +251,13 @@ impl Session {
             site_a: format!("http://127.0.0.1:{port}"),
             site_b: format!("http://localhost:{port}"),
             next_request: 1 << 40,
-            _root: root,
+            root_dir: root,
         }
+    }
+
+    /// The session's disposable root: sockets, profile and test files.
+    fn root(&self) -> PathBuf {
+        self.root_dir.path().to_path_buf()
     }
 
     fn request_id(&mut self) -> RequestId {
@@ -241,6 +294,53 @@ impl Session {
             HostToClient::DocumentCommitted(commit) if commit.page == page && commit.url == url => {
                 Some(commit.document)
             }
+            _ => None,
+        })
+    }
+
+    /// Waits for `page`'s next dialog.
+    fn dialog(&self, page: PageId) -> DialogRequest {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Dialog(dialog) if dialog.page == page => Some(dialog.clone()),
+            _ => None,
+        })
+    }
+
+    /// Waits for `page`'s next picker.
+    fn picker(&self, page: PageId) -> PickerRequest {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Picker(picker) if picker.page == page => Some(picker.clone()),
+            _ => None,
+        })
+    }
+
+    /// Waits for a `StaleReply` refusal.
+    fn stale_reply(&self) {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::Rejected {
+                reason: RejectReason::StaleReply,
+                ..
+            } => Some(()),
+            _ => None,
+        });
+    }
+
+    /// Waits for `parent`'s DevTools companion to be announced; returns it.
+    fn devtools_attached(&self, parent: PageId) -> PageId {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::DevToolsAttached {
+                parent: p,
+                snapshot,
+                ..
+            } if *p == parent => Some(snapshot.page),
+            _ => None,
+        })
+    }
+
+    /// Waits for `page`'s next right-click menu.
+    fn menu(&self, page: PageId) -> ContextMenuRequest {
+        wait_event(&self.proxy, |event| match event {
+            HostToClient::ContextMenu(menu) if menu.page == page => Some(menu.clone()),
             _ => None,
         })
     }
@@ -356,6 +456,79 @@ fn wait_pixel(page: &mut PageHandle, want: impl Fn([u8; 4]) -> bool) -> (u64, [u
     panic!("no frame with the wanted centre pixel; last {last:?}");
 }
 
+/// Clicks the view at (`x`, `y`): a trusted user gesture.
+fn click(page: &mut PageHandle, x: f32, y: f32) {
+    let modifiers = Modifiers::default();
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    page.input(InputEvent::Pointer {
+        phase: PointerPhase::Move,
+        x,
+        y,
+        modifiers,
+    })
+    .expect("move");
+    for down in [true, false] {
+        page.input(InputEvent::Button {
+            button: MouseButton::Left,
+            down,
+            clicks: 1,
+            x,
+            y,
+            modifiers,
+        })
+        .expect("click");
+    }
+}
+
+/// Polls `source` until its value is `want`.
+fn wait_value(page: &PageHandle, document: DocumentId, origin: &str, source: &str, want: &Value) {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let got = value(page, document, origin, &main_world(), source);
+        if &got == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{source:?} stayed {got}, never {want}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A file under `dir` (at most `depth` levels down) whose name contains `name`.
+fn find_named(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().contains(name) {
+            return Some(path);
+        }
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir
+            && depth > 0
+            && let Some(found) = find_named(&path, name, depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// What the host's native window observer saw since the host started.
+fn native_windows(page: &PageHandle) -> Value {
+    hook(page, "ConnHost.nativeWindows")
+}
+
+fn assert_no_native_windows(page: &PageHandle, label: &str) {
+    let seen = native_windows(page);
+    assert_eq!(
+        seen["total"],
+        json!(0),
+        "{label}: the host created or showed native windows: {seen}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // The local web server
 // ---------------------------------------------------------------------------------------------
@@ -391,6 +564,28 @@ fn respond(mut stream: TcpStream) {
         .next()
         .unwrap_or("/")
         .to_owned();
+    let query = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|target| target.split_once('?'))
+        .map_or("", |(_, query)| query)
+        .to_owned();
+    if path == "/download" {
+        // An attachment named by the query (`name=<file>`).
+        let name = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("name="))
+            .unwrap_or("download.bin");
+        let body = DOWNLOAD_BODY;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return;
+    }
     let (status, body) = match path.as_str() {
         "/plain" => (
             "200 OK",
@@ -404,6 +599,34 @@ fn respond(mut stream: TcpStream) {
              window.__firstSaw = window.__connSetup ? window.__connSetup.token : null;\
              window.__order = (window.__order || []).concat([\"inline\"]);\
              </script></head><body>order</body></html>",
+        ),
+        "/dialogs" => (
+            "200 OK",
+            "<!doctype html><html><head><title>dialogs</title><script>\
+             window.__log = [];\
+             window.addEventListener('beforeunload', (e) => {\
+               if (window.__guard) { e.preventDefault(); e.returnValue = 'stay'; }\
+             });\
+             </script></head><body style=\"margin:0;height:100vh\">dialogs</body></html>",
+        ),
+        "/inspect" => (
+            "200 OK",
+            "<!doctype html><html><head><title>inspect-fixture</title></head>\
+             <body style=\"margin:0\">\
+             <div id=\"spacer\" style=\"height:1500px;background:rgb(255,255,255)\">top</div>\
+             <div id=\"deep-target\" style=\"height:300px;background:rgb(0,128,0)\">deep</div>\
+             <div id=\"after\" style=\"height:1500px\">after</div></body></html>",
+        ),
+        "/picker" => (
+            "200 OK",
+            "<!doctype html><html><head><title>picker</title></head><body style=\"margin:0\">\
+             <input id=\"f\" type=\"file\" accept=\".txt,image/png\" \
+             style=\"position:fixed;left:0;top:0;width:100vw;height:100vh;opacity:0.01\">\
+             <script>window.__events = [];\
+             f.addEventListener('change', () => __events.push('change:' + \
+               [...f.files].map((x) => x.name + '/' + x.size).join(',')));\
+             f.addEventListener('cancel', () => __events.push('cancel'));</script>\
+             </body></html>",
         ),
         _ => ("404 Not Found", "<!doctype html><title>missing</title>"),
     };
@@ -900,4 +1123,950 @@ fn a_crashed_or_hung_renderer_fails_closed(session: &mut Session) {
         "answered near its timeout"
     );
     page.evict().expect("evict");
+}
+
+/// (7) `alert`, `confirm`, `prompt` and `beforeunload` (keeping `is_reload`) reach the controller
+/// as `DialogRequest`s and its `DialogReply` resolves them in the page; each is answered once. A
+/// dialog whose controller disconnects is cancelled at once, and one CEF dismisses on navigation
+/// is forgotten: neither leaves the page hanging.
+fn js_dialogs_route_to_the_controller_and_lost_ones_are_cancelled(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/dialogs?round=1"));
+    let id = page.id();
+    let run = |page: &PageHandle, source: &str| {
+        value(page, document, &origin, &main_world(), source);
+    };
+
+    run(
+        &page,
+        "setTimeout(() => { alert('hello'); __log.push('alerted'); }, 0); 1",
+    );
+    let alert = session.dialog(id);
+    assert_eq!(
+        alert.kind,
+        DialogKind::Alert {
+            message: "hello".into()
+        },
+        "alert"
+    );
+    assert_eq!(
+        (alert.document, alert.origin.as_str()),
+        (document, origin.as_str()),
+        "the dialog names its document and origin"
+    );
+    page.reply_dialog(alert.id, true, None).expect("reply");
+
+    for accept in [false, true] {
+        run(
+            &page,
+            "setTimeout(() => { __log.push(confirm('sure?')); }, 0); 1",
+        );
+        let confirm = session.dialog(id);
+        assert_eq!(
+            confirm.kind,
+            DialogKind::Confirm {
+                message: "sure?".into()
+            },
+            "confirm"
+        );
+        page.reply_dialog(confirm.id, accept, None).expect("reply");
+    }
+
+    run(
+        &page,
+        "setTimeout(() => { __log.push(prompt('name?', 'anon')); }, 0); 1",
+    );
+    let prompt = session.dialog(id);
+    assert_eq!(
+        prompt.kind,
+        DialogKind::Prompt {
+            message: "name?".into(),
+            default_text: "anon".into()
+        },
+        "prompt keeps its default text"
+    );
+    page.reply_dialog(prompt.id, true, Some("conn".into()))
+        .expect("reply");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "__log",
+        &json!(["alerted", false, true, "conn"]),
+    );
+    page.reply_dialog(prompt.id, false, None).expect("reply");
+    session.stale_reply();
+
+    // `beforeunload` needs a user gesture first. A cancelled reload keeps the document.
+    click(&mut page, 20.0, 20.0);
+    run(&page, "window.__guard = true; 1");
+    page.send_with_epoch(|page, epoch| ClientToHost::History {
+        page,
+        epoch,
+        delta: 0,
+    })
+    .expect("reload");
+    let reload = session.dialog(id);
+    assert_eq!(
+        reload.kind,
+        DialogKind::BeforeUnload { is_reload: true },
+        "a reload keeps is_reload"
+    );
+    page.reply_dialog(reload.id, false, None).expect("stay");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "[window.__guard, __log.length]",
+        &json!([true, 4]),
+    );
+    let next = format!("{origin}/dialogs?round=2");
+    page.navigate(&next).expect("navigate");
+    let leave = session.dialog(id);
+    assert_eq!(
+        leave.kind,
+        DialogKind::BeforeUnload { is_reload: false },
+        "leaving is not a reload"
+    );
+    page.reply_dialog(leave.id, true, None).expect("leave");
+    let document = session.committed(id, &next);
+
+    // A controller that disconnects with a dialog open: cancelled at once, not left to hang.
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "setTimeout(() => { window.__answer = confirm('still there?'); }, 0); 1",
+    );
+    let lost = session.dialog(id);
+    drop(page);
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    drop(old);
+    let page = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("reattach");
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "window.__answer"),
+        json!(false),
+        "the lost controller's dialog was cancelled, and the page runs on"
+    );
+    page.reply_dialog(lost.id, true, None).expect("late reply");
+    session.stale_reply();
+
+    // A dialog still open when the page navigates elsewhere is dismissed with its document.
+    value(
+        &page,
+        document,
+        &origin,
+        &main_world(),
+        "setTimeout(() => { alert('going'); }, 0); 1",
+    );
+    let going = session.dialog(id);
+    let elsewhere = format!("{}/plain?dismissed", session.site_b);
+    let replacement = session.navigate(&page, &elsewhere);
+    page.reply_dialog(going.id, true, None).expect("late reply");
+    session.stale_reply();
+    assert_eq!(
+        value(
+            &page,
+            replacement,
+            &session.site_b,
+            &main_world(),
+            "document.title"
+        ),
+        json!("plain"),
+        "the replacement document runs"
+    );
+    assert_no_native_windows(&page, "dialogs");
+    page.close().expect("close");
+}
+
+/// (8) `<input type="file">` reaches the controller as a `PickerRequest`; its `PickerReply`
+/// selects a file, and an empty one cancels.
+fn file_pickers_route_to_the_controller(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/picker"));
+    let id = page.id();
+    let chosen = session.dir.join("chosen.txt");
+    std::fs::write(&chosen, b"twelve bytes").expect("write chosen file");
+
+    click(&mut page, 100.0, 100.0);
+    let picker = session.picker(id);
+    assert_eq!(picker.mode, PickerMode::Open, "a single-file picker");
+    assert!(
+        picker.accept_types.iter().any(|t| t == ".txt"),
+        "accept types reach the controller: {:?}",
+        picker.accept_types
+    );
+    page.reply_picker(picker.id, vec![chosen.to_string_lossy().into_owned()])
+        .expect("reply");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "__events",
+        &json!(["change:chosen.txt/12"]),
+    );
+    page.reply_picker(picker.id, Vec::new())
+        .expect("late reply");
+    session.stale_reply();
+
+    click(&mut page, 100.0, 100.0);
+    let again = session.picker(id);
+    assert_ne!(again.id, picker.id, "every picker has its own id");
+    page.reply_picker(again.id, Vec::new()).expect("cancel");
+    wait_value(
+        &page,
+        document,
+        &origin,
+        "[__events, f.files.length]",
+        &json!([["change:chosen.txt/12", "cancel"], 1]),
+    );
+    assert_no_native_windows(&page, "pickers");
+    page.close().expect("close");
+}
+
+/// (9) A download asks the controller where to save (`PickerMode::Save` with the suggested
+/// name) and saves exactly there with no Save panel; cancelled, it writes nothing anywhere.
+fn downloads_save_where_the_controller_says_or_nowhere(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (page, document) = session.create(&format!("{origin}/plain?downloads"));
+    let id = page.id();
+    let tag = std::process::id();
+    let saved_name = format!("conn-live-saved-{tag}.txt");
+    let target = session.dir.join("downloads");
+    std::fs::create_dir_all(&target).expect("downloads dir");
+    let destination = target.join("chosen-destination.txt");
+
+    page.navigate(&format!("{origin}/download?name={saved_name}"))
+        .expect("download");
+    let save = session.picker(id);
+    assert_eq!(save.mode, PickerMode::Save, "a download is a save picker");
+    assert_eq!(
+        save.default_name.as_deref(),
+        Some(saved_name.as_str()),
+        "the suggested name reaches the controller"
+    );
+    page.reply_picker(save.id, vec![destination.to_string_lossy().into_owned()])
+        .expect("save");
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while std::fs::read_to_string(&destination).ok().as_deref() != Some(DOWNLOAD_BODY) {
+        assert!(
+            Instant::now() < deadline,
+            "the download never reached the chosen path"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let cancelled_name = format!("conn-live-cancelled-{tag}.txt");
+    page.navigate(&format!("{origin}/download?name={cancelled_name}"))
+        .expect("download");
+    let cancel = session.picker(id);
+    assert_eq!(
+        cancel.default_name.as_deref(),
+        Some(cancelled_name.as_str()),
+        "the suggested name reaches the controller"
+    );
+    page.reply_picker(cancel.id, Vec::new()).expect("cancel");
+    page.reply_picker(cancel.id, Vec::new())
+        .expect("late reply");
+    session.stale_reply();
+    // Give a wrongly continued download time to land, then look where it could: the chosen
+    // folder, the session's directories (the profile too), and the temporary directory CEF
+    // falls back to for an empty path. (`~/Downloads` is TCC-protected: reading it would block
+    // on a consent prompt, and the host never names it.)
+    std::thread::sleep(Duration::from_secs(2));
+    for place in [session.root(), std::env::temp_dir()] {
+        if let Some(found) = find_named(&place, &cancelled_name, 3) {
+            panic!("a cancelled download wrote {}", found.display());
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(&target).map(Iterator::count).ok(),
+        Some(1),
+        "only the saved download is in the chosen folder"
+    );
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "location.search"),
+        json!("?downloads"),
+        "the page stays on its document and runs on"
+    );
+    assert_no_native_windows(&page, "downloads");
+    page.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offscreen DevTools and right-click menus
+// ---------------------------------------------------------------------------------------------
+
+/// Runs `expression` on `page`'s own DevTools target (for a companion: in the frontend itself)
+/// and returns its value.
+fn evaluate(page: &PageHandle, expression: &str) -> Value {
+    match page
+        .cdp(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true,
+                "includeCommandLineAPI": true,
+            }),
+        )
+        .expect("Runtime.evaluate")
+    {
+        conn_web_proto::CdpOutcome::Ok { result } => {
+            assert!(
+                result.get("exceptionDetails").is_none(),
+                "{expression:?} threw: {result}"
+            );
+            result["result"]["value"].clone()
+        }
+        other => panic!("{expression:?}: {other:?}"),
+    }
+}
+
+/// Polls `read` until `want` accepts its value.
+fn wait_until(what: &str, mut read: impl FnMut() -> Value, want: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let got = read();
+        if want(&got) {
+            return got;
+        }
+        assert!(Instant::now() < deadline, "{what}: stayed {got}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn devtools_state(page: &PageHandle) -> Value {
+    hook(page, "ConnHost.devtools")
+}
+
+/// Waits until the page's DevTools frontend has its DOM and Overlay agents on the page.
+fn wait_frontend_ready(page: &PageHandle) -> Value {
+    wait_until(
+        "the DevTools frontend becomes ready",
+        || devtools_state(page),
+        |state| state["bridge"]["ready"] == json!(true),
+    )
+}
+
+/// The frontend's own protocol client: `body` runs with `SDK` and the inspected page's `target`.
+fn frontend_sdk(body: &str) -> String {
+    format!(
+        "(async () => {{ \
+           const SDK = await import('devtools://devtools/bundled/core/sdk/sdk.js'); \
+           const target = SDK.TargetManager.TargetManager.instance().primaryPageTarget(); \
+           {body} \
+         }})()"
+    )
+}
+
+/// Right-clicks the view at (`x`, `y`) with real right-button input.
+fn right_click(page: &mut PageHandle, x: f32, y: f32) {
+    let modifiers = Modifiers::default();
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    page.input(InputEvent::Pointer {
+        phase: PointerPhase::Move,
+        x,
+        y,
+        modifiers,
+    })
+    .expect("move");
+    for down in [true, false] {
+        page.input(InputEvent::Button {
+            button: MouseButton::Right,
+            down,
+            clicks: 1,
+            x,
+            y,
+            modifiers,
+        })
+        .expect("right click");
+    }
+}
+
+fn has_inspect(menu: &ContextMenuRequest) -> bool {
+    menu.entries.iter().any(|entry| {
+        matches!(
+            entry,
+            ContextMenuEntry::Item {
+                command_id: INSPECT_COMMAND_ID,
+                enabled: true,
+                ..
+            }
+        )
+    })
+}
+
+/// The id of the node `$0` (the node selected in the Elements panel) names in the page.
+fn selected_in_elements(page: &PageHandle) -> Value {
+    evaluate(
+        page,
+        "typeof $0 === 'undefined' || !$0 ? null : ($0.id || $0.nodeName)",
+    )
+}
+
+/// (10) DevTools opens as an offscreen companion page with its own frame ring, announced before
+/// its ring, and the real bundled frontend talks CDP to the inspected page through the bridge.
+fn devtools_opens_offscreen_and_bridges_real_frontend_cdp(session: &mut Session) {
+    let url = format!("{}/inspect?direct", session.site_a);
+    let (page, _) = session.create(&url);
+    let id = page.id();
+    page.open_devtools(None).expect("open DevTools");
+    let companion = session.devtools_attached(id);
+    let mut devtools = page.devtools().expect("a usable companion handle");
+    assert_eq!(
+        devtools.id(),
+        companion,
+        "the handle is the announced companion"
+    );
+    assert_eq!(
+        devtools.devtools_parent(),
+        Some(id),
+        "the companion knows its parent"
+    );
+    assert_eq!(
+        devtools.epoch(),
+        page.epoch(),
+        "the parent's epoch drives it"
+    );
+    let snapshot = devtools.snapshot().expect("companion snapshot");
+    assert_eq!(
+        snapshot.url,
+        conn_web::host_page::DEVTOOLS_FRONTEND_URL,
+        "the companion runs the bundled frontend"
+    );
+
+    // The frontend's own CDP request reaches the inspected page, not the frontend's document.
+    let state = wait_frontend_ready(&page);
+    assert!(
+        state["bridge"]["requests"].as_u64().unwrap_or(0) > 5,
+        "the frontend sent its own protocol traffic: {state}"
+    );
+    let title = evaluate(
+        &devtools,
+        &frontend_sdk(
+            "const r = await target.runtimeAgent().invoke_evaluate({ \
+               expression: 'document.title + \"|\" + location.pathname', returnByValue: true }); \
+             return r.result.value;",
+        ),
+    );
+    assert_eq!(
+        title,
+        json!("inspect-fixture|/inspect"),
+        "a frontend-originated request is answered by its target"
+    );
+    assert_eq!(
+        evaluate(&devtools, "document.title"),
+        json!("DevTools"),
+        "the companion's own target is the frontend"
+    );
+    let state = devtools_state(&page);
+    let records = state["bridge"]["records"].as_array().expect("records");
+    assert!(
+        records
+            .iter()
+            .any(|r| r["method"] == "Runtime.evaluate" && r["outcome"] == "ok"),
+        "the bridge carried the frontend's Runtime.evaluate and its reply: {state}"
+    );
+
+    // The companion paints into its own ring: its pixels follow the frontend's document.
+    let red = |px: [u8; 4]| px[2] > 200 && px[1] < 50 && px[0] < 50;
+    let blue = |px: [u8; 4]| px[0] > 200 && px[1] < 50 && px[2] < 50;
+    evaluate(
+        &devtools,
+        "const d = document.createElement('div'); d.id = '__probe'; \
+         d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgb(255,0,0)'; \
+         document.body.appendChild(d); 1",
+    );
+    let (first, _) = wait_pixel(&mut devtools, red);
+    evaluate(
+        &devtools,
+        "document.getElementById('__probe').style.background = 'rgb(0,0,255)'; 1",
+    );
+    let (second, _) = wait_pixel(&mut devtools, blue);
+    assert!(second > first, "the companion's ring advanced");
+    evaluate(&devtools, "document.getElementById('__probe').remove(); 1");
+    assert_no_native_windows(&page, "direct DevTools");
+    drop(devtools);
+    page.close().expect("close");
+}
+
+/// (11) A real right-click on a scrolled page reaches the controller as a menu; choosing Inspect
+/// reveals exactly the node under the point in the Elements panel.
+fn right_click_inspect_reveals_the_node_under_a_scrolled_point(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, document) = session.create(&format!("{origin}/inspect?menu"));
+    let id = page.id();
+    assert_eq!(
+        value(
+            &page,
+            document,
+            &origin,
+            &main_world(),
+            "window.scrollTo(0, 1300); window.scrollY"
+        ),
+        json!(1300),
+        "the fixture scrolled"
+    );
+    // View y 300 is document y 1600: inside #deep-target (1500..1800), and #spacer unscrolled.
+    right_click(&mut page, 100.0, 300.0);
+    let menu = session.menu(id);
+    assert_eq!(menu.document, document, "the menu names its document");
+    assert_eq!(
+        menu.epoch,
+        page.epoch().expect("controller"),
+        "the menu names its controller epoch"
+    );
+    assert_eq!(
+        (menu.x, menu.y),
+        (100.0, 300.0),
+        "the menu names the right-click point"
+    );
+    assert!(
+        has_inspect(&menu),
+        "the menu offers Inspect: {:?}",
+        menu.entries
+    );
+    page.reply_menu(menu.id, Some(INSPECT_COMMAND_ID))
+        .expect("choose Inspect");
+    let companion = session.devtools_attached(id);
+    let devtools = page
+        .devtools()
+        .expect("a companion handle for a menu-initiated open");
+    assert_eq!(
+        devtools.id(),
+        companion,
+        "the handle is the announced companion"
+    );
+
+    wait_until(
+        "Elements selects the node under the point",
+        || selected_in_elements(&page),
+        |selected| selected == "deep-target",
+    );
+    let state = devtools_state(&page);
+    let inspect = &state["inspect"];
+    assert_eq!(inspect["view_point"], json!([100.0, 300.0]), "{state}");
+    assert_eq!(inspect["document_point"], json!([100.0, 1600.0]), "{state}");
+    assert_eq!(inspect["delivered"], json!(true), "{state}");
+    let node = inspect["backend_node_id"].clone();
+    // The frontend's own selection is that very node.
+    let shown = evaluate(
+        &devtools,
+        &frontend_sdk(
+            "const UI = await import('devtools://devtools/bundled/ui/legacy/legacy.js'); \
+             const node = UI.Context.Context.instance().flavor(SDK.DOMModel.DOMNode); \
+             return node ? [node.backendNodeId(), node.getAttribute('id')] : null;",
+        ),
+    );
+    assert_eq!(
+        shown,
+        json!([node, "deep-target"]),
+        "Elements shows the node"
+    );
+    assert_eq!(
+        value(&page, document, &origin, &main_world(), "window.scrollY"),
+        json!(1300),
+        "inspecting does not scroll the page"
+    );
+    assert_no_native_windows(&page, "right-click Inspect");
+    drop(devtools);
+    page.close().expect("close");
+}
+
+/// (12) Automation CDP and the DevTools frontend run at once on the page's one session, with
+/// overlapping request ids, and every reply reaches only its own requester.
+fn automation_and_the_frontend_share_the_session_without_cross_talk(session: &mut Session) {
+    let (page, _) = session.create(&format!("{}/inspect?concurrent", session.site_a));
+    let id = page.id();
+    page.open_devtools(None).expect("open DevTools");
+    session.devtools_attached(id);
+    let devtools = page.devtools().expect("companion");
+    wait_frontend_ready(&page);
+    assert_eq!(
+        evaluate(
+            &devtools,
+            &frontend_sdk(
+                "window.__work = (async () => { const out = []; \
+                   for (let i = 0; i < 40; i++) { \
+                     const batch = await Promise.all([0, 1, 2, 3, 4].map((j) => \
+                       target.runtimeAgent().invoke_evaluate({ \
+                         expression: `'frontend-${i}-${j}|' + document.title`, \
+                         returnByValue: true }))); \
+                     out.push(...batch.map((r) => r.result.value)); } \
+                   return out; })(); \
+                 return 'started';"
+            )
+        ),
+        json!("started"),
+        "the frontend workload started"
+    );
+    for i in 0..120 {
+        let expression = format!("'automation-{i}|' + document.title");
+        assert_eq!(
+            evaluate(&page, &expression),
+            json!(format!("automation-{i}|inspect-fixture")),
+            "automation reply {i} is its own"
+        );
+    }
+    let frontend = evaluate(&devtools, "window.__work");
+    let frontend = frontend.as_array().expect("frontend results");
+    assert_eq!(frontend.len(), 200, "every frontend request was answered");
+    for (n, got) in frontend.iter().enumerate() {
+        assert_eq!(
+            got,
+            &json!(format!("frontend-{}-{}|inspect-fixture", n / 5, n % 5)),
+            "frontend reply {n} is its own"
+        );
+    }
+    let state = devtools_state(&page);
+    let records = state["bridge"]["records"].as_array().expect("records");
+    let frontend_ids: std::collections::BTreeSet<i64> =
+        records.iter().filter_map(|r| r["id"].as_i64()).collect();
+    let upstream: Vec<(i64, i64)> = records
+        .iter()
+        .filter_map(|r| Some((r["id"].as_i64()?, r["upstream"].as_i64()?)))
+        .collect();
+    assert!(
+        upstream.iter().any(|(own, up)| own != up),
+        "frontend ids travel under remapped ids: {upstream:?}"
+    );
+    assert!(
+        upstream
+            .iter()
+            .any(|(own, up)| own != up && frontend_ids.contains(up)),
+        "an upstream id equals another frontend request's own id (they overlap)"
+    );
+    assert_eq!(
+        state["bridge"]["undelivered"],
+        json!(0),
+        "every reply and event reached the frontend: {state}"
+    );
+    assert_no_native_windows(&page, "concurrent CDP");
+    drop(devtools);
+    page.close().expect("close");
+}
+
+/// (13) DevTools is reused on repeat opens and closes with `CloseDevTools`, its parent and its
+/// controller; menus and replies never outlive the controller they were offered to.
+fn devtools_and_menus_follow_the_controller_lifecycle(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let (mut page, _) = session.create(&format!("{origin}/inspect?lifecycle"));
+    let id = page.id();
+
+    // Repeat open reuses the companion.
+    page.open_devtools(None).expect("open");
+    let first = session.devtools_attached(id);
+    page.open_devtools(Some((10.0, 10.0))).expect("open again");
+    assert_eq!(session.devtools_attached(id), first, "reused");
+    wait_until(
+        "the parent's snapshot names its companion",
+        || json!(page.snapshot().and_then(|s| s.devtools).map(|p| p.0)),
+        |c| c == &json!(first.0),
+    );
+
+    // Close: the companion goes, its bridge is torn down with nothing left pending.
+    page.close_devtools().expect("close DevTools");
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::PageClosed { page: p, .. } if *p == first => Some(()),
+        _ => None,
+    });
+    let state = devtools_state(&page);
+    assert_eq!(state["open"], json!(false), "{state}");
+    assert_eq!(state["retired"]["companion"], json!(first.0), "{state}");
+    assert_eq!(state["retired"]["pending"], json!(0), "{state}");
+    assert_eq!(state["retired"]["open"], json!(false), "{state}");
+    page.open_devtools(None).expect("reopen");
+    let second = session.devtools_attached(id);
+    assert_ne!(second, first, "a reopened companion is a new page");
+
+    // A companion's control cannot be taken on its own.
+    let observer = connect(&session.dir);
+    match observer.attach(second, Role::Controller) {
+        Err(ProxyError::Rejected(RejectReason::InvalidArgument)) => {}
+        other => panic!("taking a companion's control: {other:?}"),
+    }
+
+    // A menu open at takeover is cancelled, and no reply to it is ever honoured.
+    right_click(&mut page, 50.0, 50.0);
+    let menu = session.menu(id);
+    let old_epoch = page.epoch().expect("controller");
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    let page2 = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("take over");
+    // The old controller is told both: its menu closed, and its DevTools closed.
+    let mut told = std::collections::BTreeSet::new();
+    while told.len() < 2 {
+        told.insert(wait_event(&old, |event| match event {
+            HostToClient::ContextMenuClosed { id: m, .. } if *m == menu.id => Some("menu"),
+            HostToClient::PageClosed { page: p, .. } if *p == second => Some("devtools"),
+            _ => None,
+        }));
+    }
+    old.send(&ClientToHost::ContextMenuReply(ContextMenuReply {
+        id: menu.id,
+        epoch: old_epoch,
+        command: Some(INSPECT_COMMAND_ID),
+    }))
+    .expect("stale reply");
+    wait_event(&old, |event| match event {
+        HostToClient::Rejected {
+            reason: RejectReason::StaleReply | RejectReason::NotController,
+            ..
+        } => Some(()),
+        _ => None,
+    });
+    page2
+        .reply_menu(menu.id, Some(INSPECT_COMMAND_ID))
+        .expect("late reply");
+    session.stale_reply();
+    assert_eq!(
+        page2.snapshot().and_then(|s| s.devtools),
+        None,
+        "a stale Inspect opened nothing"
+    );
+    let state = devtools_state(&page2);
+    assert_eq!(
+        state["open"],
+        json!(false),
+        "takeover closed DevTools: {state}"
+    );
+
+    // The parent's close closes its companion.
+    page2.open_devtools(None).expect("open");
+    let third = session.devtools_attached(id);
+    page2.close().expect("close parent");
+    let mut closed = std::collections::BTreeSet::new();
+    while closed.len() < 2 {
+        closed.insert(wait_event(&session.proxy, |event| match event {
+            HostToClient::PageClosed { page: p, .. } if *p == third || *p == id => Some(*p),
+            _ => None,
+        }));
+    }
+    drop(page);
+    drop(old);
+    drop(observer);
+}
+
+/// Arms what a user leaves behind in DevTools, through the real frontend: a click event-listener
+/// breakpoint, the element picker's inspect mode, and a pause the page then hits. Returns once
+/// the page is paused, after proving a script cannot run.
+fn freeze_through_the_frontend(
+    session: &Session,
+    page: &mut PageHandle,
+    document: DocumentId,
+    origin: &str,
+) -> PageHandle {
+    let id = page.id();
+    assert_eq!(
+        value(
+            page,
+            document,
+            origin,
+            &main_world(),
+            "window.__clicks = 0; window.__ran = 0; \
+             document.addEventListener('click', () => { window.__clicks += 1; }); 1"
+        ),
+        json!(1),
+        "the page counts its clicks"
+    );
+    page.send_with_epoch(|page, epoch| ClientToHost::CdpSubscribe {
+        page,
+        epoch,
+        domains: vec!["Debugger".into()],
+    })
+    .expect("subscribe");
+    page.open_devtools(None).expect("open DevTools");
+    session.devtools_attached(id);
+    let devtools = page.devtools().expect("companion");
+    wait_frontend_ready(page);
+    assert_eq!(
+        evaluate(
+            &devtools,
+            &frontend_sdk(
+                "await target.domdebuggerAgent().invoke_setEventListenerBreakpoint({ \
+                   eventName: 'click' }); \
+                 await target.overlayAgent().invoke_setInspectMode({ mode: 'searchForNode', \
+                   highlightConfig: { showInfo: true } }); \
+                 await target.debuggerAgent().invoke_pause(); \
+                 target.runtimeAgent().invoke_evaluate({ \
+                   expression: 'setTimeout(() => { window.__ran += 1; }, 0); 0' }); \
+                 return 'armed';"
+            )
+        ),
+        json!("armed"),
+        "the frontend armed a breakpoint, inspect mode and a pause"
+    );
+    wait_event(&session.proxy, |event| match event {
+        HostToClient::CdpEvent {
+            page: p, method, ..
+        } if *p == id && method == "Debugger.paused" => Some(()),
+        _ => None,
+    });
+    // The freeze is real: the page's own work stops. Its pending timer does not run, and a
+    // real click is not counted (paused, stopped at the breakpoint, or taken by inspect mode).
+    click(page, 100.0, 100.0);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        value(
+            page,
+            document,
+            origin,
+            &main_world(),
+            "[window.__ran, window.__clicks]"
+        ),
+        json!([0, 0]),
+        "the frozen page ran no timer and took no click"
+    );
+    devtools
+}
+
+/// Waits until the page runs scripts, its paused timer ran, and a real click reaches it.
+fn assert_page_runs_and_takes_clicks(
+    page: &mut PageHandle,
+    document: DocumentId,
+    origin: &str,
+    label: &str,
+) {
+    wait_value(page, document, origin, "window.__ran", &json!(1));
+    assert_eq!(
+        value(page, document, origin, &main_world(), "6 * 7"),
+        json!(42),
+        "{label}: scripts run again"
+    );
+    click(page, 100.0, 100.0);
+    wait_value(page, document, origin, "window.__clicks", &json!(1));
+    assert_eq!(
+        value(page, document, origin, &main_world(), "window.__clicks"),
+        json!(1),
+        "{label}: the click reached the page, once, with no inspect mode or breakpoint in the way"
+    );
+}
+
+/// (14) Closing DevTools, or losing the page's control, never leaves the page paused, stopping at
+/// the frontend's breakpoints, or swallowing clicks in the frontend's inspect mode.
+fn closing_devtools_never_leaves_the_page_paused_or_inspecting(session: &mut Session) {
+    let origin = session.site_a.clone();
+
+    // CloseDevTools.
+    let (mut page, document) = session.create(&format!("{origin}/inspect?unfreeze-close"));
+    let devtools = freeze_through_the_frontend(session, &mut page, document, &origin);
+    page.close_devtools().expect("close DevTools");
+    let state = wait_until(
+        "the companion closes",
+        || devtools_state(&page),
+        |state| state["open"] == json!(false),
+    );
+    let teardown = state["retired"]["teardown"].clone();
+    for method in [
+        "Overlay.setInspectMode",
+        "DOMDebugger.removeEventListenerBreakpoint",
+        "Debugger.resume",
+        "Debugger.disable",
+    ] {
+        assert!(
+            teardown
+                .as_array()
+                .is_some_and(|sent| sent.contains(&json!(method))),
+            "closing sent {method}: {state}"
+        );
+    }
+    assert_page_runs_and_takes_clicks(&mut page, document, &origin, "after CloseDevTools");
+    drop(devtools);
+    page.close().expect("close");
+
+    // Takeover: the next controller gets a running, clickable page.
+    let (mut page, document) = session.create(&format!("{origin}/inspect?unfreeze-takeover"));
+    let id = page.id();
+    let devtools = freeze_through_the_frontend(session, &mut page, document, &origin);
+    let old = std::mem::replace(&mut session.proxy, connect(&session.dir));
+    let mut next = session
+        .proxy
+        .attach(id, Role::Controller)
+        .expect("take over");
+    assert_page_runs_and_takes_clicks(&mut next, document, &origin, "after takeover");
+    assert_eq!(
+        devtools_state(&next)["open"],
+        json!(false),
+        "takeover closed DevTools"
+    );
+    assert_no_native_windows(&next, "closing DevTools");
+    drop(devtools);
+    drop(page);
+    drop(old);
+    next.close().expect("close");
+}
+
+/// (15) With DevTools open, neither the host nor any of its helper processes listens on a TCP
+/// port, none was started with a debugging port, and no `DevToolsActivePort` file exists.
+fn devtools_opens_no_debugging_port(session: &mut Session) {
+    let (page, _) = session.create(&format!("{}/inspect?port", session.site_a));
+    page.open_devtools(None).expect("open DevTools");
+    session.devtools_attached(page.id());
+    wait_frontend_ready(&page);
+    let mut pids = vec![session.daemon.id()];
+    let mut next = 0;
+    while next < pids.len() {
+        let children = Command::new("pgrep")
+            .args(["-P", &pids[next].to_string()])
+            .output()
+            .expect("pgrep");
+        pids.extend(
+            String::from_utf8_lossy(&children.stdout)
+                .split_whitespace()
+                .filter_map(|pid| pid.parse::<u32>().ok()),
+        );
+        next += 1;
+    }
+    assert!(pids.len() > 2, "the host and its helpers: {pids:?}");
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let listening = Command::new("lsof")
+        .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", &list])
+        .output()
+        .expect("lsof");
+    assert!(
+        String::from_utf8_lossy(&listening.stdout).trim().is_empty(),
+        "a host process listens on TCP: {}",
+        String::from_utf8_lossy(&listening.stdout)
+    );
+    let args = Command::new("ps")
+        .args(["-o", "args=", "-p", &list])
+        .output()
+        .expect("ps");
+    let args = String::from_utf8_lossy(&args.stdout);
+    assert!(
+        !args.contains("remote-debugging"),
+        "a host process was started with a debugging port: {args}"
+    );
+    assert!(
+        find_named(&session.root(), "DevToolsActivePort", 4).is_none(),
+        "no DevToolsActivePort file"
+    );
+    assert_no_native_windows(&page, "no debugging port");
+    page.close().expect("close");
+}
+
+/// (16) The host process created no native window and put none on screen, transient panels and
+/// sheets included, across every scenario before this one.
+fn no_native_window_was_created_or_shown(session: &mut Session) {
+    let (page, _) = session.create(&format!("{}/plain?windows", session.site_a));
+    let seen = native_windows(&page);
+    println!("live_cef: native windows observed: {seen}");
+    assert_eq!(
+        seen,
+        json!({"created": 0, "ordered": 0, "modal": 0, "sheets": 0, "notified": 0, "total": 0}),
+        "no native window, ever"
+    );
+    page.close().expect("close");
 }
