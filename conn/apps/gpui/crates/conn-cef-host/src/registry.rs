@@ -57,8 +57,16 @@
 //! profile, and may share that profile only with pages whose panel policy is the same: a rule or
 //! unrestricted page and a panel page never share one, whichever came first, because a profile's
 //! workers are held to one policy. A page keeps its policy mode for life: `SetPolicy` may replace
-//! a rule policy, but may not add or remove a network policy, switch modes, or change a panel's
-//! origins.
+//! a rule policy, but may not add or remove a network policy or switch modes. A panel's policy
+//! changes only once, one way: an unmounted panel (no mounted origin) may be mounted at a valid
+//! origin with the same bridge ([`PanelRules::may_become`]); a bridge change, an unmount or a
+//! move to another origin is refused. Pages of one persistent profile always hold exactly the
+//! same panel policy, so a `CreatePage` or `SetPolicy` that would make them differ is refused.
+//!
+//! **Edit commands** reach the engine after the usual epoch check; `Copy` and `Cut` are refused
+//! while the page is credential-locked (`CredentialLocked`). **Favicons** reach the page's
+//! clients only while the document that declared them is still the committed document and is
+//! not credential-locked.
 //!
 //! Document identity is decided **before** a document exists: the registry arms each page's next
 //! main-frame document with its [`DocumentId`] and its token-carrying document-start scripts
@@ -112,7 +120,7 @@ use conn_web_proto::{
     CdpOutcome, CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
     ContextMenuEntry, ContextMenuReply, ContextMenuRequest, ControllerEpoch, CredentialField,
     CredentialSecret, CredentialTarget, Cursor, DialogId, DialogKind, DialogReply, DialogRequest,
-    DocumentBlob, DocumentCommitted, DocumentId, ExecuteJs, FillCredential, FillCredentialOutcome,
+    DocumentBlob, DocumentCommitted, DocumentId, EditCommand, ExecuteJs, FillCredential, FillCredentialOutcome,
     FrameGeometry, FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, InputEnvelope,
     InputSeq, JsOutcome, LoadingState, MAX_CREDENTIAL_SELECTOR_BYTES, MAX_DOCUMENT_BLOB_BYTES,
     MAX_FRAME_RATE, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId,
@@ -502,14 +510,20 @@ fn checked_policy(profile: &ProfileSelector, mut policy: PagePolicy) -> Option<P
 }
 
 /// Whether a page whose network policy is `current` may take `next` (both checked): rule
-/// policies may be replaced, panel policies only by themselves, and nothing else changes.
+/// policies may be replaced, a panel policy only by itself or by its first mount
+/// ([`PanelRules::may_become`]), and nothing else changes.
 fn policy_transition_allowed(
     current: Option<&NetworkPolicy>,
     next: Option<&NetworkPolicy>,
 ) -> bool {
     match (current, next) {
         (None, None) | (Some(NetworkPolicy::Rules(_)), Some(NetworkPolicy::Rules(_))) => true,
-        (Some(NetworkPolicy::Panel(current)), Some(NetworkPolicy::Panel(next))) => current == next,
+        (Some(NetworkPolicy::Panel(current)), Some(NetworkPolicy::Panel(next))) => {
+            match (PanelRules::new(current), PanelRules::new(next)) {
+                (Some(current), Some(next)) => current.may_become(&next),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -879,9 +893,13 @@ impl<B: PageBackend> Registry<B> {
                     return;
                 };
                 // Chromium fixes a view's request hooks when it is made: a page keeps its mode.
-                let policy = checked_policy(&p.profile, policy).filter(|policy| {
+                let profile = p.profile.clone();
+                let policy = checked_policy(&profile, policy).filter(|policy| {
                     policy_transition_allowed(p.policy.network.as_ref(), policy.network.as_ref())
                 });
+                // Every page of a persistent profile holds the same panel policy.
+                let policy =
+                    policy.filter(|policy| self.profile_admits(&profile, policy, Some(page)));
                 let Some(policy) = policy else {
                     self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
                     return;
@@ -1016,6 +1034,31 @@ impl<B: PageBackend> Registry<B> {
                 }
             }
             ClientToHost::FillCredential(request) => self.fill_credential(conn, request),
+            ClientToHost::EditCommand {
+                page,
+                epoch,
+                command,
+            } => self.edit_command(conn, page, epoch, command),
+        }
+    }
+
+    fn edit_command(
+        &mut self,
+        conn: ConnId,
+        page: PageId,
+        epoch: ControllerEpoch,
+        command: EditCommand,
+    ) {
+        if self.authorized(conn, None, page, epoch).is_none() {
+            return;
+        }
+        // Copy and Cut could carry a filled credential to the clipboard.
+        if command.exposes_selection() && self.locked(page) {
+            self.reject(conn, None, Some(page), RejectReason::CredentialLocked);
+            return;
+        }
+        if let Err(err) = self.backend.edit_command(page, command) {
+            self.backend_failed(conn, None, page, &err);
         }
     }
 
@@ -1044,7 +1087,7 @@ impl<B: PageBackend> Registry<B> {
             !self.shutting_down
                 && valid_profile(&profile)
                 && valid_size(width, height, scale_milli)
-                && self.profile_admits(&profile, policy)
+                && self.profile_admits(&profile, policy, None)
         }) else {
             self.reject(conn, Some(request), None, RejectReason::InvalidArgument);
             return;
@@ -1124,22 +1167,25 @@ impl<B: PageBackend> Registry<B> {
         self.send_cursor(id, conn);
     }
 
-    /// Whether a new page with `policy` (checked) may live in `profile`. A persistent profile's
-    /// workers are held to one policy, so a panel page shares its profile only with pages of the
-    /// same panel policy, and a page without one never joins a panel's profile. DevTools
-    /// companions hold no policy of their own and are not counted.
-    fn profile_admits(&self, profile: &ProfileSelector, policy: &PagePolicy) -> bool {
+    /// Whether a page with `policy` (checked) may live in `profile` beside its other pages
+    /// (all but `except`, the page taking the policy). A persistent profile's workers are held to
+    /// one policy, so a panel page shares its profile only with pages of exactly the same panel
+    /// policy, and a page without one never joins a panel's profile. DevTools companions hold no
+    /// policy of their own and are not counted.
+    fn profile_admits(
+        &self,
+        profile: &ProfileSelector,
+        policy: &PagePolicy,
+        except: Option<PageId>,
+    ) -> bool {
         if !matches!(profile, ProfileSelector::Persistent { .. }) {
             return true;
         }
         let panel = panel_of(policy);
         self.pages
             .values()
-            .filter(|p| p.parent.is_none() && &p.profile == profile)
-            .all(|p| {
-                let existing = panel_of(&p.policy);
-                (existing.is_none() && panel.is_none()) || existing == panel
-            })
+            .filter(|p| p.parent.is_none() && &p.profile == profile && Some(p.id) != except)
+            .all(|p| panel_of(&p.policy) == panel)
     }
 
     /// Sends `conn` the page's current cursor.
@@ -2074,6 +2120,31 @@ impl<B: PageBackend> Registry<B> {
                 let to: Vec<ConnId> = p.attached().collect();
                 for conn in to {
                     self.send(conn, HostToClient::Load(event.clone()));
+                }
+            }
+            BackendEvent::Favicon {
+                page,
+                document,
+                url,
+                png,
+            } => {
+                let Some(p) = self.pages.get(&page) else {
+                    return;
+                };
+                // Only the committed document's own icon, and never a locked document's.
+                if p.credential_locked() || p.document != Some(document) {
+                    return;
+                }
+                let to: Vec<ConnId> = p.attached().collect();
+                for conn in to {
+                    self.send(
+                        conn,
+                        HostToClient::Favicon {
+                            page,
+                            url: url.clone(),
+                            png: png.clone(),
+                        },
+                    );
                 }
             }
             BackendEvent::Crashed { page } => self.close(page, CloseReason::Crashed),

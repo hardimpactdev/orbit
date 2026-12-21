@@ -44,8 +44,16 @@
 //! - **Network policies.** A rule policy ([`RuleNetworkPolicy`]) is evaluated as an ordered rule
 //!   list and its rules may be replaced for the view's life. A panel policy is
 //!   [`PanelRules`]: the host's own derivation from the panel's two origins, including its
-//!   Content-Security-Policy and its redirect rule. The view adds `worker-src blob:` and blanks
-//!   scriptable XML documents for either.
+//!   Content-Security-Policy and its redirect rule; an unmounted panel may be mounted once
+//!   ([`PanelRules::may_become`]). The view adds `worker-src blob:` and blanks scriptable XML
+//!   documents for either, and a document without a response (`about:blank`) gets the policy
+//!   from the renderer, which reads the page's current one from the arm's sidecar
+//!   (`conn_web::host_page::write_inert_csp`).
+//! - **Edit commands** run in the page's focused frame (`BrowserView::execute_edit_command`).
+//! - **Favicons.** The view reports an icon only if the main frame did not navigate between its
+//!   declaration and its arrival; the backend names the bound document it belongs to (waiting
+//!   for the registry to name a fresh commit), and the registry drops it unless that document is
+//!   still committed and unlocked.
 //! - **History.** The host runs Chromium without its back/forward cache, so going back or
 //!   forward commits a new document with a new [`DocumentId`] instead of restoring one whose
 //!   secrets were wiped and whose bindings the registry has retired.
@@ -198,11 +206,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// A page's network policy. A rule policy is replaceable for the view's life (`SetPolicy`); a
-/// panel policy is fixed.
+/// panel policy changes only by its first mount ([`PanelRules::may_become`]).
 #[derive(Debug)]
 enum HostNetworkPolicy {
     Rules(RwLock<RuleNetworkPolicy>),
-    Panel(PanelRules),
+    Panel(RwLock<PanelRules>),
 }
 
 impl HostNetworkPolicy {
@@ -211,9 +219,13 @@ impl HostNetworkPolicy {
     fn new(policy: &NetworkPolicy) -> Option<Self> {
         Some(match policy {
             NetworkPolicy::Rules(rules) => Self::Rules(RwLock::new(rules.clone())),
-            NetworkPolicy::Panel(panel) => Self::Panel(PanelRules::new(panel)?),
+            NetworkPolicy::Panel(panel) => Self::Panel(RwLock::new(PanelRules::new(panel)?)),
         })
     }
+}
+
+fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn proto_kind(kind: RequestKind) -> conn_web_proto::RequestKind {
@@ -250,14 +262,14 @@ impl RequestPolicy for HostNetworkPolicy {
                 let policy = policy.read().unwrap_or_else(PoisonError::into_inner);
                 network_verdict(&policy, proto_kind(kind), url) == Verdict::Allow
             }
-            Self::Panel(panel) => panel.allows(kind, url),
+            Self::Panel(panel) => read(panel).allows(kind, url),
         }
     }
 
     fn allows_redirect(&self, kind: RequestKind, to: &str) -> bool {
         match self {
             Self::Rules(_) => self.allows(kind, to),
-            Self::Panel(panel) => panel.allows_redirect(kind, to),
+            Self::Panel(panel) => read(panel).allows_redirect(kind, to),
         }
     }
 
@@ -268,7 +280,7 @@ impl RequestPolicy for HostNetworkPolicy {
                 .unwrap_or_else(PoisonError::into_inner)
                 .content_security_policy
                 .clone(),
-            Self::Panel(panel) => Some(panel.content_security_policy()),
+            Self::Panel(panel) => Some(read(panel).content_security_policy()),
         }
     }
 }
@@ -331,6 +343,8 @@ enum Arrival {
     NewTab(PageId, String),
     /// A page event reported as it is.
     Event(BackendEvent),
+    /// The view fetched the icon a document at `.1` declared.
+    Favicon(PageId, String, Vec<u8>),
     /// `Page.getLayoutMetrics` for the Inspect run `.1` of page `.0`.
     InspectMetrics(PageId, u64, Result<Value, String>),
     /// `DOM.getNodeForLocation` for the Inspect run `.1` of page `.0`.
@@ -377,6 +391,8 @@ struct CefPage {
     cursor: CursorKind,
     /// The page's CDP event gate.
     gate: Arc<CdpGate>,
+    /// An icon of the newest binding (by nonce), waiting for the registry to name its commit.
+    favicon: Option<(String, String, conn_web_proto::FaviconPng)>,
 }
 
 /// The Chromium backend. Not `Send`: it lives on the main thread with CEF.
@@ -658,6 +674,7 @@ impl CefBackend {
     pub fn shutdown(mut self) {
         for (_, page) in std::mem::take(&mut self.pages) {
             host_page::disarm(&page.arm);
+            host_page::clear_inert_csp(&page.arm);
             page.view.close();
         }
         let deadline = Instant::now() + CLOSE_GRACE;
@@ -870,12 +887,42 @@ impl CefBackend {
                     .push(BackendEvent::NewTabRequested { page, url });
             }
             Arrival::Event(event) => self.events.push(event),
+            Arrival::Favicon(page, url, png) => self.favicon(page, url, png),
             Arrival::InspectMetrics(page, generation, metrics) => {
                 self.inspect_metrics(page, generation, metrics);
             }
             Arrival::InspectNode(page, generation, found) => {
                 self.inspect_node(page, generation, found);
             }
+        }
+    }
+
+    /// Names the document an icon belongs to: the newest live binding, which the view's own
+    /// navigation check makes the one that declared it. One the registry has not named yet waits
+    /// in the page until [`PageBackend::bind_document`] names it.
+    fn favicon(&mut self, page: PageId, url: String, png: Vec<u8>) {
+        let Some(png) = conn_web_proto::FaviconPng::new(png) else {
+            return;
+        };
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        let Some(latest) = p.latest.as_ref().filter(|binding| !binding.released) else {
+            return;
+        };
+        let named = p
+            .documents
+            .iter()
+            .find(|(_, binding)| binding.nonce == latest.nonce)
+            .map(|(document, _)| *document);
+        match named {
+            Some(document) => self.events.push(BackendEvent::Favicon {
+                page,
+                document,
+                url,
+                png,
+            }),
+            None => p.favicon = Some((latest.nonce.clone(), url, png)),
         }
     }
 
@@ -1056,6 +1103,8 @@ impl CefBackend {
                 };
                 p.commits.insert(self.next_commit, binding.clone());
                 p.latest = Some(binding);
+                // A waiting icon belonged to an earlier document.
+                p.favicon = None;
                 self.events.push(BackendEvent::DocumentCommitted {
                     page,
                     commit: self.next_commit,
@@ -1330,6 +1379,10 @@ impl CefBackend {
         view.on_load_error(move |error, main_frame| {
             push(BackendEvent::Load(error.to_wire(page, main_frame)));
         });
+        let arrivals = Arc::clone(&self.arrivals);
+        view.on_favicon(move |url, png| {
+            lock(&arrivals).push(Arrival::Favicon(page, url.to_owned(), png));
+        });
     }
 }
 
@@ -1373,6 +1426,11 @@ impl PageBackend for CefBackend {
         };
         let arm = self.arm_dir.join(format!("page-{}.arm", page.0));
         host_page::disarm(&arm);
+        host_page::clear_inert_csp(&arm);
+        if let Some(network) = network.as_deref() {
+            host_page::write_inert_csp(&arm, &host_page::document_csp(network))
+                .map_err(|err| BackendError(format!("page policy: {err}")))?;
+        }
         let arrivals = Arc::clone(&self.arrivals);
         let signals: host_page::HostSignalSink = Arc::new(move |signal| {
             lock(&arrivals).push(Arrival::Signal(page, signal));
@@ -1446,6 +1504,7 @@ impl PageBackend for CefBackend {
                 visible: true,
                 cursor: CursorKind::Default,
                 gate,
+                favicon: None,
             },
         );
         Ok(())
@@ -1482,6 +1541,7 @@ impl PageBackend for CefBackend {
                 self.inspects.remove(&parent);
             }
             host_page::disarm(&p.arm);
+            host_page::clear_inert_csp(&p.arm);
             p.view.close();
         }
         let orphaned: Vec<Ticket> = self
@@ -1523,7 +1583,22 @@ impl PageBackend for CefBackend {
                 *current.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
             }
             (Some(HostNetworkPolicy::Panel(current)), Some(NetworkPolicy::Panel(next)))
-                if PanelRules::new(next).as_ref() == Some(current) => {}
+                if PanelRules::new(next).is_some_and(|next| read(current).may_become(&next)) =>
+            {
+                let next = PanelRules::new(next).ok_or_else(|| {
+                    BackendError("the panel's network policy is not valid".into())
+                })?;
+                if *read(current) != next {
+                    // Documents without a response read the page's policy from the sidecar;
+                    // write it before the hooks admit the mounted origin.
+                    host_page::write_inert_csp(
+                        &p.arm,
+                        &host_page::csp_with_worker_src(&next.content_security_policy()),
+                    )
+                    .map_err(|err| BackendError(format!("page policy: {err}")))?;
+                    *current.write().unwrap_or_else(PoisonError::into_inner) = next;
+                }
+            }
             (None, None) => {}
             // Chromium fixes a view's request hooks when it is made (the registry refuses these
             // first).
@@ -1536,6 +1611,24 @@ impl PageBackend for CefBackend {
         }
         p.popups_to_tabs
             .store(policy.popups == PopupPolicy::RequestTab, Ordering::Release);
+        Ok(())
+    }
+
+    fn edit_command(
+        &mut self,
+        page: PageId,
+        command: conn_web_proto::EditCommand,
+    ) -> Result<(), BackendError> {
+        use conn_web_proto::EditCommand as Wire;
+        let command = match command {
+            Wire::Copy => conn_web::EditCommand::Copy,
+            Wire::Cut => conn_web::EditCommand::Cut,
+            Wire::Paste => conn_web::EditCommand::Paste,
+            Wire::SelectAll => conn_web::EditCommand::SelectAll,
+            Wire::Undo => conn_web::EditCommand::Undo,
+            Wire::Redo => conn_web::EditCommand::Redo,
+        };
+        self.page(page)?.view.execute_edit_command(command);
         Ok(())
     }
 
@@ -1735,6 +1828,7 @@ impl PageBackend for CefBackend {
                 visible: true,
                 cursor: CursorKind::Default,
                 gate: Arc::new(CdpGate::default()),
+                favicon: None,
             },
         );
         Ok(())
@@ -1969,7 +2063,19 @@ impl PageBackend for CefBackend {
         {
             // Earlier documents can never run a script again.
             p.documents.clear();
+            let waiting = p
+                .favicon
+                .take_if(|(nonce, _, _)| *nonce == binding.nonce)
+                .map(|(_, url, png)| (url, png));
             p.documents.insert(document, binding);
+            if let Some((url, png)) = waiting {
+                self.events.push(BackendEvent::Favicon {
+                    page,
+                    document,
+                    url,
+                    png,
+                });
+            }
         }
     }
 
@@ -2213,7 +2319,7 @@ mod tests {
     #[test]
     fn panel_policies_are_the_hosts_derivation() {
         let panel = HostNetworkPolicy::new(&NetworkPolicy::Panel(PanelNetworkPolicy {
-            mounted_origin: "http://127.0.0.1:5173/".into(),
+            mounted_origin: Some("http://127.0.0.1:5173/".into()),
             bridge_origin: None,
         }))
         .expect("valid panel");
@@ -2227,11 +2333,23 @@ mod tests {
         );
         assert!(
             HostNetworkPolicy::new(&NetworkPolicy::Panel(PanelNetworkPolicy {
-                mounted_origin: "http://panel.test".into(),
+                mounted_origin: Some("http://panel.test".into()),
                 bridge_origin: None,
             }))
             .is_none(),
             "plain http off loopback"
+        );
+        let unmounted = HostNetworkPolicy::new(&NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: None,
+            bridge_origin: None,
+        }))
+        .expect("an unmounted panel");
+        assert!(unmounted.allows(RequestKind::Navigation, "about:blank"));
+        assert!(unmounted.allows(RequestKind::Subresource, "data:image/png;base64,AA=="));
+        assert!(!unmounted.allows(RequestKind::Navigation, "https://a.test/"));
+        assert_eq!(
+            unmounted.content_security_policy().as_deref(),
+            Some("connect-src 'none'")
         );
     }
 

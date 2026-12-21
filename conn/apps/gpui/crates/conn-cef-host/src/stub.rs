@@ -19,6 +19,9 @@
 //! - `Stub.cursor { cursor }` changes the cursor the page asks for (`"pointer"`, `"text"`, …).
 //! - `Stub.toolbar { document, method, url, full, summary }` reports a toolbar response.
 //! - `Stub.loadError { url, code, text, main_frame }` reports a failed load.
+//! - `Stub.favicon { document, len }` reports a favicon of `len` bytes declared by `document`.
+//!
+//! Edit commands are recorded in order (`Stub.state`'s `edit_commands`).
 //!
 //! Every navigation reports its main-frame load start and end (status 200).
 //!
@@ -38,7 +41,7 @@ use crate::backend::{
 };
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, Cursor, DialogId, DialogKind,
-    DocumentId, HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadEvent, LoadingState,
+    DocumentId, EditCommand, FaviconPng, HiddenMode, INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadEvent, LoadingState,
     MenuId, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode, ScriptWorld, ToolbarResponse,
 };
 use serde_json::{Value, json};
@@ -81,6 +84,8 @@ struct StubPage {
     gated: bool,
     /// Every fill: field, selector or auto, lock flag and value length (never the value).
     fills: Vec<Value>,
+    /// Every edit command, in order.
+    edit_commands: Vec<EditCommand>,
 }
 
 /// One answer the registry gave the backend.
@@ -222,6 +227,15 @@ impl StubBackend {
         self.events.push(event);
     }
 
+    /// Every edit command the page received, in order.
+    #[must_use]
+    pub fn edit_commands(&self, page: PageId) -> Vec<EditCommand> {
+        self.pages
+            .get(&page)
+            .map(|p| p.edit_commands.clone())
+            .unwrap_or_default()
+    }
+
     /// Every dialog and picker answer so far, in order.
     #[must_use]
     pub fn answers(&self) -> &[StubAnswer] {
@@ -359,6 +373,7 @@ impl StubBackend {
             "locks_begun": p.locks_begun,
             "gated": p.gated,
             "fills": p.fills,
+            "edit_commands": serde_json::to_value(&p.edit_commands).unwrap_or(Value::Null),
             "frontend_emulation": self.frontend_emulation.contains(&page),
             "answers": self.answers_json(),
         })
@@ -494,6 +509,41 @@ impl StubBackend {
                 }));
                 CdpOutcome::Ok { result: json!({}) }
             }
+            "Stub.favicon" => {
+                let len = params
+                    .get("len")
+                    .and_then(Value::as_u64)
+                    .and_then(|len| usize::try_from(len).ok())
+                    .unwrap_or(0);
+                let document = DocumentId(
+                    params
+                        .get("document")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default(),
+                );
+                let url = self
+                    .pages
+                    .get(&page)
+                    .and_then(|p| p.history.get(p.index).cloned())
+                    .unwrap_or_default();
+                // The host never forwards an empty or oversized icon.
+                match FaviconPng::new(vec![0x89; len]) {
+                    Some(png) => {
+                        self.events.push(BackendEvent::Favicon {
+                            page,
+                            document,
+                            url,
+                            png,
+                        });
+                        CdpOutcome::Ok {
+                            result: json!({"emitted": true}),
+                        }
+                    }
+                    None => CdpOutcome::Ok {
+                        result: json!({"emitted": false}),
+                    },
+                }
+            }
             "Stub.crash" => {
                 self.events.push(BackendEvent::Crashed { page });
                 CdpOutcome::Ok { result: json!({}) }
@@ -560,6 +610,12 @@ impl PageBackend for StubBackend {
     fn set_policy(&mut self, page: PageId, policy: &PagePolicy) -> Result<(), BackendError> {
         let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
         p.network.clone_from(&policy.network);
+        Ok(())
+    }
+
+    fn edit_command(&mut self, page: PageId, command: EditCommand) -> Result<(), BackendError> {
+        let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        p.edit_commands.push(command);
         Ok(())
     }
 

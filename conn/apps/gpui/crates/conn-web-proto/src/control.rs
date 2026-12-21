@@ -260,6 +260,97 @@ pub enum ClientToHost {
     /// Writes one credential into one document, checked and inserted atomically in its renderer
     /// (see [`FillCredential`]).
     FillCredential(FillCredential),
+    /// Runs a standard edit command in the page's focused frame (or its main frame). While the
+    /// page is credential-locked the host refuses [`EditCommand::Copy`] and [`EditCommand::Cut`]
+    /// (`CredentialLocked`), which could move a filled credential to the clipboard.
+    EditCommand {
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+        /// The command.
+        command: EditCommand,
+    },
+}
+
+/// A standard edit command ([`ClientToHost::EditCommand`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditCommand {
+    /// Copies the selection.
+    Copy,
+    /// Cuts the selection.
+    Cut,
+    /// Pastes the clipboard.
+    Paste,
+    /// Selects everything.
+    SelectAll,
+    /// Undoes the last edit.
+    Undo,
+    /// Redoes the last undone edit.
+    Redo,
+}
+
+impl EditCommand {
+    /// Whether the command could expose a credential-locked document's contents.
+    #[must_use]
+    pub fn exposes_selection(self) -> bool {
+        matches!(self, Self::Copy | Self::Cut)
+    }
+}
+
+/// The largest favicon [`HostToClient::Favicon`] carries, in PNG bytes.
+pub const MAX_FAVICON_PNG_BYTES: usize = 64 * 1024;
+
+/// A page's favicon as PNG bytes: 1 to [`MAX_FAVICON_PNG_BYTES`] bytes, checked when made and
+/// when decoded.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+pub struct FaviconPng(Vec<u8>);
+
+impl FaviconPng {
+    /// Wraps `png`, or `None` when it is empty or larger than [`MAX_FAVICON_PNG_BYTES`].
+    #[must_use]
+    pub fn new(png: Vec<u8>) -> Option<Self> {
+        (1..=MAX_FAVICON_PNG_BYTES)
+            .contains(&png.len())
+            .then_some(Self(png))
+    }
+
+    /// The PNG bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The PNG bytes, owned.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl TryFrom<Vec<u8>> for FaviconPng {
+    type Error = String;
+
+    fn try_from(png: Vec<u8>) -> Result<Self, Self::Error> {
+        let len = png.len();
+        Self::new(png).ok_or_else(|| {
+            format!("a favicon holds 1 to {MAX_FAVICON_PNG_BYTES} PNG bytes, not {len}")
+        })
+    }
+}
+
+impl From<FaviconPng> for Vec<u8> {
+    fn from(png: FaviconPng) -> Self {
+        png.0
+    }
+}
+
+impl fmt::Debug for FaviconPng {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FaviconPng(<{} bytes>)", self.0.len())
+    }
 }
 
 /// What hiding a page does to it.
@@ -978,5 +1069,15 @@ pub enum HostToClient {
         page: PageId,
         /// The outcome.
         outcome: FillCredentialOutcome,
+    },
+    /// The committed document's favicon. The host reports an icon only for the document that
+    /// declared it, while it is still the page's committed document and not credential-locked.
+    Favicon {
+        /// The page.
+        page: PageId,
+        /// The URL of the document that declared it.
+        url: String,
+        /// The icon.
+        png: FaviconPng,
     },
 }
