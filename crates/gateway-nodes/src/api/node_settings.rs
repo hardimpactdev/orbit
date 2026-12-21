@@ -478,7 +478,7 @@ async fn update_node(
     let name = requested_name.filter(|n| *n != current.name);
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
     // The name is the node's identity and its platform decides what enrollment admits (`nodes/whoami/enroll` takes
-    // only macOS peers), so only Gateway authority changes either. A grant to the node is not enough.
+    // Linux and macOS peers), so only Gateway authority changes either. A grant to the node is not enough.
     if name.is_some() || platform.is_some() {
         super::require_access(state, caller, &access::Scope::Gateway).await?;
     }

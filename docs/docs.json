@@ -170,6 +170,7 @@
             "pages": [
               "api/node/list",
               "api/node/add",
+              "api/node/self-enroll",
               "api/node/show",
               "api/node/doctor",
               "api/node/update",
