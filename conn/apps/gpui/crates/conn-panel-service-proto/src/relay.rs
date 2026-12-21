@@ -287,22 +287,11 @@ pub fn is_http_or_https_url(raw: &str) -> bool {
     if raw.is_empty() || raw != raw.trim() || raw.bytes().any(|b| b.is_ascii_control()) {
         return false;
     }
-    let Some((scheme, rest)) = raw.split_once("://") else {
+    // Exactly `web_host_bridge.rs`: the WHATWG parse decides, as the OS launcher's would.
+    let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = if host.starts_with('[') {
-        host
-    } else {
-        host.split(':').next().unwrap_or_default()
-    };
-    !host.is_empty() && !host.chars().any(char::is_whitespace)
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
 }
 
 /// Checks the bridge switch and the payload of a host action. Any bridged panel may call any
@@ -631,7 +620,21 @@ mod tests {
             Err((403, "Missing capability: api.send")),
             "switch"
         );
+        // The in-process bridge's verdicts, input for input.
+        for good in [
+            "https:///evil.com",
+            "http://localhost:8080/x",
+            "https://[::1]/",
+        ] {
+            assert_eq!(validate_host_action(&on, &open(good)), Ok(()), "{good}");
+        }
         for bad in [
+            "https://host:99999/",
+            "http://x:abc/",
+            "https://[",
+            "https://exa%20mple.com",
+            "https://a<b>.com",
+            "https://a^b.com/",
             "javascript:alert(1)",
             " https://x.y",
             "https://",

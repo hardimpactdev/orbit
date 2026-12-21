@@ -11,6 +11,8 @@ rust-version.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Host-action URLs are checked by the same WHATWG parser as the in-process bridge.
+url.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true
