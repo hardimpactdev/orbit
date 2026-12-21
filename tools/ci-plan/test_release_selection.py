@@ -565,6 +565,9 @@ class ScenarioTests(unittest.TestCase):
         result = select("contracts/gateway-operations/src/wire.rs")
         self.assertSelects(result, {*HUB_AND_TECHNICIANS, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS},
                            HUB_AND_TECHNICIANS)
+        # The Hub's own wire types: the Hub and the agent only, no Station and no Commander.
+        result = select("contracts/hub-operations/src/task.rs")
+        self.assertSelects(result, HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
         # A Conn core crate reaches both clients through the graph; conn-ws reaches the server too.
         self.assertSelects(select("conn/crates/conn-orbit/src/fleet.rs"), {COMMANDER_MACOS, COMMANDER_IOS})
         graph = rs.load_conn(ROOT)
@@ -575,7 +578,9 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(result, set(), HUB_AND_TECHNICIANS)  # today's control still names both binaries
         self.assertIn("contracts/gateway-operations/src/schema.rs", result["excluded"])
         self.assertSelects(select("contracts/gateway-openapi/src/lib.rs", generated_unchanged=True), set())
-        self.assertIn("orbit-gateway-operations", (ROOT / "crates/proto/Cargo.toml").read_text())
+        # The agent reaches the shared crate through orbit-hub-operations, which orbit-proto re-exports.
+        self.assertIn("orbit-hub-operations", (ROOT / "crates/proto/Cargo.toml").read_text())
+        self.assertIn("orbit-gateway-operations", (ROOT / "contracts/hub-operations/Cargo.toml").read_text())
 
     def test_exporter_inputs_without_proof_are_uncertain(self):
         for path in ("contracts/gateway-openapi/src/lib.rs", "contracts/gateway-operations/src/schema.rs"):

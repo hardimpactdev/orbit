@@ -1,0 +1,58 @@
+//! The Hub's answers' wire types, with the conventions of `orbit_gateway_operations::wire`: a
+//! required field that may be `null` is an `Option` that is always written and must be present to
+//! read; an optional field is skipped when absent. Unknown fields are ignored on read.
+//!
+//! With the `schema` feature each type also derives its JSON Schema, which
+//! `orbit-gateway-openapi` publishes as the document's component of the same shape. The doc
+//! comments are the published descriptions.
+
+use orbit_gateway_operations::wire::nullable;
+use serde::{Deserialize, Serialize};
+
+/// The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InstanceResolution {
+    /// Numeric ID of the active Instance whose published Route binds the host name.
+    pub instance_id: i64,
+}
+
+/// A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are
+/// `orbit_proto::remote_control`'s.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RemoteControlToken {
+    /// The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use.
+    pub token: String,
+    /// When the token expires, Unix seconds: 60 seconds after it was issued.
+    pub expires_at: i64,
+    /// Where the viewer connects: the private route on the Instance's node, `http://<node private address>:<Remote
+    /// Control port>`.
+    pub url: String,
+}
+
+impl std::fmt::Debug for RemoteControlToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteControlToken")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
+/// The Project and Instance that own a path in an Orbit Instance's Conn environment, as `project:destination:resolve`
+/// answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProjectDestination {
+    /// Numeric ID of the Instance's Project.
+    pub project_id: i64,
+    /// The Project's slug.
+    pub project_slug: String,
+    /// Numeric ID of the active Instance that holds the Conn environment.
+    pub instance_id: i64,
+    /// The Instance's root, else the Project's root: a path relative to `/srv/workspace`, or null when neither sets one.
+    #[serde(deserialize_with = "nullable")]
+    pub effective_root: Option<String>,
+}

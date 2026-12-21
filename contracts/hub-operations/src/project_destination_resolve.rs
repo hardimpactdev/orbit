@@ -7,10 +7,12 @@
 //! creates no Project, and a sleeping Instance stays asleep. The route sits outside `/api/v1/projects/{project}`, so no
 //! Project slug collides with it.
 
-use crate::{
+use orbit_gateway_operations::{
     Access, Auth, Body, DecodeError, FORBIDDEN, Method, NOT_FOUND_RESPONSE, Operation, Parameter,
-    ProjectDestination, Reply, Response, Scalar, Schema, VALIDATION_FAILED_RESPONSE,
+    Reply, Response, Scalar, Schema, VALIDATION_FAILED_RESPONSE, wire,
 };
+
+use crate::ProjectDestination;
 
 /// The query parameter that carries the Conn environment ID.
 pub const ENVIRONMENT_ID: &str = "environment_id";
@@ -79,13 +81,13 @@ pub type Answer = ProjectDestination;
 
 /// The `200` answer's body, `{"data": {"project_id": ..., "project_slug": ..., "instance_id": ..., "effective_root": ...}}`.
 pub fn to_body(answer: &Answer) -> serde_json::Value {
-    crate::wire::data(answer)
+    wire::data(answer)
 }
 
 /// Reads the destination or a documented refusal from a status and body.
 pub fn decode(status: u16, body: &[u8]) -> Result<Reply<Answer>, DecodeError> {
-    crate::wire::decode(&OPERATION, status, body, |status, body| match status {
-        200 => crate::wire::data_of(status, body),
+    wire::decode(&OPERATION, status, body, |status, body| match status {
+        200 => wire::data_of(status, body),
         _ => Err(DecodeError::UndocumentedStatus(status)),
     })
 }

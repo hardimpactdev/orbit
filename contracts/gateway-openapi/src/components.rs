@@ -12,7 +12,6 @@
 //! - A `$ref` repeats no description its component already has.
 //! - Keys follow one order ([`KEY_ORDER`]), then the order `schemars` wrote them.
 
-use orbit_gateway_operations::schema;
 use schemars::generate::{Contract, SchemaSettings};
 use serde_json::{Map, Value};
 
@@ -47,7 +46,9 @@ pub fn components() -> Map<String, Value> {
     settings.meta_schema = None;
     settings.contract = Contract::Serialize;
     let mut generator = settings.into_generator();
-    schema::register(&mut generator);
+    // The shared components first, then the Hub's: the order they were always derived in.
+    orbit_gateway_operations::schema::register(&mut generator);
+    orbit_hub_operations::schema::register(&mut generator);
     let mut derived = generator.take_definitions(true);
     for schema in derived.values_mut() {
         normalize(schema);
@@ -70,14 +71,14 @@ pub(crate) fn hub_task_state() -> Value {
     settings.inline_subschemas = true;
     let mut schema = settings
         .into_generator()
-        .into_root_schema_for::<orbit_gateway_operations::task::HubTaskState>()
+        .into_root_schema_for::<orbit_hub_operations::task::HubTaskState>()
         .to_value();
     normalize(&mut schema);
     schema
 }
 
 /// `delivery_revisions` on the task GET: a list of the inlined
-/// [`orbit_gateway_operations::task::TaskDeliveryRevision`] schema, like [`hub_task_state`].
+/// [`orbit_hub_operations::task::TaskDeliveryRevision`] schema, like [`hub_task_state`].
 pub(crate) fn delivery_revisions() -> Value {
     let mut settings = SchemaSettings::draft2020_12();
     settings.contract = Contract::Serialize;
@@ -85,7 +86,7 @@ pub(crate) fn delivery_revisions() -> Value {
     settings.inline_subschemas = true;
     let revision = settings
         .into_generator()
-        .into_root_schema_for::<orbit_gateway_operations::task::TaskDeliveryRevision>()
+        .into_root_schema_for::<orbit_hub_operations::task::TaskDeliveryRevision>()
         .to_value();
     let mut schema = serde_json::json!({
         "type": "array",

@@ -18,6 +18,7 @@ import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 GRAPHS = surfaces.load_graphs(ROOT)
 WORKSPACE = check.ci_plan.metadata(ROOT)
 SHARED_OPERATIONS = "contracts/gateway-operations"
+HUB_OPERATIONS = "contracts/hub-operations"
 EXPORTER = "contracts/gateway-openapi"
 TYPESCRIPT = "contracts/typescript"
 
@@ -704,17 +705,41 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 if folder.startswith("contracts/"):
                     shared.add(folder)
         self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr"})
-        # Orbit reaches contracts/ only for the operations its Gateway answers from and the shared
-        # pure PR helpers. The crates sit below the root, so the root workspace resolves them as
-        # members: plan.py plans and releases them like Orbit crates. The exporter (gateway-openapi)
-        # is in no product's graph.
+        # Orbit reaches contracts/ only for the operations its Gateway answers from (the shared ones
+        # and the Hub's own) and the shared pure PR helpers. The crates sit below the root, so the root
+        # workspace resolves them as members: plan.py plans and releases them like Orbit crates. The
+        # exporter (gateway-openapi) is in no product's graph.
         orbit = check.ci_plan.metadata(ROOT)
         self.assertTrue(all(not path.startswith("conn") for path in orbit.paths.values()))
         self.assertEqual({p for p in orbit.paths.values() if p.startswith("contracts")},
-                         {SHARED_OPERATIONS, "contracts/github-pr"})
+                         {SHARED_OPERATIONS, HUB_OPERATIONS, "contracts/github-pr"})
         self.assertEqual(orbit.paths["orbit-gateway-operations"], SHARED_OPERATIONS)
         self.assertTrue({"orbit-gateway", "orbit-gateway-core", "orbit-extension"}
                         <= check.ci_plan.closure({"orbit-gateway-operations"}, orbit.normal))
+
+    def test_the_hub_operations_crate_selects_the_hub_and_no_conn_client(self):
+        """contracts/hub-operations is in no Conn workspace: its sources run the contracts workspace,
+        the Gateway API contract, the TypeScript check and the static inventory (it writes the
+        document's derived slots), and Orbit's users through orbit-proto, never GPUI, conn-core,
+        the Conn Server or iOS."""
+        for key in surfaces.CONN_WORKSPACES:
+            self.assertNotIn(HUB_OPERATIONS, GRAPHS.packages[key.key], key.key)
+        sources = sorted(str(p.relative_to(ROOT)) for p in (ROOT / HUB_OPERATIONS / "src").rglob("*.rs"))
+        self.assertIn(f"{HUB_OPERATIONS}/src/task.rs", sources)
+        for path in sources:
+            with self.subTest(path):
+                result = select(path)
+                self.assertTrue(result.contracts and result.gateway_api and result.typescript
+                                and result.gateway_inventory)
+                self.assertEqual(heavy(result), {"conn-checks"})
+                self.assertFalse(result.gpui or result.core or result.server or result.ios or result.full)
+        orbit, conn = check.selection(sources)
+        self.assertTrue({"orbit-hub-operations", "orbit-proto", "orbit-ext-tasks", "orbit-gateway", "orbit-agent"}
+                        <= set(orbit.packages))
+        self.assertNotIn("orbit-gateway-operations", orbit.packages)
+        selected = json.loads(check.ci_plan.outputs(orbit, conn)["selected"])
+        for job in ("conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci"):
+            self.assertNotIn(job, selected)
 
     def test_the_shared_operations_crate_selects_hub_and_clients(self):
         """contracts/gateway-operations is a path package of Orbit's Gateway and Agent (via

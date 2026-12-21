@@ -6,10 +6,10 @@
 //! Conn's clients read the answers with the wire types beside it, and `orbit-gateway-openapi`
 //! derives the route's OpenAPI 3.1 operation from the same value.
 //!
-//! Only the routes migrated so far are here ([`conn_environment_session`], [`operation_show`],
-//! [`instance_wake`], [`conn_me`], [`instance_resolve`], [`project_destination_resolve`],
-//! [`remote_control_token`]);
-//! every other route is still written by hand in `docs/openapi.json`. The body schemas these
+//! Only the routes Conn shares are here ([`conn_environment_session`], [`operation_show`],
+//! [`instance_wake`], [`conn_me`]); the Hub's own migrated routes and Node observations are in
+//! `orbit-hub-operations`, which builds on these primitives. Every other route is still written by
+//! hand in `docs/openapi.json`. The body schemas these
 //! routes name are derived from the wire types ([`schema`], with the `schema` feature) and
 //! published as that document's components, which the remaining routes share. Shared parameters
 //! and answers (`ConnEnvironmentId`, `InstanceId`, `IdempotencyKey`, `Forbidden`, `NotFound`,
@@ -20,47 +20,27 @@
 
 pub mod conn_environment_session;
 pub mod conn_me;
-pub mod instance_resolve;
 pub mod instance_wake;
-mod kernel;
-mod network;
 pub mod operation_show;
-pub mod project_destination_resolve;
-pub mod remote_control_token;
 #[cfg(feature = "schema")]
 pub mod schema;
-pub mod task;
-mod time;
-mod wire;
+pub mod wire;
 
-pub use kernel::KernelObservation;
-pub use network::{
-    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsProbeHealth, DnsProbeObservation,
-    DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation, DnsResolverSource,
-    HealthReason, HealthStatus, PrivateRouteHealth, WireGuardHealth, WireGuardInterfaceState,
-    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
-};
-pub use time::{
-    DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,
-};
 pub use wire::{
-    BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, InstanceResolution,
-    OperationRecord, OperationStatus, ProgressPhase, ProjectDestination, RemoteControlToken, Reply,
-    TokenType,
+    BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, OperationRecord,
+    OperationStatus, ProgressPhase, Reply, TokenType,
 };
 
 /// The prefix the Gateway mounts every API route under.
 pub const API_PREFIX: &str = "/api/v1";
 
-/// Every operation defined here, in the order the exporter places them.
+/// Every operation defined here, in the order the exporter places them, ahead of
+/// `orbit-hub-operations`' own.
 pub const OPERATIONS: &[&Operation] = &[
     &conn_environment_session::OPERATION,
     &operation_show::OPERATION,
     &instance_wake::OPERATION,
     &conn_me::OPERATION,
-    &instance_resolve::OPERATION,
-    &project_destination_resolve::OPERATION,
-    &remote_control_token::OPERATION,
 ];
 
 /// An HTTP method.
@@ -395,7 +375,7 @@ pub const VALIDATION_FAILED: ErrorCode = ErrorCode {
 };
 
 /// The shared `Forbidden` answer and its codes.
-pub(crate) const FORBIDDEN: Response = Response {
+pub const FORBIDDEN: Response = Response {
     status: 403,
     body: Body::Component("Forbidden"),
     codes: &[
@@ -407,7 +387,7 @@ pub(crate) const FORBIDDEN: Response = Response {
 };
 
 /// The shared `NotFound` answer.
-pub(crate) const NOT_FOUND_RESPONSE: Response = Response {
+pub const NOT_FOUND_RESPONSE: Response = Response {
     status: 404,
     body: Body::Component("NotFound"),
     codes: &[NOT_FOUND],
@@ -415,7 +395,7 @@ pub(crate) const NOT_FOUND_RESPONSE: Response = Response {
 };
 
 /// The shared `ValidationFailed` answer.
-pub(crate) const VALIDATION_FAILED_RESPONSE: Response = Response {
+pub const VALIDATION_FAILED_RESPONSE: Response = Response {
     status: 422,
     body: Body::Component("ValidationFailed"),
     codes: &[VALIDATION_FAILED],

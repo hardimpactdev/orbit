@@ -6,10 +6,12 @@
 //! has no side effects: a sleeping Instance stays asleep. `GET /api/v1/instances/{instance}` keeps
 //! numeric IDs for `instance:show`.
 
-use crate::{
-    Access, Auth, Body, DecodeError, FORBIDDEN, InstanceResolution, Method, NOT_FOUND_RESPONSE,
-    Operation, Parameter, Reply, Response, Scalar, Schema, VALIDATION_FAILED_RESPONSE,
+use orbit_gateway_operations::{
+    Access, Auth, Body, DecodeError, FORBIDDEN, Method, NOT_FOUND_RESPONSE, Operation, Parameter,
+    Reply, Response, Scalar, Schema, VALIDATION_FAILED_RESPONSE, wire,
 };
+
+use crate::InstanceResolution;
 
 /// The query parameter that carries the host name.
 pub const DOMAIN: &str = "domain";
@@ -58,13 +60,13 @@ pub type Answer = InstanceResolution;
 
 /// The `200` answer's body, `{"data": {"instance_id": ...}}`.
 pub fn to_body(answer: &Answer) -> serde_json::Value {
-    crate::wire::data(answer)
+    wire::data(answer)
 }
 
 /// Reads the Instance ID or a documented refusal from a status and body.
 pub fn decode(status: u16, body: &[u8]) -> Result<Reply<Answer>, DecodeError> {
-    crate::wire::decode(&OPERATION, status, body, |status, body| match status {
-        200 => crate::wire::data_of(status, body),
+    wire::decode(&OPERATION, status, body, |status, body| match status {
+        200 => wire::data_of(status, body),
         _ => Err(DecodeError::UndocumentedStatus(status)),
     })
 }

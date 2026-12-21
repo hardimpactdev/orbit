@@ -7,7 +7,7 @@ publish = false
 description = "The tasks extension: task and subtask records, the todo brief contract, needs_attention and the task_orchestration Project setting."
 
 [dependencies]
-orbit-gateway-operations.workspace = true
+orbit-hub-operations.workspace = true
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
 tracing.workspace = true

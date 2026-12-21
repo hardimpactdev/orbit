@@ -15,8 +15,9 @@ use serde_json::{Map, Value};
 
 use crate::{ErrorCode, Operation};
 
-/// A required field whose value may be `null`: present on the wire, unlike a plain `Option`.
-fn nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+/// A required field whose value may be `null`: present on the wire, unlike a plain `Option`. Use it
+/// as `#[serde(deserialize_with = "nullable")]`.
+pub fn nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -182,54 +183,6 @@ pub struct ConnMe {
     pub profile: Option<BoundProfile>,
 }
 
-/// The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct InstanceResolution {
-    /// Numeric ID of the active Instance whose published Route binds the host name.
-    pub instance_id: i64,
-}
-
-/// A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are
-/// `orbit_proto::remote_control`'s.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RemoteControlToken {
-    /// The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use.
-    pub token: String,
-    /// When the token expires, Unix seconds: 60 seconds after it was issued.
-    pub expires_at: i64,
-    /// Where the viewer connects: the private route on the Instance's node, `http://<node private address>:<Remote
-    /// Control port>`.
-    pub url: String,
-}
-
-impl std::fmt::Debug for RemoteControlToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteControlToken")
-            .field("token", &"<redacted>")
-            .field("expires_at", &self.expires_at)
-            .field("url", &self.url)
-            .finish()
-    }
-}
-
-/// The Project and Instance that own a path in an Orbit Instance's Conn environment, as `project:destination:resolve`
-/// answers it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ProjectDestination {
-    /// Numeric ID of the Instance's Project.
-    pub project_id: i64,
-    /// The Project's slug.
-    pub project_slug: String,
-    /// Numeric ID of the active Instance that holds the Conn environment.
-    pub instance_id: i64,
-    /// The Instance's root, else the Project's root: a path relative to `/srv/workspace`, or null when neither sets one.
-    #[serde(deserialize_with = "nullable")]
-    pub effective_root: Option<String>,
-}
-
 /// A Conn profile as a bound node sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
@@ -311,29 +264,31 @@ impl std::error::Error for DecodeError {
     }
 }
 
-// `{"data": ...}`. As a schema, `<T>Envelope` (`OperationEnvelope`).
-#[derive(Serialize, Deserialize)]
+// `{"data": ...}`. As a schema, `<T>Envelope` (`OperationEnvelope`). Plain comments, not rustdoc:
+// rustdoc here would become the published component's description.
+#[allow(missing_docs)]
+#[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "{T}Envelope"))]
-pub(crate) struct Data<T> {
-    pub(crate) data: T,
+pub struct Data<T> {
+    pub data: T,
 }
 
 /// `{"data": value}`.
-pub(crate) fn data<T: Serialize>(value: &T) -> Value {
+pub fn data<T: Serialize>(value: &T) -> Value {
     // A derived `Serialize` of these wire types cannot fail.
     serde_json::to_value(Data { data: value }).unwrap_or(Value::Null)
 }
 
 /// The `data` of a `{"data": ...}` body.
-pub(crate) fn data_of<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result<T, DecodeError> {
+pub fn data_of<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result<T, DecodeError> {
     serde_json::from_slice::<Data<T>>(bytes)
         .map(|d| d.data)
         .map_err(|e| DecodeError::Body(status, e))
 }
 
 /// Reads a documented success with `success`, or a documented refusal.
-pub(crate) fn decode<T>(
+pub fn decode<T>(
     op: &Operation,
     status: u16,
     body: &[u8],

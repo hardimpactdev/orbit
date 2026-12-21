@@ -123,14 +123,15 @@ TYPESCRIPT = "contracts/typescript/"
 # crate's PROVENANCE.md but no source includes it). It selects no Conn check and is no Orbit
 # package's test or release input (plan.py), so a contract crate's provenance releases nothing.
 CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/gateway-inventory/*.md")
-# The crates the document's derived slots come from: the definitions (gateway-operations) and the
-# offline exporter (gateway-openapi) that writes them into docs/openapi.json. A change to either
+# The crates the document's derived slots come from: the definitions (gateway-operations, which Conn
+# shares, and hub-operations, which only Orbit uses) and the offline exporter (gateway-openapi) that
+# writes them into docs/openapi.json. A change to either
 # can change what the document must hold, so it runs every check of the document's consumers, not
 # only their Cargo users: the Gateway API contract (step 0 exports twice and compares, then the
 # served bytes and their digest header, Orbit's fixture answers and conn-gateway-api regenerated, and the
 # exporter's check-shape.sh) and the TypeScript bridge's check. The exporter is in no product's
 # Cargo graph, so it builds and releases nothing else.
-DOCUMENT_SOURCES = ("contracts/gateway-operations/", "contracts/gateway-openapi/")
+DOCUMENT_SOURCES = ("contracts/gateway-operations/", "contracts/hub-operations/", "contracts/gateway-openapi/")
 # A Cargo package's top-level folders that only its own workspace builds: a path dependency
 # compiles the library alone, so a change here reaches no user of the package.
 NON_LIBRARY_TARGETS = {"tests", "benches", "examples"}
@@ -171,8 +172,8 @@ CALLERS_DATA = "contracts/gateway-inventory/callers.json"
 CALLER_ROOTS = ("conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "conn/apps/gpui/panels",
                 "conn/apps/ios", "conn/tools", "apps/macos/Sources", "crates/agent/src")
 INVENTORY_INPUTS = (
-    "docs/openapi.json", "crates/*/src/**", "contracts/gateway-operations/src/**", "contracts/*.json",
-    "contracts/gateway-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
+    "docs/openapi.json", "crates/*/src/**", "contracts/gateway-operations/src/**",
+    "contracts/hub-operations/src/**", "contracts/*.json", "contracts/gateway-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
     "conn/apps/server/crates/conn-gateway-api/operations.txt",
     "conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt",
     "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS,

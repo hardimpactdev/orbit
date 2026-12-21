@@ -13,7 +13,8 @@ No route is authored here. Each fact comes from its owner:
   `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency` writes to
   `$ORBIT_ROUTE_EXPORT` (`--catalogue`);
 - the registering crate and line: the `crates/*/src` call that names the operation;
-- the contract owner: `contracts/gateway-operations` (defined in Rust), Conn's
+- the contract owner: `contracts/gateway-operations` (defined in Rust, shared with Conn), `contracts/hub-operations`
+  (defined in Rust, the Hub's own), Conn's
   `conn-gateway-api/operations.txt` (generated) and the TypeScript bridge's allowlist;
 - Swamp evidence: `swamp/proof/*/*.cases.yaml`, read with the proof runner's own loader;
 - callers: `contracts/gateway-inventory/callers.py` (`validate(root, document)`), owned by the callers' inventory;
@@ -41,6 +42,9 @@ API_CRATE = "conn/apps/server/crates/conn-gateway-api"
 DATA = "contracts/gateway-inventory/inventory.json"
 CALLERS = "contracts/gateway-inventory/callers.py"
 SHARED_OPERATIONS = "contracts/gateway-operations/src"
+HUB_OPERATIONS = "contracts/hub-operations/src"
+# Where each operation defined in Rust lives, and the owner the inventory names for it.
+RUST_OPERATIONS = ((SHARED_OPERATIONS, "orbit:gateway-operations"), (HUB_OPERATIONS, "orbit:hub-operations"))
 TYPESCRIPT_EXPORT = "contracts/typescript/export.mjs"
 HISTORICAL = f"{API_CRATE}/tests/release-2214.txt"
 CATALOGUE_SCHEMA = "orbit-gateway-routes/1"
@@ -118,10 +122,10 @@ OPERATION_ID = re.compile(r'\boperation_id:\s*"([^"]+)"')
 NAME = re.compile(r"^[a-z][a-z0-9-]*(?::[a-z0-9-]+)*$")
 
 
-def shared_definitions(root: Path) -> dict[str, str]:
-    """Module name (`instance_wake`) -> operation id (`instance-wake`) for each definition in Rust."""
+def definitions(root: Path, source: str) -> dict[str, str]:
+    """Module name (`instance_wake`) -> operation id (`instance-wake`) for each definition in Rust under `source`."""
     out = {}
-    for path in sorted((root / SHARED_OPERATIONS).rglob("*.rs")):
+    for path in sorted((root / source).rglob("*.rs")):
         text = path.read_text()
         ids = OPERATION_ID.findall(text)
         if len(ids) == 1:
@@ -129,9 +133,19 @@ def shared_definitions(root: Path) -> dict[str, str]:
     return out
 
 
+def shared_definitions(root: Path) -> dict[str, str]:
+    """The definitions Conn shares (`orbit-gateway-operations`): the only ones a Conn `contract` may name."""
+    return definitions(root, SHARED_OPERATIONS)
+
+
+def rust_owners(root: Path) -> dict[str, str]:
+    """Operation id -> its owner, for every operation defined in Rust in either contract crate."""
+    return {op_id: owner for source, owner in RUST_OPERATIONS for op_id in definitions(root, source).values()}
+
+
 def registrations(root: Path, problems: list[str]) -> dict[str, dict]:
     """Operation id -> where a `crates/*/src` route call registers it. Inline test modules register nothing."""
-    defined = shared_definitions(root)
+    defined = {module: op_id for source, _ in RUST_OPERATIONS for module, op_id in definitions(root, source).items()}
     found: dict[str, list[dict]] = collections.defaultdict(list)
     for path in sorted((root / "crates").glob("*/src/**/*.rs")):
         if path.name.endswith("_tests.rs") or "/tests/" in str(path) or path.name == "testing.rs":
@@ -153,7 +167,8 @@ def registrations(root: Path, problems: list[str]) -> dict[str, dict]:
             if module in defined:
                 hits.append((m.start(), defined[module]))
             else:
-                problems.append(f"source {rel(root, path)}: defined operation {m.group(1)} is not in {SHARED_OPERATIONS}")
+                problems.append(f"source {rel(root, path)}: defined operation {m.group(1)} is not in {SHARED_OPERATIONS} "
+                                f"or {HUB_OPERATIONS}")
         for start, op_id in hits:
             found[op_id].append({"crate": crate, "source": f"{rel(root, path)}:{body.count(chr(10), 0, start) + 1}"})
     out = {}
@@ -315,6 +330,7 @@ def build(root: Path, document: Path, catalogue: Path | None, require_callers: b
     listed = conn_lists(root, problems)
     history = historical(root, problems)
     shared = set(shared_definitions(root).values())
+    owners = rust_owners(root)
     typescript = typescript_eligible(root)
     probes = data.get("test_probes", {})
     non_api = data.get("non_api", {})
@@ -345,7 +361,7 @@ def build(root: Path, document: Path, catalogue: Path | None, require_callers: b
                              "kind": "extension" if (site.get("crate") or "").startswith("ext-") else "core",
                              "extension": None}
         entry["contract"] = {
-            "owner": "orbit:gateway-operations" if op["id"] in shared else "orbit:openapi",
+            "owner": owners.get(op["id"], "orbit:openapi"),
             "consumers": sorted(
                 (["conn-gateway-api:" + listed[op["id"]]["kind"]] if op["id"] in listed else [])
                 + (["typescript-bridge"] if op["id"] in typescript else [])),
@@ -661,7 +677,7 @@ def counts(inventory: dict) -> dict:
         "peer_routes": sum(o.get("peer") is True for o in ops) if known else None,
         "unaudited": sum(o.get("audit") is False for o in ops) if known else None,
         "aliased": sum("registered_path" in o for o in ops),
-        "defined_in_rust": sum(o["contract"]["owner"] == "orbit:gateway-operations" for o in ops),
+        "defined_in_rust": sum(o["contract"]["owner"] in {owner for _, owner in RUST_OPERATIONS} for o in ops),
         "conn_consumed": sum(bool(o["contract"]["consumers"]) for o in ops),
         "swamp_exercised": sum(bool(o["evidence"]["swamp_exercised"]) for o in ops),
         "fixture_covered": sum(bool(o["evidence"]["fixtures"]) for o in ops),

@@ -142,6 +142,26 @@ class Inventory(unittest.TestCase):
                          (5, 5, 1, 1, 1, 1, 46, 1, None))
         self.assertEqual(inventory["callers"], "not joined")
 
+    def test_hub_definitions_count_as_rust_but_are_not_conn_contracts(self):
+        """`contracts/hub-operations` defines in Rust too; only `contracts/gateway-operations` is Conn's to name."""
+        t = self.tree
+        t.document["paths"]["/api/v1/instances/resolve"] = {"get": {"operationId": "instance-resolve",
+                                                                   "x-orbit-http-only": False}}
+        t.sources["crates/gateway-instances/src/api/instances.rs"] = (
+            "use orbit_hub_operations::instance_resolve;\napi.defined(&instance_resolve::OPERATION, resolve);\n")
+        t.sources["contracts/hub-operations/src/instance_resolve.rs"] = 'operation_id: "instance-resolve",\n'
+        inventory, problems = t.build(catalogue=False)
+        self.assertEqual(problems, [])
+        ops = {o["id"]: o for o in inventory["operations"]}
+        self.assertEqual(ops["instance-resolve"]["contract"]["owner"], "orbit:hub-operations")
+        self.assertEqual(ops["instance-resolve"]["producer"]["source"], "crates/gateway-instances/src/api/instances.rs:2")
+        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
+        self.assertEqual(inventory["counts"]["defined_in_rust"], 2)
+        t.operations_txt = t.operations_txt.replace("unsupported pad-00 # no caller\n", "contract instance-resolve\n")
+        t.history = [h for h in t.history if h != "pad-00"] + ["instance-resolve"]
+        self.assertIn("contract but not defined in contracts/gateway-operations/src: instance-resolve",
+                      t.build(catalogue=False)[1])
+
     def test_static_mode_reads_no_router(self):
         inventory, problems = self.tree.build(catalogue=False)
         self.assertEqual(problems, [])
@@ -424,6 +444,14 @@ class RealTree(unittest.TestCase):
         # Live totals move with every new Gateway operation; hold them to structure, not to numbers.
         for key in ("documented", "paths", "extension", "defined_in_rust"):
             self.assertGreater(c[key], 0, key)
+        # Both contract crates define operations in Rust; Conn's contracts name only the shared crate's.
+        owners = {o["contract"]["owner"] for o in inventory["operations"]}
+        self.assertLessEqual({"orbit:gateway-operations", "orbit:hub-operations"}, owners)
+        shared = set(inv.shared_definitions(inv.ROOT).values())
+        for o in inventory["operations"]:
+            if o["contract"]["owner"] == "orbit:hub-operations":
+                self.assertNotIn(o["id"], shared, o["id"])
+                self.assertNotIn("conn-gateway-api:contract", o["contract"]["consumers"], o["id"])
         # Release 2214 is a frozen fixture of 46 historical ids.
         self.assertEqual(c["historical"], 46)
         # Every documented operation is exercised by a Swamp proof.
