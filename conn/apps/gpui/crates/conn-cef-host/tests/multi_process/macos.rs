@@ -1769,7 +1769,11 @@ fn a_read_only_client_only_observes_through_a_read_only_ring() {
     watcher.ok(json!({"op": "shutdown_host"}));
     watcher.rejected("not_controller");
     let attached = watcher.ok(json!({"op": "attach", "page": page, "role": "observer"}));
-    assert_eq!(attached["role"], json!("observer"));
+    assert_eq!(
+        attached["role"],
+        json!("observer"),
+        "attached as an observer"
+    );
     let seen = watcher.ok(json!({"op": "frames", "page": page, "ms": 200}));
     assert!(
         seen["frames"].as_u64().unwrap_or(0) > 0,
@@ -1779,7 +1783,8 @@ fn a_read_only_client_only_observes_through_a_read_only_ring() {
     let promoted = watcher.call(json!({"op": "promote", "page": page}));
     assert_eq!(
         promoted,
-        json!({"error": "rejected", "reason": "not_controller"})
+        json!({"error": "rejected", "reason": "not_controller"}),
+        "a read-only client cannot take control"
     );
     // Another process's raw observer gets an O_RDONLY descriptor it cannot map writable.
     let mut raw = daemon.client();
@@ -1793,7 +1798,11 @@ fn a_read_only_client_only_observes_through_a_read_only_ring() {
         access_denied(&ring["writable_map_errno"]),
         "the ring cannot be mapped writable: {ring}"
     );
-    assert_eq!(controller.snapshot(page)["controller_epoch"], json!(1));
+    assert_eq!(
+        controller.snapshot(page)["controller_epoch"],
+        json!(1),
+        "control never moved"
+    );
     // The host still runs and the controller still drives.
     controller.ok(json!({"op": "navigate", "page": page, "url": "https://c.test/"}));
     controller.wait("document_committed", json!({"url": "https://c.test/"}));
@@ -1835,22 +1844,30 @@ fn a_sealed_handover_replays_each_input_once_across_a_crash() {
     // The first successor replays two inputs and crashes before finalizing.
     let mut first = Client::connected(&daemon);
     let attached = first.ok(json!({"op": "attach", "page": page, "role": "controller"}));
-    assert_eq!(attached["epoch"], json!(2));
+    assert_eq!(attached["epoch"], json!(2), "the first successor's epoch");
     outgoing.wait("control_revoked", json!({"page": page, "epoch": 2}));
     let state = first.stub_state(page);
     assert_eq!(state["barriers"], json!([3]), "every applied input fenced");
-    assert_eq!(state["inputs"], json!(2));
+    assert_eq!(
+        state["inputs"],
+        json!(2),
+        "two inputs applied before the seal"
+    );
     for seq in 1..=2 {
         first.ok(json!({"op": "replay_input", "page": page, "nonce": 5, "seq": seq}));
     }
     first.wait("input_ack", json!({"page": page, "seq": 2}));
-    assert_eq!(first.stub_state(page)["inputs"], json!(4));
+    assert_eq!(
+        first.stub_state(page)["inputs"],
+        json!(4),
+        "both replays applied"
+    );
     first.kill();
 
     // The second replays the whole handover: the two applied ids are no-ops.
     let mut second = Client::connected(&daemon);
     let attached = second.ok(json!({"op": "attach", "page": page, "role": "controller"}));
-    assert_eq!(attached["epoch"], json!(3));
+    assert_eq!(attached["epoch"], json!(3), "the second successor's epoch");
     for seq in 1..=3 {
         second.ok(json!({"op": "replay_input", "page": page, "nonce": 5, "seq": seq}));
     }
