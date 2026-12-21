@@ -109,9 +109,7 @@ async fn mac_hosts() -> db::Result<Vec<String>> {
         db::sql("SELECT name FROM nodes WHERE agent = 1 AND platform = 'macos' ORDER BY name")?
             .select()
             .await?;
-    rows.iter()
-        .map(|row| row.try_get(0))
-        .collect()
+    rows.iter().map(|row| row.try_get(0)).collect()
 }
 
 /// What `change` of `node` drops, read before the change is written. `None` when nothing needs dropping: the node has
