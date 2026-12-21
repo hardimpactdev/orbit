@@ -709,6 +709,20 @@ impl WebRuntime {
         }
     }
 
+    /// Forgets an [`BrowserProfile::Ephemeral`] profile once its views are closed: Chromium
+    /// frees its memory-only cookies, storage and cache with the last view, and a later profile
+    /// of the same id starts empty. Other profiles are left alone. Call on the main thread.
+    pub fn close_profile(&self, profile: &BrowserProfile) {
+        #[cfg(target_os = "macos")]
+        {
+            mac::profile::close(profile);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = profile;
+        }
+    }
+
     /// Closes Chromium for good: exits its message loop, then shuts CEF down, which writes every
     /// profile's cookies and storage to disk. Close every view first. CEF cannot start again in
     /// this process. Returns `false` when Chromium is not running.
@@ -1464,12 +1478,37 @@ impl BrowserView {
         }
     }
 
-    /// Registers a callback for the page's own icon: the page's address, then the icon as PNG bytes
-    /// (at most 64 KiB). It runs after each navigation that declares an icon, and never for a page
+    /// Registers a callback for the page's own icon: the committed address of the document that
+    /// declared it, then the icon as PNG bytes (at most 64 KiB). It runs after each navigation that declares an icon, and never for a page
     /// without one. The browser fetched and decoded the icon, so the bytes are a plain PNG.
     pub fn on_favicon(&self, callback: impl Fn(&str, Vec<u8>) + Send + Sync + 'static) {
         #[cfg(target_os = "macos")]
         self.inner.on_favicon(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
+    /// Registers a callback invoked when a new main-frame document commits, with its generation
+    /// and URL. The generation rises by one per commit, a reload of the same URL included, and
+    /// never for a request that has not committed (or never does) or a same-document change
+    /// (`history.pushState`, a hash change). It runs in the same callback as
+    /// [`Self::on_load_start`], before that document's scripts run.
+    pub fn on_document_commit(&self, callback: impl Fn(u64, &str) + Send + Sync + 'static) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_document_commit(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
+    /// [`Self::on_favicon`] naming the document that declared the icon: the generation and URL
+    /// [`Self::on_document_commit`] reported for it. The icon is reported only while that document
+    /// is still the committed one.
+    pub fn on_document_favicon(
+        &self,
+        callback: impl Fn(u64, &str, Vec<u8>) + Send + Sync + 'static,
+    ) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_document_favicon(callback);
         #[cfg(not(target_os = "macos"))]
         let _ = callback;
     }

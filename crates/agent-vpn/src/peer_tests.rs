@@ -752,4 +752,60 @@ fn host_commands_enforce_timeout_and_use_clean_environment() {
     );
 }
 
+#[test]
+fn lan_peers_and_listen_port_validate_and_leave_desired_unchanged() {
+    let f = Fixture::new("orbit");
+    let peer_key = other_public();
+    let raw = json!({
+        "address": "10.6.0.5/24",
+        "listen_port": 51820,
+        "hub": {"public_key": HUB, "endpoint": "vpn.example.net:51820", "allowed_ips": "10.6.0.0/24"},
+        "lan_peers": [{
+            "name": "mini",
+            "public_key": peer_key,
+            "endpoint": "192.168.6.30:51820",
+            "allowed_ips": "10.6.0.6/32"
+        }],
+        "dns": {"server": "10.6.0.1", "domains": ["orbit"]}
+    });
+    let parsed: Input = serde_json::from_value(raw).unwrap();
+    assert_eq!(parsed.listen_port, Some(51820));
+    assert_eq!(parsed.lan_peers.len(), 1);
+    parsed.validate().unwrap();
+
+    // PR 1 keeps peer::desired unchanged (hub peer only, no fixed listen_port yet).
+    let d = desired(&f.host, &parsed).unwrap();
+    assert_eq!(d.listen_port, None);
+    assert_eq!(d.peers.len(), 1);
+
+    // Invalid listen_port or lan_peers are rejected.
+    let mut bad_port = parsed.clone();
+    bad_port.listen_port = Some(0);
+    assert!(bad_port.validate().unwrap_err().contains("listen_port"));
+
+    let mut bad_cidr = parsed.clone();
+    bad_cidr.lan_peers[0].allowed_ips = "10.6.0.0/24".parse().unwrap();
+    assert!(
+        bad_cidr
+            .validate()
+            .unwrap_err()
+            .contains("lan_peers.allowed_ips")
+    );
+
+    let mut hub_key = parsed.clone();
+    hub_key.lan_peers[0].public_key = HUB.into();
+    assert!(
+        hub_key
+            .validate()
+            .unwrap_err()
+            .contains("lan_peers.public_key")
+    );
+
+    // Legacy input without listen_port/lan_peers still round-trips without emitting empty fields.
+    let legacy = input(true);
+    let encoded = serde_json::to_value(&legacy).unwrap();
+    assert!(encoded.get("listen_port").is_none());
+    assert!(encoded.get("lan_peers").is_none());
+}
+
 use std::os::unix::fs::PermissionsExt;

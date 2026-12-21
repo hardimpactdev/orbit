@@ -60,8 +60,8 @@ pub struct ArmedScript {
     pub source: String,
     /// The world it runs in.
     pub world: ScriptWorld,
-    /// Exact serialized origins it runs in.
-    pub origins: Vec<String>,
+    /// The documents it runs in ([`conn_web::host_page::script_matches`]).
+    pub origins: conn_web_proto::ScriptOrigins,
     /// Whether it runs in subframes too.
     pub all_frames: bool,
 }

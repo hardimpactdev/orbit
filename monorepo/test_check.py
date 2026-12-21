@@ -997,13 +997,74 @@ class SelectorOnRealGraphs(unittest.TestCase):
         result = select("conn/apps/server/fixtures/decode-check/src/main.rs")
         self.assertEqual(heavy(result), {"conn-checks"})
 
-    def test_nats_wire_users_are_the_async_nats_dependents(self):
-        names = {GRAPHS.members[ws].get(folder) for folder in GRAPHS.nats_users for ws in surfaces.PRIMARY}
-        self.assertEqual(names - {None}, {"conn-orbit"})
-        result = select("crates/proto/src/conn.rs")
-        self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core and result.gpui)
-        # conn-server speaks no NATS since 2D-3 removed managed mode.
-        self.assertFalse(result.server)
+    def test_hub_and_technician_proto_changes_do_not_select_conn_gpui(self):
+        pr_794_paths = (
+            "crates/agent/src/macos/mod.rs",
+            "crates/agent/src/observer/mod.rs",
+            "crates/agent/src/observer/state.rs",
+            "crates/gateway-core/database/migrations/2026_12_20_190000_node_offline_since.rs",
+            "crates/gateway-core/src/converge.rs",
+            "crates/gateway-core/src/db.rs",
+            "crates/gateway-core/src/nats_auth.rs",
+            "crates/gateway-core/src/presence.rs",
+            "crates/gateway-core/src/realtime.rs",
+            "crates/gateway-core/src/state.rs",
+            "crates/gateway-nodes/src/api/nodes.rs",
+            "crates/gateway-nodes/src/operations/clusters.rs",
+            "crates/gateway-tools/src/api/tools_tests.rs",
+            "crates/gateway-tools/src/operations/tools.rs",
+            "crates/gateway/src/api/resource_tests/tools.rs",
+            "crates/gateway/src/api/resource_tests/vpn.rs",
+            "crates/gateway/src/api/tasks_linux_placement_tests.rs",
+            "crates/gateway/src/api/tests.rs",
+            "crates/gateway/src/app.rs",
+            "crates/gateway/src/gateway_release/app_delivery.rs",
+            "crates/gateway/src/gateway_release/automation/fleet.rs",
+            "crates/gateway/src/gateway_release/automation/fleet/tests.rs",
+            "crates/gateway/src/gateway_release/macos_signing/auto.rs",
+            "crates/gateway/src/gateway_release/macos_signing/chromium.rs",
+            "crates/gateway/src/gateway_release/polar.rs",
+            "crates/gateway/src/node_maintenance.rs",
+            "crates/gateway/src/operations/converge.rs",
+            "crates/gateway/tests/support/metrics.rs",
+            "crates/proto/src/kv.rs",
+            "swamp/proof/node/show-restart.cases.yaml",
+            "swamp/proof/node/show.cases.yaml",
+            "swamp/proof/runner/runner.py",
+            "swamp/proof/slice5.txt",
+        )
+        # Orbit's proto and gateway-websockets crates are not built or read by Conn; PR #794's
+        # Hub/Technician-only diff must select only Orbit checks (plus light gateway_inventory).
+        for paths in (pr_794_paths, ("crates/proto/src/conn.rs",), ("crates/gateway-websockets/src/lib.rs",)):
+            with self.subTest(paths=paths[0] if len(paths) == 1 else "pr_794"):
+                result = select(*paths)
+                self.assertEqual(result.core, set())
+                self.assertFalse(result.gpui or result.gpui_scripts or result.ios or result.server)
+                self.assertEqual(heavy(result), set())
+                self.assertEqual(result.jobs(), {"tooling"})
+                self.assertTrue(result.gateway_inventory)
+        orbit, conn = check.selection(pr_794_paths)
+        out = check.ci_plan.outputs(orbit, conn)
+        selected = json.loads(out["selected"])
+        self.assertNotIn("conn-gpui", selected)
+        self.assertNotIn("conn-ios", selected)
+        self.assertFalse(out["conn_core"] or out["conn_gpui_macos"] or out["conn_gpui_scripts"])
+        self.assertTrue({"rust", "rust-clippy", "nats", "macos-agent", "swamp", "tooling"} <= set(selected))
+
+        # Changes GPUI and conn-orbit really depend on still select conn-gpui.
+        shared_contract = select("contracts/gateway-operations/src/wire.rs")
+        self.assertTrue({"conn-orbit", "conn-ffi"} <= shared_contract.core and shared_contract.gpui)
+        self.assertIn("conn-gpui", shared_contract.jobs())
+        session_fixture = select("contracts/conn-session.json")
+        self.assertTrue(session_fixture.gpui and "conn-orbit" in session_fixture.core)
+        self.assertIn("conn-gpui", session_fixture.jobs())
+        realtime_fixture = select("contracts/realtime-auth.json")
+        self.assertEqual(realtime_fixture.core, {"conn-orbit"})
+        self.assertFalse(realtime_fixture.gpui or realtime_fixture.ios)
+        self.assertIn("conn-gpui", realtime_fixture.jobs())
+        orbit_realtime = select("conn/crates/conn-orbit/src/realtime.rs")
+        self.assertTrue({"conn-orbit", "conn-ffi"} <= orbit_realtime.core and orbit_realtime.gpui and orbit_realtime.ios)
+        self.assertIn("conn-gpui", orbit_realtime.jobs())
 
     def test_every_tracked_file_is_classified_and_together_they_select_the_full_reference(self):
         """Every tracked file outside the CI definitions maps to a known surface (none is unknown),
@@ -1102,9 +1163,12 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertEqual(heavy(select(path)), set() if path in prose else {"conn-ios"})
         result = select("conn/crates/conn-ffi/src/lib.rs")
         self.assertTrue({"conn-gpui", "conn-ios"} <= result.jobs())
-        # conn-ffi builds from conn-ws, so a server wire change checks the Swift bindings too.
+        # conn-ffi builds from conn-ws and conn-orbit, so their changes check the Swift bindings too.
         self.assertIn("conn-ios", select("conn/apps/server/crates/conn-ws/src/lib.rs").jobs())
-        self.assertIn("conn-ios", select("crates/proto/src/conn.rs").jobs())
+        self.assertIn("conn-ios", select("conn/crates/conn-orbit/src/realtime.rs").jobs())
+        # Orbit-only crates under crates/proto/ do not reach conn-ffi or conn-ios.
+        self.assertNotIn("conn-ios", select("crates/proto/src/conn.rs").jobs())
+        self.assertNotIn("conn-ios", select("crates/proto/src/kv.rs").jobs())
         # Desktop-only and server-only crates do not reach conn-ffi.
         self.assertNotIn("conn-ios", select("conn/apps/gpui/crates/conn-desktop/src/main.rs").jobs())
         self.assertNotIn("conn-ios", select("conn/apps/server/crates/conn-server/src/main.rs").jobs())

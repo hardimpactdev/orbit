@@ -324,11 +324,12 @@ fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
     }) else {
         return;
     };
+    let url = frame_url(frame);
     let (Some(nonce), Some(seal)) = (host_page::random_hex(), host_page::random_hex()) else {
         // Without randomness nothing is bound; ExecuteJs then always reports DocumentChanged.
+        send(frame, &RendererMessage::BindFailed { url });
         return;
     };
-    let url = frame_url(frame);
     let origin = host_page::origin_of(&url);
     let armed = host_page::claim_arm(&arm, &nonce);
     let mut injected = Vec::new();
@@ -351,6 +352,7 @@ fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
             if !placed {
                 // Without its policy the document runs nothing of the controller's.
                 context.exit();
+                send(frame, &RendererMessage::BindFailed { url });
                 return;
             }
         }
@@ -360,7 +362,7 @@ fn bind_main_world(browser_id: c_int, frame: &Frame, context: &V8Context) {
             .flatten()
             .filter(|fill| fill.is_function() == 1);
         if let Some(armed) = armed.as_ref() {
-            for script in host_page::scripts_for(armed, &origin) {
+            for script in host_page::scripts_for(armed, &url) {
                 if eval(context, &script.source, DOCUMENT_START_URL).is_ok() {
                     injected.push(script.id.clone());
                 }

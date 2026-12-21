@@ -1963,12 +1963,12 @@ class WorkflowTests(unittest.TestCase):
         # Real tests, stress and SDK gates are preserved.
         self.assertIn("clang -fsyntax-only -Wall -Wextra -Werror conn/apps/gpui/crates/conn-web/native/early_malloc_zone.c",
                       gpui_steps["Syntax-check early_malloc_zone.c"]["run"])
-        self.assertIn("cargo run --locked -p conn-web --example ensure_cef",
+        self.assertIn("cargo run --locked -p conn-web --features cef --example ensure_cef",
                       gpui_steps["Provision pinned CEF runtime"]["run"])
         self.assertEqual(gpui_steps["Run GPUI checks"]["run"], "conn/apps/gpui/scripts/check.sh --gpui-only")
         self.assertEqual(
             gpui_steps["Run early_malloc_zone and sqlite_across_cef integration tests"]["run"],
-            "cargo test --locked -p conn-web --test early_malloc_zone --test sqlite_across_cef",
+            "cargo test --locked -p conn-web --features cef --test early_malloc_zone --test sqlite_across_cef",
         )
         self.assertIn("xcodebuild -version", ios_steps["The iOS SDK covers the deployment target"]["run"])
         self.assertIn("xcrun --sdk iphonesimulator --show-sdk-version", ios_steps["The iOS SDK covers the deployment target"]["run"])

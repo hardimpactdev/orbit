@@ -284,10 +284,15 @@ async fn fast_node_converge_skips_a_peer_with_matching_applied_input(app: Applic
         outcome["result"]["nodes"]["beast"]["vpn"]["skipped"],
         "vpn.unchanged"
     );
+    let non_cluster_lan = |list: &[crate::bus::fake::Run]| {
+        list.iter()
+            .filter(|r| r.kind != action::FIREWALL_CLUSTER_LAN)
+            .count()
+    };
     assert_eq!(
-        agent.runs().len(),
-        runs.len(),
-        "a matching node gets no orders"
+        non_cluster_lan(&agent.runs()),
+        non_cluster_lan(&runs),
+        "a matching node gets no WireGuard orders"
     );
 
     report.wireguard_peer.as_mut().unwrap().input_digest = "0".repeat(64);
@@ -297,10 +302,12 @@ async fn fast_node_converge_skips_a_peer_with_matching_applied_input(app: Applic
     let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
     assert_eq!(outcome["status"], "succeeded", "{outcome}");
     let after_drift = agent.runs();
-    assert_eq!(after_drift.len(), runs.len() + 1);
-    assert_eq!(
-        after_drift.last().unwrap().kind,
-        action::NODE_WIREGUARD_CONVERGE
+    assert_eq!(non_cluster_lan(&after_drift), non_cluster_lan(&runs) + 1);
+    assert!(
+        after_drift
+            .iter()
+            .skip(runs.len())
+            .any(|r| r.kind == action::NODE_WIREGUARD_CONVERGE)
     );
 }
 

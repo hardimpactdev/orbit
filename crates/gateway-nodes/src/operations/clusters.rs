@@ -481,16 +481,63 @@ pub async fn refresh_routes(
     .await
 }
 
-/// Converges an active Router Cluster on a member's committed LAN address while the Cluster stays active. The
-/// caller holds the Cluster through [`RouteChanges`] and the member's record lists the change
+/// Probes `member`'s private Routes from the active Cluster Router against its candidate `lan_ip` (or its
+/// WireGuard address when clearing `lan_ip`) before committing the change.
+pub async fn probe_member_lan(
+    state: &AppState,
+    id: i64,
+    member: &str,
+    lan_ip: Option<Ipv4Addr>,
+) -> Result<usize, JobError> {
+    let mut plan = Plan::load_live(id).await?;
+    let router_name = plan
+        .cluster
+        .active_router()
+        .ok_or_else(|| {
+            JobError::coded(
+                "cluster.router_change_required",
+                "The Cluster has no active Router.",
+            )
+        })?
+        .to_owned();
+    if router_name == member {
+        return Err(JobError::coded(
+            "cluster.router_change_required",
+            "The active Router's address changes only through a Router change.",
+        ));
+    }
+    let router = plan.node(&router_name)?.clone();
+    let candidate = plan.nodes.get_mut(member).ok_or_else(|| {
+        JobError::coded(
+            "cluster.router_node_invalid",
+            format_args!("Node {member} is not a Cluster member."),
+        )
+    })?;
+    candidate.lan_ip = lan_ip.map(|ip| ip.to_string());
+    let probes = plan.upstream_probes(&router, member)?;
+    if !probes.is_empty() {
+        probe_router(state, &router_name, &probes).await?;
+    }
+    Ok(probes.len())
+}
+
+/// Converges an active Router Cluster on a member's committed LAN or WireGuard address while the Cluster stays
+/// active. The caller holds the Cluster through [`RouteChanges`] and the member's record lists the change
 /// ([`clusters::record_lan_refresh`]).
 ///
-/// The Router takes the new upstream and admits the new address as a source, still admitting every obsolete one, and
-/// must reach the member's sites there over TLS. Then the Cluster's private DNS answer is stored and published when
-/// the member joined or left its LAN members. Only then does the Router drop the member's obsolete addresses and the
-/// refresh end. The other members' sites keep their upstreams throughout. A failure leaves the change listed, so the
-/// same `node:update` retries it.
-pub async fn refresh_member_lan(state: &AppState, id: i64, member: &str) -> JobResult {
+/// When the member's upstream is its WireGuard address (a Route owner without a LAN address), the VPN hub must first
+/// accept the peer at that address ([`vpn::accept_peers`]): the Router reaches the member through it. The Router then
+/// takes the new upstream and admits the new address as a source, still admitting every obsolete LAN address. When
+/// `pre_probed` is `None` (such as a retry or a WireGuard upstream change), the Router probes the member's sites over
+/// TLS first. Then the Cluster's private DNS answer is stored and published when the member joined or left its LAN
+/// members. Only then does the Router drop the member's obsolete addresses and the refresh end. The other members'
+/// sites keep their upstreams throughout. A failure leaves the change listed, so the same `node:update` retries it.
+pub async fn refresh_member(
+    state: &AppState,
+    id: i64,
+    member: &str,
+    pre_probed: Option<usize>,
+) -> JobResult {
     cancel::settling(async {
         let pending = clusters::lan_refresh(member).await.map_err(db_error)?;
         let mut plan = Plan::load_live(id).await?;
@@ -511,10 +558,23 @@ pub async fn refresh_member_lan(state: &AppState, id: i64, member: &str) -> JobR
             ));
         }
         let router = plan.node(&router_name)?.clone();
+        let hub = if plan.routes_on(member) && plan.node(member)?.lan_ip.is_none() {
+            vpn::accept_peers(state).await?
+        } else {
+            Value::Null
+        };
         let (staged, _) = plan.router_config(&router)?;
         configure(state, id, &router_name, Some(staged)).await?;
-        let probes = plan.upstream_probes(&router, member)?;
-        probe_router(state, &router_name, &probes).await?;
+        let probed = match pre_probed {
+            Some(count) => count,
+            None => {
+                let probes = plan.upstream_probes(&router, member)?;
+                if !probes.is_empty() {
+                    probe_router(state, &router_name, &probes).await?;
+                }
+                probes.len()
+            }
+        };
         let answer = plan.uses_dns().then(|| plan.dns(&router)).transpose()?;
         let dns = match answer {
             Some(answer)
@@ -537,7 +597,8 @@ pub async fn refresh_member_lan(state: &AppState, id: i64, member: &str) -> JobR
         Ok(json!({
             "cluster_id": id,
             "router": router_name,
-            "probed": probes.len(),
+            "probed": probed,
+            "hub": hub,
             "dns": dns,
             "removed_sources": removed,
         }))
@@ -803,6 +864,7 @@ async fn finish_cutover(
     };
     record(c, Some(&router.name), Some("active"), None, State::Active).await?;
     end_lan_refreshes(c.id).await?;
+    vpn::sync_cluster_peers_now(state).await;
     Ok(json!({"router": router.name, "dns": dns, "withdrawn": withdrawn}))
 }
 
@@ -910,6 +972,7 @@ async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) 
         c.state
     };
     record(c, remains, remains.map(|_| "active"), None, state_after).await?;
+    vpn::sync_cluster_peers_now(state).await;
     Ok(json!({"router": remains, "withdrawn": withdrawn}))
 }
 
@@ -1049,6 +1112,12 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
             )
             .await?;
         }
+        if dns.is_some() {
+            vpn::sync_cluster_peers_now(&state).await;
+        } else {
+            // Even without Cluster DNS, membership changes `clustered_nodes` (and `<member>` suffixes) in the zone.
+            vpn::publish_now(&state).await;
+        }
         Ok(json!({"cluster_id": id, "node": member, "router": router}))
     })
     .await
@@ -1123,8 +1192,16 @@ pub async fn node_remove_job(
             grace().await;
         }
         configure(&state, id, &router, Some(config)).await?;
+        let published_dns = previous_dns.is_some() || (!has_routes && (used_dns || dns.is_some()));
         if !has_routes && (used_dns || dns.is_some()) {
             vpn::publish_cluster_dns(&state).await?;
+        }
+        vpn::sync_cluster_lan_firewall_for(&state, &member).await;
+        if published_dns {
+            vpn::sync_cluster_peers_now(&state).await;
+        } else {
+            // Even without Cluster DNS, membership changes `clustered_nodes` (and `<member>` suffixes) in the zone.
+            vpn::publish_now(&state).await;
         }
         Ok(json!({"cluster_id": id, "node": member, "router": router}))
     })

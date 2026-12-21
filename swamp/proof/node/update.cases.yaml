@@ -164,7 +164,8 @@ cases:
       A Route owner of an active Router Cluster sets and clears its lan_ip (its clone host address) without deactivating the Cluster.
       Each change converges the Router before the reply, and the private marker stays reachable through the Router.
       The Router's own address, and a Caddy port change sent with a lan_ip, are refused with
-      cluster.router_change_required.
+      cluster.router_change_required; the agent-managed Linux member's wireguard_ip stays refused with
+      node.wireguard_ip_managed.
     setup:
       - clone_vpn_enroll: {}
       - api:
@@ -240,6 +241,11 @@ cases:
       - api:
           method: PATCH
           path: nodes/app-prod
+          body: {wireguard_ip: '10.232.2.24'}
+          expect: {status: 409, code: node.wireguard_ip_managed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-prod
           body: {lan_ip: '${prod_host}'}
           expect:
             status: 200
@@ -253,6 +259,19 @@ cases:
             --cacert /tmp/proof-lan-ca.crt
             --resolve lan-marker.orbit:443:${router_wg} https://lan-marker.orbit/
           contains: [cluster-lan-marker]
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: '192.168.254.254'}
+          expect: {status: 502, code: route.probe_failed, request: none}
+      - api:
+          method: GET
+          path: nodes/app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.lan_ip, equals: '${prod_host}'}
       - api:
           method: PATCH
           path: nodes/app-prod

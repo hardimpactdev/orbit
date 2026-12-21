@@ -197,7 +197,10 @@ impl StubBackend {
         p.scripts.clear();
         let mut injected = Vec::new();
         if let Some((document, scripts)) = armed {
-            for script in scripts.iter().filter(|s| s.origins.contains(&origin)) {
+            for script in scripts
+                .iter()
+                .filter(|s| conn_web::host_page::script_matches(&s.origins, &url))
+            {
                 injected.push(script.id.clone());
                 p.scripts.push((document, script.source.clone()));
             }
@@ -307,6 +310,24 @@ impl StubBackend {
         self.pages
             .get(&page)
             .map_or(Value::Null, |p| Value::Array(p.fills.clone()))
+    }
+
+    /// Reports a favicon of `len` bytes declared by `document`, as the engine would, past the
+    /// registry's request checks (which refuse `Stub.favicon` on a locked page).
+    pub fn report_favicon(&mut self, page: PageId, document: DocumentId, len: usize) {
+        let url = self
+            .pages
+            .get(&page)
+            .and_then(|p| p.history.get(p.index).cloned())
+            .unwrap_or_default();
+        if let Some(png) = FaviconPng::new(vec![0x89; len]) {
+            self.events.push(BackendEvent::Favicon {
+                page,
+                document,
+                url,
+                png,
+            });
+        }
     }
 
     /// Credential locks begun on `page`.
@@ -562,6 +583,7 @@ impl PageBackend for StubBackend {
         let profile = match spec.profile {
             conn_web_proto::ProfileSelector::Shared => "shared".to_owned(),
             conn_web_proto::ProfileSelector::Persistent { name } => format!("persistent:{name}"),
+            conn_web_proto::ProfileSelector::Ephemeral => format!("ephemeral:{}", page.0),
         };
         self.pages.insert(
             page,

@@ -8,8 +8,8 @@
 //!   file: the [`ArmedDocument`] the next document becomes (its registry `DocumentId` and the
 //!   document-start scripts with fresh host-minted tokens already substituted). When the renderer
 //!   creates the main-world V8 context of a new main-frame document (before any page script
-//!   runs), it **claims** the file with an atomic `rename`, runs the scripts whose origins
-//!   include the document's origin, and reports [`RendererMessage::Bound`] with the context's
+//!   runs), it **claims** the file with an atomic `rename`, runs the scripts that match the
+//!   document's URL ([`script_matches`]), and reports [`RendererMessage::Bound`] with the context's
 //!   nonce. A file reaches at most one document, even across a cross-origin renderer swap (the
 //!   new process reads the same path). A document that finds no arm runs no script and is bound
 //!   without an id; the host then mints one with no tokens.
@@ -133,8 +133,8 @@ pub struct ArmedScript {
     pub id: String,
     /// The source, run before any page script.
     pub source: String,
-    /// Exact serialized origins it runs in.
-    pub origins: Vec<String>,
+    /// The documents it runs in.
+    pub origins: conn_web_proto::ScriptOrigins,
 }
 
 /// A credential on its way to the renderer. Its `Debug` output never shows it.
@@ -484,6 +484,12 @@ pub enum RendererMessage {
         /// The renderer process the document lives in.
         pid: u32,
     },
+    /// A new main-frame document committed but could not be bound (no randomness, or its policy
+    /// could not be placed): it never reports [`Self::Bound`].
+    BindFailed {
+        /// The document's URL.
+        url: String,
+    },
     /// That context was released (navigation, frame detach or renderer shutdown).
     Released {
         /// The nonce it was bound with.
@@ -759,15 +765,41 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The scripts of `armed` that run in a document at `origin`.
+/// The scripts of `armed` that run in the main-frame document at `url`.
 pub fn scripts_for<'a>(
     armed: &'a ArmedDocument,
-    origin: &'a str,
+    url: &'a str,
 ) -> impl Iterator<Item = &'a ArmedScript> + 'a {
     armed
         .scripts
         .iter()
-        .filter(move |script| script.origins.iter().any(|o| o == origin))
+        .filter(move |script| script_matches(&script.origins, url))
+}
+
+/// Whether a script for `origins` runs in the document at `url`: an exact origin list matches
+/// the document's serialized origin, and [`conn_web_proto::ScriptOrigins::AnyHttps`] matches
+/// only an [`is_https_document`]. The renderer and the host's stub backend both decide here.
+#[must_use]
+pub fn script_matches(origins: &conn_web_proto::ScriptOrigins, url: &str) -> bool {
+    match origins {
+        conn_web_proto::ScriptOrigins::Exact { origins } => origins.contains(&origin_of(url)),
+        conn_web_proto::ScriptOrigins::AnyHttps => is_https_document(url),
+    }
+}
+
+/// Whether `url` itself is an `https` URL with a host, no userinfo and a tuple origin. Only the
+/// URL's own scheme counts, never its serialized origin: `blob:https://...` (whose origin is
+/// `https://...`), `data:`, `about:blank` and `http:` documents are not `https` documents.
+#[must_use]
+pub fn is_https_document(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host().is_some()
+        && url.origin().is_tuple()
 }
 
 /// Wraps `source` for an isolated world: it runs only where [`SEAL_GLOBAL`] is the read-only,
@@ -798,14 +830,25 @@ mod tests {
                 ArmedScript {
                     id: "a".into(),
                     source: "window.a = 1".into(),
-                    origins: vec!["https://a.test".into()],
+                    origins: exact("https://a.test"),
                 },
                 ArmedScript {
                     id: "b".into(),
                     source: "window.b = 1".into(),
-                    origins: vec!["https://b.test".into()],
+                    origins: exact("https://b.test"),
+                },
+                ArmedScript {
+                    id: "any".into(),
+                    source: "window.any = 1".into(),
+                    origins: conn_web_proto::ScriptOrigins::AnyHttps,
                 },
             ],
+        }
+    }
+
+    fn exact(origin: &str) -> conn_web_proto::ScriptOrigins {
+        conn_web_proto::ScriptOrigins::Exact {
+            origins: vec![origin.into()],
         }
     }
 
@@ -883,12 +926,50 @@ mod tests {
     #[test]
     fn scripts_match_origins_exactly() {
         let armed = armed();
-        let ids: Vec<&str> = scripts_for(&armed, "https://a.test")
-            .map(|s| s.id.as_str())
-            .collect();
-        assert_eq!(ids, ["a"]);
-        assert_eq!(scripts_for(&armed, "https://a.test.evil").count(), 0);
-        assert_eq!(scripts_for(&armed, "null").count(), 0);
+        let ids =
+            |url: &str| -> Vec<String> { scripts_for(&armed, url).map(|s| s.id.clone()).collect() };
+        assert_eq!(ids("https://a.test/x"), ["a", "any"]);
+        assert_eq!(ids("https://a.test.evil/"), ["any"]);
+        assert!(ids("null").is_empty());
+        assert!(ids("http://a.test/").is_empty());
+    }
+
+    #[test]
+    fn any_https_matches_only_https_documents_without_userinfo() {
+        let any = conn_web_proto::ScriptOrigins::AnyHttps;
+        for url in [
+            "https://example.com",
+            "https://example.com/",
+            "https://example.com:8443/a?b#c",
+            "https://127.0.0.1/",
+            "https://[::1]:4443/",
+        ] {
+            assert!(script_matches(&any, url), "{url}");
+            assert!(is_https_document(url), "{url}");
+        }
+        for url in [
+            "http://example.com/",
+            "http://127.0.0.1:8080/",
+            "blob:https://example.com/0b6b7d1e-5b1c-4f43-9d2a-6c1f1c1c1c1c",
+            "https://user:pass@example.com/",
+            "https://user@example.com/",
+            "https://:pass@example.com/",
+            "data:text/html,<p>x</p>",
+            "about:blank",
+            "about:srcdoc",
+            "wss://example.com/",
+            "file:///etc/passwd",
+            "HTTPS-ish://example.com/",
+            "not a url",
+            "",
+        ] {
+            assert!(!script_matches(&any, url), "{url}");
+        }
+        // An exact list still matches a `blob:` document by its serialized origin, as before.
+        assert!(script_matches(
+            &exact("https://example.com"),
+            "blob:https://example.com/0b6b7d1e"
+        ));
     }
 
     #[test]
@@ -906,6 +987,14 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<RendererMessage>(&json).expect("decode"),
             message
+        );
+        let failed = RendererMessage::BindFailed {
+            url: "https://a.test/".into(),
+        };
+        let json = serde_json::to_string(&failed).expect("encode");
+        assert_eq!(
+            serde_json::from_str::<RendererMessage>(&json).expect("decode"),
+            failed
         );
     }
 
