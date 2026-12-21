@@ -41,30 +41,47 @@
 //!   (`DOM.getNodeForLocation`), and once the frontend's DOM and Overlay agents are enabled hands
 //!   it `Overlay.inspectNodeRequested` on the page's root session, which reveals the node in
 //!   Elements. Automation's CDP events skip the frontend's child sessions.
+//! - **Network policies.** A rule policy ([`RuleNetworkPolicy`]) is evaluated as an ordered rule
+//!   list and its rules may be replaced for the view's life. A panel policy is
+//!   [`PanelRules`]: the host's own derivation from the panel's two origins, including its
+//!   Content-Security-Policy and its redirect rule. The view adds `worker-src blob:` and blanks
+//!   scriptable XML documents for either.
+//! - **History.** The host runs Chromium without its back/forward cache, so going back or
+//!   forward commits a new document with a new [`DocumentId`] instead of restoring one whose
+//!   secrets were wiped and whose bindings the registry has retired.
+//! - **Visibility.** `SetVisible` applies its [`HiddenMode`] before the visibility, so a hidden
+//!   page switches mode in place; a page shown after hiding with `KeepRunning` paints at its own
+//!   frame rate again (`SetFrameRate` while hidden takes effect then).
+//! - **Page signals.** The cursor is polled each pump and reported on change, independently of
+//!   the page-state generation; toolbar responses, main-frame load start and end, and every
+//!   frame's load failure (`ERR_ABORTED` and subframes included) are reported as they happen.
 //! - **Menus.** A right-click menu is held in the view and reported as
 //!   [`BackendEvent::ContextMenuOpened`]; the registry's one answer runs or cancels it. Inspect is
 //!   never run engine-side.
 //!
 //! With test hooks on (`--test-hooks`), a private `ConnHost` CDP domain pauses and resumes
 //! script dispatch after the registry accepted a request, so the live suite can land a
-//! navigation in between, reports the backend's per-page state, and reports the native windows
+//! navigation in between, reports the backend's per-page state (visibility, hidden mode, audio
+//! and Chromium's current frame rate included), and reports the native windows
 //! the process created or showed (`ConnHost.nativeWindows`), and reports a page's DevTools bridge
 //! and its last Inspect (`ConnHost.devtools`).
 
 use crate::backend::{ArmedScript, BackendError, BackendEvent, PageBackend, PageSpec, Ticket};
+use crate::panel::PanelRules;
 use conn_web::devtools::{self as web_devtools, BridgeOutcome, DevToolsBridge, Teardown};
 use conn_web::host_page::{
     self, ArmedDocument, BrowserMessage, ConsoleSeverity, HostSignal, RendererMessage,
     RendererOutcome,
 };
 use conn_web::{
-    BrowserProfile, BrowserView, KeyEvent, KeyEventKind, ProfileStatus, Rect, RequestKind,
-    RequestPolicy, StartOptions, WebRuntime, WebRuntimeState,
+    BrowserProfile, BrowserView, CursorKind, KeyEvent, KeyEventKind, ProfileStatus, Rect,
+    RequestKind, RequestPolicy, StartOptions, WebRuntime, WebRuntimeState,
 };
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DocumentId, INSPECT_COMMAND_ID, InputEvent,
-    JsOutcome, KeyPhase, LoadingState, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy,
-    PickerId, PointerPhase, PopupPolicy, ProfileSelector, ScriptWorld, Verdict,
+    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DocumentId, HiddenMode, INSPECT_COMMAND_ID,
+    InputEvent, JsOutcome, KeyPhase, LoadEvent, LoadingState, MenuId, NetworkPolicy, OpaqueBlob,
+    PageId, PagePolicy, PickerId, PointerPhase, PopupPolicy, ProfileSelector, RuleNetworkPolicy,
+    ScriptWorld, Verdict,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -99,9 +116,24 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A page's network policy, replaceable for the view's life (`SetPolicy`).
+/// A page's network policy. A rule policy is replaceable for the view's life (`SetPolicy`); a
+/// panel policy is fixed.
 #[derive(Debug)]
-struct HostNetworkPolicy(RwLock<NetworkPolicy>);
+enum HostNetworkPolicy {
+    Rules(RwLock<RuleNetworkPolicy>),
+    Panel(PanelRules),
+}
+
+impl HostNetworkPolicy {
+    /// The view policy of `policy`, checked by the registry; `None` for a panel policy whose
+    /// origins are not valid.
+    fn new(policy: &NetworkPolicy) -> Option<Self> {
+        Some(match policy {
+            NetworkPolicy::Rules(rules) => Self::Rules(RwLock::new(rules.clone())),
+            NetworkPolicy::Panel(panel) => Self::Panel(PanelRules::new(panel)?),
+        })
+    }
+}
 
 fn proto_kind(kind: RequestKind) -> conn_web_proto::RequestKind {
     match kind {
@@ -118,7 +150,7 @@ fn proto_kind(kind: RequestKind) -> conn_web_proto::RequestKind {
 /// kind match decides, else the default.
 #[must_use]
 pub fn network_verdict(
-    policy: &NetworkPolicy,
+    policy: &RuleNetworkPolicy,
     kind: conn_web_proto::RequestKind,
     url: &str,
 ) -> Verdict {
@@ -132,16 +164,31 @@ pub fn network_verdict(
 
 impl RequestPolicy for HostNetworkPolicy {
     fn allows(&self, kind: RequestKind, url: &str) -> bool {
-        let policy = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        network_verdict(&policy, proto_kind(kind), url) == Verdict::Allow
+        match self {
+            Self::Rules(policy) => {
+                let policy = policy.read().unwrap_or_else(PoisonError::into_inner);
+                network_verdict(&policy, proto_kind(kind), url) == Verdict::Allow
+            }
+            Self::Panel(panel) => panel.allows(kind, url),
+        }
+    }
+
+    fn allows_redirect(&self, kind: RequestKind, to: &str) -> bool {
+        match self {
+            Self::Rules(_) => self.allows(kind, to),
+            Self::Panel(panel) => panel.allows_redirect(kind, to),
+        }
     }
 
     fn content_security_policy(&self) -> Option<String> {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .content_security_policy
-            .clone()
+        match self {
+            Self::Rules(policy) => policy
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .content_security_policy
+                .clone(),
+            Self::Panel(panel) => Some(panel.content_security_policy()),
+        }
     }
 }
 
@@ -197,6 +244,8 @@ enum Arrival {
     IsolatedRefused(Ticket),
     CdpEvent(PageId, String, Value),
     NewTab(PageId, String),
+    /// A page event reported as it is.
+    Event(BackendEvent),
     /// `Page.getLayoutMetrics` for the Inspect run `.1` of page `.0`.
     InspectMetrics(PageId, u64, Result<Value, String>),
     /// `DOM.getNodeForLocation` for the Inspect run `.1` of page `.0`.
@@ -239,6 +288,8 @@ struct CefPage {
     painted: u64,
     blob_len: Option<usize>,
     visible: bool,
+    /// The cursor last reported.
+    cursor: CursorKind,
 }
 
 /// The Chromium backend. Not `Send`: it lives on the main thread with CEF.
@@ -623,6 +674,11 @@ impl CefBackend {
                         "pending": self.pending.len(),
                         "documents": p.documents.len(),
                         "renderer_pid": p.latest.as_ref().map(|b| b.pid),
+                        "hidden": p.view.is_hidden(),
+                        "keeps_running_hidden":
+                            p.view.hidden_mode() == conn_web::HiddenMode::KeepRunning,
+                        "audio_muted": p.view.is_audio_muted(),
+                        "frame_rate": p.view.windowless_frame_rate(),
                     }),
                 },
                 None => CdpOutcome::Error {
@@ -695,6 +751,7 @@ impl CefBackend {
                 self.events
                     .push(BackendEvent::NewTabRequested { page, url });
             }
+            Arrival::Event(event) => self.events.push(event),
             Arrival::InspectMetrics(page, generation, metrics) => {
                 self.inspect_metrics(page, generation, metrics);
             }
@@ -983,9 +1040,18 @@ impl CefBackend {
         }
     }
 
-    /// Title and loading changes the view reports.
+    /// Title, loading and cursor changes the view reports.
     fn page_state(&mut self) {
         for (&page, p) in &mut self.pages {
+            // A cursor change bumps no page-state generation: compare it on every pump.
+            let cursor = p.view.cursor();
+            if cursor != p.cursor {
+                p.cursor = cursor;
+                self.events.push(BackendEvent::CursorChanged {
+                    page,
+                    cursor: cursor.into(),
+                });
+            }
             let generation = p.view.page_state_generation();
             if generation == p.state_generation {
                 continue;
@@ -1032,6 +1098,44 @@ impl CefBackend {
     }
 }
 
+impl CefBackend {
+    /// Reports `view`'s toolbar responses and load milestones as page `page`'s events.
+    fn watch_page(&self, page: PageId, view: &BrowserView) {
+        let push = {
+            let arrivals = Arc::clone(&self.arrivals);
+            move |event: BackendEvent| lock(&arrivals).push(Arrival::Event(event))
+        };
+        {
+            let push = push.clone();
+            view.on_toolbar_response(move |response| {
+                push(BackendEvent::ToolbarResponse(response.into_wire(page)));
+            });
+        }
+        {
+            let push = push.clone();
+            view.on_load_start(move |url| {
+                push(BackendEvent::Load(LoadEvent::Start {
+                    page,
+                    url: url.to_owned(),
+                }));
+            });
+        }
+        {
+            let push = push.clone();
+            view.on_load_end(move |url, status| {
+                push(BackendEvent::Load(LoadEvent::End {
+                    page,
+                    url: url.to_owned(),
+                    status,
+                }));
+            });
+        }
+        view.on_load_error(move |error, main_frame| {
+            push(BackendEvent::Load(error.to_wire(page, main_frame)));
+        });
+    }
+}
+
 fn create_private_dir(dir: &Path) -> Result<(), BackendError> {
     std::fs::create_dir_all(dir)
         .and_then(|()| {
@@ -1057,11 +1161,12 @@ impl PageBackend for CefBackend {
                 Err(err) => return Err(BackendError(format!("open profile: {err}"))),
             }
         }
-        let network = spec
-            .policy
-            .network
-            .clone()
-            .map(|policy| Arc::new(HostNetworkPolicy(RwLock::new(policy))));
+        let network = match &spec.policy.network {
+            None => None,
+            Some(policy) => Some(Arc::new(HostNetworkPolicy::new(policy).ok_or_else(
+                || BackendError("the panel's network policy is not valid".into()),
+            )?)),
+        };
         let scale = spec.scale_milli as f32 / 1000.0;
         let bounds = Rect {
             x: 0.0,
@@ -1096,6 +1201,7 @@ impl PageBackend for CefBackend {
                 }
             });
         }
+        self.watch_page(page, &view);
         if let Some(cdp) = view.cdp() {
             let arrivals = Arc::clone(&self.arrivals);
             let _listener = cdp.add_raw_event_listener(Arc::new(move |envelope: &Value| {
@@ -1128,6 +1234,7 @@ impl PageBackend for CefBackend {
                 painted: 0,
                 blob_len: None,
                 visible: true,
+                cursor: CursorKind::Default,
             },
         );
         Ok(())
@@ -1197,15 +1304,19 @@ impl PageBackend for CefBackend {
 
     fn set_policy(&mut self, page: PageId, policy: &PagePolicy) -> Result<(), BackendError> {
         let p = self.page(page)?;
-        match (&p.network, &policy.network) {
-            (Some(current), Some(next)) => {
-                *current.0.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+        match (p.network.as_deref(), &policy.network) {
+            (Some(HostNetworkPolicy::Rules(current)), Some(NetworkPolicy::Rules(next))) => {
+                *current.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
             }
+            (Some(HostNetworkPolicy::Panel(current)), Some(NetworkPolicy::Panel(next)))
+                if PanelRules::new(next).as_ref() == Some(current) => {}
             (None, None) => {}
-            // Chromium fixes a view's request hooks when it is made.
+            // Chromium fixes a view's request hooks when it is made (the registry refuses these
+            // first).
             _ => {
                 return Err(BackendError(
-                    "a page cannot gain or lose its network policy".into(),
+                    "a page keeps the network policy mode and panel origins it was made with"
+                        .into(),
                 ));
             }
         }
@@ -1320,13 +1431,38 @@ impl PageBackend for CefBackend {
         Ok(())
     }
 
-    fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError> {
+    fn set_visible(
+        &mut self,
+        page: PageId,
+        visible: bool,
+        mode: HiddenMode,
+    ) -> Result<(), BackendError> {
         let p = self
             .pages
             .get_mut(&page)
             .ok_or_else(|| BackendError(format!("no page {}", page.0)))?;
+        // The mode first: a hidden view shows under its old mode and hides again under the new.
+        p.view.set_hidden_mode(mode.into());
         p.view.set_hidden(!visible);
         p.visible = visible;
+        Ok(())
+    }
+
+    fn set_frame_rate(&mut self, page: PageId, frames_per_second: u32) -> Result<(), BackendError> {
+        let rate = i32::try_from(frames_per_second).unwrap_or(conn_web::MAX_FRAME_RATE);
+        // A view hidden with `KeepRunning` keeps the rate for when it is shown.
+        self.page(page)?.view.set_frame_rate(rate);
+        Ok(())
+    }
+
+    fn set_navigation_origin(
+        &mut self,
+        page: PageId,
+        origin: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.page(page)?
+            .view
+            .set_navigation_origin(origin.map(str::to_owned));
         Ok(())
     }
 
@@ -1383,6 +1519,7 @@ impl PageBackend for CefBackend {
                 painted: 0,
                 blob_len: None,
                 visible: true,
+                cursor: CursorKind::Default,
             },
         );
         Ok(())
@@ -1686,11 +1823,11 @@ pub fn copy_frame(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8], dst_w: u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conn_web_proto::NetworkRule;
+    use conn_web_proto::{NetworkRule, PanelNetworkPolicy};
 
     #[test]
     fn network_rules_match_exact_origins_and_kinds_in_order() {
-        let policy = NetworkPolicy {
+        let policy = RuleNetworkPolicy {
             rules: vec![
                 NetworkRule {
                     origin: "https://a.test".into(),
@@ -1723,6 +1860,31 @@ mod tests {
         assert_eq!(
             network_verdict(&policy, nav, "https://b.test/"),
             Verdict::Block
+        );
+    }
+
+    #[test]
+    fn panel_policies_are_the_hosts_derivation() {
+        let panel = HostNetworkPolicy::new(&NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: "http://127.0.0.1:5173/".into(),
+            bridge_origin: None,
+        }))
+        .expect("valid panel");
+        assert!(panel.allows(RequestKind::Navigation, "http://127.0.0.1:5173/x"));
+        assert!(!panel.allows(RequestKind::Popup, "http://127.0.0.1:5173/x"));
+        assert!(!panel.allows_redirect(RequestKind::Navigation, "about:blank"));
+        assert!(panel.allows(RequestKind::Navigation, "about:blank"));
+        assert_eq!(
+            panel.content_security_policy().as_deref(),
+            Some("connect-src http://127.0.0.1:5173 ws://127.0.0.1:5173 data: blob:")
+        );
+        assert!(
+            HostNetworkPolicy::new(&NetworkPolicy::Panel(PanelNetworkPolicy {
+                mounted_origin: "http://panel.test".into(),
+                bridge_origin: None,
+            }))
+            .is_none(),
+            "plain http off loopback"
         );
     }
 

@@ -3,28 +3,41 @@
 //! Reference implementation: `.refs/threadbear/desktop/web/` (`cef-rs` + `dlopen` loader +
 //! CEF offscreen rendering).
 //!
-//! CEF is always compiled in. It is downloaded on first use at runtime (see
-//! [`WebRuntime::ensure_installed`]), never during the build. On non-macOS targets the full
-//! public API remains available and returns [`WebRuntimeState::NotInstalled`] /
-//! [`WebError::Unsupported`].
+//! The embedded runtime is the `cef` feature (on by default until Commander moves to the CEF
+//! host): [`WebRuntime`], [`BrowserView`], [`PageControl`], the CEF download and unpacking, and the
+//! AppKit shims. CEF is downloaded on first use at runtime (see [`WebRuntime::ensure_installed`]),
+//! never during the build. On non-macOS targets the runtime's public API remains available and
+//! returns [`WebRuntimeState::NotInstalled`] / [`WebError::Unsupported`].
+//!
+//! Without `cef` the crate links no Chromium: it keeps the persistent CEF host's IPC ([`ipc`]),
+//! its client proxy ([`proxy`]), the shared wire and policy helpers, and the official build's
+//! path and signature checks (`verify_official_cef_host`, `AppChannel`).
 
+#[cfg(feature = "cef")]
 mod archive;
 mod cdp;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 mod context_menu;
 pub mod devtools;
+#[cfg(feature = "cef")]
 mod download;
 mod frame;
 pub mod host_page;
 #[cfg(target_os = "macos")]
 pub mod ipc;
 mod load_error;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cef"))]
 mod mac;
 mod menu;
+#[cfg(feature = "cef")]
 pub mod native_windows;
 #[cfg(any(target_os = "macos", test))]
 mod official;
+#[cfg(target_os = "macos")]
+pub use official::{
+    AppChannel, OFFICIAL_CEF_HOST_APP_NAME, OFFICIAL_CEF_HOST_BUNDLE_ID, OFFICIAL_HOST_BIN_NAME,
+    OFFICIAL_HOST_SIGNING_ID, OfficialCefHost, verify_official_cef_host,
+};
 mod popup;
 mod profile;
 #[cfg(any(target_os = "macos", test))]
@@ -34,6 +47,7 @@ pub mod proxy;
 mod request_policy;
 mod trace;
 mod wheel;
+mod wire;
 
 pub use cdp::{
     CdpEventListener, CdpHandle, CdpReply, DialogChangeListener, FileChooserInfo, JsDialogInfo,
@@ -54,6 +68,7 @@ pub use menu::{
     Answer as MenuAnswer, ContextMenuEvent, ContextMenuReply, ContextMenuRequest, MenuEntry,
 };
 
+#[cfg(feature = "cef")]
 use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -206,6 +221,7 @@ pub struct StartOptions {
     pub profile_dir: Option<PathBuf>,
 }
 
+#[cfg(feature = "cef")]
 /// Verified outcome of [`register_early_malloc_zone`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EarlyZoneStatus {
@@ -226,6 +242,7 @@ pub enum EarlyZoneStatus {
     NotApplicable,
 }
 
+#[cfg(feature = "cef")]
 impl EarlyZoneStatus {
     /// Returns `true` when `DelegatingDefaultZoneForPartitionAlloc` was verified specifically at
     /// `malloc_zones[0]`, making background `dlopen` of CEF safe.
@@ -235,6 +252,7 @@ impl EarlyZoneStatus {
     }
 }
 
+#[cfg(feature = "cef")]
 impl fmt::Display for EarlyZoneStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -254,6 +272,7 @@ impl fmt::Display for EarlyZoneStatus {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Registers Chromium's early delegating malloc zone (`DelegatingDefaultZoneForPartitionAlloc`)
 /// at `malloc_zones[0]` on macOS (returns [`EarlyZoneStatus::NotApplicable`] on other platforms).
 ///
@@ -279,6 +298,7 @@ pub fn register_early_malloc_zone() -> EarlyZoneStatus {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Returns the atomically recorded outcome of [`register_early_malloc_zone`], or `None` if it has
 /// not been called yet in this process.
 #[must_use]
@@ -293,6 +313,7 @@ pub fn early_malloc_zone_status() -> Option<EarlyZoneStatus> {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Intercepts CEF helper subprocess invocations (`--type=...`).
 ///
 /// Must be called at the top of `main()` of any binary that hosts `conn-web`, right after
@@ -317,6 +338,7 @@ pub fn maybe_run_subprocess() -> Option<i32> {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Entry point for the standalone `conn-cef-helper` / `conn-cef-renderer` helper binary.
 ///
 /// Must be called from `main()` right after [`register_early_malloc_zone`]. Verifies the
@@ -335,12 +357,15 @@ pub fn run_standalone_helper() -> i32 {
     }
 }
 
+#[cfg(feature = "cef")]
 /// Process-wide handle to the on-demand CEF runtime.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WebRuntime;
 
+#[cfg(feature = "cef")]
 static GLOBAL_RUNTIME: WebRuntime = WebRuntime;
 
+#[cfg(feature = "cef")]
 impl WebRuntime {
     /// Returns the process-wide [`WebRuntime`] singleton.
     #[must_use]
@@ -748,6 +773,7 @@ pub struct ToolbarResponse {
     pub summary: Option<String>,
 }
 
+#[cfg(feature = "cef")]
 /// A cloneable, thread-safe handle on one view's automation channel: its in-process DevTools
 /// Protocol connection, and the JavaScript dialogs and file pickers held for an agent.
 ///
@@ -758,12 +784,14 @@ pub struct PageControl {
     inner: mac::view::MacPageControl,
 }
 
+#[cfg(feature = "cef")]
 impl fmt::Debug for PageControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PageControl").finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "cef")]
 impl PageControl {
     /// The view's CDP channel.
     #[must_use]
@@ -871,6 +899,7 @@ pub enum HiddenMode {
     KeepRunning,
 }
 
+#[cfg(feature = "cef")]
 /// Handle to an offscreen-rendered embedded Chromium view.
 #[derive(Debug)]
 pub struct BrowserView {
@@ -880,6 +909,7 @@ pub struct BrowserView {
     _private: (),
 }
 
+#[cfg(feature = "cef")]
 impl BrowserView {
     /// Creates a new offscreen-rendered Chromium view sized to `bounds` at `scale`, with its page
     /// in `profile`.
@@ -1479,6 +1509,20 @@ impl BrowserView {
         }
     }
 
+    /// The most frames per second Chromium paints the view at right now: the view's own rate,
+    /// or the lowest while it is hidden with [`HiddenMode::KeepRunning`]. 0 once closed.
+    #[must_use]
+    pub fn windowless_frame_rate(&self) -> i32 {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.windowless_frame_rate()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
     /// Whether Chromium has the page's audio muted.
     #[must_use]
     pub fn is_audio_muted(&self) -> bool {
@@ -1680,7 +1724,7 @@ impl BrowserView {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cef"))]
 mod tests {
     use super::*;
 

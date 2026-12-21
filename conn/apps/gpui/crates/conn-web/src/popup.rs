@@ -17,8 +17,10 @@
 //! Popups never open, with or without a policy; a policy view still hands a user's new-tab click
 //! to the host as an ordinary Browser tab, which the panel's page itself never loads.
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 use crate::request_policy::{RequestKind, RequestPolicy};
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// How the page asked to open the URL (the parts of CEF's `WindowOpenDisposition` that matter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Disposition {
@@ -35,6 +37,7 @@ pub struct NewTabRequest {
     pub background: bool,
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// What to do with a request CEF hands over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Decision {
@@ -44,11 +47,13 @@ pub(crate) struct Decision {
     pub(crate) cancel: bool,
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 fn is_web_url(url: &str) -> bool {
     let lower = url.trim_start().to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// The tab a request asks for: a tab disposition, an `http(s)` URL (`POPUP_PROTOCOLS`) and a
 /// user gesture.
 fn new_tab_for(disposition: Disposition, url: &str, user_gesture: bool) -> Option<NewTabRequest> {
@@ -63,6 +68,7 @@ fn new_tab_for(disposition: Disposition, url: &str, user_gesture: bool) -> Optio
     })
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// `OnBeforePopup`: every popup is suppressed; a tab opens as [`new_tab_for`] allows.
 pub(crate) fn before_popup(disposition: Disposition, url: &str, user_gesture: bool) -> Decision {
     Decision {
@@ -71,6 +77,7 @@ pub(crate) fn before_popup(disposition: Disposition, url: &str, user_gesture: bo
     }
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// `OnOpenURLFromTab`: a tab request for an `http(s)` URL is Conn's, so CEF's handling stops
 /// (with or without a gesture); anything else goes on as CEF would.
 pub(crate) fn open_url_from_tab(
@@ -85,6 +92,7 @@ pub(crate) fn open_url_from_tab(
     }
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// Whether `url` is on `origin` (`scheme://host[:port]`).
 fn on_origin(url: &str, origin: &str) -> bool {
     url::Url::parse(url.trim()).is_ok_and(|parsed| {
@@ -93,6 +101,7 @@ fn on_origin(url: &str, origin: &str) -> bool {
     })
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// `OnBeforeBrowse` for a view held to `origin` and to `policy`: a main-frame navigation or
 /// redirect off `origin` is cancelled, and so is any frame's navigation or redirect `policy`
 /// refuses. A user's click on such a link in the main frame opens it as a browser tab instead; a
@@ -127,6 +136,7 @@ pub(crate) fn before_browse(
     }
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// `OnBeforeResourceLoad`: whether a request of `kind` for `url` may leave. Every request goes
 /// for a view without a policy.
 pub(crate) fn admits_request(
@@ -137,6 +147,7 @@ pub(crate) fn admits_request(
     policy.is_none_or(|policy| policy.allows(kind, url))
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// `OnBeforeResourceLoad` for a worker's script loaded from a URL: only a view without a policy
 /// loads one. The page's Content-Security-Policy, which holds WebSockets the hooks cannot see,
 /// never reaches a worker loaded from a URL, so a policy view's workers must come from blobs,
@@ -145,6 +156,7 @@ pub(crate) fn admits_worker_script(policy: Option<&dyn RequestPolicy>) -> bool {
     policy.is_none()
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// `OnResourceRedirect`: whether a request of `kind` may follow its redirect to `to`.
 pub(crate) fn admits_redirect(
     policy: Option<&dyn RequestPolicy>,
@@ -154,6 +166,7 @@ pub(crate) fn admits_redirect(
     policy.is_none_or(|policy| policy.allows_redirect(kind, to))
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// Where a refused resource redirect is sent instead: a URL no network loader can fetch, which
 /// the view's own hooks refuse again, so the redirect fails without a request leaving.
 pub(crate) const REFUSED_REDIRECT_URL: &str = "conn-refused://redirect/";

@@ -133,6 +133,7 @@ impl CdpCore {
         id
     }
 
+    #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
     /// Routes a raw CDP JSON message delivered by CEF's `DevToolsMessageObserver`.
     pub(crate) fn on_message(&mut self, bytes: &[u8]) {
         let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
@@ -184,6 +185,7 @@ impl CdpCore {
         }
     }
 
+    #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
     /// Fails all pending CDP calls (called on detach or view close). Raw clients get an error
     /// envelope for each of their requests.
     pub(crate) fn fail_pending(&mut self, reason: &str) {
@@ -192,6 +194,7 @@ impl CdpCore {
         }
     }
 
+    #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
     pub(crate) fn close(&mut self) {
         self.closed = true;
         self.fail_pending("Browser view closed.");
@@ -221,6 +224,7 @@ impl fmt::Debug for CdpHandle {
 }
 
 impl CdpHandle {
+    #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
     pub(crate) fn new(
         core: Arc<Mutex<CdpCore>>,
         run_on_ui: fn(UiTask) -> bool,

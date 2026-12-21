@@ -17,6 +17,13 @@ pub enum Role {
     Observer,
 }
 
+/// The highest frame rate [`ClientToHost::SetFrameRate`] accepts.
+pub const MAX_FRAME_RATE: u32 = 120;
+
+/// The most bytes a [`ClientToHost::SetDocumentBlob`] blob may hold. The host refuses a larger
+/// one and keeps the document's previous blob.
+pub const MAX_DOCUMENT_BLOB_BYTES: usize = 65_536;
+
 /// Bytes only the host and the document they belong to understand, such as a document's bridge
 /// credentials. Their `Debug` output never shows them.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,8 +134,10 @@ pub enum ClientToHost {
         /// The new policy.
         policy: PagePolicy,
     },
-    /// Hands one document a blob. The host drops it unless `document` is still the page's
-    /// committed document at `expected_origin`, and forgets it when the document goes away.
+    /// Hands one document a blob of at most [`MAX_DOCUMENT_BLOB_BYTES`]. The host drops it unless
+    /// `document` is still the page's committed document at `expected_origin`, keeps it in memory
+    /// only, and forgets it when the document goes away. A controller that attaches later gets it
+    /// back in [`HostToClient::Attached`].
     SetDocumentBlob {
         /// The page.
         page: PageId,
@@ -166,6 +175,32 @@ pub enum ClientToHost {
         epoch: ControllerEpoch,
         /// True to show.
         visible: bool,
+        /// What hiding does to the page. Applied before the visibility, so it also switches a
+        /// page that is already hidden.
+        #[serde(default)]
+        hidden_mode: HiddenMode,
+    },
+    /// Sets the most frames per second the page paints, `1..=`[`MAX_FRAME_RATE`]. A page hidden with
+    /// [`HiddenMode::KeepRunning`] paints at the lowest rate and takes this one when shown.
+    SetFrameRate {
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+        /// Frames per second.
+        frames_per_second: u32,
+    },
+    /// Holds the main frame to one origin: every main-frame navigation and redirect off it is
+    /// cancelled before it commits (a user's click on such a link becomes a new-tab request when
+    /// the popup policy allows one). `None` lifts the hold. Subframes and subresources follow the
+    /// page's network policy.
+    SetNavigationOrigin {
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+        /// The serialized origin (`scheme://host[:port]`), or `None`.
+        origin: Option<String>,
     },
     /// Answers a dialog.
     DialogReply(DialogReply),
@@ -221,6 +256,129 @@ pub enum ClientToHost {
         epoch: ControllerEpoch,
         /// The template's id.
         id: String,
+    },
+}
+
+/// What hiding a page does to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenMode {
+    /// An ordinary background tab: Chromium is told the page is hidden, stops painting and
+    /// throttles its timers. Audio is muted.
+    #[default]
+    Suspend,
+    /// An open web panel out of sight: the page keeps running as when shown, while painting drops
+    /// to the lowest rate, audio is muted and the page loses keyboard focus.
+    KeepRunning,
+}
+
+/// The mouse cursor a page asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cursor {
+    /// The arrow.
+    #[default]
+    Default,
+    /// A pointing hand.
+    Pointer,
+    /// An I-beam.
+    Text,
+    /// A crosshair.
+    Crosshair,
+    /// Move.
+    Move,
+    /// Busy.
+    Wait,
+    /// Not allowed.
+    NotAllowed,
+    /// An open hand.
+    Grab,
+    /// A closed hand.
+    Grabbing,
+    /// East-west resize.
+    ResizeEw,
+    /// North-south resize.
+    ResizeNs,
+    /// North-east/south-west resize.
+    ResizeNesw,
+    /// North-west/south-east resize.
+    ResizeNwse,
+    /// Column resize.
+    ResizeCol,
+    /// Row resize.
+    ResizeRow,
+    /// Vertical I-beam.
+    VerticalText,
+    /// Context menu.
+    ContextMenu,
+    /// Alias.
+    Alias,
+    /// Copy.
+    Copy,
+}
+
+/// A document's blob, as the host holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentBlob {
+    /// The document it belongs to: the page's committed document.
+    pub document: DocumentId,
+    /// The blob.
+    pub blob: OpaqueBlob,
+}
+
+/// A response that may carry the Laravel Toolbar's data (`x-toolbar`, `x-toolbar-summary`). The
+/// host reports every fetch/XHR response that carries either header and every main-frame
+/// document response, with or without them: a document without them clears what an earlier one
+/// showed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolbarResponse {
+    /// The page.
+    pub page: PageId,
+    /// True for the main frame's document; otherwise a fetch or XHR.
+    pub document: bool,
+    /// The request method.
+    pub method: String,
+    /// The request URL.
+    pub url: String,
+    /// The `x-toolbar` header.
+    pub full: Option<String>,
+    /// The `x-toolbar-summary` header.
+    pub summary: Option<String>,
+}
+
+/// A load milestone of a page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LoadEvent {
+    /// The main frame started a new document; its scripts have not run yet.
+    Start {
+        /// The page.
+        page: PageId,
+        /// The document's URL.
+        url: String,
+    },
+    /// The main frame finished loading.
+    End {
+        /// The page.
+        page: PageId,
+        /// The URL.
+        url: String,
+        /// The HTTP status code (0 for a non-HTTP load).
+        status: i32,
+    },
+    /// A frame's navigation failed, before or after it committed. Cancelled or replaced
+    /// navigations (`ERR_ABORTED`, -3) and subframes are reported too.
+    Error {
+        /// The page.
+        page: PageId,
+        /// The URL that failed.
+        url: String,
+        /// Chromium's net error code.
+        code: i32,
+        /// Chromium's error text.
+        text: String,
+        /// Whether it was the main frame.
+        main_frame: bool,
     },
 }
 
@@ -548,6 +706,9 @@ pub enum HostToClient {
         epoch: Option<ControllerEpoch>,
         /// The page's state.
         snapshot: PageSnapshot,
+        /// For a controller only: the blob the committed document holds, so a controller that
+        /// reattaches recovers it. Never sent to an observer, never in a snapshot.
+        document_blob: Option<DocumentBlob>,
     },
     /// Another client took control; this one is now an observer of the page.
     ControlRevoked {
@@ -652,6 +813,17 @@ pub enum HostToClient {
         /// Its parameters.
         params: serde_json::Value,
     },
+    /// The cursor the page asks for changed. Also sent once on every attach.
+    CursorChanged {
+        /// The page.
+        page: PageId,
+        /// The cursor.
+        cursor: Cursor,
+    },
+    /// A document or fetch/XHR response that may carry Laravel Toolbar data. Controller only.
+    ToolbarResponse(ToolbarResponse),
+    /// A load milestone.
+    Load(LoadEvent),
     /// The token a [`ScriptTokenTemplate`] received in one document. Only the controller gets it;
     /// the host forgets it when the next document commits.
     DocumentToken {

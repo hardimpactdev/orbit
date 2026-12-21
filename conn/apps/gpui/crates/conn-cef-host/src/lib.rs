@@ -12,6 +12,7 @@
 //! - [`stub`]: a deterministic backend for offline proof.
 //! - [`chromium`]: the backend on real Chromium (pinned CEF), with renderer-bound `ExecuteJs`.
 //! - [`daemon`]: the socket, reader threads and registry loop.
+//! - [`panel`]: web panel isolation, validated and derived by the host from two origins.
 //!
 //! This crate holds no `unsafe`: the socket, descriptor passing and shared memory live in
 //! `conn-web`'s `ipc` module. It depends on no GPUI, Commander, web-panel bridge, MCP or Nodes
@@ -25,6 +26,8 @@ pub mod backend;
 pub mod chromium;
 #[cfg(target_os = "macos")]
 pub mod daemon;
+#[cfg(target_os = "macos")]
+pub mod panel;
 #[cfg(target_os = "macos")]
 pub mod registry;
 #[cfg(target_os = "macos")]

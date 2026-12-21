@@ -10,7 +10,7 @@ rust-version.workspace = true
 # Production dependencies stay on this allow-list (`tests/dependency_allow_list.rs`): no GPUI,
 # no Commander crates, no web-panel bridge, no MCP and no Nodes, anywhere in the graph.
 [dependencies]
-conn-web.workspace = true
+conn-web = { workspace = true, features = ["cef"] }
 conn-web-proto.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

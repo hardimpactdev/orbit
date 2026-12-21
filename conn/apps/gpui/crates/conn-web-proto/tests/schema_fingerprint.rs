@@ -28,8 +28,8 @@ const NON_WIRE_SOURCES: &[&str] = &["lib.rs"];
 
 /// `(HOST_PROTOCOL_VERSION, fingerprint of VERSIONED_SOURCES)`.
 const PINNED_SCHEMA: (u32, &str) = (
-    3,
-    "7838ff5c23f4ec791c48c7b7dd61ed92c3289e078ca956cee3f0190e842e4b80",
+    4,
+    "cb705d6a9070dbe6d64ec4447d24defabcf73c46e891b63f1d50f3b8faf38ee6",
 );
 
 /// Fingerprint of FROZEN_SOURCES. Never update it.

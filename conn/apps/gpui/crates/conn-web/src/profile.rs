@@ -60,6 +60,7 @@ pub fn panel_profile_dir(root: &Path, panel_id: &str) -> PathBuf {
     root.join(name)
 }
 
+#[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 /// Creates `dir` for a panel profile, or says why it cannot be used.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn prepare_panel_dir(dir: &Path) -> Result<(), String> {

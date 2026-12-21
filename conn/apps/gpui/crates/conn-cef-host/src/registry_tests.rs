@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::stub::{STUB_BACK_COMMAND, STUB_RELOAD_COMMAND, StubAnswer, StubBackend};
-use conn_web_proto::{ConsoleRule, DialogReply, InputEvent, PickerReply, ScriptWorld};
-use serde_json::json;
+use conn_web_proto::{
+    ConsoleRule, DialogReply, HiddenMode, InputEvent, LoadEvent, NetworkRule, PanelNetworkPolicy,
+    PickerReply, RuleNetworkPolicy, ScriptWorld, ToolbarResponse, Verdict,
+};
+use serde_json::{Value, json};
 
 const A: ConnId = 1;
 const B: ConnId = 2;
@@ -982,8 +985,23 @@ impl PageBackend for Deferring {
         &mut self,
         page: PageId,
         visible: bool,
+        mode: HiddenMode,
     ) -> Result<(), crate::backend::BackendError> {
-        self.stub.set_visible(page, visible)
+        self.stub.set_visible(page, visible, mode)
+    }
+    fn set_frame_rate(
+        &mut self,
+        page: PageId,
+        frames_per_second: u32,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.set_frame_rate(page, frames_per_second)
+    }
+    fn set_navigation_origin(
+        &mut self,
+        page: PageId,
+        origin: Option<&str>,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.stub.set_navigation_origin(page, origin)
     }
     fn open_devtools(
         &mut self,
@@ -1683,5 +1701,565 @@ fn menus_are_cancelled_when_their_controller_or_document_goes() {
         menu_answers(&r).len(),
         answered,
         "a dismissed menu is never answered"
+    );
+}
+
+// --- v4: panel isolation, visibility, frame rate, navigation origin, page signals, blobs ---
+
+fn panel(mounted: &str, bridge: Option<&str>) -> PagePolicy {
+    PagePolicy {
+        network: Some(NetworkPolicy::Panel(PanelNetworkPolicy {
+            mounted_origin: mounted.into(),
+            bridge_origin: bridge.map(str::to_owned),
+        })),
+        ..PagePolicy::default()
+    }
+}
+
+fn rules(origin: &str) -> PagePolicy {
+    PagePolicy {
+        network: Some(NetworkPolicy::Rules(RuleNetworkPolicy {
+            rules: vec![NetworkRule {
+                origin: origin.into(),
+                kinds: Vec::new(),
+                verdict: Verdict::Allow,
+            }],
+            default: Verdict::Block,
+            content_security_policy: None,
+        })),
+        ..PagePolicy::default()
+    }
+}
+
+fn persistent(name: &str) -> ProfileSelector {
+    ProfileSelector::Persistent { name: name.into() }
+}
+
+/// Creates a page and returns it, or the rejection.
+fn try_create(
+    r: &mut Registry<StubBackend>,
+    conn: ConnId,
+    profile: ProfileSelector,
+    policy: PagePolicy,
+) -> Result<PageId, RejectReason> {
+    r.handle(
+        conn,
+        ClientToHost::CreatePage {
+            request: RequestId(1),
+            url: "http://127.0.0.1:5173/".into(),
+            profile,
+            policy,
+            width: 32,
+            height: 16,
+            scale_milli: 2000,
+        },
+    );
+    let out = drain(r);
+    out.iter()
+        .find_map(|(_, m)| match m {
+            HostToClient::Attached { snapshot, .. } => Some(Ok(snapshot.page)),
+            HostToClient::Rejected { reason, .. } => Some(Err(*reason)),
+            _ => None,
+        })
+        .expect("an answer")
+}
+
+fn set_policy(page: PageId, epoch: u64, policy: PagePolicy) -> ClientToHost {
+    ClientToHost::SetPolicy {
+        page,
+        epoch: ControllerEpoch(epoch),
+        policy,
+    }
+}
+
+#[test]
+fn panel_policies_are_validated_normalized_and_need_a_persistent_profile() {
+    let mut r = registry();
+    let shared = try_create(
+        &mut r,
+        A,
+        ProfileSelector::Shared,
+        panel("http://127.0.0.1:5173", None),
+    );
+    assert_eq!(shared, Err(RejectReason::InvalidArgument), "shared profile");
+    for (mounted, bridge) in [
+        ("http://panel.test", None),
+        ("https://user@panel.test", None),
+        ("https:///", None),
+        ("ftp://127.0.0.1", None),
+        ("https://panel.test", Some("https://127.0.0.1:1")),
+        ("https://panel.test", Some("http://panel.test:1")),
+        ("https://panel.test", Some("http://u:p@127.0.0.1:1")),
+    ] {
+        assert_eq!(
+            try_create(&mut r, A, persistent("p"), panel(mounted, bridge)),
+            Err(RejectReason::InvalidArgument),
+            "{mounted} {bridge:?}"
+        );
+    }
+    let page = try_create(
+        &mut r,
+        A,
+        persistent("p"),
+        panel("http://LOCALHOST:5173/app?x", Some("http://[::1]:40000/")),
+    )
+    .expect("valid panel");
+    let state = stub_state(&mut r, A, page, 1);
+    assert_eq!(
+        state["network"],
+        json!({
+            "mode": "panel",
+            "mounted_origin": "http://localhost:5173",
+            "bridge_origin": "http://[::1]:40000",
+        }),
+        "the engine sees normalized origins"
+    );
+}
+
+#[test]
+fn a_panel_profile_is_never_shared_with_another_policy_in_either_order() {
+    let a = panel("http://127.0.0.1:5173", Some("http://127.0.0.1:40000"));
+    let a_spelled = panel(
+        "http://127.0.0.1:5173/other",
+        Some("http://127.0.0.1:40000/x"),
+    );
+    let b = panel("http://127.0.0.1:5174", Some("http://127.0.0.1:40000"));
+
+    // Panel first: other panels, rule pages and unrestricted pages are refused.
+    let mut r = registry();
+    let first = try_create(&mut r, A, persistent("p"), a.clone()).expect("first panel");
+    assert!(
+        try_create(&mut r, A, persistent("p"), a_spelled).is_ok(),
+        "same panel"
+    );
+    for other in [b.clone(), rules("https://x.test"), PagePolicy::default()] {
+        assert_eq!(
+            try_create(&mut r, A, persistent("p"), other.clone()),
+            Err(RejectReason::InvalidArgument),
+            "{other:?}"
+        );
+    }
+    // The panel's engine-side policy is untouched by the refusals.
+    let state = stub_state(&mut r, A, first, 1);
+    assert_eq!(state["network"]["mounted_origin"], "http://127.0.0.1:5173");
+    assert_eq!(r.backend().answers().len(), 0);
+    // Other profiles are unaffected.
+    assert!(try_create(&mut r, A, persistent("q"), b).is_ok());
+    assert!(try_create(&mut r, A, ProfileSelector::Shared, PagePolicy::default()).is_ok());
+
+    // Rule or unrestricted first: no panel joins.
+    for first_policy in [rules("https://x.test"), PagePolicy::default()] {
+        let mut r = registry();
+        let first = try_create(&mut r, A, persistent("p"), first_policy.clone()).expect("first");
+        assert_eq!(
+            try_create(&mut r, A, persistent("p"), a.clone()),
+            Err(RejectReason::InvalidArgument),
+            "a panel cannot join a profile in use by {first_policy:?}"
+        );
+        // Rule and unrestricted pages still share as before.
+        assert!(try_create(&mut r, A, persistent("p"), rules("https://y.test")).is_ok());
+        assert!(try_create(&mut r, A, persistent("p"), PagePolicy::default()).is_ok());
+        let state = stub_state(&mut r, A, first, 1);
+        assert_eq!(
+            state["network"],
+            serde_json::to_value(&first_policy.network).expect("json")
+        );
+    }
+
+    // Once every panel page of a profile is gone, the profile is free again.
+    let mut r = registry();
+    let only = try_create(&mut r, A, persistent("p"), a).expect("panel");
+    r.handle(
+        A,
+        ClientToHost::ClosePage {
+            page: only,
+            epoch: ControllerEpoch(1),
+        },
+    );
+    drain(&mut r);
+    assert!(try_create(&mut r, A, persistent("p"), PagePolicy::default()).is_ok());
+}
+
+#[test]
+fn set_policy_keeps_the_mode_and_the_panel_origins() {
+    let mut r = registry();
+    let panel_page = try_create(
+        &mut r,
+        A,
+        persistent("p"),
+        panel("http://127.0.0.1:5173", Some("http://127.0.0.1:40000")),
+    )
+    .expect("panel");
+    let rule_page = try_create(&mut r, A, persistent("r"), rules("https://a.test")).expect("rules");
+    let open_page = try_create(&mut r, A, ProfileSelector::Shared, PagePolicy::default())
+        .expect("unrestricted");
+
+    for (page, next) in [
+        // Losing or switching a panel, or changing its origins.
+        (panel_page, PagePolicy::default()),
+        (panel_page, rules("http://127.0.0.1:5173")),
+        (
+            panel_page,
+            panel("http://127.0.0.1:5174", Some("http://127.0.0.1:40000")),
+        ),
+        (
+            panel_page,
+            panel("http://127.0.0.1:5173", Some("http://127.0.0.1:40001")),
+        ),
+        (panel_page, panel("http://127.0.0.1:5173", None)),
+        // Rule pages cannot lose their policy or become panels.
+        (rule_page, PagePolicy::default()),
+        (rule_page, panel("http://127.0.0.1:5173", None)),
+        // Unrestricted pages cannot gain one.
+        (open_page, rules("https://a.test")),
+        (open_page, panel("http://127.0.0.1:5173", None)),
+    ] {
+        r.handle(A, set_policy(page, 1, next.clone()));
+        let out = drain(&mut r);
+        assert_eq!(
+            rejections(&out, A),
+            vec![RejectReason::InvalidArgument],
+            "{page:?} -> {next:?}"
+        );
+    }
+    let state = stub_state(&mut r, A, panel_page, 1);
+    assert_eq!(state["network"]["bridge_origin"], "http://127.0.0.1:40000");
+
+    // Rule replacement and an equal panel (spelled differently) are fine.
+    r.handle(A, set_policy(rule_page, 1, rules("https://b.test")));
+    r.handle(
+        A,
+        set_policy(
+            panel_page,
+            1,
+            PagePolicy {
+                popups: conn_web_proto::PopupPolicy::RequestTab,
+                ..panel("http://127.0.0.1:5173/", Some("http://127.0.0.1:40000/"))
+            },
+        ),
+    );
+    r.handle(A, set_policy(open_page, 1, PagePolicy::default()));
+    let out = drain(&mut r);
+    assert!(rejections(&out, A).is_empty(), "{out:?}");
+    let state = stub_state(&mut r, A, rule_page, 1);
+    assert_eq!(
+        state["network"]["rules"][0]["origin"], "https://b.test",
+        "rules replaced"
+    );
+}
+
+#[test]
+fn new_mutations_need_the_controlling_connection_and_the_current_epoch() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    attach(&mut r, B, page, Role::Observer);
+    let commands = |epoch: u64| {
+        let epoch = ControllerEpoch(epoch);
+        vec![
+            ClientToHost::SetVisible {
+                page,
+                epoch,
+                visible: false,
+                hidden_mode: HiddenMode::KeepRunning,
+            },
+            ClientToHost::SetFrameRate {
+                page,
+                epoch,
+                frames_per_second: 30,
+            },
+            ClientToHost::SetNavigationOrigin {
+                page,
+                epoch,
+                origin: Some("https://a.test".into()),
+            },
+            ClientToHost::SetPolicy {
+                page,
+                epoch,
+                policy: PagePolicy::default(),
+            },
+            ClientToHost::SetDocumentBlob {
+                page,
+                epoch,
+                document: DocumentId(1),
+                expected_origin: "https://a.test".into(),
+                blob: OpaqueBlob(vec![1]),
+            },
+        ]
+    };
+    let n = commands(1).len();
+    for command in commands(1) {
+        r.handle(B, command);
+    }
+    for command in commands(0) {
+        r.handle(A, command);
+    }
+    let out = drain(&mut r);
+    assert_eq!(rejections(&out, B), vec![RejectReason::WrongConnection; n]);
+    assert_eq!(rejections(&out, A), vec![RejectReason::StaleEpoch; n]);
+    let state = stub_state(&mut r, A, page, 1);
+    assert_eq!(
+        (
+            &state["visible"],
+            &state["frame_rate"],
+            &state["navigation_origin"],
+            &state["blob"]
+        ),
+        (&json!(true), &json!(60), &Value::Null, &Value::Null),
+        "nothing refused reached the engine"
+    );
+}
+
+#[test]
+fn visibility_frame_rate_and_navigation_origin_reach_the_engine() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let epoch = ControllerEpoch(1);
+    r.handle(
+        A,
+        ClientToHost::SetVisible {
+            page,
+            epoch,
+            visible: false,
+            hidden_mode: HiddenMode::KeepRunning,
+        },
+    );
+    r.handle(
+        A,
+        ClientToHost::SetFrameRate {
+            page,
+            epoch,
+            frames_per_second: 30,
+        },
+    );
+    r.handle(
+        A,
+        ClientToHost::SetNavigationOrigin {
+            page,
+            epoch,
+            origin: Some("HTTPS://A.test:443/path".into()),
+        },
+    );
+    assert!(rejections(&drain(&mut r), A).is_empty());
+    let state = stub_state(&mut r, A, page, 1);
+    assert_eq!(state["visible"], false);
+    assert_eq!(state["hidden_mode"], "keep_running");
+    assert_eq!(state["frame_rate"], 30);
+    assert_eq!(state["navigation_origin"], "https://a.test");
+
+    // A hidden page switches mode in place; `None` lifts the hold.
+    r.handle(
+        A,
+        ClientToHost::SetVisible {
+            page,
+            epoch,
+            visible: false,
+            hidden_mode: HiddenMode::Suspend,
+        },
+    );
+    r.handle(
+        A,
+        ClientToHost::SetNavigationOrigin {
+            page,
+            epoch,
+            origin: None,
+        },
+    );
+    drain(&mut r);
+    let state = stub_state(&mut r, A, page, 1);
+    assert_eq!(state["hidden_mode"], "suspend");
+    assert_eq!(state["navigation_origin"], Value::Null);
+
+    for fps in [0, MAX_FRAME_RATE + 1] {
+        r.handle(
+            A,
+            ClientToHost::SetFrameRate {
+                page,
+                epoch,
+                frames_per_second: fps,
+            },
+        );
+    }
+    for origin in ["not a url", "https://user@a.test", "data:text/plain,x"] {
+        r.handle(
+            A,
+            ClientToHost::SetNavigationOrigin {
+                page,
+                epoch,
+                origin: Some(origin.into()),
+            },
+        );
+    }
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, A),
+        vec![RejectReason::InvalidArgument; 5],
+        "out-of-range rates and invalid origins"
+    );
+    assert_eq!(stub_state(&mut r, A, page, 1)["frame_rate"], 30);
+}
+
+#[test]
+fn document_blobs_are_bounded_and_returned_only_to_a_controller() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let doc = document(&r, page);
+    let set = |len: usize, byte: u8| ClientToHost::SetDocumentBlob {
+        page,
+        epoch: ControllerEpoch(1),
+        document: doc,
+        expected_origin: "https://a.test".into(),
+        blob: OpaqueBlob(vec![byte; len]),
+    };
+    r.handle(A, set(MAX_DOCUMENT_BLOB_BYTES, 1));
+    r.handle(A, set(MAX_DOCUMENT_BLOB_BYTES + 1, 2));
+    let out = drain(&mut r);
+    assert_eq!(rejections(&out, A), vec![RejectReason::InvalidArgument]);
+    assert!(r.has_blob(page, doc));
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["blob"]["len"],
+        MAX_DOCUMENT_BLOB_BYTES,
+        "the oversize blob kept the previous one"
+    );
+
+    // An observer never sees it, in its Attached or any snapshot.
+    let out = attach(&mut r, B, page, Role::Observer);
+    for (to, message) in &out {
+        match message {
+            HostToClient::Attached { document_blob, .. } => {
+                assert_eq!((*to, document_blob), (B, &None), "observer attach");
+            }
+            other => assert!(
+                !format!("{other:?}").contains("OpaqueBlob"),
+                "no blob in {other:?}"
+            ),
+        }
+    }
+    // A controller that takes over gets it back.
+    let out = attach(&mut r, B, page, Role::Controller);
+    let recovered = out.iter().find_map(|(to, m)| match m {
+        HostToClient::Attached { document_blob, .. } if *to == B => Some(document_blob.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        recovered,
+        Some(Some(DocumentBlob {
+            document: doc,
+            blob: OpaqueBlob(vec![1; MAX_DOCUMENT_BLOB_BYTES]),
+        }))
+    );
+    // A commit wipes it: the next controller attach recovers nothing.
+    r.handle(B, navigate(page, 2, "https://a.test/next"));
+    drain(&mut r);
+    let out = attach(&mut r, A, page, Role::Controller);
+    assert!(out.iter().all(|(_, m)| !matches!(
+        m,
+        HostToClient::Attached {
+            document_blob: Some(_),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn cursors_are_seeded_on_attach_and_sent_on_change() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.backend_mut_for_tests().emit(BackendEvent::CursorChanged {
+        page,
+        cursor: Cursor::Pointer,
+    });
+    r.backend_mut_for_tests().emit(BackendEvent::CursorChanged {
+        page,
+        cursor: Cursor::Pointer,
+    });
+    let out = drain(&mut r);
+    let cursors: Vec<_> = out
+        .iter()
+        .filter(|(_, m)| matches!(m, HostToClient::CursorChanged { .. }))
+        .collect();
+    assert_eq!(cursors.len(), 1, "a repeat is not a change: {cursors:?}");
+    let out = attach(&mut r, B, page, Role::Observer);
+    assert!(out.iter().any(|(to, m)| *to == B
+        && matches!(
+            m,
+            HostToClient::CursorChanged {
+                cursor: Cursor::Pointer,
+                ..
+            }
+        )));
+}
+
+#[test]
+fn toolbar_responses_go_to_the_controller_and_load_events_to_everyone() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    attach(&mut r, B, page, Role::Observer);
+    r.backend_mut_for_tests()
+        .emit(BackendEvent::ToolbarResponse(ToolbarResponse {
+            page,
+            document: true,
+            method: "GET".into(),
+            url: "https://a.test/".into(),
+            full: None,
+            summary: None,
+        }));
+    r.backend_mut_for_tests()
+        .emit(BackendEvent::Load(LoadEvent::Error {
+            page,
+            url: "https://a.test/frame".into(),
+            code: -3,
+            text: "net::ERR_ABORTED".into(),
+            main_frame: false,
+        }));
+    let out = drain(&mut r);
+    let toolbar: Vec<ConnId> = out
+        .iter()
+        .filter(|(_, m)| matches!(m, HostToClient::ToolbarResponse(_)))
+        .map(|(to, _)| *to)
+        .collect();
+    assert_eq!(toolbar, vec![A], "controller only");
+    let loads: Vec<ConnId> = out
+        .iter()
+        .filter(|(_, m)| matches!(m, HostToClient::Load(LoadEvent::Error { .. })))
+        .map(|(to, _)| *to)
+        .collect();
+    assert_eq!(loads, vec![A, B]);
+    // A navigation reports its start and end.
+    r.handle(A, navigate(page, 1, "https://a.test/next"));
+    let out = drain(&mut r);
+    assert!(out.iter().any(|(_, m)| matches!(
+        m,
+        HostToClient::Load(LoadEvent::Start { url, .. }) if url == "https://a.test/next"
+    )));
+    assert!(
+        out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::Load(LoadEvent::End { status: 200, .. })))
+    );
+}
+
+#[test]
+fn a_companion_cannot_set_a_navigation_origin() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(A, open_devtools(page, 1, None));
+    let out = drain(&mut r);
+    let companion = out
+        .iter()
+        .find_map(|(_, m)| match m {
+            HostToClient::DevToolsAttached { snapshot, .. } => Some(snapshot.page),
+            _ => None,
+        })
+        .expect("companion");
+    r.handle(
+        A,
+        ClientToHost::SetNavigationOrigin {
+            page: companion,
+            epoch: ControllerEpoch(1),
+            origin: None,
+        },
+    );
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::InvalidArgument]
     );
 }

@@ -50,6 +50,7 @@ impl ContextCommand {
         Self::ALL.into_iter().find(|c| c.id() == id)
     }
 
+    #[cfg(all(target_os = "macos", feature = "cef"))]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Inspect => "Inspect",
