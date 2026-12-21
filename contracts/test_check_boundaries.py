@@ -87,6 +87,24 @@ class Boundaries(unittest.TestCase):
         resolve["nodes"][0]["features"] = []
         self.assertEqual(cb.violations(ROOT, "conn/Cargo.toml", {"packages": [operations], "resolve": resolve}), [])
 
+    def test_hub_operations_take_the_same_export_feature_rule(self):
+        hub = dict(package("orbit-hub-operations", "contracts/hub-operations/Cargo.toml"), id="hub")
+        resolve = {"nodes": [{"id": "hub", "features": ["schema"]}]}
+        self.assertEqual(cb.violations(ROOT, "Cargo.toml", {"packages": [hub], "resolve": resolve}),
+                         ["Cargo.toml: orbit-hub-operations resolves its export-only feature `schema`"])
+        self.assertEqual(cb.violations(ROOT, "contracts/Cargo.toml", {"packages": [hub], "resolve": resolve}), [])
+
+    def test_no_conn_workspace_resolves_hub_operations(self):
+        hub = package("orbit-hub-operations", "contracts/hub-operations/Cargo.toml",
+                      [path_dep("orbit-gateway-operations", "contracts/gateway-operations")])
+        gateway = package("orbit-gateway", "crates/gateway/Cargo.toml",
+                          [path_dep("orbit-hub-operations", "contracts/hub-operations")])
+        self.assertEqual(self.check(hub, gateway), [])
+        for manifest in ("conn/Cargo.toml", "conn/apps/server/Cargo.toml", "conn/apps/gpui/Cargo.toml"):
+            found = cb.violations(ROOT, manifest, {"packages": [hub]})
+            self.assertEqual(len(found), 1, found)
+            self.assertIn("resolves orbit-hub-operations, which is Orbit's only", found[0])
+
     def test_shipped_binaries_forbid_non_dev_dependencies(self):
         gateway_normal = package(
             "orbit-gateway",

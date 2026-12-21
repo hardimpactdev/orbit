@@ -15,8 +15,8 @@
 #    holds the derived operation, which no definition owns any more.
 # 4. Retyping conn:me's BoundProfile.settings_version (i64 -> String) fails --check on exactly
 #    ConnMe's settings_version type; the hand-written PUT /conn/me/profile answer stays as it is.
-# 5. Retyping the kernel security flag changes only the derived component shared by Node and
-#    NodeMaintenanceReceipt. Neither hand-written parent changes.
+# 5. Retyping the kernel security flag (orbit-hub-operations) changes only the derived component
+#    shared by Node and NodeMaintenanceReceipt. Neither hand-written parent changes.
 #
 # When the build or run itself cannot happen (dev/cargo.sh refuses, a timeout, a missing command, a kill from
 # outside), the script stops with that exit status instead of failing a case: monorepo/check.py reports it as a
@@ -157,7 +157,7 @@ echo "   --check refused: $got"
 
 say "5. the Node and receipt kernel field has one wire type"
 copy 5
-edit "$work/5/contracts/gateway-operations/src/kernel.rs" \
+edit "$work/5/contracts/hub-operations/src/kernel.rs" \
   's = s.replace("pub security_update_available: Option<bool>,", "pub security_update_available: Option<i64>,", 1)'
 if export_ 5 --check; then fail "a retyped security_update_available passed --check"; fi
 got=$(drift 5)

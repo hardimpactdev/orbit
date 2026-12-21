@@ -1,14 +1,15 @@
 //! The Gateway's OpenAPI 3.1 document: the operations defined in `orbit-gateway-operations` and
-//! the component schemas their wire types derive, written into `docs/openapi.json`.
+//! `orbit-hub-operations` and the component schemas their wire types derive, written into
+//! `docs/openapi.json`.
 //!
 //! The document is the only copy. [`assemble`] reads it, writes the owned slots and leaves every
 //! other byte as it was:
 //!
 //! - each [`Operation`] owns its `paths/<path>/<method>`;
 //! - each schema [`components()`] derives owns its `components/schemas/<name>`.
-//! - [`orbit_gateway_operations::task::HubTaskState`] owns `components/schemas/Task/properties/hub`
+//! - [`orbit_hub_operations::task::HubTaskState`] owns `components/schemas/Task/properties/hub`
 //!   within the otherwise hand-written task schema, and
-//!   [`orbit_gateway_operations::task::TaskDeliveryRevision`] owns the items of
+//!   [`orbit_hub_operations::task::TaskDeliveryRevision`] owns the items of
 //!   `components/schemas/Task/properties/delivery_revisions` (optional, never in `required`).
 //!
 //! An owned slot has one author, the Rust definition: whatever the document held there is the
@@ -32,6 +33,16 @@ use serde_json::{Map, Value, json};
 mod components;
 
 pub use components::components;
+
+/// Every defined operation, in the order the document places them: `orbit-gateway-operations`'
+/// (the ones Conn shares), then `orbit-hub-operations`'.
+pub fn operations() -> Vec<&'static Operation> {
+    orbit_gateway_operations::OPERATIONS
+        .iter()
+        .chain(orbit_hub_operations::OPERATIONS)
+        .copied()
+        .collect()
+}
 
 /// The operation extension that says whether the operation is HTTP only, never an MCP tool,
 /// because its answer carries a secret (`Auth::http_only`). Every derived operation carries it and

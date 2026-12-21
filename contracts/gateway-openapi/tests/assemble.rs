@@ -3,13 +3,16 @@
 #![allow(clippy::expect_used, reason = "test fixtures")]
 
 use orbit_gateway_openapi::{
-    ExportError, Fixtures, HTTP_ONLY, assemble, components, fragment, to_bytes,
+    ExportError, Fixtures, HTTP_ONLY, assemble, components, fragment, operations, to_bytes,
 };
 use orbit_gateway_operations::{
-    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, InstanceResolution, KernelObservation,
-    Method, OPERATIONS, Operation, OperationRecord, ProjectDestination, RemoteControlToken,
-    Response, Schema, conn_environment_session as session, conn_me, instance_resolve as resolve,
-    instance_wake as wake, operation_show as show, project_destination_resolve as destination,
+    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, Operation, OperationRecord,
+    Response, Schema, conn_environment_session as session, conn_me, instance_wake as wake,
+    operation_show as show,
+};
+use orbit_hub_operations::{
+    InstanceResolution, KernelObservation, ProjectDestination, RemoteControlToken,
+    instance_resolve as resolve, project_destination_resolve as destination,
     remote_control_token as remote_control,
 };
 use serde::de::DeserializeOwned;
@@ -35,7 +38,7 @@ fn document() -> Value {
 }
 
 fn assemble_value(doc: &Value) -> Result<orbit_gateway_openapi::Assembly, ExportError> {
-    assemble(&to_bytes(doc), OPERATIONS, &fixtures())
+    assemble(&to_bytes(doc), &operations(), &fixtures())
 }
 
 #[test]
@@ -50,10 +53,10 @@ fn the_writer_keeps_the_documents_bytes() {
 /// writes the same bytes.
 #[test]
 fn the_checked_in_document_is_the_exporters_output() {
-    let once = assemble(DOCUMENT, OPERATIONS, &fixtures()).expect("assembles");
+    let once = assemble(DOCUMENT, &operations(), &fixtures()).expect("assembles");
     assert_eq!(once.drift, Vec::<String>::new());
     assert!(once.to_bytes() == DOCUMENT, "same bytes");
-    let twice = assemble(&once.to_bytes(), OPERATIONS, &fixtures()).expect("again");
+    let twice = assemble(&once.to_bytes(), &operations(), &fixtures()).expect("again");
     assert!(twice.to_bytes() == once.to_bytes(), "deterministic");
 }
 
@@ -221,7 +224,7 @@ fn references_resolve_and_bodies_are_derived() {
 #[test]
 fn http_only_is_explicit_on_every_derived_operation() {
     let doc = document();
-    for op in OPERATIONS {
+    for op in operations() {
         let at = format!(
             "/paths/{}/{}",
             op.path.replace('/', "~1"),
@@ -638,7 +641,7 @@ fn derived_schemas_use_only_the_documents_keywords() {
 #[test]
 fn every_example_decodes_with_its_operation() {
     let doc = document();
-    for op in OPERATIONS {
+    for op in operations() {
         for r in op.responses {
             let Body::Json { examples, .. } = r.body else {
                 continue;

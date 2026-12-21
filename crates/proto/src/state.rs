@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use chrono::{DateTime, Utc};
-pub use orbit_gateway_operations::{
+pub use orbit_hub_operations::{
     BrokerConnectionState, BrokerHealth, BrokerObservation, DnsObservation, DnsProbeHealth,
     DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation,
     DnsResolverSource, HealthReason, HealthStatus, KernelObservation, MAX_HEALTHY_OFFSET_MICROS,

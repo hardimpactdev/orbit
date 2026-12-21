@@ -56,7 +56,7 @@ use rules::{Errors, ProjectType};
 pub fn routes(route: &mut super::Api<'_>) {
     // Outside `/projects/{project}`, so no Project slug collides with it.
     route.defined(
-        &crate::orbit_gateway_operations::project_destination_resolve::OPERATION,
+        &orbit_hub_operations::project_destination_resolve::OPERATION,
         destination::resolve,
     );
     // Outside `/projects/{project}` too: `/projects/sync` would be a Project slug.

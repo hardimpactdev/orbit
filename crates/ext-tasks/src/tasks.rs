@@ -11,7 +11,7 @@ use orbit_extension::{
     Caller, ConnEnvironmentAccess, Host, Refusal,
     live::{self, Audience, LiveEvent, RecordId},
 };
-use orbit_gateway_operations::task::{HubTaskState, TaskAction, TaskPower, TaskSetup, TaskStation};
+use orbit_hub_operations::task::{HubTaskState, TaskAction, TaskPower, TaskSetup, TaskStation};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 

@@ -9,7 +9,7 @@
 
 use axum::{Extension, extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
-use orbit_gateway_operations::{
+use orbit_hub_operations::{
     RemoteControlToken,
     remote_control_token::{
         self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,

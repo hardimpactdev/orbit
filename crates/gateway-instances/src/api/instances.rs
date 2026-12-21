@@ -64,7 +64,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.post("instance:create", "/instances", create);
     // The literal path comes before the numeric Instance routes, so `resolve` is never an Instance ID.
     route.defined(
-        &orbit_gateway_operations::instance_resolve::OPERATION,
+        &orbit_hub_operations::instance_resolve::OPERATION,
         resolve::resolve,
     );
     super::annotations::routes(route);
