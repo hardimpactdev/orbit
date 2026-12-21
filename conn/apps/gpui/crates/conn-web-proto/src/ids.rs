@@ -41,3 +41,7 @@ id!(
     /// A file or folder picker awaiting the controller's answer.
     PickerId
 );
+id!(
+    /// A right-click menu awaiting the controller's answer.
+    MenuId
+);

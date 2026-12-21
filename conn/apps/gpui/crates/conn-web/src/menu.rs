@@ -138,6 +138,34 @@ fn flatten(items: &[RawMenuItem], depth: u8, out: &mut Vec<MenuEntry>) {
     }
 }
 
+/// The rows as the host protocol carries them to a controller.
+#[must_use]
+pub(crate) fn to_proto(entries: &[MenuEntry]) -> Vec<conn_web_proto::ContextMenuEntry> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item {
+                command_id,
+                label,
+                enabled,
+                checked,
+                depth,
+            } => conn_web_proto::ContextMenuEntry::Item {
+                command_id: *command_id,
+                label: label.clone(),
+                enabled: *enabled,
+                checked: *checked,
+                depth: *depth,
+            },
+            MenuEntry::Heading { label, depth } => conn_web_proto::ContextMenuEntry::Heading {
+                label: label.clone(),
+                depth: *depth,
+            },
+            MenuEntry::Separator => conn_web_proto::ContextMenuEntry::Separator,
+        })
+        .collect()
+}
+
 /// The one answer to a menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -359,6 +387,46 @@ mod tests {
         assert!(!reply.is_answered());
         drop(reply);
         assert_eq!(*answers.lock().expect("lock"), vec![Answer::Cancel]);
+    }
+
+    #[test]
+    fn rows_reach_the_protocol_unchanged() {
+        let mut check = raw(RawKind::Check, 7, "Spell check");
+        check.checked = true;
+        let mut sub = raw(RawKind::Submenu, -1, "More");
+        sub.children = vec![item(9, "Nested")];
+        let rows = to_proto(&menu_entries(&[item(1, "Copy"), sep(), check, sub]));
+        assert_eq!(
+            rows,
+            vec![
+                conn_web_proto::ContextMenuEntry::Item {
+                    command_id: 1,
+                    label: "Copy".into(),
+                    enabled: true,
+                    checked: None,
+                    depth: 0,
+                },
+                conn_web_proto::ContextMenuEntry::Separator,
+                conn_web_proto::ContextMenuEntry::Item {
+                    command_id: 7,
+                    label: "Spell check".into(),
+                    enabled: true,
+                    checked: Some(true),
+                    depth: 0,
+                },
+                conn_web_proto::ContextMenuEntry::Heading {
+                    label: "More".into(),
+                    depth: 0,
+                },
+                conn_web_proto::ContextMenuEntry::Item {
+                    command_id: 9,
+                    label: "Nested".into(),
+                    enabled: true,
+                    checked: None,
+                    depth: 1,
+                },
+            ]
+        );
     }
 
     #[test]

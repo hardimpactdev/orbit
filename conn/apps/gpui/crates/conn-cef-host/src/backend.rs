@@ -17,11 +17,18 @@
 //! - **Requests.** `ExecuteJs` and CDP commands carry a [`Ticket`]. A backend answers at once
 //!   (`Some`) or later with [`BackendEvent::JsCompleted`] / [`BackendEvent::CdpCompleted`], so
 //!   the registry loop never blocks on a renderer.
+//! - **DevTools.** A page's DevTools is a *companion* page of its own ([`PageBackend::open_devtools`]):
+//!   an offscreen frontend linked to the page in process, painting into its own frame ring and
+//!   taking input like any page, and closed with [`PageBackend::close_page`]. It never opens a
+//!   native window or a debugging port. [`PageBackend::inspect`] reveals the node under a point.
+//! - **Menus.** A right-click menu is held by the backend ([`BackendEvent::ContextMenuOpened`])
+//!   until the registry answers it exactly once ([`PageBackend::answer_context_menu`]); the
+//!   backend never runs Inspect from a menu itself.
 
 use conn_web_proto::{
-    CdpOutcome, CloseReason, ConsoleLevel, DialogId, DialogKind, DocumentId, InputEvent, JsOutcome,
-    LoadingState, OpaqueBlob, PageId, PagePolicy, PickerId, PickerMode, ProfileSelector,
-    ScriptWorld,
+    CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, DialogId, DialogKind, DocumentId,
+    InputEvent, JsOutcome, LoadingState, MenuId, OpaqueBlob, PageId, PagePolicy, PickerId,
+    PickerMode, ProfileSelector, ScriptWorld,
 };
 use thiserror::Error;
 
@@ -134,6 +141,27 @@ pub enum BackendEvent {
         /// Suggested name for a save picker.
         default_name: Option<String>,
     },
+    /// The page opened a right-click menu; the backend holds it until
+    /// [`PageBackend::answer_context_menu`] answers it.
+    ContextMenuOpened {
+        /// The page.
+        page: PageId,
+        /// The backend's id for it.
+        menu: MenuId,
+        /// Where the right-click landed, in view coordinates.
+        x: f32,
+        /// Where the right-click landed, in view coordinates.
+        y: f32,
+        /// The rows to show.
+        entries: Vec<ContextMenuEntry>,
+    },
+    /// The engine dismissed a held menu itself; it can no longer be answered.
+    ContextMenuDismissed {
+        /// The page.
+        page: PageId,
+        /// The menu.
+        menu: MenuId,
+    },
     /// A console message, before the page's console rules.
     Console {
         /// The page.
@@ -240,17 +268,36 @@ pub trait PageBackend {
     /// The engine's refusal.
     fn set_visible(&mut self, page: PageId, visible: bool) -> Result<(), BackendError>;
 
-    /// Opens or closes DevTools.
+    /// Creates `devtools`, the DevTools companion page of `parent`: an offscreen frontend linked
+    /// to `parent` in process, with a frame of `width`×`height` device pixels. Never a native
+    /// window, never a debugging port. [`Self::close_page`] closes it and ends the link, so
+    /// nothing still in flight reaches a later companion.
     ///
     /// # Errors
     ///
-    /// The engine's refusal.
-    fn set_devtools(
+    /// The engine's refusal; the registry then forgets the companion.
+    fn open_devtools(
         &mut self,
-        page: PageId,
-        open: bool,
-        inspect_at: Option<(f32, f32)>,
+        parent: PageId,
+        devtools: PageId,
+        width: u32,
+        height: u32,
+        scale_milli: u32,
     ) -> Result<(), BackendError>;
+
+    /// Reveals the node under the view point (`x`, `y`) of `parent` in its open companion's
+    /// Elements panel, once the frontend is ready. A newer call replaces a pending one; closing
+    /// the companion drops it.
+    fn inspect(&mut self, parent: PageId, x: f32, y: f32);
+
+    /// Whether `page`'s DevTools frontend set emulation overrides (`Emulation.*`) since the last
+    /// [`Self::reset_emulation`], even if the companion has closed since.
+    fn devtools_emulation(&self, page: PageId) -> bool;
+
+    /// Answers a menu the backend opened, exactly once: `Some(command)` runs it, `None` cancels.
+    /// The registry never passes Inspect here. A backend ignores an answer to a menu it no
+    /// longer holds.
+    fn answer_context_menu(&mut self, page: PageId, menu: MenuId, command: Option<i32>);
 
     /// Runs `source` in `document`. The registry has confirmed that `document` is the page's
     /// committed document at `origin`; the backend must still refuse to run it anywhere but in
@@ -281,7 +328,7 @@ pub trait PageBackend {
     ) -> Option<CdpOutcome>;
 
     /// Clears every emulation override (`Emulation.*`) of the page's view, because its controller
-    /// epoch ended.
+    /// epoch ended: the controller's and its DevTools frontend's alike.
     fn reset_emulation(&mut self, page: PageId);
 
     /// Hands the backend the blob of `document`, or `None` when it is wiped. Never log it.

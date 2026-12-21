@@ -1,6 +1,6 @@
 //! Control messages exchanged after a matching `HELLO`.
 
-use crate::ids::{ControllerEpoch, DialogId, DocumentId, PageId, PickerId, RequestId};
+use crate::ids::{ControllerEpoch, DialogId, DocumentId, MenuId, PageId, PickerId, RequestId};
 use crate::input::InputEnvelope;
 use crate::policy::{ConsoleLevel, PagePolicy, ScriptTokenTemplate, ScriptWorld};
 use crate::snapshot::{FrameGeometry, PageSnapshot};
@@ -171,7 +171,11 @@ pub enum ClientToHost {
     DialogReply(DialogReply),
     /// Answers a picker.
     PickerReply(PickerReply),
-    /// Opens DevTools for the page, optionally inspecting the element at a point.
+    /// Answers a right-click menu.
+    ContextMenuReply(ContextMenuReply),
+    /// Opens DevTools for the page, optionally inspecting the element at a point. DevTools is a
+    /// companion page the host renders offscreen like any other: the host announces it with
+    /// [`HostToClient::DevToolsAttached`] (before its frame ring), and opening again reuses it.
     OpenDevTools {
         /// The page.
         page: PageId,
@@ -180,7 +184,7 @@ pub enum ClientToHost {
         /// The point to inspect, in view coordinates.
         inspect_at: Option<(f32, f32)>,
     },
-    /// Closes DevTools for the page.
+    /// Closes DevTools for the page: its companion page closes (`PageClosed`).
     CloseDevTools {
         /// The page.
         page: PageId,
@@ -431,6 +435,69 @@ pub struct PickerReply {
     pub paths: Vec<String>,
 }
 
+/// The command id of the menu's "Inspect" row. Choosing it opens (or reuses) the page's DevTools
+/// companion and reveals the node under the menu's point in its Elements panel.
+pub const INSPECT_COMMAND_ID: i32 = 26_500;
+
+/// One row of a right-click menu.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextMenuEntry {
+    /// A command.
+    Item {
+        /// What [`ContextMenuReply::command`] names to run it.
+        command_id: i32,
+        /// Its label, mnemonics removed.
+        label: String,
+        /// Whether it can be chosen.
+        enabled: bool,
+        /// `Some` for check and radio items.
+        checked: Option<bool>,
+        /// Nesting level: 0 at the top, 1 inside a submenu.
+        depth: u8,
+    },
+    /// The name of a submenu, shown above its items.
+    Heading {
+        /// The label.
+        label: String,
+        /// Nesting level.
+        depth: u8,
+    },
+    /// A separator.
+    Separator,
+}
+
+/// A right-click menu the page opened. The page's engine waits for exactly one answer; the host
+/// cancels it itself when control changes hands, the document changes or the page closes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextMenuRequest {
+    /// The menu.
+    pub id: MenuId,
+    /// The page.
+    pub page: PageId,
+    /// The document it opened in.
+    pub document: DocumentId,
+    /// The controller epoch it was offered to; only that epoch can answer it.
+    pub epoch: ControllerEpoch,
+    /// Where the right-click landed, in view coordinates (logical points).
+    pub x: f32,
+    /// Where the right-click landed, in view coordinates (logical points).
+    pub y: f32,
+    /// The rows to show.
+    pub entries: Vec<ContextMenuEntry>,
+}
+
+/// The controller's answer to a menu.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextMenuReply {
+    /// The menu.
+    pub id: MenuId,
+    /// The sender's controller epoch.
+    pub epoch: ControllerEpoch,
+    /// The enabled command to run, or `None` to cancel.
+    pub command: Option<i32>,
+}
+
 /// A frame ring for a page. Exactly one `SCM_RIGHTS` descriptor, the ring's shared-memory
 /// object, travels with this message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,6 +606,26 @@ pub enum HostToClient {
         page: Option<PageId>,
         /// Why.
         reason: RejectReason,
+    },
+    /// The page opened a right-click menu.
+    ContextMenu(ContextMenuRequest),
+    /// A menu closed without the controller's answer (control changed hands, the document changed,
+    /// the page closed, or the engine dismissed it); a later reply to it is refused as stale.
+    ContextMenuClosed {
+        /// The page.
+        page: PageId,
+        /// The menu.
+        id: MenuId,
+    },
+    /// The page's DevTools companion page exists and this controller drives it with the parent
+    /// page's epoch; its frame ring follows. Sent to the parent's controller on every open.
+    DevToolsAttached {
+        /// The inspected page.
+        parent: PageId,
+        /// The parent's controller epoch, which is the companion's too.
+        epoch: ControllerEpoch,
+        /// The companion page's state.
+        snapshot: PageSnapshot,
     },
     /// The page closed.
     PageClosed {

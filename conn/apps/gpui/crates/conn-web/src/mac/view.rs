@@ -58,6 +58,28 @@ unsafe impl Send for SendBrowser {}
 unsafe impl Sync for SendBrowser {}
 
 impl SendBrowser {
+    /// Hands a DevTools companion's frontend one CDP envelope through its renderer, only while
+    /// its main frame is the bundled frontend. Must run on `ThreadId::UI`.
+    fn send_frontend(&self, text: &str) -> bool {
+        let Some(frame) = self.0.main_frame() else {
+            return false;
+        };
+        if !crate::host_page::is_devtools_frontend_url(&CefString::from(&frame.url()).to_string()) {
+            return false;
+        }
+        let Some(mut message) = process_message_create(Some(&CefString::from(
+            crate::host_page::DEVTOOLS_MESSAGE_NAME,
+        ))) else {
+            return false;
+        };
+        let Some(args) = message.argument_list() else {
+            return false;
+        };
+        args.set_string(0, Some(&CefString::from(text)));
+        frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+        true
+    }
+
     fn send_cdp(&self, bytes: &[u8]) -> Result<(), &'static str> {
         let host = self
             .0
@@ -194,6 +216,12 @@ struct Shared {
     host_dialogs: Mutex<std::collections::BTreeMap<u64, SendJsDialogCallback>>,
     /// A host page's open pickers and pending downloads, by id.
     host_pickers: Mutex<std::collections::BTreeMap<u64, HostPicker>>,
+    /// A host page's open right-click menus, by id; each answers CEF exactly once.
+    host_menus: Mutex<std::collections::BTreeMap<u64, ContextMenuReply>>,
+    /// A DevTools companion (`crate::host_page::EXTRA_DEVTOOLS_FRONTEND`): its frontend's protocol
+    /// messages go to the bridge here (`crate::devtools`).
+    devtools_frontend: bool,
+    devtools_inbound: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 impl Shared {
@@ -279,6 +307,14 @@ impl Shared {
         self.page_state_generation.fetch_add(1, Ordering::AcqRel);
         self.notify_frame();
     }
+}
+
+/// What kind of host browser a view is.
+enum Hosted<'a> {
+    /// A host page, with its arm file.
+    Page(&'a std::path::Path),
+    /// A host page's DevTools companion.
+    DevTools,
 }
 
 /// Handle to an offscreen-rendered CEF browser view.
@@ -427,7 +463,54 @@ impl MacBrowserView {
         arm: &std::path::Path,
         signals: crate::host_page::HostSignalSink,
     ) -> Result<Self, WebError> {
-        Self::create_inner(bounds, scale, url, profile, policy, Some((arm, signals)))
+        Self::create_inner(
+            bounds,
+            scale,
+            url,
+            profile,
+            policy,
+            Some((Hosted::Page(arm), signals)),
+        )
+    }
+
+    /// A host page's DevTools companion: an offscreen browser on the bundled frontend whose
+    /// protocol traffic is carried by `crate::devtools::DevToolsBridge` to `inspected`. It is a
+    /// host page in every other respect (its dialogs, pickers, menus and console reach
+    /// `signals`), but it binds no documents.
+    pub(crate) fn create_devtools_frontend(
+        bounds: Rect,
+        scale: f32,
+        profile: &crate::BrowserProfile,
+        inspected: &Self,
+        signals: crate::host_page::HostSignalSink,
+    ) -> Result<(Self, crate::devtools::DevToolsBridge), WebError> {
+        let inspected_cdp = inspected.cdp().ok_or(WebError::NotRunning)?;
+        let view = Self::create_inner(
+            bounds,
+            scale,
+            crate::host_page::DEVTOOLS_FRONTEND_URL,
+            profile,
+            None,
+            Some((Hosted::DevTools, signals)),
+        )?;
+        let companion = Arc::new(SendBrowser(view.browser.clone()));
+        let bridge = crate::devtools::DevToolsBridge::new(
+            inspected_cdp,
+            Box::new(move |text: String| {
+                let companion = companion.clone();
+                if currently_on(ThreadId::UI) == 1 {
+                    companion.send_frontend(&text)
+                } else {
+                    run_on_ui_thread(Box::new(move || {
+                        companion.send_frontend(&text);
+                    }))
+                }
+            }),
+        );
+        if let Ok(mut slot) = view.shared.devtools_inbound.lock() {
+            *slot = Some(bridge.inbound());
+        }
+        Ok((view, bridge))
     }
 
     fn create_inner(
@@ -436,7 +519,7 @@ impl MacBrowserView {
         url: &str,
         profile: &crate::BrowserProfile,
         policy: SharedRequestPolicy,
-        hosted: Option<(&std::path::Path, crate::host_page::HostSignalSink)>,
+        hosted: Option<(Hosted<'_>, crate::host_page::HostSignalSink)>,
     ) -> Result<Self, WebError> {
         if super::host::state() != WebRuntimeState::Running {
             return Err(WebError::NotRunning);
@@ -457,6 +540,7 @@ impl MacBrowserView {
             1.0
         };
         let host_mode = hosted.is_some();
+        let devtools_frontend = matches!(hosted, Some((Hosted::DevTools, _)));
 
         let shared = Arc::new(Shared {
             size: Mutex::new((width, height)),
@@ -497,16 +581,25 @@ impl MacBrowserView {
             host_mode,
             host_dialogs: Mutex::new(std::collections::BTreeMap::new()),
             host_pickers: Mutex::new(std::collections::BTreeMap::new()),
+            host_menus: Mutex::new(std::collections::BTreeMap::new()),
+            devtools_frontend,
+            devtools_inbound: Mutex::new(None),
         });
         let mut extra_info = None;
-        if let Some((arm, signals)) = hosted {
+        if let Some((kind, signals)) = hosted {
             let dict = dictionary_value_create().ok_or_else(|| {
                 WebError::Runtime("CEF could not allocate a host page's extra_info".into())
             })?;
-            dict.set_string(
-                Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
-                Some(&CefString::from(arm.to_string_lossy().as_ref())),
-            );
+            match kind {
+                Hosted::Page(arm) => dict.set_string(
+                    Some(&CefString::from(crate::host_page::EXTRA_ARM_PATH)),
+                    Some(&CefString::from(arm.to_string_lossy().as_ref())),
+                ),
+                Hosted::DevTools => dict.set_bool(
+                    Some(&CefString::from(crate::host_page::EXTRA_DEVTOOLS_FRONTEND)),
+                    1,
+                ),
+            };
             extra_info = Some(dict);
             if let Ok(mut slot) = shared.host_signals.lock() {
                 *slot = Some(signals);
@@ -1198,8 +1291,14 @@ impl MacBrowserView {
         if let Ok(mut slot) = self.shared.host_signals.lock() {
             slot.take();
         }
+        if let Ok(mut slot) = self.shared.devtools_inbound.lock() {
+            slot.take();
+        }
         if let Some(host) = self.browser.host() {
-            host.close_dev_tools();
+            // Never a native DevTools window in host mode: there is none to close.
+            if !self.shared.host_mode {
+                host.close_dev_tools();
+            }
             host.close_browser(1);
         }
     }
@@ -1256,8 +1355,36 @@ impl MacBrowserView {
         }))
     }
 
+    /// Answers a host page's right-click menu `id` once: `Some(command)` runs it, `None`
+    /// cancels. Later answers, and answers to a menu CEF dismissed, return `false`.
+    pub(crate) fn answer_host_menu(&self, id: u64, command: Option<i32>) -> bool {
+        let reply = self
+            .shared
+            .host_menus
+            .lock()
+            .ok()
+            .and_then(|mut menus| menus.remove(&id));
+        let Some(reply) = reply else {
+            return false;
+        };
+        run_on_ui_thread(Box::new(move || match command {
+            Some(command) => reply.choose(command),
+            None => reply.cancel(),
+        }))
+    }
+
     /// Cancels every dialog, picker and download a host page still holds.
     fn release_host_ui(&self) {
+        let menus = self
+            .shared
+            .host_menus
+            .lock()
+            .map(|mut menus| std::mem::take(&mut *menus))
+            .unwrap_or_default();
+        if !menus.is_empty() {
+            // Each reply cancels its menu when dropped.
+            run_on_ui_thread(Box::new(move || drop(menus)));
+        }
         let dialogs = self
             .shared
             .host_dialogs
@@ -1289,7 +1416,8 @@ impl MacBrowserView {
     /// Opens Chrome DevTools in a separate window, inspecting the element at `inspect_at`
     /// (view coordinates) when given.
     pub(crate) fn show_dev_tools(&self, inspect_at: Option<(i32, i32)>) {
-        if self.closed.get() {
+        // A host page never opens a native DevTools window (`crate::devtools`).
+        if self.closed.get() || self.shared.host_mode {
             return;
         }
         open_dev_tools(&self.browser, inspect_at);
@@ -1483,10 +1611,35 @@ wrap_client! {
                 return 0;
             };
             // Only the main frame's renderer speaks for the page, never a subframe's.
-            if !frame.is_some_and(|f| f.is_main() == 1) {
+            let Some(frame) = frame.filter(|f| f.is_main() == 1) else {
                 return 0;
+            };
+            let name = CefString::from(&message.name()).to_string();
+            if name == crate::host_page::DEVTOOLS_MESSAGE_NAME {
+                // Only a companion's bundled frontend talks to the DevTools bridge.
+                let trusted = self.shared.devtools_frontend
+                    && crate::host_page::is_devtools_frontend_url(
+                        &CefString::from(&frame.url()).to_string(),
+                    );
+                if !trusted {
+                    return 0;
+                }
+                let text = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .unwrap_or_default();
+                let inbound = self
+                    .shared
+                    .devtools_inbound
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(inbound) = inbound {
+                    inbound(&text);
+                }
+                return 1;
             }
-            if CefString::from(&message.name()).to_string() != crate::host_page::MESSAGE_NAME {
+            if name != crate::host_page::MESSAGE_NAME || self.shared.devtools_frontend {
                 return 0;
             }
             let json = message
@@ -2109,6 +2262,37 @@ wrap_context_menu_handler! {
             let (Some(params), Some(model), Some(callback)) = (params, model, callback) else {
                 return 0;
             };
+            if self.shared.host_mode {
+                // A host page's menu goes to its controller, never to native UI or to an
+                // in-process callback; it waits for one answer (`answer_host_menu`).
+                let entries = menu::menu_entries(&read_menu(model));
+                if !entries.iter().any(menu::MenuEntry::is_actionable) {
+                    callback.cancel();
+                    return 1;
+                }
+                let id = next_host_ui_id();
+                let cef_callback = MenuCallback(callback.clone());
+                let reply = ContextMenuReply::new(move |answer| match answer {
+                    Answer::Choose(command_id) => cef_callback.0.cont(
+                        command_id,
+                        EventFlags::from(cef::sys::cef_event_flags_t::EVENTFLAG_NONE),
+                    ),
+                    Answer::Cancel => cef_callback.0.cancel(),
+                });
+                trace(&format!("host menu #{id} held"));
+                if let Ok(mut menus) = self.shared.host_menus.lock() {
+                    menus.insert(id, reply);
+                }
+                self.shared
+                    .host_signal(crate::host_page::HostSignal::ContextMenu {
+                        id,
+                        x: params.xcoord(),
+                        y: params.ycoord(),
+                        entries: menu::to_proto(&entries),
+                    });
+                self.shared.notify_frame();
+                return 1;
+            }
             let host_menu = self
                 .shared
                 .on_context_menu
@@ -2146,6 +2330,21 @@ wrap_context_menu_handler! {
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
         ) {
+            if self.shared.host_mode {
+                // CEF dismissed whatever is still held (an answered menu is no longer held): its
+                // callback is disconnected, so cancelling it on drop does nothing.
+                let held = self
+                    .shared
+                    .host_menus
+                    .lock()
+                    .map(|mut menus| std::mem::take(&mut *menus))
+                    .unwrap_or_default();
+                for id in held.keys() {
+                    self.shared
+                        .host_signal(crate::host_page::HostSignal::ContextMenuDismissed { id: *id });
+                }
+                return;
+            }
             let host_menu = self
                 .shared
                 .on_context_menu
@@ -2173,6 +2372,9 @@ wrap_context_menu_handler! {
             };
             let info = menu_params(params);
             match command {
+                // The host's controller owns Inspect (offscreen DevTools); a host page never
+                // opens a native DevTools window, whoever chose the command.
+                ContextCommand::Inspect if self.shared.host_mode => {}
                 ContextCommand::Inspect => {
                     open_dev_tools(browser, Some((params.xcoord(), params.ycoord())));
                 }

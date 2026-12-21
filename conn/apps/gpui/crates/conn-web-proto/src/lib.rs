@@ -26,11 +26,14 @@ mod snapshot;
 
 pub use codec::{CodecError, MAX_MESSAGE_BYTES, decode, encode};
 pub use control::{
-    CdpOutcome, CdpRequest, ClientToHost, CloseReason, DialogKind, DialogReply, DialogRequest,
-    DocumentCommitted, ExecuteJs, FrameRingAnnouncement, HostToClient, JsOutcome, OpaqueBlob,
-    PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, Role,
+    CdpOutcome, CdpRequest, ClientToHost, CloseReason, ContextMenuEntry, ContextMenuReply,
+    ContextMenuRequest, DialogKind, DialogReply, DialogRequest, DocumentCommitted, ExecuteJs,
+    FrameRingAnnouncement, HostToClient, INSPECT_COMMAND_ID, JsOutcome, OpaqueBlob, PickerMode,
+    PickerReply, PickerRequest, ProfileSelector, RejectReason, Role,
 };
-pub use ids::{ControllerEpoch, DialogId, DocumentId, InputSeq, PageId, PickerId, RequestId};
+pub use ids::{
+    ControllerEpoch, DialogId, DocumentId, InputSeq, MenuId, PageId, PickerId, RequestId,
+};
 pub use input::{InputEnvelope, InputEvent, KeyPhase, Modifiers, MouseButton, PointerPhase};
 pub use policy::{
     ConsoleAction, ConsoleLevel, ConsoleRule, DownloadPolicy, NetworkPolicy, NetworkRule,
@@ -42,4 +45,4 @@ pub use snapshot::{FrameGeometry, LoadingState, PageSnapshot};
 
 /// Version of the control-message schema. Bump it with every change to a wire type, and update
 /// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
-pub const HOST_PROTOCOL_VERSION: u32 = 2;
+pub const HOST_PROTOCOL_VERSION: u32 = 3;
