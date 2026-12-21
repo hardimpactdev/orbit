@@ -218,6 +218,13 @@ impl Extension for Tasks {
         Box::pin(conversations::attempt_exists(task_id, attempt_id))
     }
 
+    fn annotation_root_thread(
+        &self,
+        instance_id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::AnnotationRootThread>>> {
+        Box::pin(conversations::annotation_root_thread(instance_id))
+    }
+
     fn observe_conn<'a>(
         &'a self,
         observation: &'a orbit_proto::conn::Observation,
