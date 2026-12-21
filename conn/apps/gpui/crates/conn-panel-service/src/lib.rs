@@ -60,3 +60,8 @@ pub const EXIT_ALREADY_RUNNING: u8 = 75;
 pub const EXIT_FAILURE: u8 = 2;
 /// The line the service prints on `stdout` once it accepts shells.
 pub const READY_LINE: &str = "READY";
+
+/// The `/api/send` refusal list checked against the Hub's API document and route table.
+#[cfg(test)]
+#[path = "api_send_guard_tests.rs"]
+mod api_send_guard_tests;
