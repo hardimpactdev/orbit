@@ -471,6 +471,38 @@ fn refuses_hub_peer(params: &Value) -> bool {
     })
 }
 
+/// A Route owner refuses its next Cluster configuration admitting exactly this many Router sources, once.
+static REFUSE_MEMBER_SOURCES: std::sync::Mutex<Option<(&'static str, usize)>> =
+    std::sync::Mutex::new(None);
+
+fn refuses_member_sources(node: &str, config: &Value) -> bool {
+    let mut refused = REFUSE_MEMBER_SOURCES.lock().unwrap();
+    let hit = refused.is_some_and(|(owner, count)| {
+        owner == node
+            && config["member_sources"]
+                .as_array()
+                .is_some_and(|sources| sources.len() == count)
+    });
+    hit && refused.take().is_some()
+}
+
+/// The hub refuses the next DNS answer whose LAN overrides name this Router LAN address, once.
+static REFUSE_ROUTER_LAN_DNS: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+fn refuses_router_lan_dns(dns: &Value) -> bool {
+    let mut refused = REFUSE_ROUTER_LAN_DNS.lock().unwrap();
+    let hit = refused.is_some_and(|address| {
+        dns["overrides"].as_object().is_some_and(|members| {
+            members.values().any(|names| {
+                names
+                    .as_object()
+                    .is_some_and(|n| n.values().any(|ip| ip == address))
+            })
+        })
+    });
+    hit && refused.take().is_some()
+}
+
 /// Identity revocations of each node, and whether the next ones fail. Only the live WireGuard tests read them.
 static REVOCATIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static FAIL_REVOKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -552,6 +584,15 @@ fn router_agent() -> Application {
                 Err(orbit_proto::ActionError::coded(
                     "vpn.apply_failed",
                     "test refused DNS",
+                ))
+            }
+            action::VPN_CONVERGE if refuses_router_lan_dns(&params["dns"]) => Err(
+                orbit_proto::ActionError::coded("vpn.apply_failed", "test refused DNS"),
+            ),
+            action::CLUSTER_CADDY_CONFIGURE if refuses_member_sources(node, &params["config"]) => {
+                Err(orbit_proto::ActionError::coded(
+                    "caddy.apply_failed",
+                    "test refused member Caddy configure",
                 ))
             }
             action::VPN_CONVERGE if refuses_existing_lan_clear(&params["dns"]) => Err(
@@ -2719,14 +2760,6 @@ async fn live_lan_changes_refuse_what_needs_a_router_change(app: Application) {
         assert_eq!(reply["error"]["code"], code, "{reply}");
     };
 
-    // The active Router itself.
-    refused(
-        "router",
-        json!({"lan_ip": "192.168.6.50"}),
-        "cluster.router_change_required",
-    )
-    .await;
-    assert_eq!(lan("router").await.as_deref(), Some("192.168.6.10"));
     // A Caddy port change, alone or with a LAN change.
     refused(
         "existing",
@@ -3668,4 +3701,639 @@ async fn removing_app_prod_member_from_no_dns_cluster_republishes_zone_suffix(ap
         .expect("node_remove_job must republish the private DNS zone even without Cluster DNS");
     assert_eq!(published.params["dns"]["suffixes"]["app"], "10.44.0.11");
     assert_eq!(zone_answer(&s).await["suffixes"]["app"], "10.44.0.11");
+}
+
+/// `two_owner_cluster` with a Router-owned Route outside the Cluster TLD: the Router serves the exact name
+/// `shop.orbit` itself, beside the remote owners' `existing.prod` and `joining.prod`.
+async fn router_lan_cluster(s: &TestState) {
+    two_owner_cluster(s).await;
+    private_route(s, "router", "shop.orbit").await;
+}
+
+/// The Router sources each remote Route owner admits in its last Cluster configuration.
+fn owner_sources(s: &TestState) -> Vec<Vec<String>> {
+    ["existing", "joining"]
+        .into_iter()
+        .map(|owner| member_sources(&last_config(s, owner)))
+        .collect()
+}
+
+fn member_sources(config: &Value) -> Vec<String> {
+    config["member_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ip| ip.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Both remote Route owners admitting exactly `sources`.
+fn both(sources: &[&str]) -> Vec<Vec<String>> {
+    let sources: Vec<String> = sources.iter().map(|ip| (*ip).to_owned()).collect();
+    vec![sources.clone(), sources]
+}
+
+/// The Cluster agent steps after `before`, without peer-only hub updates: a hub update here carries private DNS.
+fn cutover_steps(s: &TestState, before: usize) -> Vec<crate::bus::fake::Run> {
+    membership_steps(s, before)
+        .into_iter()
+        .filter(|run| {
+            run.kind != orbit_proto::action::VPN_CONVERGE || run.params["dns"].is_object()
+        })
+        .collect()
+}
+
+fn kinds(steps: &[crate::bus::fake::Run]) -> Vec<(&str, &str)> {
+    steps
+        .iter()
+        .map(|run| (run.node.as_str(), run.kind.as_str()))
+        .collect()
+}
+
+async fn stored_router_lan() -> Option<String> {
+    db::vpn::cluster_answers().await.unwrap()[0]
+        .router_lan
+        .map(|ip| ip.to_string())
+}
+
+async fn router_change() -> Option<db::clusters::RouterLanChange> {
+    db::clusters::router_lan_change(1).await.unwrap()
+}
+
+/// The Cluster still has its one active Router, which never retired.
+async fn assert_router_kept() {
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.active_router(), Some("router"));
+    assert_eq!(cluster.state, clusters::State::Active);
+    assert!(cluster.retiring_router.is_none());
+}
+
+/// The Router's own configuration proxies the remote owners at `upstreams` and keeps serving its own name.
+fn assert_router_upstreams(config: &Value, upstreams: [&str; 2]) {
+    assert_eq!(upstream(config, "existing.prod"), upstreams[0], "{config}");
+    assert_eq!(upstream(config, "joining.prod"), upstreams[1], "{config}");
+    assert_eq!(upstream(config, "shop.orbit"), Value::Null, "{config}");
+}
+
+#[laravel::test(app = router_agent)]
+async fn the_active_router_replaces_its_lan_address_while_the_cluster_stays_active(
+    app: Application,
+) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.6.10"]));
+
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "router", json!({"lan_ip": "192.168.7.10"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["lan_ip"], "192.168.7.10");
+    let refresh = &reply["meta"]["cluster_refresh"];
+    assert_eq!(refresh["router"], "router");
+    assert_eq!(refresh["removed_sources"], json!(["192.168.6.10"]));
+    let steps = cutover_steps(&s, before);
+    assert_eq!(
+        kinds(&steps),
+        [
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
+            ("router", action::CLUSTER_ROUTER_PROBE),
+            ("vpn", action::VPN_CONVERGE),
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+        ],
+        "{steps:?}"
+    );
+    // 1. Both remote owners admit exactly the old and the new Router address beside its WireGuard address.
+    for step in &steps[..2] {
+        assert_eq!(
+            member_sources(&step.params["config"]),
+            ["10.44.0.10", "192.168.6.10", "192.168.7.10"]
+        );
+    }
+    // 2. The same Router takes the new router_sources and keeps its upstreams.
+    let config = &steps[2].params["config"];
+    assert!(sources(config).contains(&"192.168.7.10"), "{config}");
+    assert!(!sources(config).contains(&"192.168.6.10"), "{config}");
+    assert_router_upstreams(config, ["192.168.6.11:443", "192.168.6.12:443"]);
+    // It probes its WireGuard and new LAN listeners at 443 for every name, never the old address, and the owners'
+    // upstreams accept only its current sources.
+    let probes = steps[3].params["probes"].as_array().unwrap();
+    assert!(
+        probes.iter().all(|probe| !probe["address"]
+            .as_str()
+            .unwrap()
+            .starts_with("192.168.6.10")),
+        "{probes:?}"
+    );
+    for domain in ["existing.prod", "joining.prod", "shop.orbit"] {
+        for listener in ["10.44.0.10:443", "192.168.7.10:443"] {
+            assert!(
+                probe_targets(&steps[3]).contains(&(domain, listener)),
+                "{domain} at {listener}"
+            );
+        }
+    }
+    for probe in probes
+        .iter()
+        .filter(|p| p["address"] == "192.168.6.11:443" || p["address"] == "192.168.6.12:443")
+    {
+        assert_eq!(
+            probe["allowed_sources"],
+            json!(["10.44.0.10", "192.168.7.10"])
+        );
+    }
+    // 3. The published answer: suffix and exact name at the Router's WireGuard address, LAN overrides at its new
+    // LAN address for every LAN member, the Router included.
+    let dns = &steps[4].params["dns"];
+    assert_eq!(dns["suffixes"]["prod"], "10.44.0.10", "{dns}");
+    assert_eq!(dns["records"]["shop.orbit"], "10.44.0.10", "{dns}");
+    let lan = json!({"prod": "192.168.7.10", "shop.orbit": "192.168.7.10"});
+    assert_eq!(
+        dns["overrides"],
+        json!({"existing": lan, "joining": lan, "router": lan}),
+        "{dns}"
+    );
+    // 4. After acknowledgement and grace, the owners admit only the Router's current addresses.
+    for step in &steps[5..] {
+        assert_eq!(
+            member_sources(&step.params["config"]),
+            ["10.44.0.10", "192.168.7.10"]
+        );
+    }
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.10"));
+    assert_eq!(
+        db::vpn::cluster_answers().await.unwrap()[0].lan_members,
+        ["existing", "joining", "router"]
+    );
+    assert!(router_change().await.is_none());
+    assert_router_kept().await;
+    // The Router was never withdrawn or given a member configuration.
+    assert!(
+        steps
+            .iter()
+            .filter(|run| run.node == "router" && run.kind == action::CLUSTER_CADDY_CONFIGURE)
+            .all(|run| !run.params["config"].is_null()
+                && run.params["config"]["member_sources"] == json!([]))
+    );
+}
+
+#[laravel::test(app = router_agent)]
+async fn the_active_router_clears_and_sets_its_lan_address(app: Application) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+
+    // Clear: the Router reaches the owners at their WireGuard addresses, and DNS has no router_lan or LAN overrides.
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "router", json!({"lan_ip": null})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["data"]["lan_ip"].is_null());
+    let steps = cutover_steps(&s, before);
+    assert_eq!(
+        kinds(&steps),
+        [
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
+            ("router", action::CLUSTER_ROUTER_PROBE),
+            ("vpn", action::VPN_CONVERGE),
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+        ],
+        "{steps:?}"
+    );
+    assert_eq!(
+        member_sources(&steps[0].params["config"]),
+        ["10.44.0.10", "192.168.6.10"]
+    );
+    assert_router_upstreams(
+        &steps[2].params["config"],
+        ["10.44.0.11:443", "10.44.0.12:443"],
+    );
+    let targets = probe_targets(&steps[3]);
+    assert!(
+        targets.contains(&("existing.prod", "10.44.0.11:443")),
+        "{targets:?}"
+    );
+    assert!(
+        targets.contains(&("joining.prod", "10.44.0.12:443")),
+        "{targets:?}"
+    );
+    assert!(
+        targets.contains(&("shop.orbit", "10.44.0.10:443")),
+        "{targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .all(|(_, address)| !address.starts_with("192.168.")),
+        "{targets:?}"
+    );
+    let dns = &steps[4].params["dns"];
+    assert_eq!(dns["suffixes"]["prod"], "10.44.0.10", "{dns}");
+    assert_eq!(dns["records"]["shop.orbit"], "10.44.0.10", "{dns}");
+    assert!(
+        dns["overrides"].as_object().is_none_or(|o| o.is_empty()),
+        "{dns}"
+    );
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10"]));
+    assert_eq!(stored_router_lan().await, None);
+    assert_eq!(
+        db::vpn::cluster_answers().await.unwrap()[0].lan_members,
+        ["existing", "joining"]
+    );
+    assert!(router_change().await.is_none());
+    assert_router_kept().await;
+
+    // Set: LAN upstreams and LAN overrides come back.
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "router", json!({"lan_ip": "192.168.6.10"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let steps = cutover_steps(&s, before);
+    assert_eq!(
+        member_sources(&steps[0].params["config"]),
+        ["10.44.0.10", "192.168.6.10"]
+    );
+    assert_router_upstreams(
+        &last_config(&s, "router"),
+        ["192.168.6.11:443", "192.168.6.12:443"],
+    );
+    assert_eq!(
+        hub_zone(&s)["overrides"]["existing"]["shop.orbit"],
+        "192.168.6.10"
+    );
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.6.10"]));
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.6.10"));
+    assert!(router_change().await.is_none());
+    assert_router_kept().await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn the_router_keeps_its_lan_address_while_an_owner_has_no_wireguard_fallback(
+    app: Application,
+) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    db::vpn::set_wireguard_ip("joining", None).await.unwrap();
+    let before = s.bus.agent().unwrap().runs().len();
+    let (status, reply) = patch_node(&s, "router", json!({"lan_ip": null})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "cluster.lan_ip_required", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("joining")
+    );
+    let router = db::get_node("router").await.unwrap().unwrap();
+    assert_eq!(router.lan_ip.as_deref(), Some("192.168.6.10"));
+    assert!(router_change().await.is_none());
+    assert!(cutover_steps(&s, before).is_empty());
+    // A replacement keeps the owners' LAN upstreams, so it needs no fallback.
+    let (status, reply) = patch_node(&s, "router", json!({"lan_ip": "192.168.7.10"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[laravel::test(app = router_agent)]
+async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(app: Application) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let refresh_failed = |status: StatusCode, reply: &Value| {
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+        assert_eq!(
+            reply["error"]["code"], "cluster.member_refresh_failed",
+            "{reply}"
+        );
+    };
+
+    // Partial staging: one owner refuses the staged sources. The address stays saved, nothing is published, no owner
+    // is opened, and the retry finishes.
+    *REFUSE_MEMBER_SOURCES.lock().unwrap() = Some(("joining", 3));
+    let body = json!({"lan_ip": "192.168.7.10"});
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "router", body.clone()).await;
+    refresh_failed(status, &reply);
+    let pending = router_change().await.unwrap();
+    assert_eq!(pending.obsolete, ["192.168.6.10"]);
+    assert!(!pending.dns_published);
+    assert_eq!(
+        db::get_node("router")
+            .await
+            .unwrap()
+            .unwrap()
+            .lan_ip
+            .as_deref(),
+        Some("192.168.7.10")
+    );
+    // `existing` took the staged sources and `joining` refused them, keeping what it admitted before. Nothing was
+    // opened, and the Router and DNS were not touched.
+    assert_eq!(
+        kinds(&cutover_steps(&s, before)),
+        [
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+        ]
+    );
+    assert_eq!(
+        owner_sources(&s),
+        both(&["10.44.0.10", "192.168.6.10", "192.168.7.10"])
+    );
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.6.10"));
+    assert_router_kept().await;
+    let (status, reply) = patch_node(&s, "router", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.10"]));
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.10"));
+    assert!(router_change().await.is_none());
+
+    // A failed probe: the new LAN listener does not answer. DNS keeps the previous answer; the retry passes.
+    LISTENERS.lock().unwrap().extend([
+        ("router", "10.44.0.10:443", Listener::Serves),
+        ("router", "192.168.7.20:443", Listener::Unavailable),
+    ]);
+    let body = json!({"lan_ip": "192.168.7.20"});
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "router", body.clone()).await;
+    refresh_failed(status, &reply);
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("192.168.7.20:443: timed out"),
+        "{reply}"
+    );
+    assert!(
+        cutover_steps(&s, before)
+            .iter()
+            .all(|run| run.kind != action::VPN_CONVERGE)
+    );
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.10"));
+    assert_eq!(
+        owner_sources(&s),
+        both(&["10.44.0.10", "192.168.7.10", "192.168.7.20"])
+    );
+    LISTENERS
+        .lock()
+        .unwrap()
+        .retain(|(node, ..)| *node != "router");
+    LISTENERS.lock().unwrap().extend([
+        ("router", "10.44.0.10:443", Listener::Serves),
+        ("router", "192.168.7.20:443", Listener::Serves),
+    ]);
+    let (status, reply) = patch_node(&s, "router", body).await;
+    LISTENERS
+        .lock()
+        .unwrap()
+        .retain(|(node, ..)| *node != "router");
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.20"]));
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.20"));
+
+    // A failed publication: the previous answer is stored and republished, the change stays listed.
+    *REFUSE_ROUTER_LAN_DNS.lock().unwrap() = Some("192.168.7.30");
+    let body = json!({"lan_ip": "192.168.7.30"});
+    let (status, reply) = patch_node(&s, "router", body.clone()).await;
+    refresh_failed(status, &reply);
+    assert!(REFUSE_ROUTER_LAN_DNS.lock().unwrap().is_none());
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.20"));
+    // The zone Orbit serves names the previous address again; the hub, which refused the new one, still holds it.
+    assert_eq!(
+        zone_answer(&s).await["overrides"]["joining"]["prod"],
+        "192.168.7.20"
+    );
+    assert!(!router_change().await.unwrap().dns_published);
+    assert_eq!(
+        owner_sources(&s),
+        both(&["10.44.0.10", "192.168.7.20", "192.168.7.30"])
+    );
+    let (status, reply) = patch_node(&s, "router", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(hub_zone(&s)["overrides"]["joining"]["prod"], "192.168.7.30");
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.30"]));
+
+    // A partial cleanup after acknowledgement keeps the new answer; the retry repeats only the cleanup.
+    *REFUSE_MEMBER_SOURCES.lock().unwrap() = Some(("joining", 2));
+    let body = json!({"lan_ip": "192.168.7.40"});
+    let (status, reply) = patch_node(&s, "router", body.clone()).await;
+    refresh_failed(status, &reply);
+    assert!(router_change().await.unwrap().dns_published);
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.40"));
+    // `joining` refused the current-only sources: it still admits the staged ones until the retry.
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.40"]));
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "router", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        kinds(&cutover_steps(&s, before)),
+        [
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+        ]
+    );
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.40"]));
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.40"));
+    assert!(router_change().await.is_none());
+    assert_router_kept().await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_gateway_restart_finishes_an_interrupted_router_lan_cutover(app: Application) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+    // The previous Gateway saved the address and the change, staged the owners and stored the new answer, then
+    // stopped before the hub answered.
+    let now = Utc::now();
+    db::sql("UPDATE nodes SET lan_ip = '192.168.7.10' WHERE name = 'router'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    db::clusters::record_router_lan_change(
+        1,
+        "router",
+        Some("192.168.6.10"),
+        Some("192.168.7.10"),
+        now,
+    )
+    .await
+    .unwrap();
+    let mut answer = db::vpn::cluster_answers().await.unwrap().remove(0);
+    answer.router_lan = Some("192.168.7.10".parse().unwrap());
+    db::vpn::set_cluster_answer(&answer, now).await.unwrap();
+
+    let before = agent.runs().len();
+    crate::operations::clusters::resume_router_lan_changes(crate::AppState::clone(&s)).await;
+    let steps = cutover_steps(&s, before);
+    assert_eq!(
+        kinds(&steps),
+        [
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
+            ("router", action::CLUSTER_ROUTER_PROBE),
+            ("vpn", action::VPN_CONVERGE),
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+        ],
+        "{steps:?}"
+    );
+    assert_eq!(
+        steps[4].params["dns"]["overrides"]["existing"]["prod"],
+        "192.168.7.10"
+    );
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.10"]));
+    assert!(router_change().await.is_none());
+    assert_router_kept().await;
+
+    // Interrupted after the hub acknowledged: the restart repeats only the cleanup.
+    db::sql("UPDATE nodes SET lan_ip = '192.168.7.20' WHERE name = 'router'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    db::clusters::record_router_lan_change(
+        1,
+        "router",
+        Some("192.168.7.10"),
+        Some("192.168.7.20"),
+        now,
+    )
+    .await
+    .unwrap();
+    db::clusters::router_lan_published(1, Some("192.168.7.20"))
+        .await
+        .unwrap();
+    let before = agent.runs().len();
+    crate::operations::clusters::resume_router_lan_changes(crate::AppState::clone(&s)).await;
+    assert_eq!(
+        kinds(&cutover_steps(&s, before)),
+        [
+            ("existing", action::CLUSTER_CADDY_CONFIGURE),
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+        ]
+    );
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.20"]));
+    assert!(router_change().await.is_none());
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_full_router_apply_ends_an_unfinished_router_lan_change(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    *REFUSE_ROUTER_LAN_DNS.lock().unwrap() = Some("192.168.7.10");
+    let (status, reply) = patch_node(&s, "router", json!({"lan_ip": "192.168.7.10"})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert!(router_change().await.is_some());
+    // Route publication meanwhile keeps the old address admitted and published.
+    private_route(&s, "joining", "second.prod").await;
+    assert_eq!(
+        owner_sources(&s),
+        both(&["10.44.0.10", "192.168.6.10", "192.168.7.10"])
+    );
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.6.10"));
+
+    for (path, kind) in [
+        ("/api/v1/clusters/1/deactivate", "cluster.deactivate"),
+        ("/api/v1/clusters/1/activate", "cluster.activate"),
+    ] {
+        let op = router_operation(&s, Method::POST, path, None, kind).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.10"]));
+    assert_eq!(stored_router_lan().await.as_deref(), Some("192.168.7.10"));
+    assert!(router_change().await.is_none());
+    assert_router_kept().await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn router_lan_changes_refuse_what_needs_a_router_change(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    let refused = async |body: Value, code: &str| {
+        let (status, reply) = patch_node(&s, "router", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+        let router = db::get_node("router").await.unwrap().unwrap();
+        assert_eq!(router.lan_ip.as_deref(), Some("192.168.6.10"));
+        assert_eq!(router.wireguard_ip.as_deref(), Some("10.44.0.10"));
+        assert!(router_change().await.is_none());
+    };
+    let required = "cluster.router_change_required";
+
+    // A WireGuard change of the active Router, alone or beside a LAN change. The managed Router's agent owns its
+    // address; an agentless one still needs a Router change.
+    refused(
+        json!({"lan_ip": "192.168.7.10", "wireguard_ip": "10.44.0.20"}),
+        "node.wireguard_ip_managed",
+    )
+    .await;
+    db::sql("UPDATE nodes SET agent = 0 WHERE name = 'router'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    refused(json!({"wireguard_ip": "10.44.0.20"}), required).await;
+    refused(
+        json!({"lan_ip": "192.168.7.10", "wireguard_ip": "10.44.0.20"}),
+        required,
+    )
+    .await;
+    db::sql("UPDATE nodes SET agent = 1 WHERE name = 'router'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    // A Caddy port change beside the LAN change.
+    refused(
+        json!({"lan_ip": "192.168.7.10", "settings": {"caddy_https_port": 8443}}),
+        required,
+    )
+    .await;
+    // A running Router transition.
+    let now = Utc::now();
+    clusters::set_router(
+        1,
+        Some("router"),
+        Some("staging"),
+        None,
+        clusters::State::Active,
+        now,
+    )
+    .await
+    .unwrap();
+    refused(json!({"lan_ip": "192.168.7.10"}), required).await;
+    clusters::set_router(
+        1,
+        Some("router"),
+        Some("active"),
+        None,
+        clusters::State::Active,
+        now,
+    )
+    .await
+    .unwrap();
+    // Direct mode.
+    clusters::set_routing(1, clusters::Mode::Direct, None, None, None, now)
+        .await
+        .unwrap();
+    refused(json!({"lan_ip": "192.168.7.10"}), required).await;
 }

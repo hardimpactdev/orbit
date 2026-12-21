@@ -3,7 +3,7 @@
 //! that never takes port 53, and failures after the cutover that a new request continues without ever making the
 //! source `active` again. The source keeps `vpn` throughout.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
@@ -29,8 +29,22 @@ const RETIRE_FAILS_ONCE: u8 = 3;
 /// The target's handover answers `serving`: its service already owned port 53.
 const ALREADY_SERVING: u8 = 4;
 
-/// Whether the Hub holds a verified `orbit-dns` build.
-static PIN: AtomicBool = AtomicBool::new(true);
+/// The test Gateways whose Hub holds no verified `orbit-dns` build, by the address of their bus. Every other test
+/// Gateway holds one: a test running in parallel never sees another's missing pin.
+static UNPINNED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn gateway_id(state: &crate::AppState) -> usize {
+    std::sync::Arc::as_ptr(&state.bus) as usize
+}
+
+fn set_pinned(state: &crate::AppState, pinned: bool) {
+    let id = gateway_id(state);
+    let mut unpinned = UNPINNED.lock().unwrap();
+    unpinned.retain(|other| *other != id);
+    if !pinned {
+        unpinned.push(id);
+    }
+}
 
 fn key(node: &str) -> &'static str {
     match node {
@@ -100,15 +114,15 @@ fn agent(mode: u8) -> std::sync::Arc<Agent> {
 }
 
 fn app<const MODE: u8>() -> Application {
-    PIN.store(true, Ordering::SeqCst);
     crate::app::testing_with(|state| {
         state.bus = std::sync::Arc::new(
             crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent(MODE)),
         );
-        state.hooks.dns_pin = Some(|_, node| {
+        state.hooks.dns_pin = Some(|state, node| {
             let node = node.to_owned();
+            let pinned = !UNPINNED.lock().unwrap().contains(&gateway_id(state));
             Box::pin(async move {
-                PIN.load(Ordering::SeqCst).then(|| {
+                pinned.then(|| {
                     json!({"commit": "c".repeat(40), "sha256": "a".repeat(64),
                         "url": format!("https://gateway.test/dns/{node}")})
                 })
@@ -358,11 +372,11 @@ async fn admission_refuses_without_a_pin_a_capable_technician_or_an_online_peer(
     let s = state(&app).await;
     fleet(&s).await;
 
-    PIN.store(false, Ordering::SeqCst);
+    set_pinned(&s, false);
     let (status, reply) = relocate(&s).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "dns.pin_missing");
-    PIN.store(true, Ordering::SeqCst);
+    set_pinned(&s, true);
 
     s.node_states.record_known_roles(
         "dst",
