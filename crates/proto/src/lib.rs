@@ -36,6 +36,7 @@ pub mod instance_check;
 pub mod instance_publish;
 pub mod jetstream;
 pub mod kv;
+pub mod lan_route;
 pub mod macos_app_install;
 pub mod macos_signing;
 pub mod maintenance;

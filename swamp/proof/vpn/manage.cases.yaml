@@ -182,6 +182,23 @@ cases:
               - {path: data.lan_peers.proof-lan-mac.0.endpoint, equals: "192.168.60.11:51820"}
               - {path: data.lan_peers.proof-lan-mac.0.allowed_ips, equals: "${prod_wg}/32"}
       - api:
+          method: GET
+          path: nodes/app-prod
+          until_seconds: 45
+          expect:
+            status: 200
+            json:
+              - {path: data.wireguard.status, equals: ok}
+              - path: data.wireguard.peers
+                contains:
+                  public_key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+                  status: unknown
+                  reason: no_handshake
+                  last_handshake_at: null
+                  rx_bytes: null
+                  tx_bytes: null
+                  path: hub
+      - api:
           method: PATCH
           path: nodes/proof-lan-mac
           body: {lan_ip: null}

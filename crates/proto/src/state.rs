@@ -15,6 +15,7 @@ pub use orbit_gateway_operations::{
     DnsResolverSource, HealthReason, HealthStatus, KernelObservation, MAX_HEALTHY_OFFSET_MICROS,
     ObservedUdpEndpoint, PrivateRouteHealth, TimeObservation, TimeSourceKind, WireGuardHealth,
     WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation,
+    WireGuardPeerPath,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -658,12 +659,14 @@ mod tests {
                         last_handshake_at: Some("2026-12-18T00:00:00Z".into()),
                         rx_bytes: Some(10),
                         tx_bytes: Some(20),
+                        path: Some(WireGuardPeerPath::Lan),
                     },
                     WireGuardPeerObservation {
                         public_key: "FFFF".into(),
                         last_handshake_at: None,
                         rx_bytes: Some(0),
                         tx_bytes: Some(0),
+                        path: None,
                     },
                 ]),
                 observed_at: Some("2026-12-18T00:00:01Z".into()),
@@ -698,6 +701,8 @@ mod tests {
         s.broker = Some(broker);
         let report = serde_json::to_value(&s).unwrap();
         assert_eq!(report["wireguard"]["peers"][0]["rx_bytes"], 10);
+        assert_eq!(report["wireguard"]["peers"][0]["path"], "lan");
+        assert!(report["wireguard"]["peers"][1].get("path").is_none());
         assert_eq!(report["broker"]["state"], "connected");
         assert_eq!(
             serde_json::from_value::<NodeState>(report.clone()).unwrap(),

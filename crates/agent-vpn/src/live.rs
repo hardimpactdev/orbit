@@ -351,6 +351,75 @@ fn apply_on_link(
     Ok(())
 }
 
+/// Applies diffs for ONLY the peers in `managed_keys` (such as Cluster LAN peers) without touching
+/// the hub peer, any unmanaged peer, `listen_port`, addresses, routes, or link state.
+///
+/// Answers whether any managed peer was added, changed, or removed.
+pub(crate) fn apply_peer_subset(
+    kernel: &dyn KernelWg,
+    name: &str,
+    private_key: &Zeroizing<Key>,
+    device: &super::kernel::DeviceState,
+    managed_keys: &BTreeSet<Key>,
+    wanted: &[Peer],
+) -> Result<bool, Failure> {
+    let mut changes = Vec::new();
+    let mut wanted_keys = BTreeSet::new();
+    for peer in wanted {
+        if !managed_keys.contains(&peer.public_key) {
+            continue;
+        }
+        wanted_keys.insert(peer.public_key);
+        if device
+            .peer(&peer.public_key)
+            .is_some_and(|live| same(live, peer))
+        {
+            continue;
+        }
+        let endpoint = match device.peer(&peer.public_key) {
+            Some(live)
+                if live
+                    .endpoint
+                    .is_some_and(|endpoint| peer.endpoint.contains(&endpoint)) =>
+            {
+                None
+            }
+            _ => peer.endpoint.first().copied(),
+        };
+        changes.push(PeerConfig {
+            public_key: peer.public_key,
+            endpoint,
+            keepalive: Some(peer.keepalive),
+            replace_allowed_ips: true,
+            allowed_ips: sorted(peer.allowed_ips.clone()),
+            ..PeerConfig::default()
+        });
+    }
+    for key in managed_keys {
+        if !wanted_keys.contains(key) && device.peer(key).is_some() {
+            changes.push(PeerConfig {
+                public_key: *key,
+                remove: true,
+                ..PeerConfig::default()
+            });
+        }
+    }
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    kernel
+        .configure(
+            name,
+            &DeviceConfig {
+                private_key: private_key.clone(),
+                listen_port: None,
+                peers: changes,
+            },
+        )
+        .map_err(fail("configure_device"))?;
+    Ok(true)
+}
+
 /// Deletes the link, if it is a WireGuard link. Answers whether one was there.
 pub fn delete(kernel: &dyn KernelWg, name: &str) -> Result<bool, Failure> {
     match kernel.link(name).map_err(fail("read_link"))? {
