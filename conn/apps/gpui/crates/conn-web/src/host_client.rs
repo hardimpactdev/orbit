@@ -287,6 +287,13 @@ impl LaunchError {
     }
 }
 
+impl From<WebError> for LaunchError {
+    /// A launch that failed before anything was spawned.
+    fn from(error: WebError) -> Self {
+        Self::before_spawn(error)
+    }
+}
+
 /// A bounded tail of a stream.
 #[derive(Debug, Default)]
 struct Tail(VecDeque<u8>);

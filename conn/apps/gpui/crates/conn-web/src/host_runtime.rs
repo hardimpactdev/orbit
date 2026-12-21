@@ -714,6 +714,8 @@ struct PageSink {
     cdp: CdpHandle,
     cdp_events: CdpEventSink,
     interception: Mutex<Interception>,
+    /// The newest token of each script template, with the document it lives in.
+    tokens: Mutex<HashMap<String, (DocumentId, String)>>,
     closed: Mutex<Option<CloseReason>>,
     size: Mutex<(i32, i32, f32)>,
 }
@@ -888,8 +890,12 @@ impl PageSink {
                 token,
                 ..
             } => {
+                let Ok(token) = String::from_utf8(token.0) else {
+                    return;
+                };
+                lock(&self.tokens).insert(template.clone(), (document, token.clone()));
                 let callback = self.callbacks().document_token.clone();
-                if let (Some(callback), Ok(token)) = (callback, String::from_utf8(token.0)) {
+                if let Some(callback) = callback {
                     callback(DocumentToken {
                         document,
                         template,
@@ -1250,6 +1256,7 @@ impl HostView {
             cdp,
             cdp_events,
             interception: Mutex::new(Interception::default()),
+            tokens: Mutex::new(HashMap::new()),
             closed: Mutex::new(None),
             size: Mutex::new((
                 request.bounds.width.round() as i32,
@@ -1737,6 +1744,18 @@ impl HostView {
         })
     }
 
+    /// The token `template` received in the committed document, if it received one there. A
+    /// document the template does not match (not HTTPS, say) has none, so an older token never
+    /// counts for it.
+    #[must_use]
+    pub fn document_token(&self, template: &str) -> Option<String> {
+        let (document, _) = self.document()?;
+        lock(&self.sink.tokens)
+            .get(template)
+            .filter(|(held, _)| *held == document)
+            .map(|(_, token)| token.clone())
+    }
+
     /// Whether the committed document is credential-locked.
     #[must_use]
     pub fn credential_locked(&self) -> bool {
@@ -1944,14 +1963,16 @@ impl HostPageControl {
         self.snapshot().map(|snapshot| snapshot.credential_locked)
     }
 
-    /// Writes `value` into the committed document through the host's atomic fill: the document
-    /// and origin are checked where the value is inserted, never by a script.
+    /// Writes `value` into the committed document through the host's atomic fill: the host
+    /// checks that the document is still committed at `expected_origin` where the value is
+    /// inserted, never a script.
     ///
     /// # Errors
     ///
-    /// A message when the page has no committed `http(s)` document or the host refused.
+    /// A message when the page has no committed document or the host refused.
     pub fn fill_credential(
         &self,
+        expected_origin: &str,
         field: CredentialField,
         target: CredentialTarget,
         value: CredentialSecret,
@@ -1959,13 +1980,47 @@ impl HostPageControl {
     ) -> Result<FillCredentialOutcome, String> {
         let snapshot = self.snapshot().ok_or("The page is not open.")?;
         let document = snapshot.document.ok_or("The page has no document yet.")?;
-        let origin = snapshot
-            .origin
-            .clone()
-            .ok_or("The page has no origin to fill.")?;
+        if snapshot.origin.as_deref() != Some(expected_origin) {
+            return Ok(FillCredentialOutcome::OriginMismatch);
+        }
+        self.fill_document(
+            document,
+            expected_origin,
+            field,
+            target,
+            value,
+            lock_document,
+        )
+    }
+
+    /// [`Self::fill_credential`] into `document` exactly, which must still be committed at
+    /// `expected_origin`.
+    ///
+    /// # Errors
+    ///
+    /// A message when the host refused.
+    pub fn fill_document(
+        &self,
+        document: DocumentId,
+        expected_origin: &str,
+        field: CredentialField,
+        target: CredentialTarget,
+        value: CredentialSecret,
+        lock_document: bool,
+    ) -> Result<FillCredentialOutcome, String> {
+        if self.is_closed() {
+            return Err("The page is closed.".into());
+        }
         self.sink
             .client
-            .fill_credential(document, &origin, field, target, value, lock_document)
+            .fill_credential(
+                document,
+                expected_origin,
+                field,
+                target,
+                value,
+                lock_document,
+            )
             .map_err(|err| err.to_string())
     }
 

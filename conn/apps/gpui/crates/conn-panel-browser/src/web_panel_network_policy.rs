@@ -190,6 +190,31 @@ impl conn_web::RequestPolicy for PanelNetworkPolicy {
     fn content_security_policy(&self) -> Option<String> {
         Some(Self::content_security_policy(self))
     }
+
+    fn host_network_policy(&self) -> Option<conn_web_proto::NetworkPolicy> {
+        Some(self.host_policy())
+    }
+}
+
+impl PanelNetworkPolicy {
+    /// The same isolation for the persistent CEF host, which derives it from the same two
+    /// origins: [`conn_web_proto::NetworkPolicy::Panel`], one to one.
+    #[must_use]
+    pub fn host_policy(&self) -> conn_web_proto::NetworkPolicy {
+        conn_web_proto::NetworkPolicy::Panel(conn_web_proto::PanelNetworkPolicy {
+            mounted_origin: self.mounted_origin.clone(),
+            bridge_origin: self.bridge_origin.clone(),
+        })
+    }
+
+    /// Whether the panel is a static page its own bridge serves (`mounted_origin ==
+    /// bridge_origin`, both set): such a page gets a memory-only profile of its own, so static
+    /// panels open side by side, or parked, never share one. A panel with no mounted origin is
+    /// never one, even with no bridge either.
+    #[must_use]
+    pub fn is_bridge_served(&self) -> bool {
+        self.mounted_origin.is_some() && self.mounted_origin == self.bridge_origin
+    }
 }
 
 /// `about:blank` and `about:srcdoc`: documents a WebView makes without a request.
@@ -721,5 +746,42 @@ mod tests {
             assert_eq!(policy.bridge_origin(), None, "{capabilities:?}: no bridge");
             assert!(!policy.allows(Fetch, &format!("{bridge_url}/api/send")));
         }
+    }
+
+    #[test]
+    fn the_host_gets_the_same_two_origins() {
+        let policy = PanelNetworkPolicy::new(
+            Some("https://panel.test/app?x=1"),
+            Some("http://127.0.0.1:4100/bridge"),
+        );
+        assert_eq!(
+            policy.host_policy(),
+            conn_web_proto::NetworkPolicy::Panel(conn_web_proto::PanelNetworkPolicy {
+                mounted_origin: Some("https://panel.test".into()),
+                bridge_origin: Some("http://127.0.0.1:4100".into()),
+            })
+        );
+        let dyn_policy: &dyn conn_web::RequestPolicy = &policy;
+        assert_eq!(dyn_policy.host_network_policy(), Some(policy.host_policy()));
+        let unmounted = PanelNetworkPolicy::new(None, None);
+        assert_eq!(
+            unmounted.host_policy(),
+            conn_web_proto::NetworkPolicy::Panel(conn_web_proto::PanelNetworkPolicy {
+                mounted_origin: None,
+                bridge_origin: None,
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_page_its_own_bridge_serves_is_bridge_served() {
+        let bridge = "http://127.0.0.1:4100/";
+        assert!(PanelNetworkPolicy::new(Some(bridge), Some(bridge)).is_bridge_served());
+        assert!(
+            !PanelNetworkPolicy::new(Some("https://panel.test"), Some(bridge)).is_bridge_served()
+        );
+        // `None == None` is not a static page.
+        assert!(!PanelNetworkPolicy::new(None, None).is_bridge_served());
+        assert!(!PanelNetworkPolicy::new(None, Some(bridge)).is_bridge_served());
     }
 }

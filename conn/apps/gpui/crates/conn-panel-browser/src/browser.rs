@@ -21,10 +21,12 @@ use conn_desktop::vault::{
 use conn_state::AnnotationRecord;
 use conn_theme::Tokens;
 use conn_ui::a11y::ConnA11yExt as _;
+use conn_web::host_runtime::{DevToolsEvent, HostRuntime, HostView as BrowserView, ViewRequest};
 use conn_web::{
-    BrowserView, ContextMenuEvent, CursorKind, Modifiers as WebModifiers,
-    MouseButton as WebMouseButton, NewTabRequest, Rect as WebRect, WebRuntime, WebRuntimeState,
+    ContextMenuEvent, CursorKind, Modifiers as WebModifiers, MouseButton as WebMouseButton,
+    NewTabRequest, Rect as WebRect, WebError, WebRuntimeState,
 };
+use conn_web_proto::{CloseReason, DialogRequest, PickerRequest};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -157,6 +159,13 @@ enum BrowserOverlayEvent {
     },
     ContextMenu(ContextMenuEvent),
     OpenTab(NewTabRequest),
+    /// A JavaScript dialog the user answers (one the agent holds never comes here).
+    Dialog(DialogRequest),
+    /// An upload picker the user answers, or a download's save picker.
+    Picker(PickerRequest),
+    DevTools(DevToolsEvent),
+    /// The page closed under the tab: it crashed, or the host died or shut down.
+    Closed(CloseReason),
 }
 
 /// Why a browser is told to load an address.
@@ -280,6 +289,13 @@ pub struct BrowserPanel {
     /// The window this panel last drew in. A passkey request asks it where the page area is on
     /// screen, so Vault can open its panel there.
     window_handle: Option<gpui_kit::AnyWindowHandle>,
+    /// JavaScript dialogs the page opened, waiting for the next draw (which has the window to
+    /// show them in).
+    page_dialogs: std::collections::VecDeque<DialogRequest>,
+    /// A `prompt()` the user is answering in the panel.
+    prompt_dialog: Option<PromptDialog>,
+    /// The tab's DevTools window, while it is open.
+    devtools_window: Option<gpui_kit::WindowHandle<crate::devtools_window::DevToolsWindow>>,
     /// Replies sent to the page's passkey shim, view or not, so tests can read them.
     #[cfg(any(test, feature = "test-support"))]
     passkey_replies: RefCell<Vec<String>>,
@@ -473,6 +489,9 @@ impl BrowserPanel {
             passkeys: PasskeyGate::default(),
             passkey_token: passkeys::SharedToken::default(),
             window_handle: None,
+            page_dialogs: std::collections::VecDeque::new(),
+            prompt_dialog: None,
+            devtools_window: None,
             #[cfg(any(test, feature = "test-support"))]
             passkey_replies: RefCell::new(Vec::new()),
             #[cfg(feature = "panel-web-toolbar")]
@@ -962,11 +981,10 @@ impl BrowserPanel {
         }
         // Chromium may not run yet: an agent's page can be its first use. The page is made
         // once it runs ([`Self::poll_runtime_ready`]).
-        if self.view.borrow().is_none() && WebRuntime::global().state() != WebRuntimeState::Running
-        {
+        if self.view.borrow().is_none() && runtime_warmup::state() != WebRuntimeState::Running {
             runtime_warmup::begin(cx);
             if !runtime_warmup::disabled() {
-                self.phase = runtime_phase(&WebRuntime::global().state());
+                self.phase = runtime_phase(&runtime_warmup::state());
                 self.poll_runtime_ready(cx);
                 return;
             }
@@ -1042,11 +1060,7 @@ impl BrowserPanel {
     /// Puts the passkey shim into the main frame of an HTTPS page that has a token. Safe to run
     /// again: a page that already has it ignores a second copy.
     fn ensure_passkey_shim(&self) {
-        let token = self
-            .passkey_token
-            .lock()
-            .ok()
-            .and_then(|token| token.clone());
+        let token = self.page_passkey_token();
         let Some(script) = token.as_deref().and_then(passkeys::shim_script) else {
             return;
         };
@@ -1055,7 +1069,12 @@ impl BrowserPanel {
         }
     }
 
+    /// The token of the document the tab shows now: the one the host gave it, else (no host page,
+    /// as in tests) the one made for it here.
     fn page_passkey_token(&self) -> Option<String> {
+        if let Some(view) = self.view.borrow().as_ref() {
+            return view.document_token(passkeys::TEMPLATE_ID);
+        }
         self.passkey_token
             .lock()
             .ok()
@@ -1459,6 +1478,9 @@ impl BrowserPanel {
             cx.notify();
             return;
         };
+        // Vault answers asynchronously: its value goes only into the document it was asked for,
+        // in the host session it was asked in.
+        let binding = self.fill_binding(&expected_origin);
         cx.spawn(async move |this, cx| {
             for field in fields {
                 let task = Self::lookup_vault_fill(
@@ -1469,12 +1491,32 @@ impl BrowserPanel {
                 );
                 let outcome = task.await;
                 let origin = expected_origin.clone();
-                let proceed = this.update(cx, |panel, cx| {
-                    let filled = panel.apply_fill_lookup(field, &origin, outcome, inline);
+                let binding = binding.clone();
+                let step = this.update(cx, |panel, cx| {
+                    let step =
+                        panel.apply_fill_lookup(field, &origin, binding.as_ref(), outcome, inline);
                     cx.notify();
-                    filled
+                    step
                 });
-                if !matches!(proceed, Ok(true)) {
+                let proceed = match step {
+                    Ok(FillStep::Done(filled)) => filled,
+                    Ok(FillStep::Fill(job)) => {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { job.run() })
+                            .await;
+                        matches!(
+                            this.update(cx, |panel, cx| {
+                                let filled = panel.finish_fill(field, result, inline);
+                                cx.notify();
+                                filled
+                            }),
+                            Ok(true)
+                        )
+                    }
+                    Err(_) => false,
+                };
+                if !proceed {
                     break;
                 }
             }
@@ -1482,43 +1524,58 @@ impl BrowserPanel {
         .detach();
     }
 
-    /// Acts on one field's Vault lookup. Returns `true` when the value went into the page.
+    /// The document a fill for `expected_origin` would go into now, in this host session.
+    fn fill_binding(&self, expected_origin: &str) -> Option<FillBinding> {
+        let guard = self.view.borrow();
+        let view = guard.as_ref()?;
+        let (document, origin) = view.document()?;
+        (origin == expected_origin).then(|| FillBinding {
+            host_generation: view.host_generation(),
+            page: view.page_id(),
+            document,
+            expected_origin: origin,
+        })
+    }
+
+    /// Acts on one field's Vault lookup: a value goes to the host's atomic fill only while the
+    /// page still shows the document (of the same host session) the fill was asked for.
     fn apply_fill_lookup(
         &mut self,
         field: VaultLoginField,
         expected_origin: &str,
+        binding: Option<&FillBinding>,
         outcome: Result<VaultLoginFillLookup, tokio::task::JoinError>,
         inline: bool,
-    ) -> bool {
+    ) -> FillStep {
         match outcome {
             Ok(VaultLoginFillLookup::Value(secret)) => {
                 let live_url = self.current_url();
                 if https_origin(&live_url).as_deref() != Some(expected_origin) {
                     self.report_fill_failure("Page origin changed before fill.".to_owned(), inline);
-                    return false;
+                    return FillStep::Done(false);
                 }
-                self.ensure_bridge_injected();
                 #[cfg(any(test, feature = "test-support"))]
                 self.filled.borrow_mut().push(field);
-                let guard = self.view.borrow();
-                let Some(view) = guard.as_ref() else {
+                if self.view.borrow().is_none() {
                     // No Chromium view to fill, as in tests: the lookup itself succeeded.
-                    return conn_ui::in_test();
-                };
-                let field_json =
-                    serde_json::to_string(field.as_str()).unwrap_or_else(|_| "\"\"".to_owned());
-                let origin_json =
-                    serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_owned());
-                let val_json = serde_json::to_string(&secret).unwrap_or_else(|_| "\"\"".to_owned());
-                view.execute_javascript(&format!(
-                    "window.__CONN_GPUI_OVERLAY_BRIDGE__?.fillCredential({field_json}, {origin_json}, {val_json});"
-                ));
-                drop(guard);
-                if !inline {
-                    self.vault_logins.feedback = Some(format!("Filled {}.", field.as_str()));
-                    self.vault_logins.open = false;
+                    return FillStep::Done(conn_ui::in_test());
                 }
-                return true;
+                let current = self.fill_binding(expected_origin);
+                if !fill_binding_holds(binding, current.as_ref()) {
+                    self.report_fill_failure("The page changed before fill.".to_owned(), inline);
+                    return FillStep::Done(false);
+                }
+                let control = self.view.borrow().as_ref().and_then(BrowserView::control);
+                let (Some(control), Some(binding)) = (control, binding.cloned()) else {
+                    self.report_fill_failure("Could not fill from Vault.".to_owned(), inline);
+                    return FillStep::Done(false);
+                };
+                return FillStep::Fill(FillJob {
+                    control,
+                    binding,
+                    field: credential_field(field),
+                    secret: conn_web_proto::CredentialSecret::new(secret),
+                });
             }
             Ok(VaultLoginFillLookup::OriginMismatch) => {
                 self.report_fill_failure("Page origin mismatch.".to_owned(), inline);
@@ -1536,7 +1593,293 @@ impl BrowserPanel {
                 self.report_fill_failure("Could not fill from Vault.".to_owned(), inline);
             }
         }
+        FillStep::Done(false)
+    }
+
+    /// Says what the host's fill did. Returns `true` when the value went in.
+    fn finish_fill(
+        &mut self,
+        field: VaultLoginField,
+        result: Result<conn_web_proto::FillCredentialOutcome, String>,
+        inline: bool,
+    ) -> bool {
+        use conn_web_proto::FillCredentialOutcome as Outcome;
+        let message = match result {
+            Ok(Outcome::Filled { .. }) => {
+                if !inline {
+                    self.vault_logins.feedback = Some(format!("Filled {}.", field.as_str()));
+                    self.vault_logins.open = false;
+                }
+                return true;
+            }
+            Ok(Outcome::OriginMismatch | Outcome::DocumentChanged) => {
+                "The page changed before fill.".to_owned()
+            }
+            Ok(Outcome::FieldNotFound) => format!("No {} field to fill.", field.as_str()),
+            Ok(Outcome::IncompatibleField) => {
+                format!("This field can't take the {}.", field.as_str())
+            }
+            Ok(_) | Err(_) => "Could not fill from Vault.".to_owned(),
+        };
+        self.report_fill_failure(message, inline);
         false
+    }
+
+    // ── Dialogs, pickers, DevTools and the page's end, from the host ───────────────────────
+
+    /// A JavaScript dialog the user answers: shown at the next draw, which has the window.
+    fn show_page_dialog(&mut self, dialog: DialogRequest, cx: &mut Context<'_, Self>) {
+        self.page_dialogs.push_back(dialog);
+        cx.notify();
+    }
+
+    /// Answers a page dialog, if the page that opened it is still the tab's.
+    fn reply_page_dialog(
+        &self,
+        page: conn_web_proto::PageId,
+        dialog: conn_web_proto::DialogId,
+        accept: bool,
+        text: Option<String>,
+    ) {
+        if let Some(view) = self.view.borrow().as_ref().filter(|v| v.page_id() == page) {
+            view.reply_dialog(dialog, accept, text);
+        }
+    }
+
+    fn open_page_dialogs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        while let Some(dialog) = self.page_dialogs.pop_front() {
+            let (level, message, answers): (_, String, &[&str]) = match &dialog.kind {
+                conn_web_proto::DialogKind::Alert { message } => {
+                    (gpui_kit::PromptLevel::Info, message.clone(), &["OK"])
+                }
+                conn_web_proto::DialogKind::Confirm { message } => (
+                    gpui_kit::PromptLevel::Info,
+                    message.clone(),
+                    &["OK", "Cancel"],
+                ),
+                conn_web_proto::DialogKind::BeforeUnload { is_reload } => (
+                    gpui_kit::PromptLevel::Warning,
+                    if *is_reload {
+                        "Reload this page? Changes you made may not be saved.".to_owned()
+                    } else {
+                        "Leave this page? Changes you made may not be saved.".to_owned()
+                    },
+                    &[if *is_reload { "Reload" } else { "Leave" }, "Cancel"],
+                ),
+                conn_web_proto::DialogKind::Prompt {
+                    message,
+                    default_text,
+                } => {
+                    let input = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx);
+                        state.set_value(default_text.clone(), window, cx);
+                        state
+                    });
+                    // A prompt still open is cancelled by the next.
+                    if let Some(previous) = self.prompt_dialog.take() {
+                        self.reply_page_dialog(previous.page, previous.id, false, None);
+                    }
+                    self.prompt_dialog = Some(PromptDialog {
+                        page: dialog.page,
+                        id: dialog.id,
+                        origin: dialog.origin.clone(),
+                        message: message.clone(),
+                        input,
+                    });
+                    continue;
+                }
+            };
+            let detail = format!("{} says", dialog.origin);
+            let answer = window.prompt(level, &message, Some(&detail), answers, cx);
+            let (page, id) = (dialog.page, dialog.id);
+            cx.spawn(async move |this, cx| {
+                // Closing the prompt without a choice cancels.
+                let accept = answer.await == Ok(0);
+                let _ = this.update(cx, |panel, _| {
+                    panel.reply_page_dialog(page, id, accept, None)
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Answers the open `prompt()`.
+    fn answer_prompt(&mut self, accept: bool, cx: &mut Context<'_, Self>) {
+        let Some(prompt) = self.prompt_dialog.take() else {
+            return;
+        };
+        let text = accept.then(|| prompt.input.read(cx).value().to_string());
+        self.reply_page_dialog(prompt.page, prompt.id, accept, text);
+        cx.notify();
+    }
+
+    fn render_prompt_dialog(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
+        let prompt = self.prompt_dialog.as_ref()?;
+        let fg = to_hsla(self.tokens.foreground);
+        let muted = to_hsla(self.tokens.muted_foreground);
+        let bg = to_hsla(self.tokens.shell_field);
+        let border = to_hsla(self.tokens.shell_divider_header);
+        let button =
+            |id: &'static str, label: &'static str, accept: bool, cx: &mut Context<'_, Self>| {
+                div()
+                    .id(id)
+                    .a11y_button(id, label)
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |panel, _, _, cx| panel.answer_prompt(accept, cx)))
+            };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .id("browser.prompt")
+                        .a11y_group("browser.prompt", "Page prompt")
+                        .w(px(360.0))
+                        .p(px(12.0))
+                        .gap(px(8.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
+                        .text_color(fg)
+                        .child(
+                            div()
+                                .text_color(muted)
+                                .child(format!("{} says", prompt.origin)),
+                        )
+                        .child(prompt.message.clone())
+                        .child(Input::new(&prompt.input))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(button("browser.prompt.cancel", "Cancel", false, cx))
+                                .child(button("browser.prompt.ok", "OK", true, cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// An upload picker the user answers, or a download's save picker. The host shows no
+    /// window: Commander's own panels do, and an unanswered one is cancelled.
+    fn show_page_picker(&mut self, picker: PickerRequest, cx: &mut Context<'_, Self>) {
+        let page = picker.page;
+        let id = picker.id;
+        let reply = move |this: gpui_kit::WeakEntity<Self>,
+                          paths: Vec<String>,
+                          cx: &mut gpui_kit::AsyncApp| {
+            let _ = this.update(cx, |panel: &mut Self, _| {
+                if let Some(view) = panel.view.borrow().as_ref().filter(|v| v.page_id() == page) {
+                    view.reply_picker(id, paths);
+                }
+            });
+        };
+        match picker.mode {
+            conn_web_proto::PickerMode::Save => {
+                let directory = std::env::var_os("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+                    .filter(|folder| folder.is_dir())
+                    .unwrap_or_else(std::env::temp_dir);
+                let name = picker
+                    .default_name
+                    .clone()
+                    .unwrap_or_else(|| "download".to_owned());
+                let prompt = cx.prompt_for_new_path(&directory, Some(&name));
+                cx.spawn(async move |this, cx| {
+                    let paths = match prompt.await {
+                        Ok(Ok(Some(path))) => vec![path.to_string_lossy().into_owned()],
+                        _ => Vec::new(),
+                    };
+                    reply(this, paths, cx);
+                })
+                .detach();
+            }
+            mode => {
+                let prompt = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                    files: mode != conn_web_proto::PickerMode::OpenFolder,
+                    directories: mode == conn_web_proto::PickerMode::OpenFolder,
+                    multiple: mode == conn_web_proto::PickerMode::OpenMultiple,
+                    prompt: Some("Upload".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let paths = match prompt.await {
+                        Ok(Ok(Some(paths))) => paths
+                            .iter()
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    reply(this, paths, cx);
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// The DevTools companion attached, painted or closed.
+    fn devtools_event(&mut self, event: DevToolsEvent, cx: &mut Context<'_, Self>) {
+        match event {
+            DevToolsEvent::Attached => {
+                let focused = self.devtools_window.is_some_and(|handle| {
+                    handle
+                        .update(cx, |_, window, _| window.activate_window())
+                        .is_ok()
+                });
+                if !focused {
+                    self.devtools_window =
+                        crate::devtools_window::DevToolsWindow::open(self.view.clone(), cx);
+                }
+            }
+            DevToolsEvent::Frame => {
+                if let Some(handle) = self.devtools_window {
+                    let _ = handle.update(cx, |_, _, cx| cx.notify());
+                }
+            }
+            DevToolsEvent::Closed => self.close_devtools_window(cx),
+        }
+    }
+
+    fn close_devtools_window(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(handle) = self.devtools_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    /// The page closed under the tab: it crashed, or the host died or shut down. The tab shows
+    /// why; Reload makes a new page (and starts a new host if it must).
+    fn page_closed(&mut self, reason: CloseReason, cx: &mut Context<'_, Self>) {
+        self.hit_tester.borrow_mut().take();
+        self.host_handle.set_control(None);
+        self.passkeys.cancel();
+        self.page_dialogs.clear();
+        self.prompt_dialog = None;
+        self.context_menu = None;
+        self.close_devtools_window(cx);
+        // Already closed in the host: dropping it sends nothing.
+        self.view.borrow_mut().take();
+        self.applied_hidden.set(None);
+        self.applied_frame_rate.set(None);
+        self.phase = RuntimePhase::Failed(match reason {
+            CloseReason::Crashed => {
+                "The page stopped unexpectedly. Reload to open it again.".into()
+            }
+            CloseReason::HostShutdown => "The browser was shut down.".into(),
+            CloseReason::Closed | CloseReason::Evicted => "The page was closed.".into(),
+        });
+        cx.notify();
     }
 
     /// Says why a fill did not happen: in the picker that asked, else in the toolbar popover.
@@ -1741,7 +2084,7 @@ impl BrowserPanel {
         let target = normalize_url(&url.into());
         trace_browser(&format!(
             "navigate to {target} ({source:?}, runtime {:?}, view {})",
-            WebRuntime::global().state(),
+            runtime_warmup::state(),
             if self.view.borrow().is_some() {
                 "ready"
             } else {
@@ -1882,13 +2225,13 @@ impl BrowserPanel {
             return;
         }
 
-        if WebRuntime::global().state() == WebRuntimeState::Running {
+        if runtime_warmup::state() == WebRuntimeState::Running {
             self.phase = RuntimePhase::Running;
             self.maybe_create_view_deferred(cx);
         } else {
             // The launch warm-up is normally under way; this joins it, or retries after a failure.
             runtime_warmup::begin(cx);
-            self.phase = runtime_phase(&WebRuntime::global().state());
+            self.phase = runtime_phase(&runtime_warmup::state());
             self.poll_runtime_ready(cx);
         }
         cx.notify();
@@ -1916,7 +2259,7 @@ impl BrowserPanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(20))
                     .await;
-                let state = WebRuntime::global().state();
+                let state = runtime_warmup::state();
                 let failure = runtime_warmup::failure();
                 let finished = match (&state, failure) {
                     (WebRuntimeState::Running, _) => Some(RuntimePhase::Running),
@@ -1988,277 +2331,329 @@ impl BrowserPanel {
 
         // Defer BrowserView creation until after GPUI finishes the current frame.
         cx.defer(move |cx| {
-            creating_flag.set(false);
             // A tab closed or hidden since the frame gets no Chromium view: nothing would close it.
             // The automation hook's page is the exception; the cap closes it like any other.
             let wanted = visible.get() || view_while_hidden.get();
             if view_slot.borrow().is_some() || entity.upgrade().is_none() || !wanted {
+                creating_flag.set(false);
                 return;
             }
             let rect = last_bounds.get().unwrap_or(bounds);
             let scale = last_scale.get().max(1.0);
             let began = std::time::Instant::now();
             // Every Browser tab shares the one Browser profile; no web panel uses it.
-            let result = BrowserView::create(rect, scale, &url, &conn_web::BrowserProfile::Shared);
-            trace_browser(&format!("view created in {:?}", began.elapsed()));
-            match result {
-                Ok(browser_view) => {
-                    host_handle.set_control(browser_view.control());
-                    // Bounded channel (capacity 1) coalesces frame bursts into a
-                    // single GPUI repaint with no busy loop when the page is idle.
-                    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
-                    let wake_cb = move || {
-                        let _ = wake_tx.try_send(());
-                    };
-                    browser_view.on_frame(wake_cb);
-
-                    // Each new HTTPS document gets the passkey shim and a token of its own, from
-                    // the browser's own callback, ahead of the page's scripts.
-                    browser_view.on_document_start(move |url| {
-                        passkeys::document_script(url, &passkey_token)
-                    });
-
-                    // Console + load-end bridge for Laravel toolbar, Vault autofill, passkeys,
-                    // and `preview_*` automation.
-                    let (overlay_tx, mut overlay_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<BrowserOverlayEvent>();
-                    let console_tx = overlay_tx.clone();
-                    browser_view.on_console_message(move |msg| {
-                        let Some(json) = msg.strip_prefix(OVERLAY_RPC_PREFIX) else {
-                            return false;
-                        };
-                        if let Ok(parsed) = serde_json::from_str::<OverlayBridgeMessage>(json) {
-                            let ev = match parsed {
-                                OverlayBridgeMessage::WebToolbar { kind, data, url } => {
-                                    BrowserOverlayEvent::WebToolbar { kind, data, url }
-                                }
-                                OverlayBridgeMessage::WebToolbarDetails { id, raw } => {
-                                    BrowserOverlayEvent::WebToolbarDetails { id, raw }
-                                }
-                                OverlayBridgeMessage::PreviewResult {
-                                    request_id,
-                                    ok,
-                                    value,
-                                    error,
-                                } => BrowserOverlayEvent::PreviewResult {
-                                    request_id,
-                                    ok,
-                                    value,
-                                    error,
-                                },
-                                OverlayBridgeMessage::Passkey {
-                                    token,
-                                    op,
-                                    id,
-                                    mode,
-                                    options,
-                                } => {
-                                    // A malformed request is dropped.
-                                    let Some(message) =
-                                        passkeys::parse_message(token, &op, id, mode, options)
-                                    else {
-                                        return true;
-                                    };
-                                    BrowserOverlayEvent::Passkey(message)
-                                }
-                                OverlayBridgeMessage::CredentialInline { event } => {
-                                    // Malformed or off-page metadata is dropped.
-                                    let Some(event) = inline::parse_inline_event(&event) else {
-                                        return true;
-                                    };
-                                    BrowserOverlayEvent::CredentialInline(event)
-                                }
-                            };
-                            let _ = console_tx.send(ev);
+            let request = browser_view_request(rect, scale, &url);
+            let finish = move |result: Result<BrowserView, WebError>, cx: &mut gpui_kit::App| {
+                creating_flag.set(false);
+                trace_browser(&format!("view created in {:?}", began.elapsed()));
+                match result {
+                    Ok(browser_view) => {
+                        // A tab that closed while its page was being made closes the page.
+                        if view_slot.borrow().is_some() || entity.upgrade().is_none() {
+                            return;
                         }
-                        true
-                    });
-                    let menu_tx = overlay_tx.clone();
-                    browser_view.on_context_menu(move |event| {
-                        let _ = menu_tx.send(BrowserOverlayEvent::ContextMenu(event));
-                    });
-                    let tab_tx = overlay_tx.clone();
-                    browser_view.on_open_tab(move |request| {
-                        let _ = tab_tx.send(BrowserOverlayEvent::OpenTab(request));
-                    });
-                    let start_tx = overlay_tx.clone();
-                    let response_tx = overlay_tx.clone();
-                    let address = annotator.clone();
-                    browser_view.on_address_change(move |url| address.address_changed(url));
-                    let start = annotator.clone();
-                    browser_view.on_load_start(move |url| {
-                        start.load_started(url);
-                        let _ = start_tx.send(BrowserOverlayEvent::LoadStart);
-                    });
-                    browser_view.on_toolbar_response(move |response| {
-                        let _ = response_tx.send(BrowserOverlayEvent::ToolbarResponse(response));
-                    });
-                    let favicon_tx = overlay_tx.clone();
-                    browser_view.on_favicon(move |page, png| {
-                        let _ = favicon_tx.send(BrowserOverlayEvent::Favicon {
-                            page: page.to_owned(),
-                            png,
-                        });
-                    });
-                    browser_view.on_load_end(move |url, status| {
-                        annotator.address_changed(url);
-                        let _ = overlay_tx.send(BrowserOverlayEvent::LoadEnd {
-                            url: url.to_owned(),
-                            status,
-                        });
-                    });
+                        host_handle.set_control(browser_view.control());
+                        // Bounded channel (capacity 1) coalesces frame bursts into a
+                        // single GPUI repaint with no busy loop when the page is idle.
+                        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
+                        let wake_cb = move || {
+                            let _ = wake_tx.try_send(());
+                        };
+                        browser_view.on_frame(wake_cb);
 
-                    if initial_scheme != conn_panel_proto::ColorScheme::System {
-                        apply_color_scheme(&browser_view, initial_scheme);
-                    }
-                    let hidden = !visible.get();
-                    browser_view.set_hidden(hidden);
-                    applied_hidden.set(Some(hidden));
-                    // A new view paints at the default rate until the next draw matches the display.
-                    applied_frame_rate.set(Some(conn_web::DEFAULT_FRAME_RATE));
+                        // Each new HTTPS document gets the passkey shim and a token of its own from
+                        // the host (a registered template), ahead of the page's scripts.
+                        let _ = &passkey_token;
 
-                    *hit_tester_slot.borrow_mut() =
-                        browser_view.cdp().map(annotator_surfaces::cdp_hit_tester);
-                    *view_slot.borrow_mut() = Some(browser_view);
-                    if let Some(panel) = entity.upgrade() {
-                        panel.update(cx, |panel, cx| {
-                            panel.phase = RuntimePhase::Running;
-                            panel.wake_task = Some(cx.spawn(async move |this, cx| {
-                                // A new frame only repaints; the tab's title, address and history
-                                // are read again only when the page says one of them changed.
-                                let mut seen_page_state = None;
-                                while wake_rx.recv().await.is_some() {
-                                    let alive = this.update(cx, |panel, cx| {
-                                        if panel.page_state_changed(&mut seen_page_state) {
-                                            panel.report_title(cx);
-                                        }
-                                        cx.notify();
-                                    });
-                                    if alive.is_err() {
-                                        break;
+                        // Console + load-end bridge for Laravel toolbar, Vault autofill, passkeys,
+                        // and `preview_*` automation.
+                        let (overlay_tx, mut overlay_rx) =
+                            tokio::sync::mpsc::unbounded_channel::<BrowserOverlayEvent>();
+                        let console_tx = overlay_tx.clone();
+                        browser_view.on_console_message(move |msg| {
+                            let Some(json) = msg.strip_prefix(OVERLAY_RPC_PREFIX) else {
+                                return false;
+                            };
+                            if let Ok(parsed) = serde_json::from_str::<OverlayBridgeMessage>(json) {
+                                let ev = match parsed {
+                                    OverlayBridgeMessage::WebToolbar { kind, data, url } => {
+                                        BrowserOverlayEvent::WebToolbar { kind, data, url }
                                     }
-                                }
-                            }));
-                            panel.overlay_task = Some(cx.spawn(async move |this, cx| {
-                                while let Some(ev) = overlay_rx.recv().await {
-                                    let alive = this.update(cx, |panel, cx| match ev {
-                                        BrowserOverlayEvent::CredentialInline(event) => {
-                                            panel.on_inline_event(event, cx);
-                                        }
-                                        BrowserOverlayEvent::Favicon { page, png } => {
-                                            // The same icon tiles the page in Recently used.
-                                            let kept = favicons::global().set(&page, &png);
-                                            if panel.inline_logins.set_icon(&page, png) || kept {
-                                                cx.notify();
+                                    OverlayBridgeMessage::WebToolbarDetails { id, raw } => {
+                                        BrowserOverlayEvent::WebToolbarDetails { id, raw }
+                                    }
+                                    OverlayBridgeMessage::PreviewResult {
+                                        request_id,
+                                        ok,
+                                        value,
+                                        error,
+                                    } => BrowserOverlayEvent::PreviewResult {
+                                        request_id,
+                                        ok,
+                                        value,
+                                        error,
+                                    },
+                                    OverlayBridgeMessage::Passkey {
+                                        token,
+                                        op,
+                                        id,
+                                        mode,
+                                        options,
+                                    } => {
+                                        // A malformed request is dropped.
+                                        let Some(message) =
+                                            passkeys::parse_message(token, &op, id, mode, options)
+                                        else {
+                                            return true;
+                                        };
+                                        BrowserOverlayEvent::Passkey(message)
+                                    }
+                                    OverlayBridgeMessage::CredentialInline { event } => {
+                                        // Malformed or off-page metadata is dropped.
+                                        let Some(event) = inline::parse_inline_event(&event) else {
+                                            return true;
+                                        };
+                                        BrowserOverlayEvent::CredentialInline(event)
+                                    }
+                                };
+                                let _ = console_tx.send(ev);
+                            }
+                            true
+                        });
+                        let menu_tx = overlay_tx.clone();
+                        browser_view.on_context_menu(move |event| {
+                            let _ = menu_tx.send(BrowserOverlayEvent::ContextMenu(event));
+                        });
+                        let tab_tx = overlay_tx.clone();
+                        browser_view.on_open_tab(move |request| {
+                            let _ = tab_tx.send(BrowserOverlayEvent::OpenTab(request));
+                        });
+                        let start_tx = overlay_tx.clone();
+                        let response_tx = overlay_tx.clone();
+                        let address = annotator.clone();
+                        browser_view.on_address_change(move |url| address.address_changed(url));
+                        let start = annotator.clone();
+                        browser_view.on_load_start(move |url| {
+                            start.load_started(url);
+                            let _ = start_tx.send(BrowserOverlayEvent::LoadStart);
+                        });
+                        browser_view.on_toolbar_response(move |response| {
+                            let _ =
+                                response_tx.send(BrowserOverlayEvent::ToolbarResponse(response));
+                        });
+                        let favicon_tx = overlay_tx.clone();
+                        browser_view.on_favicon(move |page, png| {
+                            let _ = favicon_tx.send(BrowserOverlayEvent::Favicon {
+                                page: page.to_owned(),
+                                png,
+                            });
+                        });
+                        let dialog_tx = overlay_tx.clone();
+                        browser_view.on_dialog(move |dialog| {
+                            let _ = dialog_tx.send(BrowserOverlayEvent::Dialog(dialog));
+                        });
+                        let picker_tx = overlay_tx.clone();
+                        browser_view.on_picker(move |picker| {
+                            let _ = picker_tx.send(BrowserOverlayEvent::Picker(picker));
+                        });
+                        let devtools_tx = overlay_tx.clone();
+                        browser_view.on_devtools(move |event| {
+                            let _ = devtools_tx.send(BrowserOverlayEvent::DevTools(event));
+                        });
+                        let closed_tx = overlay_tx.clone();
+                        browser_view.on_closed(move |reason| {
+                            let _ = closed_tx.send(BrowserOverlayEvent::Closed(reason));
+                        });
+                        browser_view.on_load_end(move |url, status| {
+                            annotator.address_changed(url);
+                            let _ = overlay_tx.send(BrowserOverlayEvent::LoadEnd {
+                                url: url.to_owned(),
+                                status,
+                            });
+                        });
+
+                        if initial_scheme != conn_panel_proto::ColorScheme::System {
+                            apply_color_scheme(&browser_view, initial_scheme);
+                        }
+                        let hidden = !visible.get();
+                        browser_view.set_hidden(hidden);
+                        applied_hidden.set(Some(hidden));
+                        // A new view paints at the default rate until the next draw matches the display.
+                        applied_frame_rate.set(Some(conn_web::DEFAULT_FRAME_RATE));
+
+                        *hit_tester_slot.borrow_mut() =
+                            browser_view.cdp().map(annotator_surfaces::cdp_hit_tester);
+                        // Load milestones reach CDP listeners (the agent driver waits on them).
+                        browser_view.cdp_subscribe(&["Page"]);
+                        browser_view.resume_events();
+                        *view_slot.borrow_mut() = Some(browser_view);
+                        if let Some(panel) = entity.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.phase = RuntimePhase::Running;
+                                panel.wake_task = Some(cx.spawn(async move |this, cx| {
+                                    // A new frame only repaints; the tab's title, address and history
+                                    // are read again only when the page says one of them changed.
+                                    let mut seen_page_state = None;
+                                    while wake_rx.recv().await.is_some() {
+                                        let alive = this.update(cx, |panel, cx| {
+                                            if panel.page_state_changed(&mut seen_page_state) {
+                                                panel.report_title(cx);
                                             }
-                                        }
-                                        BrowserOverlayEvent::Passkey(message) => {
-                                            panel.on_passkey(message, cx);
-                                        }
-                                        BrowserOverlayEvent::WebToolbar { kind, data, url } => {
-                                            #[cfg(feature = "panel-web-toolbar")]
-                                            {
-                                                let map = data.as_object().cloned();
-                                                panel.laravel_toolbar.update(cx, |bar, cx| match (
-                                                    kind.as_str(),
-                                                    map,
-                                                ) {
-                                                    ("page", Some(map)) => {
-                                                        bar.on_page_data(Some(map), &url, cx)
-                                                    }
-                                                    ("ready", _) => {
-                                                        bar.on_page_data(None, &url, cx)
-                                                    }
-                                                    ("update", Some(map)) => {
-                                                        bar.on_page_update(map, cx)
-                                                    }
-                                                    _ => {}
-                                                });
-                                                cx.notify();
-                                            }
-                                            #[cfg(not(feature = "panel-web-toolbar"))]
-                                            let _ = (kind, data, url);
-                                        }
-                                        BrowserOverlayEvent::WebToolbarDetails { id, raw } => {
-                                            #[cfg(feature = "panel-web-toolbar")]
-                                            if let Some(map) = raw.as_object().cloned() {
-                                                panel.laravel_toolbar.update(cx, |bar, cx| {
-                                                    bar.on_details(&id, map, cx)
-                                                });
-                                            }
-                                            #[cfg(not(feature = "panel-web-toolbar"))]
-                                            let _ = (id, raw);
-                                        }
-                                        BrowserOverlayEvent::ToolbarResponse(response) => {
-                                            #[cfg(feature = "panel-web-toolbar")]
-                                            panel.laravel_toolbar.update(cx, |bar, cx| {
-                                                bar.on_response(response, cx)
-                                            });
-                                            #[cfg(not(feature = "panel-web-toolbar"))]
-                                            let _ = response;
-                                        }
-                                        BrowserOverlayEvent::LoadStart => {
-                                            panel.on_load_start(cx);
-                                        }
-                                        BrowserOverlayEvent::PreviewResult {
-                                            request_id,
-                                            ok,
-                                            value,
-                                            error,
-                                        } => {
-                                            if let Some(tx) =
-                                                panel.pending_preview.remove(&request_id)
-                                            {
-                                                let reply = if ok {
-                                                    Ok(value)
-                                                } else {
-                                                    Err(error.unwrap_or_else(|| {
-                                                        "Preview script failed.".to_owned()
-                                                    }))
-                                                };
-                                                let _ = tx.send(reply);
-                                            }
-                                        }
-                                        BrowserOverlayEvent::ContextMenu(
-                                            ContextMenuEvent::Open(request),
-                                        ) => {
-                                            // A menu still open is replaced, which cancels it.
-                                            panel.context_menu = Some(OpenMenu::new(request));
                                             cx.notify();
+                                        });
+                                        if alive.is_err() {
+                                            break;
                                         }
-                                        BrowserOverlayEvent::ContextMenu(
-                                            ContextMenuEvent::Dismissed,
-                                        ) => {
-                                            if panel.context_menu.take().is_some() {
+                                    }
+                                }));
+                                panel.overlay_task = Some(cx.spawn(async move |this, cx| {
+                                    while let Some(ev) = overlay_rx.recv().await {
+                                        let alive = this.update(cx, |panel, cx| match ev {
+                                            BrowserOverlayEvent::CredentialInline(event) => {
+                                                panel.on_inline_event(event, cx);
+                                            }
+                                            BrowserOverlayEvent::Favicon { page, png } => {
+                                                // The same icon tiles the page in Recently used.
+                                                let kept = favicons::global().set(&page, &png);
+                                                if panel.inline_logins.set_icon(&page, png) || kept
+                                                {
+                                                    cx.notify();
+                                                }
+                                            }
+                                            BrowserOverlayEvent::Passkey(message) => {
+                                                panel.on_passkey(message, cx);
+                                            }
+                                            BrowserOverlayEvent::WebToolbar { kind, data, url } => {
+                                                #[cfg(feature = "panel-web-toolbar")]
+                                                {
+                                                    let map = data.as_object().cloned();
+                                                    panel.laravel_toolbar.update(cx, |bar, cx| {
+                                                        match (kind.as_str(), map) {
+                                                            ("page", Some(map)) => bar
+                                                                .on_page_data(Some(map), &url, cx),
+                                                            ("ready", _) => {
+                                                                bar.on_page_data(None, &url, cx)
+                                                            }
+                                                            ("update", Some(map)) => {
+                                                                bar.on_page_update(map, cx)
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    });
+                                                    cx.notify();
+                                                }
+                                                #[cfg(not(feature = "panel-web-toolbar"))]
+                                                let _ = (kind, data, url);
+                                            }
+                                            BrowserOverlayEvent::WebToolbarDetails { id, raw } => {
+                                                #[cfg(feature = "panel-web-toolbar")]
+                                                if let Some(map) = raw.as_object().cloned() {
+                                                    panel.laravel_toolbar.update(cx, |bar, cx| {
+                                                        bar.on_details(&id, map, cx)
+                                                    });
+                                                }
+                                                #[cfg(not(feature = "panel-web-toolbar"))]
+                                                let _ = (id, raw);
+                                            }
+                                            BrowserOverlayEvent::ToolbarResponse(response) => {
+                                                #[cfg(feature = "panel-web-toolbar")]
+                                                panel.laravel_toolbar.update(cx, |bar, cx| {
+                                                    bar.on_response(response, cx)
+                                                });
+                                                #[cfg(not(feature = "panel-web-toolbar"))]
+                                                let _ = response;
+                                            }
+                                            BrowserOverlayEvent::LoadStart => {
+                                                panel.on_load_start(cx);
+                                            }
+                                            BrowserOverlayEvent::PreviewResult {
+                                                request_id,
+                                                ok,
+                                                value,
+                                                error,
+                                            } => {
+                                                if let Some(tx) =
+                                                    panel.pending_preview.remove(&request_id)
+                                                {
+                                                    let reply = if ok {
+                                                        Ok(value)
+                                                    } else {
+                                                        Err(error.unwrap_or_else(|| {
+                                                            "Preview script failed.".to_owned()
+                                                        }))
+                                                    };
+                                                    let _ = tx.send(reply);
+                                                }
+                                            }
+                                            BrowserOverlayEvent::ContextMenu(
+                                                ContextMenuEvent::Open(request),
+                                            ) => {
+                                                // A menu still open is replaced, which cancels it.
+                                                panel.context_menu = Some(OpenMenu::new(request));
                                                 cx.notify();
                                             }
+                                            BrowserOverlayEvent::ContextMenu(
+                                                ContextMenuEvent::Dismissed,
+                                            ) => {
+                                                if panel.context_menu.take().is_some() {
+                                                    cx.notify();
+                                                }
+                                            }
+                                            BrowserOverlayEvent::OpenTab(request) => {
+                                                cx.emit(BrowserTabEvent::OpenTab(request));
+                                            }
+                                            BrowserOverlayEvent::LoadEnd { url, status } => {
+                                                panel.page_settled(&url, status);
+                                                panel.on_load_end(cx);
+                                            }
+                                            BrowserOverlayEvent::Dialog(dialog) => {
+                                                panel.show_page_dialog(dialog, cx);
+                                            }
+                                            BrowserOverlayEvent::Picker(picker) => {
+                                                panel.show_page_picker(picker, cx);
+                                            }
+                                            BrowserOverlayEvent::DevTools(event) => {
+                                                panel.devtools_event(event, cx);
+                                            }
+                                            BrowserOverlayEvent::Closed(reason) => {
+                                                panel.page_closed(reason, cx);
+                                            }
+                                        });
+                                        if alive.is_err() {
+                                            break;
                                         }
-                                        BrowserOverlayEvent::OpenTab(request) => {
-                                            cx.emit(BrowserTabEvent::OpenTab(request));
-                                        }
-                                        BrowserOverlayEvent::LoadEnd { url, status } => {
-                                            panel.page_settled(&url, status);
-                                            panel.on_load_end(cx);
-                                        }
-                                    });
-                                    if alive.is_err() {
-                                        break;
                                     }
-                                }
-                            }));
-                            cx.notify();
-                        });
+                                }));
+                                cx.notify();
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(panel) = entity.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.phase = RuntimePhase::Failed(err.to_string());
+                                cx.notify();
+                            });
+                        }
                     }
                 }
-                Err(err) => {
-                    if let Some(panel) = entity.upgrade() {
-                        panel.update(cx, |panel, cx| {
-                            panel.phase = RuntimePhase::Failed(err.to_string());
-                            cx.notify();
-                        });
-                    }
-                }
-            }
+            };
+            let pending = cx.background_executor().spawn(async move {
+                let url = request.url.clone();
+                let mut blank = request;
+                // The first document loads only once the passkey template is registered, so it
+                // gets its token too.
+                blank.url = "about:blank".to_owned();
+                let view = HostRuntime::global().create_view(blank)?;
+                view.register_script_template(passkeys::script_template());
+                view.load_url(&url);
+                Ok(view)
+            });
+            cx.spawn(async move |cx| {
+                let result = pending.await;
+                cx.update(|cx| finish(result, cx));
+            })
+            .detach();
         });
     }
 
@@ -3253,6 +3648,7 @@ impl BrowserPanel {
 impl Render for BrowserPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.window_handle = Some(window.window_handle());
+        self.open_page_dialogs(window, cx);
         // Keep the address field on the page's URL (navigation, redirects, links).
         let current_url = self
             .view
@@ -3516,6 +3912,7 @@ impl Render for BrowserPanel {
             ))
         });
 
+        let prompt_dialog = self.render_prompt_dialog(cx);
         if self.hide_toolbar {
             return v_flex()
                 .relative()
@@ -3526,7 +3923,8 @@ impl Render for BrowserPanel {
                 .children(laravel_bar)
                 .children(vault_popover)
                 .children(inline_picker)
-                .children(context_menu);
+                .children(context_menu)
+                .children(prompt_dialog);
         }
 
         let vault_slot = self.render_vault_slot(cx);
@@ -3588,7 +3986,95 @@ impl Render for BrowserPanel {
             .children(vault_popover)
             .children(inline_picker)
             .children(context_menu)
+            .children(prompt_dialog)
     }
+}
+
+/// What the host makes for a Browser tab: its page in the shared Browser profile, new windows as
+/// tab requests, downloads asked of the user, its own menu, and the overlay bridge's console lines
+/// (only those) forwarded.
+fn browser_view_request(rect: WebRect, scale: f32, url: &str) -> ViewRequest {
+    let mut request = ViewRequest::new(rect, scale, url, &conn_web::BrowserProfile::Shared);
+    request.policy.console = vec![conn_web_proto::ConsoleRule {
+        levels: Vec::new(),
+        origin: None,
+        message_contains: Some(OVERLAY_RPC_PREFIX.to_owned()),
+        action: conn_web_proto::ConsoleAction::Forward,
+    }];
+    request
+}
+
+/// The document an async Vault fill was asked for: the host session, the page and the document,
+/// and the origin it was committed at. Page and document ids start again at 1 in a new host
+/// session, so the session's generation is part of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FillBinding {
+    pub(crate) host_generation: u64,
+    pub(crate) page: conn_web_proto::PageId,
+    pub(crate) document: conn_web_proto::DocumentId,
+    pub(crate) expected_origin: String,
+}
+
+/// Whether a fill asked for `started` may still go into the page, which now shows `now`. A fill
+/// with no binding (the page had no document) never does.
+pub(crate) fn fill_binding_holds(started: Option<&FillBinding>, now: Option<&FillBinding>) -> bool {
+    started.is_some() && started == now
+}
+
+/// One field of a Vault fill, after its lookup.
+enum FillStep {
+    /// Nothing to do in the host: whether the fill counts as done.
+    Done(bool),
+    /// Fill through the host, off the UI thread.
+    Fill(FillJob),
+}
+
+/// A value for the host's atomic fill, bound to the document it was asked for.
+struct FillJob {
+    control: conn_web::host_runtime::HostPageControl,
+    binding: FillBinding,
+    field: conn_web_proto::CredentialField,
+    secret: conn_web_proto::CredentialSecret,
+}
+
+impl FillJob {
+    /// Fills the bound document, never another: the host checks the document and origin where
+    /// the value goes in. A host that restarted meanwhile refuses it (another generation).
+    fn run(self) -> Result<conn_web_proto::FillCredentialOutcome, String> {
+        if self.control.host_generation() != self.binding.host_generation
+            || self.control.page_id() != self.binding.page
+        {
+            return Ok(conn_web_proto::FillCredentialOutcome::DocumentChanged);
+        }
+        let lock = self.field != conn_web_proto::CredentialField::Username;
+        self.control.fill_document(
+            self.binding.document,
+            &self.binding.expected_origin,
+            self.field,
+            conn_web_proto::CredentialTarget::Auto {
+                prefer_focused: true,
+            },
+            self.secret,
+            lock,
+        )
+    }
+}
+
+fn credential_field(field: VaultLoginField) -> conn_web_proto::CredentialField {
+    match field {
+        VaultLoginField::Username => conn_web_proto::CredentialField::Username,
+        VaultLoginField::Password => conn_web_proto::CredentialField::Password,
+        VaultLoginField::Otp => conn_web_proto::CredentialField::Otp,
+    }
+}
+
+/// A `prompt()` the user answers in the panel.
+struct PromptDialog {
+    page: conn_web_proto::PageId,
+    id: conn_web_proto::DialogId,
+    origin: String,
+    message: String,
+    input: Entity<InputState>,
 }
 
 fn apply_color_scheme(view: &BrowserView, scheme: conn_panel_proto::ColorScheme) {
@@ -3657,7 +4143,7 @@ fn runtime_phase(state: &WebRuntimeState) -> RuntimePhase {
 }
 
 fn initial_phase() -> RuntimePhase {
-    match WebRuntime::global().state() {
+    match runtime_warmup::state() {
         WebRuntimeState::Running => RuntimePhase::Running,
         WebRuntimeState::Starting => RuntimePhase::Starting,
         WebRuntimeState::Downloading { progress_percent } => {
@@ -3978,6 +4464,8 @@ mod surface_tests {
             "ConnAnnotationOverlay",
             "conn-annotation-host",
             "attachModeSync",
+            // Credentials go in through the host, never a page script.
+            "fillCredential",
         ] {
             assert!(
                 !BROWSER_OVERLAY_BRIDGE_JS.contains(forbidden),
@@ -3986,7 +4474,6 @@ mod surface_tests {
         }
         for retained in [
             "__LARAVEL_TOOLBAR_HOST__",
-            "fillCredential",
             "dismissCredentialInline",
             "previewEval",
             "previewCall",
@@ -4005,5 +4492,70 @@ mod surface_tests {
                 "removed overlay message must not deserialize: {removed_msg}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    /// An async Vault value goes only into the document it was asked for, in the host session it
+    /// was asked in: after a host restart, page and document ids start again at 1, so ids alone
+    /// would match the new host's page.
+    #[test]
+    fn a_vault_fill_is_refused_after_a_host_restart_even_when_ids_coincide() {
+        let asked = FillBinding {
+            host_generation: 1,
+            page: conn_web_proto::PageId(1),
+            document: conn_web_proto::DocumentId(1),
+            expected_origin: "https://bank.test".into(),
+        };
+        assert!(fill_binding_holds(Some(&asked), Some(&asked.clone())));
+        let restarted = FillBinding {
+            host_generation: 2,
+            ..asked.clone()
+        };
+        assert!(
+            !fill_binding_holds(Some(&asked), Some(&restarted)),
+            "the same page and document ids in a new host session"
+        );
+        let navigated = FillBinding {
+            document: conn_web_proto::DocumentId(2),
+            ..asked.clone()
+        };
+        assert!(!fill_binding_holds(Some(&asked), Some(&navigated)));
+        let other_origin = FillBinding {
+            expected_origin: "https://evil.test".into(),
+            ..asked.clone()
+        };
+        assert!(!fill_binding_holds(Some(&asked), Some(&other_origin)));
+        assert!(!fill_binding_holds(Some(&asked), None), "the page went");
+        assert!(!fill_binding_holds(None, None), "no document was asked for");
+    }
+
+    #[test]
+    fn a_browser_tab_forwards_only_its_bridge_console_lines() {
+        let request = browser_view_request(
+            WebRect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            2.0,
+            "https://a.test/",
+        );
+        assert_eq!(request.profile, conn_web_proto::ProfileSelector::Shared);
+        assert_eq!(request.policy.console.len(), 1);
+        assert_eq!(
+            request.policy.console[0].message_contains.as_deref(),
+            Some(OVERLAY_RPC_PREFIX)
+        );
+        assert_eq!(
+            request.policy.downloads,
+            conn_web_proto::DownloadPolicy::AskController,
+            "downloads ask Commander's save panel"
+        );
+        assert!(request.policy.network.is_none(), "an ordinary tab");
     }
 }

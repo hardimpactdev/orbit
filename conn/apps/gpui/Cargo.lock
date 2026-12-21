@@ -1537,6 +1537,7 @@ dependencies = [
  "conn-theme",
  "conn-ui",
  "conn-web",
+ "conn-web-proto",
  "conn-ws",
  "core-graphics 0.24.0",
  "futures",

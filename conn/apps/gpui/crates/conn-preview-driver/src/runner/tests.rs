@@ -1577,7 +1577,10 @@ async fn a_locked_host_status_blanks_the_title_and_keeps_the_address() {
         .respond(request(PreviewAutomationOperation::Status, json!({})))
         .await;
     let status = result(&response);
-    assert_eq!(status["title"], "", "a locked document's title is page-controlled");
+    assert_eq!(
+        status["title"], "",
+        "a locked document's title is page-controlled"
+    );
     assert_eq!(status["url"], "http://localhost:3000/", "the address stays");
     assert_eq!(status["credentialLocked"], true);
     assert_eq!(
@@ -1617,7 +1620,10 @@ async fn an_unknown_host_lock_fails_closed() {
             .respond(request(operation, json!({"expression": "1"})))
             .await;
         let error = response.error.expect("refused");
-        assert_eq!(error.tag, "PreviewAutomationCredentialLockError", "{operation:?}");
+        assert_eq!(
+            error.tag, "PreviewAutomationCredentialLockError",
+            "{operation:?}"
+        );
     }
     assert!(
         !page.page.methods().iter().any(|m| m == "Runtime.evaluate"),
@@ -1669,7 +1675,11 @@ async fn host_credential_fills_go_through_the_host_and_allow_the_next_field() {
     );
     assert!(fills[1].4 && fills[2].4, "a password and a code lock");
     assert!(
-        !page.page.methods().iter().any(|m| m.starts_with("Runtime.")),
+        !page
+            .page
+            .methods()
+            .iter()
+            .any(|m| m.starts_with("Runtime.")),
         "no page script sees a credential: {:?}",
         page.page.methods()
     );
@@ -1678,7 +1688,10 @@ async fn host_credential_fills_go_through_the_host_and_allow_the_next_field() {
         .respond(request(PreviewAutomationOperation::Status, json!({})))
         .await;
     let text = serde_json::to_string(result(&response)).unwrap();
-    assert!(!text.contains("hunter2") && !text.contains("123456"), "{text}");
+    assert!(
+        !text.contains("hunter2") && !text.contains("123456"),
+        "{text}"
+    );
     // Snapshots and scripts are refused while locked.
     for operation in [
         PreviewAutomationOperation::Snapshot,

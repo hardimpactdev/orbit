@@ -19,9 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use conn_web_proto::{
-    CredentialField, CredentialSecret, CredentialTarget, FillCredentialOutcome,
-};
+use conn_web_proto::{CredentialField, CredentialSecret, CredentialTarget, FillCredentialOutcome};
 
 use crate::PageError;
 use crate::cdp::Cdp;
@@ -849,7 +847,10 @@ impl DesktopTabRunner {
     /// was filled) is blank, the cached one included, the viewport is the last one read, and its
     /// inputs are not read; its address stays, so an agent can fill the next field.
     async fn host_status(&self) -> OpResult {
-        let locked = self.target.credential_locked().ok_or_else(lock_unavailable)?;
+        let locked = self
+            .target
+            .credential_locked()
+            .ok_or_else(lock_unavailable)?;
         let dialog = self.target.pending_dialog();
         let title = if locked {
             String::new()

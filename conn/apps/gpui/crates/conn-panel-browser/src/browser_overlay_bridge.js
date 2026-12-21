@@ -59,64 +59,8 @@
     });
   }
 
-  // ── Vault credential autofill (origin-checked in-page as defense in depth) ─
-  function setNativeValue(input, value) {
-    const proto = input instanceof HTMLTextAreaElement
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, "value");
-    if (desc && typeof desc.set === "function") {
-      desc.set.call(input, value);
-    } else {
-      input.value = value;
-    }
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.dispatchEvent(new Event("change", { bubbles: true }));
-  }
-
-  function isVisibleInput(el) {
-    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return false;
-    if (el.disabled || el.readOnly) return false;
-    if (el instanceof HTMLInputElement && el.type === "hidden") return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  }
-
-  function pickCredentialInput(field) {
-    const active = document.activeElement;
-    if (field === "password") {
-      if (isVisibleInput(active) && active.type === "password") return active;
-      const pw = [...document.querySelectorAll('input[type="password"]')].find(isVisibleInput);
-      if (pw) return pw;
-    } else if (field === "otp") {
-      if (isVisibleInput(active) && active.type !== "password") return active;
-      const otp = [...document.querySelectorAll('input[autocomplete="one-time-code"], input[inputmode="numeric"], input[name*="otp" i], input[name*="code" i], input[name*="totp" i]')].find(isVisibleInput);
-      if (otp) return otp;
-    } else {
-      if (isVisibleInput(active) && active.type !== "password") return active;
-      const user = [...document.querySelectorAll('input[autocomplete*="username"], input[type="email"], input[name*="email" i], input[name*="user" i], input[name*="login" i], input[type="text"]')].find(isVisibleInput);
-      if (user) return user;
-    }
-    return [...document.querySelectorAll("input")].find(isVisibleInput) || null;
-  }
-
-  function fillCredential(field, expectedOrigin, value) {
-    if (window.location.origin !== expectedOrigin) {
-      return { ok: false, status: "origin_mismatch" };
-    }
-    const input = pickCredentialInput(field);
-    if (!input) {
-      return { ok: false, status: "field_not_found" };
-    }
-    // Conn moves focus to fill; the inline picker must not reopen over its own fill.
-    const fill = () => {
-      input.focus();
-      setNativeValue(input, value);
-    };
-    if (credentialInline) credentialInline.quiet(fill);
-    else fill();
-    return { ok: true, status: "filled" };
-  }
+  // Vault credentials never enter this script: the CEF host inserts them itself (its atomic
+  // `FillCredential`), checking the document and origin where the value goes in.
 
   // ── Inline Vault login suggestions (port of T3's `credentialInline.ts` watcher) ─
   // The page reports only the kind of the focused sign-in field and its rectangle. Account
@@ -418,7 +362,6 @@
   }
 
   window.__CONN_GPUI_OVERLAY_BRIDGE__ = {
-    fillCredential,
     dismissCredentialInline(restore) {
       if (credentialInline) credentialInline.dismiss(Boolean(restore));
     },
