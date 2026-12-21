@@ -198,7 +198,9 @@ for d in target/debug/deps/artifact conn/apps/server/target/debug/deps/artifact 
 done
 
 # Release builds keep release/ (`--` ends cargo's own arguments); a named target folder is kept whole.
-for args in "build --release" "build -r" "build --profile release" "build --profile=release-lto" "bench"; do
+for args in "build --release" "build -r" "build --profile release" "build --profile=release-lto" "bench" \
+            "+nightly bench" "-v bench" "-vv --locked --offline bench" "--color always bench" \
+            "--config build.jobs=1 -Z unstable-options bench" "test --profile bench" "test --profile=bench"; do
   make_ws
   # shellcheck disable=SC2086
   run_reclaim $args >/dev/null
@@ -209,6 +211,12 @@ done
 make_ws
 run_reclaim run -- --release >/dev/null
 check "reclaim ignores --release after --" "$(exists target/release)" gone
+for args in "test -p bench" "test --bench bench" "+nightly test bench" "test --profile dev"; do
+  make_ws
+  # shellcheck disable=SC2086
+  run_reclaim $args >/dev/null
+  check "reclaim prunes target/release for '$args'" "$(exists target/release)" gone
+done
 
 make_ws
 run_reclaim "CARGO_TARGET_DIR=$ws/target/gateway-negative" build >/dev/null
@@ -256,6 +264,40 @@ git -C "$ws" rm -q --cached .gitignore
 printf '' >"$ws/.gitignore"
 run_reclaim build >/dev/null
 check "reclaim keeps a folder git does not ignore" "$(exists target/gateway-negative)" kept
+
+# A build in the checkout holds its lock shared while cargo runs: pruning skips the checkout instead of racing it.
+ws_lock_of() { printf '%s/slots/workspace-%s.lock' "$tmp" "$(printf '%s' "$(cd "$1" && pwd -P)" | sha256sum | cut -c1-64)"; }
+make_ws
+ws_lock=$(ws_lock_of "$ws")
+mkdir -p "$tmp/slots"
+(exec 9>>"$ws_lock" && flock -s 9 && exec sleep 30) &
+holder=$!
+for _ in $(seq 50); do [ -e "$ws_lock" ] && ! flock -n -x "$ws_lock" true && break; sleep 0.1; done
+out=$(run_reclaim build); rc=$?
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+check "reclaim under a held checkout lock still refuses" "$rc" 11
+check "reclaim under a held checkout lock prunes nothing" \
+  "$(exists target/gateway-negative)$(exists target/release)$(exists target/debug/incremental)" keptkeptkept
+check "reclaim names the busy checkout" "$(grep -c 'another build in .* is running; not pruning' <<<"$out")" 1
+run_reclaim build >/dev/null
+check "reclaim prunes once the checkout lock is free" "$(exists target/gateway-negative)" gone
+check "the checkout lock stays outside the checkout" "$(git -C "$ws" status --porcelain --ignored | grep -c lock)" 0
+
+# The build holds that lock shared while cargo runs, and cargo does not inherit it (a daemon it starts must not keep
+# it). Without getent, the real home's cargo stays off PATH, so the stand-in cargo runs.
+make_ws
+ws_lock=$(ws_lock_of "$ws")
+lock_bin="$tmp/lock-bin"
+mkdir -p "$lock_bin" "$tmp/lock-home"
+printf '#!/bin/sh\nexit 2\n' >"$lock_bin/getent"
+printf '#!/bin/sh\nif flock -n -x "%s" true; then echo unlocked; else echo locked; fi\nls -l /proc/$$/fd | grep -c "workspace-.*[.]lock"\n' \
+  "$ws_lock" >"$lock_bin/cargo"
+chmod +x "$lock_bin/getent" "$lock_bin/cargo"
+out=$(cd "$ws/crates/app" && env PATH="$lock_bin:$PATH" HOME="$tmp/lock-home" MIG_REAL_HOME="$tmp/lock-home" \
+  MIG_CARGO_WORKSPACE_ROOT="$ws" MIG_CARGO_MIN_DISK_GB=1 MIG_SLOT_DIR="$tmp/slots" RUSTC_WRAPPER=none \
+  bash "$REPO/dev/cargo.sh" build 2>/dev/null)
+check "cargo runs under the shared checkout lock without inheriting it" "$(tr '\n' ' ' <<<"$out")" "locked 0 "
+check "the checkout lock is free after the build" "$(flock -n -x "$ws_lock" true && echo free || echo held)" free
 
 # At or above the floor, nothing is pruned.
 make_ws

@@ -432,19 +432,30 @@ REPORT_STEPS = 64
 EXTERNAL_SIGNALS = frozenset({signal.SIGHUP, signal.SIGINT, signal.SIGKILL, signal.SIGTERM})
 # 124: GNU timeout ended the program; 126: the program cannot execute; 127: the command was not found.
 SETUP_EXITS = frozenset({124, 126, 127})
-# dev/cargo.sh refuses before cargo starts: 11 when free disk stays below its floor, 2 when the target folder is
-# on a tmpfs /tmp. Cargo itself exits 101 (or 1) on a failed build or test.
-CARGO_GUARD_EXITS = frozenset({2, 11})
+# Scripts with setup exits of their own, by their path in the repository:
+#   dev/cargo.sh refuses before cargo starts: 11 when free disk stays below its floor, 2 when the target folder is on
+#   a tmpfs /tmp (cargo itself exits 101, or 1, on a failed build or test);
+#   contracts/gateway-openapi/check-shape.sh stops with dev/cargo.sh's refusal instead of failing a proof;
+#   conn/apps/server/tools/check.sh exits 2 when only setup failed (tools/check-lib.sh), or on a usage error.
+SCRIPT_SETUP_EXITS = {
+    "dev/cargo.sh": frozenset({2, 11}),
+    "contracts/gateway-openapi/check-shape.sh": frozenset({2, 11}),
+    "conn/apps/server/tools/check.sh": frozenset({2}),
+}
 
 
-def step_failure_class(argv: list[str], rc: int) -> str:
-    """The class of a step that ran and exited `rc` != 0: "setup" when the environment failed, else "check"."""
+def step_failure_class(argv: list[str], rc: int, cwd: str = ".") -> str:
+    """The class of a step that ran in `cwd` (relative to the repository) and exited `rc` != 0: "setup" when the
+    environment failed, else "check"."""
     if rc < 0:
         return "setup" if -rc in EXTERNAL_SIGNALS else "check"
     if rc in SETUP_EXITS or rc - 128 in EXTERNAL_SIGNALS:
         return "setup"
-    if argv and (argv[0] == "dev/cargo.sh" or argv[0].endswith("/dev/cargo.sh")) and rc in CARGO_GUARD_EXITS:
-        return "setup"
+    if argv and "/" in argv[0]:
+        program = argv[0] if os.path.isabs(argv[0]) else os.path.normpath(os.path.join(cwd, argv[0]))
+        for script, exits in SCRIPT_SETUP_EXITS.items():
+            if (program == script or program.endswith("/" + script)) and rc in exits:
+                return "setup"
     return "check"
 
 
@@ -461,12 +472,15 @@ def conn_timings(path: Path, rc: int) -> list[dict]:
         for line in data.splitlines():
             record = json.loads(line)
             label, result, seconds = record["label"], record["result"], record["seconds"]
+            # check-lib.sh names a failure's class; a record without one (an older check-lib.sh) is a check failure.
+            failure = record.get("failure", "check" if result == "failed" else None)
             if (not isinstance(label, str) or not label.strip() or len(label) > 96 or not label.isprintable()
                     or result not in ("passed", "failed", "skipped")
+                    or (failure not in ("check", "setup") if result == "failed" else failure is not None)
                     or type(seconds) is not int or not 0 <= seconds <= 3600):
                 return []
             steps.append({"group": "conn-server", "step": label, "result": result,
-                          "failure": "check" if result == "failed" else None, "seconds": seconds})
+                          "failure": failure, "seconds": seconds})
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         return []
     # A killed check or a failed write can leave a valid JSONL prefix.
@@ -581,7 +595,13 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
                                          message=f"cannot start {argv[0]}: {error.strerror or error}"))
             continue
         secs = round(time.monotonic() - start, 1)
-        failure = None if rc == 0 else step_failure_class(argv, rc)
+        if rc == 0:
+            failure = None
+        elif substeps:
+            # conn_timings kept them only when their verdict is this exit status: a check failure wins.
+            failure = "check" if any(r.get("failure") == "check" for r in substeps) else "setup"
+        else:
+            failure = step_failure_class(argv, rc, s.cwd)
         verdict = {None: "PASS", "check": "FAIL", "setup": "FAIL (setup)"}[failure]
         print(f"{verdict}  {name} in {secs}s (exit {rc})", flush=True)
         results.append({**base, "result": "passed" if rc == 0 else "failed", "failure": failure,

@@ -17,6 +17,10 @@
 #    ConnMe's settings_version type; the hand-written PUT /conn/me/profile answer stays as it is.
 # 5. Retyping the kernel security flag changes only the derived component shared by Node and
 #    NodeMaintenanceReceipt. Neither hand-written parent changes.
+#
+# When the build or run itself cannot happen (dev/cargo.sh refuses, a timeout, a missing command, a kill from
+# outside), the script stops with that exit status instead of failing a case: monorepo/check.py reports it as a
+# setup failure, not a failed proof.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -47,11 +51,35 @@ copy() {
   # without this, one case could run the binary another case built.
   find "$work/$1/contracts" -name '*.rs' -exec touch {} +
 }
-# export <case> <args>: run the copy's exporter on the copy's document.
+# export <case> <args>: run the copy's exporter on the copy's document. The exporter's own statuses (0, 1 for drift,
+# 2 for a refused document) are returned; a setup status (setup_exit) stops the script with it.
 export_() {
+  export_status=0
   (cd "$work/$1/contracts" && $cargo run --locked -q -p orbit-gateway-openapi -- \
     --base "$work/$1/docs/openapi.json" --fixtures "$work/$1/contracts" "$2") \
-    >"$work/$1.out" 2>&1
+    >"$work/$1.out" 2>&1 || export_status=$?
+  if setup_exit "$export_status" "$work/$1.out"; then
+    cat "$work/$1.out" >&2
+    printf 'check-shape: case %s could not build or run the exporter (exit %s): a setup failure, not a proof\n' \
+      "$1" "$export_status" >&2
+    exit "$export_status"
+  fi
+  return "$export_status"
+}
+# setup_exit <status> <output>: 11 (dev/cargo.sh: disk below its floor), 124 (timeout), 126 and 127 (cannot execute,
+# not found), 129, 130, 137 and 143 (SIGHUP, SIGINT, SIGKILL, SIGTERM from outside). The exporter also exits 2 for a
+# refused document (case 3), so 2 counts only when dev/cargo.sh itself refused before cargo ran.
+setup_exit() {
+  case "$1" in
+    11 | 124 | 126 | 127 | 129 | 130 | 137 | 143) return 0 ;;
+    2)
+      case "$cargo" in
+        dev/cargo.sh | */dev/cargo.sh) grep -q '^dev/cargo.sh: refusing' "$2" ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
 }
 # edit <file> <python body using `s`>
 edit() {

@@ -16,7 +16,9 @@
 #     floor it first reclaims disposable, git-ignored build caches inside the repository (MIG_CARGO_WORKSPACE_ROOT,
 #     default this checkout): target/gateway-negative, target/conn-gateway-api, target/conn-root, the release folders
 #     (kept for a release build) and the debug/incremental folders (unused under CARGO_INCREMENTAL=0), stopping at
-#     the floor. MIG_CARGO_WORKSPACE_PRUNE=0 turns this off.
+#     the floor. MIG_CARGO_WORKSPACE_PRUNE=0 turns this off. Every build holds a shared per-checkout lock
+#     ($MIG_SLOT_DIR/workspace-<sha256 of the checkout>.lock) while cargo runs; pruning needs it exclusively and
+#     skips the checkout while another build there holds it.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -128,28 +130,38 @@ disk_avail_gb() {
 # is met again: fanout-prune.sh only looks outside the checkout. Arguments: the folder to measure, the floor in GiB and
 # this run's cargo arguments. Best effort; it never fails the run.
 reclaim_workspace_caches() {
-  local check_path=$1 floor=$2 release_build=0 prev="" arg
+  local check_path=$1 floor=$2 release_build=0 value_of="" subcommand="" arg
   shift 2
-  local repo_root="${MIG_CARGO_WORKSPACE_ROOT:-$(cd "$here/.." && pwd)}"
   # Target folders this build names: they are never pruned. Arguments after the first `--` belong to the program.
   local -a target_dirs=()
   [ -n "${CARGO_TARGET_DIR:-}" ] && target_dirs+=("$CARGO_TARGET_DIR")
   [ -n "${CARGO_BUILD_TARGET_DIR:-}" ] && target_dirs+=("$CARGO_BUILD_TARGET_DIR")
-  # `cargo bench` builds with the bench profile, which writes into release/.
-  [ "${1:-}" = bench ] && release_build=1
+  # A release build keeps release/: --release, a release or release-* profile, or the bench profile (`cargo bench`
+  # or --profile bench), which writes into release/. The subcommand is the first word that is neither a +toolchain,
+  # an option nor an option's value.
   for arg in "$@"; do
     [ "$arg" = "--" ] && break
-    case "$prev" in
-      --target-dir) target_dirs+=("$arg") ;;
-      --profile) case "$arg" in release | release-*) release_build=1 ;; esac ;;
-    esac
+    if [ -n "$value_of" ]; then
+      case "$value_of" in
+        --target-dir) target_dirs+=("$arg") ;;
+        --profile) case "$arg" in release | release-* | bench) release_build=1 ;; esac ;;
+      esac
+      value_of=""
+      continue
+    fi
     case "$arg" in
-      -r | --release | --profile=release | --profile=release-*) release_build=1 ;;
+      --target-dir | --profile | --color | --config | -C | -Z | --manifest-path | --lockfile-path | --explain | \
+        -p | --package | --exclude | --bin | --example | --test | --bench | -F | --features | --target | -j | \
+        --jobs | --message-format)
+        value_of=$arg ;;
       --target-dir=*) target_dirs+=("${arg#--target-dir=}") ;;
+      --profile=release | --profile=release-* | --profile=bench | -r | --release) release_build=1 ;;
+      +* | -*) ;;
+      *) [ -n "$subcommand" ] || subcommand=$arg ;;
     esac
-    prev=$arg
   done
-  python3 -I - "$repo_root" "$check_path" "$floor" "$release_build" "$PWD" \
+  [ "$subcommand" = bench ] && release_build=1
+  python3 -I - "$workspace_root" "$check_path" "$floor" "$release_build" "$PWD" \
     ${target_dirs[@]+"${target_dirs[@]}"} <<'PY' || true
 import os
 import shutil
@@ -158,6 +170,8 @@ import sys
 
 root, check_path, floor, release_build, cwd, *targets = sys.argv[1:]
 floor = int(floor)
+if not os.path.isabs(root):
+    sys.exit(0)
 TARGETS = ("target", "conn/apps/server/target", "conn/target", "contracts/target")
 candidates = ["target/gateway-negative", "target/conn-gateway-api", "target/conn-root"]
 if release_build != "1":
@@ -226,7 +240,6 @@ try:
     check_dev = os.stat(check_path).st_dev
 except OSError:
     sys.exit(0)
-live = None
 pruned = []
 for rel in candidates:
     free = avail_gb()
@@ -247,9 +260,8 @@ for rel in candidates:
             continue
         if not git_disposable(real_root, rel):
             continue
-        if live is None:
-            live = live_paths()
-        if any(within(p, path) for p in live):
+        # Read again before every deletion: a process may have started in the folder since the last one.
+        if any(within(p, path) for p in live_paths()):
             continue
         shutil.rmtree(path, ignore_errors=True)
     except OSError:
@@ -262,6 +274,14 @@ if pruned:
 PY
 }
 
+# The checkout this script belongs to (or MIG_CARGO_WORKSPACE_ROOT) and its lock, kept outside the checkout. Builds hold
+# it shared while cargo runs; pruning the checkout's caches takes it exclusively, without waiting.
+workspace_root=$(cd "${MIG_CARGO_WORKSPACE_ROOT:-$here/..}" 2>/dev/null && pwd -P || true)
+workspace_lock=""
+if [ -n "$workspace_root" ] && mkdir -p "$MIG_SLOT_DIR" 2>/dev/null; then
+  workspace_lock="$MIG_SLOT_DIR/workspace-$(printf '%s' "$workspace_root" | sha256sum | cut -c1-64).lock"
+fi
+
 # Refuse starting a build if the target filesystem is critically low on disk space.
 disk_floor_gb="${MIG_CARGO_MIN_DISK_GB:-20}"
 if [ "$disk_floor_gb" -gt 0 ] 2>/dev/null && command -v python3 >/dev/null 2>&1; then
@@ -271,7 +291,16 @@ if [ "$disk_floor_gb" -gt 0 ] 2>/dev/null && command -v python3 >/dev/null 2>&1;
   done
   avail_gb=$(disk_avail_gb "$check_path")
   if [ -n "$avail_gb" ] && [ "$avail_gb" -lt "$disk_floor_gb" ] && [ "${MIG_CARGO_WORKSPACE_PRUNE:-1}" != 0 ]; then
-    reclaim_workspace_caches "$check_path" "$disk_floor_gb" "$@"
+    if [ -n "$workspace_lock" ]; then
+      # A subshell: a lock file that cannot be opened skips pruning instead of ending the run.
+      (
+        if flock -n -x 9; then
+          reclaim_workspace_caches "$check_path" "$disk_floor_gb" "$@"
+        else
+          echo "dev/cargo.sh: another build in $workspace_root is running; not pruning its build caches" >&2
+        fi
+      ) 9>>"$workspace_lock" || true
+    fi
     avail_gb=$(disk_avail_gb "$check_path")
   fi
   if [ -n "$avail_gb" ] && [ "$avail_gb" -lt "$disk_floor_gb" ]; then
@@ -283,7 +312,17 @@ fi
 cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(( cores / MIG_CARGO_SLOTS > 0 ? cores / MIG_CARGO_SLOTS : 1 ))}"
 mig_slot_acquire "cargo $* ($(basename "$PWD"))"
+workspace_lock_fd=""
+if [ -n "$workspace_lock" ] && { exec {workspace_lock_fd}>>"$workspace_lock"; } 2>/dev/null; then
+  flock -s "$workspace_lock_fd" || true
+fi
 status=0
-cargo "$@" || status=$?
+if [ -n "$workspace_lock_fd" ]; then
+  # Cargo does not inherit the lock: a daemon it starts (sccache's server) must not hold it after the build.
+  cargo "$@" {workspace_lock_fd}>&- || status=$?
+  exec {workspace_lock_fd}>&-
+else
+  cargo "$@" || status=$?
+fi
 mig_slot_release
 exit "$status"

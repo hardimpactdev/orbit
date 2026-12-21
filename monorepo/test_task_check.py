@@ -138,8 +138,8 @@ exit "$STATUS"
         script.chmod(0o755)
 
     @staticmethod
-    def line(label, result="passed", seconds=0):
-        return json.dumps({"label": label, "result": result, "seconds": seconds}) + "\n"
+    def line(label, result="passed", seconds=0, **extra):
+        return json.dumps({"label": label, "result": result, "seconds": seconds, **extra}) + "\n"
 
     def test_timing_label_round_trips_as_one_json_line(self):
         # Run the serializer alone, without starting the canary or invoking rustc.
@@ -151,6 +151,54 @@ exit "$STATUS"
                         "bash", str(path), label], check=True)
         line, = path.read_text().splitlines()
         self.assertEqual(json.loads(line), {"label": label, "result": "passed", "seconds": 7})
+
+    def test_setup_exits_are_recorded_as_setup_failures(self):
+        library = (ROOT / "conn/apps/server/tools/check-lib.sh").read_text()
+        functions = "\n".join(re.search(rf"^{name}\(\) \{{.*?^\}}", library, re.M | re.S).group()
+                              for name in ("record_timing", "setup_exit"))
+        path = self.root / "timings.jsonl"
+        subprocess.run(["bash", "-eu", "-c", functions + '\ntimings=$1\nrecord_timing a failed 3 setup\n'
+                        'record_timing b failed 4 check\nrecord_timing c passed 5', "bash", str(path)], check=True)
+        self.assertEqual([json.loads(line) for line in path.read_text().splitlines()], [
+            {"label": "a", "result": "failed", "seconds": 3, "failure": "setup"},
+            {"label": "b", "result": "failed", "seconds": 4, "failure": "check"},
+            {"label": "c", "result": "passed", "seconds": 5}])
+        classes = subprocess.run(
+            ["bash", "-c", functions + '\nfor s in 1 2 11 101 124 126 127 129 130 134 137 139 143; do'
+             ' setup_exit "$s" && printf "%s " "$s"; done'], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(classes.split(), ["124", "126", "127", "129", "130", "137", "143"])
+
+    def test_setup_only_failures_report_a_setup_failure(self):
+        document = self.run_report(self.line("cargo test", "failed", 9, failure="setup") + self.line("canary"), status=2)
+        self.assertEqual((document["status"], document["exit_code"], document["failures"]),
+                         ("setup_failure", 2, {"check": 0, "setup": 1}))
+        self.assertEqual([(s["step"], s["result"], s["failure"]) for s in document["steps"]],
+                         [("cargo test", "failed", "setup"), ("canary", "passed", None)])
+
+    def test_a_check_failure_wins_over_setup_failures_in_the_timings(self):
+        document = self.run_report(self.line("cargo clippy", "failed", 6, failure="setup")
+                                   + self.line("cargo test", "failed", 9, failure="check")
+                                   + self.line("canary"), status=1)
+        self.assertEqual((document["status"], document["exit_code"], document["failures"]),
+                         ("check_failure", 1, {"check": 1, "setup": 0}))
+        self.assertEqual([(s["result"], s["failure"]) for s in document["steps"]],
+                         [("failed", "setup"), ("failed", "check"), ("passed", None)])
+
+    def test_timings_must_agree_on_the_failure_class(self):
+        end = self.line("canary")
+        for data, status in [
+            (self.line("test", "failed", failure="setup") + end, 1),   # setup alone is exit 2
+            (self.line("test", "failed", failure="check") + end, 2),   # a check failure is exit 1
+            (self.line("test", "failed") + end, 2),                    # no class: a check failure
+            (self.line("test", "failed", failure="flaky") + end, 1),
+            (self.line("test", "failed", failure=None) + end, 1),
+            (self.line("test", "passed", failure="check") + end, 0),
+            (self.line("test", "skipped", failure="setup") + end, 0),
+        ]:
+            with self.subTest(data=data, status=status):
+                document = self.run_report(data, status)
+                outer, = document["steps"]
+                self.assertEqual((outer["step"], outer["exit_code"]), ("tools/check.sh --group rust", status))
 
     def run_report(self, data, status=0, extra=(), *, step=None):
         if data is not None:

@@ -145,6 +145,21 @@ class StrictRun(unittest.TestCase):
             (["cargo", "test"], 11, "check"), (["sh", "-c", "exit 2"], 2, "check"), (["sh"], 1, "check"),
             (["xdev/cargo.sh"], 11, "check"), ([], 11, "check"), ([], 1, "check"),
         ]
+        for argv, rc, expected in cases:
+            with self.subTest(argv=argv, rc=rc):
+                self.assertEqual(check.step_failure_class(argv, rc), expected)
+        # Scripts named by their folder: the exporter's shape proofs and Conn Server's check.
+        shape, server = ["gateway-openapi/check-shape.sh"], ["tools/check.sh", "--group", "rust"]
+        for argv, rc, cwd, expected in [
+            (shape, 11, "contracts", "setup"), (shape, 2, "contracts", "setup"), (shape, 1, "contracts", "check"),
+            (["contracts/gateway-openapi/check-shape.sh"], 11, ".", "setup"), (shape, 11, ".", "check"),
+            (server, 2, "conn/apps/server", "setup"), (server, 1, "conn/apps/server", "check"),
+            (server, 11, "conn/apps/server", "check"), (server, 2, ".", "check"), (server, 2, "conn", "check"),
+            (["../../../dev/cargo.sh", "test"], 11, "conn/apps/server", "setup"),
+        ]:
+            with self.subTest(argv=argv, rc=rc, cwd=cwd):
+                self.assertEqual(check.step_failure_class(argv, rc, cwd), expected)
+        cases = []
         for rc in (-1, -2, -9, -15, 129, 130, 137, 143, 124, 126, 127):
             cases += [(["sh"], rc, "setup"), (cargo, rc, "setup")]
         for rc in (-6, -11, -7, -4, -8, 134, 139, 135, 132, 136, 125, 128, 131, 255):
@@ -187,6 +202,17 @@ class StrictRun(unittest.TestCase):
                 self.assertEqual(self.classes(document), [("s0", "failed", "check")])
                 self.assertIn("FAIL  [t] s0 in", out)
                 self.assertNotIn("FAIL (setup)", out)
+
+    def test_the_planned_shape_proof_and_server_check_keep_setup_exits(self):
+        steps = [check.Step("contracts", "shape", "contracts", ["gateway-openapi/check-shape.sh"]),
+                 check.Step("conn-server", "rust", "conn/apps/server", ["tools/check.sh", "--group", "rust"])]
+        for rcs, code, failures in [((11, 2), 2, {"check": 0, "setup": 2}), ((2, 1), 1, {"check": 1, "setup": 1}),
+                                    ((1, 0), 1, {"check": 1, "setup": 0})]:
+            with self.subTest(rcs=rcs):
+                codes = iter((rc, []) for rc in rcs)
+                with patch.object(check, "run_program", side_effect=lambda *_: next(codes)):
+                    code_, out, document = self.run_with_report(steps)
+                self.assertEqual((code_, document["exit_code"], document["failures"]), (code, code, failures), out)
 
     def test_a_check_failure_wins_over_a_refused_cargo_build(self):
         refused, failed = (("dev/cargo.sh", "clippy"), 11), (("dev/cargo.sh", "test"), 1)
@@ -620,11 +646,12 @@ class ApiDrift(unittest.TestCase):
         self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
         self.assertIn("listed: 46", out.getvalue())
         # Defined in contracts/gateway-operations; instance-resolve is called by Conn's web toolbar
-        # directly, not through conn-gateway-api, and project-destination-resolve has no Conn caller
-        # yet (3H-2), so operations.txt lists neither.
+        # directly, not through conn-gateway-api, project-destination-resolve has no Conn caller
+        # yet (3H-2), and remote-control-token (PR #824) serves the Hub and guest's Remote Control
+        # verification, not Conn, so operations.txt lists none of them.
         self.assertEqual(check.shared_operation_ids(),
                          {"conn-environment-session", "operation-show", "instance-wake", "conn-me",
-                          "instance-resolve", "project-destination-resolve"})
+                          "instance-resolve", "project-destination-resolve", "remote-control-token"})
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
