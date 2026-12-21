@@ -9,7 +9,7 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   %% lane R icon=server pill=router tone=green
   %% lane V icon=server pill=dns tone=purple
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; Swamp lane dropped because apps folder, reboot_hold, primary_agent, nested_fleet, instance_host, and ci were dropped with their features. The Target Node lane is used only by a dns_server_override change, which re-converges that one node's WireGuard peer. The Cluster Router and VPN hub lanes are used only by a member's lan_ip or wireguard_ip change in an active Router Cluster
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; Swamp lane dropped because apps folder, reboot_hold, primary_agent, nested_fleet, instance_host, and ci were dropped with their features. The Target Node lane is used only by a dns_server_override change, which re-converges that one node's WireGuard peer. The Cluster Router and VPN hub lanes are used only by a member's lan_ip or wireguard_ip change, or the active Router's own lan_ip change, in an active Router Cluster
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
@@ -39,8 +39,10 @@ sequenceDiagram
   %%> - the `dns` node keeps its `lan_ip` while a node resolves there (`409 node.dns_server_override_in_use`)
   %%> - a `wireguard_ip` change needs Gateway authority (`403`); only an agentless node or a non-Linux agent takes one (`409 node.wireguard_ip_managed`), never the serving host (`409 node.serving_host`), and never an address another node holds
   %%> - two members of a Cluster never share a `lan_ip` (`409 cluster.lan_ip_conflict`)
-  %%> - in a Cluster, `409 cluster.router_change_required` refuses: any address or Caddy port change while a Router change is unfinished; any address or Caddy port change in an active direct-mode Cluster; a Caddy port change in an active Cluster with a Router, also beside an address change; and a `lan_ip` or `wireguard_ip` change of the active Router itself, which needs a Router change
+  %%> - in a Cluster, `409 cluster.router_change_required` refuses: any address or Caddy port change while a Router change is unfinished; any address or Caddy port change in an active direct-mode Cluster; a Caddy port change in an active Cluster with a Router, also beside an address change; and a `wireguard_ip` change of the active Router itself, also beside a `lan_ip`, which needs a Router change
   %%> - a member of an active Router Cluster that serves private Routes and would have no WireGuard address after the request keeps its `lan_ip` (`409 cluster.lan_ip_required`); a `wireguard_ip` in the same request counts
+  %%> - the active Router keeps its `lan_ip` while a member that serves private Routes has no WireGuard address: a Router without a LAN address reaches members only there (`409 cluster.lan_ip_required`)
+  %%> - the active Router's own `lan_ip` change holds the Cluster the same way and runs the same checks under the lock and inside the transaction; it is not probed before saving, because the host has often left the old network already
   %%> - a `lan_ip` or `wireguard_ip` change of another member of an active Router Cluster holds the Cluster as Route publication and Router changes do; under that lock the same checks run again, and a running Router, mode or membership Operation refuses it (`409 cluster.router_busy`); before saving a `lan_ip` change (unless clearing `lan_ip` alongside a new `wireguard_ip`), the active Router probes the member's private Routes against the candidate address (`cluster.router_probe`) and refuses with `502 route.probe_failed` without changing the stored `lan_ip` when unreachable; the checks run a third time inside the transaction
   %%> - a new name, WireGuard key or `wireguard_ip` revokes the node's identity before the transaction; a failed revocation saves nothing and records no Cluster refresh (`502 node_access.revoke_failed`)
   %%> - a node whose agent has connected keeps its name (`409 node.rename_managed`)
@@ -58,6 +60,7 @@ sequenceDiagram
     %%> - saves the changes in one transaction
     %%> - a rename moves the node's records. Run `node:converge` to apply changed settings, except `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in Gateway at once without `node:converge`; lowering `task_slots` or setting `task_instances` to `false` only governs future admissions and never stops existing running Instances
     %%> - a `lan_ip` change of a member of an active Router Cluster also records the member's unfinished Cluster refresh with its earlier LAN addresses
+    %%> - a `lan_ip` change of the active Router records the Cluster's unfinished Router LAN change with the Router's earlier LAN addresses and the LAN address of the last acknowledged DNS answer, beside the address; the Router stays selected and active, so it is neither a Router change nor a `staging` or `activating` status
     %%> - so does a `wireguard_ip` change that moves the Router's upstream (a Route owner without a `lan_ip`), with no obsolete addresses: the Router admits the whole WireGuard network, and an unfinished refresh keeps its earlier LAN addresses and pending DNS
     %%> - a `wireguard_ip` change queues the VPN peer, private DNS and firewall refreshes; private DNS identifies the member by its new address, so its LAN overrides follow it. Orbit does not configure the tunnel on such a node: the operator sets the address there
     %%> Skipped:
@@ -96,6 +99,40 @@ sequenceDiagram
         %%> Result:
         %%> - `meta.dns_server_converge` holds the node's reply, `skipped`, or `error`
         %%> - a WireGuard-address resolver or `null` stays saved when the node missed it, and the node gets it at its next `node:converge`
+      end
+    end
+    opt lan_ip of the active Router, or its unfinished Router LAN change
+      %% path: router-lan
+      %%> What it does:
+      %%> - runs after the transaction commits, still holding the Cluster; the same node stays the Router, is never retired, withdrawn or given a member configuration, and its own Routes keep working
+      %%> Skipped:
+      %%> - when the hub already acknowledged the new answer, a retry goes straight to the grace period and the cleanup
+      GW->>B: Members admit the old and new Router addresses<br/>cluster.caddy_configure · member_sources
+      %%> What it does:
+      %%> - every member that serves private Routes admits exactly the Router's WireGuard address, its new LAN address and its earlier LAN addresses
+      GW->>R: Configure the same Router for its new address<br/>cluster.caddy_configure · router_sources
+      %%> What it does:
+      %%> - a Router without a LAN address proxies every member at its WireGuard address and HTTPS port; with one, at the member's LAN address
+      GW->>R: cluster.router_probe<br/>WireGuard and new LAN address on 443 · member upstreams
+      %%> What it does:
+      %%> - never probes the old address; member upstream probes accept only the Router's current sources
+      GW->>V: Store and publish the Cluster's private DNS answer<br/>new router_lan · LAN members
+      alt a step fails
+        R--xGW: caddy.apply_failed · route.probe_failed · vpn.apply_failed
+        GW--xC: 502 cluster.member_refresh_failed
+        %%> Failure:
+        %%> - before the hub acknowledged the new answer: Orbit stores and republishes the previous answer and reports a failed restoration; members keep admitting both addresses and are never opened
+        %%> - after acknowledgement: the new answer stays and only the cleanup is left
+        %%> - the address and the unfinished change stay saved
+        %%> Retry:
+        %%> - send the same request again; a Gateway restart resumes the change holding the Cluster
+        %%> - activating the Cluster, changing its Router or routing mode, or deactivating it ends the change, and no member keeps the old address
+      else published
+        Note over GW: Wait for cached answers to expire<br/>DNS TTL + 1 s
+        %%> What it does:
+        %%> - LAN clients that resolve the old address lose access until the new answer is published and their cache expires
+        GW->>B: Members admit only the Router's current addresses<br/>cluster.caddy_configure · member_sources
+        Note over GW: End the Router LAN change<br/>meta.cluster_refresh
       end
     end
     opt lan_ip of a member of an active Router Cluster, a wireguard_ip that moves its upstream, or an unfinished refresh

@@ -100,6 +100,12 @@ struct Plan {
     /// change of an active Router ([`Plan::load_live`]) keeps admitting them until that member's refresh succeeds; a
     /// full Router apply converges every member and leaves them out.
     obsolete: BTreeMap<String, Vec<String>>,
+    /// The Router's earlier LAN addresses while its own LAN change is unfinished ([`Plan::load_live`]): Route owners
+    /// keep admitting them as `member_sources` until the cutover ends.
+    router_obsolete: Vec<String>,
+    /// The Router LAN address the hub's acknowledged DNS answer names, while the Router's LAN change has not
+    /// published its own answer yet. Other live changes keep publishing it.
+    router_dns_lan: Option<Option<Ipv4Addr>>,
 }
 
 impl Plan {
@@ -125,6 +131,8 @@ impl Plan {
             nodes,
             routes,
             obsolete: BTreeMap::new(),
+            router_obsolete: Vec::new(),
+            router_dns_lan: None,
         })
     }
 
@@ -137,7 +145,30 @@ impl Plan {
             .map_err(db_error)?
             .into_iter()
             .collect();
+        if let Some(change) = clusters::router_lan_change(id).await.map_err(db_error)?
+            && plan.cluster.router.as_deref() == Some(change.node.as_str())
+        {
+            plan.router_obsolete = change.obsolete;
+            if !change.dns_published {
+                plan.router_dns_lan = Some(
+                    change
+                        .published_lan
+                        .as_deref()
+                        .and_then(|ip| ip.parse().ok()),
+                );
+            }
+        }
         Ok(plan)
+    }
+
+    /// The sources Route owners admit from `router`: its current addresses, and its earlier LAN addresses while its
+    /// LAN change is unfinished.
+    fn member_sources(&self, router: &Node) -> Vec<String> {
+        let mut addresses = sources([router]);
+        addresses.extend(self.router_obsolete.iter().cloned());
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
     }
 
     fn node(&self, name: &str) -> Result<&Node, JobError> {
@@ -157,7 +188,20 @@ impl Plan {
         self.cluster.tld.is_some() || !self.routes.is_empty()
     }
 
+    /// The Cluster's DNS answer for `router`, naming the Router LAN address the hub last acknowledged while the
+    /// Router's own LAN change is unpublished.
     fn dns(&self, router: &Node) -> Result<ClusterAnswer, JobError> {
+        let lan = self.router_dns_lan.unwrap_or_else(|| lan_of(router));
+        self.dns_at(router, lan)
+    }
+
+    /// The Cluster's DNS answer for `router` at the Router LAN address `router_lan`. The Router is one of the LAN
+    /// members exactly when the answer names a Router LAN address.
+    fn dns_at(
+        &self,
+        router: &Node,
+        router_lan: Option<Ipv4Addr>,
+    ) -> Result<ClusterAnswer, JobError> {
         let router_address = router
             .wireguard_ip
             .as_deref()
@@ -168,10 +212,6 @@ impl Plan {
                     "The Router needs a WireGuard IPv4 address.",
                 )
             })?;
-        let router_lan = router
-            .lan_ip
-            .as_deref()
-            .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
         let names = self
             .routes
             .iter()
@@ -186,7 +226,13 @@ impl Plan {
             lan_members: self
                 .nodes
                 .values()
-                .filter(|n| n.lan_ip.is_some())
+                .filter(|n| {
+                    if n.name == router.name {
+                        router_lan.is_some()
+                    } else {
+                        n.lan_ip.is_some()
+                    }
+                })
                 .map(|n| n.name.clone())
                 .collect(),
         })
@@ -216,19 +262,24 @@ impl Plan {
         sources
     }
 
-    /// The Router's upstream for a member's sites: its LAN address, else its WireGuard address, on its own HTTPS port.
-    fn upstream(&self, owner: &str) -> Result<String, JobError> {
+    /// The Router's upstream for a member's sites, on the member's own HTTPS port: its LAN address, else its
+    /// WireGuard address. A Router without a LAN address reaches every member at its WireGuard address.
+    fn upstream(&self, router: &Node, owner: &str) -> Result<String, JobError> {
         let member = self.node(owner)?;
-        let host = member
-            .lan_ip
-            .as_deref()
-            .or(member.wireguard_ip.as_deref())
-            .ok_or_else(|| {
-                JobError::coded(
-                    "route.target_invalid",
-                    format_args!("Node {owner} needs a LAN or WireGuard address."),
-                )
-            })?;
+        let lan = member.lan_ip.as_deref().filter(|_| router.lan_ip.is_some());
+        let host = lan.or(member.wireguard_ip.as_deref()).ok_or_else(|| {
+            JobError::coded(
+                "route.target_invalid",
+                if router.lan_ip.is_some() {
+                    format!("Node {owner} needs a LAN or WireGuard address.")
+                } else {
+                    format!(
+                        "Node {owner} needs a WireGuard address: the Router {} has no LAN address.",
+                        router.name
+                    )
+                },
+            )
+        })?;
         // A member keeps its own HTTPS port, including a `caddy_https_port` override.
         Ok(format!("{host}:{}", port(member)))
     }
@@ -238,7 +289,7 @@ impl Plan {
         if owner == router.name || !self.routes_on(owner) {
             return Ok(Vec::new());
         }
-        let upstream = self.upstream(owner)?;
+        let upstream = self.upstream(router, owner)?;
         let allowed_sources = sources([router])
             .into_iter()
             .filter_map(|ip| ip.parse().ok())
@@ -262,7 +313,7 @@ impl Plan {
             .collect::<Vec<_>>();
         for (domain, owner) in &self.routes {
             if owner != &router.name {
-                let upstream = self.upstream(owner)?;
+                let upstream = self.upstream(router, owner)?;
                 proxies.push(Proxy {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
@@ -371,6 +422,10 @@ impl Plan {
     }
 }
 
+fn lan_of(node: &Node) -> Option<Ipv4Addr> {
+    node.lan_ip.as_deref().and_then(|ip| ip.parse().ok())
+}
+
 /// The client-facing HTTPS port of a Cluster Router.
 const CLIENT_HTTPS_PORT: u16 = 443;
 
@@ -468,7 +523,7 @@ pub async fn refresh_routes(
             let (config, _) = plan.router_config(router)?;
             for &member in members.iter().filter(|&&node| node != name) {
                 let filter = plan.routes_on(member).then(|| Config {
-                    member_sources: sources([router]),
+                    member_sources: plan.member_sources(router),
                     ..Config::default()
                 });
                 configure(state, id, member, filter).await?;
@@ -558,7 +613,8 @@ pub async fn refresh_member(
             ));
         }
         let router = plan.node(&router_name)?.clone();
-        let hub = if plan.routes_on(member) && plan.node(member)?.lan_ip.is_none() {
+        let reaches_wireguard = plan.node(member)?.lan_ip.is_none() || router.lan_ip.is_none();
+        let hub = if plan.routes_on(member) && reaches_wireguard {
             vpn::accept_peers(state).await?
         } else {
             Value::Null
@@ -604,6 +660,155 @@ pub async fn refresh_member(
         }))
     })
     .await
+}
+
+/// Converges an active Router Cluster on its Router's committed LAN address (set, replaced or cleared) while the
+/// Cluster stays active and the same Router stays selected: the Router is never retired, withdrawn or replaced by a
+/// member configuration, and its own Routes keep working throughout. The caller holds the Cluster through
+/// [`RouteChanges`], and the Cluster lists the change ([`clusters::record_router_lan_change`]).
+///
+/// 1. Every remote Route owner admits exactly the staged Router sources: the Router's current addresses and its
+///    earlier LAN addresses.
+/// 2. The Router takes its configuration for its current addresses (a Router without a LAN address reaches the
+///    owners at their WireGuard addresses) and passes TLS probes of the owners' upstreams, which accept only its
+///    current sources, and of every private name on its WireGuard and current LAN address at port 443. The old
+///    address is never probed: the host has often left that network already.
+/// 3. The Cluster's private DNS answer with the new `router_lan` and LAN members is stored and published. When the
+///    hub refuses it, the previous stored answer is restored and republished, and the change stays listed.
+/// 4. After the acknowledged answer had [`grace`] to expire from caches, every Route owner admits only the Router's
+///    current addresses, and the change ends.
+///
+/// A failure before step 3 acknowledged leaves the owners admitting the staged sources, the previous DNS answer
+/// served and the change listed: the same `node:update`, a Gateway restart ([`resume_router_lan_changes`]) or a full
+/// Router apply retries or ends it. Once acknowledged, a retry keeps the new answer and repeats only step 4.
+pub async fn refresh_router_lan(state: &AppState, id: i64, router_name: &str) -> JobResult {
+    cancel::settling(async {
+        let Some(pending) = clusters::router_lan_change(id)
+            .await
+            .map_err(db_error)?
+            .filter(|change| change.node == router_name)
+        else {
+            return Ok(Value::Null);
+        };
+        let plan = Plan::load_live(id).await?;
+        if plan.cluster.active_router() != Some(router_name) {
+            return Err(JobError::coded(
+                "cluster.router_change_required",
+                "The Node is no longer the Cluster's active Router.",
+            ));
+        }
+        let router = plan.node(router_name)?.clone();
+        let current = sources([&router]);
+        let mut probed = 0;
+        let mut dns = Value::Null;
+        if !pending.dns_published {
+            if plan.uses_dns() {
+                vpn::cluster_dns_ready().await?;
+            }
+            filters(state, &plan, &[router_name], &plan.member_sources(&router)).await?;
+            let (config, probes) = plan.router_config(&router)?;
+            configure(state, id, router_name, Some(config)).await?;
+            probe_router(state, router_name, &probes).await?;
+            probed = probes.len();
+            if plan.uses_dns() {
+                let previous = restorable(vpn::cluster_dns_stored(id).await?, &pending);
+                let answer = plan.dns_at(&router, lan_of(&router))?;
+                dns = match vpn::cluster_dns_switch(state, &answer).await {
+                    Ok(dns) => dns,
+                    Err(error) => {
+                        let restored = vpn::cluster_dns_restore(state, id, &previous)
+                            .await
+                            .map(|_| ());
+                        return Err(match restored {
+                            Ok(()) => error,
+                            Err(restore) => error.map_message(|message| {
+                                format!(
+                                    "{message}; restoring the previous Cluster DNS answer failed: {restore}"
+                                )
+                            }),
+                        });
+                    }
+                };
+            }
+            clusters::router_lan_published(id, router.lan_ip.as_deref())
+                .await
+                .map_err(db_error)?;
+        }
+        if plan.uses_dns() {
+            grace().await;
+        }
+        // Only the Router's current addresses stay trusted.
+        filters(state, &plan, &[router_name], &current).await?;
+        clusters::finish_router_lan_change(id)
+            .await
+            .map_err(db_error)?;
+        Ok(json!({
+            "cluster_id": id,
+            "router": router_name,
+            "probed": probed,
+            "dns": dns,
+            "removed_sources": pending.obsolete,
+        }))
+    })
+    .await
+}
+
+/// The Cluster's stored answers as the hub last acknowledged them: the Router answer names the Router LAN address
+/// of its last acknowledged publication, even when an interrupted attempt already stored the new one.
+fn restorable(
+    (router, direct): vpn::StoredAnswers,
+    pending: &clusters::RouterLanChange,
+) -> vpn::StoredAnswers {
+    let router = router.map(|mut answer| {
+        answer.router_lan = pending
+            .published_lan
+            .as_deref()
+            .and_then(|ip| ip.parse().ok());
+        answer.lan_members.retain(|member| *member != pending.node);
+        if answer.router_lan.is_some() {
+            answer.lan_members.push(pending.node.clone());
+            answer.lan_members.sort_unstable();
+        }
+        answer
+    });
+    (router, direct)
+}
+
+/// Finishes every Router LAN change a Gateway restart interrupted, holding each Cluster as the `node:update` did. A
+/// change whose Cluster no longer has that active Router ends: a full Router apply, a deactivation or a mode change
+/// already set the owners' sources. A failure stays listed for the same `node:update` to retry.
+pub async fn resume_router_lan_changes(state: AppState) {
+    let pending = match clusters::router_lan_changes().await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::error!(%error, "could not read unfinished Cluster Router LAN changes");
+            return;
+        }
+    };
+    for change in pending {
+        let id = change.cluster_id;
+        let result = async {
+            let _lock = RouteChanges::lock(&state, [change.node.as_str()]).await?;
+            let cluster = clusters::get(id).await.map_err(db_error)?;
+            let live = cluster.as_ref().is_some_and(|cluster| {
+                cluster.mode == Mode::Router
+                    && cluster.retiring_router.is_none()
+                    && cluster.active_router() == Some(change.node.as_str())
+            });
+            if !live {
+                end_router_lan_change(id).await?;
+                return Ok(Value::Null);
+            }
+            let refreshed = refresh_router_lan(&state, id, &change.node).await?;
+            vpn::refresh_peers(&state).await;
+            Ok::<_, JobError>(refreshed)
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(cluster = id, node = %change.node, %error,
+                "the Cluster Router's LAN change stays unfinished; repeat its node:update to retry");
+        }
+    }
 }
 
 async fn apply_pki(state: &AppState, node: &str, action: &str) -> JobResult {
@@ -873,6 +1078,15 @@ async fn finish_cutover(
 async fn end_lan_refreshes(id: i64) -> Result<(), JobError> {
     clusters::finish_cluster_lan_refreshes(id)
         .await
+        .map_err(db_error)?;
+    end_router_lan_change(id).await
+}
+
+/// Ends the Router's unfinished LAN change once a full Router apply, a deactivation or a mode change set every Route
+/// owner's sources from the Router's current addresses, or opened them.
+async fn end_router_lan_change(id: i64) -> Result<(), JobError> {
+    clusters::finish_router_lan_change(id)
+        .await
         .map_err(db_error)
 }
 
@@ -915,6 +1129,7 @@ async fn recover(state: &AppState, plan: &Plan, router: &Node) -> JobResult {
     })
     .await?;
     record(c, None, None, None, State::Inactive).await?;
+    end_router_lan_change(c.id).await?;
     Ok(json!({"router": null, "withdrawn": withdrawn}))
 }
 
@@ -972,6 +1187,7 @@ async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) 
         c.state
     };
     record(c, remains, remains.map(|_| "active"), None, state_after).await?;
+    end_router_lan_change(c.id).await?;
     vpn::sync_cluster_peers_now(state).await;
     Ok(json!({"router": remains, "withdrawn": withdrawn}))
 }
@@ -1106,7 +1322,7 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
                 id,
                 &member,
                 Some(Config {
-                    member_sources: sources([router_node]),
+                    member_sources: candidate.member_sources(router_node),
                     ..Config::default()
                 }),
             )
@@ -1164,7 +1380,7 @@ pub async fn node_remove_job(
                         id,
                         &member,
                         Some(Config {
-                            member_sources: sources([router_node]),
+                            member_sources: after.member_sources(router_node),
                             ..Config::default()
                         }),
                     )
@@ -1557,6 +1773,7 @@ async fn finish_direct(
         None => Value::Null,
     };
     record_routing(c, Mode::Direct, None, None, None).await?;
+    end_router_lan_change(c.id).await?;
     Ok(json!({"mode": "direct", "dns": dns, "withdrawn": withdrawn}))
 }
 
@@ -1714,6 +1931,8 @@ mod tests {
                 .map(|(domain, owner)| ((*domain).into(), (*owner).into()))
                 .collect(),
             obsolete: BTreeMap::new(),
+            router_obsolete: Vec::new(),
+            router_dns_lan: None,
         }
     }
 
@@ -1843,6 +2062,107 @@ mod tests {
         p.nodes.get_mut("studio").unwrap().lan_ip = None;
         let probes = p.upstream_probes(&router, "studio").unwrap();
         assert_eq!(addresses(&probes, "studio.test"), ["10.44.0.11:443"]);
+    }
+
+    #[test]
+    fn a_router_lan_change_stages_old_and_new_sources_and_publishes_its_new_address() {
+        let router = node("router", Some("10.44.0.10"), Some("192.168.7.10"), None);
+        let mut p = plan(
+            vec![
+                router.clone(),
+                node("a", Some("10.44.0.11"), Some("192.168.6.11"), None),
+                node("b", Some("10.44.0.12"), Some("192.168.6.12"), None),
+            ],
+            &[("a.prod", "a"), ("b.prod", "b"), ("local.prod", "router")],
+        );
+        p.router_obsolete = vec!["192.168.6.10".into()];
+        assert_eq!(
+            p.member_sources(&router),
+            ["10.44.0.10", "192.168.6.10", "192.168.7.10"]
+        );
+        // The listeners are the current addresses only; upstream probes accept only current sources.
+        let (_, probes) = p.router_sites(&router).unwrap();
+        assert!(
+            probes
+                .iter()
+                .all(|probe| !probe.address.starts_with("192.168.6.10"))
+        );
+        assert_eq!(
+            addresses(&probes, "local.prod"),
+            ["10.44.0.10:443", "192.168.7.10:443"]
+        );
+        let upstream = probes
+            .iter()
+            .find(|probe| probe.address == "192.168.6.11:443")
+            .unwrap();
+        assert_eq!(
+            upstream.allowed_sources,
+            [
+                "10.44.0.10".parse::<std::net::IpAddr>().unwrap(),
+                "192.168.7.10".parse().unwrap()
+            ]
+        );
+        // Until the new answer is acknowledged, other live changes keep publishing the old Router LAN address.
+        p.router_dns_lan = Some(Some("192.168.6.10".parse().unwrap()));
+        assert_eq!(
+            p.dns(&router).unwrap().router_lan,
+            Some("192.168.6.10".parse().unwrap())
+        );
+        let new = p.dns_at(&router, lan_of(&router)).unwrap();
+        assert_eq!(new.router_lan, Some("192.168.7.10".parse().unwrap()));
+        assert_eq!(new.lan_members, ["a", "b", "router"]);
+        // A cleared Router LAN address leaves the Router out of the LAN members.
+        p.router_dns_lan = Some(None);
+        let old = p.dns(&router).unwrap();
+        assert_eq!(old.router_lan, None);
+        assert_eq!(old.lan_members, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_router_without_lan_reaches_every_owner_at_its_wireguard_address() {
+        let mut router = node("router", Some("10.44.0.10"), None, None);
+        let p = plan(
+            vec![
+                router.clone(),
+                node("a", Some("10.44.0.11"), Some("192.168.6.11"), Some(8443)),
+                node("b", None, Some("192.168.6.12"), None),
+            ],
+            &[("a.prod", "a")],
+        );
+        assert_eq!(p.upstream(&router, "a").unwrap(), "10.44.0.11:8443");
+        assert_eq!(
+            p.upstream(&router, "b").unwrap_err().code(),
+            "route.target_invalid"
+        );
+        router.lan_ip = Some("192.168.6.10".into());
+        assert_eq!(p.upstream(&router, "a").unwrap(), "192.168.6.11:8443");
+        assert_eq!(p.upstream(&router, "b").unwrap(), "192.168.6.12:443");
+    }
+
+    #[test]
+    fn a_failed_router_lan_publication_restores_the_last_acknowledged_answer() {
+        let stored = ClusterAnswer {
+            cluster_id: 1,
+            tld: Some("prod".into()),
+            names: vec!["a.prod".into()],
+            router_address: "10.44.0.10".parse().unwrap(),
+            // An interrupted attempt already stored the new answer.
+            router_lan: None,
+            lan_members: vec!["a".into()],
+        };
+        let pending = clusters::RouterLanChange {
+            cluster_id: 1,
+            node: "router".into(),
+            obsolete: vec!["192.168.6.10".into()],
+            published_lan: Some("192.168.6.10".into()),
+            dns_published: false,
+        };
+        let (router, direct) = restorable((Some(stored.clone()), None), &pending);
+        let router = router.unwrap();
+        assert_eq!(router.router_lan, Some("192.168.6.10".parse().unwrap()));
+        assert_eq!(router.lan_members, ["a", "router"]);
+        assert_eq!(router.names, stored.names);
+        assert!(direct.is_none());
     }
 
     #[test]
