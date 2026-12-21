@@ -310,20 +310,66 @@ impl SpawnedChild {
     ///
     /// # Errors
     ///
-    /// The error from starting the thread; the child is then left unreaped.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the host launcher hands over replaced hosts with it in the next step (3b-ii)"
-        )
-    )]
+    /// When the thread cannot start, the error and the child itself, still unreaped and owned
+    /// by the caller (see [`SpawnedChild::reap_eventually`]).
     pub(crate) fn reap_in_background(
-        mut self,
-    ) -> io::Result<std::thread::JoinHandle<io::Result<ExitStatus>>> {
-        std::thread::Builder::new()
-            .name(format!("conn-web-reap-{}", self.pid))
-            .spawn(move || self.wait())
+        self,
+    ) -> Result<std::thread::JoinHandle<io::Result<ExitStatus>>, (io::Error, Self)> {
+        Self::reap_in_background_with(self, |name, child| {
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+            let theirs = std::sync::Arc::clone(&slot);
+            match std::thread::Builder::new().name(name).spawn(move || {
+                let child = theirs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                child.map_or_else(
+                    || Err(io::Error::other("the child was taken back")),
+                    |mut child| child.wait(),
+                )
+            }) {
+                Ok(handle) => Ok(handle),
+                // The closure never ran: the child is still in the slot.
+                Err(err) => {
+                    let child = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    match child {
+                        Some(child) => Err((err, child)),
+                        None => Err((err, Self::reaped_placeholder())),
+                    }
+                }
+            }
+        })
+    }
+
+    /// [`SpawnedChild::reap_in_background`] with the thread start injected (tests make it fail).
+    fn reap_in_background_with(
+        self,
+        start: impl FnOnce(
+            String,
+            Self,
+        )
+            -> Result<std::thread::JoinHandle<io::Result<ExitStatus>>, (io::Error, Self)>,
+    ) -> Result<std::thread::JoinHandle<io::Result<ExitStatus>>, (io::Error, Self)> {
+        let name = format!("conn-web-reap-{}", self.pid);
+        start(name, self)
+    }
+
+    /// A child that is already reaped, standing in where none is left to hand back.
+    fn reaped_placeholder() -> Self {
+        Self {
+            pid: 0,
+            status: Some(ExitStatus::from_raw(0)),
+        }
+    }
+
+    /// Reaps the child in the background, or, when no thread can start, keeps it in a
+    /// process-wide list that every later call reaps with `WNOHANG` first, so the child is never
+    /// lost unreaped nor waited for here.
+    pub(crate) fn reap_eventually(self) {
+        reap_eventually_with(self, Self::reap_in_background);
     }
 
     /// Sends `SIGKILL`, unless the child is already reaped (its pid may be reused).
@@ -337,6 +383,42 @@ impl SpawnedChild {
         }
         Ok(())
     }
+}
+
+/// Children whose reaper thread could not start, reaped with `WNOHANG` at every later
+/// [`SpawnedChild::reap_eventually`].
+static UNREAPED: std::sync::Mutex<Vec<SpawnedChild>> = std::sync::Mutex::new(Vec::new());
+
+fn reap_eventually_with(
+    child: SpawnedChild,
+    start: impl FnOnce(
+        SpawnedChild,
+    ) -> Result<
+        std::thread::JoinHandle<io::Result<ExitStatus>>,
+        (io::Error, SpawnedChild),
+    >,
+) {
+    let mut unreaped = UNREAPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    unreaped.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+    if child.status.is_some() {
+        return;
+    }
+    if let Err((_, child)) = start(child)
+        && child.status.is_none()
+    {
+        unreaped.push(child);
+    }
+}
+
+/// How many children still wait in the fallback list, for tests.
+#[cfg(test)]
+pub(crate) fn unreaped_count() -> usize {
+    UNREAPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
 }
 
 /// The session id of process `pid`, if it exists.
@@ -408,6 +490,7 @@ mod tests {
         let pid = quick.id();
         let status = quick
             .reap_in_background()
+            .map_err(|(err, _)| err)
             .expect("reaper")
             .join()
             .expect("reaper thread")
@@ -418,9 +501,38 @@ mod tests {
         // One that outlives its handle: nobody joins the reaper, which still reaps it.
         let slow = sh("sleep 0.2");
         let pid = slow.id();
-        drop(slow.reap_in_background().expect("reaper"));
+        drop(
+            slow.reap_in_background()
+                .map_err(|(err, _)| err)
+                .expect("reaper"),
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while exists(pid) {
+            assert!(Instant::now() < deadline, "{pid} was never reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_reaper_that_cannot_start_keeps_the_child_and_a_later_call_reaps_it() {
+        let child = sh("exit 4");
+        let pid = child.id();
+        let failed =
+            child.reap_in_background_with(|_, child| Err((io::Error::other("no threads"), child)));
+        let (_, child) = failed.expect_err("the thread start failed");
+        assert_eq!(child.id(), pid, "the same child comes back, still owned");
+        // The fallback keeps it rather than dropping it unreaped.
+        reap_eventually_with(child, |child| Err((io::Error::other("no threads"), child)));
+        assert!(unreaped_count() >= 1, "kept for later");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // Any later call reaps what has exited.
+            reap_eventually_with(SpawnedChild::reaped_placeholder(), |child| {
+                Err((io::Error::other("unused"), child))
+            });
+            if !exists(pid) {
+                break;
+            }
             assert!(Instant::now() < deadline, "{pid} was never reaped");
             std::thread::sleep(Duration::from_millis(20));
         }

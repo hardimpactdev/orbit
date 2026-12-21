@@ -2,8 +2,18 @@
 //! itself as a scripted `conn-cef-host` (`--fake-host <mode>`), which prints what the mode says
 //! on stdout and, once ready, serves the real host socket and handshake.
 //!
+//! The persistent modes (`persist`) behave like the real host where `connect_or_start` looks:
+//! they take `host.lock` first (exiting `EXIT_ALREADY_RUNNING` when another holds it), hold the
+//! profile's `conn-app.lock` with their pid in it, serve any number of clients that come and go,
+//! answer a first-frame `Replaced` with `host_exiting` and exit, and leave after a short grace
+//! with no client. Flags tune them: `--fake-archive-other` (another build's `HELLO`),
+//! `--fake-no-profile`, `--fake-lock-delay-ms`, `--fake-linger-ms` (stay alive after letting go
+//! of everything on `Replaced`), `--fake-marker-dir` (one file per spawn) and
+//! `--fake-grace-ms`.
+//!
 //! The tests run one at a time (`harness = false`), like `ipc_shm`, so no child inherits another
-//! test's socket.
+//! test's socket. Every host a test starts is shut down or exits on its own grace before the next
+//! test, so none outlives the suite.
 
 #![expect(
     clippy::expect_used,
@@ -12,13 +22,17 @@
 )]
 
 use conn_web::host_client::{HostCommand, HostOptions, HostSession, LaunchError};
+use conn_web::host_process::EXIT_ALREADY_RUNNING;
 use conn_web::host_runtime::HostRuntime;
-use conn_web::ipc::{IpcServer, PeerRequirement};
+use conn_web::ipc::{FirstFrame, HostLock, IpcError, IpcServer, PeerRequirement};
 use conn_web::proxy::ProxyError;
+use conn_web::spawn::process_path;
 use conn_web::{AppChannel, PINNED_CEF_ARCHIVE_SHA256, WebError, WebRuntimeState};
+use conn_web_proto::ShutdownReason;
 use conn_web_proto::{ClientToHost, Hello, PageId};
 use std::ffi::OsString;
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -92,6 +106,50 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_runtime_restarts_cleanly_after_its_host_dies",
         a_runtime_restarts_cleanly_after_its_host_dies,
+    ),
+    (
+        "an_exit_already_running_is_reported_not_masked",
+        an_exit_already_running_is_reported_not_masked,
+    ),
+    (
+        "connect_or_start_launches_then_attaches_and_drop_only_detaches",
+        connect_or_start_launches_then_attaches_and_drop_only_detaches,
+    ),
+    (
+        "racing_commanders_share_one_host",
+        racing_commanders_share_one_host,
+    ),
+    (
+        "a_lock_held_with_no_winner_is_waited_out_then_launched_again",
+        a_lock_held_with_no_winner_is_waited_out_then_launched_again,
+    ),
+    (
+        "a_staged_copy_in_use_is_waited_out",
+        a_staged_copy_in_use_is_waited_out,
+    ),
+    (
+        "a_hello_mismatch_is_replaced_by_a_new_host",
+        a_hello_mismatch_is_replaced_by_a_new_host,
+    ),
+    (
+        "a_stale_staged_bundle_is_replaced_and_restaged",
+        a_stale_staged_bundle_is_replaced_and_restaged,
+    ),
+    (
+        "a_cdhash_mismatch_is_replaced_and_restaged",
+        a_cdhash_mismatch_is_replaced_and_restaged,
+    ),
+    (
+        "imposters_are_refused_and_never_replaced",
+        imposters_are_refused_and_never_replaced,
+    ),
+    (
+        "a_matching_successor_is_attached_during_the_mismatch_wait",
+        a_matching_successor_is_attached_during_the_mismatch_wait,
+    ),
+    (
+        "another_process_answering_after_ready_is_a_lost_race",
+        another_process_answering_after_ready_is_a_lost_race,
     ),
 ];
 
@@ -193,6 +251,12 @@ fn fake_host(args: &[String]) {
             eprintln!("fake host: no runtime for you");
             std::process::exit(4);
         }
+        "exit-already-running" => {
+            eprintln!("fake host: another host holds the directory");
+            std::process::exit(i32::from(EXIT_ALREADY_RUNNING));
+        }
+        "persist" => persistent_host(args, &dir, &archive, &channel),
+        "proxy-ready" => proxy_ready(args, &dir),
         _ => {}
     }
     let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
@@ -227,6 +291,144 @@ fn fake_host(args: &[String]) {
             }
         },
     }
+}
+
+/// Holds `conn-app.lock` in `profile` the way the host's Chromium start does, with this pid.
+fn hold_profile(profile: &Path) -> std::fs::File {
+    std::fs::create_dir_all(profile).expect("profile");
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(profile.join("conn-app.lock"))
+        .expect("profile lock");
+    file.try_lock().expect("the profile is free");
+    file.set_len(0).expect("truncate");
+    write!(file, "{}", std::process::id()).expect("pid");
+    file
+}
+
+/// A host like the real one where `connect_or_start` looks (see the module docs).
+fn persistent_host(args: &[String], dir: &Path, archive: &str, channel: &str) -> ! {
+    let flag = |name: &str| args.iter().any(|arg| arg == name);
+    let millis = |name: &str, default: u64| {
+        value_of(args, name).map_or(default, |ms| ms.parse().expect("milliseconds"))
+    };
+    if let Some(markers) = value_of(args, "--fake-marker-dir") {
+        std::fs::create_dir_all(&markers).expect("markers");
+        std::fs::write(
+            Path::new(&markers).join(format!("spawned-{}", std::process::id())),
+            b"",
+        )
+        .expect("marker");
+    }
+    std::thread::sleep(Duration::from_millis(millis("--fake-lock-delay-ms", 0)));
+    let lock = match HostLock::acquire(dir) {
+        Ok(lock) => lock,
+        Err(IpcError::AlreadyRunning) => {
+            eprintln!("fake host: another host holds {}", dir.display());
+            std::process::exit(i32::from(EXIT_ALREADY_RUNNING));
+        }
+        Err(err) => panic!("lock: {err}"),
+    };
+    let profile = PathBuf::from(value_of(args, "--profile-dir").expect("--profile-dir"));
+    let profile_lock = (!flag("--fake-no-profile")).then(|| hold_profile(&profile));
+    let server = IpcServer::bind_with_lock(&lock, PeerRequirement::SameUser).expect("bind");
+    let archive = if flag("--fake-archive-other") {
+        "0".repeat(64)
+    } else {
+        archive.to_owned()
+    };
+    let hello = Hello::new(archive, channel);
+    say(&format!(
+        "READY {}",
+        dir.join(conn_web::ipc::SOCKET_FILE).display()
+    ));
+    let grace = Duration::from_millis(millis("--fake-grace-ms", 3000));
+    let clients = Arc::new(AtomicUsize::new(0));
+    let mut alone_since = Some(Instant::now());
+    loop {
+        if let Ok(mut conn) = server.accept_timeout(Duration::from_millis(50)) {
+            match conn.accept_preamble(&hello, Duration::from_secs(2)) {
+                Ok(FirstFrame::Hello) => {
+                    clients.fetch_add(1, Ordering::SeqCst);
+                    let clients = Arc::clone(&clients);
+                    std::thread::spawn(move || {
+                        loop {
+                            match conn.recv_message::<ClientToHost>() {
+                                // Exits at once: the socket file stays, a stale one nobody
+                                // accepts on.
+                                Ok((ClientToHost::ShutdownHost { .. }, _)) => std::process::exit(0),
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        clients.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+                Ok(FirstFrame::Shutdown(ShutdownReason::Replaced)) => {
+                    let _ = conn.send_shutdown(ShutdownReason::HostExiting);
+                    // The real host's order: the socket, then the profile, then the lock.
+                    drop(server);
+                    drop(profile_lock);
+                    drop(lock);
+                    std::thread::sleep(Duration::from_millis(millis("--fake-linger-ms", 0)));
+                    std::process::exit(0);
+                }
+                Ok(FirstFrame::Shutdown(_)) | Err(_) => {}
+            }
+        }
+        if clients.load(Ordering::SeqCst) == 0 {
+            let since = *alone_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= grace {
+                drop(server);
+                drop(profile_lock);
+                drop(lock);
+                std::process::exit(0);
+            }
+        } else {
+            alone_since = None;
+        }
+    }
+}
+
+/// Starts a persistent host of its own on the same socket, waits for its `READY`, then claims
+/// that `READY` as its own: another process answers the socket it announces.
+fn proxy_ready(args: &[String], dir: &Path) -> ! {
+    let forwarded: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if arg == "proxy-ready" {
+                "persist".to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    let mut child = Command::new(std::env::current_exe().expect("exe"))
+        .args(&forwarded)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("grandchild");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = std::io::BufReader::new(stdout).lines();
+    let ready = lines
+        .find_map(|line| line.ok().filter(|line| line.starts_with("READY ")))
+        .expect("the grandchild is ready");
+    assert!(
+        ready.ends_with(&dir.join(conn_web::ipc::SOCKET_FILE).display().to_string()),
+        "the grandchild serves the same socket: {ready}"
+    );
+    let pid_file =
+        PathBuf::from(value_of(args, "--fake-marker-dir").expect("marker dir")).join("grandchild");
+    std::fs::write(&pid_file, child.id().to_string()).expect("grandchild pid");
+    say(&ready);
+    // It never exits on its own; whoever reaps this process leaves the grandchild to the
+    // grandchild's own grace.
+    let _ = child.wait();
+    forever();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -640,4 +842,490 @@ fn a_runtime_restarts_cleanly_after_its_host_dies() {
     runtime.shutdown();
     assert!(reaped(live), "shutdown reaped the second host");
     assert!(!runtime.is_running(), "nothing runs after the shutdown");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connect or start
+// ---------------------------------------------------------------------------------------------
+
+fn connect(command: &HostCommand, options: &HostOptions) -> Result<HostSession, LaunchError> {
+    HostSession::connect_or_start(command, options, &mut |_| {})
+}
+
+fn alive(pid: u32) -> bool {
+    process_path(pid).is_some()
+}
+
+/// Waits until `pid` is gone and nobody's zombie.
+fn wait_reaped(pid: u32, within: Duration) {
+    let deadline = Instant::now() + within;
+    while !reaped(pid) {
+        assert!(Instant::now() < deadline, "{pid} is still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+impl Fixture {
+    fn persist(&self, extra: &[&str]) -> HostOptions {
+        let mut options = self.options("persist", extra);
+        options.stall_timeout = Duration::from_secs(10);
+        options.contention_budget = Duration::from_secs(15);
+        options
+    }
+}
+
+fn an_exit_already_running_is_reported_not_masked() {
+    let fx = fixture();
+    let started = Instant::now();
+    let err = fx.fail("exit-already-running", &[]);
+    assert!(err.already_running(), "{err}");
+    assert_eq!(
+        err.exit_status().and_then(|status| status.code()),
+        Some(i32::from(EXIT_ALREADY_RUNNING)),
+        "its own exit status, not a SIGKILL"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_reaped(&err);
+}
+
+fn connect_or_start_launches_then_attaches_and_drop_only_detaches() {
+    let fx = fixture();
+    let options = fx.persist(&[]);
+    let mut states = Vec::new();
+    let first = HostSession::connect_or_start(&fx.command, &options, &mut |state| {
+        states.push(state);
+    })
+    .expect("launch");
+    assert!(!first.is_attached(), "nothing served: launched");
+    assert_eq!(
+        states.last(),
+        Some(&WebRuntimeState::Running),
+        "the start ends running"
+    );
+    let pid = first.pid();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(alive(pid), "dropping only detached: the host lives on");
+    assert!(
+        conn_web::ipc::host_lock_is_held(&options.socket_dir).expect("probe"),
+        "and still holds its directory"
+    );
+    let second = connect(&fx.command, &options).expect("attach");
+    assert!(second.is_attached(), "the next Commander attaches");
+    assert_eq!(second.pid(), pid, "to the same host");
+    assert_eq!(
+        second.state(),
+        WebRuntimeState::Running,
+        "attached and running"
+    );
+    // An attached session shuts the host down too; the reaper the first drop started reaps it.
+    assert_eq!(second.shutdown(), None, "not our child: no status");
+    wait_reaped(pid, Duration::from_secs(5));
+    assert!(
+        !conn_web::ipc::host_lock_is_held(&options.socket_dir).expect("probe"),
+        "the directory is free"
+    );
+    assert!(options.socket_dir.is_dir(), "and no Commander removed it");
+}
+
+fn racing_commanders_share_one_host() {
+    let fx = Arc::new(fixture());
+    let markers = fx.root.path().join("markers");
+    let marker_arg = markers.display().to_string();
+    let options = Arc::new(fx.persist(&[
+        "--fake-lock-delay-ms",
+        "400",
+        "--fake-marker-dir",
+        &marker_arg,
+    ]));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let racers: Vec<_> = (0..2)
+        .map(|_| {
+            let (fx, options, barrier) =
+                (Arc::clone(&fx), Arc::clone(&options), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                connect(&fx.command, &options).expect("one host for both")
+            })
+        })
+        .collect();
+    let sessions: Vec<HostSession> = racers
+        .into_iter()
+        .map(|racer| racer.join().expect("racer"))
+        .collect();
+    assert_eq!(sessions[0].pid(), sessions[1].pid(), "both on the winner");
+    assert_eq!(
+        sessions.iter().filter(|s| s.is_attached()).count(),
+        1,
+        "one launched it, the other attached"
+    );
+    let spawned: Vec<u32> = std::fs::read_dir(&markers)
+        .expect("markers")
+        .filter_map(|entry| {
+            entry
+                .ok()?
+                .file_name()
+                .to_str()?
+                .strip_prefix("spawned-")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    assert_eq!(spawned.len(), 2, "both launched: {spawned:?}");
+    for pid in &spawned {
+        if *pid != sessions[0].pid() {
+            wait_reaped(*pid, Duration::from_secs(5));
+        }
+    }
+    let pid = sessions[0].pid();
+    sessions[0].shutdown();
+    drop(sessions);
+    wait_reaped(pid, Duration::from_secs(5));
+}
+
+fn a_lock_held_with_no_winner_is_waited_out_then_launched_again() {
+    let fx = Arc::new(fixture());
+    let markers = fx.root.path().join("markers");
+    let marker_arg = markers.display().to_string();
+    let options = Arc::new(fx.persist(&[
+        "--fake-lock-delay-ms",
+        "500",
+        "--fake-marker-dir",
+        &marker_arg,
+    ]));
+    let dir = options.socket_dir.clone();
+    let holder = {
+        let markers = markers.clone();
+        std::thread::spawn(move || {
+            // The first launch is under way: take the lock before its host does, never serve.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while std::fs::read_dir(&markers).map_or(0, Iterator::count) == 0 {
+                assert!(Instant::now() < deadline, "the first launch spawned");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let lock = HostLock::acquire(&dir).expect("take the lock first");
+            std::thread::sleep(Duration::from_millis(900));
+            drop(lock);
+        })
+    };
+    let session = connect(&fx.command, &options).expect("launched once the lock was free");
+    holder.join().expect("holder");
+    let spawned = std::fs::read_dir(&markers).expect("markers").count();
+    assert_eq!(spawned, 2, "the loser exited 75, then a second launch won");
+    assert!(!session.is_attached(), "the second launch's own host");
+    let pid = session.pid();
+    session.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+}
+
+/// A development `Commander CEF Host.app` whose executable is a copy of this test binary.
+fn bundled_command(root: &Path) -> (HostCommand, PathBuf, PathBuf) {
+    let bundle = root
+        .join("Commander Dev.app/Contents/Helpers")
+        .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
+    let macos = bundle.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).expect("bundle");
+    std::fs::write(bundle.join("Contents/Info.plist"), b"<plist>one</plist>").expect("plist");
+    let exe = macos.join(conn_web::OFFICIAL_HOST_BIN_NAME);
+    std::fs::copy(std::env::current_exe().expect("exe"), &exe).expect("copy");
+    let command = HostCommand::new(
+        exe,
+        Hello::new(PINNED_CEF_ARCHIVE_SHA256, "dev"),
+        PeerRequirement::SameUser,
+        AppChannel::Dev,
+    )
+    .with_dev_bundle(bundle.clone());
+    let stage_dir = root.join("cef/host-staged-dev");
+    (command, bundle, stage_dir)
+}
+
+fn staged_exe(stage_dir: &Path) -> PathBuf {
+    stage_dir
+        .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME)
+        .join("Contents/MacOS")
+        .join(conn_web::OFFICIAL_HOST_BIN_NAME)
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).expect("canonical")
+}
+
+fn a_staged_copy_in_use_is_waited_out() {
+    let fx = fixture();
+    let (command, _bundle, stage_dir) = bundled_command(fx.root.path());
+    let mut options = fx.persist(&[]);
+    options.stage_dir = Some(stage_dir.clone());
+    // Another host (of another profile, say) still runs from the staged copy: it holds the
+    // shared staging lock, so nothing may replace the copy yet.
+    std::fs::create_dir_all(&stage_dir).expect("stage dir");
+    std::fs::set_permissions(
+        &stage_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("chmod");
+    let lock_file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(stage_dir.join("staging.lock"))
+        .expect("staging lock");
+    std::fs::set_permissions(
+        stage_dir.join("staging.lock"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod");
+    lock_file.try_lock_shared().expect("shared");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        drop(lock_file);
+    });
+    let started = Instant::now();
+    let session = connect(&command, &options).expect("launched once the copy was free");
+    assert!(
+        started.elapsed() >= Duration::from_millis(700),
+        "it waited ({:?})",
+        started.elapsed()
+    );
+    release.join().expect("release");
+    assert_eq!(
+        process_path(session.pid()).map(|path| canonical(&path)),
+        Some(canonical(&staged_exe(&stage_dir))),
+        "the host runs from the staged copy"
+    );
+    let pid = session.pid();
+    session.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+}
+
+fn a_hello_mismatch_is_replaced_by_a_new_host() {
+    let fx = fixture();
+    let old = HostSession::start(&fx.command, &fx.persist(&["--fake-archive-other"]));
+    // The old host speaks another HELLO, so even its own launch refuses it; it stays up.
+    let err = old.expect_err("the launcher refuses the other HELLO");
+    assert!(runtime_message(&err).contains("handshake"), "{err}");
+    let old_pid = err.pid().expect("pid");
+    // `start` reaped its own child; start the other build detached instead and leave it.
+    assert!(!alive(old_pid), "its launch reaped it");
+    let old = start_detached(&fx, &["--fake-archive-other"]);
+    let session = connect(&fx.command, &fx.persist(&[])).expect("replaced");
+    assert!(!session.is_attached(), "a new host");
+    assert_ne!(session.pid(), old, "a new host");
+    wait_reaped(old, Duration::from_secs(5));
+    let pid = session.pid();
+    session.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+}
+
+/// Starts a persistent fake host outside any session (as an earlier Commander left it) and
+/// returns its pid once it serves.
+fn start_detached(fx: &Fixture, extra: &[&str]) -> u32 {
+    start_detached_as(&std::env::current_exe().expect("exe"), fx, extra)
+}
+
+fn start_detached_as(exe: &Path, fx: &Fixture, extra: &[&str]) -> u32 {
+    let options = fx.persist(extra);
+    let mut command = Command::new(exe);
+    command
+        .args([
+            "--backend",
+            "cef",
+            "--cef-archive-sha256",
+            PINNED_CEF_ARCHIVE_SHA256,
+            "--channel",
+            "dev",
+            "--socket-dir",
+        ])
+        .arg(&options.socket_dir)
+        .arg("--profile-dir")
+        .arg(&options.profile_dir)
+        .args(&options.extra_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("spawn");
+    let pid = child.id();
+    let stdout = child.stdout.take().expect("stdout");
+    let ready = std::io::BufReader::new(stdout)
+        .lines()
+        .find_map(|line| line.ok().filter(|line| line.starts_with("READY ")));
+    assert!(ready.is_some(), "the detached host is ready");
+    // Reaped by a thread of its own whenever it exits.
+    std::thread::spawn(move || child.wait());
+    pid
+}
+
+fn a_stale_staged_bundle_is_replaced_and_restaged() {
+    let fx = fixture();
+    let (command, bundle, stage_dir) = bundled_command(fx.root.path());
+    let mut options = fx.persist(&[]);
+    options.stage_dir = Some(stage_dir.clone());
+    let first = connect(&command, &options).expect("launch");
+    let old = first.pid();
+    drop(first);
+    assert!(alive(old), "dropping only detached");
+    // Same executable, but the source bundle moved on.
+    std::fs::write(bundle.join("Contents/Info.plist"), b"<plist>two</plist>").expect("plist");
+    let session = connect(&command, &options).expect("replaced");
+    assert!(!session.is_attached(), "launched anew");
+    assert_ne!(session.pid(), old, "a new host");
+    wait_reaped(old, Duration::from_secs(5));
+    assert_eq!(
+        std::fs::read(
+            stage_dir
+                .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME)
+                .join("Contents/Info.plist")
+        )
+        .expect("staged plist"),
+        b"<plist>two</plist>",
+        "restaged"
+    );
+    assert!(
+        conn_web::host_staging::staged_bundle_matches_source(&bundle, &stage_dir).expect("fresh"),
+        "the staged copy matches the source again"
+    );
+    let pid = session.pid();
+    session.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+}
+
+fn a_cdhash_mismatch_is_replaced_and_restaged() {
+    let fx = fixture();
+    let (command, _bundle, stage_dir) = bundled_command(fx.root.path());
+    let mut options = fx.persist(&[]);
+    options.stage_dir = Some(stage_dir);
+    let first = connect(&command, &options).expect("launch");
+    let old = first.pid();
+    let old_hash = conn_web::ipc::executable_cdhash(command.exe()).expect("signed");
+    drop(first);
+    // Another build of the same program: re-signed ad hoc with another identifier.
+    let other = fx.root.path().join("other-build");
+    std::fs::copy(command.exe(), &other).expect("copy");
+    let signed = Command::new("/usr/bin/codesign")
+        .args([
+            "--force",
+            "--sign",
+            "-",
+            "--identifier",
+            "com.example.other-build",
+        ])
+        .arg(&other)
+        .output()
+        .expect("codesign");
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    std::fs::copy(&other, command.exe()).expect("replace the source executable");
+    let new_hash = conn_web::ipc::executable_cdhash(command.exe()).expect("signed");
+    assert_ne!(old_hash, new_hash, "another build");
+    let session = connect(&command, &options).expect("replaced");
+    assert_ne!(session.pid(), old, "a new host");
+    wait_reaped(old, Duration::from_secs(5));
+    assert_eq!(
+        session.proxy().peer().cdhash.as_ref(),
+        Some(&new_hash),
+        "running the new build"
+    );
+    let pid = session.pid();
+    session.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+}
+
+fn imposters_are_refused_and_never_replaced() {
+    // Another executable on the socket.
+    let fx = fixture();
+    let elsewhere = fx.root.path().join("not-the-host");
+    std::fs::copy(std::env::current_exe().expect("exe"), &elsewhere).expect("copy");
+    let imposter = start_detached_as(&elsewhere, &fx, &[]);
+    let err = connect(&fx.command, &fx.persist(&[])).expect_err("refused");
+    assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
+    assert_eq!(err.pid(), None, "nothing launched");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(alive(imposter), "never sent `Replaced`");
+    assert!(
+        std::os::unix::net::UnixStream::connect(fx.persist(&[]).socket_dir.join("host.sock"))
+            .is_ok(),
+        "and still serving"
+    );
+    stop(imposter);
+
+    // The right executable, but not holding the expected profile.
+    let fx = fixture();
+    let imposter = start_detached(&fx, &["--fake-no-profile"]);
+    let err = connect(&fx.command, &fx.persist(&[])).expect_err("refused");
+    assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
+    assert!(err.to_string().contains("profile"), "{err}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(alive(imposter), "never sent `Replaced`");
+    stop(imposter);
+}
+
+fn stop(pid: u32) {
+    let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
+    wait_reaped(pid, Duration::from_secs(5));
+}
+
+fn a_matching_successor_is_attached_during_the_mismatch_wait() {
+    let fx = Arc::new(fixture());
+    // Another build that, once replaced, lets go of everything but lingers as a process.
+    let old = start_detached(&fx, &["--fake-archive-other", "--fake-linger-ms", "4000"]);
+    let options = fx.persist(&[]);
+    let dir = options.socket_dir.clone();
+    let waiter = {
+        let fx = Arc::clone(&fx);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let session = connect(&fx.command, &fx.persist(&[])).expect("attached");
+            (session, started.elapsed())
+        })
+    };
+    // Once the old host let go of the directory (but still runs), another Commander starts a
+    // matching successor.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while conn_web::ipc::host_lock_is_held(&dir).unwrap_or(true) {
+        assert!(Instant::now() < deadline, "the old host let go");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(alive(old), "it lingers");
+    let successor = HostSession::start(&fx.command, &options).expect("successor");
+    let (session, took) = waiter.join().expect("waiter");
+    assert!(session.is_attached(), "the waiting Commander attached");
+    assert_eq!(session.pid(), successor.pid(), "to the successor");
+    assert!(
+        took < Duration::from_secs(4),
+        "before the old host exited ({took:?})"
+    );
+    drop(session);
+    let pid = successor.pid();
+    successor.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+    wait_reaped(old, Duration::from_secs(10));
+}
+
+fn another_process_answering_after_ready_is_a_lost_race() {
+    let fx = fixture();
+    let markers = fx.root.path().join("markers");
+    std::fs::create_dir_all(&markers).expect("markers");
+    let marker_arg = markers.display().to_string();
+    let mut options = fx.persist(&["--fake-marker-dir", &marker_arg]);
+    options.extra_args[1] = "proxy-ready".into();
+    let err = HostSession::start(&fx.command, &options).expect_err("lost");
+    assert!(err.lost_race(), "{err}");
+    assert_reaped(&err);
+    let grandchild: u32 = std::fs::read_to_string(markers.join("grandchild"))
+        .expect("grandchild pid")
+        .parse()
+        .expect("pid");
+    assert!(alive(grandchild), "the process that answered serves on");
+    // The next look attaches to it.
+    let session = connect(&fx.command, &fx.persist(&[])).expect("attach");
+    assert!(session.is_attached(), "attached");
+    assert_eq!(session.pid(), grandchild, "to the process that answered");
+    session.shutdown();
+    wait_reaped(grandchild, Duration::from_secs(5));
 }

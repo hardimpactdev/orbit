@@ -69,31 +69,110 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The short, per-process socket directory of a Commander's host: `<tmp>/cch-<channel>-<pid>`,
-/// falling back to `/tmp` when `tmp` would make the socket path longer than
-/// [`MAX_SOCKET_PATH_BYTES`]. The development channel has its own namespace.
+/// The stable socket directory a Commander's host serves, shared by every Commander of the same
+/// channel and profile so a host outlives the Commander that launched it and the next one
+/// attaches to it.
+///
+/// - **Release:** [`AppChannel::socket_dir_in`] (`<tmp>/com.nckrtl.conn.cef-host`), else
+///   `/tmp/cch-<uid>` when that would make the socket path longer than
+///   [`MAX_SOCKET_PATH_BYTES`]. Release has one profile.
+/// - **Dev:** `<tmp>/com.nckrtl.conn.cef-host.dev-<16 hex>`, else `/tmp/cch-dev-<uid>-<16 hex>`,
+///   where the hex is the start of the SHA-256 of `profile_dir` normalized before anything is
+///   created ([`normalize_unborn`]), so development profiles (`CONN_GPUI_CEF_DIR`,
+///   `CONN_GPUI_CEF_PROFILE_DIR`) never share a host while every spelling of one profile does.
+///
+/// Computing it touches nothing on disk.
 ///
 /// # Errors
 ///
-/// [`WebError::InvalidArgument`] when even the `/tmp` path is too long.
+/// [`WebError::InvalidArgument`] when even the `/tmp` path is too long, or `profile_dir` is not
+/// absolute (Dev).
 pub fn commander_socket_dir(
     channel: AppChannel,
     temp_dir: &Path,
-    pid: u32,
+    profile_dir: &Path,
+    uid: u32,
 ) -> Result<PathBuf, WebError> {
-    let name = match channel {
-        AppChannel::Release => format!("cch-{pid}"),
-        AppChannel::Dev => format!("cch-dev-{pid}"),
+    let candidates = match channel {
+        AppChannel::Release => [
+            channel.socket_dir_in(temp_dir),
+            PathBuf::from(format!("/tmp/cch-{uid}")),
+        ],
+        AppChannel::Dev => {
+            let tag = profile_tag(profile_dir)?;
+            [
+                temp_dir.join(format!("com.nckrtl.conn.cef-host.dev-{tag}")),
+                PathBuf::from(format!("/tmp/cch-dev-{uid}-{tag}")),
+            ]
+        }
     };
-    for base in [temp_dir, Path::new("/tmp")] {
-        let dir = base.join(&name);
-        if socket_path_fits(&dir) {
-            return Ok(dir);
+    candidates
+        .into_iter()
+        .find(|dir| socket_path_fits(dir))
+        .ok_or_else(|| {
+            WebError::InvalidArgument(format!(
+                "no CEF host socket path fits in {MAX_SOCKET_PATH_BYTES} bytes"
+            ))
+        })
+}
+
+/// The first 16 hex digits of the SHA-256 of `profile_dir` normalized ([`normalize_unborn`]).
+fn profile_tag(profile_dir: &Path) -> Result<String, WebError> {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::ffi::OsStrExt as _;
+    let normalized = normalize_unborn(profile_dir)?;
+    let digest = Sha256::digest(normalized.as_os_str().as_bytes());
+    Ok(digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// `path` as it will be once it exists: the deepest ancestor that exists now, canonicalized
+/// (symlinks resolved, `/var` as `/private/var`), followed by the rest, with `.` dropped and
+/// `..` applied lexically. Nothing is created.
+///
+/// # Errors
+///
+/// [`WebError::InvalidArgument`] for a relative path; the I/O error when an existing ancestor
+/// cannot be canonicalized.
+pub fn normalize_unborn(path: &Path) -> Result<PathBuf, WebError> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(WebError::InvalidArgument(format!(
+            "{} must be absolute",
+            path.display()
+        )));
+    }
+    let mut existing = path;
+    let mut tail = Vec::new();
+    let base = loop {
+        match std::fs::canonicalize(existing) {
+            Ok(base) => break base,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) =
+                    (existing.parent(), existing.components().next_back())
+                else {
+                    return Err(err.into());
+                };
+                tail.push(name);
+                existing = parent;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let mut normalized = base;
+    for component in tail.into_iter().rev() {
+        match component {
+            Component::Normal(name) => normalized.push(name),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
     }
-    Err(WebError::InvalidArgument(format!(
-        "no CEF host socket path fits in {MAX_SOCKET_PATH_BYTES} bytes"
-    )))
+    Ok(normalized)
 }
 
 /// Whether the host socket in `dir` fits in `sun_path`.
@@ -109,13 +188,11 @@ pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), Arc<AtomicBool>)
 
 /// Commander's host for its executable at `exe`: [`HostCommand::for_commander`] (an official
 /// bundle that does not verify fails closed with [`WebError::Integrity`]), the channel's profile
-/// (`profile` for release, `profile-dev` for development), a short socket directory of this
-/// process's own and the channel's staging directory ([`AppChannel::staged_host_dir`]), where the
-/// start stages a bundled host before it runs it. Computing these touches nothing on disk.
-///
-/// The host's idle exit is off (`--idle-exit-ms 0`): this runtime turns a host that exits on its
-/// own into a failure, so a host must not leave a Commander with no page on purpose until the
-/// runtime knows that exit as idle.
+/// (`profile` for release, `profile-dev` for development), the channel's stable socket directory
+/// for that profile ([`commander_socket_dir`]) and its staging directory
+/// ([`AppChannel::staged_host_dir`]), where a launch stages a bundled host before it runs it.
+/// The host keeps its default disconnect grace and idle exit: this runtime reattaches, and turns
+/// an idle exit into a clean restart. Computing these touches nothing on disk.
 ///
 /// # Errors
 ///
@@ -125,11 +202,25 @@ pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebErr
     let command = HostCommand::for_commander(exe)?;
     let channel = command.channel();
     let profile = channel.profile_dir()?;
-    let socket_dir = commander_socket_dir(channel, &std::env::temp_dir(), std::process::id())?;
+    let socket_dir = commander_socket_dir(
+        channel,
+        &std::env::temp_dir(),
+        &profile,
+        crate::ipc::own_euid(),
+    )?;
     let mut options = HostOptions::new(socket_dir, profile);
     options.stage_dir = Some(channel.staged_host_dir()?);
-    options.idle_exit_ms = Some(0);
     Ok((command, options))
+}
+
+/// How this process leaves its host when it quits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitMode {
+    /// Ask the host to exit and wait for it ([`HostRuntime::shutdown`]): an explicit quit.
+    Shutdown,
+    /// Leave it running for the next Commander ([`HostRuntime::detach`]): an update restart or
+    /// a handover.
+    Detach,
 }
 
 enum Phase {
@@ -142,7 +233,8 @@ enum Phase {
 struct RuntimeState {
     phase: Phase,
     progress: WebRuntimeState,
-    quitting: bool,
+    /// How this process quit its host, once it did.
+    quitting: Option<QuitMode>,
 }
 
 /// The process's one host session.
@@ -176,7 +268,7 @@ impl HostRuntime {
             state: Mutex::new(RuntimeState {
                 phase: Phase::Idle,
                 progress: WebRuntimeState::NotInstalled,
-                quitting: false,
+                quitting: None,
             }),
             changed: Condvar::new(),
             generation: AtomicU64::new(0),
@@ -223,9 +315,16 @@ impl HostRuntime {
         }
     }
 
-    /// Whether this process quit its host for good ([`HostRuntime::shutdown`]).
+    /// Whether this process quit its host for good ([`HostRuntime::shutdown`] or
+    /// [`HostRuntime::detach`]).
     #[must_use]
     pub fn is_quitting(&self) -> bool {
+        lock(&self.state).quitting.is_some()
+    }
+
+    /// How this process quit its host, once it did.
+    #[must_use]
+    pub fn quit_mode(&self) -> Option<QuitMode> {
         lock(&self.state).quitting
     }
 
@@ -245,8 +344,9 @@ impl HostRuntime {
 
     /// Starts a session with `launch` and returns its generation. Blocking: call it off the UI
     /// thread. A session that runs already is returned as is; a start under way is waited for.
-    /// When [`HostRuntime::shutdown`] runs meanwhile, the session it made is shut down at once
-    /// and the start fails.
+    /// When the runtime quits meanwhile the start fails, and the session it made is shut down
+    /// at once ([`HostRuntime::shutdown`]) or left running for the next Commander
+    /// ([`HostRuntime::detach`]).
     ///
     /// # Errors
     ///
@@ -255,7 +355,7 @@ impl HostRuntime {
         let cancel = {
             let mut state = lock(&self.state);
             loop {
-                if state.quitting {
+                if state.quitting.is_some() {
                     return Err(WebError::NotRunning);
                 }
                 match &state.phase {
@@ -282,10 +382,19 @@ impl HostRuntime {
         let launched = launch(&mut progress, Arc::clone(&cancel));
         let mut state = lock(&self.state);
         let result = match launched {
-            Ok(session) if state.quitting || cancel.load(Ordering::Acquire) => {
+            Ok(session) if state.quitting.is_some() || cancel.load(Ordering::Acquire) => {
+                let mode = state.quitting.unwrap_or(QuitMode::Shutdown);
                 state.phase = Phase::Failed("the CEF host was shut down".into());
                 drop(state);
-                // Shuts the host down and reaps it.
+                match mode {
+                    // An explicit quit: the host exits and is reaped.
+                    QuitMode::Shutdown => {
+                        session.shutdown();
+                    }
+                    // An update or handover: the host stays for the next Commander; dropping
+                    // only detaches (and hands a launched child to a reaper).
+                    QuitMode::Detach => session.detach(),
+                }
                 drop(session);
                 state = lock(&self.state);
                 Err(WebError::NotRunning)
@@ -316,13 +425,24 @@ impl HostRuntime {
     /// Records that the session of `generation` died: its pages fail and the runtime can start
     /// again. A later session is left alone.
     pub fn host_lost(&self, generation: u64, why: &str) {
+        self.session_ended(generation, why, false);
+    }
+
+    /// The pump's report that the session of `generation` ended with `error`. A host that left
+    /// cleanly (`SHUTDOWN`, `host_exiting`) while this process had no view, which is its idle
+    /// exit, returns the runtime to idle with nothing failed, so the next use starts (or attaches
+    /// to) a host at once; anything else is [`HostRuntime::host_lost`].
+    fn session_ended(&self, generation: u64, why: &str, clean_exit: bool) {
         let live = {
             let mut state = lock(&self.state);
             match &state.phase {
                 Phase::Running(live) if live.generation == generation => {
                     let live = Arc::clone(live);
-                    state.phase = if state.quitting {
+                    let idle = clean_exit && live.router.sinks().is_empty();
+                    state.phase = if state.quitting.is_some() {
                         Phase::Failed("the CEF host was shut down".into())
+                    } else if idle {
+                        Phase::Idle
                     } else {
                         Phase::Failed(format!("the CEF host stopped: {why}"))
                     };
@@ -333,17 +453,34 @@ impl HostRuntime {
         };
         self.changed.notify_all();
         if let Some(live) = live {
-            live.stop(CloseReason::Crashed);
+            // The host is gone either way: nothing is asked of it.
+            live.stop(CloseReason::Crashed, QuitMode::Detach);
         }
     }
 
     /// Shuts the host down for good and reaps it: a start under way is cancelled (its child is
     /// killed and reaped) and waited for, a running session is asked to shut down and its pages
-    /// close. Later starts fail. Idempotent.
+    /// close. Later starts fail. Idempotent; after [`HostRuntime::detach`] it does nothing.
     pub fn shutdown(&self) {
+        self.quit(QuitMode::Shutdown);
+    }
+
+    /// Leaves the host running for the next Commander and lets go of it: a start under way is
+    /// cancelled and waited for (a session it still makes is detached, not shut down), a running
+    /// session's threads stop and its connection closes with nothing sent, and its pages close
+    /// here (the host keeps them for its disconnect grace). The socket directory stays. Later
+    /// starts fail. Idempotent; after [`HostRuntime::shutdown`] it does nothing.
+    pub fn detach(&self) {
+        self.quit(QuitMode::Detach);
+    }
+
+    fn quit(&self, mode: QuitMode) {
         let live = {
             let mut state = lock(&self.state);
-            state.quitting = true;
+            if state.quitting.is_some() {
+                return;
+            }
+            state.quitting = Some(mode);
             if let Phase::Starting { cancel } = &state.phase {
                 cancel.store(true, Ordering::Release);
                 let deadline = Instant::now() + START_CANCEL_WAIT;
@@ -373,7 +510,7 @@ impl HostRuntime {
         };
         self.changed.notify_all();
         if let Some(live) = live {
-            live.stop(CloseReason::HostShutdown);
+            live.stop(CloseReason::HostShutdown, mode);
         }
     }
 
@@ -488,18 +625,22 @@ impl Live {
         let _ = std::thread::Builder::new()
             .name("conn-cef-host-pump".into())
             .spawn(move || {
-                let why = loop {
+                let ended = loop {
                     if router.stop.load(Ordering::Acquire) {
                         return;
                     }
                     match proxy.next_event(PUMP_WAIT) {
                         Ok(event) => router.route(event),
                         Err(ProxyError::Timeout) => {}
-                        Err(err) => break err.to_string(),
+                        Err(err) => break err,
                     }
                 };
                 if pump.upgrade().is_some() {
-                    runtime.host_lost(generation, &why);
+                    let clean = matches!(
+                        ended,
+                        ProxyError::HostShutdown(conn_web_proto::ShutdownReason::HostExiting)
+                    );
+                    runtime.session_ended(generation, &ended.to_string(), clean);
                 }
             });
         let router = Arc::clone(&self.router);
@@ -513,9 +654,11 @@ impl Live {
             });
     }
 
-    /// Ends the session: its pages close with `reason`, the threads stop, the host shuts down
-    /// and is reaped, and its socket directory goes.
-    fn stop(&self, reason: CloseReason) {
+    /// Ends the session: its pages close with `reason` and the threads stop. With
+    /// [`QuitMode::Shutdown`] the host is asked to exit and is reaped; with [`QuitMode::Detach`]
+    /// the connection only closes (nothing is sent) and a launched child goes to a reaper. The
+    /// socket directory stays either way: it is the host's, and stable.
+    fn stop(&self, reason: CloseReason, mode: QuitMode) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -523,18 +666,21 @@ impl Live {
         for sink in self.router.sinks() {
             sink.host_closed(reason);
         }
-        if let Some(session) = &self.session {
-            session.shutdown();
-            let dir = session.socket_dir().to_path_buf();
-            let _ = std::fs::remove_file(dir.join(crate::ipc::SOCKET_FILE));
-            let _ = std::fs::remove_dir(&dir);
+        match (&self.session, mode) {
+            (Some(session), QuitMode::Shutdown) => {
+                session.shutdown();
+            }
+            (Some(session), QuitMode::Detach) => session.detach(),
+            (None, QuitMode::Shutdown) => {}
+            (None, QuitMode::Detach) => self.proxy.disconnect(),
         }
     }
 }
 
 impl Drop for Live {
+    /// Detaches: dropping never asks the host for anything.
     fn drop(&mut self) {
-        self.stop(CloseReason::HostShutdown);
+        self.stop(CloseReason::HostShutdown, QuitMode::Detach);
     }
 }
 

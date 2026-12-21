@@ -26,6 +26,14 @@
 //!   whenever the peer drains a little, and xnu ignores `MSG_DONTWAIT` here, so a peer reading a
 //!   few bytes at a time could hold a frame forever. A send that runs out of time fails with
 //!   [`IpcError::Disconnected`]; the frame is then cut, so drop the connection.
+//! - Reads can carry an absolute deadline and a cancel flag too ([`ReadLimit`],
+//!   [`Connection::recv_limited`], [`Connection::handshake_limited`]): before every `recvmsg`
+//!   the socket is polled for `POLLIN` in short slices, so neither a peer that never answers nor
+//!   one that stalls in the middle of a frame can hold the reader past its deadline, and a cancel
+//!   is seen within one slice.
+//! - [`Connection::shutdown_handle`] is an independent handle on the socket that closes it both
+//!   ways without touching the connection itself, so it works while another thread is blocked
+//!   writing on it.
 //! - The server reads the client's first frame before it says anything
 //!   ([`Connection::accept_preamble`]). A client's `HELLO` gets the server's `HELLO` back, as
 //!   before; a first-frame `SHUTDOWN` (`replaced`) is read even when its sender closed the
@@ -48,6 +56,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The socket file inside the socket directory.
@@ -402,6 +411,51 @@ pub fn connect(dir: &Path, requirement: &PeerRequirement) -> Result<Connection, 
     Connection::authenticated(stream, requirement)
 }
 
+/// How long a read may take and what may cancel it: an absolute `deadline` (`None`: none) and
+/// a `cancel` flag looked at between poll slices.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadLimit<'a> {
+    /// When the read gives up with [`IpcError::TimedOut`].
+    pub deadline: Option<Instant>,
+    /// Set from another thread to give up with [`IpcError::Cancelled`].
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a> ReadLimit<'a> {
+    /// A read that must finish by `deadline` unless `cancel` is set first.
+    #[must_use]
+    pub fn new(deadline: Instant, cancel: Option<&'a AtomicBool>) -> Self {
+        Self {
+            deadline: Some(deadline),
+            cancel,
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
+}
+
+/// How long one poll slice of a limited read waits before it looks at the cancel flag again.
+const READ_SLICE: Duration = Duration::from_millis(25);
+
+/// An independent handle on a connection's socket that only closes it
+/// ([`Connection::shutdown_handle`]). It shares no lock with the connection, so it closes the
+/// socket even while another thread is blocked writing on it.
+#[derive(Debug)]
+pub struct ShutdownHandle {
+    stream: UnixStream,
+}
+
+impl ShutdownHandle {
+    /// Closes both directions of the socket: a blocked write fails, a blocked read ends, and the
+    /// peer sees end of stream.
+    pub fn shutdown(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 /// One received message.
 pub struct Received {
     /// The payload.
@@ -504,6 +558,18 @@ impl Connection {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
+    /// An independent handle that can close this connection from any thread without the
+    /// connection itself ([`ShutdownHandle`]).
+    ///
+    /// # Errors
+    ///
+    /// The I/O error from duplicating the socket.
+    pub fn shutdown_handle(&self) -> Result<ShutdownHandle, IpcError> {
+        Ok(ShutdownHandle {
+            stream: self.stream.try_clone()?,
+        })
+    }
+
     /// Sends `payload` with an optional descriptor.
     ///
     /// # Errors
@@ -559,9 +625,21 @@ impl Connection {
     /// [`IpcError::Malformed`] for a truncated or ill-formed message (its descriptors are closed),
     /// or the I/O error (a timeout as [`io::ErrorKind::WouldBlock`]).
     pub fn recv(&mut self) -> Result<Received, IpcError> {
+        self.recv_limited(ReadLimit::default())
+    }
+
+    /// [`Connection::recv`] within `limit`: the whole frame, header and payload, must arrive by
+    /// its deadline, however the peer splits it, and a cancel ends the wait within a poll slice.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::recv`]; [`IpcError::TimedOut`] once the deadline passes and
+    /// [`IpcError::Cancelled`] once the flag is set. A frame cut short that way leaves the stream
+    /// mid-frame: drop the connection.
+    pub fn recv_limited(&mut self, limit: ReadLimit<'_>) -> Result<Received, IpcError> {
         let mut fds = Vec::new();
         let mut header = [0u8; HEADER_LEN];
-        match recv_exact(self.stream.as_fd(), &mut header, &mut fds)? {
+        match recv_exact(self.stream.as_fd(), &mut header, &mut fds, limit)? {
             0 => return Err(IpcError::Disconnected),
             n if n < HEADER_LEN => return Err(IpcError::Malformed("truncated header")),
             _ => {}
@@ -575,7 +653,7 @@ impl Connection {
         // Read the whole frame before judging the rest of the header, so a refused message
         // leaves the stream aligned on the next one.
         let mut payload = vec![0u8; len];
-        if recv_exact(self.stream.as_fd(), &mut payload, &mut fds)? < len {
+        if recv_exact(self.stream.as_fd(), &mut payload, &mut fds, limit)? < len {
             return Err(IpcError::Malformed("truncated payload"));
         }
         let declared = header[4];
@@ -655,8 +733,27 @@ impl Connection {
     /// [`IpcError::Handshake`] on a mismatch or a malformed `HELLO`,
     /// [`IpcError::PeerShutdown`] when the peer refused, or the transport error.
     pub fn handshake(&mut self, local: &Hello) -> Result<(), IpcError> {
-        self.send_message(&Preamble::Hello(local.clone()), None)?;
-        let received = self.recv()?;
+        self.handshake_limited(local, ReadLimit::default())
+    }
+
+    /// [`Connection::handshake`] within `limit`: the `HELLO` must be written and the peer's
+    /// answer read by the deadline, and a cancel ends it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::handshake`]; [`IpcError::TimedOut`] or [`IpcError::Cancelled`] (a
+    /// `HELLO` not written in time as [`IpcError::Disconnected`]).
+    pub fn handshake_limited(
+        &mut self,
+        local: &Hello,
+        limit: ReadLimit<'_>,
+    ) -> Result<(), IpcError> {
+        let message = conn_web_proto::encode(&Preamble::Hello(local.clone()))?;
+        match limit.deadline {
+            Some(deadline) => self.send_until(&message, None, Some(deadline))?,
+            None => self.send(&message, None)?,
+        }
+        let received = self.recv_limited(limit)?;
         if received.fd.is_some() {
             return self.refuse(ShutdownReason::MalformedHello);
         }
@@ -910,15 +1007,60 @@ fn send_frame(
     Ok(())
 }
 
+/// Waits until `socket` has something to read (or the peer hung up) within `limit`, polling in
+/// slices of [`READ_SLICE`] so a cancel is seen promptly.
+fn wait_readable(socket: BorrowedFd<'_>, limit: ReadLimit<'_>) -> Result<(), IpcError> {
+    loop {
+        if limit.cancelled() {
+            return Err(IpcError::Cancelled);
+        }
+        let slice = match limit.deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(IpcError::TimedOut);
+                }
+                left.min(READ_SLICE)
+            }
+            None => READ_SLICE,
+        };
+        // Rounded up, so a slice never ends just before the deadline and spins.
+        let millis =
+            libc::c_int::try_from(slice.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+        let mut poll = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid `pollfd` for an open descriptor.
+        let rc = unsafe { libc::poll(&raw mut poll, 1, millis) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if rc > 0 {
+            // Readable, or hung up: the next `recvmsg` says which, without blocking.
+            return Ok(());
+        }
+    }
+}
+
 /// Fills `buf` from the socket, collecting every descriptor that arrives into `fds` (closed on
 /// close-on-exec). Returns the bytes read: less than `buf.len()` only at end of stream.
 fn recv_exact(
     socket: BorrowedFd<'_>,
     buf: &mut [u8],
     fds: &mut Vec<OwnedFd>,
+    limit: ReadLimit<'_>,
 ) -> Result<usize, IpcError> {
     let mut filled = 0usize;
     while filled < buf.len() {
+        if limit.deadline.is_some() || limit.cancel.is_some() {
+            wait_readable(socket, limit)?;
+        }
         let mut control = [0u64; 16];
         let space = cmsg_space(RECV_FD_CAPACITY);
         debug_assert!(space <= size_of_val(&control), "control buffer fits");
@@ -1029,3 +1171,7 @@ pub fn send_raw_for_tests(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod tests;

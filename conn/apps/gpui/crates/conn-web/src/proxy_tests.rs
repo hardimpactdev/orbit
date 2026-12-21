@@ -980,3 +980,53 @@ fn edit_commands_carry_the_epoch() {
         }
     );
 }
+
+#[test]
+fn disconnect_closes_without_the_sender_lock_while_a_clone_is_blocked_writing() {
+    let fx = fixture();
+    // The host never reads: a clone flooding it blocks inside a send, holding the sender lock.
+    let flooder = fx.proxy.clone();
+    let flood = std::thread::spawn(move || {
+        let url = "x".repeat(512 * 1024);
+        loop {
+            if let Err(err) = flooder.send(&ClientToHost::Navigate {
+                page: PAGE,
+                epoch: ControllerEpoch(1),
+                url: url.clone(),
+            }) {
+                return err;
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        !flood.is_finished(),
+        "the flooding clone is blocked writing"
+    );
+    let started = std::time::Instant::now();
+    fx.proxy.disconnect();
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "disconnect never waits for the sender ({:?})",
+        started.elapsed()
+    );
+    let err = flood.join().expect("flood");
+    assert!(
+        matches!(
+            err,
+            ProxyError::Ipc(IpcError::Disconnected) | ProxyError::Disconnected
+        ),
+        "{err:?}"
+    );
+    // The receive thread ends too: the proxy reports the close.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while fx.proxy.closed().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the close is reported"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fx.proxy.peer().pid > 0, "the peer stays known");
+    fx.proxy.disconnect();
+}
