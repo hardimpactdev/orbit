@@ -8,18 +8,13 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
-    let activity = deps.provider_status.clone();
-    let environment = deps.environment.clone();
-    let scanner = LocalServers::new(
-        terminal_shells(deps.terminals.clone()),
-        Arc::new(move || {
-            let settings = environment
-                .as_ref()
-                .map(|e| e.settings.raw())
-                .unwrap_or_default();
-            activity.opportunistic(&settings)
-        }),
-    );
+    let scanner = deps.local_servers.clone().unwrap_or_else(|| {
+        scanner(
+            deps.terminals.clone(),
+            deps.provider_status.clone(),
+            deps.environment.clone(),
+        )
+    });
     let stopper = scanner.clone();
     table.unary(
         "preview.stopLocalServer",
@@ -65,4 +60,23 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
             }
         },
     );
+}
+
+/// The port scanner: the terminals own their listeners, and it polls while a client is in the
+/// foreground. `serve.rs` builds one and shares it with the engine host.
+pub(crate) fn scanner(
+    terminals: Option<conn_terminal::TerminalManager>,
+    activity: super::provider::ProviderStatus,
+    environment: Option<Arc<crate::environment::Environment>>,
+) -> LocalServers {
+    LocalServers::new(
+        terminal_shells(terminals),
+        Arc::new(move || {
+            let settings = environment
+                .as_ref()
+                .map(|e| e.settings.raw())
+                .unwrap_or_default();
+            activity.opportunistic(&settings)
+        }),
+    )
 }
