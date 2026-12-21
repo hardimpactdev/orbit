@@ -42,6 +42,64 @@ pub(super) async fn release(id: i64, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// A single pass over deliveries owned by the newly reachable environments.
+pub(crate) enum Resend {
+    Node(String),
+    Instance(i64),
+}
+
+impl Resend {
+    pub(crate) async fn after_commit(self) {
+        if let Err(error) = laravel::db::after_commit(move || async move {
+            laravel::task::spawn(async move {
+                if let Err(error) = self.run().await {
+                    tracing::warn!(%error, "could not resend pending annotation deliveries");
+                }
+            });
+            Ok(())
+        })
+        .await
+        {
+            tracing::warn!(%error, "could not schedule annotation resend");
+        }
+    }
+
+    async fn run(self) -> Result<()> {
+        // Snapshot once so transient failures stay ready for the next trigger. The send
+        // rechecks each revision in case an earlier call took time or the owner changed.
+        let rows = match self {
+            Self::Node(node) => {
+                sql("SELECT annotation_id, revision FROM annotation_deliveries
+                 WHERE state = 'ready' AND environment_id IN (
+                     SELECT environment_id FROM conn_environments WHERE node = ?1
+                     UNION ALL
+                     SELECT environment_id FROM conn_node_environments WHERE node = ?1
+                 ) ORDER BY created_at, annotation_id")?
+                .bind(node)
+                .select()
+                .await?
+            }
+            Self::Instance(id) => {
+                sql("SELECT annotation_id, revision FROM annotation_deliveries
+                 WHERE state = 'ready' AND environment_id IN (
+                     SELECT environment_id FROM conn_environments WHERE instance_id = ?1
+                 ) ORDER BY created_at, annotation_id")?
+                .bind(id)
+                .select()
+                .await?
+            }
+        };
+        for row in rows {
+            let id = row.try_get(0)?;
+            let revision = row.try_get(1)?;
+            if let Err(error) = send(id, revision).await {
+                tracing::warn!(id, revision, %error, "annotation delivery remains pending");
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn queue(id: i64, revision: i64) -> Result<()> {
     laravel::db::after_commit(move || async move {
         laravel::task::spawn(async move {

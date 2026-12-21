@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: annotation:deliver
   %% kind: annotation.deliver
   %% scope: one annotation delivered to its owning thread, after an intake from an Instance caller, an intake with `notify_owner: true`, or a reassignment
-  %% not built yet: Technician forwarding, Factory posting and reconnect or wake resends
+  %% not built yet: Technician forwarding, Factory posting
   autonumber
   %% lane G icon=gateway pill=hub tone=blue
   %% lane D icon=database pill=records tone=purple
@@ -30,7 +30,9 @@ sequenceDiagram
   alt node offline or Instance asleep
     G-xT: No answer<br/>the delivery stays pending
     %%> What it does:
-    %%> - Hub resends every pending delivery for that node when the node reconnects, and for that Instance when it wakes; it never resends on a timer
+    %%> - each new main Node connection, including one seen at Hub startup or during disconnect grace, triggers a background pass for that Node
+    %%> - waking an Instance triggers a pass only for its owning environment
+    %%> - after commit, each pass sends ready deliveries once each, oldest first. There is no timer
   else conn.thread_missing or conn.annotation_missing
     G->>D: Mark the matching delivery failed permanently
   else unsupported call or other error
