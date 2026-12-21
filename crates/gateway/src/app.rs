@@ -508,7 +508,10 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             })
         }),
     };
-    state.access_hooks = Arc::new(vec![Arc::new(operations::conn::AccessRemoval)]);
+    state.access_hooks = Arc::new(vec![
+        Arc::new(operations::conn::AccessRemoval),
+        Arc::new(orbit_gateway_core::remote_control_revoke::AccessRemoval::new()),
+    ]);
     state
 }
 

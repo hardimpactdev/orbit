@@ -900,13 +900,15 @@ pub trait AccessRemovalHook: Send + Sync {
 pub type RevokeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), Vec<RevokeFailure>>> + Send + 'a>>;
 
-/// Where a revocation failed: a host Conn Server, an Instance's Conn Server, or the NATS server.
+/// Where a revocation failed: a host Conn Server, an Instance's Conn Server, the NATS server, or a Mac host's Remote
+/// Control routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevokeTargetKind {
     ConnHost,
     ConnInstance,
     Nats,
+    RemoteControl,
 }
 
 /// Why a revocation target failed, for clients to branch on.
@@ -954,6 +956,15 @@ impl RevokeFailure {
             (K::Nats, C::Unreachable) => "The NATS server could not be reached.",
             (K::Nats, C::Rejected) => "The NATS server refused to end the connections.",
             (K::Nats, C::Timeout) => "The NATS server did not end the connections in time.",
+            (K::RemoteControl, C::Unreachable) => {
+                "The Mac host's Remote Control could not be reached."
+            }
+            (K::RemoteControl, C::Rejected) => {
+                "The Mac host refused to end the Remote Control connections."
+            }
+            (K::RemoteControl, C::Timeout) => {
+                "The Mac host did not end the Remote Control connections in time."
+            }
             (_, C::Internal) => "The Gateway failed while revoking. See its log.",
         };
         Self {

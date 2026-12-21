@@ -270,6 +270,28 @@ pub(crate) fn session_revoke(guest: &SystemGuest, params: &Value) -> Result<Valu
     guest.session_revoke(&p)
 }
 
+/// `remote_control.drop_peer`: closes the live Remote Control connections from `peer_ip` to Instance `instance_id`, or
+/// to every Instance when it is absent, and refuses that peer there for [`route::DROP_REFUSAL`]. Answers `{"dropped"}`.
+///
+/// # Errors
+/// `remote_control.params_invalid` when `peer_ip` is not an IPv4 address or `instance_id` is not an Instance id.
+pub(crate) fn drop_peer(routes: &Routes, params: &Value) -> Result<Value, ActionError> {
+    let invalid = |message: &str| ActionError::coded("remote_control.params_invalid", message);
+    let peer = params["peer_ip"]
+        .as_str()
+        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        .ok_or_else(|| invalid("peer_ip must be an IPv4 address"))?;
+    let instance = match &params["instance_id"] {
+        Value::Null => None,
+        id => Some(
+            id.as_u64()
+                .ok_or_else(|| invalid("instance_id must be an Instance id"))?,
+        ),
+    };
+    let dropped = routes.drop_peer(instance, peer);
+    Ok(serde_json::json!({"dropped": dropped}))
+}
+
 fn reserving(
     host: &dyn Host,
     ports: &Ports,

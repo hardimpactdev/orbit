@@ -760,6 +760,10 @@ fn dispatch_order_with(
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
+        action::REMOTE_CONTROL_DROP_PEER => match vmpal::drop_peer(&ctx.routes, params) {
+            Ok(output) => ActionResult::success(run_id, output),
+            Err(err) => ActionResult::failure(run_id, err),
+        },
         action::INSTANCE_TASK_VERIFY => {
             vmpal_result(run_id, ctx, kind, params, |uid, _, params| {
                 vmpal::task_verify(uid, params)

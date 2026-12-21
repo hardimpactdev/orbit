@@ -24,13 +24,18 @@
 //!   listens on the same private address at the Instance's Remote Control port and copies bytes to VMPal's forward of
 //!   that port, which reaches the guest's Remote Control on 3780. It opens, closes and recovers with the Conn route. The
 //!   guest's Remote Control accepts connections only from the VM's gateway, the host, and checks each viewer's token.
+//! - A Remote Control route records each connection's peer (its WireGuard address) with a cancel handle of its own.
+//!   [`Routes::drop_peer`] (`remote_control.drop_peer`, sent when the Hub revokes a grant or an identity) closes one
+//!   peer's connections on one Instance or on all of them, and refuses that peer's new connections there until a
+//!   one-shot deadline [`DROP_REFUSAL`] later, which outlives every token minted before the revoke. The Conn route
+//!   tracks no peer and is never dropped this way.
 //!
 //! The routes run on a small runtime of their own, so the blocking order handlers can open and close them.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::runtime::Runtime;
@@ -41,6 +46,11 @@ use tokio_util::sync::CancellationToken;
 const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many connections may wait in the private listener's queue.
 const BACKLOG: u32 = 128;
+/// How long [`Routes::drop_peer`] refuses the dropped peer's new Remote Control connections: a token's lifetime, the
+/// verifier's clock-skew allowance and a margin ([`orbit_proto::remote_control::DROP_REFUSAL_SECS`], 70 s).
+#[allow(clippy::cast_sign_loss)]
+pub(crate) const DROP_REFUSAL: Duration =
+    Duration::from_secs(orbit_proto::remote_control::DROP_REFUSAL_SECS as u64);
 
 /// Accepts or refuses the private address a route would listen on.
 #[cfg(test)]
@@ -152,11 +162,116 @@ impl State {
     }
 }
 
+/// The clock [`Peers`] reads its refusal deadlines against.
+type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
+
+/// The live connections of every Remote Control route, each with its peer, and the peers a drop refuses for now.
+struct Peers {
+    clock: Clock,
+    state: Mutex<PeerState>,
+}
+
+#[derive(Default)]
+struct PeerState {
+    next_id: u64,
+    live: HashMap<u64, Live>,
+    /// Refused peers: on one Instance (`Some`) or on every Instance (`None`), until the deadline.
+    refused: HashMap<(Option<u64>, Ipv4Addr), Instant>,
+}
+
+/// One live Remote Control connection.
+struct Live {
+    instance: u64,
+    peer: Ipv4Addr,
+    cancel: CancellationToken,
+}
+
+/// A connection's place in [`Peers`]: removed when the connection ends.
+struct Tracked {
+    peers: Arc<Peers>,
+    id: u64,
+    cancel: CancellationToken,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.peers.lock().live.remove(&self.id);
+    }
+}
+
+impl Peers {
+    fn new(clock: Clock) -> Self {
+        Self {
+            clock,
+            state: Mutex::default(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PeerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a connection from `peer` to Instance `instance`, or answers `None` while a drop refuses the peer there.
+    /// A deadline that has passed is forgotten.
+    fn admit(self: &Arc<Self>, instance: u64, peer: Ipv4Addr) -> Option<Tracked> {
+        let now = (self.clock)();
+        let mut state = self.lock();
+        for key in [(Some(instance), peer), (None, peer)] {
+            match state.refused.get(&key) {
+                Some(&until) if now < until => return None,
+                Some(_) => {
+                    state.refused.remove(&key);
+                }
+                None => {}
+            }
+        }
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        let cancel = CancellationToken::new();
+        state.live.insert(
+            id,
+            Live {
+                instance,
+                peer,
+                cancel: cancel.clone(),
+            },
+        );
+        drop(state);
+        Some(Tracked {
+            peers: Arc::clone(self),
+            id,
+            cancel,
+        })
+    }
+
+    /// Cancels `peer`'s connections to `instance`, or to every Instance, and refuses the peer there until
+    /// [`DROP_REFUSAL`] from now. Answers how many connections it cancelled.
+    fn drop_peer(&self, instance: Option<u64>, peer: Ipv4Addr) -> usize {
+        let now = (self.clock)();
+        let until = now + DROP_REFUSAL;
+        let mut state = self.lock();
+        state.refused.retain(|_, deadline| now < *deadline);
+        let deadline = state.refused.entry((instance, peer)).or_insert(until);
+        *deadline = (*deadline).max(until);
+        let mut dropped = 0;
+        state.live.retain(|_, live| {
+            let hit = live.peer == peer && instance.is_none_or(|id| id == live.instance);
+            if hit {
+                live.cancel.cancel();
+                dropped += 1;
+            }
+            !hit
+        });
+        dropped
+    }
+}
+
 /// The private routes of this Mac's clones.
 pub(crate) struct Routes {
     admit: Box<dyn Admitter>,
     state: Mutex<State>,
     runtime: OnceLock<Runtime>,
+    peers: Arc<Peers>,
 }
 
 impl Routes {
@@ -166,11 +281,26 @@ impl Routes {
     }
 
     pub(crate) fn with_admitter(admit: Box<dyn Admitter>) -> Self {
+        Self::with_clock(admit, Box::new(Instant::now))
+    }
+
+    fn with_clock(admit: Box<dyn Admitter>, clock: Clock) -> Self {
         Self {
             admit,
             state: Mutex::default(),
             runtime: OnceLock::new(),
+            peers: Arc::new(Peers::new(clock)),
         }
+    }
+
+    /// Closes every live Remote Control connection from WireGuard address `peer` to Instance `instance`, or to every
+    /// Instance when `instance` is `None`, and refuses that peer's new Remote Control connections there for
+    /// [`DROP_REFUSAL`]. Other peers' connections and every Conn route are untouched. Answers how many connections it
+    /// closed; a peer with none is progress.
+    pub(crate) fn drop_peer(&self, instance: Option<u64>, peer: Ipv4Addr) -> usize {
+        let dropped = self.peers.drop_peer(instance, peer);
+        tracing::info!(?instance, %peer, dropped, "Remote Control peer dropped");
+        dropped
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -288,7 +418,11 @@ impl Routes {
         };
         let stop = CancellationToken::new();
         let forward = SocketAddrV4::new(Ipv4Addr::LOCALHOST, at.port());
-        let task = runtime.spawn(serve(listener, forward, stop.clone()));
+        let track = match key.service {
+            Service::Conn => None,
+            Service::RemoteControl => Some((Arc::clone(&self.peers), key.instance)),
+        };
+        let task = runtime.spawn(serve(listener, forward, stop.clone(), track));
         let generation = state.alloc_generation();
         state.open.insert(
             key,
@@ -575,16 +709,43 @@ fn unclaimed_wildcard(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Accepts connections until `stop`, then drops the listener and every connection it carries.
-async fn serve(listener: TcpListener, forward: SocketAddrV4, stop: CancellationToken) {
+/// Accepts connections until `stop`, then drops the listener and every connection it carries. With `track` (a Remote
+/// Control route: its [`Peers`] and Instance) each connection is recorded with its peer, so [`Routes::drop_peer`] can
+/// cancel it, and a peer a drop refuses is closed at once.
+async fn serve(
+    listener: TcpListener,
+    forward: SocketAddrV4,
+    stop: CancellationToken,
+    track: Option<(Arc<Peers>, u64)>,
+) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
             accepted = listener.accept() => match accepted {
-                Ok((client, _)) => {
-                    connections.spawn(carry(client, forward));
-                }
+                Ok((client, peer)) => match &track {
+                    None => {
+                        connections.spawn(carry(client, forward));
+                    }
+                    Some((peers, instance)) => {
+                        let IpAddr::V4(ip) = peer.ip() else {
+                            // The route listens on IPv4 alone.
+                            continue;
+                        };
+                        let Some(tracked) = peers.admit(*instance, ip) else {
+                            tracing::info!(instance, %peer, "Remote Control connection refused after a drop");
+                            drop(client);
+                            continue;
+                        };
+                        connections.spawn(async move {
+                            tokio::select! {
+                                () = tracked.cancel.cancelled() => {}
+                                () = carry(client, forward) => {}
+                            }
+                            drop(tracked);
+                        });
+                    }
+                },
                 Err(error) => {
                     // Such as a full descriptor table: wait for connections to end rather than spin.
                     tracing::warn!(%error, "Conn private route cannot accept");
@@ -1047,7 +1208,61 @@ pub(crate) mod fake {
 
     /// Opens an echo stream through `at` with `bearer`; answers the socket after the response head.
     pub(crate) fn open_stream(at: SocketAddrV4, bearer: &str) -> TcpStream {
-        let mut stream = TcpStream::connect(at).expect("connect");
+        stream_on(TcpStream::connect(at).expect("connect"), at, bearer)
+    }
+
+    /// A connection to `at` from source address `from`, so the route sees `from` as its peer.
+    pub(crate) fn connect_from(from: Ipv4Addr, at: SocketAddrV4) -> TcpStream {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("runtime");
+        let stream = runtime
+            .block_on(async {
+                let socket = TcpSocket::new_v4()?;
+                socket.bind(SocketAddrV4::new(from, 0).into())?;
+                socket.connect(at.into()).await?.into_std()
+            })
+            .expect("connect from the peer address");
+        stream.set_nonblocking(false).expect("blocking");
+        stream
+    }
+
+    /// As [`open_stream`], from peer address `from`.
+    pub(crate) fn open_stream_from(from: Ipv4Addr, at: SocketAddrV4, bearer: &str) -> TcpStream {
+        stream_on(connect_from(from, at), at, bearer)
+    }
+
+    /// Whether the route closes a connection from `from` to `at` without forwarding it: the request is never answered.
+    pub(crate) fn refused_from(from: Ipv4Addr, at: SocketAddrV4, bearer: &str) -> bool {
+        let mut stream = connect_from(from, at);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // A write can meet the route's close already.
+        let _ = write!(
+            stream,
+            "GET /stream HTTP/1.1\r\nHost: {at}\r\nAuthorization: Bearer {bearer}\r\n\r\n"
+        );
+        ended(&mut stream)
+    }
+
+    /// Routes that admit only `listen` and read refusal deadlines from `clock`.
+    pub(crate) fn routes_with_clock(listen: Ipv4Addr, clock: Arc<Mutex<Instant>>) -> Routes {
+        let admit = move |addr| {
+            if addr == listen {
+                Ok(())
+            } else {
+                Err(format!("conn.listen_unsafe: {addr} is not the stand-in"))
+            }
+        };
+        Routes::with_clock(
+            Box::new(FnAdmitter(Box::new(admit))),
+            Box::new(move || *clock.lock().unwrap_or_else(PoisonError::into_inner)),
+        )
+    }
+
+    fn stream_on(mut stream: TcpStream, at: SocketAddrV4, bearer: &str) -> TcpStream {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -1636,5 +1851,158 @@ mod tests {
         assert!(routes.active(7));
         assert_eq!(echo(&mut new_stream, b"still-open"), b"still-open");
         routes.close(7);
+    }
+
+    /// The two peers the drop tests tell apart: loopback and the stand-in private address, each a source address the
+    /// route sees as the connection's peer.
+    const PEER_A: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+    #[test]
+    fn drop_peer_closes_only_that_peers_remote_control_connections_on_that_instance() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let peer_b = listen;
+        let (_rc7, rc7) = claimed_guest(listen, "env-rc-7", &[TOKEN]);
+        let (_rc8, rc8) = claimed_guest(listen, "env-rc-8", &[TOKEN]);
+        let (_conn7, conn7) = claimed_guest(listen, "env-7", &[TOKEN]);
+        let routes = routes_for(listen);
+        routes.open(Key::remote_control(7), rc7.at).unwrap();
+        routes.open(Key::remote_control(8), rc8.at).unwrap();
+        // The Instance's Conn route (Factory's route) is open on the same address beside it.
+        routes.open(7, conn7.at).unwrap();
+
+        let mut a7 = open_stream_from(PEER_A, rc7.at, TOKEN);
+        let mut a7_second = open_stream_from(PEER_A, rc7.at, TOKEN);
+        let mut b7 = open_stream_from(peer_b, rc7.at, TOKEN);
+        let mut a8 = open_stream_from(PEER_A, rc8.at, TOKEN);
+        let mut a_conn = open_stream_from(PEER_A, conn7.at, TOKEN);
+        for stream in [&mut a7, &mut a7_second, &mut b7, &mut a8, &mut a_conn] {
+            assert_eq!(echo(stream, b"before"), b"before");
+        }
+
+        assert_eq!(routes.drop_peer(Some(7), PEER_A), 2);
+        assert!(ended(&mut a7), "the peer's connection closes");
+        assert!(ended(&mut a7_second), "every connection of the peer closes");
+        assert_eq!(echo(&mut b7, b"other peer"), b"other peer");
+        assert_eq!(echo(&mut a8, b"other instance"), b"other instance");
+        assert_eq!(echo(&mut a_conn, b"conn route"), b"conn route");
+        // The Conn route tracks no peer: the dropped peer still connects to it.
+        let mut a_conn_new = open_stream_from(PEER_A, conn7.at, TOKEN);
+        assert_eq!(echo(&mut a_conn_new, b"new conn"), b"new conn");
+        // Another peer still connects to the Instance's Remote Control.
+        let mut b7_new = open_stream_from(peer_b, rc7.at, TOKEN);
+        assert_eq!(echo(&mut b7_new, b"new"), b"new");
+        // A second drop finds nothing left to close.
+        assert_eq!(routes.drop_peer(Some(7), PEER_A), 0);
+        for key in [Key::remote_control(7), Key::remote_control(8), 7.into()] {
+            assert!(routes.active(key), "{key} still forwards");
+        }
+        routes.close(7);
+        routes.close(8);
+    }
+
+    #[test]
+    fn drop_peer_without_an_instance_closes_the_peer_on_every_instance() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let peer_b = listen;
+        let (_rc7, rc7) = claimed_guest(listen, "env-rc-7", &[TOKEN]);
+        let (_rc8, rc8) = claimed_guest(listen, "env-rc-8", &[TOKEN]);
+        let routes = routes_for(listen);
+        routes.open(Key::remote_control(7), rc7.at).unwrap();
+        routes.open(Key::remote_control(8), rc8.at).unwrap();
+        let mut a7 = open_stream_from(PEER_A, rc7.at, TOKEN);
+        let mut a8 = open_stream_from(PEER_A, rc8.at, TOKEN);
+        let mut b7 = open_stream_from(peer_b, rc7.at, TOKEN);
+        let mut b8 = open_stream_from(peer_b, rc8.at, TOKEN);
+
+        assert_eq!(routes.drop_peer(None, PEER_A), 2);
+        assert!(ended(&mut a7));
+        assert!(ended(&mut a8));
+        assert_eq!(echo(&mut b7, b"seven"), b"seven");
+        assert_eq!(echo(&mut b8, b"eight"), b"eight");
+        assert!(refused_from(PEER_A, rc7.at, TOKEN));
+        assert!(refused_from(PEER_A, rc8.at, TOKEN));
+        routes.close(7);
+        routes.close(8);
+    }
+
+    #[test]
+    fn a_dropped_peer_is_refused_for_70_seconds_then_accepted() {
+        assert_eq!(DROP_REFUSAL, Duration::from_secs(70));
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let peer_b = listen;
+        let (_rc7, rc7) = claimed_guest(listen, "env-rc-7", &[TOKEN]);
+        let (_rc8, rc8) = claimed_guest(listen, "env-rc-8", &[TOKEN]);
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let routes = routes_with_clock(listen, Arc::clone(&now));
+        routes.open(Key::remote_control(7), rc7.at).unwrap();
+        routes.open(Key::remote_control(8), rc8.at).unwrap();
+        let advance = |by: Duration| *now.lock().unwrap() += by;
+
+        assert_eq!(routes.drop_peer(Some(7), PEER_A), 0);
+        assert!(refused_from(PEER_A, rc7.at, TOKEN), "refused at once");
+        // Only that peer, and only on that Instance.
+        let mut b7 = open_stream_from(peer_b, rc7.at, TOKEN);
+        assert_eq!(echo(&mut b7, b"b"), b"b");
+        let mut a8 = open_stream_from(PEER_A, rc8.at, TOKEN);
+        assert_eq!(echo(&mut a8, b"a8"), b"a8");
+
+        advance(DROP_REFUSAL - Duration::from_millis(1));
+        assert!(
+            refused_from(PEER_A, rc7.at, TOKEN),
+            "refused until the deadline"
+        );
+        advance(Duration::from_millis(1));
+        let mut a7 = open_stream_from(PEER_A, rc7.at, TOKEN);
+        assert_eq!(echo(&mut a7, b"after"), b"after");
+
+        // A drop on every Instance refuses the peer everywhere for 70 s; a later drop on one Instance runs its own
+        // deadline from its own time.
+        assert_eq!(routes.drop_peer(None, PEER_A), 2);
+        advance(Duration::from_secs(30));
+        routes.drop_peer(Some(8), PEER_A);
+        advance(Duration::from_secs(39));
+        assert!(refused_from(PEER_A, rc7.at, TOKEN));
+        assert!(refused_from(PEER_A, rc8.at, TOKEN));
+        advance(Duration::from_secs(1));
+        let mut a7 = open_stream_from(PEER_A, rc7.at, TOKEN);
+        assert_eq!(echo(&mut a7, b"seven"), b"seven");
+        assert!(
+            refused_from(PEER_A, rc8.at, TOKEN),
+            "the later drop on 8 still runs"
+        );
+        advance(Duration::from_secs(30));
+        let mut a8 = open_stream_from(PEER_A, rc8.at, TOKEN);
+        assert_eq!(echo(&mut a8, b"eight"), b"eight");
+        routes.close(7);
+        routes.close(8);
+    }
+
+    #[test]
+    fn the_drop_action_reads_its_params() {
+        let routes = routes_for(Ipv4Addr::new(10, 0, 0, 1));
+        let ok =
+            super::super::drop_peer(&routes, &serde_json::json!({"peer_ip": "10.44.0.9"})).unwrap();
+        assert_eq!(ok, serde_json::json!({"dropped": 0}));
+        let ok = super::super::drop_peer(
+            &routes,
+            &serde_json::json!({"instance_id": 7, "peer_ip": "10.44.0.9"}),
+        )
+        .unwrap();
+        assert_eq!(ok, serde_json::json!({"dropped": 0}));
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"peer_ip": "nope"}),
+            serde_json::json!({"peer_ip": "::1"}),
+            serde_json::json!({"peer_ip": "10.44.0.9", "instance_id": "7"}),
+        ] {
+            let error = super::super::drop_peer(&routes, &params).unwrap_err();
+            assert_eq!(error.code(), "remote_control.params_invalid", "{params}");
+        }
     }
 }
