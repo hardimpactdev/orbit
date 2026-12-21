@@ -3,6 +3,15 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
+/// Minimal interface `VideoPipeline` needs from its encoder (real `H264Encoder` or test stub).
+protocol FrameEncoder: AnyObject {
+    var usingHardwareAcceleration: Bool { get }
+    func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, forceKeyFrame: Bool) -> OSStatus
+    func invalidate()
+}
+
+extension H264Encoder: FrameEncoder {}
+
 /// Where the pipeline's messages and frames go. Called on the pipeline's queue.
 protocol VideoSink: AnyObject {
     func pipelineSend(_ message: HelperMessage)
@@ -172,7 +181,7 @@ final class VideoPipeline: @unchecked Sendable {
     private var encodedHeight = 0
     private var active = false
     private var captureAllowed = false
-    private var encoder: H264Encoder?
+    private var encoder: FrameEncoder?
     private var capture: ScreenCapture?
     private var captureGeneration = 0
     private var captureRunning = false
@@ -615,9 +624,14 @@ final class VideoPipeline: @unchecked Sendable {
         guard active, frameEpoch == epoch else { return }
         let wasForcedKeyFrame = inFlightForcedKeyFrame
         inFlightForcedKeyFrame = false
+        var retryStaticKeyFrame = false
         defer {
-            if active, frameEpoch == epoch, !displayBusy, let next = frameGuard.finish() {
-                encodeNow(next)
+            if active, frameEpoch == epoch, !displayBusy {
+                if let next = frameGuard.finish() {
+                    encodeNow(next)
+                } else if retryStaticKeyFrame {
+                    requestKeyframe()
+                }
             }
         }
         switch output {
@@ -625,7 +639,10 @@ final class VideoPipeline: @unchecked Sendable {
             noteEncodeFailure(status)
             forceKeyFrame = true
         case .dropped:
-            if awaitingKeyFrame || wasForcedKeyFrame { forceKeyFrame = true }
+            if awaitingKeyFrame || wasForcedKeyFrame {
+                forceKeyFrame = true
+                retryStaticKeyFrame = true
+            }
         case let .frame(frame):
             let payloadBytes = max(0, frame.frame.count - ScreenProtocol.lengthPrefixBytes - 1)
             if frame.isKeyFrame {
@@ -643,9 +660,11 @@ final class VideoPipeline: @unchecked Sendable {
                 metrics.recordFrame(payloadBytes: payloadBytes, encodeNanos: frame.encodeNanos, isKeyFrame: true)
                 sink?.pipelineSend(.keyFrame, frame: frame.frame)
             } else {
-                if wasForcedKeyFrame { forceKeyFrame = true }
-                guard !awaitingKeyFrame else {
+                if awaitingKeyFrame || wasForcedKeyFrame {
                     forceKeyFrame = true
+                    retryStaticKeyFrame = true
+                }
+                guard !awaitingKeyFrame else {
                     return
                 }
                 encodeFailures = 0
@@ -653,6 +672,36 @@ final class VideoPipeline: @unchecked Sendable {
                 sink?.pipelineSend(.deltaFrame, frame: frame.frame)
             }
         }
+    }
+
+    // MARK: Testing
+
+    /// Configures an active single-epoch pipeline with an injected encoder for unit tests.
+    func startForTesting(
+        encoder: FrameEncoder,
+        width: Int,
+        height: Int,
+        forceKeyFrame: Bool = true,
+        awaitingKeyFrame: Bool = true
+    ) {
+        active = true
+        captureAllowed = true
+        encodedWidth = width
+        encodedHeight = height
+        epoch = 1
+        self.encoder = encoder
+        self.forceKeyFrame = forceKeyFrame
+        self.awaitingKeyFrame = awaitingKeyFrame
+        frameGuard.reset()
+        inFlightForcedKeyFrame = false
+    }
+
+    func deliverCapturedForTesting(_ pixelBuffer: CVPixelBuffer) {
+        captured(pixelBuffer, generation: captureGeneration)
+    }
+
+    func deliverEncodedForTesting(_ output: H264Encoder.Output, epoch frameEpoch: UInt64 = 1) {
+        encoded(output, epoch: frameEpoch)
     }
 
     private func startStatsTimer() {

@@ -194,4 +194,132 @@ final class FrameGuardTests: XCTestCase {
         XCTAssertEqual(finalFrames, 65)
         XCTAssertEqual(finalKeyframes, 1, "periodic keyframes must stay disabled within the 30 s backstop")
     }
+
+    func testDroppedForcedKeyframeRecoversOnStaticScreenWithoutNewCaptures() {
+        final class RecordingSink: VideoSink {
+            var onKeyFrame: (() -> Void)?
+            var keyFrames = 0
+            var avcConfigs = 0
+            var deltaFrames = 0
+
+            func pipelineSend(_ message: HelperMessage) {}
+            func pipelineDisplayWillChange() {}
+            func pipelineSend(_ kind: Connection.Kind, frame: Data) {
+                switch kind {
+                case .avcConfig: avcConfigs += 1
+                case .keyFrame:
+                    keyFrames += 1
+                    onKeyFrame?()
+                case .deltaFrame: deltaFrames += 1
+                case .json: break
+                }
+            }
+        }
+
+        final class DropFirstForcedEncoder: FrameEncoder {
+            let usingHardwareAcceleration = false
+            private let queue: DispatchQueue
+            private let real: H264Encoder
+            private let deliver: (H264Encoder.Output) -> Void
+            private var droppedOnce = false
+            private(set) var forcedCalls = 0
+
+            init(queue: DispatchQueue, width: Int, height: Int, deliver: @escaping (H264Encoder.Output) -> Void) {
+                self.queue = queue
+                self.deliver = deliver
+                self.real = H264Encoder(width: width, height: height, fps: 60, preferHardware: false) { output in
+                    queue.async { deliver(output) }
+                }
+                XCTAssertEqual(real.open(), noErr)
+            }
+
+            func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, forceKeyFrame: Bool) -> OSStatus {
+                if forceKeyFrame {
+                    forcedCalls += 1
+                    if !droppedOnce {
+                        droppedOnce = true
+                        queue.async { self.deliver(.dropped) }
+                        return noErr
+                    }
+                }
+                return real.encode(pixelBuffer, pts: pts, forceKeyFrame: forceKeyFrame)
+            }
+
+            func invalidate() {
+                real.invalidate()
+            }
+        }
+
+        var pixelBuffer: CVPixelBuffer?
+        XCTAssertEqual(
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                320,
+                240,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                nil,
+                &pixelBuffer
+            ),
+            kCVReturnSuccess
+        )
+        guard let buffer = pixelBuffer else { return }
+
+        // 1. Initial forced IDR dropped on a static screen (no subsequent captures).
+        let queue1 = DispatchQueue(label: "test.static.initial")
+        let pipeline1 = VideoPipeline(queue: queue1, owner: 1)
+        let sink1 = RecordingSink()
+        let initialIDR = expectation(description: "initial dropped forced IDR retries without new captures")
+        sink1.onKeyFrame = { initialIDR.fulfill() }
+        pipeline1.sink = sink1
+        let encoder1 = DropFirstForcedEncoder(queue: queue1, width: 320, height: 240) { output in
+            pipeline1.deliverEncodedForTesting(output)
+        }
+        defer { queue1.sync { encoder1.invalidate() } }
+
+        queue1.async {
+            pipeline1.startForTesting(encoder: encoder1, width: 320, height: 240, forceKeyFrame: true, awaitingKeyFrame: true)
+            pipeline1.deliverCapturedForTesting(buffer)
+        }
+        wait(for: [initialIDR], timeout: 2.0)
+        queue1.sync {
+            XCTAssertEqual(encoder1.forcedCalls, 2)
+            XCTAssertEqual(sink1.avcConfigs, 1)
+            XCTAssertEqual(sink1.keyFrames, 1)
+        }
+
+        // 2. Mid-stream requestKeyframe() dropped on a static screen retries via the 250 ms throttle.
+        let queue2 = DispatchQueue(label: "test.static.midstream")
+        let pipeline2 = VideoPipeline(queue: queue2, owner: 2)
+        let sink2 = RecordingSink()
+        let seedDone = expectation(description: "initial seed frame encoded")
+        let throttledIDR = expectation(description: "mid-stream dropped forced IDR retries after 250 ms")
+        sink2.onKeyFrame = { seedDone.fulfill() }
+        pipeline2.sink = sink2
+        let encoder2 = DropFirstForcedEncoder(queue: queue2, width: 320, height: 240) { output in
+            pipeline2.deliverEncodedForTesting(output)
+        }
+        defer { queue2.sync { encoder2.invalidate() } }
+
+        queue2.async {
+            pipeline2.startForTesting(encoder: encoder2, width: 320, height: 240, forceKeyFrame: false, awaitingKeyFrame: false)
+            // Seed `latest` with one capture (the encoder's first frame is an IDR), then stop capturing.
+            pipeline2.deliverCapturedForTesting(buffer)
+        }
+        wait(for: [seedDone], timeout: 2.0)
+
+        var requestStarted: UInt64 = 0
+        queue2.async {
+            sink2.onKeyFrame = { throttledIDR.fulfill() }
+            requestStarted = DispatchTime.now().uptimeNanoseconds
+            pipeline2.requestKeyframe()
+        }
+        wait(for: [throttledIDR], timeout: 2.0)
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- requestStarted) / 1_000_000.0
+        queue2.sync {
+            XCTAssertGreaterThanOrEqual(elapsedMs, 200.0, "retry should respect the 250 ms throttle")
+            XCTAssertEqual(encoder2.forcedCalls, 2)
+            XCTAssertEqual(sink2.avcConfigs, 2)
+            XCTAssertEqual(sink2.keyFrames, 2)
+        }
+    }
 }
