@@ -429,7 +429,11 @@ pub async fn record_awake(state: &AppState, i: &Instance) -> Result<(), String> 
     super::conn::revoke_pending(state, i).await?;
     idb::set_power(i.id, power::AWAKE, Utc::now())
         .await
-        .map_err(db_err)
+        .map_err(db_err)?;
+    crate::db::annotations::Resend::Instance(i.id)
+        .after_commit()
+        .await;
+    Ok(())
 }
 
 /// Follow the current node's observation after serializing it with Instance Operations and Conn holds.

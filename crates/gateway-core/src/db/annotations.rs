@@ -27,6 +27,7 @@
 //! not own. Each write and read asks [`Attempts`] whether it still exists; a missing row is no binding.
 
 mod delivery;
+pub(crate) use delivery::Resend;
 
 use std::future::Future;
 
@@ -1308,6 +1309,7 @@ pub fn resume_from(token: &str, log: &ChangeLog, scope: &CursorScope<'_>) -> Opt
 
 #[cfg(test)]
 mod tests {
+    mod resend;
     use super::*;
     use crate::db::projects::{ProjectFields, insert_project};
 
