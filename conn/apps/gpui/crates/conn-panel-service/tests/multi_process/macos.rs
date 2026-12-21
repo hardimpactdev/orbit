@@ -38,6 +38,9 @@ const CONFIG_ENV: &str = "CONN_PANEL_SERVICE_TEST_CONFIG";
 #[path = "relays.rs"]
 mod relays;
 
+#[path = "mcp_nodes.rs"]
+mod mcp_nodes;
+
 /// Every service pid seen, checked gone at the end.
 static SERVICES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -91,8 +94,8 @@ const SCENARIOS: &[(&str, fn())] = &[
         a_service_whose_directory_was_removed_still_exits,
     ),
     (
-        "a_v1_service_is_replaced_by_a_v2_client",
-        relays::a_v1_service_is_replaced_by_a_v2_client,
+        "v1_and_v2_services_are_replaced_by_a_v3_client",
+        relays::v1_and_v2_services_are_replaced_by_a_v3_client,
     ),
     (
         "api_send_survives_a_killed_shell_and_observations_follow_their_owner",
@@ -121,6 +124,26 @@ const SCENARIOS: &[(&str, fn())] = &[
     (
         "forwarded_requests_are_never_replayed",
         relays::forwarded_requests_are_never_replayed,
+    ),
+    (
+        "mcp_servers_survive_a_killed_shell_and_the_editor_follows_its_shell",
+        mcp_nodes::mcp_servers_survive_a_killed_shell_and_the_editor_follows_its_shell,
+    ),
+    (
+        "every_close_path_stops_all_mcp_children_in_parallel",
+        mcp_nodes::every_close_path_stops_all_mcp_children_in_parallel,
+    ),
+    (
+        "a_waiting_mcp_write_never_stalls_revocation_or_the_exit",
+        mcp_nodes::a_waiting_mcp_write_never_stalls_revocation_or_the_exit,
+    ),
+    (
+        "the_nodes_relay_pairs_keeps_its_lease_across_a_killed_shell_and_is_revoked",
+        mcp_nodes::the_nodes_relay_pairs_keeps_its_lease_across_a_killed_shell_and_is_revoked,
+    ),
+    (
+        "the_nodes_relay_dials_wss_for_an_https_origin",
+        mcp_nodes::the_nodes_relay_dials_wss_for_an_https_origin,
     ),
 ];
 
@@ -207,6 +230,10 @@ fn config(root: Option<&Path>) -> SessionConfig {
         requests_store_root: None,
         requests_origin: None,
         requests_scope: None,
+        mcp_store_path: None,
+        mcp_context: None,
+        mcp_editor_visible: false,
+        nodes_route: None,
     }
 }
 
@@ -334,8 +361,8 @@ fn run_direct(args: &[OsString]) -> (ExitStatus, String) {
 // The shell role
 // ---------------------------------------------------------------------------------------------
 
-/// Connects, creates one session, prints `<service pid> <snapshot JSON>`, then waits to be
-/// killed.
+/// Connects, creates one session, prints `<service pid> <snapshot JSON>`, then sends the
+/// commands it reads on stdin until it is killed.
 fn shell_role() {
     let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("dir"));
     let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("root"));
@@ -355,8 +382,18 @@ fn shell_role() {
         serde_json::to_string(&session).expect("json")
     );
     std::io::stdout().flush().expect("flush");
+    // Each line on stdin is a command for the service, sent as this shell's own (the tests send
+    // only unanswered ones). At the end of stdin the shell waits to be killed.
     let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
+    while std::io::stdin()
+        .read_line(&mut line)
+        .is_ok_and(|read| read > 0)
+    {
+        if let Ok(command) = serde_json::from_str::<ShellToService>(line.trim()) {
+            client.send(&command).expect("send");
+        }
+        line.clear();
+    }
     std::thread::sleep(Duration::from_secs(3600));
 }
 

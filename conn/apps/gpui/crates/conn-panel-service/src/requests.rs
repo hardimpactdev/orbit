@@ -290,6 +290,10 @@ mod tests {
             requests_store_root: Some("/nonexistent-root".into()),
             requests_origin: None,
             requests_scope: None,
+            mcp_store_path: None,
+            mcp_context: None,
+            mcp_editor_visible: false,
+            nodes_route: None,
         }
     }
 

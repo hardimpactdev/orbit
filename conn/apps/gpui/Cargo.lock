@@ -1647,9 +1647,11 @@ name = "conn-panel-service"
 version = "0.1.0"
 dependencies = [
  "conn-api-client",
+ "conn-mcp-client",
  "conn-orbit",
  "conn-panel-service-proto",
  "conn-web",
+ "futures",
  "libc",
  "serde",
  "serde_json",
@@ -1657,6 +1659,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
+ "url",
+ "uuid",
 ]
 
 [[package]]

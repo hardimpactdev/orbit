@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -322,13 +323,34 @@ impl McpServerStore {
         STORE_REVISION.load(Ordering::Acquire)
     }
 
-    /// Serializes concurrent in-process writers, loads the latest store from `path` (failing on
-    /// unreadable/malformed files), applies `change`, and atomically writes the result.
+    /// Serializes concurrent writers, in this process and in every other process, loads the
+    /// latest store from `path` (failing on unreadable/malformed files), applies `change`, and
+    /// atomically writes the result.
+    ///
+    /// The cross-process lock is `flock` on `<resolved target>.lock`, where the target is `path`
+    /// with its symlink (if any) and its folder resolved, so a writer through a symlink alias and
+    /// a writer through the direct path take the same lock. It is waited for at most
+    /// [`STORE_LOCK_TIMEOUT`].
     pub fn transact_file<T>(
         path: &Path,
         project_key: &str,
         change: impl FnOnce(&mut Self, &str) -> Result<T, String>,
     ) -> Result<(Self, T), String> {
+        Self::transact_file_with(path, project_key, StoreLockWait::default(), change)
+    }
+
+    /// [`Self::transact_file`] with a bounded, cancellable wait for the cross-process lock: the
+    /// lock is polled (`LOCK_EX | LOCK_NB`) until `wait.timeout`, and the wait ends early, with
+    /// [`STORE_LOCK_CANCELLED`], once `wait.cancelled` returns `true`. Hold no other lock while
+    /// calling it, and revalidate any authority the change depends on inside `change`, which
+    /// runs under the lock before anything is written.
+    pub fn transact_file_with<T>(
+        path: &Path,
+        project_key: &str,
+        wait: StoreLockWait<'_>,
+        change: impl FnOnce(&mut Self, &str) -> Result<T, String>,
+    ) -> Result<(Self, T), String> {
+        let _file_lock = file_lock::acquire(&store_lock_path(path)?, &wait)?;
         let _guard = STORE_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -417,6 +439,121 @@ impl McpServerStore {
         let json =
             serde_json::to_vec_pretty(self).map_err(|e| format!("could not save servers: {e}"))?;
         replace_file(path, &json, write).map_err(|e| format!("could not save servers: {e}"))
+    }
+}
+
+/// How long [`McpServerStore::transact_file`] waits for another writer's lock.
+pub const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a waiting writer tries the lock again.
+const STORE_LOCK_POLL: Duration = Duration::from_millis(10);
+/// The error of a lock wait that was cancelled.
+pub const STORE_LOCK_CANCELLED: &str = "The MCP server settings changed hands; nothing was saved.";
+/// The error of a lock wait that ran out of time.
+pub const STORE_LOCK_BUSY: &str = "could not save servers: another writer holds the settings";
+
+/// How a writer waits for the store's cross-process lock.
+#[derive(Clone, Copy)]
+pub struct StoreLockWait<'a> {
+    /// The longest wait.
+    pub timeout: Duration,
+    /// Polled between attempts: `true` gives up at once.
+    pub cancelled: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl Default for StoreLockWait<'_> {
+    fn default() -> Self {
+        Self {
+            timeout: STORE_LOCK_TIMEOUT,
+            cancelled: &|| false,
+        }
+    }
+}
+
+impl std::fmt::Debug for StoreLockWait<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreLockWait")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `<resolved target>.lock` for the store at `path`: a symlink is followed to its target, and
+/// the target's folder is canonicalized, so every alias of one file names one lock. The folder
+/// is created when it is missing, as a first save would.
+///
+/// # Errors
+///
+/// A dangling symlink, or a folder that cannot be created or resolved.
+pub fn store_lock_path(path: &Path) -> Result<PathBuf, String> {
+    let error = |e: io::Error| format!("could not save servers: {e}");
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).map_err(error)?,
+        Ok(_) => path.to_path_buf(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(err) => return Err(error(err)),
+    };
+    let dir = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(error)?;
+    let dir = std::fs::canonicalize(dir).map_err(error)?;
+    let name = target.file_name().map_or_else(
+        || "store".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    Ok(dir.join(format!("{name}.lock")))
+}
+
+#[cfg(unix)]
+mod file_lock {
+    use super::{STORE_LOCK_BUSY, STORE_LOCK_CANCELLED, STORE_LOCK_POLL, StoreLockWait};
+    use nix::errno::Errno;
+    use nix::fcntl::{Flock, FlockArg};
+    use std::fs::File;
+    use std::path::Path;
+    use std::time::Instant;
+
+    /// Holds the lock until dropped.
+    pub(super) struct Held(#[expect(dead_code, reason = "held for its drop")] Flock<File>);
+
+    pub(super) fn acquire(path: &Path, wait: &StoreLockWait<'_>) -> Result<Held, String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let deadline = Instant::now() + wait.timeout;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("could not save servers: {e}"))?;
+        loop {
+            if (wait.cancelled)() {
+                return Err(STORE_LOCK_CANCELLED.into());
+            }
+            match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                Ok(held) => return Ok(Held(held)),
+                Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) => file = back,
+                Err((_, errno)) => return Err(format!("could not save servers: {errno}")),
+            }
+            if Instant::now() >= deadline {
+                return Err(STORE_LOCK_BUSY.into());
+            }
+            std::thread::sleep(STORE_LOCK_POLL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod file_lock {
+    use super::StoreLockWait;
+    use std::path::Path;
+
+    pub(super) struct Held;
+
+    pub(super) fn acquire(_path: &Path, _wait: &StoreLockWait<'_>) -> Result<Held, String> {
+        Ok(Held)
     }
 }
 

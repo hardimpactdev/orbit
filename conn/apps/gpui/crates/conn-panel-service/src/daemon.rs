@@ -20,14 +20,27 @@
 //!   that shell goes away (disconnect, supersession, a stalled writer) the page gets
 //!   `503 shell_detached_in_flight`, and when a connected shell does not answer in time,
 //!   `504 shell_reply_timeout` (a late answer is dropped).
+//! - **MCP and Nodes.** A session holding the bridge switch gets an MCP host; one whose trusted
+//!   registration binds an Orbit route at a mounted origin also gets the Nodes relay. Both
+//!   follow the configuration: losing the switch, the store, the route or the origin tears them
+//!   down, and a new context or upstream key revokes the Nodes selection. When no shell holds a
+//!   session its MCP editor is hidden and a previewed legacy assignment is forgotten; the
+//!   attaching shell's configuration is authoritative again. MCP servers and a paired broker
+//!   connection otherwise outlive the shell. Closing a session (`CloseSession`, its grace
+//!   running out, or the exit) fences its MCP host and stops its servers in parallel, bounded by
+//!   [`MCP_TEARDOWN`].
 //! - **Exit.** On `ShutdownService`, a first-frame `SHUTDOWN` (`replaced`), `SIGTERM`, or no
 //!   session for the idle timeout, the core closes every bridge, tells the shell
-//!   `ServiceExiting`, and returns; [`run`] then stops the acceptor and removes the socket. The
-//!   runtime is shut down with a bound, so a store operation blocked on another process's file
-//!   lock never holds the exit. The caller drops the lock last.
+//!   `ServiceExiting`, stops every MCP server (bounded), and returns; [`run`] then stops the
+//!   acceptor and removes the socket. The runtime is shut down with a bound, so a store operation
+//!   blocked on another process's file lock never holds the exit. The caller drops the lock
+//!   last.
 
 use crate::channel::channel_name;
 use crate::http::{BridgeServer, HttpLimits, validate_config};
+use crate::mcp::McpHost;
+use crate::nodes::Relay;
+use crate::overrides::NodesOverrides;
 use crate::relay::{Capture, ForwardFailure, ForwardResult, RelayEvent, RelayLimits, RelayShared};
 use crate::sse;
 use crate::state::{ServiceState, SessionEntry, ShellGeneration};
@@ -50,6 +63,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 
 /// How long a session waits for a shell to attach it after its shell left (`--disconnect-grace-ms`).
 pub const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(20);
@@ -69,6 +83,9 @@ const ACCEPTOR_JOIN_BUDGET: Duration = Duration::from_secs(3);
 const EVENT_QUEUE: usize = 1024;
 /// How often the core looks at its timers.
 const TICK: Duration = Duration::from_millis(50);
+/// How long closing sessions may take to stop their MCP servers at the exit: each server gets a
+/// bounded `SIGTERM` → `SIGKILL` → wait, all in parallel.
+pub const MCP_TEARDOWN: Duration = Duration::from_secs(9);
 /// How long the runtime's shutdown waits for blocking work (a store operation stuck on another
 /// process's lock) before the exit goes on without it.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(1);
@@ -92,6 +109,8 @@ pub struct DaemonConfig {
     pub relay_limits: RelayLimits,
     /// The Orbit Hub as `/api/send` screens it.
     pub hub: Arc<HubIdentity>,
+    /// Where the Nodes relay reads the Nodes list (only tests change it).
+    pub nodes: NodesOverrides,
     /// Polled by the core: `true` stops the service (the `SIGTERM` flag).
     pub terminate_requested: fn() -> bool,
 }
@@ -109,6 +128,7 @@ impl DaemonConfig {
             http_limits: HttpLimits::default(),
             relay_limits: RelayLimits::default(),
             hub: Arc::new(HubIdentity::default()),
+            nodes: NodesOverrides::default(),
             terminate_requested: || false,
         }
     }
@@ -461,6 +481,9 @@ struct Core {
     relay: Arc<RelayShared>,
     next_forward: u64,
     terminate_requested: fn() -> bool,
+    nodes: NodesOverrides,
+    /// MCP hosts of closed sessions, stopping their servers.
+    teardowns: JoinSet<()>,
 }
 
 impl Core {
@@ -474,6 +497,8 @@ impl Core {
             relay,
             next_forward: 1,
             terminate_requested: config.terminate_requested,
+            nodes: config.nodes.clone(),
+            teardowns: JoinSet::new(),
         }
     }
 
@@ -510,14 +535,19 @@ impl Core {
         let now = Instant::now();
         match event {
             Event::ShellArrived(connection) => {
-                let (generation, _) = self.state.connect_shell(now);
+                let (generation, superseded) = self.state.connect_shell(now);
+                if superseded.is_some() {
+                    self.on_detached();
+                }
                 if let Some(old) = self.shell.take() {
                     drop_shell(old);
                 }
                 match Shell::start(connection, generation, &self.events) {
                     Ok(shell) => self.shell = Some(shell),
                     Err(_) => {
-                        self.state.shell_lost(generation, now);
+                        if self.state.shell_lost(generation, now) {
+                            self.on_detached();
+                        }
                     }
                 }
                 None
@@ -541,10 +571,11 @@ impl Core {
             return Some(ExitReason::Terminated);
         }
         let now = Instant::now();
+        while self.teardowns.try_join_next().is_some() {}
         for entry in self.state.expire(now) {
             let session_id = entry.snapshot.session_id;
             // The bridge closes as the entry drops, and what waited in its queue ends.
-            drop(entry);
+            self.close_entry(entry);
             self.send(ServiceToShell::SessionClosed {
                 request_id: None,
                 session_id,
@@ -581,10 +612,101 @@ impl Core {
 
     /// The shell of `generation` is gone, if it is the active one.
     fn lose(&mut self, generation: ShellGeneration, now: Instant) {
-        if self.state.shell_lost(generation, now)
-            && let Some(shell) = self.shell.take()
-        {
-            drop_shell(shell);
+        if self.state.shell_lost(generation, now) {
+            self.on_detached();
+            if let Some(shell) = self.shell.take() {
+                drop_shell(shell);
+            }
+        }
+    }
+
+    /// No shell holds any session now: every MCP editor is hidden and a previewed legacy
+    /// assignment forgotten at once. MCP servers and Nodes connections stay.
+    fn on_detached(&mut self) {
+        for entry in self.state.iter_mut() {
+            entry.server.bridge.set_attached(false);
+            entry.snapshot.config.mcp_editor_visible = false;
+            if let Some(host) = entry.server.bridge.shared().mcp() {
+                host.detached();
+            }
+        }
+    }
+
+    /// Closes a removed session: its MCP host is fenced and its servers stopped in the
+    /// background (the exit waits for them), and its bridge and Nodes relay close as it drops.
+    fn close_entry(&mut self, entry: SessionEntry<Session>) {
+        if let Some(host) = entry.server.bridge.replace_mcp(None) {
+            host.revoke();
+            self.teardowns.spawn(async move { host.teardown().await });
+        }
+        drop(entry);
+    }
+
+    /// Starts, keeps, rebinds or ends a session's MCP host and Nodes relay to match its
+    /// configuration, `old` being the one it replaced.
+    fn sync_grants(&mut self, session_id: BridgeSessionId, old: Option<&SessionConfig>) {
+        let Some(entry) = self.state.get(session_id) else {
+            return;
+        };
+        let config = &entry.snapshot.config;
+        let bridge = &entry.server.bridge;
+        // MCP: the switch and a store. A new store is a new host.
+        let store = config
+            .capabilities
+            .api_send
+            .then(|| {
+                crate::overrides::mcp_store_path_for_build(config)
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+        let store_changed = old.is_some_and(|old| old.mcp_store_path != config.mcp_store_path);
+        let mut retired = None;
+        match (bridge.shared().mcp(), store) {
+            (Some(host), Some(_)) if !store_changed => {
+                host.bind(config.mcp_context.as_ref(), config.mcp_editor_visible);
+            }
+            (current, Some(store)) => {
+                let host = McpHost::start(store);
+                host.bind(config.mcp_context.as_ref(), config.mcp_editor_visible);
+                retired = bridge.replace_mcp(Some(host));
+                debug_assert_eq!(current.is_some(), retired.is_some(), "one host at a time");
+            }
+            (Some(_), None) => retired = bridge.replace_mcp(None),
+            (None, None) => {}
+        }
+        // Nodes: the switch, a positive route and a mounted origin other than the bridge's own.
+        let own = bridge.own_origin();
+        let wanted = config
+            .nodes_route
+            .filter(|_| config.capabilities.api_send)
+            .zip(config.mounted_origin.as_deref());
+        let current = bridge.shared().nodes();
+        let keys_changed = old.is_some_and(|old| {
+            old.context_key != config.context_key || old.upstream_key != config.upstream_key
+        });
+        match (current, wanted) {
+            (Some(relay), Some((route, origin))) if relay.serves(origin, route, &own) => {
+                if keys_changed {
+                    relay.revoke("Panel context changed");
+                }
+            }
+            (current, wanted) => {
+                if let Some(relay) = current {
+                    relay.revoke(if config.capabilities.api_send {
+                        "Panel target changed"
+                    } else {
+                        "Nodes relay grant revoked"
+                    });
+                }
+                let relay =
+                    wanted.and_then(|(route, origin)| Relay::new(origin, route, &own, &self.nodes));
+                bridge.replace_nodes(relay);
+            }
+        }
+        if let Some(host) = retired {
+            host.revoke();
+            self.teardowns.spawn(async move { host.teardown().await });
         }
     }
 
@@ -768,7 +890,10 @@ impl Core {
                 hub.push(&sse::status_event(config.orbit_tasks_status));
             }
         }
-        Some(entry.snapshot.clone())
+        self.sync_grants(session_id, Some(&old));
+        self.state
+            .get(session_id)
+            .map(|entry| entry.snapshot.clone())
     }
 
     /// Checks a configuration for `session_id`; the error is the answer.
@@ -847,8 +972,16 @@ impl Core {
             );
             return;
         }
-        if let Some(config) = config {
-            self.apply_config(session_id, config, false);
+        if let Some(entry) = self.state.get(session_id) {
+            entry.server.bridge.set_attached(true);
+        }
+        match config {
+            Some(config) => {
+                self.apply_config(session_id, config, false);
+            }
+            // The configuration the service holds is authoritative again: its MCP context, and
+            // an editor hidden since no shell held the session.
+            None => self.sync_grants(session_id, None),
         }
         let Some(entry) = self.state.get(session_id) else {
             return;
@@ -922,6 +1055,7 @@ impl Core {
                                 grace: VecDeque::new(),
                             },
                         );
+                        self.sync_grants(session_id, None);
                         self.send(ServiceToShell::SessionCreated {
                             request_id,
                             session: snapshot,
@@ -985,7 +1119,7 @@ impl Core {
                 session_id,
             } => match self.state.remove(session_id, Instant::now()) {
                 Some(entry) => {
-                    drop(entry);
+                    self.close_entry(entry);
                     self.send(ServiceToShell::SessionClosed {
                         request_id: Some(request_id),
                         session_id,
@@ -1009,14 +1143,88 @@ impl Core {
                 forward_id,
                 outcome,
             } => self.forward_reply(forward_id, outcome),
+            ShellToService::SetMcpContext {
+                request_id,
+                session_id,
+                context,
+            } => self.update_with(request_id, session_id, |config| {
+                config.mcp_context = context
+            }),
+            ShellToService::SetMcpEditorVisible {
+                request_id,
+                session_id,
+                visible,
+            } => self.update_with(request_id, session_id, |config| {
+                config.mcp_editor_visible = visible;
+            }),
+            ShellToService::NotifyNodesUserInput {
+                session_id,
+                input_monotonic_ms,
+            } => {
+                if let Some(relay) = self.attached_relay(session_id) {
+                    // Checked against the kernel clock now: a notice that arrives late never
+                    // restarts the window.
+                    relay.user_input_at(input_monotonic_ms, conn_web::monotonic_clock_ms());
+                }
+            }
+            ShellToService::RevokeNodes { session_id, reason } => {
+                if let Some(relay) = self.attached_relay(session_id) {
+                    relay.revoke(&reason);
+                }
+            }
             ShellToService::ShutdownService => return Some(ExitReason::ShutdownRequested),
         }
         None
     }
 
-    /// Closes every bridge, tells the shell, and waits (bounded) for the message to go out.
+    /// The Nodes relay of a session the active shell holds; otherwise the shell hears why.
+    fn attached_relay(&mut self, session_id: BridgeSessionId) -> Option<Relay> {
+        let refusal = match self.state.get(session_id) {
+            None => (
+                ErrorCode::UnknownSession,
+                format!("no session {}", session_id.0),
+            ),
+            Some(entry) if entry.detached_since.is_some() => (
+                ErrorCode::NotAttached,
+                format!("attach session {} first", session_id.0),
+            ),
+            Some(entry) => return entry.server.bridge.shared().nodes(),
+        };
+        self.send(ServiceToShell::Error {
+            request_id: None,
+            code: Some(refusal.0),
+            message: refusal.1,
+        });
+        None
+    }
+
+    /// An update of one part of an attached session's configuration.
+    fn update_with(
+        &mut self,
+        request_id: RequestId,
+        session_id: BridgeSessionId,
+        change: impl FnOnce(&mut SessionConfig),
+    ) {
+        match self.state.get(session_id) {
+            Some(entry) => {
+                let mut config = entry.snapshot.config.clone();
+                change(&mut config);
+                self.update(request_id, session_id, config);
+            }
+            None => self.error(
+                request_id,
+                ErrorCode::UnknownSession,
+                format!("no session {}", session_id.0),
+            ),
+        }
+    }
+
+    /// Closes every bridge, tells the shell, waits (bounded) for the message to go out, and
+    /// stops every MCP server (bounded, in parallel).
     async fn exit(mut self) {
-        drop(self.state.drain());
+        for entry in self.state.drain() {
+            self.close_entry(entry);
+        }
         self.send(ServiceToShell::ServiceExiting);
         if let Some(shell) = self.shell.take() {
             let Shell {
@@ -1035,6 +1243,11 @@ impl Core {
             let _ = tokio::time::timeout(WRITE_TIMEOUT + Duration::from_secs(1), joined).await;
             shutdown.shutdown();
         }
+        let mut teardowns = std::mem::take(&mut self.teardowns);
+        let _ = tokio::time::timeout(MCP_TEARDOWN, async {
+            while teardowns.join_next().await.is_some() {}
+        })
+        .await;
     }
 }
 

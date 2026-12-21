@@ -13,12 +13,16 @@
 //!   origin rule: no `Origin` (a native caller holding the token) or exactly the mounted origin.
 //!   A loopback origin CORS admits is still refused here unless it is the mounted origin.
 //! - `GET /health` answers `{"ok":true,"panel":"api"}`. `POST /api/send`, `GET`/`POST
-//!   /api/requests`, `GET /conn/events` and the forwarded `POST /conn/rpc`,
-//!   `/conn/pull-requests/diff` and `/conn/host-action` are served by `routes`; `/mcp` and
-//!   `/api/desktop-nodes/*` answer `501` until they move here from `conn-panel-browser`.
+//!   /api/requests`, `GET /conn/events`, the forwarded `POST /conn/rpc`,
+//!   `/conn/pull-requests/diff` and `/conn/host-action`, `POST /mcp` ([`crate::mcp`]) and the
+//!   Nodes relay's `/api/desktop-nodes/*` ([`crate::nodes`]) are served by `routes`. The Nodes
+//!   relay also requires the mounted origin explicitly (no `Origin` is refused) and reads at most
+//!   512 bytes of body.
 //! - A route that uses the body reads it whole (at most [`MAX_BODY_BYTES`], `413` past it); any
 //!   other body is drained before the answer.
 
+use crate::mcp::McpHost;
+use crate::nodes::{self, Relay};
 use crate::relay::RelayShared;
 use crate::requests::{Access, Ambiguous, store_path};
 use crate::routes::{self, ForwardRoute};
@@ -31,6 +35,7 @@ use std::fs::File;
 use std::io::{self, Read as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -136,6 +141,20 @@ pub fn validate_config(config: &SessionConfig) -> Result<(), ConfigError> {
     {
         return invalid("the requests store root must be an absolute path");
     }
+    // A release build refuses a store of the session's choosing: fail closed, never fall back.
+    crate::overrides::mcp_store_path_for_build(config)
+        .map_err(|err| ConfigError(err.to_string()))?;
+    if config.nodes_route.is_some_and(|route| !route.is_valid()) {
+        return invalid("the Nodes route ids must be positive");
+    }
+    if let Some(root) = config
+        .mcp_context
+        .as_ref()
+        .and_then(|context| context.workspace_root.as_ref())
+        && !root.is_absolute()
+    {
+        return invalid("the MCP workspace root must be an absolute path");
+    }
     Ok(())
 }
 
@@ -212,12 +231,39 @@ pub(crate) struct SessionShared {
     served: RwLock<Arc<Served>>,
     pub(crate) sse: SseHub,
     pub(crate) relay: Arc<RelayShared>,
+    /// Whether the active shell holds the session.
+    attached: AtomicBool,
+    /// The MCP host while the session holds the bridge switch.
+    mcp: RwLock<Option<McpHost>>,
+    /// The Nodes relay of a trusted registration route.
+    nodes: RwLock<Option<Relay>>,
 }
 
 impl SessionShared {
     /// What the session serves now.
     pub(crate) fn served(&self) -> Arc<Served> {
         Arc::clone(&self.served.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Whether the active shell holds the session.
+    pub(crate) fn attached(&self) -> bool {
+        self.attached.load(Ordering::Acquire)
+    }
+
+    /// The MCP host, if the session has one.
+    pub(crate) fn mcp(&self) -> Option<McpHost> {
+        self.mcp
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The Nodes relay, if the session has one.
+    pub(crate) fn nodes(&self) -> Option<Relay> {
+        self.nodes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -265,6 +311,9 @@ impl BridgeServer {
             served: RwLock::new(Arc::new(served)),
             sse: SseHub::default(),
             relay,
+            attached: AtomicBool::new(true),
+            mcp: RwLock::new(None),
+            nodes: RwLock::new(None),
         });
         let task = tokio::spawn(serve(listener, Arc::clone(&shared), limits));
         Ok(Self { shared, task })
@@ -284,6 +333,41 @@ impl BridgeServer {
 
     pub(crate) fn shared(&self) -> &SessionShared {
         &self.shared
+    }
+
+    /// The bridge's own origin, `http://127.0.0.1:<port>`.
+    #[must_use]
+    pub fn own_origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.shared.port)
+    }
+
+    /// Records whether the active shell holds the session.
+    pub(crate) fn set_attached(&self, attached: bool) {
+        self.shared.attached.store(attached, Ordering::Release);
+    }
+
+    /// Replaces the MCP host; returns the one it replaced, for its teardown.
+    pub(crate) fn replace_mcp(&self, host: Option<McpHost>) -> Option<McpHost> {
+        std::mem::replace(
+            &mut *self
+                .shared
+                .mcp
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            host,
+        )
+    }
+
+    /// Replaces the Nodes relay; returns the one it replaced.
+    pub(crate) fn replace_nodes(&self, relay: Option<Relay>) -> Option<Relay> {
+        std::mem::replace(
+            &mut *self
+                .shared
+                .nodes
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            relay,
+        )
     }
 
     /// Whether `config` may replace the current one: a project id the session holds is never
@@ -346,6 +430,14 @@ impl Drop for BridgeServer {
     fn drop(&mut self) {
         // The connection tasks live in the accept task's `JoinSet`, which aborts them as it drops.
         self.task.abort();
+        if let Some(relay) = self.replace_nodes(None) {
+            relay.revoke("Panel closed");
+        }
+        // The core tears the host down before it drops the bridge; this only fences one it
+        // did not reach.
+        if let Some(host) = self.replace_mcp(None) {
+            host.revoke();
+        }
         self.shared.sse.retain(|_| false);
         self.shared.relay.stores.end_close(self.shared.session_id);
     }
@@ -544,6 +636,7 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         408 => "Request Timeout",
         409 => "Conflict",
+        410 => "Gone",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -629,13 +722,11 @@ pub(crate) fn origin_served(origin: Option<&str>, mounted_origin: &str) -> bool 
 enum Route {
     Health,
     ApiSend,
-    Requests {
-        get: bool,
-    },
+    Requests { get: bool },
     Events,
     Forward(ForwardRoute),
-    /// Served by a later slice: `501`.
-    Unimplemented,
+    Mcp,
+    Nodes,
     NotFound,
 }
 
@@ -650,8 +741,8 @@ impl Route {
             ("POST", "/conn/rpc") => Self::Forward(ForwardRoute::Rpc),
             ("POST", "/conn/pull-requests/diff") => Self::Forward(ForwardRoute::PullRequestDiff),
             ("POST", "/conn/host-action") => Self::Forward(ForwardRoute::HostAction),
-            (_, "/mcp") => Self::Unimplemented,
-            (_, path) if path.starts_with("/api/desktop-nodes/") => Self::Unimplemented,
+            ("POST", "/mcp") => Self::Mcp,
+            (_, path) if path.starts_with("/api/desktop-nodes/") => Self::Nodes,
             _ => Self::NotFound,
         }
     }
@@ -716,11 +807,30 @@ async fn respond(
         && origin_served(origin, &served.mounted_origin)
         && head.method != "OPTIONS"
         && !(head.method == "GET" && head.path.starts_with("/panels/"));
+    // The Nodes relay's own gate comes before its body: a grant, then the mounted origin.
+    let nodes_gate =
+        (admitted && route == Route::Nodes).then(|| routes::nodes_gate(shared, &served, origin));
+    let reads_body = match route {
+        Route::Mcp => served.config.capabilities.api_send && shared.mcp().is_some(),
+        Route::Nodes => {
+            head.method == "POST"
+                && head.content_length <= nodes::MAX_CONTROL_BYTES
+                && matches!(nodes_gate, Some(Ok(_)))
+        }
+        route => route.reads_body(),
+    };
     // Read the body a route uses; drain any other, so closing never resets a client still
-    // writing, and a body that stalls gets `408` like a head.
-    let body = if admitted && route.reads_body() {
+    // writing, and a body that stalls gets `408` like a head (`400` for `/mcp` and the Nodes
+    // relay, whose clients expect it).
+    let body = if admitted && reads_body {
         match read_body(stream, head, limits.read_timeout).await {
             Some(body) => body,
+            None if route == Route::Mcp => {
+                return Some(json_error(400, &cors, "Incomplete request body"));
+            }
+            None if route == Route::Nodes => {
+                return Some(json_error(400, &cors, "Incomplete request"));
+            }
             None => return Some(json_error(408, &cors, "Request Timeout")),
         }
     } else {
@@ -765,7 +875,18 @@ async fn respond(
         // `None` once the stream was served and closed.
         Route::Events => return routes::events(stream, &request).await,
         Route::Forward(kind) => routes::forward(&request, kind, &body).await,
-        Route::Unimplemented => json_error(501, &cors, "Not implemented by this panel service yet"),
+        Route::Mcp => routes::mcp(&request, &body).await,
+        Route::Nodes => match nodes_gate {
+            Some(gate) => routes::nodes(
+                &request,
+                &head.method,
+                &head.path,
+                head.content_length,
+                gate,
+                &body,
+            ),
+            None => json_error(403, &cors, "Nodes relay grant required"),
+        },
         Route::NotFound => json_error(404, &cors, "Not found"),
     })
 }

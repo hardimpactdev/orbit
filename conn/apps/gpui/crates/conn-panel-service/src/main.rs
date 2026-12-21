@@ -27,7 +27,9 @@
 //! Development builds also take test hooks: `--test-protocol-version <n>` speaks another
 //! protocol version, `--test-exit-already-running-once <marker>` exits 75 at once, consuming
 //! the marker file, when it exists, and `--test-hub-url <url>` with `--test-hub-address <ip>`
-//! (repeatable) replace the Orbit Hub `/api/send` screens with a fixed one that never resolves.
+//! (repeatable) replace the Orbit Hub `/api/send` screens with a fixed one that never resolves,
+//! and `--test-nodes-url <url>` reads the Nodes relay's list from another gateway (`https`, or
+//! `http` on loopback). A release build refuses each at run time (`overrides`).
 
 #![forbid(unsafe_code)]
 
@@ -53,6 +55,7 @@ mod macos {
     use conn_orbit::panels::bridge_guard::HubIdentity;
     use conn_panel_service::channel::{self, check_build_channel, parse_channel};
     use conn_panel_service::daemon::{self, DaemonConfig};
+    use conn_panel_service::overrides::NodesOverrides;
     use conn_panel_service::relay::RelayLimits;
     use conn_panel_service::{EXIT_ALREADY_RUNNING, EXIT_FAILURE, READY_LINE};
     use conn_web::AppChannel;
@@ -103,6 +106,7 @@ mod macos {
         let mut relay = RelayLimits::default();
         let mut hub_urls: Vec<String> = Vec::new();
         let mut hub_addresses: Vec<IpAddr> = Vec::new();
+        let mut nodes_url = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -139,6 +143,7 @@ mod macos {
                         .map_err(|_| format!("{flag} is too large"))?;
                 }
                 "--test-hub-url" => hub_urls.push(value()?),
+                "--test-nodes-url" => nodes_url = Some(value()?),
                 "--test-hub-address" => hub_addresses.push(
                     value()?
                         .parse()
@@ -152,7 +157,8 @@ mod macos {
         let test_hooks = protocol_version.is_some()
             || exit_once.is_some()
             || !hub_urls.is_empty()
-            || !hub_addresses.is_empty();
+            || !hub_addresses.is_empty()
+            || nodes_url.is_some();
         if test_hooks && channel != AppChannel::Dev {
             return Err("test hooks exist only in development builds".into());
         }
@@ -190,6 +196,9 @@ mod macos {
         if !hub_urls.is_empty() || !hub_addresses.is_empty() {
             let urls: Vec<&str> = hub_urls.iter().map(String::as_str).collect();
             config.hub = Arc::new(HubIdentity::fixed(&urls, &hub_addresses));
+        }
+        if let Some(url) = nodes_url {
+            config.nodes = NodesOverrides::for_build(&url).map_err(|err| err.to_string())?;
         }
         config.terminate_requested = host_process::sigterm_received;
         if let Some(version) = protocol_version {

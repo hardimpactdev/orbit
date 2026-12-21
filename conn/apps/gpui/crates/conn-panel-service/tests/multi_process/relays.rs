@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 // ---------------------------------------------------------------------------------------------
 
 /// One HTTP request with a body; the status and the body. `None` when nothing answered.
-fn request(
+pub(super) fn request(
     port: u16,
     method: &str,
     path: &str,
@@ -54,16 +54,21 @@ fn request(
     Some((status, answer[end + 4..].to_vec()))
 }
 
-fn auth(session: &SessionSnapshot) -> String {
+pub(super) fn auth(session: &SessionSnapshot) -> String {
     format!("Authorization: Bearer {}\r\n", session.bearer_token)
 }
 
 /// A JSON call: its status and JSON body.
-fn call(session: &SessionSnapshot, method: &str, path: &str, body: &Value) -> (u16, Value) {
+pub(super) fn call(
+    session: &SessionSnapshot,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> (u16, Value) {
     call_with(session, method, path, "", body)
 }
 
-fn call_with(
+pub(super) fn call_with(
     session: &SessionSnapshot,
     method: &str,
     path: &str,
@@ -83,7 +88,7 @@ fn call_with(
 }
 
 /// The same call on a thread.
-fn call_later(
+pub(super) fn call_later(
     session: &SessionSnapshot,
     method: &'static str,
     path: &'static str,
@@ -98,7 +103,7 @@ fn rpc(method: &str) -> Value {
 }
 
 /// The next message `keep` accepts, skipping others, within `limit`.
-fn recv_where(
+pub(super) fn recv_where(
     client: &mut PanelServiceClient,
     limit: Duration,
     keep: impl Fn(&ServiceToShell) -> bool,
@@ -114,7 +119,7 @@ fn recv_where(
 }
 
 /// Asserts no message `forbidden` accepts arrives for `quiet`.
-fn assert_quiet(
+pub(super) fn assert_quiet(
     client: &mut PanelServiceClient,
     quiet: Duration,
     forbidden: impl Fn(&ServiceToShell) -> bool,
@@ -149,7 +154,7 @@ fn reply(client: &mut PanelServiceClient, forward_id: ForwardedRequestId, outcom
         .expect("reply");
 }
 
-fn attach_with(
+pub(super) fn attach_with(
     client: &mut PanelServiceClient,
     session_id: BridgeSessionId,
     config: Option<SessionConfig>,
@@ -172,7 +177,7 @@ fn attach_with(
     }
 }
 
-fn update(
+pub(super) fn update(
     client: &mut PanelServiceClient,
     session_id: BridgeSessionId,
     config: SessionConfig,
@@ -193,7 +198,11 @@ fn update(
 }
 
 /// A shell process that creates a session with `config`, then waits to be killed.
-fn spawn_shell(dir: &Path, config: &SessionConfig, args: &str) -> (Child, u32, SessionSnapshot) {
+pub(super) fn spawn_shell(
+    dir: &Path,
+    config: &SessionConfig,
+    args: &str,
+) -> (Child, u32, SessionSnapshot) {
     let mut command = Command::new(std::env::current_exe().expect("exe"));
     command
         .env(super::ROLE_ENV, "shell")
@@ -219,13 +228,18 @@ fn spawn_shell(dir: &Path, config: &SessionConfig, args: &str) -> (Child, u32, S
     (shell, pid, serde_json::from_str(json).expect("session"))
 }
 
-fn kill_9(mut shell: Child) {
+pub(super) fn kill_9(mut shell: Child) {
     shell.kill().expect("SIGKILL");
     let _ = shell.wait();
 }
 
 /// A target answering every request after `delay` with `status`, `headers` and `body`.
-fn target(delay: Duration, status: &'static str, headers: &'static str, body: Vec<u8>) -> u16 {
+pub(super) fn target(
+    delay: Duration,
+    status: &'static str,
+    headers: &'static str,
+    body: Vec<u8>,
+) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     std::thread::spawn(move || {
@@ -369,21 +383,32 @@ fn store_config(root: &Path, environment: &str, project: &str) -> SessionConfig 
 // Scenarios
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn a_v1_service_is_replaced_by_a_v2_client() {
-    let dir = scratch();
-    let mut old = start_direct(
-        Path::new(SERVICE),
-        &service_args(dir.path(), &["--test-protocol-version", "1"]),
+pub(super) fn v1_and_v2_services_are_replaced_by_a_v3_client() {
+    assert_eq!(
+        conn_panel_service_proto::PANEL_SERVICE_PROTOCOL_VERSION,
+        3,
+        "this client speaks v3"
     );
-    let old_pid = old.id();
-    let client = connect(&options(dir.path()));
-    assert_ne!(client.service_pid(), old_pid, "a v2 service");
-    let status = old
-        .wait_timeout(Duration::from_secs(10))
-        .expect("wait")
-        .expect("the v1 service exited");
-    assert!(status.success(), "replaced cleanly: {status}");
-    shutdown(client);
+    for version in ["1", "2"] {
+        let dir = scratch();
+        let mut old = start_direct(
+            Path::new(SERVICE),
+            &service_args(dir.path(), &["--test-protocol-version", version]),
+        );
+        let old_pid = old.id();
+        let client = connect(&options(dir.path()));
+        assert_ne!(
+            client.service_pid(),
+            old_pid,
+            "a v3 service replaces v{version}"
+        );
+        let status = old
+            .wait_timeout(Duration::from_secs(10))
+            .expect("wait")
+            .unwrap_or_else(|| panic!("the v{version} service exited"));
+        assert!(status.success(), "v{version} replaced cleanly: {status}");
+        shutdown(client);
+    }
 }
 
 pub(super) fn api_send_survives_a_killed_shell_and_observations_follow_their_owner() {

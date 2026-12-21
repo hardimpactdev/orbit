@@ -53,8 +53,9 @@ pub const DEFAULT_CONNECT_BUDGET: Duration = Duration::from_secs(30);
 /// How long a spawned service may take to print `READY`.
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a service may take to exit on its own before it is killed: one that ended its
-/// output before `READY`, or one asked to shut down.
-pub const DEFAULT_EXIT_GRACE: Duration = Duration::from_secs(5);
+/// output before `READY`, or one asked to shut down. It covers the bounded stop of its MCP
+/// servers ([`crate::daemon::MCP_TEARDOWN`]), so no server is orphaned by the kill.
+pub const DEFAULT_EXIT_GRACE: Duration = Duration::from_secs(12);
 /// How long the `HELLO` exchange may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The pause between probes.
