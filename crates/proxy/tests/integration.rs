@@ -22,7 +22,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use orbit_proxy::{
-    Config, Dialer, DomainPolicy, Ipv4Cidr, PolicyMap, UpstreamProxy, serve_listener,
+    Config, Dialer, DomainMode, DomainPolicy, Ipv4Cidr, PolicyMap, UpstreamProxy, serve_listener,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -89,8 +89,10 @@ impl Dialer for TestDialer {
         addr: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + '_>> {
         self.connect_calls.fetch_add(1, Ordering::SeqCst);
-        let mapped = self.routes.get(&addr).copied().unwrap_or(addr);
-        Box::pin(TcpStream::connect(mapped))
+        let mapped = self.routes.get(&addr).copied();
+        Box::pin(async move {
+            TcpStream::connect(mapped.ok_or_else(|| io::Error::other("unexpected dial"))?).await
+        })
     }
 }
 
@@ -166,6 +168,7 @@ async fn start_proxy_with_limit(
         dialer,
         max_connections,
         tempfile::tempdir().expect("policy directory"),
+        DomainMode::Enforce,
     )
     .await
 }
@@ -176,6 +179,7 @@ async fn start_with_policy(
     dialer: Arc<dyn Dialer>,
     max_connections: usize,
     policy_dir: tempfile::TempDir,
+    mode: DomainMode,
 ) -> RunningProxy {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let addr = listener.local_addr().expect("local addr");
@@ -186,6 +190,7 @@ async fn start_with_policy(
     cfg.upstream_proxy = upstream_proxy;
     cfg.connect_timeout = Duration::from_secs(5);
     cfg.max_connections = max_connections;
+    cfg.domain_mode = mode;
     let policies = Arc::clone(&cfg.policies);
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
@@ -899,6 +904,7 @@ async fn proxy_identity_hub_and_private_stay_refused() {
 }
 
 enum Route {
+    Mac,
     Direct,
     Parent,
 }
@@ -913,12 +919,17 @@ async fn check_headers(route: Route) {
     let dialer = TestDialer::new(HashMap::new(), HashMap::from([(public, addr)]));
     let upstream =
         parent.then(|| UpstreamProxy::parse(&format!("http://{addr}")).expect("parent URL"));
-    let proxy = start_proxy(
-        "127.0.0.1/32".parse().expect("client CIDR"),
-        upstream,
-        Arc::new(dialer),
-    )
-    .await;
+    let dialer = Arc::new(dialer);
+    let proxy = if matches!(route, Route::Mac) {
+        mac_proxy(dialer).await
+    } else {
+        start_proxy(
+            "127.0.0.1/32".parse().expect("client CIDR"),
+            upstream,
+            dialer,
+        )
+        .await
+    };
     let mut guest = TcpStream::connect(proxy.addr).await.expect("connect guest");
     let request = format!(
         "GET http://{PUBLIC_IP}/path HTTP/1.1\r\nHost: {PUBLIC_IP}\r\n\
@@ -1020,6 +1031,7 @@ async fn egress_enforce_offline_reboot_loads_restriction_before_serving() {
         Arc::new(dialer),
         8,
         policy,
+        DomainMode::Enforce,
     )
     .await;
     assert_eq!(
@@ -1044,4 +1056,169 @@ async fn egress_enforce_missing_import_member_waits_for_explicit_policy() {
     assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
     proxy.publish(2, Some(7));
     assert_eq!(proxy.get().await.0, StatusCode::OK);
+}
+
+async fn mac_proxy(dialer: Arc<TestDialer>) -> RunningProxy {
+    let proxy = start_with_policy(
+        "127.0.0.1/32".parse().expect("client CIDR"),
+        None,
+        dialer,
+        8,
+        tempfile::tempdir().expect("policy directory"),
+        DomainMode::LogOnly,
+    )
+    .await;
+    proxy.publish(1, Some(7));
+    proxy.snapshot(1, &["listed.example"]);
+    proxy
+}
+
+async fn mac_public_proxy() -> RunningProxy {
+    let public = SocketAddr::from((PUBLIC_IP, 80));
+    mac_proxy(Arc::new(TestDialer::new(
+        HashMap::from([("public.example".into(), vec![public])]),
+        HashMap::from([
+            (public, start_http_origin().await),
+            ((PUBLIC_IP, 443).into(), start_tcp_echo().await),
+        ]),
+    )))
+    .await
+}
+
+#[tokio::test]
+async fn mac_internet_door_connect_and_absolute_uri_both_work() {
+    let proxy = mac_public_proxy().await;
+    assert_eq!(
+        proxy.get().await,
+        (
+            StatusCode::OK,
+            "GET / host=public.example proxy_conn=false body=".into()
+        )
+    );
+    assert_eq!(
+        connect_via_proxy(proxy.addr, "public.example:443", b"hello").await,
+        (StatusCode::OK, b"echo:hello".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn mac_internet_door_log_only_allows_and_logs_unlisted_host() {
+    use tracing_subscriber::fmt::writer::MakeWriterExt as _;
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    // Other test threads can register the callsite first. Install the subscriber
+    // process-wide but only capture this current-thread runtime's events.
+    let thread = std::thread::current().id();
+    let writer = log
+        .reopen()
+        .unwrap()
+        .with_filter(move |_| std::thread::current().id() == thread);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let proxy = mac_public_proxy().await;
+    let (status, body) = send_http_via_proxy(
+        proxy.addr,
+        Method::GET,
+        "http://public.example/download?ticket=synthetic",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("/download?ticket=synthetic"));
+    proxy.snapshot(2, &["public.example"]);
+    assert_eq!(proxy.get().await.0, StatusCode::OK);
+    proxy.publish(2, None);
+    assert_eq!(
+        proxy.get().await,
+        (StatusCode::FORBIDDEN, "egress.identity_unavailable".into())
+    );
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    assert!(
+        !output.contains("download") && !output.contains("synthetic"),
+        "{output}"
+    );
+    let mut lines = output
+        .lines()
+        .filter(|l| l.contains("egress.domain_not_allowed (log-only)"));
+    let line = lines
+        .next()
+        .unwrap_or_else(|| panic!("missing audit in {output}"));
+    assert!(
+        line.contains("instance=7") && line.contains("public.example"),
+        "{line}"
+    );
+    assert_eq!(lines.next(), None);
+}
+
+async fn assert_mac_refuses(hosts: &[&str], dns: HashMap<String, Vec<SocketAddr>>) {
+    let dialer = Arc::new(TestDialer::new(dns, HashMap::new()));
+    let proxy = mac_proxy(Arc::clone(&dialer)).await;
+    for host in hosts {
+        let uri = format!("http://{host}/");
+        assert_eq!(
+            send_http_via_proxy(proxy.addr, Method::GET, &uri, "")
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "{host}"
+        );
+        assert_eq!(
+            connect_via_proxy(proxy.addr, &format!("{host}:443"), b"")
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "{host}"
+        );
+    }
+    assert_eq!(
+        dialer.connect_count(),
+        0,
+        "refused destinations were dialed"
+    );
+}
+
+#[tokio::test]
+async fn mac_internet_door_log_only_still_refuses_private_addresses() {
+    assert_mac_refuses(
+        &[
+            "127.0.0.1",
+            "192.168.64.1",
+            "100.64.0.1",
+            "internal.test",
+            "[::1]",
+            "ipv6.example",
+        ],
+        HashMap::from([(
+            "ipv6.example".into(),
+            vec!["[2606:4700::1111]:80".parse().unwrap()],
+        )]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mac_internet_door_mixed_dns_answers_with_a_private_address_are_refused() {
+    assert_mac_refuses(
+        &["mixed.example"],
+        HashMap::from([(
+            "mixed.example".into(),
+            vec![(PUBLIC_IP, 80).into(), "172.16.0.1:80".parse().unwrap()],
+        )]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mac_internet_door_hub_address_is_refused() {
+    // The policy snapshot names this address as the services origin.
+    assert_mac_refuses(&["hub.orbit", "10.0.0.1"], HashMap::new()).await;
+}
+
+#[tokio::test]
+async fn mac_internet_door_forged_orbit_headers_are_stripped() {
+    check_headers(Route::Mac).await;
 }

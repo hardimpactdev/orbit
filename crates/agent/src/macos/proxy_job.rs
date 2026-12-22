@@ -1,8 +1,8 @@
-//! The Mac services LaunchDaemon and the agent's side of its handover.
+//! The Mac internet and services LaunchDaemon and the agent's side of its handover.
 
 use std::{
     fs, io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     os::unix::fs::{
         DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, chown,
     },
@@ -28,8 +28,9 @@ use tokio::{
 
 use super::{
     AbortOnDrop,
-    ai_forwarder::{BRIDGE, Clones, clone_peer, identity as instance},
+    ai_forwarder::{Clones, clone_peer, identity as instance},
     host, lan_peers,
+    vmpal::{BRIDGE, INTERNET},
 };
 use crate::proxy_checks::Agent;
 
@@ -155,6 +156,15 @@ async fn owner(dir: &Path, peer: IpAddr) -> PeerIdentity {
     }
 }
 
+fn internet(dir: &Path, listen: SocketAddrV4) -> orbit_proxy::Config {
+    let mut config =
+        orbit_proxy::Config::new(listen.into(), orbit_proxy::Ipv4Cidr::slash_24(*listen.ip()));
+    dir.clone_into(&mut config.owner_dir);
+    dir.clone_into(&mut config.policy_dir);
+    config.domain_mode = orbit_proxy::DomainMode::LogOnly;
+    config
+}
+
 fn services(dir: &Path) -> anyhow::Result<Forwarder> {
     read_proof(dir)?;
     let agent = Agent(dir.join(CHECKS));
@@ -196,7 +206,7 @@ pub(crate) fn main(state: Option<PathBuf>) -> anyhow::Result<std::process::ExitC
         bridge_up().then(|| bind(address())).transpose()?
     };
     drop_privileges()?;
-    tracing_subscriber::fmt().init();
+    tracing_subscriber::fmt().with_ansi(false).init();
     rt.block_on(serve(initial))?;
     Ok(std::process::ExitCode::SUCCESS)
 }
@@ -208,6 +218,7 @@ async fn serve(initial: Option<TcpListener>) -> anyhow::Result<()> {
     bridge(
         Path::new("."),
         address(),
+        INTERNET,
         initial,
         network,
         bridge_up,
@@ -223,6 +234,7 @@ async fn serve(initial: Option<TcpListener>) -> anyhow::Result<()> {
 async fn bridge(
     dir: &Path,
     addr: SocketAddr,
+    internet_addr: SocketAddrV4,
     mut initial: Option<TcpListener>,
     mut network: mpsc::Receiver<()>,
     up: impl Fn() -> bool,
@@ -242,9 +254,22 @@ async fn bridge(
             Some(socket) => socket,
             None => bind(addr)?,
         };
+        let public = TcpListener::bind(internet_addr).await?;
+        let config = internet(dir, internet_addr);
         let door = services(dir)?;
         let stop = tokio_util::sync::CancellationToken::new();
-        let serving = door.serve_until(socket, clone_peer, Some(addr.ip()), stop.cancelled());
+        let serving = async {
+            tokio::try_join!(
+                door.serve_until(socket, clone_peer, Some(addr.ip()), stop.cancelled()),
+                orbit_proxy::serve_listener(
+                    public,
+                    config,
+                    Arc::new(orbit_proxy::SystemDialer),
+                    stop.cancelled()
+                ),
+            )?;
+            Ok::<_, io::Error>(())
+        };
         tokio::pin!(serving);
         loop {
             tokio::select! {
@@ -256,7 +281,7 @@ async fn bridge(
                 event = network.recv() => {
                     event.context("bridge monitor stopped")?;
                     // A wake can coalesce the removal and addition into one event.
-                    if !up() || !reachable(addr).await { break; }
+                    if !up() || !reachable(addr).await || !reachable(internet_addr.into()).await { break; }
                 }
             }
         }

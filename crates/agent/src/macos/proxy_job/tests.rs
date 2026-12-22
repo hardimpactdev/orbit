@@ -286,10 +286,13 @@ async fn check_bridge_rebind() {
     Publish::new(0o600)
         .write(&dir.join(PROOF), PROOF_VALUE.as_bytes())
         .unwrap();
-    let addr = bind((Ipv4Addr::LOCALHOST, 0).into())
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = service.local_addr().unwrap();
+    let public = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let SocketAddr::V4(internet_addr) = public.local_addr().unwrap() else {
+        unreachable!()
+    };
+    drop((service, public));
     let (tx, network) = mpsc::channel(1);
     let present = Arc::new(AtomicBool::new(false));
     let up = present.clone();
@@ -298,6 +301,7 @@ async fn check_bridge_rebind() {
         bridge(
             &dir,
             addr,
+            internet_addr,
             None,
             network,
             || {
@@ -321,12 +325,30 @@ async fn check_bridge_rebind() {
                 .await
                 .unwrap()
         );
+        let reply =
+            response(send(internet_addr.into(), "GET http://hub.orbit/", "", 0).await).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 403") && reply.ends_with("forbidden"),
+            "{reply}"
+        );
+        // The live job consumes the same revisioned policy as Linux.
+        let policy = temp.path().join("egress.json");
+        fs::write(
+            &policy,
+            br#"{"revision":1,"origin":null,"instances":{"7":{"allow":["listed.example"]}}}"#,
+        )
+        .unwrap();
+        let reply =
+            response(send(internet_addr.into(), "GET http://hub.orbit/", "", 0).await).await;
+        assert!(reply.ends_with("egress.identity_unavailable"), "{reply}");
+        fs::remove_file(policy).unwrap();
         present.store(false, Ordering::Release);
         tx.send(()).await.unwrap();
         // Both the serving loop and the next bind decision see the loss.
         assert_eq!(changes.recv().await, Some(false));
         assert_eq!(changes.recv().await, Some(false));
         assert!(!reachable(addr).await);
+        assert!(!reachable(internet_addr.into()).await);
     }
     task.abort();
 }
@@ -451,11 +473,24 @@ async fn proxy_job_no_secret_in_args_or_env() {
     assert!(plist.contains("<string>proxy</string>"));
     assert!(plist.contains("<string>--state-dir</string>"));
     assert!(plist.contains(dir.path().to_str().unwrap()));
-    assert_eq!(plist.matches("<string>").count(), 5);
+    assert_eq!(plist.matches("<string>").count(), 7);
+    assert!(plist.contains("<key>StandardOutPath</key>") && plist.contains("/proxy.log</string>"));
     assert!(!plist.contains("EnvironmentVariables"));
     assert!(!plist.contains(&seed) && !plist.contains(&proof));
     fs::set_permissions(state.join("owners.json"), fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(owner(&state, GUEST).await, PeerIdentity::Unavailable);
     fs::set_permissions(state.join(PROOF), fs::Permissions::from_mode(0o644)).unwrap();
     assert!(services(&state).is_err());
+}
+
+#[test]
+fn mac_internet_door_job_uses_bridge_owners_and_local_policy() {
+    let dir = Path::new("proxy");
+    let config = internet(dir, INTERNET);
+    assert_eq!(config.listen.to_string(), "192.168.64.1:3128");
+    assert_eq!(config.client_cidr.to_string(), "192.168.64.0/24");
+    assert_eq!(config.domain_mode, orbit_proxy::DomainMode::LogOnly);
+    assert_eq!(config.owner_dir, dir);
+    assert_eq!(config.policy_dir, dir);
+    assert!(config.upstream_proxy.is_none());
 }

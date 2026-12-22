@@ -337,22 +337,35 @@ pub fn is_private_tld(host: &str, private_tlds: &[String]) -> bool {
     })
 }
 
-/// Validates a target hostname before DNS resolution: checks private TLDs, literal IP rules, and
-/// any per-client [`DomainPolicy`].
-///
-/// Returns `Ok(Some(ip))` when `host` is a validated global IPv4 literal (no DNS lookup needed),
-/// `Ok(None)` when `host` is a permitted hostname, or `Err(DenyReason)` when rejected.
+/// How to handle hosts outside an Instance's domain allow list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DomainMode {
+    /// Refuse before DNS resolution.
+    Enforce,
+    /// Audit the mismatch once the destination passes address validation.
+    LogOnly,
+}
+
+pub(crate) struct CheckedHost {
+    pub literal: Option<Ipv4Addr>,
+    pub unlisted: bool,
+}
+
+/// Domain mode never changes the literal address or private name checks.
 pub(crate) fn check_target_host(
     policy: &DomainPolicy,
+    mode: DomainMode,
     raw_host: &str,
     private_tlds: &[String],
-) -> Result<Option<Ipv4Addr>, DenyReason> {
+) -> Result<CheckedHost, DenyReason> {
     let host = normalize_host(raw_host);
     if host.is_empty() {
         return Err(DenyReason::PrivateTld);
     }
 
-    if !policy.allows(&host) {
+    let unlisted = !policy.allows(&host);
+    if unlisted && mode == DomainMode::Enforce {
         return Err(DenyReason::DomainPolicyDenied);
     }
 
@@ -362,7 +375,10 @@ pub(crate) fn check_target_host(
             IpAddr::V6(_) => return Err(DenyReason::Ipv6Blocked),
             IpAddr::V4(v4) if !is_global_ipv4(v4) => return Err(DenyReason::PrivateIp),
             IpAddr::V4(v4) => {
-                return Ok(Some(v4));
+                return Ok(CheckedHost {
+                    literal: Some(v4),
+                    unlisted,
+                });
             }
         }
     }
@@ -372,7 +388,10 @@ pub(crate) fn check_target_host(
         return Err(DenyReason::PrivateTld);
     }
 
-    Ok(None)
+    Ok(CheckedHost {
+        literal: None,
+        unlisted,
+    })
 }
 
 /// Validates the result of a single DNS lookup and extracts only globally routable IPv4 socket

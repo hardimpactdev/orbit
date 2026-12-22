@@ -16,7 +16,7 @@ mod ai_forwarder;
 mod cli;
 #[cfg(unix)]
 mod credentials;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod egress_policy;
 #[cfg(target_os = "linux")]
 mod executor;
