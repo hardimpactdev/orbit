@@ -739,8 +739,9 @@ trap 'rm -rf "$tmp"' EXIT
 incus file pull "$gw$A/current/bin/orbit-agent" "$tmp/orbit-agent" </dev/null
 [ "$(sha256sum "$tmp/orbit-agent" | cut -d' ' -f1)" = "$want" ] || { echo "the Gateway's agent changed while it was read" >&2; exit 1; }
 for n in "$@"; do
-  { incus file push --create-dirs --uid 0 --gid 0 --mode 0755 "$tmp/orbit-agent" "$n$A/$v/bin/orbit-agent" </dev/null &&
-    incus exec "$n" -- sh -c "cd $A && ln -sfn $v .current.new && mv -T .current.new current && if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then
+  { incus file push --create-dirs --uid 0 --gid 0 --mode 0755 "$tmp/orbit-agent" "$n$A/$v/bin/.orbit-agent.new" </dev/null &&
+    incus exec "$n" -- sh -c "mv -f $A/$v/bin/.orbit-agent.new $A/$v/bin/orbit-agent &&
+      cd $A && ln -sfn $v .current.new && mv -T .current.new current && if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then
       systemctl stop orbit-agent.service >&2 &&
       { date -u +%Y-%m-%dT%H:%M:%S.%NZ || :; } &&
       systemctl start orbit-agent.service >&2
@@ -2848,6 +2849,16 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             assert!(out["runtime"]["kept"].is_null());
             assert!(sh.planned.is_empty());
         }
+    }
+
+    #[test]
+    fn switch_stages_and_renames_the_agent_before_activation() {
+        let (push, activate) = SWITCH.split_once(r#"incus exec "$n" -- sh -c"#).unwrap();
+        assert!(push.contains(r#""$tmp/orbit-agent" "$n$A/$v/bin/.orbit-agent.new""#));
+        assert!(!push.contains(r#""$n$A/$v/bin/orbit-agent""#));
+        let (install, restart) = activate.split_once("mv -T .current.new current").unwrap();
+        assert!(install.contains("mv -f $A/$v/bin/.orbit-agent.new $A/$v/bin/orbit-agent &&"));
+        assert!(restart.contains("systemctl stop orbit-agent.service"));
     }
 
     #[test]
