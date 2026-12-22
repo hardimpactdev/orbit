@@ -37,6 +37,8 @@ pub struct Project {
     pub icon_revision: i64,
     /// The external website hostnames whose captures belong to the Project, canonical and sorted.
     pub external_domains: Vec<String>,
+    /// Outbound hosts in first-declared order, independent of annotation targets.
+    pub egress_allow_domains: Vec<String>,
     /// The native application bundle IDs whose captures belong to the Project, canonical and sorted.
     pub app_bundle_ids: Vec<String>,
     pub created_at: DateTime<Utc>,
@@ -75,6 +77,7 @@ fn project_row(r: &Row) -> Result<Project> {
         icon_revision: r.try_get(18)?,
         external_domains: json(r, 19)?,
         app_bundle_ids: json(r, 20)?,
+        egress_allow_domains: json(r, 21)?,
     })
 }
 
@@ -89,7 +92,7 @@ macro_rules! select_projects {
                 (SELECT json_group_array(domain ORDER BY domain) FROM project_external_domains
                  WHERE project_id = projects.id),
                 (SELECT json_group_array(bundle_id ORDER BY bundle_id) FROM project_app_bundle_ids
-                 WHERE project_id = projects.id)
+                 WHERE project_id = projects.id), egress_allow_domains
              FROM projects ",
             $clauses
         )

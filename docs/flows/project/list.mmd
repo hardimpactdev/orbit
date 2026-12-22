@@ -31,6 +31,7 @@ sequenceDiagram
     D-->>G: Project rows
     G-->>C: 200 Projects<br/>data[] · meta.next_cursor
     %%> Result:
+    %%> - Project records include their own ordered `egress_allow_domains` list, initially empty
     %%> - the page of Projects in `data` and cursor pagination metadata (`meta.next_cursor` is `null` on the last page)
   else refused
     G--xC: Error reply<br/>403 · 422 · 500

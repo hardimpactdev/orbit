@@ -556,6 +556,7 @@ const COLLECTIONS: &[&str] = &[
     "nodes",
     "instances",
     "projects",
+    "egress",
     "operations",
     "processes",
     "routes",

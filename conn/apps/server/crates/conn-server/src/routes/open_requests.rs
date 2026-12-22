@@ -140,23 +140,6 @@ impl Server {
             .clone()
     }
 
-    /// Waits until `field` of the thread's latest shell row is `want`.
-    async fn wait_shell(&self, thread: &str, field: &str, want: &str) {
-        for _ in 0..500 {
-            let shell = self.engine.shell_snapshot().await.ok().unwrap();
-            if shell["threads"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["id"] == thread && t[field] == want)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("thread {thread} never had {field} {want}");
-    }
-
     /// Waits until the engine committed the request or secret `id` in `status`.
     async fn wait_committed(&self, thread: &str, kind: &str, id: &str, status: &str) {
         for _ in 0..500 {
@@ -259,12 +242,7 @@ impl Live {
 
 /// A server, a marker thread, `t1` hanging in a turn and an open stream.
 async fn setup() -> (Server, Live, Events, u32) {
-    // Marker turns exercise event ordering. A plain project avoids running Git
-    // checkpoints for every marker while the route tests compete for CPU.
-    let dir = TempDir::new();
-    let root = dir.0.join("project");
-    std::fs::create_dir(&root).unwrap();
-    let server = serve_in(dir, root).await;
+    let server = serve_folder().await;
     server.create(MARKER).await;
     let mut marker = 0;
     server.marker(&mut marker).await;

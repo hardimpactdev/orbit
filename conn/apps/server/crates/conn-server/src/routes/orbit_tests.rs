@@ -1,5 +1,5 @@
 //! The sidecar routes over real HTTP, on an engine with the scripted fake provider and a
-//! project that is a throwaway git repository.
+//! throwaway project folder or git repository.
 
 use std::{path::PathBuf, process::Command, sync::Arc, time::Duration};
 
@@ -78,7 +78,15 @@ async fn serve() -> Server {
     serve_in(dir, root).await
 }
 
-/// A server over `dir` whose one project is the repository at `root`.
+/// Event and history tests need completed turns even without Git checkpoints.
+async fn serve_folder() -> Server {
+    let dir = TempDir::new();
+    let root = dir.0.join("project");
+    std::fs::create_dir(&root).unwrap();
+    serve_in(dir, root).await
+}
+
+/// A server over `dir` whose one project is the folder at `root`.
 async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
     let projects = vec![ProjectConfig {
         title: "Project".into(),
@@ -190,6 +198,23 @@ impl Server {
         let status = text[9..12].parse().unwrap();
         let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
         (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    }
+
+    /// Waits until `field` of the thread's latest shell row is `want`.
+    async fn wait_shell(&self, thread: &str, field: &str, want: &str) {
+        for _ in 0..500 {
+            let shell = self.engine.shell_snapshot().await.ok().unwrap();
+            if shell["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == thread && t[field] == want)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("thread {thread} never had {field} {want}");
     }
 
     /// Waits until the thread's latest run settled and `turns` turns are captured.
@@ -753,10 +778,10 @@ fn has(events: &[Value], kind: &str, thread: &str) -> bool {
 
 #[tokio::test(flavor = "current_thread")]
 async fn events_give_the_current_state_then_live_turns() {
-    let server = serve().await;
+    let server = serve_folder().await;
     server.create("t1").await;
     server.send("t1", 1, "hello").await;
-    server.wait_turns("t1", 1).await;
+    server.wait_shell("t1", "status", "completed").await;
 
     let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
     let request = format!(
@@ -879,12 +904,12 @@ async fn orbit_task_history_needs_the_observer_session() {
 /// unknown thread, a bad limit and a bad cursor.
 #[tokio::test(flavor = "current_thread")]
 async fn orbit_task_history_exports_redacted_pages() {
-    let server = serve().await;
+    let server = serve_folder().await;
     server.create("t1").await;
     server.send("t1", 1, "first prompt").await;
-    server.wait_turns("t1", 1).await;
+    server.wait_shell("t1", "status", "completed").await;
     server.send("t1", 2, "second prompt").await;
-    server.wait_turns("t1", 2).await;
+    server.wait_shell("t1", "status", "completed").await;
 
     let (items, bodies) = export_pages(&server, "t1", 1).await;
     let (all, _) = export_pages(&server, "t1", 500).await;

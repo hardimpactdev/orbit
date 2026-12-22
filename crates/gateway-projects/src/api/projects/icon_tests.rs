@@ -591,3 +591,111 @@ async fn target_lists_refuse_patterns_locators_and_malformed_values(app: Applica
     // Nothing refused was stored.
     assert_targets(&s, "shop", json!([]), json!([])).await;
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn egress_allow_project_update_sets_and_clears(app: Application) {
+    let s = state(&app).await;
+    let (status, body) = create(&s, json!({"slug":"shop","type":"generic"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["egress_allow_domains"], json!([]));
+    for domains in [
+        json!(["api.github.com", "*.githubusercontent.com"]),
+        json!([]),
+    ] {
+        let (status, body) = patch(&s, "shop", json!({"egress_allow_domains":domains})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["egress_allow_domains"], domains);
+        assert_eq!(show(&s, "shop").await["egress_allow_domains"], domains);
+        assert_eq!(listed(&s, "shop").await["egress_allow_domains"], domains);
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn egress_allow_project_rejects_ip_port_scheme_and_path(app: Application) {
+    let s = state(&app).await;
+    crate::api::tests::project("shop").await;
+    for domain in [
+        "127.0.0.1",
+        "::1",
+        "*.10.0.0.1",
+        "127.0.0.0x1",
+        "*.127.0.0.0x1",
+        "0177.0x1",
+        "*.0x7f.0x1",
+        "example.com:443",
+        "https://example.com",
+        "example.com/path",
+        "Example.com",
+        "a.*.com",
+        "*.*.example.com",
+        "-a.example.com",
+    ] {
+        let (status, body) = patch(
+            &s,
+            "shop",
+            json!({"egress_allow_domains":["ok.example.com",domain]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{domain}: {body}");
+        assert_eq!(code(&body), "validation.failed");
+    }
+    let host = [
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61),
+    ]
+    .join(".");
+    for invalid in [
+        Value::Null,
+        json!("example.com"),
+        json!([false]),
+        json!([format!("*.{host}")]),
+        json!(vec!["a.com"; 257]),
+    ] {
+        let (status, body) = patch(&s, "shop", json!({"egress_allow_domains":invalid})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    assert_eq!(show(&s, "shop").await["egress_allow_domains"], json!([]));
+    let (status, body) = patch(&s, "shop", json!({"egress_allow_domains":vec![host;256]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn egress_allow_project_dedupes_and_keeps_order(app: Application) {
+    let s = state(&app).await;
+    crate::api::tests::project("shop").await;
+    let (status, body) = patch(
+        &s,
+        "shop",
+        json!({"egress_allow_domains":["z.com","*.a.com","z.com","a.com","*.a.com"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        show(&s, "shop").await["egress_allow_domains"],
+        json!(["z.com", "*.a.com", "a.com"])
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn egress_allow_external_domains_unchanged(app: Application) {
+    let s = state(&app).await;
+    crate::api::tests::project("shop").await;
+    let (_, body) = patch(
+        &s,
+        "shop",
+        json!({"external_domains":["Z.com","a.com"],"egress_allow_domains":["*.z.com"]}),
+    )
+    .await;
+    assert_eq!(body["data"]["external_domains"], json!(["a.com", "z.com"]));
+    let (status, _) = patch(
+        &s,
+        "shop",
+        json!({"external_domains":["*.z.com"],"egress_allow_domains":[]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, body) = patch(&s, "shop", json!({"external_domains":[]})).await;
+    assert_eq!(body["data"]["egress_allow_domains"], json!(["*.z.com"]));
+}

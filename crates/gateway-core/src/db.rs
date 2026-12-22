@@ -21,6 +21,7 @@ pub mod clusters;
 pub mod conn;
 pub mod databases;
 pub mod deployments;
+pub mod egress;
 pub mod extensions;
 pub mod firewall;
 pub mod github;

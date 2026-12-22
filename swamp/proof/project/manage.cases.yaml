@@ -120,6 +120,21 @@ cases:
             json:
               - {path: data.external_domains, equals: [shop.example.com]}
               - {path: data.app_bundle_ids, equals: []}
+              - {path: data.egress_allow_domains, equals: []}
+      - api:
+          method: PATCH
+          path: projects/proof-target-other
+          body: {egress_allow_domains: ["*.example.com", api.github.com, "*.example.com"]}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: projects/proof-target-other
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.external_domains, equals: [shop.example.com]}
+              - {path: data.egress_allow_domains, equals: ["*.example.com", api.github.com]}
       - api:
           method: PATCH
           path: projects/proof-target-proj

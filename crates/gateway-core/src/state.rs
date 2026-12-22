@@ -609,6 +609,8 @@ pub struct Hooks {
     /// Starts again enabled replica refreshes that missed a deployment or failed with a readiness error
     /// after a blocking Gateway release settles (never bypassing the non-startup readiness allowlist).
     pub retry_deferred_replicas: Option<fn(AppState)>,
+    /// Called once after a changed Hub or Project allow list commits.
+    pub egress_changed: Option<fn(db::egress::Scope) -> BoxFuture<'static, ()>>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
     pub converge_runtimes: Option<ConvergeRuntimes>,
     /// The destination-specific `orbit-dns` pin a `dns` role install carries (`role.add`), or `None` when the Hub has

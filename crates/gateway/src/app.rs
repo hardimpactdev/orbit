@@ -537,6 +537,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         retry_deferred_replicas: Some(
             orbit_gateway_instances::api::instances::replicas::retry_deferred_all,
         ),
+        egress_changed: None,
         wake_auto_deploy: Some(|id, reason| {
             Box::pin(async move {
                 if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {
@@ -1177,6 +1178,8 @@ mod tests {
             "ALTER TABLE projects DROP COLUMN pr_actor".to_owned(),
             "ALTER TABLE projects DROP COLUMN icon_revision".to_owned(),
             "ALTER TABLE projects DROP COLUMN icon".to_owned(),
+            "DROP TABLE hub_egress".to_owned(),
+            "ALTER TABLE projects DROP COLUMN egress_allow_domains".to_owned(),
             "DROP TABLE project_external_domains".to_owned(),
             "DROP TABLE project_app_bundle_ids".to_owned(),
             "ALTER TABLE nodes DROP COLUMN offline_since".to_owned(),
@@ -1759,6 +1762,9 @@ mod tests {
                 "ALTER TABLE projects DROP COLUMN icon_revision",
                 "ALTER TABLE projects DROP COLUMN icon",
                 "DELETE FROM migrations WHERE migration = '2026_12_18_090000_project_icons'",
+                "DROP TABLE hub_egress",
+                "ALTER TABLE projects DROP COLUMN egress_allow_domains",
+                "DELETE FROM migrations WHERE migration = '2026_12_21_180000_egress_allow_domains'",
                 // A Gateway from before Project target metadata: no external domain or bundle ID tables.
                 "DROP TABLE project_external_domains",
                 "DROP TABLE project_app_bundle_ids",
