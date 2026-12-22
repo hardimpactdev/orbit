@@ -487,8 +487,6 @@ async fn resolve_artifact_keys(options: &PruneOptions<'_>) -> Result<Vec<Artifac
         ArtifactKey::MacosStation,
         ArtifactKey::MacosOrbit,
         ArtifactKey::MacosRemoteControl,
-        ArtifactKey::MacosAnnotator,
-        ArtifactKey::MacosOperator,
         ArtifactKey::MacosTechnician,
         ArtifactKey::MacosChromium,
         ArtifactKey::LinuxStation,
@@ -825,8 +823,6 @@ fn delivery_app_id_artifact_key(app_id: &str) -> Option<ArtifactKey> {
         "station" | "conn-server" => Some(ArtifactKey::MacosStation),
         "orbit" => Some(ArtifactKey::MacosOrbit),
         "remote-control" => Some(ArtifactKey::MacosRemoteControl),
-        "annotator" => Some(ArtifactKey::MacosAnnotator),
-        "operator" => Some(ArtifactKey::MacosOperator),
         "technician" | "agent" => Some(ArtifactKey::MacosTechnician),
         _ => None,
     }

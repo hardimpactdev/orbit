@@ -12,11 +12,10 @@ pub use chromium::{
     VerifiedChromiumRelease,
 };
 pub use signing::{
-    ArtifactDownloadError, CHECKS_VERDICT_JOB_NAME, DownloadedArtifactZip,
-    OPERATOR_SIGNING_REPOSITORY, PolarRevalidation, ProductContract, ProductDiscovery,
-    REQUIRED_CHECKS_JOB_NAME, SigningInspection, SigningProduct, SigningSettledWatermarks,
-    SigningVerificationError, SigningWatermark, VAULT_SIGNING_REPOSITORY, VerifiedCiSigningInput,
-    evaluate_commander_ios_revalidation, evaluate_ios_product_revalidation,
+    ArtifactDownloadError, DownloadedArtifactZip, PolarRevalidation, ProductContract,
+    ProductDiscovery, SigningInspection, SigningProduct, SigningSettledWatermarks,
+    SigningVerificationError, SigningWatermark, VerifiedCiSigningInput,
+    evaluate_commander_ios_revalidation,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -173,18 +172,17 @@ struct Source<'a> {
     token: String,
 }
 
-async fn token_for_repository(
-    repository: &Repository,
-    api: &str,
-    permissions: &[&str],
-) -> Result<String> {
-    let credentials = Credentials::stored().await?;
-    let installation = repository_installation(api, &credentials, repository).await?;
-    repository_read_token(api, &credentials, installation, repository, permissions).await
-}
-
 async fn token(settings: &Settings, api: &str, permissions: &[&str]) -> Result<String> {
-    token_for_repository(&settings.repository, api, permissions).await
+    let credentials = Credentials::stored().await?;
+    let installation = repository_installation(api, &credentials, &settings.repository).await?;
+    repository_read_token(
+        api,
+        &credentials,
+        installation,
+        &settings.repository,
+        permissions,
+    )
+    .await
 }
 
 impl<'a> Source<'a> {
