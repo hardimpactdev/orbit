@@ -35,22 +35,22 @@ description: "Update one or more fields on a Project."
 
 ## Task models setting
 
-With the [Tasks](/concepts/tasks) extension, `task_models` sets the default model for each task role. Send it as a field of `project:update`, like the other task settings:
+Set a [model family or explicit ID](/concepts/tasks#when-a-family-becomes-a-concrete-model) for either role. This example lets the implementer follow the Hub's Astra selection and keeps the reviewer on one Claude release.
 
 ```json
 {
   "task_models": {
-    "implementer": { "provider_instance_id": "codex-work", "model": "gpt-5.5", "effort": "high" },
-    "reviewer": null
+    "implementer": { "provider_instance_id": "codex", "model": "astra", "effort": "high" },
+    "reviewer": { "provider_instance_id": "claudeAgent", "model": "claude-opus-5-5" }
   }
 }
 ```
 
-- **Roles** Omit a role to keep its selection. Set `implementer` or `reviewer` to `null` to inherit that role's Hub default, or its built-in default if the Hub has none. Send `"task_models": null` to clear both Project selections.
-- **Selection**: `provider_instance_id`, `model` and optional `effort` follow the rules of [`task:model-set`](/api/task/model-set#request). Orbit stores the model exactly as sent, and omitting `effort` means the model's own default.
-- **Order** For each turn, the Gateway takes the first selection set for the role, starting with the task override ([`task:model-set`](/api/task/model-set)), followed by the Project default (`task_models`), the Hub default ([`task-models:update`](/api/task-models/update)), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer. Changes apply only to turns the Gateway has yet to freeze.
-- **Reading the defaults** [`project:show`](/api/project/show) returns `task_models` at the top level of the Project. Each role reports `source` as `project` for a Project selection or `default` for either inherited selection. Check [`task-models:show`](/api/task-models/show) to distinguish the Hub default from the built-in one.
-- **Refusals**: An unknown role or field, or an invalid selection, returns `422 validation_failed`. Orbit does not check the model against what a Conn Server offers; the Conn Server refuses an unavailable model or effort when the turn reaches it.
+- **Roles** Omit a role to keep its selection. Send `{"task_models":{"reviewer":null}}` to restore the reviewer's Hub default, or its built-in default if the Hub has none. Send `"task_models": null` to clear both Project selections.
+- **Selection** The [`task:model-set` field rules](/api/task/model-set#request) apply to `provider_instance_id`, `model` and optional `effort`. Omitting `effort` uses the model's own default.
+- **Order** A task override wins over the Project setting, followed by the Hub and built-in defaults. The Gateway resolves families before setting up the task guard and for each fresh turn. Changes leave frozen turns intact.
+- **Reading the defaults** [`project:show`](/api/project/show) returns the configured string, here `astra`, under `task_models`. Each role reports `source` as `project` for a Project selection or `default` for either inherited selection. Check [`task-models:show`](/api/task-models/show) to distinguish them.
+- **Refusals** An unknown role or field, or an invalid selection, returns `422 validation_failed`. Saving a family does not guarantee that its release will be available or [allowed at launch](/api/task/model-set#model-guard).
 
 ## Converting a generic Project
 

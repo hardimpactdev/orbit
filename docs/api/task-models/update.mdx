@@ -20,7 +20,7 @@ Send a JSON object with optional `implementer` and `reviewer` fields. Omit a rol
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `provider_instance_id` | Yes | Conn provider instance ID, such as `claudeAgent`. |
-| `model` | Yes | Exact model ID offered by that provider instance. |
+| `model` | Yes | A family key such as `astra` for `codex`, or an explicit model ID such as `gpt-6.3-astra`. |
 | `effort` | No | Reasoning effort. Omit it or send `null` to use the model's own default. |
 
 The [selection field rules](/api/task/model-set#request) apply. Unknown fields and a `null` request body are invalid.
@@ -29,7 +29,7 @@ The [selection field rules](/api/task/model-set#request) apply. Unknown fields a
 
 - **Atomic update** The Gateway validates both roles before saving either. It returns `200 OK` with both selections and their sources, as in [`task-models:show`](/api/task-models/show).
 - **Precedence** For each turn, the Gateway takes the first selection set for the role, starting with the task override ([`task:model-set`](/api/task/model-set)), followed by the Project default ([`task_models`](/api/project/update#task-models-setting)), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
-- **Timing** Frozen turns keep their selections. Conn Server checks [model and effort availability](/api/task/model-set#unavailable-models-and-efforts) at dispatch.
+- **Timing** Orbit saves the configured key. The Gateway [resolves a family](/concepts/tasks#when-a-family-becomes-a-concrete-model) before guard setup and for each new turn. Frozen turns keep their selections. Conn Server checks [model and effort availability](/api/task/model-set#unavailable-models-and-efforts) at dispatch.
 - **Brief reviews** After saving a changed reviewer selection, the Gateway rechecks requested Backlog starts. An unchanged reviewer triggers no review.
 - **Access** Requires [WireGuard peer identity and Gateway access](/api/overview#authentication) with the `tasks` extension enabled.
 - **MCP** Available on [`POST /mcp`](/api/mcp/tools) as `task-models-update`.
