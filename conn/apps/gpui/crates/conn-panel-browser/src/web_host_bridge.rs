@@ -30,6 +30,7 @@ pub use conn_panel_service_proto::MAX_PROMPT_BYTES;
 
 use super::web_bridge::CAPABILITY_API_SEND;
 use crate::orbit_tasks::OrbitTasksRuntime;
+use crate::panel_service::ConnectionId;
 use crate::panel_session::ServiceTransport;
 
 /// Whether `capabilities` holds the bridge switch: the whole bridge, or nothing.
@@ -441,21 +442,29 @@ const SERVER_STREAMS: [(&str, SseEventName); 3] = [
 ];
 
 /// Relays the owner's server streams and the Orbit Tasks feed to `session_id`'s `/conn/events`
-/// streams until it is aborted. A new connection (or none) re-subscribes the server streams; the
-/// `connection` event itself comes from the session's configuration.
+/// streams, on the service connection `link` only, until `stop` fires or its sender goes. A new
+/// connection (or none) re-subscribes the server streams; the `connection` event itself comes
+/// from the session's configuration. Stopping is cooperative: the server streams are cancelled
+/// and their forwards end before it returns.
 pub async fn upstream_pump(
     session_id: BridgeSessionId,
+    link: ConnectionId,
     transport: std::sync::Weak<dyn ServiceTransport>,
     mut connection: watch::Receiver<Option<Connection>>,
     orbit_tasks: Option<Arc<OrbitTasksRuntime>>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
     // Held weakly: the app owns the transport, and this task never outlives it by holding it.
+    // Pushed on `link` only: after it ended the session id may name another service's session.
     let push = |name: SseEventName, data: Value| {
         if let Some(transport) = transport.upgrade() {
-            let _ = transport.send(ShellToService::PushSseEvent {
-                session_id,
-                event: SseEvent { name, data },
-            });
+            let _ = transport.send_on(
+                link,
+                ShellToService::PushSseEvent {
+                    session_id,
+                    event: SseEvent { name, data },
+                },
+            );
         }
     };
     let mut orbit_status = orbit_tasks.as_ref().and_then(|rt| rt.live_status());
@@ -491,6 +500,7 @@ pub async fn upstream_pump(
         drop(tx);
         let reconnect = loop {
             tokio::select! {
+                _ = &mut stop => break false,
                 changed = connection.changed() => {
                     if changed.is_err() {
                         break false;
