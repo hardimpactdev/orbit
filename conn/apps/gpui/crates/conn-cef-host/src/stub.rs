@@ -7,10 +7,13 @@
 //! - `Stub.state` returns what the backend holds for the page (never blob or token bytes, only
 //!   their lengths), including its active emulation overrides, and every dialog and picker answer
 //!   of the whole host in order (`answers`), closed pages' included.
-//! - `Stub.openDialog { kind, message }` and `Stub.openPicker { mode }` open a dialog or picker.
+//! - `Stub.openDialog { kind, message, default_text, repeat }` and `Stub.openPicker { mode }` open a dialog or picker.
 //! - `Stub.dismissDialog { dialog }` dismisses an open dialog engine-side, unanswered.
-//! - `Stub.console { level, message }` logs a console message.
-//! - `Stub.emitEvent { method, params }` emits a CDP event.
+//! - `Stub.console { level, message, repeat }` logs a console message (`repeat` times its text).
+//! - `Stub.emitEvent { method, params }` emits a CDP event; `array_items` or `object_items`
+//!   instead builds params of that many entries here, for oversized fixtures.
+//! - `Stub.bigResult { bytes }` answers with a result holding that many bytes.
+//! - `ExecuteJs` of `stub:big:<bytes>` returns a string of that many bytes.
 //! - `Stub.crash` kills the page's renderer.
 //! - `Stub.openMenu { x, y }` opens a right-click menu (Back disabled, Reload, Inspect);
 //!   `Stub.dismissMenu { menu }` dismisses it engine-side, unanswered.
@@ -42,7 +45,8 @@
 //! [`PageBackend::reset_emulation`] removes.
 
 use crate::backend::{
-    ArmedScript, BackendError, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
+    ArmedScript, BackendError, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec,
+    RendererTermination, Ticket,
 };
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, Cursor, DialogId, DialogKind,
@@ -438,6 +442,15 @@ impl StubBackend {
 
     fn stub_command(&mut self, page: PageId, method: &str, params: &Value) -> CdpOutcome {
         let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
+        // Oversized-payload fixtures: `repeat` repeats a text, `*_items` builds a big value here,
+        // since no client may send a message that large.
+        let count = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        let repeated = |key: &str| text(key).repeat(count("repeat").unwrap_or(1));
         match method {
             "Stub.state" => CdpOutcome::Ok {
                 result: self.state(page),
@@ -455,12 +468,12 @@ impl StubBackend {
                 CdpOutcome::Ok { result: json!({}) }
             }
             "Stub.openDialog" => {
-                let message = text("message").to_owned();
+                let message = repeated("message");
                 let kind = match text("kind") {
                     "confirm" => DialogKind::Confirm { message },
                     "prompt" => DialogKind::Prompt {
                         message,
-                        default_text: String::new(),
+                        default_text: repeated("default_text"),
                     },
                     "beforeunload" => DialogKind::BeforeUnload {
                         is_reload: params
@@ -497,18 +510,28 @@ impl StubBackend {
                 self.events.push(BackendEvent::Console {
                     page,
                     level,
-                    message: text("message").to_owned(),
+                    message: repeated("message"),
                 });
                 CdpOutcome::Ok { result: json!({}) }
             }
             "Stub.emitEvent" => {
+                let event_params = if let Some(n) = count("array_items") {
+                    Value::Array((0..n).map(|i| json!(i)).collect())
+                } else if let Some(n) = count("object_items") {
+                    Value::Object((0..n).map(|i| (format!("k{i:08}"), json!(i))).collect())
+                } else {
+                    params.get("params").cloned().unwrap_or(Value::Null)
+                };
                 self.events.push(BackendEvent::CdpEvent {
                     page,
                     method: text("method").to_owned(),
-                    params: params.get("params").cloned().unwrap_or(Value::Null),
+                    params: event_params,
                 });
                 CdpOutcome::Ok { result: json!({}) }
             }
+            "Stub.bigResult" => CdpOutcome::Ok {
+                result: json!({ "blob": "x".repeat(count("bytes").unwrap_or(0)) }),
+            },
             "Stub.dismissDialog" => {
                 let dialog = DialogId(params.get("dialog").and_then(Value::as_u64).unwrap_or(0));
                 self.dismiss_dialog(page, dialog);
@@ -614,7 +637,10 @@ impl StubBackend {
                 }
             }
             "Stub.crash" => {
-                self.events.push(BackendEvent::Crashed { page });
+                self.events.push(BackendEvent::Crashed {
+                    page,
+                    status: Some(RendererTermination::Crashed),
+                });
                 CdpOutcome::Ok { result: json!({}) }
             }
             _ => CdpOutcome::Error {
@@ -801,6 +827,15 @@ impl PageBackend for StubBackend {
     ) -> Option<JsOutcome> {
         if !self.pages.contains_key(&page) {
             return Some(JsOutcome::DocumentChanged { current: None });
+        }
+        // An oversized-result fixture: `stub:big:<bytes>` returns a string of that many bytes.
+        if let Some(bytes) = source
+            .strip_prefix("stub:big:")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            return Some(JsOutcome::Value {
+                json: Value::String("j".repeat(bytes)).to_string(),
+            });
         }
         Some(JsOutcome::Value {
             json: json!({ "document": document.0, "source_len": source.len() }).to_string(),

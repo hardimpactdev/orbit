@@ -125,6 +125,8 @@ pub struct HostCommand {
     attach_requirement: PeerRequirement,
     channel: AppChannel,
     stage: Option<StageSource>,
+    /// The host's lifecycle log (`--log-file`), when its launcher keeps one.
+    log_file: Option<PathBuf>,
 }
 
 /// What a host that already serves the socket must prove before its `HELLO` decides whether it
@@ -173,6 +175,7 @@ impl HostCommand {
                         bundle: host.app_bundle_dir,
                         pins: Box::new(pins),
                     }),
+                    log_file: None,
                 })
             }
             AppChannel::Dev => {
@@ -197,6 +200,7 @@ impl HostCommand {
             requirement,
             channel: AppChannel::Dev,
             stage: None,
+            log_file: None,
         }
     }
 
@@ -217,6 +221,7 @@ impl HostCommand {
             requirement,
             channel,
             stage: None,
+            log_file: None,
         }
     }
 
@@ -228,6 +233,20 @@ impl HostCommand {
     pub fn with_dev_bundle(mut self, bundle: PathBuf) -> Self {
         self.stage = Some(StageSource::Dev { bundle });
         self
+    }
+
+    /// This command with the host's lifecycle log at `path` (`--log-file`): the launcher
+    /// chooses where it goes; the host opens it privately and writes only sanitized lines.
+    #[must_use]
+    pub fn with_log_file(mut self, path: Option<PathBuf>) -> Self {
+        self.log_file = path;
+        self
+    }
+
+    /// The host's lifecycle log, if any.
+    #[must_use]
+    pub fn log_file(&self) -> Option<&Path> {
+        self.log_file.as_deref()
     }
 
     /// The executable.
@@ -360,7 +379,7 @@ pub struct HostOptions {
     /// `None` keeps the host's default (20 s); `Some(0)` disables it.
     pub disconnect_grace_ms: Option<u64>,
     /// The host's idle exit (`--idle-exit-ms`): how long it waits with clients connected but no
-    /// page before it exits. `None` keeps the host's default (60 s); `Some(0)` disables it.
+    /// page before it exits. `None` keeps the host's default (300 s); `Some(0)` disables it.
     pub idle_exit_ms: Option<u64>,
     /// Where the command's `Commander CEF Host.app` is staged and run from
     /// ([`crate::AppChannel::staged_host_dir`]; see [`crate::host_staging`]). `None` runs
@@ -414,6 +433,34 @@ impl HostOptions {
             .as_ref()
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
     }
+}
+
+/// The host's arguments for `command` and `options`: backend, identity, directories, install,
+/// timers, `--log-file` when the command keeps a log, then the caller's extras.
+#[must_use]
+pub fn launch_args(command: &HostCommand, options: &HostOptions) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--backend".into(),
+        "cef".into(),
+        "--cef-archive-sha256".into(),
+        command.hello.cef_archive_sha256.clone().into(),
+        "--channel".into(),
+        command.hello.channel.clone().into(),
+        "--socket-dir".into(),
+        options.socket_dir.clone().into(),
+        "--profile-dir".into(),
+        options.profile_dir.clone().into(),
+    ];
+    if options.install_if_missing {
+        args.push("--install-if-missing".into());
+    }
+    args.extend(options.timer_args());
+    if let Some(path) = &command.log_file {
+        args.push("--log-file".into());
+        args.push(path.clone().into());
+    }
+    args.extend(options.extra_args.iter().cloned());
+    args
 }
 
 /// How often a start under way looks at [`HostOptions::cancel`].
@@ -813,23 +860,7 @@ impl HostSession {
         let exe = staged
             .as_ref()
             .map_or(command.exe.as_path(), |staged| &staged.exe);
-        let mut args: Vec<OsString> = vec![
-            "--backend".into(),
-            "cef".into(),
-            "--cef-archive-sha256".into(),
-            command.hello.cef_archive_sha256.clone().into(),
-            "--channel".into(),
-            command.hello.channel.clone().into(),
-            "--socket-dir".into(),
-            options.socket_dir.clone().into(),
-            "--profile-dir".into(),
-            options.profile_dir.clone().into(),
-        ];
-        if options.install_if_missing {
-            args.push("--install-if-missing".into());
-        }
-        args.extend(options.timer_args());
-        args.extend(options.extra_args.iter().cloned());
+        let args = launch_args(command, options);
         let inherit = staged.as_ref().map(|staged| InheritFd {
             fd: staged.lock.as_fd(),
             flag: STAGING_LOCK_FD_ARG,
@@ -1422,6 +1453,26 @@ mod tests {
         );
         crate::spawn::drop_lock(lock);
         prepare_socket_dir(&dir).expect("free again");
+    }
+
+    #[test]
+    fn a_configured_log_file_becomes_a_host_argument() {
+        let options = HostOptions::new("/s".into(), "/p".into());
+        let command = HostCommand::development("/bin/host".into());
+        let flag = OsString::from("--log-file");
+        assert!(
+            !launch_args(&command, &options).contains(&flag),
+            "no log unless configured"
+        );
+        let command = command.with_log_file(Some("/logs/cef-host.log".into()));
+        assert_eq!(command.log_file(), Some(Path::new("/logs/cef-host.log")));
+        let args = launch_args(&command, &options);
+        let at = args
+            .iter()
+            .position(|arg| *arg == flag)
+            .expect("--log-file");
+        assert_eq!(args[at + 1], OsString::from("/logs/cef-host.log"));
+        assert_eq!(args[..2], [OsString::from("--backend"), "cef".into()]);
     }
 
     #[test]

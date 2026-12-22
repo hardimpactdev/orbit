@@ -134,7 +134,8 @@
 //! daemon to send; frame ring announcements carry a duplicate of the ring's descriptor.
 
 use crate::backend::{
-    ArmedScript, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
+    ArmedScript, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, RendererTermination,
+    Ticket,
 };
 use crate::panel::PanelRules;
 use conn_web::host_page;
@@ -529,6 +530,8 @@ pub struct Registry<B> {
     pending: BTreeMap<Ticket, PendingRequest>,
     tokens: TokenSource,
     out: Vec<Outbound>,
+    /// Where renderer deaths are recorded ([`crate::lifelog`]).
+    log: crate::lifelog::HostLog,
     shutting_down: bool,
     fill_timeout: Duration,
     seal_timeout: Duration,
@@ -730,12 +733,18 @@ impl<B: PageBackend> Registry<B> {
             pending: BTreeMap::new(),
             tokens,
             out: Vec::new(),
+            log: crate::lifelog::HostLog::disabled(),
             shutting_down: false,
             fill_timeout: FILL_TIMEOUT,
             seal_timeout: SEAL_TIMEOUT,
             replay_ceiling: MAX_REPLAY_IDS_PER_PAGE,
             read_only: BTreeSet::new(),
         }
+    }
+
+    /// Records renderer deaths in `log` from now on.
+    pub fn set_log(&mut self, log: crate::lifelog::HostLog) {
+        self.log = log;
     }
 
     /// How long a `SealInput` barrier may take (tests shorten it).
@@ -2741,7 +2750,14 @@ impl<B: PageBackend> Registry<B> {
                     );
                 }
             }
-            BackendEvent::Crashed { page } => self.close(page, CloseReason::Crashed),
+            BackendEvent::Crashed { page, status } => {
+                self.log.line(format_args!(
+                    "renderer_gone page_id={} status={}",
+                    page.0,
+                    status.map_or("unknown", RendererTermination::label)
+                ));
+                self.close(page, CloseReason::Crashed);
+            }
             BackendEvent::JsCompleted { ticket, outcome } => self.js_completed(ticket, outcome),
             BackendEvent::CdpCompleted { ticket, outcome } => self.cdp_completed(ticket, outcome),
             BackendEvent::CredentialLockReady {

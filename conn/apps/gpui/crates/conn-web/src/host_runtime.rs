@@ -39,6 +39,10 @@
 //!   agent's interception ([`HostPageControl`]) while it is on; everything else, and every
 //!   download's save picker, goes to the owner ([`HostView::on_dialog`], [`HostView::on_picker`]).
 //!   One nobody answers is cancelled.
+//! - **Diagnostics.** [`HostRuntime::set_host_log_file`] names the host's lifecycle log, which
+//!   [`commander_launch`] passes to the hosts it launches (`--log-file`), and
+//!   [`HostRuntime::set_session_ended_hook`] receives a [`SessionEnded`] whenever a session ends,
+//!   called after the runtime's lock is released.
 
 use crate::cdp::{CdpEventSink, CdpHandle, CdpReply};
 use crate::host_client::{HostCommand, HostOptions, HostSession, LaunchError};
@@ -229,7 +233,8 @@ pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), Arc<AtomicBool>)
 /// As [`HostCommand::for_commander`], [`AppChannel::profile_dir`],
 /// [`AppChannel::staged_host_dir`] and [`commander_socket_dir`].
 pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebError> {
-    let command = HostCommand::for_commander(exe)?;
+    let command =
+        HostCommand::for_commander(exe)?.with_log_file(HostRuntime::global().host_log_file());
     let channel = command.channel();
     let profile = channel.profile_dir()?;
     let socket_dir = commander_socket_dir(
@@ -278,11 +283,34 @@ struct RuntimeState {
     quitting: Option<QuitMode>,
 }
 
+/// How a session ended, for [`HostRuntime::set_session_ended_hook`]. Nothing in it comes from a
+/// page: `why` is the connection's error text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEnded {
+    /// The session's generation.
+    pub generation: u64,
+    /// Whether the host said goodbye (`SHUTDOWN`, `host_exiting`).
+    pub clean: bool,
+    /// Why the session ended.
+    pub why: String,
+    /// How many views the session still had.
+    pub view_count: usize,
+    /// Where the runtime went: `idle` (ready to start again), `failed` or `quitting`.
+    pub phase: &'static str,
+}
+
+/// What [`HostRuntime::set_session_ended_hook`] calls.
+pub type SessionEndedHook = dyn Fn(&SessionEnded) + Send + Sync;
+
 /// The process's one host session.
 pub struct HostRuntime {
     state: Mutex<RuntimeState>,
     changed: Condvar,
     generation: AtomicU64,
+    /// The host's lifecycle log, passed to hosts this process launches.
+    host_log_file: Mutex<Option<PathBuf>>,
+    /// Told whenever a session ends.
+    session_ended_hook: Mutex<Option<Arc<SessionEndedHook>>>,
 }
 
 impl std::fmt::Debug for HostRuntime {
@@ -313,7 +341,27 @@ impl HostRuntime {
             }),
             changed: Condvar::new(),
             generation: AtomicU64::new(0),
+            host_log_file: Mutex::new(None),
+            session_ended_hook: Mutex::new(None),
         }
+    }
+
+    /// Names the lifecycle log of the hosts this runtime's launches start (`--log-file`;
+    /// [`commander_launch`]); `None` keeps none. A host already running keeps its own.
+    pub fn set_host_log_file(&self, path: Option<PathBuf>) {
+        *lock(&self.host_log_file) = path;
+    }
+
+    /// The hosts' lifecycle log, if one is set.
+    #[must_use]
+    pub fn host_log_file(&self) -> Option<PathBuf> {
+        lock(&self.host_log_file).clone()
+    }
+
+    /// Calls `hook` whenever a session ends, after the runtime's lock is released, so it may
+    /// call back into the runtime. `None` removes it.
+    pub fn set_session_ended_hook(&self, hook: Option<Arc<SessionEndedHook>>) {
+        *lock(&self.session_ended_hook) = hook;
     }
 
     /// The process-wide runtime.
@@ -482,28 +530,48 @@ impl HostRuntime {
     /// exit, returns the runtime to idle with nothing failed, so the next use starts (or attaches
     /// to) a host at once; anything else is [`HostRuntime::host_lost`].
     fn session_ended(&self, generation: u64, why: &str, clean_exit: bool) {
-        let live = {
+        let ended = {
             let mut state = lock(&self.state);
             match &state.phase {
                 Phase::Running(live) if live.generation == generation => {
                     let live = Arc::clone(live);
-                    let idle = clean_exit && live.router.sinks().is_empty();
-                    state.phase = if state.quitting.is_some() {
-                        Phase::Failed("the CEF host was shut down".into())
+                    let view_count = live.router.sinks().len();
+                    let idle = clean_exit && view_count == 0;
+                    let (phase, label) = if state.quitting.is_some() {
+                        (
+                            Phase::Failed("the CEF host was shut down".into()),
+                            "quitting",
+                        )
                     } else if idle {
-                        Phase::Idle
+                        (Phase::Idle, "idle")
                     } else {
-                        Phase::Failed(format!("the CEF host stopped: {why}"))
+                        (
+                            Phase::Failed(format!("the CEF host stopped: {why}")),
+                            "failed",
+                        )
                     };
-                    Some(live)
+                    state.phase = phase;
+                    let report = SessionEnded {
+                        generation,
+                        clean: clean_exit,
+                        why: why.to_owned(),
+                        view_count,
+                        phase: label,
+                    };
+                    Some((live, report))
                 }
                 _ => None,
             }
         };
         self.changed.notify_all();
-        if let Some(live) = live {
+        if let Some((live, report)) = ended {
             // The host is gone either way: nothing is asked of it.
             live.stop(CloseReason::Crashed, QuitMode::Detach);
+            // Outside every lock of this runtime: the hook may call back into it.
+            let hook = lock(&self.session_ended_hook).clone();
+            if let Some(hook) = hook {
+                hook(&report);
+            }
         }
     }
 

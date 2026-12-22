@@ -14,6 +14,8 @@
 //! - [`daemon`]: the socket, reader threads and registry loop.
 //! - [`panel`]: web panel isolation, validated and derived by the host from two origins.
 //! - [`launch`]: the host's identity check and the CEF install before Chromium starts.
+//! - [`lifelog`]: the sanitized lifecycle log (`--log-file`).
+//! - [`bounds`]: page-made payloads bounded to one IPC message before they are sent.
 //!
 //! This crate holds no `unsafe`: the socket, descriptor passing and shared memory live in
 //! `conn-web`'s `ipc` module. It depends on no GPUI, Commander, web-panel bridge, MCP or Nodes
@@ -24,11 +26,15 @@
 #[cfg(target_os = "macos")]
 pub mod backend;
 #[cfg(target_os = "macos")]
+pub mod bounds;
+#[cfg(target_os = "macos")]
 pub mod chromium;
 #[cfg(target_os = "macos")]
 pub mod daemon;
 #[cfg(target_os = "macos")]
 pub mod launch;
+#[cfg(target_os = "macos")]
+pub mod lifelog;
 #[cfg(target_os = "macos")]
 pub mod panel;
 #[cfg(target_os = "macos")]
