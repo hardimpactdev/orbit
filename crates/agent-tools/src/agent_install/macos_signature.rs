@@ -22,7 +22,9 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use orbit_command::{BoundedCommand, Overflow};
-use orbit_proto::macos_signing::{ApprovedBinary, ApprovedBundle, TRUSTED_TEAM_ID};
+use orbit_proto::macos_signing::{
+    ApprovedBinary, ApprovedBundle, TRUSTED_TEAM_ID, designated_requirement_for,
+};
 
 use crate::ToolError;
 
@@ -109,18 +111,19 @@ pub(super) fn verify_binary_with(
     mut run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
 ) -> Result<(), ToolError> {
     let target = ApprovedBinary::DarwinTechnician;
-    let expected_identifier = target.identifier();
-    let expected_requirement = target.designated_requirement();
     if !target.allowed_entitlements().is_empty() {
         return Err(invalid(
             "Darwin Technician signing policy unexpectedly allows entitlements",
         ));
     }
-    let test_req = format!("={expected_requirement}");
+    // A standalone executable has no plist. Use the displayed ID only to select
+    // a closed requirement, then verify that exact requirement cryptographically.
     let target_arg = binary.as_os_str();
-
-    // 1. Cryptographically verify signature integrity, Apple anchor, Developer ID CA intermediate
-    //    OID, Developer ID Application leaf OID, team 9SVJ4SYB9B, and exact identifier.
+    let details = run_checked(&mut run, &[OsStr::new("-dvv"), target_arg], "codesign -dvv")?;
+    let combined_details = format!("{}\n{}", details.stdout, details.stderr);
+    let identifier = verify_signature_details(&combined_details, target.identifiers())?;
+    let expected_requirement = designated_requirement_for(identifier);
+    let test_req = format!("={expected_requirement}");
     run_checked(
         &mut run,
         &[
@@ -134,13 +137,7 @@ pub(super) fn verify_binary_with(
         "codesign --verify --strict",
     )?;
 
-    // 2. Inspect signature metadata: reject ad-hoc signatures and require exact Identifier,
-    //    TeamIdentifier, hardened runtime, secure timestamp, and 3-cert Apple Developer ID chain.
-    let details = run_checked(&mut run, &[OsStr::new("-dvv"), target_arg], "codesign -dvv")?;
-    let combined_details = format!("{}\n{}", details.stdout, details.stderr);
-    verify_signature_details(&combined_details, expected_identifier)?;
-
-    // 3. Verify the embedded designated requirement matches the approved canonical requirement.
+    // Verify the embedded designated requirement matches the approved canonical requirement.
     let req = run_checked(
         &mut run,
         &[OsStr::new("-d"), OsStr::new("-r-"), target_arg],
@@ -149,7 +146,7 @@ pub(super) fn verify_binary_with(
     let combined_req = format!("{}\n{}", req.stdout, req.stderr);
     verify_designated_requirement(&combined_req, &expected_requirement)?;
 
-    // 4. Verify zero entitlements are embedded in the binary.
+    // Verify zero entitlements are embedded in the binary.
     let ent = run_checked(
         &mut run,
         &[
@@ -173,8 +170,6 @@ pub(super) fn verify_app_bundle_with(
     mut run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
 ) -> Result<(), ToolError> {
     let target = ApprovedBundle::OrbitAgent;
-    let expected_identifier = target.bundle_id();
-    let expected_requirement = target.designated_requirement();
     if !target.allowed_entitlements().is_empty() {
         return Err(invalid(
             "Orbit Agent app bundle policy unexpectedly allows entitlements",
@@ -183,7 +178,8 @@ pub(super) fn verify_app_bundle_with(
 
     // 1. Validate bundle directory structure, executable, icon, and Info.plist metadata before
     //    invoking codesign.
-    verify_app_bundle_contents(app_dir, target)?;
+    let expected_identifier = verify_app_bundle_contents(app_dir, target)?;
+    let expected_requirement = designated_requirement_for(expected_identifier);
 
     let test_req = format!("={expected_requirement}");
     let target_arg = app_dir.as_os_str();
@@ -209,7 +205,7 @@ pub(super) fn verify_app_bundle_with(
     //    and sealed app-bundle Format/Info.plist/Sealed Resources bindings.
     let details = run_checked(&mut run, &[OsStr::new("-dvv"), target_arg], "codesign -dvv")?;
     let combined_details = format!("{}\n{}", details.stdout, details.stderr);
-    verify_signature_details(&combined_details, expected_identifier)?;
+    verify_signature_details(&combined_details, &[expected_identifier])?;
     verify_app_bundle_signature_details(&combined_details)?;
 
     // 4. Verify the embedded designated requirement matches the approved canonical requirement.
@@ -330,7 +326,10 @@ fn read_info_plist_xml(path: &Path) -> Result<String, ToolError> {
         .map_err(|_| invalid("Orbit Agent.app Contents/Info.plist is not valid UTF-8 XML"))
 }
 
-fn verify_app_bundle_contents(app_dir: &Path, target: ApprovedBundle) -> Result<(), ToolError> {
+fn verify_app_bundle_contents(
+    app_dir: &Path,
+    target: ApprovedBundle,
+) -> Result<&'static str, ToolError> {
     check_real_dir(app_dir, "bundle root")?;
     let contents = app_dir.join("Contents");
     check_real_dir(&contents, "Contents")?;
@@ -382,8 +381,16 @@ fn verify_app_bundle_contents(app_dir: &Path, target: ApprovedBundle) -> Result<
             ))),
         }
     };
-    check_eq("CFBundleIdentifier", target.bundle_id())?;
-    check_eq("CFBundleExecutable", target.executable_name())?;
+    // Unpacking enforces the archive root. The installer also verifies its
+    // private copy under a temporary .stage name before the atomic swap.
+    let identity = target
+        .identity(
+            super::runtime::APP_BUNDLE_NAME,
+            strings.get("CFBundleIdentifier").map_or("", String::as_str),
+            strings.get("CFBundleExecutable").map_or("", String::as_str),
+            &[],
+        )
+        .ok_or_else(|| invalid("Orbit Agent.app name or Info.plist identity is not approved"))?;
     check_eq("CFBundlePackageType", "APPL")?;
     check_eq("CFBundleName", EXPECTED_APP_DISPLAY_NAME)?;
     check_eq("CFBundleDisplayName", EXPECTED_APP_DISPLAY_NAME)?;
@@ -401,7 +408,7 @@ fn verify_app_bundle_contents(app_dir: &Path, target: ApprovedBundle) -> Result<
             ));
         }
     }
-    Ok(())
+    Ok(identity.bundle_id())
 }
 
 /// Parses top-level `<key>...</key><string>...</string>` entries from an XML property list's root
@@ -430,6 +437,7 @@ fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, 
     let mut pos = 0usize;
     let mut depth = 0usize;
     let mut pending_key: Option<String> = None;
+    let mut keys = std::collections::BTreeSet::new();
     let mut strings = BTreeMap::new();
 
     while pos < body.len() {
@@ -469,7 +477,11 @@ fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, 
                     return Err(invalid("Orbit Agent.app Info.plist has unclosed <key>"));
                 };
                 let raw_key = &body[tag_end..tag_end + rel_close];
-                pending_key = Some(xml_unescape(raw_key)?);
+                let key = xml_unescape(raw_key)?;
+                if !keys.insert(key.clone()) {
+                    return Err(invalid("Orbit Agent.app Info.plist has a duplicate key"));
+                }
+                pending_key = Some(key);
                 pos = tag_end + rel_close + "</key>".len();
                 continue;
             }
@@ -539,7 +551,10 @@ fn xml_unescape(text: &str) -> Result<String, ToolError> {
 
 /// Verifies `codesign -dvv` output for trusted team `9SVJ4SYB9B`, Apple Developer ID Application
 /// authority chain, hardened runtime, secure timestamp, and exact `Identifier`.
-fn verify_signature_details(details: &str, expected_identifier: &str) -> Result<(), ToolError> {
+fn verify_signature_details(
+    details: &str,
+    approved: &[&'static str],
+) -> Result<&'static str, ToolError> {
     let mut identifiers = Vec::new();
     let mut teams = Vec::new();
     let mut authorities = Vec::new();
@@ -550,7 +565,7 @@ fn verify_signature_details(details: &str, expected_identifier: &str) -> Result<
 
     for raw in details.lines() {
         let line = raw.trim();
-        if let Some(id) = line.strip_prefix("Identifier=") {
+        if let Some(id) = raw.trim_start().strip_prefix("Identifier=") {
             identifiers.push(id);
         } else if let Some(team) = line.strip_prefix("TeamIdentifier=") {
             teams.push(team);
@@ -576,11 +591,13 @@ fn verify_signature_details(details: &str, expected_identifier: &str) -> Result<
             "orbit-agent signature is ad-hoc; Developer ID Application signature is required",
         ));
     }
-    if identifiers.len() != 1 || identifiers[0] != expected_identifier {
-        return Err(invalid(format!(
-            "orbit-agent signature Identifier did not match expected {expected_identifier}"
-        )));
-    }
+    let identifier = approved
+        .iter()
+        .copied()
+        .find(|id| identifiers.as_slice() == [*id])
+        .ok_or_else(|| {
+            invalid("orbit-agent signature Identifier did not match the approved identity")
+        })?;
     if teams.len() != 1 || teams[0] != TRUSTED_TEAM_ID {
         return Err(invalid(format!(
             "orbit-agent signature TeamIdentifier did not match trusted team {TRUSTED_TEAM_ID}"
@@ -614,7 +631,7 @@ fn verify_signature_details(details: &str, expected_identifier: &str) -> Result<
             "orbit-agent signature has an unexpected authority chain (expected Apple Developer ID Application chain for team {TRUSTED_TEAM_ID})"
         )));
     }
-    Ok(())
+    Ok(identifier)
 }
 
 /// Enforces app-bundle-specific `codesign -dvv` bindings so a standalone Mach-O signature
@@ -946,6 +963,7 @@ mod tests {
         assert_eq!(
             calls,
             vec![
+                vec!["-dvv", "/opt/orbit-agent/.v2.fetch/unpacked/orbit-agent"],
                 vec![
                     "--verify",
                     "--strict",
@@ -954,7 +972,6 @@ mod tests {
                     &expected_test_req,
                     "/opt/orbit-agent/.v2.fetch/unpacked/orbit-agent",
                 ],
-                vec!["-dvv", "/opt/orbit-agent/.v2.fetch/unpacked/orbit-agent"],
                 vec![
                     "-d",
                     "-r-",
@@ -997,13 +1014,17 @@ mod tests {
             ),
         ] {
             let mut calls = 0usize;
-            let err = verify_binary_with(binary, |_| {
+            let err = verify_binary_with(binary, |args| {
                 calls += 1;
+                if args[0] == "-dvv" {
+                    return ok("", &valid_details(binary));
+                }
+                assert_eq!(args[0], "--verify");
                 fail(exit_code, raw_stderr)
             })
             .unwrap_err();
             assert_eq!(err.code, SIGNATURE_INVALID, "{label}");
-            assert_eq!(calls, 1, "{label}: must stop after --verify fails");
+            assert_eq!(calls, 2, "{label}: must stop after --verify fails");
             assert!(
                 !err.detail.contains(raw_stderr),
                 "{label}: raw codesign stderr must not leak into ToolError"
@@ -1019,16 +1040,22 @@ Identifier=dev.hardimpact.orbit-agent\n\
 CodeDirectory v=20400 size=420 flags=0x2(adhoc) hashes=7+2 location=embedded\n\
 Signature=adhoc\n\
 TeamIdentifier=not set\n";
-        let err =
-            verify_signature_details(adhoc_details, "dev.hardimpact.orbit-agent").unwrap_err();
+        let err = verify_signature_details(
+            adhoc_details,
+            ApprovedBinary::DarwinTechnician.identifiers(),
+        )
+        .unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         assert!(err.detail.contains("ad-hoc"), "{err}");
 
         // Ad-hoc with hardened runtime flag still rejected.
         let adhoc_runtime =
             valid_details(binary).replace("flags=0x10000(runtime)", "flags=0x10002(adhoc,runtime)");
-        let err =
-            verify_signature_details(&adhoc_runtime, "dev.hardimpact.orbit-agent").unwrap_err();
+        let err = verify_signature_details(
+            &adhoc_runtime,
+            ApprovedBinary::DarwinTechnician.identifiers(),
+        )
+        .unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         assert!(err.detail.contains("ad-hoc"), "{err}");
 
@@ -1046,7 +1073,7 @@ TeamIdentifier=not set\n";
     fn wrong_team_and_authority_chain_are_rejected() {
         let binary = Path::new("/tmp/orbit-agent");
         let base = valid_details(binary);
-        let expected_id = "dev.hardimpact.orbit-agent";
+        let expected_id = ApprovedBinary::DarwinTechnician.identifiers();
 
         // Wrong TeamIdentifier + wrong leaf org team.
         let wrong_team = base.replace("9SVJ4SYB9B", "OTHER12345");
@@ -1114,7 +1141,7 @@ TeamIdentifier=not set\n";
     fn wrong_identifier_and_drifted_designated_requirement_are_rejected() {
         let binary = Path::new("/tmp/orbit-agent");
         let base = valid_details(binary);
-        let expected_id = "dev.hardimpact.orbit-agent";
+        let expected_id = ApprovedBinary::DarwinTechnician.identifiers();
 
         let wrong_id = base.replace(
             "Identifier=dev.hardimpact.orbit-agent",
@@ -1168,7 +1195,7 @@ TeamIdentifier=not set\n";
     fn missing_hardened_runtime_or_secure_timestamp_is_rejected() {
         let binary = Path::new("/tmp/orbit-agent");
         let base = valid_details(binary);
-        let expected_id = "dev.hardimpact.orbit-agent";
+        let expected_id = ApprovedBinary::DarwinTechnician.identifiers();
 
         // Missing hardened runtime.
         let no_runtime = base.replace("flags=0x10000(runtime)", "flags=0x0(none)");
@@ -1283,6 +1310,68 @@ TeamIdentifier=not set\n";
     }
 
     #[test]
+    fn technician_requires_one_consistent_approved_identity() {
+        const OLD: &str = "dev.hardimpact.orbit-agent";
+        const NEW: &str = "dev.hardimpact.orbit.agent";
+        const UNKNOWN: &str = "synthetic-untrusted-value";
+        let binary = Path::new("/tmp/orbit-agent");
+        for (id, requirement, valid) in [
+            (NEW, NEW, true),
+            (NEW, OLD, false),
+            (OLD, NEW, false),
+            (UNKNOWN, UNKNOWN, false),
+        ] {
+            let mut runner = valid_runner(binary, "");
+            let result = verify_binary_with(binary, |args| {
+                if args[0] == "--verify" {
+                    assert_eq!(
+                        args[4],
+                        OsStr::new(&format!("={}", designated_requirement_for(id)))
+                    );
+                }
+                let mut output = runner(args)?;
+                output.stderr = output.stderr.replace(OLD, id);
+                output.stdout = output.stdout.replace(OLD, requirement);
+                Ok(output)
+            });
+            assert_eq!(result.is_ok(), valid);
+            if let Err(err) = result {
+                assert!(!err.detail.contains(UNKNOWN));
+            }
+        }
+
+        for (plist, signed, requirement, valid) in [
+            (NEW, NEW, NEW, true),
+            (NEW, OLD, NEW, false),
+            (OLD, NEW, OLD, false),
+            (NEW, NEW, OLD, false),
+            (UNKNOWN, UNKNOWN, UNKNOWN, false),
+        ] {
+            let root =
+                make_test_app_bundle(&valid_app_plist("Orbit").replace(OLD, plist), Some(b"icon"));
+            let app = root.join("Orbit Agent.app");
+            let mut runner = valid_app_bundle_runner(&app, "");
+            let result = verify_app_bundle_with(&app, |args| {
+                if args[0] == "--verify" {
+                    assert_eq!(
+                        args[5],
+                        OsStr::new(&format!("={}", designated_requirement_for(plist)))
+                    );
+                }
+                let mut output = runner(args)?;
+                output.stderr = output.stderr.replace(OLD, signed);
+                output.stdout = output.stdout.replace(OLD, requirement);
+                Ok(output)
+            });
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(result.is_ok(), valid);
+            if let Err(err) = result {
+                assert!(!err.detail.contains(UNKNOWN));
+            }
+        }
+    }
+
+    #[test]
     fn valid_orbit_agent_app_bundle_passes_and_runs_deep_strict_checks() {
         for icon_val in ["Orbit", "Orbit.icns"] {
             let root = make_test_app_bundle(&valid_app_plist(icon_val), Some(b"icns-bytes"));
@@ -1346,6 +1435,10 @@ TeamIdentifier=not set\n";
         // Wrong CFBundleIdentifier, CFBundleDisplayName, CFBundleName, or CFBundleIconFile.
         let base = valid_app_plist("Orbit");
         for (label, bad_plist) in [
+            (
+                "duplicate bundle id",
+                base.replace("<dict>", "<dict><key>CFBundleIdentifier</key><string>dev.hardimpact.orbit.agent</string>"),
+            ),
             (
                 "wrong bundle id",
                 base.replace("dev.hardimpact.orbit-agent", "dev.hardimpact.other"),

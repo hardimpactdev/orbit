@@ -178,7 +178,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
     assert_eq!(
         station.helper_layouts,
-        &[&[ApprovedHelper::FactoryPortal][..]]
+        &[&[ApprovedHelper::FactoryPortal][..], &[]]
     );
     assert!(station.is_release_signing_enabled());
     assert!(!station.requires_signed_cef_runtime());
@@ -1869,6 +1869,23 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
     .expect("valid technician binding");
     assert_eq!(ok.source_commit(), SAMPLE_COMMIT);
     assert_eq!(ok.expected_input_sha256(), &digest);
+
+    let id = "dev.hardimpact.orbit.agent";
+    assert!(ok.clone().with_identifier("dev.hardimpact.orbit").is_err());
+    let artifact = ApprovedArtifact::Binary(ok.with_identifier(id).unwrap());
+    let input = InputArchive {
+        object: ObjectKey::parse("in-object").unwrap(),
+        sha256: digest.clone(),
+        bytes: UNSIGNED_TAR_GZ.len() as u64,
+    };
+    let mut order = build_sign_order(&artifact, input, ObjectKey::parse("out-object").unwrap());
+    validate_sign_order(&artifact, &order).unwrap();
+    let SignOrder::Binary(binary) = &mut order else {
+        panic!("expected binary order")
+    };
+    assert_eq!(binary.expected_identifier, id);
+    binary.expected_identifier = tech.identifier().into();
+    assert!(validate_sign_order(&artifact, &order).is_err());
 
     let wrong_repo = ApprovedBinaryRelease::new(
         BinaryTarget::DarwinTechnician,
@@ -4988,6 +5005,52 @@ async fn verify_retained_station_signing_accepts_legacy_empty_helpers_and_reject
     let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_ZIP, &store)
         .await
         .expect("retained station signing succeeds");
+
+    let helper_free = ApprovedRelease::new_station(
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP),
+        &[],
+    )
+    .unwrap()
+    .with_bundle_id("dev.hardimpact.conn.server")
+    .unwrap();
+    let req = SignArtifactRequest::new(helper_free, "station-helper-free").unwrap();
+    let signed = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        req,
+        UNSIGNED_ZIP,
+        &dir.path().join("helper-free"),
+    )
+    .await
+    .unwrap();
+    let operation = &signed.signed.operation;
+    assert_eq!(operation.input["helpers"], json!([]));
+    assert_eq!(operation.input["bundle_id"], "dev.hardimpact.conn.server");
+    verify_retained_station_signing(
+        &s,
+        &caller,
+        operation,
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP).as_str(),
+    )
+    .await
+    .unwrap();
+    let mut mixed = operation.clone();
+    mixed.input["bundle_id"] = json!("com.nckrtl.conn-server");
+    assert!(
+        verify_retained_station_signing(
+            &s,
+            &caller,
+            &mixed,
+            SAMPLE_COMMIT,
+            sha256_hex(UNSIGNED_ZIP).as_str()
+        )
+        .await
+        .is_err()
+    );
 
     // Simulate a Station run stored before Factory Portal was added (`helpers: []`).
     let mut legacy_op = retained.signed.operation.clone();

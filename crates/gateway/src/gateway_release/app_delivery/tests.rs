@@ -1258,6 +1258,16 @@ fn extract_meta_from_json_rejects_cef_binding_on_station() {
     let meta = extract_meta_from_json(ApprovedMacApp::Station, &station_ok)
         .expect("station meta without CEF must parse");
     assert_eq!(meta.release_version, "0.8.1");
+    assert_eq!(meta.bundle_id, "com.nckrtl.conn-server");
+    let mut harmonized = station_ok;
+    harmonized["bundle_id"] = json!("dev.hardimpact.conn.server");
+    assert_eq!(
+        extract_meta_from_json(ApprovedMacApp::Station, &harmonized)
+            .unwrap()
+            .bundle_id,
+        "dev.hardimpact.conn.server"
+    );
+    assert!(extract_meta_from_json(ApprovedMacApp::Commander, &harmonized).is_none());
     assert!(meta.expected_cef_runtime.is_none());
 
     let station_with_cef = json!({

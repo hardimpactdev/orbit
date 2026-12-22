@@ -362,7 +362,7 @@ const AGENT_STATION_POLICY: ApprovedPolicy = ApprovedPolicy {
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
     bundle: ApprovedBundle::Station,
-    helper_layouts: &[&[ApprovedHelper::FactoryPortal]],
+    helper_layouts: ApprovedBundle::Station.helper_layouts(),
 };
 
 const REMOTE_CONTROL_POLICY: ApprovedPolicy = ApprovedPolicy {
@@ -383,12 +383,7 @@ const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
     bundle: ApprovedBundle::ConnGpui,
-    helper_layouts: &[
-        COMMANDER_FLAT_CEF_HELPERS,
-        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
-        COMMANDER_NESTED_CEF_HOST_HELPERS,
-        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
-    ],
+    helper_layouts: ApprovedBundle::ConnGpui.helper_layouts(),
 };
 
 const ORBIT_APP_POLICY: ApprovedPolicy = ApprovedPolicy {
@@ -913,6 +908,7 @@ impl ApprovedChromiumPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedRelease {
     target: ReleaseTarget,
+    bundle_id: &'static str,
     repository: &'static str,
     release_version: String,
     source_commit: String,
@@ -945,11 +941,14 @@ impl ApprovedRelease {
                 target.policy().bundle_name(),
             )));
         }
-        let [helpers] = target.policy().helper_layouts else {
-            return Err(SignError::PolicyViolation(format!(
-                "release target {target:?} ({}) has more than one helper layout and needs an explicit layout",
-                target.policy().bundle_name(),
-            )));
+        let helpers = match (target, target.policy().helper_layouts) {
+            // The pinned Station proof and existing callers still request Factory Portal.
+            (ReleaseTarget::AgentStation, [primary, ..]) | (_, [primary]) => *primary,
+            _ => {
+                return Err(SignError::PolicyViolation(format!(
+                    "release target {target:?} needs an explicit helper layout"
+                )));
+            }
         };
         Self::build(
             target,
@@ -960,6 +959,52 @@ impl ApprovedRelease {
             None,
             helpers,
         )
+    }
+
+    /// Binds the exact helper layout observed in a verified Station manifest.
+    ///
+    /// # Errors
+    /// Rejects unapproved helper sets or invalid release metadata.
+    pub fn new_station(
+        repository: &str,
+        release_version: impl Into<String>,
+        source_commit: impl Into<String>,
+        expected_input_sha256: Sha256Hex,
+        helpers: &[ApprovedHelper],
+    ) -> Result<Self, SignError> {
+        Self::build(
+            ReleaseTarget::AgentStation,
+            repository,
+            release_version,
+            source_commit,
+            expected_input_sha256,
+            None,
+            helpers,
+        )
+    }
+
+    /// Pins the identifier observed in the verified input instead of the default.
+    ///
+    /// # Errors
+    /// Rejects an identifier outside the selected target's approved identities.
+    pub fn with_bundle_id(mut self, id: &str) -> Result<Self, SignError> {
+        self.bundle_id = self
+            .policy()
+            .bundle
+            .identities()
+            .iter()
+            .map(|identity| identity.bundle_id())
+            .find(|approved| *approved == id)
+            .ok_or_else(|| {
+                SignError::PolicyViolation("unapproved release bundle identifier".into())
+            })?;
+        Ok(self)
+    }
+
+    /// Exact identifier bound to the signing order and its receipt.
+    #[must_use]
+    pub const fn bundle_id(&self) -> &'static str {
+        self.bundle_id
     }
 
     /// Validates and binds a Commander ([`ReleaseTarget::Commander`]) `.app` release to its exact
@@ -981,11 +1026,6 @@ impl ApprovedRelease {
         signed_cef_runtime: SignedCefRuntimeBinding,
         helpers: &[ApprovedHelper],
     ) -> Result<Self, SignError> {
-        let layout = ReleaseTarget::Commander
-            .policy()
-            .bundle
-            .helper_layout(helpers)
-            .map_err(SignError::PolicyViolation)?;
         Self::build(
             ReleaseTarget::Commander,
             repository,
@@ -993,7 +1033,7 @@ impl ApprovedRelease {
             source_commit,
             expected_input_sha256,
             Some(signed_cef_runtime),
-            layout,
+            helpers,
         )
     }
 
@@ -1004,9 +1044,13 @@ impl ApprovedRelease {
         source_commit: impl Into<String>,
         expected_input_sha256: Sha256Hex,
         signed_cef_runtime: Option<SignedCefRuntimeBinding>,
-        helpers: &'static [ApprovedHelper],
+        helpers: &[ApprovedHelper],
     ) -> Result<Self, SignError> {
         let policy = target.policy();
+        let helpers = policy
+            .bundle
+            .helper_layout(helpers)
+            .map_err(SignError::PolicyViolation)?;
         policy
             .verify_requirements()
             .map_err(SignError::PolicyViolation)?;
@@ -1050,6 +1094,7 @@ impl ApprovedRelease {
         }
         Ok(Self {
             target,
+            bundle_id: policy.bundle_id(),
             repository: policy.repository,
             release_version,
             source_commit,
@@ -1119,6 +1164,7 @@ impl ApprovedRelease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedBinaryRelease {
     target: BinaryTarget,
+    identifier: &'static str,
     repository: &'static str,
     source_commit: String,
     expected_input_sha256: Sha256Hex,
@@ -1161,10 +1207,27 @@ impl ApprovedBinaryRelease {
         }
         Ok(Self {
             target,
+            identifier: policy.identifier(),
             repository: policy.repository,
             source_commit,
             expected_input_sha256,
         })
+    }
+
+    /// Selects an approved standalone identity for this release.
+    ///
+    /// # Errors
+    /// Rejects any identifier outside the binary policy.
+    pub fn with_identifier(mut self, id: &str) -> Result<Self, SignError> {
+        self.identifier = self
+            .policy()
+            .binary
+            .identifiers()
+            .iter()
+            .copied()
+            .find(|approved| *approved == id)
+            .ok_or_else(|| SignError::PolicyViolation("unapproved binary identifier".into()))?;
+        Ok(self)
     }
 
     /// Closed standalone binary target selector (`DarwinTechnician`).
@@ -2962,7 +3025,9 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
             release_version.clone(),
             source_commit,
             input_sha256.clone(),
-        )?;
+        )?
+        .with_bundle_id(op.input["bundle_id"].as_str().unwrap_or_default())
+        .map_err(|_| bad("stored Orbit Agent identity is not approved".into()))?;
         let artifact = ApprovedArtifact::App(release);
         let expected_fingerprint =
             artifact_fingerprint(&artifact, input_sha256.as_str(), input_bytes);
@@ -3106,7 +3171,9 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         APPROVED_REPOSITORY,
         source_commit,
         input_sha256.clone(),
-    )?;
+    )?
+    .with_identifier(op.input["identifier"].as_str().unwrap_or_default())
+    .map_err(|_| bad("stored Technician identity is not approved".into()))?;
     let artifact = ApprovedArtifact::Binary(release);
     let expected_fingerprint = artifact_fingerprint(&artifact, input_sha256.as_str(), input_bytes);
 
@@ -3275,13 +3342,21 @@ pub async fn verify_retained_station_signing(
         .get("release_version")
         .and_then(Value::as_str)
         .ok_or_else(|| bad("stored Operation input.release_version is missing"))?;
-    let artifact = ApprovedArtifact::App(ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+    // Historical Station Operations also carry their exact layout, including
+    // helper-free releases from before Factory Portal was introduced.
+    let helpers: Vec<ApprovedHelper> =
+        serde_json::from_value(operation.input["helpers"].clone())
+            .map_err(|_| bad("stored Station helpers are missing or invalid"))?;
+    let release = ApprovedRelease::new_station(
         APPROVED_REPOSITORY,
         release_version,
         source_commit,
         input_sha256.clone(),
-    )?);
+        &helpers,
+    )?
+    .with_bundle_id(operation.input["bundle_id"].as_str().unwrap_or_default())
+    .map_err(|_| bad("stored Station identity is not approved"))?;
+    let artifact = ApprovedArtifact::App(release);
     let expected_bucket = object::out_bucket(&state.subject_prefix, artifact.signing_node());
     let (receipt, _) = validate_retained_operation_and_result(
         &artifact,
@@ -3962,7 +4037,7 @@ fn build_sign_order(
             SignOrder::App(AppSignOrder {
                 bundle: policy.bundle,
                 helpers: release.helpers().to_vec(),
-                expected_bundle_id: policy.bundle_id().to_owned(),
+                expected_bundle_id: release.bundle_id().to_owned(),
                 release_version: release.release_version().to_owned(),
                 source_commit: release.source_commit().to_owned(),
                 signed_cef_runtime: release.signed_cef_runtime().cloned(),
@@ -3974,7 +4049,7 @@ fn build_sign_order(
             let policy = release.policy();
             SignOrder::Binary(BinarySignOrder {
                 binary: policy.binary,
-                expected_identifier: policy.identifier().to_owned(),
+                expected_identifier: release.identifier.to_owned(),
                 source_commit: release.source_commit().to_owned(),
                 input,
                 output_object,
@@ -4005,6 +4080,14 @@ fn validate_sign_order(artifact: &ApprovedArtifact, order: &SignOrder) -> Result
         }
         (ApprovedArtifact::App(release), SignOrder::App(app_order)) => {
             app_order.validate()?;
+            if app_order.bundle != release.policy().bundle
+                || app_order.expected_bundle_id != release.bundle_id()
+                || app_order.helpers != release.helpers()
+            {
+                return Err(
+                    "signing order identity or layout does not match approved release".into(),
+                );
+            }
             if app_order.signed_cef_runtime.as_ref() != release.signed_cef_runtime() {
                 return Err(
                     "signing order signed_cef_runtime does not match approved release".into(),
@@ -4012,7 +4095,12 @@ fn validate_sign_order(artifact: &ApprovedArtifact, order: &SignOrder) -> Result
             }
             Ok(())
         }
-        (ApprovedArtifact::Binary(_), SignOrder::Binary(_)) => order.validate(),
+        (ApprovedArtifact::Binary(release), SignOrder::Binary(binary_order)) => {
+            if binary_order.expected_identifier != release.identifier {
+                return Err("signing order identifier does not match approved release".into());
+            }
+            order.validate()
+        }
         _ => Err("signing order variant does not match approved artifact".into()),
     }
 }
@@ -4050,7 +4138,7 @@ fn build_operation_input(
             let mut val = json!({
                 "policy": policy.id,
                 "bundle": policy.bundle,
-                "bundle_id": policy.bundle_id(),
+                "bundle_id": release.bundle_id(),
                 "team_id": policy.team_id,
                 "helpers": release.helpers(),
                 "repository": release.repository(),
@@ -4077,7 +4165,7 @@ fn build_operation_input(
                 "policy": policy.id,
                 "binary": policy.binary,
                 "binary_name": policy.binary_name(),
-                "identifier": policy.identifier(),
+                "identifier": release.identifier,
                 "team_id": policy.team_id,
                 "repository": release.repository(),
                 "source_commit": release.source_commit(),
@@ -4152,7 +4240,7 @@ fn build_operation_summary(
                 "policy": policy.id,
                 "binary": policy.binary,
                 "binary_name": policy.binary_name(),
-                "identifier": policy.identifier(),
+                "identifier": release.identifier,
                 "repository": release.repository(),
                 "source_commit": source_commit,
                 "input_sha256": input_sha256,
@@ -4760,7 +4848,7 @@ fn validate_operation_input(
     operation: &Operation,
     input_sha256: &str,
     input_bytes: u64,
-) -> Result<(ObjectKey, String, Option<Vec<ApprovedHelper>>), SignError> {
+) -> Result<(ObjectKey, String), SignError> {
     let bad = |msg: String| SignError::TransferFailed {
         code: error_code::BAD_RECEIPT,
         message: msg,
@@ -4842,7 +4930,7 @@ fn validate_operation_input(
         ));
     }
 
-    let stored_helpers = match artifact {
+    match artifact {
         ApprovedArtifact::App(release) => {
             let policy = release.policy();
             let expected_bundle = serde_json::to_value(policy.bundle).ok();
@@ -4852,13 +4940,9 @@ fn validate_operation_input(
                 .ok_or_else(|| {
                     bad("stored Operation input helpers field is missing or invalid".into())
                 })?;
-            // Pre-Factory-Portal Station runs were signed with `helpers: []`; keep them
-            // re-verifiable so promoted releases and rollbacks remain deliverable.
-            let helpers_ok = stored_helpers == release.helpers()
-                || (release.target() == ReleaseTarget::AgentStation && stored_helpers.is_empty());
             if inp.get("bundle") != expected_bundle.as_ref()
-                || inp.get("bundle_id").and_then(Value::as_str) != Some(policy.bundle_id())
-                || !helpers_ok
+                || inp.get("bundle_id").and_then(Value::as_str) != Some(release.bundle_id())
+                || stored_helpers != release.helpers()
                 || inp.get("release_version").and_then(Value::as_str)
                     != Some(release.release_version())
             {
@@ -4872,20 +4956,18 @@ fn validate_operation_input(
                 "stored Operation input",
             )
             .map_err(bad)?;
-            Some(stored_helpers)
         }
         ApprovedArtifact::Binary(release) => {
             let policy = release.policy();
             let expected_binary = serde_json::to_value(policy.binary).ok();
             if inp.get("binary") != expected_binary.as_ref()
                 || inp.get("binary_name").and_then(Value::as_str) != Some(policy.binary_name())
-                || inp.get("identifier").and_then(Value::as_str) != Some(policy.identifier())
+                || inp.get("identifier").and_then(Value::as_str) != Some(release.identifier)
             {
                 return Err(bad(
                     "stored Operation input binary metadata does not match request".into(),
                 ));
             }
-            None
         }
         ApprovedArtifact::Chromium(release) => {
             let policy = release.policy();
@@ -4903,7 +4985,6 @@ fn validate_operation_input(
                     "stored Operation input chromium metadata does not match request".into(),
                 ));
             }
-            None
         }
     };
 
@@ -4912,11 +4993,7 @@ fn validate_operation_input(
         .and_then(Value::as_str)
         .and_then(ObjectKey::parse)
         .ok_or_else(|| bad("stored Operation input missing valid output_object".into()))?;
-    Ok((
-        output_object,
-        stored_source_commit.to_owned(),
-        stored_helpers,
-    ))
+    Ok((output_object, stored_source_commit.to_owned()))
 }
 
 fn validate_retained_operation_and_result(
@@ -4932,7 +5009,7 @@ fn validate_retained_operation_and_result(
         message: msg,
     };
 
-    let (expected_output_object, stored_source_commit, stored_helpers) =
+    let (expected_output_object, stored_source_commit) =
         validate_operation_input(artifact, operation, input_sha256, input_bytes)?;
 
     let Some(res) = operation.result.as_ref().and_then(Value::as_object) else {
@@ -5010,7 +5087,7 @@ fn validate_retained_operation_and_result(
             let expected_binary = serde_json::to_value(policy.binary).ok();
             if res.get("binary") != expected_binary.as_ref()
                 || res.get("binary_name").and_then(Value::as_str) != Some(policy.binary_name())
-                || res.get("identifier").and_then(Value::as_str) != Some(policy.identifier())
+                || res.get("identifier").and_then(Value::as_str) != Some(release.identifier)
             {
                 return Err(bad(
                     "settled Operation binary metadata does not match policy".into(),
@@ -5044,7 +5121,6 @@ fn validate_retained_operation_and_result(
         artifact,
         &expected_output_object,
         expected_out_bucket,
-        stored_helpers.as_deref(),
         raw_receipt,
     )
     .map_err(|err| bad(err.message().to_owned()))?;
@@ -5328,7 +5404,6 @@ fn validate_receipt(
         artifact,
         order_output_object(order),
         expected_out_bucket,
-        None,
         raw,
     )
 }
@@ -5337,7 +5412,6 @@ fn validate_receipt_fields(
     artifact: &ApprovedArtifact,
     expected_output_object: &ObjectKey,
     expected_out_bucket: &str,
-    stored_helpers: Option<&[ApprovedHelper]>,
     raw: &Value,
 ) -> Result<SignReceipt, JobError> {
     let bad = |msg: String| JobError::coded(error_code::BAD_RECEIPT, msg);
@@ -5384,8 +5458,8 @@ fn validate_receipt_fields(
 
             let synthetic_order = AppSignOrder {
                 bundle: policy.bundle,
-                helpers: stored_helpers.unwrap_or(release.helpers()).to_vec(),
-                expected_bundle_id: policy.bundle_id().to_owned(),
+                helpers: release.helpers().to_vec(),
+                expected_bundle_id: release.bundle_id().to_owned(),
                 release_version: release.release_version().to_owned(),
                 source_commit: release.source_commit().to_owned(),
                 signed_cef_runtime: release.signed_cef_runtime().cloned(),
@@ -5414,7 +5488,7 @@ fn validate_receipt_fields(
 
             let synthetic_order = BinarySignOrder {
                 binary: policy.binary,
-                expected_identifier: policy.identifier().to_owned(),
+                expected_identifier: release.identifier.to_owned(),
                 source_commit: release.source_commit().to_owned(),
                 input: InputArchive {
                     object: expected_output_object.clone(),

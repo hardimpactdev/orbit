@@ -250,11 +250,15 @@ impl ApprovedMacApp {
                 .iter()
                 .any(|helper| helper.nested_bundle_path().is_some())
         };
-        let nested_present = layouts
-            .iter()
-            .flat_map(|layout| layout.iter())
-            .filter_map(|helper| helper.nested_bundle_path())
-            .any(&path_exists);
+        // A nested host selects the nested roles under either desktop name.
+        // Exact path and identifier checks use the identity of the outer app.
+        let nested_present = self.bundle().identities().iter().any(|identity| {
+            self.bundle()
+                .permitted_helpers()
+                .iter()
+                .filter_map(|&role| identity.helper(role)?.nested_bundle_path)
+                .any(&path_exists)
+        });
         let optional = self.bundle().optional_helpers();
         let optional_present: Vec<ApprovedHelper> = optional
             .iter()
@@ -578,7 +582,7 @@ pub struct AppInstallOrder {
     pub expected_archive_sha256: String,
     /// Exact byte length of the signed `.app` ZIP archive (`1..=MAX_APP_ARCHIVE_BYTES`).
     pub expected_archive_bytes: u64,
-    /// Expected `CFBundleIdentifier` and signed CodeDirectory identifier (must match `app.bundle_id()`).
+    /// Expected `CFBundleIdentifier` and signed CodeDirectory identifier (must match one approved app identity).
     pub expected_bundle_id: String,
     /// Expected Apple Developer TeamIdentifier (must match `9SVJ4SYB9B`).
     pub expected_team_id: String,
@@ -648,11 +652,14 @@ impl AppInstallOrder {
                 self.expected_archive_bytes
             ));
         }
-        let want_bundle_id = self.app.bundle_id();
-        if self.expected_bundle_id != want_bundle_id {
+        if !self
+            .app
+            .bundle()
+            .accepts_bundle_id(&self.expected_bundle_id)
+        {
             return Err(format!(
-                "expected_bundle_id {:?} does not match approved app {:?} ({want_bundle_id})",
-                self.expected_bundle_id, self.app
+                "expected_bundle_id does not match approved app {:?}",
+                self.app
             ));
         }
         let want_team_id = self.app.team_id();
@@ -757,8 +764,13 @@ impl AppInstallReceipt {
         {
             return Err("receipt previous_commit must be a 40-char lowercase Git SHA".into());
         }
-        let accepted_names = std::iter::once(order.app.app_name())
-            .chain(order.app.transition_legacy_app_names().iter().copied());
+        let mut accepted_names = order
+            .app
+            .bundle()
+            .identities()
+            .iter()
+            .filter(|identity| identity.bundle_id() == order.expected_bundle_id)
+            .flat_map(|identity| identity.names().iter().copied());
         let path_ok = |name: &str| {
             let expected_suffix = format!("/Applications/{name}");
             match order.install_scope {
@@ -770,12 +782,10 @@ impl AppInstallReceipt {
                 }
             }
         };
-        if !accepted_names.into_iter().any(path_ok) {
+        if !accepted_names.any(path_ok) {
             return Err(format!(
-                "receipt install_path {:?} is invalid for {:?} scope (expected /Applications/{})",
-                self.install_path,
-                order.install_scope,
-                order.app.app_name()
+                "receipt install_path is invalid for {:?} scope and the ordered identity",
+                order.install_scope
             ));
         }
         Ok(())
@@ -1002,6 +1012,20 @@ mod tests {
             .validate_against(&order)
             .expect("legacy Conn GPUI.app receipt accepted during rename transition");
 
+        let conn_order = AppInstallOrder {
+            expected_bundle_id: "dev.hardimpact.conn".into(),
+            ..order.clone()
+        };
+        conn_order.validate().unwrap();
+        let conn = AppInstallReceipt {
+            install_path: "/Applications/Conn.app".into(),
+            ..receipt.clone()
+        };
+        conn.validate_against(&conn_order).unwrap();
+        assert!(receipt.validate_against(&conn_order).is_err());
+        assert!(legacy_receipt.validate_against(&conn_order).is_err());
+        assert!(conn.validate_against(&order).is_err());
+
         let wire = serde_json::to_value(&receipt).expect("serialize");
         let keys: BTreeSet<&str> = wire
             .as_object()
@@ -1090,6 +1114,12 @@ mod tests {
             app.select_helper_layout(|path| path == HOST || path == PANEL),
             crate::macos_signing::COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
         );
+        assert_eq!(
+            app.select_helper_layout(
+                |path| path == "Contents/Helpers/Conn CEF Host.app" || path == PANEL
+            ),
+            crate::macos_signing::COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
+        );
         // A misplaced panel service inside the nested host is not the outer optional helper.
         assert_eq!(
             app.select_helper_layout(|path| path == HOST
@@ -1133,12 +1163,13 @@ mod tests {
         assert_eq!(app.source_commit_plist_key(), "ConnServerCommit");
         assert_eq!(
             app.helper_layouts(),
-            &[&[ApprovedHelper::FactoryPortal][..]]
+            &[&[ApprovedHelper::FactoryPortal][..], &[]]
         );
         assert_eq!(
-            app.select_helper_layout(|_| false),
+            app.select_helper_layout(|path| path == "Contents/Helpers/Factory Portal.app"),
             &[ApprovedHelper::FactoryPortal]
         );
+        assert!(app.select_helper_layout(|_| false).is_empty());
         assert!(!app.allows_cef_runtime());
         assert!(app.allows_restart_if_running());
     }
