@@ -343,6 +343,18 @@ fn harmonized_build_still_requires_the_trusted_external_run() {
         .external_runs
         .insert("conn-server-linux-x86_64".into(), run);
     check(&candidate, None, &facts).unwrap();
+
+    let name = "conn-server-linux-x86_64";
+    let workflow = ".github/workflows/conn-server-linux.yml";
+    let renamed = candidate.with(|m| m["artifacts"][name]["build"]["workflow"] = json!(workflow));
+    assert_eq!(refusal(check(&renamed, None, &facts)), Refusal::Provenance);
+    facts.external_runs.get_mut(name).unwrap().path = workflow.into();
+    check(&renamed, None, &facts).unwrap();
+
+    let forged = ".github/workflows/conn-server-linux-build.yml";
+    let unknown = renamed.with(|m| m["artifacts"][name]["build"]["workflow"] = json!(forged));
+    facts.external_runs.get_mut(name).unwrap().path = forged.into();
+    assert_eq!(refusal(check(&unknown, None, &facts)), Refusal::Artifacts);
 }
 
 #[test]

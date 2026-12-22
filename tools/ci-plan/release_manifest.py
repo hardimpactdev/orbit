@@ -111,7 +111,7 @@ CANDIDATE_KEYS = {"schema", "outcome", "version", "source_commit", "source_tree"
 #   the private producer (the iPhone app, signed on Nick's Mac) clears it by building it into a later
 #   candidate. A promoted manifest's `pending` must satisfy this same policy.
 REMOTE_CONTROL = "remote-control-darwin-arm64"
-EXTERNAL_PRODUCERS = {"station-linux-x86_64": ".github/workflows/station-linux.yml"}
+EXTERNAL_PRODUCERS = {rs.STATION_LINUX: rs.LINUX_SERVER_WORKFLOWS}
 PENDING_POLICY = {
     # Legacy promoted manifests may carry a pre-CI-build pending iOS entry until a candidate builds it.
     "commander-ios-arm64": ("private-apple-build",),
@@ -574,9 +574,11 @@ def verify_run(run, what: str) -> dict:
     """A CI run: the repository, the workflow file, and the positive run id and attempt."""
     if not isinstance(run, dict) or set(run) != set(PROVENANCE):
         raise ManifestError(f"{what}: run must be exactly {', '.join(PROVENANCE)}")
-    for key in ("repository", "workflow"):
-        if not (isinstance(run[key], str) and run[key] and not re.search(r"\s", run[key])):
-            raise ManifestError(f"{what}: run {key} {run[key]!r} is not a name")
+    repository = run["repository"]
+    if not (isinstance(repository, str) and repository and not re.search(r"\s", repository)):
+        raise ManifestError(f"{what}: run repository {repository!r} is not a name")
+    if run["workflow"] != ".github/workflows/ci.yml":
+        raise ManifestError(f"{what}: candidate run must come from .github/workflows/ci.yml")
     for key in ("run_id", "run_attempt"):
         if not (type(run[key]) is int and run[key] >= 1):
             raise ManifestError(f"{what}: run {key} {run[key]!r} is not a positive integer")
@@ -587,8 +589,8 @@ def verify_build(build, what: str, name: str | None = None) -> None:
     """A build's provenance. An external producer's build (EXTERNAL_PRODUCERS) also names its workflow."""
     external = EXTERNAL_PRODUCERS.get(rs.logical_artifact(name)) if name else None
     if isinstance(build, dict) and "workflow" in build:
-        if external is None or build["workflow"] != external:
-            raise ManifestError(f"{what}: build workflow {build['workflow']!r} is not {name}'s external producer")
+        if external is None or build["workflow"] not in external:
+            raise ManifestError(f"{what}: build workflow is not {name}'s external producer")
         build = {key: value for key, value in build.items() if key != "workflow"}
     if not isinstance(build, dict) or set(build) != set(BUILD):
         raise ManifestError(f"{what}: build must be exactly {', '.join(BUILD)}")
@@ -668,14 +670,14 @@ def verified_external(builds: dict, run: dict) -> dict:
     if not isinstance(external, dict):
         raise ManifestError("builds: external must map artifact IDs to producer runs")
     for name, producer in external.items():
-        workflow = EXTERNAL_PRODUCERS.get(rs.logical_artifact(name))
-        if workflow is None:
+        workflows = EXTERNAL_PRODUCERS.get(rs.logical_artifact(name))
+        if workflows is None:
             raise ManifestError(f"builds: {name!r} has no external producer")
         if not (isinstance(producer, dict) and set(producer) == {"workflow", "run_id", "run_attempt"}
-                and producer["workflow"] == workflow
+                and producer["workflow"] in workflows
                 and all(type(producer[key]) is int and producer[key] >= 1 for key in ("run_id", "run_attempt"))):
-            raise ManifestError(f"builds: {name}'s producer must be exactly {workflow}'s "
-                                "run_id and run_attempt")
+            raise ManifestError(f"builds: {name}'s producer must be exactly a trusted workflow "
+                                f"({' or '.join(workflows)}), run_id and run_attempt")
         if producer["run_id"] == run["run_id"]:
             raise ManifestError(f"builds: {name}'s external producer cannot be the candidate's own run")
     return external
@@ -939,6 +941,11 @@ def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, 
     another attempt is refused (mixed run attempts)."""
     run = verify_run(run, "run")
     directory = Path(directory)
+    # Accept either complete input vocabulary, keeping the selector's output IDs.
+    signing_inputs = signing_inputs or {}
+    naming_set(signing_inputs)
+    components = naming_set(selected)
+    ids = {rs.logical_artifact(name): name for name in components}
     artifacts = {}
     for name, pattern in LINUX_ASSETS.items():
         asset = pattern.format(sha=candidate)
@@ -956,12 +963,14 @@ def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, 
         if len(recorded) != 2 or recorded != [digest, asset]:
             raise ManifestError(f"builds: {asset}.sha256 does not match its bytes")
         ref = f"https://github.com/{repository}/releases/download/builds-main/{asset}@sha256:{digest}"
-        artifacts[name] = {"version": version, "ref": ref, "sha256": digest, "source_commit": candidate,
-                           "run_id": run["run_id"], "run_attempt": run["run_attempt"]}
+        artifacts[ids[name]] = {"version": version, "ref": ref, "sha256": digest, "source_commit": candidate,
+                                "run_id": run["run_id"], "run_attempt": run["run_attempt"]}
     deferred, external = {}, {}
-    for name, record in sorted((signing_inputs or {}).items()):
-        if name not in SIGNING_INPUT_TARGETS:
-            raise ManifestError(f"builds: {name!r} is not an Apple signing-input target")
+    for target, record in sorted(signing_inputs.items()):
+        logical = rs.logical_artifact(target)
+        if logical not in SIGNING_INPUT_TARGETS:
+            raise ManifestError(f"builds: {target!r} is not an Apple signing-input target")
+        name = ids[logical]
         if not record:
             continue
         if isinstance(record, dict) and set(record) == {"deferred"}:
@@ -987,14 +996,14 @@ def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, 
                            "source_commit": candidate, "run_id": run["run_id"],
                            "run_attempt": run["run_attempt"]}
     if station and station.get("selected"):
-        name = STATION_LINUX
+        name = ids[STATION_LINUX]
         asset = f"orbit-station-{candidate}-linux-x86_64.tar.gz"
         if not (set(station) == {"selected", "sha256", "asset", "run_id", "run_attempt", "workflow"}
-                and station["workflow"] == EXTERNAL_PRODUCERS[name] and station["asset"] == asset
+                and station["workflow"] in EXTERNAL_PRODUCERS[STATION_LINUX] and station["asset"] == asset
                 and isinstance(station["sha256"], str) and SHA.fullmatch(station["sha256"])
                 and all(type(station[key]) is int and station[key] >= 1 for key in ("run_id", "run_attempt"))):
-            raise ManifestError(f"builds: the Linux Station producer must be {EXTERNAL_PRODUCERS[name]}'s verified "
-                                f"publication of {asset} (sha256, run_id, run_attempt)")
+            raise ManifestError(f"builds: the Linux Station producer must be a verified publication of {asset} "
+                                f"by {' or '.join(EXTERNAL_PRODUCERS[STATION_LINUX])} (sha256, run_id, run_attempt)")
         external[name] = {"workflow": station["workflow"], "run_id": station["run_id"],
                           "run_attempt": station["run_attempt"]}
         artifacts[name] = {"version": version, "sha256": station["sha256"], "source_commit": candidate,

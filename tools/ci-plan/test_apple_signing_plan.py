@@ -414,6 +414,44 @@ class SelectionTests(unittest.TestCase):
                     },
                 )
 
+    def test_harmonized_contracts_keep_jobs_distinct_and_output_keys_stable(self):
+        targets = {
+            "conn-server-darwin-arm64": ("Conn Server", "manifest"),
+            "agent-darwin-arm64": ("Orbit Agent", "archive"),
+            "conn-darwin-arm64": ("Conn", "bundle"),
+            "conn-ios-arm64": ("iOS", "bundle"),
+        }
+        seen = set()
+        for target, (label, kind) in targets.items():
+            spec = asp.SIGNING_CONTRACTS[target]
+            self.assertEqual(asp.verified_artifact_name(target, 35, 2), f"apple-signing-verified-{target}-35-2")
+            agent = label == "Orbit Agent"
+            platform = "ios-arm64" if label == "iOS" else "macos-arm64"
+            subject = label if agent else f"{label} unsigned"
+            self.assertEqual(spec["stage_artifact_prefix"], "release-orbit-agent-darwin-arm64-attempt" if agent
+                             else f"apple-signing-stage-{target}")
+            self.assertEqual(spec["build_job"], "Build orbit-agent for macOS" if agent
+                             else f"Apple signing inputs / Build {subject} ({platform})")
+            for job in ("Attest", "Verify"):
+                self.assertEqual(spec[f"{job.lower()}_job"], f"Apple signing inputs / {job} {subject} provenance")
+            for key in ("build_job", "attest_job", "verify_job"):
+                self.assertNotIn(spec[key], seen)
+                seen.add(spec[key])
+            steps = [f"Verify {label} provenance and {kind}", f"Upload verified {label} signing input",
+                     f"Confirm verified {label} artifact record"]
+            if label == "Conn":
+                steps.insert(1, "Authorize pinned Conn signing input")
+                self.assertEqual(spec["unpinned_bootstrap_step"], "Record unpinned Conn bootstrap readiness")
+            self.assertEqual(spec["verify_steps"], tuple(steps))
+
+        selection = {"artifacts": targets, "current_releases": ["agent-darwin-arm64"], "uncertainties": []}
+        with mock.patch.object(rs, "select", return_value=selection):
+            outputs, _ = asp.select_targets(ROOT, ["changed"])
+            self.assertEqual({key for key, value in outputs.items() if value},
+                             {"apple_sign_station", "apple_sign_technician", "apple_sign_commander", "apple_deliver_polar"})
+            selection["current_releases"] = [rs.TECHNICIAN_DARWIN]
+            self.assertFalse(asp.select_targets(ROOT, ["changed"])[0]["apple_sign_technician"])
+
     def test_contract_constants_and_verified_artifact_names(self):
         self.assertEqual(
             asp.verified_artifact_name(rs.STATION_DARWIN, 12345, 2),
