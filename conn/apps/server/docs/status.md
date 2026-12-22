@@ -37,7 +37,9 @@ folder before it makes, claims or rebinds a thread. `engine_tests::existing_work
 
 **Hub annotation delivery (2026-12-22).** The Technician can post an annotation to its
 owner thread on a host or Instance. The [delivery route](orbit-sidecar.md#5-annotation-delivery)
-queues a user message behind active work. The engine keeps a durable receipt per annotation
+queues a user message behind active work and leaves stopped work on hold. If a screenshot
+download returns 404 or 409, the Factory rechecks ownership and completion so the Technician
+can retry an unavailable image. The engine keeps a durable receipt per annotation
 and delivery revision. Offline `deliver_route_` tests use a fake Hub and the SQLite engine.
 Rollout requires a Conn Server release on every node. Live delivery remains unverified.
 

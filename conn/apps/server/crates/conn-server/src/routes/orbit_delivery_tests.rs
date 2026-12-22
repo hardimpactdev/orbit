@@ -16,11 +16,48 @@ use crate::{
 const SUBJECT: &str = "orbit-agent-conn-prompt";
 const OPERATE: &str = "orchestration:operate";
 
+#[derive(Clone, Copy)]
+enum Download {
+    Stored,
+    Reassigned,
+    Unavailable,
+    Removed,
+    Completed,
+}
+
+impl Download {
+    fn respond(self, row: &mut Value) -> HttpResponse {
+        match self {
+            Self::Reassigned => row["owner"]["thread_id"] = json!("t2"),
+            Self::Removed => {
+                *row = Value::Null;
+                return json_reply((409, json!({"error":{"code":"annotation.removed"}})));
+            }
+            Self::Unavailable | Self::Completed => {
+                if matches!(self, Self::Completed) {
+                    row["status"] = json!("done");
+                }
+                return json_reply((
+                    404,
+                    json!({"error":{"code":"annotation_asset.unavailable"}}),
+                ));
+            }
+            Self::Stored => {}
+        }
+        HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "image/png".into())],
+            body: screenshot(),
+            truncated: false,
+        }
+    }
+}
+
 struct Rig {
     state: AppState,
     body: Value,
     row: Arc<Mutex<Value>>,
-    reassign_on_download: Arc<std::sync::atomic::AtomicBool>,
+    download: Arc<Mutex<Download>>,
     dir: TempDir,
 }
 
@@ -90,25 +127,19 @@ impl Rig {
             "capture":{"details":{"url":"https://example.test/menu"}},"screenshot_state":"none"
         })));
         let hub = row.clone();
-        let reassign_on_download = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reassign = reassign_on_download.clone();
+        let download = Arc::new(Mutex::new(Download::Stored));
+        let response = download.clone();
         let query = format!("environment_id={environment}&thread_id=t1");
         let transport: HubTransport = Arc::new(move |request| {
             assert_eq!(request.method, "GET");
             let reply = if request.path == format!("/api/v1/annotations/42/screenshot?{query}") {
-                if reassign.load(std::sync::atomic::Ordering::Relaxed) {
-                    hub.lock().unwrap()["owner"]["thread_id"] = json!("t2");
-                }
-                Ok(HttpResponse {
-                    status: 200,
-                    headers: vec![("content-type".into(), "image/png".into())],
-                    body: screenshot(),
-                    truncated: false,
-                })
+                Ok(response.lock().unwrap().respond(&mut hub.lock().unwrap()))
             } else {
                 assert_eq!(request.path, format!("/api/v1/annotations?{query}"));
                 let row = hub.lock().unwrap();
                 if row.is_null() {
+                    Ok(json_reply((200, json!({"data":[]}))))
+                } else if *row == "offline" {
                     Err("offline".into())
                 } else {
                     Ok(json_reply((200, json!({"data":[{"id":17},*row]}))))
@@ -130,9 +161,16 @@ impl Rig {
             state,
             body,
             row,
-            reassign_on_download,
+            download,
             dir,
         }
+    }
+
+    async fn send_user_message(&self, id: &str, text: &str) {
+        self.engine().dispatch(from_json(json!({
+            "type":"message.dispatch","commandId":id,"threadId":"t1","messageId":id,"text":text,
+            "attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"user","creationSource":"web"
+        })).unwrap()).await.unwrap();
     }
 
     async fn request(&self, subject: &str, scope: &str) -> (u16, Value) {
@@ -287,7 +325,7 @@ async fn deliver_route_dedupe_survives_restart() {
     assert_eq!(rig.post().await, posted(true));
     drop(rig.state);
     let restarted = Rig::open(rig.dir, false).await;
-    *restarted.row.lock().unwrap() = Value::Null;
+    *restarted.row.lock().unwrap() = json!("offline");
     assert_eq!(restarted.post().await, posted(false));
     assert_eq!(restarted.messages().await.len(), 1);
 }
@@ -295,10 +333,7 @@ async fn deliver_route_dedupe_survives_restart() {
 #[tokio::test]
 async fn deliver_route_busy_thread_queues_after_active() {
     let rig = Rig::new().await;
-    rig.engine().dispatch(from_json(json!({
-        "type":"message.dispatch","commandId":"active","threadId":"t1","messageId":"m1","text":"hang",
-        "attachments":[],"dispatchMode":{"type":"start_immediately"},"createdBy":"user","creationSource":"web"
-    })).unwrap()).await.unwrap();
+    rig.send_user_message("active", "hang").await;
     assert_eq!(rig.post().await, posted(true));
     let projection = rig.projection().await;
     let runs = projection["runs"].as_array().unwrap();
@@ -366,7 +401,7 @@ async fn deliver_route_other_environment_is_mismatch() {
 #[tokio::test]
 async fn deliver_route_hub_down_is_hub_unavailable() {
     let rig = Rig::new().await;
-    *rig.row.lock().unwrap() = Value::Null;
+    *rig.row.lock().unwrap() = json!("offline");
     assert_eq!(rig.post().await, (502, json!({"reason":"hub_unavailable"})));
     assert!(rig.messages().await.is_empty());
 }
@@ -431,8 +466,7 @@ async fn deliver_route_requires_orbit_prompt_subject_and_operate_scope() {
 async fn deliver_route_reassignment_during_download_does_not_post() {
     let rig = Rig::new().await;
     rig.row.lock().unwrap()["screenshot_state"] = json!("stored");
-    rig.reassign_on_download
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    *rig.download.lock().unwrap() = Download::Reassigned;
     assert_eq!(
         rig.post().await,
         (404, json!({"reason":"annotation_not_found"}))
@@ -460,4 +494,60 @@ async fn deliver_route_instance_posts_by_owner() {
     );
     assert_eq!(rig.post().await, posted(true));
     assert_eq!(rig.messages().await.len(), 1);
+}
+
+#[tokio::test]
+async fn deliver_route_screenshot_404_for_visible_annotation_is_retryable() {
+    let rig = Rig::new().await;
+    rig.row.lock().unwrap()["screenshot_state"] = json!("stored");
+    *rig.download.lock().unwrap() = Download::Unavailable;
+    assert_eq!(rig.post().await, (502, json!({"reason":"hub_unavailable"})));
+    assert!(rig.messages().await.is_empty());
+    *rig.download.lock().unwrap() = Download::Stored;
+    assert_eq!(rig.post().await, posted(true));
+}
+
+#[tokio::test]
+async fn deliver_route_screenshot_409_after_removal_is_annotation_not_found() {
+    let rig = Rig::new().await;
+    rig.row.lock().unwrap()["screenshot_state"] = json!("stored");
+    *rig.download.lock().unwrap() = Download::Removed;
+    assert_eq!(
+        rig.post().await,
+        (404, json!({"reason":"annotation_not_found"}))
+    );
+    assert!(rig.messages().await.is_empty());
+}
+
+#[tokio::test]
+async fn deliver_route_completion_during_failed_download_is_not_posted() {
+    let rig = Rig::new().await;
+    rig.row.lock().unwrap()["screenshot_state"] = json!("stored");
+    *rig.download.lock().unwrap() = Download::Completed;
+    assert_eq!(rig.post().await, posted(false));
+    assert!(rig.messages().await.is_empty());
+}
+
+#[tokio::test]
+async fn deliver_route_leaves_stopped_user_work_held() {
+    let rig = Rig::new().await;
+    rig.send_user_message("active", "hang").await;
+    rig.send_user_message("later", "Wait for my review").await;
+    rig.engine()
+        .dispatch(
+            from_json(json!({
+                "type":"thread.stop", "commandId":"stop", "threadId":"t1"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let before = rig.projection().await;
+    assert_eq!(before["runs"][1]["queueHeld"], true);
+    assert_eq!(rig.post().await, posted(true));
+    let after = rig.projection().await;
+    let held = &after["runs"][1];
+    assert_eq!(held["id"], before["runs"][1]["id"]);
+    assert_eq!(held["status"], "queued");
+    assert_eq!(held["queueHeld"], true);
 }

@@ -47,15 +47,6 @@ impl IntoResponse for Failure {
     }
 }
 
-impl From<HubCallError> for Failure {
-    fn from(error: HubCallError) -> Self {
-        match error {
-            HubCallError::Refused { status: 404, .. } => Self::Annotation,
-            _ => Self::Hub,
-        }
-    }
-}
-
 pub(super) async fn deliver(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -86,7 +77,8 @@ impl Delivery {
 
     async fn lookup(&self, hub: &HubAnnotationClient) -> Result<Value, Failure> {
         hub.list_owner(self.owner())
-            .await?
+            .await
+            .map_err(|_| Failure::Hub)?
             .into_iter()
             .find(|row| {
                 row["id"] == self.annotation_id
@@ -124,13 +116,23 @@ impl Delivery {
         let screenshot = if row["screenshot_state"] == "stored" {
             let image = hub
                 .download_screenshot(self.annotation_id, self.owner())
-                .await?;
-            // Ownership or status may have changed during a large transfer.
-            row = self.lookup(hub).await?;
-            if row["status"] == "done" {
-                return Ok(false);
+                .await;
+            // A 404 can mean a missing file and a 409 can mean removal. Only the
+            // owner's list tells us whether the annotation is still actionable.
+            if matches!(
+                image,
+                Ok(_)
+                    | Err(HubCallError::Refused {
+                        status: 404 | 409,
+                        ..
+                    })
+            ) {
+                row = self.lookup(hub).await?;
+                if row["status"] == "done" {
+                    return Ok(false);
+                }
             }
-            Some(image)
+            Some(image.map_err(|_| Failure::Hub)?)
         } else {
             None
         };
@@ -140,10 +142,11 @@ impl Delivery {
             let files = state.deps.files.clone().ok_or(Failure::Internal)?;
             attachments.push(stage(files, self.annotation_id, image).await?);
         }
+        // The user wrote the comment, but only a client send can release held work.
         let command = from_json(json!({
             "type": "message.dispatch", "commandId": command_id, "threadId": self.thread_id,
             "messageId": conn_support::uuid_v4(), "text": text, "attachments": attachments,
-            "dispatchMode": {"type": "queue_after_active"}, "createdBy": "user", "creationSource": "web",
+            "dispatchMode": {"type": "queue_after_active"}, "createdBy": "user", "creationSource": "server",
         }));
         let result = match command {
             Ok(command) => engine
