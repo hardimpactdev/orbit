@@ -13,6 +13,10 @@
 //!   to each attached server's address and port (Orbit's `incus.acl.ensure` on
 //!   `instance:database:add` and `instance:websocket:add`), nothing while none is attached. A copy of
 //!   another Instance's seed gets its own, never its source's.
+//!
+//! TODO: Enforce the direct Hub block after accounting for Conn Server's thread filings
+//! (`thread_filings.rs`), peer discovery, held sessions and operation reads (`orbit_link.rs`),
+//! and annotations in containers without a credential. Host Stations still need direct access.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -216,11 +220,18 @@ mod tests {
     }
 
     #[test]
-    fn bridge_ports_include_egress_and_mailpit_for_dev_only() {
+    fn services_route_bridge_port_open_with_model_forwarding_off() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = settings("orbit-alt");
         s.state = dir.path().to_str().unwrap().into();
         s.mailpit_smtp_port = 1125;
+        assert!(!super::super::ai_forwarder::enabled(&s));
+        let gateway = Ipv4Addr::new(10, 253, 2, 1);
+        let (egress, _) = guard_rules(gateway, &bridge_ports(&s, Flavor::Development));
+        assert!(egress.iter().any(|rule| rule.destination == "10.253.2.1/32"
+            && rule.destination_port == "8319"
+            && rule.protocol == "tcp"
+            && rule.action == "allow"));
         assert_eq!(
             bridge_ports(&s, Flavor::Development),
             BTreeSet::from([1125, 3128, orbit_ai_forwarder::PORT])

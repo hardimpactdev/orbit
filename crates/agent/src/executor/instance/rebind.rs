@@ -930,33 +930,33 @@ impl std::io::Write for Capped {
     }
 }
 
-/// Writes or removes the model routing files, reconciles Conn Server's default Grok and Antigravity provider
-/// configuration and protected secret, and removes the obsolete Codex provider from the user layer. Answers whether
-/// the Conn Server's own environment, settings, or secret store changed (which only a restart applies). Codex reads its
-/// configuration each time it starts, so a change to its configuration alone leaves the running Conn Server, and the
-/// turns it runs, alone.
+/// Reconcile the services door and, independently, model providers. Only a change to Conn's
+/// environment, settings or managed secret needs a restart. Codex reads its config at launch.
 fn sync_model_files(
     client: &orbit_incus::Local,
     project: &str,
     name: &str,
-    config: Option<(Ipv4Addr, &str)>,
+    gateway: Ipv4Addr,
+    provision: &Provision,
+    models_enabled: bool,
 ) -> Result<bool, String> {
-    sync_bridge_files(
-        client,
-        project,
-        name,
-        orbit_ai_forwarder::model_files(config),
-        config.map(|(_, token)| token),
-    )
-}
-
-fn sync_bridge_files(
-    client: &orbit_incus::Local,
-    project: &str,
-    name: &str,
-    files: [(&str, Option<String>); 3],
-    model_token: Option<&str>,
-) -> Result<bool, String> {
+    let (files, model_token) = match provision {
+        Provision::Credential(token) if models_enabled => (
+            orbit_ai_forwarder::model_files(Some((gateway, token))),
+            Some(token.as_str()),
+        ),
+        Provision::Credential(token) => {
+            (orbit_ai_forwarder::annotation_files(gateway, token), None)
+        }
+        Provision::Unknown if !holds_foreign_credential(client, project, name)? => {
+            tracing::warn!(
+                instance = name,
+                "the Hub did not answer for the Instance's AI Router credential; its model files stay as they are"
+            );
+            return Ok(false);
+        }
+        Provision::Withdrawn | Provision::Unknown => (orbit_ai_forwarder::model_files(None), None),
+    };
     let mut changed = false;
     for (path, contents) in files {
         let file_changed = if let Some(contents) = contents {
@@ -1087,15 +1087,6 @@ pub(super) fn provision(hub: &dyn CredentialSource, name: &str) -> Provision {
 }
 
 pub(super) fn sync_model_env(ctx: &Context, project: &str, name: &str) -> Result<bool, String> {
-    sync_model_env_from(ctx, &Hub(ctx), project, name)
-}
-
-fn sync_model_env_from(
-    ctx: &Context,
-    hub: &dyn CredentialSource,
-    project: &str,
-    name: &str,
-) -> Result<bool, String> {
     let s = ctx.roles.effective();
     if !super::super::role::installed_roles(&s.role_marks())
         .iter()
@@ -1106,47 +1097,14 @@ fn sync_model_env_from(
     let gateway: Ipv4Addr = bridge_gateway(&ctx.roles)?
         .parse()
         .map_err(|_| "the Instance bridge must be IPv4")?;
-    let provision = provision(hub, name);
-    let client = orbit_incus::Local::default();
-    if !super::super::roles::ai_forwarder::enabled(&s)
-        && let Provision::Credential(token) = &provision
-    {
-        return sync_bridge_files(
-            &client,
-            project,
-            name,
-            orbit_ai_forwarder::annotation_files(gateway, token),
-            None,
-        );
-    }
-    sync_provisioned(&client, project, name, Some(gateway), provision)
-}
-
-/// Writes or removes the model files for what the Hub answered. Answers whether Conn Server must restart.
-fn sync_provisioned(
-    client: &orbit_incus::Local,
-    project: &str,
-    name: &str,
-    gateway: Option<Ipv4Addr>,
-    provision: Provision,
-) -> Result<bool, String> {
-    match (provision, gateway) {
-        (Provision::Credential(token), Some(gateway)) => {
-            sync_model_files(client, project, name, Some((gateway, token.as_str())))
-        }
-        (Provision::Unknown, _) => {
-            if holds_foreign_credential(client, project, name)? {
-                sync_model_files(client, project, name, None)
-            } else {
-                tracing::warn!(
-                    instance = name,
-                    "the Hub did not answer for the Instance's AI Router credential; its model files stay as they are"
-                );
-                Ok(false)
-            }
-        }
-        _ => sync_model_files(client, project, name, None),
-    }
+    sync_model_files(
+        &orbit_incus::Local::default(),
+        project,
+        name,
+        gateway,
+        &provision(&Hub(ctx), name),
+        super::super::roles::ai_forwarder::enabled(&s),
+    )
 }
 
 /// Whether the container's model environment holds a credential that is not its own, as a copy of another Instance
@@ -1206,30 +1164,47 @@ pub(super) fn sync_running_model_env_changed(
     project: &str,
     name: &str,
 ) -> Result<bool, String> {
-    if sync_model_env(ctx, project, name)? {
-        let unit = orbit_incus::FilePath::new(project, name, super::conn::UNIT_PATH)
-            .map_err(incus::incus_error)?;
-        let installed = orbit_incus::Local::default()
-            .stat_file(
-                unit,
-                std::time::Instant::now() + std::time::Duration::from_secs(30),
-            )
-            .map_err(incus::incus_error)?
-            .is_some();
-        if !installed {
-            return Ok(false);
-        }
-        super::wait_systemd(project, name)?;
-        incus::exec(project, name, 30, &["systemctl", "daemon-reload"])?;
-        incus::exec(
-            project,
-            name,
-            65,
-            &["systemctl", "try-restart", super::conn::UNIT],
-        )?;
-        return Ok(true);
+    let changed = sync_model_env(ctx, project, name)?;
+    restart_conn_if_changed(
+        &orbit_incus::Local::default(),
+        project,
+        name,
+        changed,
+        || {
+            super::wait_systemd(project, name)?;
+            incus::exec(project, name, 30, &["systemctl", "daemon-reload"])?;
+            incus::exec(
+                project,
+                name,
+                65,
+                &["systemctl", "try-restart", super::conn::UNIT],
+            )?;
+            Ok(())
+        },
+    )
+}
+
+fn restart_conn_if_changed(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    changed: bool,
+    restart: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    if !changed {
+        return Ok(false);
     }
-    Ok(false)
+    let unit = orbit_incus::FilePath::new(project, name, super::conn::UNIT_PATH)
+        .map_err(incus::incus_error)?;
+    if client
+        .stat_file(unit, Instant::now() + Duration::from_secs(30))
+        .map_err(incus::incus_error)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    restart()?;
+    Ok(true)
 }
 
 /// One file to write, and whether it is written only over an Orbit-managed file already there (the mail proxies exist
@@ -1571,23 +1546,23 @@ mod tests {
         ex("GET", target, &[], b"", &file_resp(mode, body));
     }
 
+    fn model_credential(token: &str) -> Provision {
+        Provision::Credential(Zeroizing::new(token.to_owned()))
+    }
+
     /// A stopped container `demo` in `orbit-dev` and the model files for a fixture forwarder.
-    fn model_files_fixture() -> (
-        orbit_incus::fake::Fake,
-        (Ipv4Addr, &'static str),
-        [Vec<u8>; 3],
-    ) {
+    fn model_files_fixture() -> (orbit_incus::fake::Fake, Provision, [Vec<u8>; 3]) {
         let fake = orbit_incus::fake::Fake::new();
         fake.insert(
             "/1.0/instances/demo?project=orbit-dev",
             serde_json::json!({"status": "Stopped"}),
         );
-        let config = (Ipv4Addr::new(10, 253, 7, 1), "fixture");
+        let config = (GATEWAY, "fixture");
         let bodies = orbit_ai_forwarder::model_files(Some(config)).map(|(_, body)| {
             body.expect("enabled forwarding writes every file")
                 .into_bytes()
         });
-        (fake, config, bodies)
+        (fake, model_credential(config.1), bodies)
     }
 
     #[test]
@@ -1613,7 +1588,9 @@ mod tests {
         );
         exchange(&fake, "DELETE", LEGACY_PATH, &[], b"", OK);
 
-        assert!(sync_model_files(&local, "orbit-dev", "demo", Some(config)).expect("sync"));
+        assert!(
+            sync_model_files(&local, "orbit-dev", "demo", GATEWAY, &config, true).expect("sync")
+        );
         fake.assert_file_exchanges_finished();
     }
 
@@ -1629,7 +1606,9 @@ mod tests {
         exchange(&fake, "HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
         exchange(&fake, "HEAD", LEGACY_PATH, &[], b"", MISSING);
 
-        assert!(!sync_model_files(&local, "orbit-dev", "demo", Some(config)).expect("sync"));
+        assert!(
+            !sync_model_files(&local, "orbit-dev", "demo", GATEWAY, &config, true).expect("sync")
+        );
         fake.assert_file_exchanges_finished();
     }
 
@@ -1661,7 +1640,9 @@ mod tests {
         exchange(&fake, "DELETE", CODEX_USER_BACKUP_PATH, &[], b"", OK);
         exchange(&fake, "HEAD", LEGACY_PATH, &[], b"", MISSING);
 
-        assert!(!sync_model_files(&local, "orbit-dev", "demo", Some(config)).expect("sync"));
+        assert!(
+            !sync_model_files(&local, "orbit-dev", "demo", GATEWAY, &config, true).expect("sync")
+        );
         fake.assert_file_exchanges_finished();
     }
 
@@ -2177,7 +2158,17 @@ mod tests {
         ex("HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
         ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
 
-        assert!(sync_model_files(&local, "orbit-dev", INST_NAME, Some(config)).expect("sync"));
+        assert!(
+            sync_model_files(
+                &local,
+                "orbit-dev",
+                INST_NAME,
+                GATEWAY,
+                &model_credential(&token),
+                true
+            )
+            .expect("sync")
+        );
         fake.assert_file_exchanges_finished();
     }
 
@@ -2255,8 +2246,15 @@ mod tests {
         let token = issued("1");
         expect_converged(&fake, &token);
         assert!(
-            !sync_model_files(&local, "orbit-dev", INST_NAME, Some((GATEWAY, &token)))
-                .expect("idempotent"),
+            !sync_model_files(
+                &local,
+                "orbit-dev",
+                INST_NAME,
+                GATEWAY,
+                &model_credential(&token),
+                true
+            )
+            .expect("idempotent"),
             "converged instance must not restart conn-server"
         );
         fake.assert_file_exchanges_finished();
@@ -2313,6 +2311,101 @@ mod tests {
             Provision::Credential(token) => token.as_str().to_owned(),
             other => panic!("expected a credential: {other:?}"),
         }
+    }
+
+    fn guest_url(path: &str) -> String {
+        format!("/1.0/instances/{INST_NAME}/files?project=orbit-dev&path={path}")
+    }
+
+    #[test]
+    fn services_route_sync_adds_lines_to_existing_container_and_restarts_once() {
+        let fake = orbit_incus::fake::Fake::new();
+        fake.insert(
+            &format!("/1.0/instances/{INST_NAME}?project=orbit-dev"),
+            serde_json::json!({"status": "Running"}),
+        );
+        fake.on_exec(|_, _| orbit_incus::fake::ExecReply::default());
+        let local = orbit_incus::Local::at(&fake.socket());
+        let hub = FakeHub::default();
+        let token = token_of(provision(&hub, INST_NAME));
+        let old = orbit_ai_forwarder::container_environment(GATEWAY, &token);
+        let [_, drop_in, codex] = orbit_ai_forwarder::model_files(Some((GATEWAY, &token)));
+        let unit = super::super::conn::UNIT_PATH.replace('/', "%2F");
+        for (path, mode, body) in [
+            (unit.as_str(), 0o644, "[Service]\n"),
+            (ENV_PATH, 0o600, old.as_str()),
+            (DROP_IN_PATH, 0o644, drop_in.1.as_deref().unwrap()),
+            (CODEX_PATH, 0o644, codex.1.as_deref().unwrap()),
+        ] {
+            fake.put_guest_file(&guest_url(path), (0, 0, mode), body.as_bytes());
+        }
+        let mut restarts = 0;
+        for expected in [true, false] {
+            let changed = sync_model_files(
+                &local,
+                "orbit-dev",
+                INST_NAME,
+                GATEWAY,
+                &provision(&hub, INST_NAME),
+                true,
+            )
+            .unwrap();
+            let restarted =
+                restart_conn_if_changed(&local, "orbit-dev", INST_NAME, changed, || {
+                    restarts += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(restarted, expected);
+        }
+        assert_eq!(restarts, 1);
+        let (owner, env) = fake.guest_file(&guest_url(ENV_PATH)).unwrap();
+        assert_eq!(owner, (0, 0, 0o600));
+        assert_eq!(
+            env,
+            format!("{old}ORBIT_SERVICES_URL=http://10.253.7.1:8319\n").as_bytes()
+        );
+    }
+
+    #[test]
+    fn services_route_no_credential_writes_no_services_lines() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let hub = FakeHub::default();
+        local
+            .make_dir(
+                orbit_incus::FilePath::new("orbit-dev", INST_NAME, AGENT_HOME).unwrap(),
+                AGENT_DIR,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+        let sync = || {
+            sync_model_files(
+                &local,
+                "orbit-dev",
+                INST_NAME,
+                GATEWAY,
+                &provision(&hub, INST_NAME),
+                false,
+            )
+            .unwrap()
+        };
+        assert!(sync());
+        let token = token_of(provision(&hub, INST_NAME));
+        assert_eq!(
+            fake.guest_file(&guest_url(ENV_PATH)).unwrap().1,
+            format!("ORBIT_MODEL_KEY={token}\nORBIT_SERVICES_URL=http://10.253.7.1:8319\n")
+                .as_bytes()
+        );
+        for path in [CODEX_PATH, INST_SETTINGS_PATH, INST_AGY_SECRET_PATH] {
+            assert!(fake.guest_file(&guest_url(path)).is_none());
+        }
+        assert!(!sync());
+        hub.revoke(7);
+        assert!(sync());
+        assert!(fake.guest_file(&guest_url(ENV_PATH)).is_none());
+        assert!(fake.guest_file(&guest_url(DROP_IN_PATH)).is_none());
+        assert!(!sync());
     }
 
     /// `default` and two siblings each receive their own Hub credential; a revoked sibling gets none on any later
@@ -2403,12 +2496,13 @@ mod tests {
         let local = orbit_incus::Local::at(&fake.socket());
         expect_converged(&fake, &before);
         assert!(
-            !sync_provisioned(
+            !sync_model_files(
                 &local,
                 "orbit-dev",
                 INST_NAME,
-                Some(GATEWAY),
-                provision(&hub, INST_NAME),
+                GATEWAY,
+                &provision(&hub, INST_NAME),
+                true,
             )
             .expect("policy-only sync"),
             "a policy-only update must not restart conn-server"
@@ -2486,12 +2580,13 @@ mod tests {
         ex("HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
         ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
         assert!(
-            sync_provisioned(
+            sync_model_files(
                 &local,
                 "orbit-dev",
                 INST_NAME,
-                Some(GATEWAY),
-                Provision::Unknown
+                GATEWAY,
+                &Provision::Unknown,
+                true,
             )
             .expect("scrub")
         );
@@ -2515,12 +2610,13 @@ mod tests {
             &file_resp("0600", env.as_bytes()),
         );
         assert!(
-            !sync_provisioned(
+            !sync_model_files(
                 &local,
                 "orbit-dev",
                 INST_NAME,
-                Some(GATEWAY),
-                Provision::Unknown
+                GATEWAY,
+                &Provision::Unknown,
+                true,
             )
             .expect("keep")
         );

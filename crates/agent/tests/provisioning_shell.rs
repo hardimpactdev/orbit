@@ -93,9 +93,11 @@ const CALL_SITES: &[(&str, &[&str])] = &[
         "crates/agent/src/executor/instance/rebind.rs",
         &[
             "sync_running_model_env",
+            "sync_running_model_env_changed",
+            "restart_conn_if_changed",
             "sync_model_env",
-            "sync_model_env_from",
-            "sync_provisioned",
+            "sync_model_files",
+            "provision",
             "holds_foreign_credential",
         ],
     ),
