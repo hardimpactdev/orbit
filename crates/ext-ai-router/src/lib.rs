@@ -3,7 +3,9 @@
 mod aliases;
 mod api;
 mod brief_reviewer;
+mod catalog;
 mod collector;
+mod command;
 mod compatibility;
 mod credentials;
 mod forwarding;
@@ -16,6 +18,7 @@ mod task_guard;
 pub use brief_reviewer::{
     BriefReviewFailure, BriefReviewRequest, BriefReviewer, RouterBriefReviewer,
 };
+pub use catalog::resolve_model_family;
 pub use credentials::InstanceCredentials;
 pub use task_guard::TaskPolicy;
 
@@ -41,6 +44,13 @@ impl Extension for AiRouter {
         "AI Router collects CLIProxyAPI provider and model data on the Gateway."
     }
 
+    fn offline_command(&self) -> Option<orbit_extension::OfflineCommand> {
+        Some(orbit_extension::OfflineCommand {
+            name: "ai-router-models",
+            run: |_, args| Box::pin(command::run(args)),
+        })
+    }
+
     fn routes(&self, route: &mut Api<'_>) {
         route.get("ai-router:status", "/ai-router", api::status);
         route.post("ai-router:setup", "/ai-router", lifecycle::setup);
@@ -56,6 +66,8 @@ impl Extension for AiRouter {
             api::provider,
         );
         route.get("ai-router:model:list", "/ai-router/models", api::models);
+        route.patch("ai-router:model:pin", "/ai-router/models", api::pin);
+        route.http_only("ai-router:model:pin");
         route.post(
             "ai-router:task-guard",
             "/ai-router/task-guard",

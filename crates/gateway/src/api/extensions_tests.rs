@@ -10,6 +10,9 @@ use crate::api::tests::{TestState, call, state};
 #[path = "extensions_tests/factory_dependencies.rs"]
 mod factory_dependencies;
 
+#[path = "extensions_tests/model_families.rs"]
+mod model_families;
+
 #[path = "extensions_tests/factory_insights.rs"]
 mod factory_insights;
 

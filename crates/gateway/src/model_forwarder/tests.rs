@@ -162,10 +162,13 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
                 assert_eq!(error.kind(), async_nats::RequestErrorKind::NoResponders);
             }
         };
-        crate::extensions::reconcile_runtime("ai-router").await;
-        assert_inactive().await;
+        // The Gateway publishes on another connection. Wait for the broker to
+        // register the subscription and observe each reconciliation separately.
         let mut updates = config_client.subscribe(activation_changed(prefix)).await.unwrap();
-        config_client.flush().await.unwrap();
+        Live::node_synced(&config_client, NODE).await;
+        crate::extensions::reconcile_runtime("ai-router").await;
+        timeout(LIMIT, updates.next()).await.unwrap().unwrap();
+        assert_inactive().await;
         crate::api::extensions::enable("ai-router").await.unwrap();
         timeout(LIMIT, updates.next()).await.unwrap().unwrap();
         config_client.request(activation_subject(prefix, NODE), Bytes::new()).await.unwrap();
@@ -185,7 +188,8 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         }
 
         let mut requested = live.gateway.subscribe(snapshot_subject(prefix, NODE)).await.unwrap();
-        live.gateway.flush().await.unwrap();
+        // Confirm this subscription before the forwarder sends its one initial request.
+        live.gateway.request("$JS.API.INFO", Bytes::new()).await.unwrap();
         let nats_bridge = bind().await;
         let nats_address = nats_bridge.local_addr().unwrap();
         let upstream_address = live.url.strip_prefix("nats://").unwrap().parse().unwrap();

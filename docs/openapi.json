@@ -17823,22 +17823,127 @@
     "/api/v1/ai-router/models": {
       "get": {
         "operationId": "ai-router-model-list",
-        "summary": "List AI Router models",
+        "summary": "List AI Router models and family selections",
+        "description": "Requires an authenticated WireGuard peer with Gateway access. Read the recorded model rows and inspect current family pins without contacting a provider. Before the first collection, data and both catalog lists are empty.",
         "tags": [
           "Extensions"
         ],
         "responses": {
           "200": {
-            "description": "Model entries from the latest snapshot."
+            "description": "Models and family selections from the last successful snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiRouterModels"
+                }
+              }
+            }
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "The extension is disabled or AI Router has not been set up."
+            "description": "The extension is off (`extension.disabled`) or AI Router has no setup (`ai_router.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "503": {
-            "description": "The snapshot could not be read."
+            "description": "AI Router could not read the snapshot (`ai_router.snapshot_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "ai-router-model-pin",
+        "summary": "Pin a model for one AI Router family or clear its pin",
+        "description": "Requires an authenticated WireGuard peer with Gateway access. The change persists and takes effect on success. Set model to a concrete, currently offered member of the provider and family, including an older release, or send null to resume automatic selection. Unknown families, mismatched or unavailable models and missing fields return `422 validation.failed`. A refusal leaves the last good catalog and pins unchanged. Errors never echo submitted values.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Change one family. Omitting model is invalid.",
+                "additionalProperties": false,
+                "required": [
+                  "provider",
+                  "family",
+                  "model"
+                ],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Provider key from the catalog."
+                  },
+                  "family": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Family key within this provider."
+                  },
+                  "model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "description": "Concrete model ID or explicit null to clear a pin, even when its model is unavailable."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated model list and catalog.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiRouterModels"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`) or AI Router has no setup (`ai_router.disabled`). Another writer may hold the lock (`extension.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "AI Router could not read or persist the snapshot (`ai_router.snapshot_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -32124,6 +32229,179 @@
               "null"
             ],
             "description": "Seconds to wait before polling again while running (starts at 2 seconds, grows by 1 every 10 seconds after the first 10 seconds, capped at 15 seconds), or null once finished."
+          }
+        }
+      },
+      "AiRouterModels": {
+        "type": "object",
+        "description": "Model discovery metadata only. Excludes accounts, quotas and credentials.",
+        "required": [
+          "data",
+          "catalog"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "description": "Original rows, including aliases. Existing readers can continue to read data alone.",
+            "items": {
+              "type": "object",
+              "description": "The original model row.",
+              "required": [
+                "id",
+                "provider"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Advertised model ID."
+                },
+                "provider": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Provider key."
+                },
+                "canonical_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Advertised target of an alias when present."
+                }
+              }
+            }
+          },
+          "catalog": {
+            "$ref": "#/components/schemas/AiRouterModelCatalog"
+          }
+        }
+      },
+      "AiRouterModelCatalog": {
+        "type": "object",
+        "description": "Replayable snapshot of public model metadata. Consumers can use this object without the original data rows.",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "revision",
+          "families",
+          "models"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Monotonic across restarts. Advances when the published catalog changes. An unchanged collection or repeated pin keeps the same revision."
+          },
+          "families": {
+            "type": "array",
+            "description": "One selection per provider and family, ordered by provider then family key. Includes unavailable pins.",
+            "items": {
+              "$ref": "#/components/schemas/AiRouterModelFamily"
+            }
+          },
+          "models": {
+            "type": "array",
+            "description": "One row per provider and model ID, ordered by provider then ID. Includes older releases and search-only rows.",
+            "items": {
+              "$ref": "#/components/schemas/AiRouterCatalogModel"
+            }
+          }
+        }
+      },
+      "AiRouterModelFamily": {
+        "type": "object",
+        "description": "Hub curates Claude (fable, opus, sonnet, haiku), Codex (astra, sol, terra, luna), Antigravity (neon, carbon, helium) and Grok (grok when enabled).",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "family",
+          "label",
+          "latest",
+          "effective",
+          "pin"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Provider key."
+          },
+          "family": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Stable family key scoped to the provider."
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Family display label without the release version."
+          },
+          "latest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Highest offered release by numeric version components, ignoring dates and effort suffixes. New releases become latest automatically. Null when no member is offered."
+          },
+          "effective": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Concrete launch ID selected by the pin or, without a pin, by latest. Null means unavailable. Never fall back to latest when a pinned model disappears."
+          },
+          "pin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Persistent model ID or null for automatic selection. A missing model stays pinned until restored or cleared."
+          }
+        }
+      },
+      "AiRouterCatalogModel": {
+        "type": "object",
+        "description": "Public model metadata. Match a member to a family by provider and family key.",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "id",
+          "legacy"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Provider key."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Concrete model ID. Antigravity uses the launchable base ID such as gemini-4-neon so the client can supply thought_level separately."
+          },
+          "display_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Sanitized provider display name when supplied."
+          },
+          "family": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Present only for selectable family members, including earlier releases. Duplicate aliases, effort variants and unrelated models have no family."
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)*$",
+            "description": "Numeric components without a date or effort suffix. Omit when unknown, including for gemini-helium."
+          },
+          "legacy": {
+            "type": "boolean",
+            "description": "False only for the effective model of a family. Other releases and unmapped rows remain searchable."
           }
         }
       },
