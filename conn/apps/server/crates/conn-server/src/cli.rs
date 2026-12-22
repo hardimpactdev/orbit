@@ -3,13 +3,11 @@
 //! crate costs more binary than this whole file.
 
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     net::{SocketAddr, TcpListener, ToSocketAddrs},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use conn_support::time::iso_from_ms;
@@ -30,7 +28,7 @@ pub const USAGE: &str = "\
 usage:
   conn-server [serve] [--host <host>] [--port <port>] [--listen <host:port>]
               [--base-dir <dir>] [--state-dir <dir>] [--label <name>]
-              [--mode web|desktop] [--bootstrap-fd <fd>] [--no-browser]
+              [--no-browser]
               [--session-idle-timeout <minutes>] [--sdk-host <path>]
               [--scratch-dir <dir>] [<cwd>]
   conn-server pair [--scopes <list>] [--ttl <ttl>] [--label <label>]
@@ -63,7 +61,7 @@ CONN_SERVER_INERT=1 serves a rehearsal copy of a state folder: it imports and an
 no agent (no providers, no run recovery, no scheduled tasks, no task followers or PR sweeps).
 Systemd socket activation: when LISTEN_PID matches this process and LISTEN_FDS>=1 on Linux, serves
 on the inherited TCP listener fd instead of binding a new socket.
-Environment: T3CODE_HOME, T3CODE_PORT, T3CODE_HOST, T3CODE_MODE, T3CODE_BOOTSTRAP_FD, CONN_SERVER_BROWSER_PATH,
+Environment: T3CODE_HOME, T3CODE_PORT, T3CODE_HOST, CONN_SERVER_BROWSER_PATH,
 CONN_SERVER_INERT, LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES.";
 
 pub const DEFAULT_PORT: u16 = 3773;
@@ -72,13 +70,11 @@ pub const DEFAULT_PORT: u16 = 3773;
 pub struct ServeArgs {
     pub listen: SocketAddr,
     pub state_dir: PathBuf,
-    /// The served folder, offered as a project in the bare form (no subcommand, not desktop)
+    /// The served folder, offered as a project in the bare form (no subcommand)
     /// and with `--auto-bootstrap-project-from-cwd`. A thread binds any other folder.
     pub projects: Vec<PathBuf>,
     pub label: Option<String>,
     pub cwd: PathBuf,
-    pub desktop: bool,
-    pub bootstrap_fd: Option<u32>,
     /// How long an idle provider session stays open; `None` keeps it open.
     pub session_idle: conn_engine::IdleTimeout,
     /// `--sdk-host`: where the SDK host is. `None`: found by the provider.
@@ -441,8 +437,6 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
         "--host",
         "--port",
         "--label",
-        "--mode",
-        "--bootstrap-fd",
         "--no-browser",
         "--auto-bootstrap-project-from-cwd",
         "--dev-url",
@@ -465,22 +459,6 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
         None => std::env::current_dir().map_err(|e| format!("current folder: {e}"))?,
     };
     let cwd = std::fs::canonicalize(&cwd).map_err(|e| format!("{}: {e}", cwd.display()))?;
-    let mode = args.value("--mode").or_else(|| env("T3CODE_MODE"));
-    let desktop = match mode.as_deref() {
-        None | Some("web") => false,
-        Some("desktop") => true,
-        Some(other) => return Err(format!("unknown --mode `{other}`")),
-    };
-    let bootstrap_fd = match args
-        .value("--bootstrap-fd")
-        .or_else(|| env("T3CODE_BOOTSTRAP_FD"))
-    {
-        Some(fd) => Some(
-            fd.parse()
-                .map_err(|_| format!("invalid --bootstrap-fd `{fd}`"))?,
-        ),
-        None => None,
-    };
     let listen = match args.value("--listen") {
         Some(listen) => listen
             .parse()
@@ -500,7 +478,7 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
     let mut projects = Vec::new();
     // The spike's default, kept for the bare form: no subcommand.
     let bare = subcommand.is_none_or(|s| s != "serve" && s != "start");
-    if args.has("--auto-bootstrap-project-from-cwd") || (bare && !desktop) {
+    if args.has("--auto-bootstrap-project-from-cwd") || bare {
         projects.push(cwd.clone());
     }
     let session_idle = match args
@@ -526,8 +504,6 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
         projects,
         label: args.value("--label"),
         cwd,
-        desktop,
-        bootstrap_fd,
         session_idle,
         sdk_host: args.value("--sdk-host").map(PathBuf::from),
         scratch_dir,
@@ -552,192 +528,6 @@ fn free_port(host: &str, start: u16) -> u16 {
                 .is_some_and(|addr| TcpListener::bind(addr).is_ok())
         })
         .unwrap_or(0)
-}
-
-/// `DesktopBackendBootstrap`: the JSON line Conn desktop writes to `--bootstrap-fd`.
-#[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DesktopBootstrapEnvelope {
-    pub mode: Option<String>,
-    pub port: Option<u16>,
-    pub host: Option<String>,
-    pub t3_home: Option<String>,
-    pub desktop_bootstrap_token: Option<String>,
-    pub desktop_bootstrap_secret: Option<String>,
-}
-
-impl std::fmt::Debug for DesktopBootstrapEnvelope {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let redacted = |value: &Option<String>| value.as_ref().map(|_| "<redacted>");
-        f.debug_struct("DesktopBootstrapEnvelope")
-            .field("mode", &self.mode)
-            .field("port", &self.port)
-            .field("host", &self.host)
-            .field("t3_home", &self.t3_home)
-            .field(
-                "desktop_bootstrap_token",
-                &redacted(&self.desktop_bootstrap_token),
-            )
-            .field(
-                "desktop_bootstrap_secret",
-                &redacted(&self.desktop_bootstrap_secret),
-            )
-            .finish()
-    }
-}
-
-/// How long the desktop has to write its bootstrap line, as in `bootstrap.ts`.
-const BOOTSTRAP_TIMEOUT: Duration = Duration::from_millis(1000);
-/// The longest bootstrap line we read. The real envelope is a few hundred bytes.
-const MAX_BOOTSTRAP_LINE: usize = 64 * 1024;
-
-/// Reads one line from `fd` within a second, as `bootstrap.ts` does. `None` when the fd is
-/// not open, nothing complete arrives in time, or the line is longer than the cap.
-pub fn read_bootstrap(fd: u32) -> Option<DesktopBootstrapEnvelope> {
-    let file = match open_bootstrap_fd(fd) {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!("conn-server: cannot read the bootstrap fd {fd}: {error}");
-            return None;
-        }
-    };
-    let line = match read_line_within(&file, BOOTSTRAP_TIMEOUT, MAX_BOOTSTRAP_LINE) {
-        Ok(line) => line,
-        Err(error) => {
-            eprintln!("conn-server: ignoring the bootstrap envelope: {error}");
-            return None;
-        }
-    };
-    match serde_json::from_slice(line.trim_ascii()) {
-        Ok(envelope) => Some(envelope),
-        Err(error) => {
-            eprintln!("conn-server: ignoring the bootstrap envelope: {error}");
-            None
-        }
-    }
-}
-
-/// Opens `fd` through its path, as `bootstrap.ts` does. Where the path refuses (a socket
-/// under `/proc/self/fd` gives ENXIO on Linux), reads the fd itself.
-fn open_bootstrap_fd(fd: u32) -> io::Result<std::fs::File> {
-    let path = if Path::new("/proc/self/fd").exists() {
-        format!("/proc/self/fd/{fd}")
-    } else {
-        format!("/dev/fd/{fd}")
-    };
-    match std::fs::File::open(path) {
-        Err(error) if reopen_refused(&error) => duplicate_fd(fd),
-        result => result,
-    }
-}
-
-/// `isBootstrapFdPathDuplicationError`: ENXIO, EINVAL, EPERM or EACCES.
-fn reopen_refused(error: &io::Error) -> bool {
-    use rustix::io::Errno;
-    Errno::from_io_error(error).is_some_and(|errno| {
-        [Errno::NXIO, Errno::INVAL, Errno::PERM, Errno::ACCESS].contains(&errno)
-    })
-}
-
-/// A duplicate of our own `fd`, through `pidfd_getfd` on ourselves (Linux 5.6 or later),
-/// which needs no `unsafe` here.
-#[cfg(target_os = "linux")]
-fn duplicate_fd(fd: u32) -> io::Result<std::fs::File> {
-    use rustix::process::{PidfdFlags, PidfdGetfdFlags, getpid, pidfd_getfd, pidfd_open};
-    let target = i32::try_from(fd).map_err(io::Error::other)?;
-    let me = pidfd_open(getpid(), PidfdFlags::empty())?;
-    Ok(std::fs::File::from(pidfd_getfd(
-        &me,
-        target,
-        PidfdGetfdFlags::empty(),
-    )?))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn duplicate_fd(_fd: u32) -> io::Result<std::fs::File> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
-/// Reads up to the first newline, or to the end, within `timeout` and `cap` bytes. Waits
-/// with `poll`, so a writer that stalls holds no thread.
-fn read_line_within(file: &std::fs::File, timeout: Duration, cap: usize) -> io::Result<Vec<u8>> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let deadline = std::time::Instant::now() + timeout;
-    let mut line = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let wait = Timespec::try_from(left).map_err(io::Error::other)?;
-        let mut fds = [PollFd::new(file, PollFlags::IN)];
-        match poll(&mut fds, Some(&wait)) {
-            Ok(0) => continue,
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        }
-        let n = match (&*file).read(&mut chunk) {
-            Ok(n) => n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        let read = chunk.get(..n).unwrap_or_default();
-        let end = read.iter().position(|b| *b == b'\n');
-        line.extend_from_slice(read.get(..end.unwrap_or(n)).unwrap_or_default());
-        if line.len() > cap {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("the line is longer than {cap} bytes"),
-            ));
-        }
-        if n == 0 || end.is_some() {
-            return Ok(line);
-        }
-    }
-}
-
-impl ServeArgs {
-    /// Applies the desktop envelope under the flags: flags and environment win, as in
-    /// `cli/config.ts`, except that `t3Home` gives way only to `--state-dir`/`--base-dir`.
-    pub fn apply_bootstrap(
-        &mut self,
-        envelope: &DesktopBootstrapEnvelope,
-        explicit_listen: bool,
-        explicit_home: bool,
-    ) {
-        if envelope.mode.as_deref() == Some("desktop") {
-            self.desktop = true;
-        }
-        if !explicit_home && let Some(home) = &envelope.t3_home {
-            self.state_dir = PathBuf::from(home).join("userdata");
-        }
-        if !explicit_listen {
-            let host = envelope.host.clone().unwrap_or_else(|| "127.0.0.1".into());
-            let port = envelope.port.unwrap_or(DEFAULT_PORT);
-            if let Ok(addr) = resolve(&host, port) {
-                self.listen = addr;
-            }
-        }
-    }
-}
-
-/// Whether the command line or environment set the listen address or the home.
-pub fn explicit_listen_and_home(raw: &[String]) -> (bool, bool) {
-    let has = |names: &[&str]| {
-        raw.iter().any(|a| {
-            names
-                .iter()
-                .any(|n| a == n || a.starts_with(&format!("{n}=")))
-        })
-    };
-    (
-        has(&["--listen", "--host", "--port"])
-            || env("T3CODE_PORT").is_some()
-            || env("T3CODE_HOST").is_some(),
-        has(&["--state-dir", "--base-dir", "--home-dir"]) || env("T3CODE_HOME").is_some(),
-    )
 }
 
 /// Runs a command other than `serve`. Returns the exit code.
@@ -1078,6 +868,7 @@ fn run_inner(command: Command) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
@@ -1110,7 +901,6 @@ mod tests {
         assert_eq!(serve.state_dir, PathBuf::from("/tmp/x"));
         // `serve` offers no project of its own; a thread binds its folder.
         assert!(serve.projects.is_empty());
-        assert!(!serve.desktop);
         assert_eq!(serve.scratch_dir, None);
         let Command::Serve(serve) = parse(args(
             "serve --state-dir /tmp/x --scratch-dir /home/orbit/./work/..",
@@ -1212,78 +1002,33 @@ mod tests {
         );
     }
 
-    /// Conn desktop on Linux hands over a socket, which `/proc/self/fd/N` cannot reopen
-    /// (ENXIO); the reader then reads the fd itself. On macOS `/dev/fd/N` opens it.
-    #[cfg(unix)]
     #[test]
-    fn reads_the_bootstrap_line_from_a_socket() {
-        use std::os::fd::AsRawFd;
-        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        writer
-            .write_all(b"{\"mode\":\"desktop\",\"desktopBootstrapToken\":\"tok\"}\n")
-            .unwrap();
-        let fd = u32::try_from(reader.as_raw_fd()).unwrap();
-        let envelope = read_bootstrap(fd).unwrap();
-        assert_eq!(envelope.mode.as_deref(), Some("desktop"));
-        assert_eq!(envelope.desktop_bootstrap_token.as_deref(), Some("tok"));
-    }
-
-    /// A writer that never finishes its line costs a second, not a thread forever, and a line
-    /// past the cap is refused.
-    #[cfg(unix)]
-    #[test]
-    fn a_stalled_or_oversized_bootstrap_line_is_refused() {
-        use std::os::fd::AsRawFd;
-        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        writer.write_all(b"{\"mode\":").unwrap();
-        let started = std::time::Instant::now();
-        assert!(read_bootstrap(u32::try_from(reader.as_raw_fd()).unwrap()).is_none());
-        assert!(started.elapsed() < Duration::from_secs(3));
-
-        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        let fd = u32::try_from(reader.as_raw_fd()).unwrap();
-        let host = "h".repeat(MAX_BOOTSTRAP_LINE);
-        let line = format!("{{\"mode\":\"desktop\",\"host\":\"{host}\"}}\n");
-        let feeder = std::thread::spawn(move || {
-            let _ = writer.write_all(line.as_bytes());
-        });
-        assert!(read_bootstrap(fd).is_none());
-        drop(reader);
-        feeder.join().unwrap();
-    }
-
-    #[test]
-    fn falls_back_to_the_fd_where_t3_does() {
-        for errno in [
-            rustix::io::Errno::NXIO,
-            rustix::io::Errno::INVAL,
-            rustix::io::Errno::PERM,
-            rustix::io::Errno::ACCESS,
-        ] {
-            assert!(reopen_refused(&io::Error::from(errno)));
-        }
-        assert!(!reopen_refused(&io::Error::from(rustix::io::Errno::BADF)));
-    }
-
-    #[test]
-    fn the_desktop_envelope_fills_what_flags_leave_open() {
-        let Command::Serve(mut serve) = parse(args("--bootstrap-fd 3 --state-dir /s")).unwrap()
+    fn standard_start_with_base_dir_uses_userdata() {
+        let Command::Serve(serve) =
+            parse(args("--host 127.0.0.1 --port 3773 --base-dir /tmp/conn")).unwrap()
         else {
-            panic!()
+            panic!("expected serve")
         };
-        assert_eq!(serve.bootstrap_fd, Some(3));
-        let envelope: DesktopBootstrapEnvelope = serde_json::from_value(json!({
-            "mode": "desktop", "noBrowser": true, "port": 3999, "host": "127.0.0.1",
-            "t3Home": "/home/u/.t3", "desktopBootstrapToken": "tok", "tailscaleServeEnabled": false,
-            "tailscaleServePort": 443,
-        }))
-        .unwrap();
-        serve.apply_bootstrap(&envelope, false, true);
-        assert!(serve.desktop);
-        assert_eq!(serve.listen, "127.0.0.1:3999".parse().unwrap());
-        assert_eq!(serve.state_dir, PathBuf::from("/s"));
-        serve.apply_bootstrap(&envelope, false, false);
-        assert_eq!(serve.state_dir, PathBuf::from("/home/u/.t3/userdata"));
+        assert_eq!(serve.listen, "127.0.0.1:3773".parse().unwrap());
+        assert_eq!(serve.state_dir, PathBuf::from("/tmp/conn/userdata"));
+        assert!(serve.projects.contains(&serve.cwd));
+    }
+
+    #[test]
+    fn retired_desktop_flags_are_unknown() {
+        for (flag, value) in [("--bootstrap-fd", "3"), ("--mode", "desktop")] {
+            for line in [format!("{flag} {value}"), format!("serve {flag}={value}")] {
+                assert_eq!(
+                    parse(args(&line)).expect_err(&line),
+                    format!("unknown flag `{flag}`")
+                );
+            }
+            assert!(
+                !USAGE
+                    .split_whitespace()
+                    .any(|word| word.trim_matches(['[', ']']) == flag)
+            );
+        }
     }
 
     #[test]

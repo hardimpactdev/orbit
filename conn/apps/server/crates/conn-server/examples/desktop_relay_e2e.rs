@@ -1,17 +1,14 @@
 //! A disposable Conn Server for the desktop tab relay's end-to-end test
-//! (`crates/conn-client/tests/desktop_relay.rs`): the scripted fake provider, one thread, the
+//! (`conn-preview-driver/tests/desktop_relay_e2e.rs`): the scripted fake provider, one thread, the
 //! server's preview broker, and that thread's agent credential for `/mcp`. State lives only in
 //! the given temp directory.
 //!
 //! `cargo run -p conn-server --example desktop_relay_e2e -- <state-dir> <project-dir>`
 //!
-//! Prints one JSON line: the server's `url`, a disposable desktop bootstrap credential for the
-//! client under `pairingCode` (spent like a code at `POST /oauth/token`; an ordinary pairing
-//! code's session no longer enters, plan 227), the environment id, the thread id, and the
-//! agent's `/mcp` url and `Authorization` header.
+//! Prints one JSON line with the server URL, a single-use pairing code for the test client,
+//! the environment and thread ids, and the agent's MCP URL and authorization header.
 
 use std::{
-    fmt::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,12 +16,7 @@ use std::{
 use conn_engine::{Engine, EngineConfig, ProjectConfig, SqliteEngine, fake::FakeProvider};
 use conn_mcp::ThreadCredentialRequest;
 use conn_server::{
-    AppState,
-    auth::{AuthStore, DesktopBootstrap},
-    environment::Environment,
-    method_table,
-    methods::Deps,
-    router,
+    AppState, auth::AuthStore, environment::Environment, method_table, methods::Deps, router,
     routes::mcp,
 };
 use serde_json::json;
@@ -104,21 +96,13 @@ async fn run(state_dir: &Path, project: &Path) {
         device: false,
     });
 
-    let auth = AuthStore::in_memory();
-    // The desktop enters with its validated bootstrap credential, as the real app does.
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("the OS random source is available");
-    let desktop = bytes.iter().fold(String::new(), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    });
-    auth.set_desktop_bootstrap(DesktopBootstrap::new(desktop.clone(), None, false));
+    let (auth, pairing) = AuthStore::in_memory_for_relay_test().expect("relay test pairing");
     let server = entry.claude_server();
     println!(
         "{}",
         json!({
             "url": format!("http://{address}"),
-            "pairingCode": desktop,
+            "pairingCode": pairing.code,
             "environmentId": environment.environment_id(),
             "threadId": thread_id,
             "mcpUrl": server["url"],

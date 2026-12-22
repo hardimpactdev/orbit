@@ -21,12 +21,7 @@ use conn_contract::{
     AuthClientMetadata, AuthClientMetadataDeviceType, AuthClientSession, AuthEnvironmentScope,
     AuthPairingLink, from_json,
 };
-use conn_support::{
-    hex::hex,
-    hmac::{constant_time_eq, hmac_sha256},
-    time::iso_from_ms,
-    uuid_v4,
-};
+use conn_support::{hex::hex, time::iso_from_ms, uuid_v4};
 use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -105,7 +100,6 @@ pub const UNTIL_REVOKED: &str = "until-revoked";
 /// Subjects as `EnvironmentAuth.ts` names them.
 pub const SUBJECT_ONE_TIME_TOKEN: &str = "one-time-token";
 pub const SUBJECT_CLI_SESSION: &str = "cli-issued-session";
-pub const SUBJECT_DESKTOP_BOOTSTRAP: &str = "desktop-bootstrap";
 /// Sessions the Orbit Gateway holds for another environment's Node on a host. The Technician
 /// issues them with this server's CLI (`auth session issue`); an older server also issued them
 /// from an `orbitHeld` pairing code, and a stored one still spends. Such a session acts for that
@@ -169,81 +163,15 @@ pub fn is_hub_held_subject(subject: &str) -> bool {
 }
 
 /// `ServerAuthDescriptor` for a server paired by one-time code, then bearer tokens. No browser
-/// cookie sessions and no DPoP. [`AuthStore::descriptor`] adds the desktop's bootstrap.
+/// cookie sessions and no DPoP.
 pub fn descriptor() -> serde_json::Value {
-    descriptor_for("remote-reachable", &["one-time-token"])
-}
-
-fn descriptor_for(policy: &str, bootstrap_methods: &[&str]) -> serde_json::Value {
     serde_json::json!({
-        "policy": policy,
-        "bootstrapMethods": bootstrap_methods,
+        "policy": "remote-reachable",
+        "bootstrapMethods": ["one-time-token"],
         "sessionMethods": ["bearer-access-token"],
         "sessionCookieName": "conn_session",
         "serverUpdateScope": "environment:maintain",
     })
-}
-
-/// The credential Conn desktop hands its local backend (`DesktopBackendBootstrap`). With a
-/// secret, valid tokens rotate every 12 hours (`desktopBootstrapToken.ts`); without one, the
-/// token itself works for 24 hours. Either may be exchanged any number of times.
-#[derive(Clone)]
-pub struct DesktopBootstrap {
-    pub token: String,
-    pub secret: Option<String>,
-    pub expires_at_ms: u64,
-    /// Bound to a non-loopback host: one-time codes work too (`remote-reachable`).
-    pub remote_reachable: bool,
-}
-
-impl std::fmt::Debug for DesktopBootstrap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DesktopBootstrap")
-            .field("token", &"<redacted>")
-            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
-            .field("expires_at_ms", &self.expires_at_ms)
-            .field("remote_reachable", &self.remote_reachable)
-            .finish()
-    }
-}
-
-const DESKTOP_TOKEN_WINDOW_MS: u64 = 12 * 60 * MINUTE_MS;
-const DESKTOP_TOKEN_TTL_MS: u64 = 24 * 60 * MINUTE_MS;
-
-impl DesktopBootstrap {
-    pub fn new(token: String, secret: Option<String>, remote_reachable: bool) -> Self {
-        Self {
-            token,
-            secret,
-            expires_at_ms: expires_at(now_ms(), DESKTOP_TOKEN_TTL_MS),
-            remote_reachable,
-        }
-    }
-
-    fn accepts(&self, credential: &str, now: u64) -> bool {
-        match &self.secret {
-            Some(secret) => {
-                let window = now / DESKTOP_TOKEN_WINDOW_MS;
-                [window.saturating_sub(1), window, window + 1]
-                    .into_iter()
-                    .any(|w| {
-                        constant_time_eq(desktop_token(secret, w).as_bytes(), credential.as_bytes())
-                    })
-            }
-            None => {
-                now < self.expires_at_ms
-                    && constant_time_eq(self.token.as_bytes(), credential.as_bytes())
-            }
-        }
-    }
-}
-
-/// `deriveToken`: hex HMAC-SHA256 of `t3-desktop-bootstrap:<window>` under the secret.
-pub fn desktop_token(secret: &str, window: u64) -> String {
-    hex(&hmac_sha256(
-        secret.as_bytes(),
-        format!("t3-desktop-bootstrap:{window}").as_bytes(),
-    ))
 }
 
 /// `authScopeResponse`: legacy `scopes` plus the full grant as `permissions`.
@@ -866,7 +794,6 @@ impl State {
 pub struct AuthStore {
     state: Mutex<State>,
     write_lock: Mutex<()>,
-    desktop: Mutex<Option<DesktopBootstrap>>,
     /// Bounded in-memory WebSocket ticket ring enforcing per-session and global caps.
     tickets: Mutex<TicketStore>,
     /// State directory (`<state-dir>`); `None` keeps everything in memory (tests).
@@ -890,11 +817,21 @@ impl AuthStore {
         Arc::new(Self::new(None, None))
     }
 
+    /// Disposable relay test server with one code for a CLI session. Ordinary paired
+    /// sessions cannot enter the WebSocket. Never seed an existing or persistent store.
+    pub fn in_memory_for_relay_test() -> io::Result<(Arc<Self>, IssuedPairingCode)> {
+        let store = Self::in_memory();
+        let pairing = store.issue_pairing_as(
+            PairingRequest::standard(None, PAIRING_CODE_TTL_MS),
+            SUBJECT_CLI_SESSION,
+        )?;
+        Ok((store, pairing))
+    }
+
     fn new(state_dir: Option<PathBuf>, db: Option<AuthDb>) -> Self {
         Self {
             state: Mutex::default(),
             write_lock: Mutex::default(),
-            desktop: Mutex::default(),
             tickets: Mutex::default(),
             state_dir,
             db,
@@ -946,26 +883,8 @@ impl AuthStore {
         Ok(store)
     }
 
-    /// Accept Conn desktop's bootstrap credential from now on.
-    pub fn set_desktop_bootstrap(&self, bootstrap: DesktopBootstrap) {
-        *crate::lock(&self.desktop) = Some(bootstrap);
-    }
-
-    /// `ServerAuthDescriptor`, as `EnvironmentAuthPolicy` resolves it for how this server started.
     pub fn descriptor(&self) -> serde_json::Value {
-        match &*crate::lock(&self.desktop) {
-            Some(desktop) if desktop.remote_reachable => {
-                descriptor_for("remote-reachable", &["desktop-bootstrap", "one-time-token"])
-            }
-            Some(_) => descriptor_for("desktop-managed-local", &["desktop-bootstrap"]),
-            None => descriptor(),
-        }
-    }
-
-    fn desktop_accepts(&self, credential: &str) -> bool {
-        crate::lock(&self.desktop)
-            .as_ref()
-            .is_some_and(|d| d.accepts(credential, now_ms()))
+        descriptor()
     }
 
     /// Changes to sessions and pairing links, for `subscribeAuthAccess` and open sockets.
@@ -1043,49 +962,6 @@ impl AuthStore {
                 .any(|s| !is_grant_scope(s) && s != "review:write")
         {
             return Err(ExchangeError::InvalidScope);
-        }
-        if self.desktop_accepts(code.trim()) {
-            let scopes = narrow(
-                STANDARD_SCOPES.iter().map(|s| s.to_string()).collect(),
-                requested,
-            );
-            if scopes.is_empty() {
-                return Err(ExchangeError::ScopeNotGranted);
-            }
-            let (token, session) = new_session(
-                SUBJECT_DESKTOP_BOOTSTRAP.into(),
-                scopes,
-                client,
-                SESSION_TTL_MS,
-            );
-            let issued = IssuedSession {
-                token: token.clone(),
-                principal: principal_of(&session),
-                client: session.client.clone(),
-            };
-            let id = session.id.clone();
-            // `replaceActiveForSubjectAndMethod`: the desktop holds one session at a time.
-            let written = self.write(|state| {
-                let mut changes = Vec::new();
-                state.sessions.retain(|_, s| {
-                    let replaced =
-                        s.subject == SUBJECT_DESKTOP_BOOTSTRAP && s.method == session.method;
-                    if replaced {
-                        changes.push(AccessChange::ClientRemoved(s.id.clone()));
-                    }
-                    !replaced
-                });
-                state.sessions.insert(hash(&token), session);
-                changes.push(AccessChange::ClientUpserted(id));
-                ((), changes)
-            });
-            return match written {
-                Ok(()) => Ok(issued),
-                Err(error) => {
-                    eprintln!("conn-server: could not save auth state: {error}");
-                    Err(ExchangeError::Storage)
-                }
-            };
         }
         // Codes are case-insensitive, as `PAIRING_TOKEN_PATTERN` is.
         let key = hash(&code.trim().to_ascii_uppercase());
@@ -1855,8 +1731,8 @@ fn native_audience(session: &StoredSession) -> bool {
 /// - a stored peer link's MCP session. Calls between environments go through Orbit's held
 ///   sessions instead.
 ///
-/// Hub held sessions, the desktop's bootstrap session, sessions this server's CLI issued (the
-/// Gateway's registration, the agent relay's) and MCP clients that are no link keep their access.
+/// Hub held sessions, CLI-issued sessions (Gateway registration and agent relay)
+/// and MCP clients without a peer link keep their access.
 /// `/api/auth/logout` still takes any session, so an old client can end its own.
 fn may_enter(session: &StoredSession) -> bool {
     !session.peer_link && session.subject != SUBJECT_ONE_TIME_TOKEN
@@ -3286,95 +3162,28 @@ mod tests {
     }
 
     #[test]
-    fn the_desktop_credential_is_reusable_and_rotates_with_its_secret() {
-        let store = AuthStore::in_memory();
-        assert!(
-            store
-                .exchange("desktop-token", None, ClientInfo::default())
-                .is_err()
-        );
-        store.set_desktop_bootstrap(DesktopBootstrap::new("desktop-token".into(), None, false));
-        assert_eq!(store.descriptor()["policy"], "desktop-managed-local");
-        for _ in 0..2 {
-            let session = store
-                .exchange("desktop-token", None, ClientInfo::default())
-                .unwrap();
-            assert_eq!(session.principal.subject, SUBJECT_DESKTOP_BOOTSTRAP);
-        }
-        store.set_desktop_bootstrap(DesktopBootstrap::new(
-            "ignored".into(),
-            Some("s3cret".into()),
-            true,
-        ));
-        assert_eq!(
-            store.descriptor()["bootstrapMethods"],
-            serde_json::json!(["desktop-bootstrap", "one-time-token"])
-        );
-        let window = now_ms() / DESKTOP_TOKEN_WINDOW_MS;
-        assert!(
-            store
-                .exchange(
-                    &desktop_token("s3cret", window),
-                    None,
-                    ClientInfo::default()
-                )
-                .is_ok()
-        );
-        assert!(
-            store
-                .exchange(
-                    &desktop_token("s3cret", window - 1),
-                    None,
-                    ClientInfo::default()
-                )
-                .is_ok()
-        );
-        assert!(
-            store
-                .exchange(
-                    &desktop_token("s3cret", window - 2),
-                    None,
-                    ClientInfo::default()
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .exchange("ignored", None, ClientInfo::default())
-                .is_err()
-        );
+    fn relay_test_code_grants_access_once() {
+        let (store, pairing) = AuthStore::in_memory_for_relay_test().unwrap();
+        let exchange = || store.exchange(&pairing.code, None, ClientInfo::default());
+        let session = exchange().unwrap();
+        assert!(store.authenticate_bearer(&session.token).unwrap().is_some());
+        assert!(matches!(exchange(), Err(ExchangeError::InvalidCredential)));
     }
 
-    /// `replaceActiveForSubjectAndMethod`: each desktop exchange replaces the desktop's
-    /// earlier session, so they do not pile up. Other sessions stay.
     #[test]
-    fn a_desktop_exchange_replaces_the_earlier_desktop_session() {
+    fn retired_desktop_credentials_cannot_issue_sessions() {
         let store = AuthStore::in_memory();
-        store.set_desktop_bootstrap(DesktopBootstrap::new("desktop-token".into(), None, false));
-        let other = store
-            .issue_session(SessionRequest {
-                scopes: vec!["access:read".into()],
-                label: None,
-                subject: None,
-                ttl_ms: SESSION_TTL_MS,
-            })
-            .unwrap();
-        let first = store
-            .exchange("desktop-token", None, ClientInfo::default())
-            .unwrap();
-        let mut changes = store.subscribe();
-        let second = store
-            .exchange("desktop-token", None, ClientInfo::default())
-            .unwrap();
-        assert_eq!(store.authenticate_bearer(&first.token).unwrap(), None);
-        assert!(store.authenticate_bearer(&second.token).unwrap().is_some());
-        assert!(store.authenticate_bearer(&other.token).unwrap().is_some());
-        assert_eq!(store.client_sessions(None).len(), 2);
-        let mut seen = Vec::new();
-        while let Ok(change) = changes.try_recv() {
-            seen.push(change);
+        assert_eq!(
+            store.descriptor()["bootstrapMethods"],
+            serde_json::json!(["one-time-token"])
+        );
+        for credential in ["desktop-token", &"ab".repeat(32)] {
+            assert!(matches!(
+                store.exchange(credential, None, ClientInfo::default()),
+                Err(ExchangeError::InvalidCredential)
+            ));
         }
-        assert!(seen.contains(&AccessChange::ClientRemoved(first.principal.session_id)));
+        assert!(store.client_sessions(None).is_empty());
     }
 
     /// A scope this build does not know (a newer CLI wrote it) is left out of `permissions`,
