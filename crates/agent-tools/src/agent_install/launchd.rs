@@ -265,6 +265,10 @@ impl Service {
     pub fn running(&self) -> bool {
         self.state.as_deref() == Some("running")
     }
+
+    fn stopping(&self) -> bool {
+        self.state.as_deref() == Some("SIGTERMed")
+    }
 }
 
 /// Reads the job's own top-level `state` and `pid` from `launchctl print` output. Nested blocks (endpoints, event
@@ -1096,6 +1100,17 @@ impl Host for LaunchdHost {
 
 /// One services job per host, independent of the agent's swap job and process group.
 pub const PROXY_UNIT: &str = "dev.hardimpact.orbit-proxy";
+/// Allow the full 15-minute HTTP drain before launchd enforces termination.
+const PROXY_EXIT_TIMEOUT: Duration = Duration::from_secs(910);
+/// Include time for launchd to release the label after the process exits.
+pub const PROXY_DRAIN_WAIT: Duration = PROXY_EXIT_TIMEOUT.saturating_add(BOOTOUT_WAIT);
+
+/// A successful bootout may leave the old job registered while transfers drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyInstall {
+    Draining,
+    Installed,
+}
 
 /// The installed plist also records which contents occupied the fixed executable
 /// path at bootstrap. A normal agent restart leaves a matching job alone.
@@ -1143,9 +1158,10 @@ impl ProxyJob {
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>ExitTimeOut</key><integer>910</integer>
+  <key>ExitTimeOut</key><integer>{exit_timeout}</integer>
 </dict></plist>
-"#
+"#,
+            exit_timeout = PROXY_EXIT_TIMEOUT.as_secs(),
         );
         Ok(plist)
     }
@@ -1171,43 +1187,62 @@ impl ProxyJob {
         print(PROXY_UNIT)?.pid
     }
 
-    /// Whether this launchd job already runs the requested installation.
+    /// A previous agent may already have requested bootout before restarting.
     pub fn current(&self) -> io::Result<bool> {
-        Ok(self.matches()? && print(PROXY_UNIT).is_some())
+        Ok(self.matches()? && SystemProxy.service().is_some_and(|job| !job.stopping()))
     }
 
-    /// Install or replace the job. A stopped KeepAlive job is launchd's to respawn.
-    pub fn install(&self) -> io::Result<()> {
-        self.reconcile(true, &SystemProxy)
+    /// Begin an installation. While draining, call `finish_install` to recheck
+    /// the label without issuing a second bootout.
+    pub fn install(&self) -> io::Result<ProxyInstall> {
+        self.install_on(&SystemProxy)
+    }
+
+    /// Bootstrap only when launchd has released the previous registration.
+    pub fn finish_install(&self) -> io::Result<ProxyInstall> {
+        self.finish_on(&SystemProxy)
     }
 
     /// Boot out the job and forget its plist.
     pub fn remove(&self) -> io::Result<()> {
-        self.reconcile(false, &SystemProxy)
+        self.remove_on(&SystemProxy)
     }
 
-    fn reconcile(&self, install: bool, host: &impl ProxyHost) -> io::Result<()> {
-        let loaded = host.loaded();
-        if install && loaded && self.matches()? {
-            return Ok(());
-        }
-        if loaded {
+    fn install_on(&self, host: &impl ProxyHost) -> io::Result<ProxyInstall> {
+        if let Some(job) = host.service() {
+            if job.stopping() {
+                return Ok(ProxyInstall::Draining);
+            }
+            if self.matches()? {
+                return Ok(ProxyInstall::Installed);
+            }
             host.bootout()?;
         }
-        if install {
-            write_launchd_plist_atomic(&self.path, self.plist.as_bytes())?;
-            host.bootstrap(&self.path)
-        } else {
-            match fs::remove_file(&self.path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
-            }
+        self.finish_on(host)
+    }
+
+    fn finish_on(&self, host: &impl ProxyHost) -> io::Result<ProxyInstall> {
+        if host.service().is_some() {
+            return Ok(ProxyInstall::Draining);
+        }
+        write_launchd_plist_atomic(&self.path, self.plist.as_bytes())?;
+        host.bootstrap(&self.path)?;
+        Ok(ProxyInstall::Installed)
+    }
+
+    fn remove_on(&self, host: &impl ProxyHost) -> io::Result<()> {
+        if host.service().is_some_and(|job| !job.stopping()) {
+            host.bootout()?;
+        }
+        match fs::remove_file(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
         }
     }
 }
 
 trait ProxyHost {
-    fn loaded(&self) -> bool;
+    fn service(&self) -> Option<Service>;
     fn bootout(&self) -> io::Result<()>;
     fn bootstrap(&self, path: &Path) -> io::Result<()>;
 }
@@ -1215,8 +1250,8 @@ trait ProxyHost {
 struct SystemProxy;
 
 impl ProxyHost for SystemProxy {
-    fn loaded(&self) -> bool {
-        print(PROXY_UNIT).is_some()
+    fn service(&self) -> Option<Service> {
+        print(PROXY_UNIT)
     }
 
     fn bootout(&self) -> io::Result<()> {
@@ -1253,17 +1288,31 @@ mod tests {
         struct Fake {
             starts: Cell<usize>,
             stops: Cell<usize>,
+            draining: Cell<bool>,
         }
         impl ProxyHost for Fake {
-            fn loaded(&self) -> bool {
-                self.starts.get() > self.stops.get()
+            fn service(&self) -> Option<Service> {
+                if self.draining.get() {
+                    Some(parse_print("\tstate = SIGTERMed"))
+                } else if self.starts.get() > self.stops.get() {
+                    Some(parse_print(RUNNING))
+                } else {
+                    None
+                }
             }
             fn bootout(&self) -> io::Result<()> {
+                assert!(
+                    !self.draining.replace(true),
+                    "bootout repeated during drain"
+                );
                 self.stops.set(self.stops.get() + 1);
                 Ok(())
             }
             fn bootstrap(&self, path: &Path) -> io::Result<()> {
-                assert!(!self.loaded());
+                assert!(
+                    self.service().is_none(),
+                    "bootstrap while launchd still holds the label"
+                );
                 assert!(
                     Command::new(PLUTIL_PATH)
                         .arg("-lint")
@@ -1289,19 +1338,28 @@ mod tests {
             .unwrap(),
         };
         let first = job("abc");
-        first.reconcile(true, &host).unwrap();
-        first.reconcile(true, &host).unwrap();
+        assert_eq!(first.install_on(&host).unwrap(), ProxyInstall::Installed);
+        assert_eq!(first.install_on(&host).unwrap(), ProxyInstall::Installed);
         assert_eq!((host.starts.get(), host.stops.get()), (1, 0));
         let next = job("def");
-        next.reconcile(true, &host).unwrap();
-        next.reconcile(true, &host).unwrap();
+        assert_eq!(next.install_on(&host).unwrap(), ProxyInstall::Draining);
+        // An agent restart while launchd still reports SIGTERMed must also wait.
+        assert_eq!(next.install_on(&host).unwrap(), ProxyInstall::Draining);
+        for _ in 0..45 {
+            assert_eq!(next.finish_on(&host).unwrap(), ProxyInstall::Draining);
+        }
+        assert!(first.matches().unwrap());
+        assert_eq!((host.starts.get(), host.stops.get()), (1, 1));
+        host.draining.set(false);
+        assert_eq!(next.finish_on(&host).unwrap(), ProxyInstall::Installed);
+        assert_eq!(next.install_on(&host).unwrap(), ProxyInstall::Installed);
         assert_eq!((host.starts.get(), host.stops.get()), (2, 1));
         assert!(next.matches().unwrap());
         assert!(next.plist.contains("/private/Orbit &amp; state"));
         assert!(next.plist.contains("<string>proxy</string>"));
         assert!(!next.plist.contains("EnvironmentVariables"));
-        next.reconcile(false, &host).unwrap();
-        next.reconcile(false, &host).unwrap();
+        next.remove_on(&host).unwrap();
+        next.remove_on(&host).unwrap();
         assert!(!next.path.exists());
         assert_eq!(host.stops.get(), 2);
         fs::remove_dir(dir).unwrap();

@@ -12,7 +12,10 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-use orbit_agent_tools::agent_install::{launchd::ProxyJob, swap};
+use orbit_agent_tools::agent_install::{
+    launchd::{PROXY_DRAIN_WAIT, ProxyInstall, ProxyJob},
+    swap,
+};
 use orbit_ai_forwarder::{BridgeState, Forwarder, PORT, PeerIdentity};
 use orbit_atomic_file::Publish;
 use orbit_proxy::identity::{self, Identity};
@@ -292,11 +295,10 @@ fn local(fallback: &impl Fn() -> anyhow::Result<Forwarder>) -> anyhow::Result<Ab
 /// No handover deadline runs while vmnet has no address.
 async fn handover<F: Future<Output = bool>>(
     local: &mut Option<AbortOnDrop>,
-    deadline: Instant,
     up: impl Fn() -> bool,
     mut ready: impl FnMut() -> F,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout_at(deadline, async {
+    tokio::time::timeout(HANDOVER, async {
         let mut probes = tokio::time::interval(Duration::from_millis(250));
         loop {
             probes.tick().await;
@@ -321,6 +323,28 @@ fn cover(serving: &mut Option<AbortOnDrop>, fallback: &impl Fn() -> anyhow::Resu
     }
 }
 
+/// Keep launchd calls short and cancellable between checks. The old process
+/// can hold its label for the whole HTTP drain, including across agent restarts.
+async fn wait_for_drain<F: Future<Output = anyhow::Result<ProxyInstall>>>(
+    mut finish: impl FnMut() -> F,
+    mut maintain_listener: impl FnMut(),
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + PROXY_DRAIN_WAIT;
+    let mut checks = tokio::time::interval(Duration::from_secs(1));
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        checks.tick().await;
+        maintain_listener();
+        if finish().await? == ProxyInstall::Installed {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "launchd did not release the draining Orbit Proxy"
+        );
+    }
+}
+
 async fn supervise(
     job: Arc<ProxyJob>,
     clones: &Clones,
@@ -328,12 +352,21 @@ async fn supervise(
     fallback: &impl Fn() -> anyhow::Result<Forwarder>,
 ) -> anyhow::Result<()> {
     let mut wakes = clones.wakes();
-    let mut deadline = bridge_up().then(|| Instant::now() + HANDOVER);
     let check = job.clone();
     if !tokio::task::spawn_blocking(move || check.current()).await?? {
         cover(serving, fallback);
         let install = job.clone();
-        tokio::task::spawn_blocking(move || install.install()).await??;
+        if tokio::task::spawn_blocking(move || install.install()).await?? == ProxyInstall::Draining
+        {
+            tracing::info!("waiting for the previous Orbit Proxy to finish transfers");
+            wait_for_drain(
+                || {
+                    let job = job.clone();
+                    async move { Ok(tokio::task::spawn_blocking(move || job.finish_install()).await??) }
+                },
+                || cover(serving, fallback),
+            ).await?;
+        }
     }
 
     // launchd removal need not coincide with a clone event. Only ask launchd
@@ -344,7 +377,6 @@ async fn supervise(
         ensure!(job.installed(), "Orbit Proxy plist removed");
         if !bridge_up() {
             *serving = None;
-            deadline = None;
             confirmed = false;
         } else {
             if confirmed && !reachable(address()).await {
@@ -358,8 +390,7 @@ async fn supervise(
                 confirmed = false;
             }
             if !confirmed {
-                let until = deadline.take().unwrap_or_else(|| Instant::now() + HANDOVER);
-                handover(serving, until, bridge_up, || probe(job.clone())).await?;
+                handover(serving, bridge_up, || probe(job.clone())).await?;
                 confirmed = bridge_up();
             }
         }

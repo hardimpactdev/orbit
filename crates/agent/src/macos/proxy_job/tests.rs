@@ -338,7 +338,6 @@ async fn proxy_job_handover_waits_for_ready() {
     let mut probes = 0;
     handover(
         &mut serving,
-        Instant::now() + HANDOVER,
         || true,
         || {
             probes += 1;
@@ -367,17 +366,47 @@ async fn proxy_job_handover_waits_for_ready() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn proxy_job_drain_preserves_listener_and_readiness_budget() {
+    let (mut serving, addr) = listener();
+    let start = Instant::now();
+    let drain = Duration::from_secs(45);
+    wait_for_drain(
+        || {
+            std::future::ready(Ok(if start.elapsed() < drain {
+                ProxyInstall::Draining
+            } else {
+                ProxyInstall::Installed
+            }))
+        },
+        || assert!(!serving.as_ref().unwrap().0.is_finished()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(start.elapsed(), drain);
+    assert_eq!(
+        response(TcpStream::connect(addr).await.unwrap()).await,
+        "old"
+    );
+
+    let bootstrapped = Instant::now();
+    handover(
+        &mut serving,
+        || true,
+        || std::future::ready(bootstrapped.elapsed() >= Duration::from_secs(29)),
+    )
+    .await
+    .unwrap();
+    assert!(serving.is_none());
+    assert_eq!(bootstrapped.elapsed(), Duration::from_secs(29));
+}
+
+#[tokio::test(start_paused = true)]
 async fn proxy_job_not_ready_restores_in_process_listener() {
     let (mut serving, addr) = listener();
     let start = tokio::time::Instant::now();
-    handover(
-        &mut serving,
-        Instant::now() + HANDOVER,
-        || true,
-        || std::future::ready(false),
-    )
-    .await
-    .unwrap_err();
+    handover(&mut serving, || true, || std::future::ready(false))
+        .await
+        .unwrap_err();
     assert_eq!(start.elapsed(), Duration::from_secs(30));
     assert_eq!(
         response(TcpStream::connect(addr).await.unwrap()).await,
