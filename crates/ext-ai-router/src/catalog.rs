@@ -6,7 +6,10 @@ use orbit_extension::{Host, HostResult, Refusal};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{aliases, api, snapshot::Snapshot};
+use crate::{
+    aliases, api,
+    snapshot::{self, Metadata, Model, Snapshot},
+};
 
 const FAMILIES: &[(&str, &[&str])] = &[
     ("claude", &["fable", "opus", "sonnet", "haiku"]),
@@ -171,8 +174,73 @@ impl Default for Catalog {
     }
 }
 
+type Pins<'a> = BTreeMap<(&'a str, &'a str), &'a str>;
+
+impl Snapshot {
+    pub(crate) fn refresh_catalog(&mut self, previous: &Catalog) -> HostResult<()> {
+        self.catalog = Catalog::project(self, &previous.pins());
+        self.catalog.revision = previous.revision;
+        if &self.catalog != previous {
+            self.catalog.advance()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn change_pin(&mut self, pin: &Pin) -> HostResult<bool> {
+        self.catalog.validate(pin)?;
+        let mut pins = self.catalog.pins();
+        let key = (pin.provider.as_str(), pin.family.as_str());
+        if pins.get(&key).copied() == pin.model.as_deref() {
+            return Ok(false);
+        }
+        if let Some(id) = &pin.model {
+            pins.insert(key, id);
+        } else {
+            pins.remove(&key);
+        }
+        let mut next = Catalog::project(self, &pins);
+        next.revision = self.catalog.revision;
+        next.advance()?;
+        self.catalog = next;
+        Ok(true)
+    }
+}
+
 impl Catalog {
-    pub(crate) fn project(snapshot: &Snapshot) -> Self {
+    pub(crate) fn restore(&self, models: &mut [Model], metadata: &Metadata<'_>) -> HostResult<()> {
+        for row in &self.families {
+            if let Some(pin) = &row.pin
+                && (!metadata.public_id(pin)
+                    || !matches!(release(&row.provider, pin), Some((key, _, false)) if key == row.family))
+            {
+                return Err(snapshot::unavailable());
+            }
+        }
+        for row in models {
+            if let Ok(index) = self
+                .models
+                .binary_search_by(|m| (&m.provider, &m.id).cmp(&(&row.provider, &row.id)))
+            {
+                row.display_name
+                    .clone_from(&self.models[index].display_name);
+            }
+        }
+        Ok(())
+    }
+
+    fn pins(&self) -> Pins<'_> {
+        self.families
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    (row.provider.as_str(), row.family.as_str()),
+                    row.pin.as_deref()?,
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn project(snapshot: &Snapshot, pins: &Pins<'_>) -> Self {
         let mut models = Vec::new();
         // Keep one launch ID per release. Prefer undated IDs and Claude's
         // native dashed spelling over dated or dotted aliases.
@@ -203,6 +271,11 @@ impl Catalog {
                         .and_then(|p| snapshot.offered.get(&p))
                         .is_some_and(|ids| ids.contains(id))
                 {
+                    // An offered pin remains selectable even when another
+                    // spelling becomes the canonical ID for this release.
+                    if pins.get(&(provider, family)).copied() == Some(id) {
+                        member.family = Some(family.to_owned());
+                    }
                     let rank = (
                         without_date(id) != id,
                         provider == "claude" && id.contains('.'),
@@ -218,17 +291,35 @@ impl Catalog {
             }
             models.push(member);
         }
-        let mut latest = BTreeMap::new();
+        // A missing pin keeps its family visible even if no release is offered.
+        let mut latest: BTreeMap<_, _> = pins.keys().map(|&key| (key, None)).collect();
         // BTreeMap visits versions in numeric component order, highest last.
         for ((provider, family, _), (_, index)) in releases {
             models[index].family = Some(family.to_owned());
-            latest.insert((provider, family), index);
+            latest.insert((provider, family), Some(index));
         }
         let families = latest
             .into_iter()
             .map(|((provider, family), index)| {
-                models[index].legacy = false;
-                Selection::new(provider, family, Some(models[index].id.clone()))
+                let latest = index.map(|i| models[i].id.clone());
+                let mut row = Selection::new(provider, family, latest);
+                if let Some(&pin) = pins.get(&(provider, family)) {
+                    row.pin = Some(pin.to_owned());
+                    row.effective = models
+                        .iter_mut()
+                        .find(|m| {
+                            m.provider == provider
+                                && m.family.as_deref() == Some(family)
+                                && m.id == pin
+                        })
+                        .map(|member| {
+                            member.legacy = false;
+                            member.id.clone()
+                        });
+                } else if let Some(i) = index {
+                    models[i].legacy = false;
+                }
+                row
             })
             .collect();
         models.sort_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)));
@@ -239,50 +330,6 @@ impl Catalog {
         }
     }
 
-    fn set(&mut self, provider: &str, family: &str, pin: Option<&str>) {
-        let index = self.families.binary_search_by(|f| {
-            (f.provider.as_str(), f.family.as_str()).cmp(&(provider, family))
-        });
-        let index = match index {
-            Ok(i) => i,
-            Err(i) if pin.is_some() => {
-                self.families
-                    .insert(i, Selection::new(provider, family, None));
-                i
-            }
-            Err(_) => return,
-        };
-        let row = &mut self.families[index];
-        if row.latest.is_none() && pin.is_none() {
-            self.families.remove(index);
-            return;
-        }
-        row.pin = pin.map(str::to_owned);
-        let selected = pin.or(row.latest.as_deref());
-        row.effective = None;
-        for model in &mut self.models {
-            if model.provider == provider && model.family.as_deref() == Some(family) {
-                model.legacy = selected != Some(model.id.as_str());
-                if !model.legacy {
-                    row.effective = Some(model.id.clone());
-                }
-            }
-        }
-    }
-
-    pub(crate) fn refresh(&mut self, previous: &Self) -> HostResult<()> {
-        for row in &previous.families {
-            if let Some(pin) = &row.pin {
-                self.set(&row.provider, &row.family, Some(pin));
-            }
-        }
-        self.revision = previous.revision;
-        if self != previous {
-            self.advance()?;
-        }
-        Ok(())
-    }
-
     fn advance(&mut self) -> HostResult<()> {
         self.revision = self
             .revision
@@ -291,7 +338,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) fn change(&mut self, pin: &Pin) -> HostResult<bool> {
+    pub(crate) fn validate(&self, pin: &Pin) -> HostResult<()> {
         if !curated(&pin.provider, &pin.family) {
             return Err(invalid(
                 "family",
@@ -308,15 +355,7 @@ impl Catalog {
                 "Choose an available model in this family.",
             ));
         }
-        let current = self
-            .family(&pin.provider, &pin.family)
-            .and_then(|f| f.pin.as_ref());
-        if current == pin.model.as_ref() {
-            return Ok(false);
-        }
-        self.advance()?;
-        self.set(&pin.provider, &pin.family, pin.model.as_deref());
-        Ok(true)
+        Ok(())
     }
 
     fn family(&self, provider: &str, family: &str) -> Option<&Selection> {

@@ -119,10 +119,16 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
     let notify = Arc::clone(&failed);
     let router = Router::new()
         .route("/v8/management/credentials", get(|| async {
-            Json(json!({"files":[{"name":"private.json", "email":"private@example.test", "provider":"codex","access_token":"private-token"}]}))
+            Json(json!({"files":[{"name":"private.json", "email":"private@example.test", "provider":"codex",
+                "account_id":"private-account", "access_token":"private-token"}]}))
         }))
         .route("/v8/management/credentials/models", get(move |State(state): State<Arc<AtomicU8>>| async move {
-            let mut rows = vec![json!({"id":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","token":"private-token"})];
+            let mut rows = vec![
+                json!({"id":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","token":"private-token"}),
+                json!({"id":"private-account"}),
+                json!({"id":"other","owned_by":"private-account"}),
+                json!({"id":"other","display_name":"Astra sk-ant-private"}),
+            ];
             let stage = state.load(Ordering::SeqCst);
             if stage == 3 {
                 notify.notify_one();
@@ -207,7 +213,8 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         // Restart the worker with identical inputs. The next event must still
         // be the missing member, with no intermediate refresh or repeat pin.
         assert_eq!(switch(&s, "ai-router", "disable").await.0, StatusCode::OK);
-        let mut snapshots = bucket.watch("snapshot").await.unwrap();
+        let snapshot_key = "snapshot";
+        let mut snapshots = bucket.watch(snapshot_key).await.unwrap();
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         timeout(LIMIT, snapshots.next())
             .await
@@ -249,6 +256,38 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         assert_eq!(
             serde_json::from_slice::<Value>(&last.value).unwrap(),
             cleared.1["catalog"]
+        );
+        // A pre-catalog snapshot must be safe to read and pin even while the
+        // management endpoint is down and cannot refresh its unfiltered rows.
+        let old = json!({
+            "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
+            "models":[
+                {"provider":"codex","id":"gpt-6.3-astra","canonical_id":"private@example.test"},
+                {"provider":"codex","id":"gpt-6.10-astra"},
+                {"provider":"codex","id":"private@example.test"},
+                {"provider":"private@example.test","id":"other"}
+            ],
+            "offered":{"codex":["gpt-6.3-astra","gpt-6.10-astra","private@example.test"]}
+        });
+        bucket
+            .put(snapshot_key, old.to_string().into())
+            .await
+            .unwrap();
+        let (status, before) = call(&s, Method::GET, PATH, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!before.to_string().contains("private"));
+        assert_eq!(before["data"].as_array().unwrap().len(), 2);
+        let (status, upgraded) = patch(cases["pin"]["request"].clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            upgraded["catalog"]["families"][0]["effective"],
+            "gpt-6.3-astra"
+        );
+        assert_eq!(next(1).await, upgraded);
+        let retained = bucket.get("catalog").await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&retained).unwrap(),
+            upgraded["catalog"]
         );
         assert_eq!(
             call(&s, Method::DELETE, AI_ROUTER_PATH, None).await.0,

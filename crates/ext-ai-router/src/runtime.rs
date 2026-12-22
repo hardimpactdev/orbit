@@ -221,7 +221,7 @@ impl Publisher {
         let _guard = self.writer.lock().await;
         let bucket = self.bucket().await?;
         let previous = snapshot::load(&bucket).await?.map_or_default(|s| s.catalog);
-        next.catalog.refresh(&previous)?;
+        next.refresh_catalog(&previous)?;
         save(&bucket, &next).await
     }
 
@@ -230,10 +230,10 @@ impl Publisher {
         let bucket = self.bucket().await?;
         let Some(mut current) = snapshot::load(&bucket).await? else {
             // Validate against an empty catalog before the first collection.
-            Catalog::default().change(pin)?;
+            Catalog::default().validate(pin)?;
             return Ok(None);
         };
-        if current.catalog.change(pin)? {
+        if current.change_pin(pin)? {
             save(&bucket, &current).await?;
         }
         Ok(Some(current))

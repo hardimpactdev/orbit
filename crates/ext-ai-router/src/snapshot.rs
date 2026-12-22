@@ -112,6 +112,62 @@ impl Pool {
     }
 }
 
+/// Public model fields must pass the same checks at collection and on upgrade.
+/// Borrow account and credential fields only for the duration of validation.
+pub(crate) struct Metadata<'a> {
+    private: Vec<&'a str>,
+}
+
+impl<'a> Metadata<'a> {
+    pub(crate) fn new(values: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            private: values.into_iter().filter(|s| !s.is_empty()).collect(),
+        }
+    }
+
+    fn sensitive(&self, value: &str) -> bool {
+        let lower = value.to_ascii_lowercase();
+        [
+            "bearer",
+            "token",
+            "secret",
+            "password",
+            "credential",
+            "api_key",
+            "api-key",
+            "sk-",
+            ".json",
+            "://",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+            || self
+                .private
+                .iter()
+                .any(|&private| value == private || (private.len() >= 6 && value.contains(private)))
+            || orbit_gateway_core::redact::redact_credentials(value) != value
+    }
+
+    pub(crate) fn public_id(&self, value: &str) -> bool {
+        (1..=256).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/[]".contains(&b))
+            && !self.sensitive(value)
+    }
+
+    pub(crate) fn display_name(&self, name: &str) -> Option<String> {
+        let name = name.trim();
+        (!name.is_empty()
+            && name.len() <= 128
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || " .-_()+/".contains(c))
+            && !self.sensitive(name))
+        .then(|| name.to_owned())
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Model {
     pub(crate) id: String,
@@ -160,7 +216,7 @@ impl Snapshot {
             models,
             offered,
         };
-        snapshot.catalog = Catalog::project(&snapshot);
+        snapshot.catalog = Catalog::project(&snapshot, &BTreeMap::new());
         snapshot
     }
 }
@@ -178,9 +234,32 @@ pub(crate) async fn load(bucket: &jetstream::kv::Store) -> HostResult<Option<Sna
 
 fn decode(payload: &[u8]) -> HostResult<Snapshot> {
     let mut snapshot: Snapshot = serde_json::from_slice(payload).map_err(|_| unavailable())?;
-    // A snapshot from before catalog publication has only models and offered.
-    if snapshot.catalog == Catalog::default() && !snapshot.models.is_empty() {
-        snapshot.catalog = Catalog::project(&snapshot);
+    let metadata = Metadata::new(snapshot.accounts.iter().flat_map(|account| {
+        [
+            account.id.as_str(),
+            account.auth_file.as_str(),
+            account.label.as_str(),
+        ]
+    }));
+    // Only names and validated pins survive from a stored catalog. Rebuild
+    // all public rows from sanitized data, including on pre-catalog upgrades.
+    let previous = std::mem::take(&mut snapshot.catalog);
+    previous.restore(&mut snapshot.models, &metadata)?;
+    snapshot.models.retain_mut(|row| {
+        if !metadata.public_id(&row.id) || !metadata.public_id(&row.provider) {
+            return false;
+        }
+        row.canonical_id = row.canonical_id.take().filter(|id| metadata.public_id(id));
+        row.display_name = row
+            .display_name
+            .as_deref()
+            .and_then(|name| metadata.display_name(name));
+        true
+    });
+    if previous == Catalog::default() {
+        snapshot.catalog = Catalog::project(&snapshot, &BTreeMap::new());
+    } else {
+        snapshot.refresh_catalog(&previous)?;
     }
     Ok(snapshot)
 }
@@ -222,6 +301,42 @@ mod tests {
             decode(b"private").unwrap_err().code,
             "ai_router.snapshot_unavailable"
         );
+    }
+
+    #[test]
+    fn model_family_upgrade_filters_private_rows_before_read_and_pin() {
+        let bytes = br#"{
+            "collected_at":"2026-12-22T00:00:00Z",
+            "accounts":[{"id":"private-index","auth_file":"private-file","label":"private-label",
+                "provider":"codex","disabled":false,"status":"enabled","windows":[],"success":0,"failed":0}],
+            "providers":[],
+            "models":[
+                {"provider":"codex","id":"gpt-6-astra","canonical_id":"private@example.test"},
+                {"provider":"codex","id":"private@example.test"},
+                {"provider":"private-label","id":"other"},
+                {"provider":"codex","id":"private-index"},
+                {"provider":"codex","id":"extra-sk-ant-synthetic"},
+                {"provider":"codex","id":"gpt-6.1-astra","display_name":"Astra sk-ant-synthetic"}
+            ],
+            "offered":{"codex":["gpt-6-astra","gpt-6.1-astra","private@example.test"]}
+        }"#;
+        let check = |snapshot| {
+            let answer = serde_json::to_value(crate::api::Models::from(Some(snapshot))).unwrap();
+            let public = answer.to_string();
+            assert!(!public.contains("private"));
+            assert!(!public.contains("synthetic"));
+            assert_eq!(answer["data"].as_array().unwrap().len(), 2);
+            answer["catalog"]["families"][0]["effective"].clone()
+        };
+        assert_eq!(check(decode(bytes).unwrap()), "gpt-6.1-astra");
+        let mut snapshot = decode(bytes).unwrap();
+        let pin = crate::catalog::Pin::parse(
+            br#"{"provider":"codex","family":"astra","model":"gpt-6-astra"}"#,
+        )
+        .unwrap();
+        assert!(snapshot.change_pin(&pin).unwrap());
+        let stored = serde_json::to_vec(&snapshot).unwrap();
+        assert_eq!(check(decode(&stored).unwrap()), "gpt-6-astra");
     }
 
     #[test]
