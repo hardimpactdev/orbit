@@ -36,6 +36,22 @@ pub(crate) fn standard_edit_command(ks: &Keystroke) -> Option<EditCommand> {
 
 /// Dispatches a GPUI `KeyDownEvent` keystroke into a host page ([`BrowserView`]).
 pub(crate) fn dispatch_key_down(view: &BrowserView, ks: &Keystroke, is_held: bool) {
+    if crate::handover_queue::capturing() {
+        // A handed-over page is frozen: its keys wait in the handover's shared queue.
+        let page = view.page_id();
+        let mut taken = false;
+        for event in fallback_key_down_events(ks, is_held) {
+            taken |= crate::handover_queue::capture(
+                page,
+                crate::handover_queue::QueuedInput::Event {
+                    event: conn_web::host_runtime::key_input(&event),
+                },
+            );
+        }
+        if taken {
+            return;
+        }
+    }
     let params = cdp_key_down_params(ks, is_held);
     if view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", params) {
         return;
@@ -47,11 +63,32 @@ pub(crate) fn dispatch_key_down(view: &BrowserView, ks: &Keystroke, is_held: boo
 
 /// Dispatches a GPUI `KeyUpEvent` keystroke into a host page ([`BrowserView`]).
 pub(crate) fn dispatch_key_up(view: &BrowserView, ks: &Keystroke) {
+    if crate::handover_queue::capture(
+        view.page_id(),
+        crate::handover_queue::QueuedInput::Event {
+            event: conn_web::host_runtime::key_input(&fallback_key_up_event(ks)),
+        },
+    ) {
+        return;
+    }
     let params = cdp_key_up_params(ks);
     if view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", params) {
         return;
     }
     view.send_key_event(fallback_key_up_event(ks));
+}
+
+/// Runs a standard edit command in a host page, or queues it while the page is handed over.
+pub(crate) fn execute_edit_command(view: &BrowserView, command: EditCommand) {
+    if crate::handover_queue::capture(
+        view.page_id(),
+        crate::handover_queue::QueuedInput::Edit {
+            command: crate::handover_queue::proto_edit_command(command),
+        },
+    ) {
+        return;
+    }
+    view.execute_edit_command(command);
 }
 
 /// Builds the `Input.dispatchKeyEvent` parameters for a key press.

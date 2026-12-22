@@ -71,7 +71,9 @@ pub(crate) use conn_panel_files::file_path;
 #[cfg(test)]
 mod file_icon_shots;
 mod handover_mask;
+mod handover_pages;
 pub(crate) use self::handover_mask::MaskIdentity;
+pub(crate) use self::handover_pages::observer_image;
 pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
@@ -716,6 +718,10 @@ pub struct RightPanel {
     chrome: bool,
     /// An update handover's last frame of the web surface shown first ([`handover_mask`]).
     handover_mask: Option<handover_mask::HandoverMask>,
+    /// An update handover's live Observer frame of the page on screen ([`handover_pages`]).
+    observer_frame: Option<handover_pages::ObserverFrame>,
+    /// Takes the keys typed into the Observer frame, so they are queued for its page.
+    observer_focus: gpui_kit::FocusHandle,
 }
 
 impl fmt::Debug for RightPanel {
@@ -939,6 +945,8 @@ impl RightPanel {
             chrome: true,
             surface_visible: false,
             handover_mask: None,
+            observer_frame: None,
+            observer_focus: cx.focus_handle(),
         }
     }
 

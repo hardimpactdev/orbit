@@ -1170,6 +1170,15 @@ impl DeclarativeBrowserPanel {
             .map(|entry| &entry.browser)
     }
 
+    /// Every Browser tab with a live browser, and that browser (an update handover's pages).
+    #[must_use]
+    pub fn tab_browsers(&self) -> Vec<(BrowserTabId, Entity<BrowserPanel>)> {
+        self.tab_surfaces
+            .iter()
+            .filter_map(|(tab, sid)| Some((*tab, self.surfaces.get(sid)?.browser.clone())))
+            .collect()
+    }
+
     /// The browser of the surface on screen.
     #[must_use]
     pub fn active_browser(&self) -> Option<Entity<BrowserPanel>> {

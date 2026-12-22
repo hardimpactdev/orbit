@@ -46,7 +46,7 @@ impl RightPanel {
     }
 
     /// The Browser tab's browser on screen, legacy or declarative.
-    fn shown_browser_panel(&self, cx: &App) -> Option<Entity<BrowserPanel>> {
+    pub(super) fn shown_browser_panel(&self, cx: &App) -> Option<Entity<BrowserPanel>> {
         if declarative_browser::is_enabled() {
             return self.declarative_browser.as_ref()?.read(cx).active_browser();
         }
@@ -95,7 +95,7 @@ impl RightPanel {
     }
 
     /// The web panel add-on the active tab shows, if any.
-    fn shown_addon_id(&self) -> Option<&str> {
+    pub(super) fn shown_addon_id(&self) -> Option<&str> {
         match &self.tab {
             RightPanelTab::PullRequests => Some(addons::PULL_REQUEST_ADDON_ID),
             RightPanelTab::Addon(id) if !self.page_covered_by_task_agent(id) => Some(id.as_str()),
@@ -131,12 +131,17 @@ impl RightPanel {
     }
 
     /// While Chromium waits for the old process, what stands in for the active web surface
-    /// (which is not mounted): the handed-over frame, else an empty place.
+    /// (which is not mounted): the page's live Observer frame, else the handed-over frame, else
+    /// an empty place.
     pub(super) fn deferred_web_surface(&mut self) -> Option<AnyElement> {
         if !crate::handover::outgoing_alive() || !self.shows_web_surface() {
             return None;
         }
         let identity = self.identity();
+        // A live Observer frame of the handed-over page wins over the PNG.
+        if let Some(observed) = self.observed_web_surface(&identity) {
+            return Some(observed);
+        }
         let image = self.handover_mask.as_mut().and_then(|mask| {
             let bound = mask.shows.get_or_insert_with(|| identity.clone());
             (*bound == identity).then(|| mask.image.clone())

@@ -1,25 +1,31 @@
 //! Click-only invisible handover to an updated bundle (macOS).
 //!
-//! When the user clicks "Update ready", the outgoing app launches the updated bundle behind its
-//! own window (`/usr/bin/open -n -g`). The new copy opens a concealed window at the same frame
-//! and loads as a quiet guest: no control socket, outbox, agent panel requests, preview hosting,
-//! state writes or Chromium. Once its restored thread has loaded it shows itself under the old
-//! window and says READY. The outgoing app writes its last state and, when it is the active app,
-//! hands activation to the new copy, then sends GO with the live delta (frame, activation,
-//! selected thread, reading positions, sidebar scroll, composer selection, focus). The new copy
-//! applies it, shows its window in front (active, when the old app was), commits with DONE and
-//! only then takes clicks; the outgoing app hides and quits. Only once the old process has exited does the new copy start what one
-//! process at a time may hold: the control socket, the outbox, agent panels and Chromium.
+//! When the user clicks "Update ready", the outgoing app writes `offer.json` (its own verified
+//! pid and start time, its CEF host's incarnation, a random handover nonce and the pages it
+//! hands over) and launches the updated bundle behind its own window (`/usr/bin/open -n -g`).
+//! The new copy opens a concealed window at the same frame and loads as a quiet guest: no
+//! control socket, outbox, agent panel requests, preview hosting, state writes, and no
+//! Chromium of its own. It connects read-only to the outgoing app's CEF host and observes the
+//! visible pages, so they paint live; READY waits for a rendered observer frame (or falls back
+//! to the handed-over PNG). The outgoing app verifies the new copy's pid and start time, writes
+//! its last state, refreshes `offer.json`, starts queueing keystrokes, freezes and seals its
+//! pages' input and sends GO with the live delta and the final pages. The new copy applies it,
+//! shows its window in front, promotes the pages under the commit lock and says DONE; the
+//! outgoing app stops queueing and says it is quiesced; the new copy closes the shared input
+//! queue, replays it, and wins `outcome.json` (see [`cutover`]). Only once the old process has
+//! exited does the new copy start what one process at a time may hold: the control socket, the
+//! outbox, agent panels, the web-panel service and its finalized pages.
 //!
 //! The two processes talk through files in a private folder in the user's temporary directory:
 //! `conn-handover-<outgoing pid>-<nonce>`, mode `0700`, owned by this user and never a symlink.
-//! Every message is written whole (`0600` temporary file, then a rename). Three `flock` files
-//! replace process ids, which can be reused:
+//! Every message is written whole (`0600` temporary file, then a rename); `outcome.json` is
+//! published once with a hard link. Three `flock` files replace process ids, which can be
+//! reused:
 //! - [`OUTGOING_LOCK`] is held by the outgoing app until it exits (the system lets go of it even
 //!   on `SIGKILL`), so the new copy knows exactly when the old one is gone.
 //! - [`INCOMING_LOCK`] is held by the new copy from STARTED until it exits.
-//! - [`COMMIT_LOCK`] makes "the new copy commits (DONE)" and "the outgoing app cancels
-//!   (`cancel.json`)" exclusive: whichever takes it first decides.
+//! - [`cutover::COMMIT_LOCK`] orders the commit and the cutover, always taken before the input
+//!   queue's lock.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,6 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection};
 
+pub(crate) mod cutover;
 mod trace;
 pub(crate) use trace::note;
 
@@ -73,16 +80,12 @@ pub(crate) const READY: &str = "ready.json";
 pub(crate) const GO: &str = "go.json";
 /// The new copy took over: [`Pid`].
 pub(crate) const DONE: &str = "done.json";
-/// The outgoing app called the handover off; the new copy quits unless it committed.
-pub(crate) const CANCEL: &str = "cancel.json";
 /// The last frame of the Browser tab or web panel on screen, as a PNG.
 pub(crate) const MASK: &str = "right-panel-mask.png";
 /// Held by the outgoing app until it exits.
 pub(crate) const OUTGOING_LOCK: &str = "outgoing.lock";
 /// Held by the new copy from STARTED until it exits.
 pub(crate) const INCOMING_LOCK: &str = "incoming.lock";
-/// Taken for the commit-or-cancel decision.
-const COMMIT_LOCK: &str = "commit.lock";
 
 /// An AppKit window frame (`NSWindow.frame`): points, bottom-left origin.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,9 +136,10 @@ pub(crate) struct Pid {
     pub(crate) pid: u32,
 }
 
-/// `started.json`: the new copy's process id and start time, which tell it apart from a later
-/// process that reuses the id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A process's OS-verified identity: its id and start time, which tell it apart from a later
+/// process that reuses the id. `started.json` is the new copy's, written by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct Started {
     pub(crate) pid: u32,
     /// Microseconds since the epoch; 0 when unknown (then it is never signalled).
@@ -161,6 +165,17 @@ pub(crate) struct Go {
     /// The mask PNG is written whole and still shows the surface on screen (else the new copy
     /// drops it).
     pub(crate) mask_current: bool,
+    /// The handover's nonce (the queue's replay ids name it).
+    pub(crate) handover_nonce: u64,
+    /// The final pages and focus, as sealed.
+    pub(crate) pages: Vec<cutover::HandoverPageBinding>,
+}
+
+impl Go {
+    /// GO's pages, in order.
+    pub(crate) fn page_ids(&self) -> Vec<u64> {
+        self.pages.iter().map(|binding| binding.page).collect()
+    }
 }
 
 /// What the outgoing app passes the new copy on its command line.
@@ -398,60 +413,9 @@ pub(crate) fn lock_free(dir: &Path, name: &str) -> bool {
     }
 }
 
-/// Whether the outgoing app called the handover off.
-pub(crate) fn cancelled(dir: &Path) -> bool {
-    read_file(dir, CANCEL).is_some()
-}
-
-/// The new copy commits: under the commit lock, says DONE unless the outgoing app cancelled or
-/// took GO back (a cancel whose `cancel.json` could not be written still removes GO). Returns
-/// whether it committed.
-pub(crate) fn commit(dir: &Path, pid: u32) -> bool {
-    let Ok(_lock) = hold_lock(dir, COMMIT_LOCK) else {
-        return false;
-    };
-    !cancelled(dir)
-        && read_file(dir, GO).is_some()
-        && write_message(dir, DONE, &Pid { pid }).is_ok()
-}
-
 /// Whether the new copy `started` committed.
 pub(crate) fn committed(dir: &Path, started: Started) -> bool {
     read_message::<Pid>(dir, DONE).is_some_and(|done| done.pid == started.pid)
-}
-
-/// How the outgoing app's [`cancel`] ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CancelOutcome {
-    /// The new copy said DONE first: it takes over, and this app may quit.
-    Committed,
-    Cancelled,
-    /// The commit lock or `cancel.json` could not be written; this app stays.
-    Failed,
-}
-
-/// The outgoing app cancels: under the commit lock, writes `cancel.json` and takes GO back unless
-/// `started` committed.
-pub(crate) fn cancel(dir: &Path, started: Option<Started>) -> CancelOutcome {
-    let Ok(_lock) = hold_lock(dir, COMMIT_LOCK) else {
-        return CancelOutcome::Failed;
-    };
-    if started.is_some_and(|started| committed(dir, started)) {
-        return CancelOutcome::Committed;
-    }
-    let written = write_message(
-        dir,
-        CANCEL,
-        &Pid {
-            pid: std::process::id(),
-        },
-    );
-    let _ = std::fs::remove_file(dir.join(GO));
-    if written.is_ok() {
-        CancelOutcome::Cancelled
-    } else {
-        CancelOutcome::Failed
-    }
 }
 
 /// Whether a window in this state can hand over: shown, not in the Dock, not full screen (its
@@ -625,7 +589,7 @@ pub(crate) fn announce_start() {
                 start_time: process_start_time(pid).unwrap_or(0),
             };
             let announced = match try_hold_lock(&incoming.dir, INCOMING_LOCK) {
-                Ok(Some(lock)) if !cancelled(&incoming.dir) => {
+                Ok(Some(lock)) if !cutover::outcome_exists(&incoming.dir) => {
                     let _ = INCOMING_HELD.set(lock);
                     write_message(&incoming.dir, STARTED, &started)
                 }
@@ -1492,6 +1456,13 @@ mod tests {
             }),
             focused_surface: Some(FocusedSurface::Composer),
             mask_current: true,
+            handover_nonce: 7,
+            pages: vec![cutover::HandoverPageBinding {
+                owner: cutover::PageOwner::BrowserTab { tab: 3 },
+                page: 11,
+                focused: true,
+                visible: true,
+            }],
         };
         let json = serde_json::to_string(&go).expect("serialize");
         assert_eq!(serde_json::from_str::<Go>(&json).expect("parse"), go);
@@ -1567,45 +1538,6 @@ mod tests {
             lock_free(&dir, INCOMING_LOCK),
             "a removed channel holds nothing"
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn commit_and_cancel_exclude_each_other() {
-        let started = Started {
-            pid: 42,
-            start_time: 1,
-        };
-        // The new copy commits first: the outgoing app's cancel finds DONE and stands down.
-        let (_temp, dir) = channel();
-        write_message(&dir, GO, &Go::default()).expect("go");
-        assert!(commit(&dir, 42));
-        assert!(committed(&dir, started));
-        assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Committed);
-        assert!(!cancelled(&dir) && dir.join(GO).exists());
-
-        // The outgoing app cancels first: GO is taken back and the commit refuses.
-        let (_temp, dir) = channel();
-        write_message(&dir, GO, &Go::default()).expect("go");
-        assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Cancelled);
-        assert!(cancelled(&dir) && !dir.join(GO).exists());
-        assert!(!commit(&dir, 42));
-        assert!(!committed(&dir, started));
-
-        // DONE from another process id does not count.
-        let (_temp, dir) = channel();
-        write_message(&dir, DONE, &Pid { pid: 43 }).expect("done");
-        assert!(!committed(&dir, started));
-        assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Cancelled);
-
-        // GO taken back without `cancel.json` (its write failed): the commit still refuses.
-        let (_temp, dir) = channel();
-        assert!(!commit(&dir, 42), "no GO, no commit");
-        assert!(!committed(&dir, started));
-
-        // A channel that went away cannot be cancelled, nor counts as committed.
-        std::fs::remove_dir_all(&dir).expect("remove");
-        assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Failed);
     }
 
     #[cfg(target_os = "macos")]
