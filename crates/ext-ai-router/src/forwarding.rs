@@ -239,7 +239,9 @@ async fn start_credentials(
     )
     .await
     .map_err(|_| guard_unavailable())?;
-    nats.flush().await.map_err(|_| guard_unavailable())?;
+    // SUB is queued before the activation notification on the same client.
+    // Waiting for a flush here would block the extension switch indefinitely
+    // while the broker is offline, even with no model configuration.
     let shutting_down = Context::current().ok_or_else(guard_unavailable)?.shutdown();
     laravel::task::background(async move {
         tokio::select! {
