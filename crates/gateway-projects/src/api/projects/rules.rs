@@ -322,6 +322,7 @@ pub(super) fn egress_allow_domains(
     value: &serde_json::Value,
 ) -> crate::api::ApiResult<Vec<String>> {
     use crate::api::ApiError;
+    use crate::validation::domain::valid_egress_domain;
     const FIELD: &str = "egress_allow_domains";
     let items = value
         .as_array()
@@ -330,10 +331,7 @@ pub(super) fn egress_allow_domains(
     let mut seen = std::collections::HashSet::new();
     let mut domains = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        let Some(entry) = item.as_str().filter(|entry| {
-            let host = entry.strip_prefix("*.").unwrap_or(entry);
-            entry.len() <= 253 && canonical_external_domain(host).is_ok_and(|name| name == host)
-        }) else {
+        let Some(entry) = item.as_str().filter(|entry| valid_egress_domain(entry)) else {
             return Err(ApiError::validation(
                 &format!("{FIELD}.{i}"),
                 "must be a lowercase hostname optionally prefixed with *. and at most 253 characters in total",

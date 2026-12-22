@@ -30,6 +30,8 @@ async fn egress_allow_hub_update_and_show(app: Application) {
         json!({}),
         json!({"egress_allow_domains":null}),
         json!({"egress_allow_domains":["https://github.com"]}),
+        json!({"egress_allow_domains":["127.0.0.0x1"]}),
+        json!({"egress_allow_domains":["*.127.0.0.0x1"]}),
         json!({"egress_allow_domains":[],"deny":[]}),
     ] {
         assert_eq!(

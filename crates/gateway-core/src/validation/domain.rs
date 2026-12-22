@@ -12,6 +12,15 @@ pub fn valid_dns_label(label: &str) -> bool {
         && !label.ends_with('-')
 }
 
+/// Egress accepts a lowercase DNS host or a leading wildcard. URL host parsing
+/// recognizes numeric IPv4 spellings such as `127.0.0.0x1` without resolving DNS.
+pub fn valid_egress_domain(entry: &str) -> bool {
+    let host = entry.strip_prefix("*.").unwrap_or(entry);
+    entry.len() <= 253
+        && super::project_target::canonical_external_domain(host).is_ok_and(|name| name == host)
+        && matches!(url::Host::parse(host), Ok(url::Host::Domain(_)))
+}
+
 /// Normalizes a Route domain: trimmed, ASCII-lowercased, at most 253 bytes, at least two valid DNS
 /// labels, and no wildcards (matching Orbit's `RouteDomain`).
 pub fn normalize_domain(domain: &str) -> Option<String> {
