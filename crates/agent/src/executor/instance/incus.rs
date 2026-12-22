@@ -89,6 +89,7 @@ pub fn root_disk_usage(project: &str, name: &str) -> Result<Option<u64>, String>
 #[cfg_attr(test, serde(default))]
 #[cfg_attr(test, derive(Default))]
 pub struct ExpandedInstance {
+    pub status: String,
     pub config: BTreeMap<String, String>,
     pub expanded_devices: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -127,6 +128,7 @@ pub(super) fn read_with_limit(
     })
     .map_err(incus_error)?;
     let InstanceRead::Present {
+        status,
         config,
         devices: Some(devices),
         ..
@@ -135,6 +137,7 @@ pub(super) fn read_with_limit(
         return Ok(None);
     };
     Ok(Some(ExpandedInstance {
+        status,
         config,
         expanded_devices: devices.expanded_devices,
     }))
