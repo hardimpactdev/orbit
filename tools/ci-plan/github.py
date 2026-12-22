@@ -762,6 +762,7 @@ STATION_ASSET = re.compile(
 # unique within a release, so creating this asset is the lock and deleting it the release. A job
 # waits for it rather than being dropped the way a pending concurrency group would drop it.
 STATION_LOCK = "orbit-station-publish.lock"
+STATION_LOCK_NAMES = (STATION_LOCK, "conn-server-publish.lock")
 LOCK_WAIT_SECONDS = 25 * 60
 LOCK_POLL_SECONDS = 15
 # Longer than every Station mutation job's timeout: a lock this old was left by a dead job.
@@ -1201,7 +1202,7 @@ def station_lock_payload(holder):
 
 def station_lock(rows):
     """Return the unique, fully uploaded lock and its creation time, or None if absent."""
-    locks = [a for a in rows if a.get("name") == STATION_LOCK]
+    locks = [a for a in rows if a.get("name") in STATION_LOCK_NAMES]
     if not locks:
         return None
     if len(locks) != 1:
@@ -1220,10 +1221,14 @@ def station_lock(rows):
     return lock, stamp
 
 
+def owns_station_lock(lock, holder):
+    return lock["name"] == STATION_LOCK and lock["label"] == holder
+
+
 def station_locked_assets(release_id, holder):
     rows = assets(release_id)
     current = station_lock(rows)
-    if current is None or current[0]["label"] != holder:
+    if current is None or not owns_station_lock(current[0], holder):
         raise StationError("Station publication lock lost")
     return rows
 
@@ -1244,13 +1249,16 @@ def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sl
                     # passing a real file path makes `gh api` send an exact Content-Length header.
                     gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
                        upload_url(release_id, STATION_LOCK, holder), "--input", str(payload))
-                return
             except subprocess.CalledProcessError as error:
                 if "(HTTP 422)" not in error.stderr:
                     raise
                 continue  # another job created it first
+            # GitHub enforces uniqueness per filename. A concurrent publisher can
+            # create the other spelling between our preflight and the upload.
+            station_locked_assets(release_id, holder)
+            return
         lock, stamp = current
-        if lock["label"] == holder or now() - stamp > LOCK_STALE_SECONDS:
+        if owns_station_lock(lock, holder) or now() - stamp > LOCK_STALE_SECONDS:
             # Our own leftover (a retried step) or a dead job's: free it and try again.
             gh_delete_asset(repo, lock)
             continue
@@ -1261,7 +1269,7 @@ def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sl
 
 def release_station_lock(repo, release_id, holder):
     current = station_lock(assets(release_id))
-    if current is not None and current[0]["label"] == holder:
+    if current is not None and owns_station_lock(current[0], holder):
         gh_delete_asset(repo, current[0])
 
 

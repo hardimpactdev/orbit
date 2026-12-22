@@ -16,7 +16,7 @@ evidence must cover) and summary.json. `candidate` then emits the manifest once 
 
 `release_preview.py` (the dry run) and the production candidate share one set of rules, defined here: the
 diff from the trusted baseline's source commit, the recipe binding, complete per-platform artifact
-entries with immutable references, carry-forward of every unaffected entry byte for byte, and
+entries with immutable references, carry-forward of every unaffected build, and
 compatibility evidence that binds the exact recipe and every digest. The preview adds its own simulation
 safeguards (fictional versions, synthetic digests); the candidate requires real versions and digests.
 
@@ -33,8 +33,8 @@ A candidate:
   the recipe, the CI run and attempt that built it, and the digest of its compatibility evidence;
 - lists every artifact of every platform. A selected artifact must have been built at this commit, with
   the release version and a real digest, by this run's attempt or (EXTERNAL_PRODUCERS: the Linux Station)
-  by its own workflow's recorded run and attempt; every other artifact is the promoted entry, byte for
-  byte, including the build provenance of the release it last changed in;
+  by its own workflow's recorded run and attempt; every other artifact preserves the promoted entry
+  except for the verified component rename, including its original build provenance;
 - lists under `pending` each selected artifact PENDING_POLICY lets CI defer (the iPhone app, which has no
   CI producer, and an unpinned Commander bootstrap): its promoted entry is carried, and it stays pending
   across candidates and promotions until a candidate builds it;
@@ -65,6 +65,7 @@ import sys
 
 if __name__ == "__main__":  # python3 -I leaves the script's folder off sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_selection as rs  # noqa: E402
 import surfaces  # noqa: E402
 
 RECIPE = "crates/core-yaml/core.yaml"
@@ -238,9 +239,11 @@ def verify_entries(artifacts, components: dict, what: str, *, keys=ENTRY, versio
 
     `version(value) -> str | None` and `ref(value) -> str | None` return a refusal for a version or
     reference the caller's policy does not accept."""
-    if not isinstance(artifacts, dict) or set(artifacts) != set(components):
-        missing = sorted(set(components) - set(artifacts or {}))
-        extra = sorted(set(artifacts or {}) - set(components))
+    if not isinstance(artifacts, dict):
+        raise ManifestError(f"{what}: incomplete artifacts (expected an object)")
+    if artifacts.keys() != components.keys():
+        missing = sorted(components.keys() - artifacts.keys())
+        extra = sorted(artifacts.keys() - components.keys())
         raise ManifestError(f"{what}: incomplete artifacts (missing {missing}, unknown {extra})")
     for name, entry in artifacts.items():
         expected = components[name]
@@ -260,14 +263,36 @@ def verify_entries(artifacts, components: dict, what: str, *, keys=ENTRY, versio
             raise ManifestError(f"{what}: {name} ref {entry['ref']!r} {refusal}")
 
 
-def carry_forward(prior: dict, rebuilt: dict) -> dict:
-    """Every artifact of `prior`: a rebuilt one takes its new entry, every other is the prior entry byte for
-    byte (same version, reference, digest and provenance: the release it last changed in)."""
-    unknown = sorted(set(rebuilt) - set(prior))
-    if unknown:
-        raise ManifestError(f"rebuilt artifacts {unknown} are not in the previous manifest")
-    return {name: dict(rebuilt[name]) if name in rebuilt else json.loads(json.dumps(entry))
-            for name, entry in sorted(prior.items())}
+def naming_set(names, *, default=rs.COMPONENTS):
+    """Pick a single schema-1 vocabulary before resolving any aliases."""
+    legacy = any(name in names for name in rs.HARMONIZED_IDS)
+    harmonized = any(name in names for name in rs.HARMONIZED_IDS.values())
+    if legacy and harmonized:
+        raise ManifestError("mixed legacy and harmonized artifact IDs")
+    if harmonized:
+        return rs.HARMONIZED_COMPONENTS
+    return rs.LEGACY_COMPONENTS if legacy else default
+
+
+def carry_forward(prior: dict, rebuilt: dict, components=None) -> dict:
+    """Copy verified builds into the candidate vocabulary without touching the predecessor."""
+    previous = naming_set(prior)
+    target = components or naming_set(rebuilt, default=previous)
+    ids = {rs.logical_artifact(name): name for name in target}
+    carried = {}
+    for name, entry in prior.items():
+        dest = ids.get(rs.logical_artifact(name))
+        if dest is None or entry.get("component") != previous[name]["component"]:
+            raise ManifestError(f"invalid previous artifact {name}")
+        carried[dest] = json.loads(json.dumps(entry))
+        carried[dest]["component"] = target[dest]["component"]
+    for name, entry in rebuilt.items():
+        if prior and name not in carried and name != REMOTE_CONTROL:
+            raise ManifestError(f"rebuilt artifact {name} is not in the previous manifest")
+        if name not in target or entry.get("component") != target[name]["component"]:
+            raise ManifestError(f"invalid rebuilt artifact {name}")
+        carried[name] = dict(entry)
+    return dict(sorted(carried.items()))
 
 
 def verified_selection(selection, components: dict) -> dict:
@@ -483,12 +508,7 @@ def recipe_checks(changes: list[dict], roles_of: dict[str, list[str]]) -> list[d
 # The release plan: what changed since the baseline, what it affects and what it must prove.
 
 def default_selector(select, components):
-    if select is None or components is None:
-        import release_selection  # the selector; tests may inject a stand-in
-
-        select = select or release_selection.select
-        components = components or release_selection.COMPONENTS
-    return select, components
+    return select or rs.select, components or rs.COMPONENTS
 
 
 def plan_release(root: Path, candidate: str, prior: dict, components: dict, select, export,
@@ -565,7 +585,7 @@ def verify_run(run, what: str) -> dict:
 
 def verify_build(build, what: str, name: str | None = None) -> None:
     """A build's provenance. An external producer's build (EXTERNAL_PRODUCERS) also names its workflow."""
-    external = EXTERNAL_PRODUCERS.get(name) if name else None
+    external = EXTERNAL_PRODUCERS.get(rs.logical_artifact(name)) if name else None
     if isinstance(build, dict) and "workflow" in build:
         if external is None or build["workflow"] != external:
             raise ManifestError(f"{what}: build workflow {build['workflow']!r} is not {name}'s external producer")
@@ -611,9 +631,11 @@ def verified_promoted(root: Path, manifest: dict, digest: str, expected: str | N
             and is_ancestor(root, previous["source_commit"], source)):
         raise ManifestError("promoted manifest: previous must be the promotion digest, version and source "
                             "commit of an ancestor release")
-    # Promotions before the first standalone build have no Remote Control entry.
-    if isinstance(manifest["artifacts"], dict) and REMOTE_CONTROL not in manifest["artifacts"]:
-        components = {k: v for k, v in components.items() if k != REMOTE_CONTROL}
+    if isinstance(manifest["artifacts"], dict):
+        components = naming_set(manifest["artifacts"], default=components)
+        # Promotions before the first standalone build have no Remote Control entry.
+        if REMOTE_CONTROL not in manifest["artifacts"]:
+            components = {k: v for k, v in components.items() if k != REMOTE_CONTROL}
     verify_entries(manifest["artifacts"], components, "promoted manifest", keys=(*ENTRY, "build"),
                    version=release_version, ref=production_ref)
     verify_pending(manifest["pending"], components, "promoted manifest")
@@ -630,13 +652,14 @@ def verify_pending(pending, components: dict, what: str) -> None:
     if not isinstance(pending, dict):
         raise ManifestError(f"{what}: pending must map artifact IDs to reasons")
     for name, item in pending.items():
-        if name not in components or name not in PENDING_POLICY:
-            raise ManifestError(f"{what}: {name!r} may not be pending (it has a CI producer)")
+        reasons = PENDING_POLICY.get(rs.logical_artifact(name))
+        if name not in components or not reasons:
+            raise ManifestError(f"{what}: {name!r} may not be pending in this manifest")
         if not (isinstance(item, dict) and set(item) == {"reason", "since_commit"}
-                and item["reason"] in PENDING_POLICY[name]
+                and item["reason"] in reasons
                 and isinstance(item["since_commit"], str) and COMMIT.fullmatch(item["since_commit"])):
             raise ManifestError(f"{what}: pending {name} must be a reason the policy allows "
-                                f"({', '.join(PENDING_POLICY[name])}) and a full since_commit")
+                                f"({', '.join(reasons)}) and a full since_commit")
 
 
 def verified_external(builds: dict, run: dict) -> dict:
@@ -645,12 +668,13 @@ def verified_external(builds: dict, run: dict) -> dict:
     if not isinstance(external, dict):
         raise ManifestError("builds: external must map artifact IDs to producer runs")
     for name, producer in external.items():
-        if name not in EXTERNAL_PRODUCERS:
+        workflow = EXTERNAL_PRODUCERS.get(rs.logical_artifact(name))
+        if workflow is None:
             raise ManifestError(f"builds: {name!r} has no external producer")
         if not (isinstance(producer, dict) and set(producer) == {"workflow", "run_id", "run_attempt"}
-                and producer["workflow"] == EXTERNAL_PRODUCERS[name]
+                and producer["workflow"] == workflow
                 and all(type(producer[key]) is int and producer[key] >= 1 for key in ("run_id", "run_attempt"))):
-            raise ManifestError(f"builds: {name}'s producer must be exactly {EXTERNAL_PRODUCERS[name]}'s "
+            raise ManifestError(f"builds: {name}'s producer must be exactly {workflow}'s "
                                 "run_id and run_attempt")
         if producer["run_id"] == run["run_id"]:
             raise ManifestError(f"builds: {name}'s external producer cannot be the candidate's own run")
@@ -677,7 +701,7 @@ def verified_builds(builds: dict, candidate: str, run: dict, affected: dict, ver
     if not isinstance(deferred, dict):
         raise ManifestError("builds: deferred must map artifact IDs to reasons")
     for name, reason in deferred.items():
-        if reason not in PENDING_POLICY.get(name, ()):
+        if reason not in PENDING_POLICY.get(rs.logical_artifact(name), ()):
             raise ManifestError(f"builds: {name} cannot be deferred for {reason!r}; only "
                                 f"{sorted(PENDING_POLICY)} may be, for their policy reasons")
         if name in built:
@@ -720,13 +744,18 @@ def verified_builds(builds: dict, candidate: str, run: dict, affected: dict, ver
     return entries, dict(deferred)
 
 
-def next_pending(prior: dict | None, rebuilt: dict, deferred: dict, head: str) -> dict:
+def next_pending(prior: dict | None, rebuilt: dict, deferred: dict, head: str, components=None) -> dict:
     """Still pending: every earlier pending artifact this candidate did not rebuild (keeping when it first
     became pending), and every artifact this candidate defers."""
     if deferred and prior is None:
         raise ManifestError(f"builds: {sorted(deferred)} cannot be deferred in the first release: there is "
                             "no promoted entry to carry forward")
-    pending = {name: dict(item) for name, item in (prior or {}).get("pending", {}).items() if name not in rebuilt}
+    previous = (prior or {}).get("pending", {})
+    target = components or naming_set(rebuilt.keys() | deferred.keys(), default=naming_set(previous))
+    ids = {rs.logical_artifact(name): name for name in target}
+    pending = {ids[rs.logical_artifact(name)]: dict(item) for name, item in previous.items()}
+    for name in rebuilt:
+        pending.pop(name, None)
     for name, reason in sorted(deferred.items()):
         since = pending.get(name, {}).get("since_commit", head)
         pending[name] = {"reason": reason, "since_commit": since}
@@ -767,6 +796,8 @@ def prepare(root: Path, *, version: str | None, builds: dict | None, run: dict,
     parsed builds document, a function of the version and the selected artifact IDs that returns it, or
     None to stop after planning."""
     select, components = default_selector(select, components)
+    if components not in (rs.LEGACY_COMPONENTS, rs.HARMONIZED_COMPONENTS):
+        raise ManifestError("candidate: expected one complete schema-1 artifact set")
     root = Path(root).resolve()
     run = verify_run(run, "run")
     head = commit(root, candidate_commit)
@@ -810,11 +841,11 @@ def prepare(root: Path, *, version: str | None, builds: dict | None, run: dict,
     prepared["builds"] = builds
     rebuilt, deferred = verified_builds(builds, head, run, affected, version, components)
     previous = prior["artifacts"] if prior else {}
-    artifacts = previous | rebuilt
+    artifacts = carry_forward(previous, rebuilt, components)
     if missing := set(components) - artifacts.keys():
         raise ManifestError(f"first release must build {sorted(missing)}")
     prepared["artifacts"] = artifacts
-    prepared["pending"] = next_pending(prior, rebuilt, deferred, head)
+    prepared["pending"] = next_pending(prior, rebuilt, deferred, head, components)
     return prepared
 
 
@@ -936,7 +967,7 @@ def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, 
         if isinstance(record, dict) and set(record) == {"deferred"}:
             # verify-commander ran this attempt but the build is an unpinned CEF bootstrap: never a
             # signing input, so the promoted Commander stays and the change stays pending.
-            if record["deferred"] not in PENDING_POLICY.get(name, ()):
+            if record["deferred"] not in PENDING_POLICY.get(rs.logical_artifact(name), ()):
                 raise ManifestError(f"builds: signing input {name} cannot be deferred for {record['deferred']!r}")
             if name in selected:
                 deferred[name] = record["deferred"]
