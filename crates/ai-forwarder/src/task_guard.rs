@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, future::Future, pin::Pin};
 use serde::{Deserialize, Serialize};
 
 /// A Hub answer a forwarder waits for.
-pub(crate) type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The Hub's per-request task guard, behind [`TaskGuardClient`] on a node.
 pub(crate) trait TaskGuards: Send + Sync {
@@ -15,8 +15,8 @@ pub(crate) trait TaskGuards: Send + Sync {
     ) -> Pending<'a, TaskGuardDecision>;
 }
 
-/// The Hub's record of per-Instance credentials, behind [`CredentialClient`] on a Linux node.
-pub(crate) trait CredentialVerifier: Send + Sync {
+/// The Hub's record of per-Instance credentials, behind [`CredentialClient`] on a node.
+pub trait CredentialVerifier: Send + Sync {
     /// Which Instance holds `credential`, and whether the Hub tagged it as guarded.
     fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, CredentialDecision>;
 }
@@ -194,6 +194,13 @@ pub enum CredentialDecision {
         /// The Instance the credential belongs to.
         instance_id: i64,
         /// The Hub tagged the container as guarded. An untagged development or feature Instance can use every model.
+        guarded: bool,
+    },
+    /// Read-only verification found no issued credential. This does not authenticate the key.
+    Unissued {
+        /// The Instance served by this node.
+        instance_id: i64,
+        /// Whether the Instance must pass the task guard.
         guarded: bool,
     },
     /// The Instance's credential was revoked. Only an explicit reissue restores access.

@@ -32,7 +32,7 @@ pub(super) fn smoke_routes() -> (Routes, String) {
 }
 
 /// Model files for a live clone outside a node: a placeholder no forwarder admits, and the real Codex provider.
-pub(super) fn smoke_model(_: u64) -> Result<ModelFiles, String> {
+pub(super) fn smoke_model(_: u64, _: Option<&str>) -> Result<ModelFiles, String> {
     Ok(ModelFiles {
         env: zeroize::Zeroizing::new("ORBIT_SMOKE=1\n".into()),
         codex_config: orbit_ai_forwarder::codex_config(std::net::Ipv4Addr::new(192, 168, 64, 1)),

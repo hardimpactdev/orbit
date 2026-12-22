@@ -11,7 +11,6 @@ sequenceDiagram
   %% deviation: a node whose `platform` is `macos` runs the Instance as a VMPal copy-on-write clone of a typed `vm_template` instead of an Incus container; the Linux path is unchanged
   %% not built yet: hostname files before first start
   %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
-  %% not built yet: the macOS agent's guest phases (`home`, `model`, `conn`, `checkout`) are charted for the agent's stage 3
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -117,7 +116,8 @@ sequenceDiagram
         Note over H: Prepare guest and activate private Conn route<br/>home · model · restart Conn · checkout · verify Conn · recheck · activate
         %%> What it does:
         %%> - `home`: installs each `agent_home_files` entry in the guest account's home, and with `remote_control` writes `~/.orbit/remote-control/hub.pub` (the Hub's public key) and `~/.orbit/remote-control/instance.json` (`{"instance_id": <id>}`), mode `0600`, in the same one copy-in
-        %%> - `model`: delivers the guest's model environment and Codex config, so the implementer's model clients reach the Gateway's model forwarder
+        %%> - `model`: fetches the Instance credential from Hub and installs it in the guest’s private model.env alongside Codex configuration. A failed fetch fails model and rolls back the clone. The node seed and Hub token stay on the host.
+        %%> - Model and annotation requests require the matching VMPal source address and Hub verification. Another clone’s key returns 403 model_key_mismatch, a revoked key returns 401 model_key_revoked and unavailable verification returns 503. On restart the agent lists clones and reads each address, refusing unknown addresses and retrying on subnet requests. At first startup the agent checks existing placeholders through read-only Hub verification. Only an explicit unissued result and a matching first-start digest permit a placeholder. A wrong key for an issued Instance returns 401 invalid_model_key.
         %%> - `conn`: restarts the guest's Conn Server on a fresh state folder before checkout
         %%> - `checkout`: clones `repository_url` with `source_token` into `/srv/workspace`, makes `branch` from `base_branch` (or checks out `branch` when it already exists), and reads the checked-out `commit`; the token stays out of the remote URL, argv and logs
         %%> - `conn`: after checkout, the agent reads the guest’s `environment_id` and confirms that `127.0.0.1:<host_port>` answers with the same ID
@@ -129,9 +129,9 @@ sequenceDiagram
         %%> Returns:
         %%> - `container` (the clone name), optional `address` (the guest's NAT address; null when the host does not report it, since Conn is reached on `127.0.0.1:<host_port>`), `branch`, `commit` (a full Git commit SHA) and `conn.environment_id`
       else guest setup fails after the VM started
-        H-->>N: Publish failed receipt<br/>phase · VM left for the rollback destroy
+        H-->>N: Publish failed receipt<br/>phase · roll back the clone
         %%> Errors:
-        %%> - a failed `home`, `model`, `conn` or `checkout` phase is a plain failed receipt; the VM still runs, so the Gateway's rollback destroys it below
+        %%> - a failed `home`, `model`, `conn` or `checkout` phase removes the clone and returns a failed receipt
       else host is at its VM limit
         Note over H: Remove the partial clone<br/>VZErrorVirtualMachineLimitExceeded
         %%> What it does:

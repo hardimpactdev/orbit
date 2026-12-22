@@ -699,6 +699,7 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
         params,
         None,
         None,
+        None,
         app_sign::RunControls::default(),
     )
 }
@@ -710,6 +711,7 @@ fn dispatch_order_with(
     params: &Value,
     sink: Option<&dyn vmpal::BundleSink>,
     signing_objects: Option<&dyn app_sign::ObjectChannel>,
+    credentials: Option<&orbit_ai_forwarder::CredentialClient>,
     signing_controls: app_sign::RunControls,
 ) -> ActionResult {
     let run_id = Uuid::new_v4();
@@ -871,14 +873,37 @@ fn dispatch_order_with(
             }
         }
         action::INSTANCE_CREATE => {
-            let nkey = config::nats_key_path(&ctx.state_dir);
-            let model = |instance_id| {
-                ai_forwarder::admit(&nkey, instance_id).map(|env| vmpal::ModelFiles {
+            let Some(client) = credentials else {
+                return ActionResult::failure(
+                    run_id,
+                    ActionError::from_parts(
+                        "no Hub credential client".into(),
+                        None,
+                        Some("model".into()),
+                    ),
+                );
+            };
+            let model = |instance_id, address: Option<&str>| {
+                ai_forwarder::admit(client, instance_id, address).map(|env| vmpal::ModelFiles {
                     env,
                     codex_config: ai_forwarder::codex_config(),
                 })
             };
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
+                // A failed startup list must never make the next new VM a legacy clone.
+                ai_forwarder::restore(
+                    state_dir,
+                    &vmpal::SystemHost::new(uid),
+                    &config::nats_key_path(&ctx.state_dir),
+                    client,
+                )
+                .map_err(|_| {
+                    ActionError::from_parts(
+                        "cannot restore model identities".into(),
+                        None,
+                        Some("model".into()),
+                    )
+                })?;
                 vmpal::create(uid, state_dir, &ctx.routes, &ctx.links, &model, params)
             })
         }
@@ -1166,15 +1191,37 @@ fn vmpal_result(
     }
 }
 
-/// Registers the Instances whose clones VMPal still lists, so a restart keeps their forwarder placeholders valid.
-pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationToken) {
+/// Reads a missing address only when the forwarder sees a shared-network request.
+pub(super) fn clone_address(user: Option<&str>, id: u64) -> Option<std::net::IpAddr> {
+    let uid = vmpal_run_as(user).ok()?;
+    vmpal::clone_address(
+        &vmpal::SystemHost::new(uid).capped(Duration::from_secs(3)),
+        id,
+    )
+}
+
+/// Recover the VMPal inventory before taking orders.
+pub async fn restore_ai_clones(
+    ctx: &Arc<MacContext>,
+    shutdown: &CancellationToken,
+    client: orbit_ai_forwarder::CredentialClient,
+) {
     let user = ctx.primary_user.clone();
+    let dir = ctx.state_dir.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
     let mut list = tokio::task::spawn_blocking(move || {
         vmpal_run_as(user.as_deref())
             .map_err(|err| err.message().to_owned())
-            .and_then(|uid| vmpal::clone_instances(uid, flag))
+            .and_then(|uid| {
+                ai_forwarder::restore(
+                    Path::new(&dir),
+                    &vmpal::SystemHost::with_cancel(uid, Some(flag)),
+                    &config::nats_key_path(&dir),
+                    &client,
+                )
+                .map_err(|err| err.to_string())
+            })
     });
     let listed = tokio::select! {
         result = &mut list => result,
@@ -1186,9 +1233,9 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationTok
         }
     };
     match listed {
-        Ok(Ok(ids)) => ai_forwarder::restore(ids),
+        Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            tracing::warn!(%err, "could not list the VMPal clones for model forwarding")
+            tracing::warn!(%err, "could not restore the VMPal clones for model forwarding")
         }
         Err(err) => tracing::warn!(%err, "listing the VMPal clones for model forwarding panicked"),
     }
@@ -1541,6 +1588,8 @@ impl OrderHandler for MacOrderHandler {
             prefix: self.prefix.clone(),
             node: ctx.node.clone(),
         };
+        let credentials =
+            orbit_ai_forwarder::CredentialClient::new(self.client.clone(), &self.prefix, &ctx.node);
         let signing_controls = app_sign::RunControls {
             cancel: Some(claim.cancel_flag()),
             expires_at: Some(expires_at),
@@ -1561,6 +1610,7 @@ impl OrderHandler for MacOrderHandler {
                     &params,
                     Some(&sink),
                     Some(&signing_objects),
+                    Some(&credentials),
                     signing_controls,
                 );
                 // The swap an agent Tool write prepared on this thread starts once the receipt is stored.
@@ -2226,6 +2276,7 @@ mod tests {
             &json!({}),
             None,
             Some(&PanicObjects),
+            None,
             app_sign::RunControls::default(),
         );
         assert!(!result.ok);

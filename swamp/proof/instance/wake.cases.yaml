@@ -1,6 +1,8 @@
 # Swamp proof cases for `instance` family: `instance:wake`.
 # Ported from hardimpactdev/orbit swamp/proof/instance/wake.cases.yaml.
 # POST /api/v1/instances/{id}/wake starts an explicit wake over NATS. Visits wake the Instance on its own node.
+# The fan-out fleet uses Incus. For VMPal, mac_credential_sleep_and_wake_replace_the_address
+# covers withdrawal on both stop orders and ownership of the fresh address after wake.
 command: instance:wake
 chart: instance/wake
 target: app-dev

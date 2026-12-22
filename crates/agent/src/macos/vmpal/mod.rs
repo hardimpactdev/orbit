@@ -57,7 +57,9 @@ pub(crate) use guest::{HostSource, VmGuest};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use lifecycle::CmdOutput;
 use lifecycle::Services;
-pub(crate) use lifecycle::{Host, ModelFiles};
+pub(crate) use lifecycle::{Host, ModelFiles, clone_address, clone_instances};
+#[cfg(test)]
+pub(crate) use lifecycle::{create as create_guest, fake};
 pub(crate) use link::Links;
 #[cfg(target_os = "macos")]
 pub(crate) use link::dir as link_dir;
@@ -122,7 +124,7 @@ pub(crate) fn create(
     state_dir: &Path,
     routes: &Routes,
     links: &Links,
-    model: &dyn Fn(u64) -> Result<ModelFiles, String>,
+    model: &lifecycle::ModelProvider<'_>,
     params: &Value,
 ) -> Result<Value, ActionError> {
     let wait = Instant::now();
@@ -152,14 +154,6 @@ pub(crate) fn create(
     )?;
     receipt["phases"]["lock_wait"] = done(lock_wait);
     Ok(receipt)
-}
-
-/// The Instance IDs of the Orbit clones VMPal holds. A read-only list, so it does not wait for a running create.
-pub(crate) fn clone_instances(
-    run_as: Option<u32>,
-    cancel: Arc<AtomicBool>,
-) -> Result<Vec<u64>, String> {
-    lifecycle::clone_instances(&SystemHost::with_cancel(run_as, Some(cancel)))
 }
 
 /// Deletes the converge work and verify clones an earlier agent process left behind, at agent startup. Task clones,
@@ -788,11 +782,11 @@ mod tests {
         }
 
         fn create(&self, params: &Value) -> Result<Value, ActionError> {
-            let model = |instance| {
+            let model = |instance, address: Option<&str>| {
                 if let Some(at) = self.probe.get() {
                     self.refused_during.borrow_mut().push(unreachable(at));
                 }
-                model_files(instance)
+                model_files(instance, address)
             };
             let environment = |port| {
                 orbit_agent::conn_guest::environment(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
@@ -1019,7 +1013,13 @@ mod tests {
                 mac.host.answer("start", exit_error("VM didn't start"));
                 mac.host.answer("exec", exit_error("not ready"));
             }
-            lifecycle::wake(
+            mac.host.answer(
+                "status",
+                lifecycle::fake::ok(
+                    r#"{"state":"running","vm":{"internetAddress":"192.168.64.10"}}"#,
+                ),
+            );
+            let output = lifecycle::wake(
                 &mac.host,
                 &mac.ports,
                 &mac.routes,
@@ -1028,6 +1028,7 @@ mod tests {
                 }),
             )
             .unwrap();
+            assert_eq!(output["address"], "192.168.64.10");
             let commands = mac
                 .host
                 .runs
@@ -1730,13 +1731,13 @@ mod tests {
         // Hold succeeds while independent official WireGuard is healthy, then tunnel disconnects
         // mid-create before activation (simulated in `model` after the VM starts).
         let probe_for_model = Arc::clone(&probe);
-        let model = |instance| {
+        let model = |instance, address: Option<&str>| {
             probe_for_model.state.lock().unwrap().nc_list = Ok(
                 "Available network connection services in the current set (*=enabled):\n\
                  * (Disconnected)   11111111-2222-3333-4444-555555555555 VPN (com.wireguard.macos) \"Orbit\" [VPN:com.wireguard.macos]\n"
                     .into(),
             );
-            model_files(instance)
+            model_files(instance, address)
         };
         let environment =
             |p| orbit_agent::conn_guest::environment(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p));
@@ -1769,7 +1770,7 @@ mod tests {
 
         // Once WireGuard reconnects, a fresh create succeeds through the independent path.
         probe.state.lock().unwrap().nc_list = Ok(nc_list_fixture(SERVICE_ACTIVE));
-        let ok_model = |instance| model_files(instance);
+        let ok_model = model_files;
         let services = super::lifecycle::Services {
             model: &ok_model,
             environment: &environment,

@@ -2,6 +2,8 @@
 # Ported from hardimpactdev/orbit swamp/proof/instance/sleep.cases.yaml.
 # Adapted to Orbit: POST /api/v1/instances/{id}/sleep over NATS -> agent;
 # drops signed-order, expired-order, and PHP idle-sweep daemon quirks.
+# The fan-out fleet uses Incus. For VMPal, mac_credential_sleep_and_wake_replace_the_address
+# covers withdrawal on both stop orders and ownership of the fresh address after wake.
 command: instance:sleep
 chart: instance/sleep
 target: app-dev

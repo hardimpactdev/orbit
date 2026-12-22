@@ -1,28 +1,12 @@
 //! The `:8319` model forwarder for macOS VMPal clones.
 //!
-//! A clone never holds an AI provider credential. It holds a per-clone HMAC placeholder
-//! ([`orbit_ai_forwarder::placeholder`]) and the base URL `http://192.168.64.1:8319`. This module runs the portable
-//! [`orbit_ai_forwarder::Forwarder`] on that address, so a clone's model request takes the same path as a Linux Incus
-//! container's: the forwarder verifies the placeholder, asks the Gateway's task guard for the Instance's `TaskPolicy`
-//! decision (model allow-list and request budget) and relays to the Gateway's `/__orbit/ai-router`, which alone
-//! injects the real credential. Nothing here duplicates the proxy.
+//! Model and annotation requests share one identity. The Hub verifies the Instance
+//! credential after the bridge peer resolves to that same live clone. A first-start
+//! placeholder also needs an explicit unissued decision on every request. The snapshot
+//! contains no credentials and can only shrink.
 //!
-//! # Identity
-//!
-//! The placeholder names the Instance as `instance-<id>`, the identity the Gateway keys its guards and task policies
-//! by on every node. The clone's VMPal name (`orbit-task-<id>`) never reaches the Gateway.
-//!
-//! # Lifecycle
-//!
-//! A placeholder's HMAC is stateless, so [`Clones`] holds the Instances that exist on this node and the forwarder
-//! refuses the placeholder of any other ([`orbit_ai_forwarder::Forwarder::with_identity_check`]).
-//! `instance.create` admits the Instance once its clone runs, before the model files land ([`admit`]), so the forwarder
-//! binds the bridge before the guest's Conn Server starts with them. `instance.destroy` or a failed create revokes it
-//! ([`settle`]). After an agent restart the registry is rebuilt from the clones VMPal still lists.
-//!
-//! The placeholder is a bridge credential, but it still never enters an Operation's output, the journal or the
-//! Gateway's database. The create hands the guest's model environment straight to the clone (`vmpal cp` into
-//! `~/.config/orbit/model.env`), and [`settle`] puts only the base URL in the output.
+//! Create registers the address before installing model.env. A restart lists
+//! VMPal clones and reads each status. Missing addresses are retried on demand.
 //!
 //! # Address and `pf`
 //!
@@ -47,22 +31,27 @@
 // On Linux this module builds only for its tests, which leaves the macOS-only entry points unused.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::codex_config as codex_config_for;
 use orbit_ai_forwarder::{
-    Forwarder, PORT, PermissionRefresh, TaskGuardClient, connection_options, container_environment,
-    follow, node_proof, placeholder,
+    CredentialClient, CredentialDecision, CredentialVerifier, Forwarder, InstanceCredential, PORT,
+    PeerIdentity, Pending, PermissionRefresh, TaskGuardClient, connection_options,
+    container_environment, follow, is_placeholder_for, node_proof, placeholder,
 };
 use orbit_proto::{ActionError, action, subject};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
+
+use super::vmpal;
 
 /// The host side of VMPal's `shared` NAT network: the address clones reach the host on.
 pub(crate) const BRIDGE: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 1);
@@ -81,11 +70,29 @@ fn clone_peer(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4 != BRIDGE && v4.octets()[..3] == SHARED_NETWORK)
 }
 
+// TODO: Remove this snapshot and the placeholder verifier once pre-upgrade clones are gone.
+#[derive(Debug)]
+struct PlaceholderCandidates {
+    path: PathBuf,
+    digests: BTreeMap<u64, [u8; 32]>,
+}
+
+impl PlaceholderCandidates {
+    fn save(&self) -> anyhow::Result<()> {
+        orbit_atomic_file::publish_file(&self.path, &serde_json::to_vec(&self.digests)?, 0o600)?;
+        Ok(())
+    }
+}
+
+type Address = Arc<OnceLock<IpAddr>>;
+
 /// The Instances that exist on this node, a counter that moves whenever one is registered, and one that moves on
 /// every wake (a registration included).
 #[derive(Debug)]
 pub(crate) struct Clones {
-    live: Mutex<BTreeSet<u64>>,
+    live: Mutex<BTreeMap<u64, Address>>,
+    legacy: Mutex<Option<PlaceholderCandidates>>,
+    resolving: tokio::sync::Mutex<()>,
     registrations: watch::Sender<u64>,
     wakes: watch::Sender<u64>,
 }
@@ -93,21 +100,98 @@ pub(crate) struct Clones {
 impl Clones {
     fn new() -> Self {
         Self {
-            live: Mutex::new(BTreeSet::new()),
+            live: Mutex::new(BTreeMap::new()),
+            legacy: Mutex::new(None),
+            resolving: tokio::sync::Mutex::new(()),
             registrations: watch::channel(0).0,
             wakes: watch::channel(0).0,
         }
     }
 
-    fn live(&self) -> MutexGuard<'_, BTreeSet<u64>> {
+    fn live(&self) -> MutexGuard<'_, BTreeMap<u64, Address>> {
         self.live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Admits the Instance's placeholder, starts the guard follower if it idles, and wakes the forwarder to bind.
-    pub(crate) fn register(&self, instance_id: u64) {
-        self.live().insert(instance_id);
+    fn legacy(&self) -> MutexGuard<'_, Option<PlaceholderCandidates>> {
+        self.legacy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn restore(
+        &self,
+        dir: &Path,
+        host: &dyn vmpal::Host,
+        seed: impl FnOnce() -> anyhow::Result<Zeroizing<String>>,
+        check: impl Fn(&InstanceCredential) -> CredentialDecision,
+    ) -> anyhow::Result<()> {
+        // A retry after a failed startup list must finish before any create can proceed.
+        let mut state = self.legacy();
+        if state.is_some() {
+            return Ok(());
+        }
+        let ids = vmpal::clone_instances(host).map_err(anyhow::Error::msg)?;
+        let path = dir.join("legacy-model-clones.json");
+        let digests = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let mut saved: BTreeMap<u64, [u8; 32]> = serde_json::from_slice(&bytes)?;
+                saved.retain(|id, _| ids.contains(id));
+                saved
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && ids.is_empty() => {
+                BTreeMap::new()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Pin the original placeholders once. A subsequent seed rotation must
+                // neither invalidate a guest's key nor admit a newly derived one.
+                let seed = seed()?;
+                ids.iter()
+                    .filter_map(|&id| {
+                        let key = InstanceCredential::new(placeholder(&seed, &identity(id)));
+                        // Verify is read-only. Keep an unresolved candidate across a Hub
+                        // outage, but never authorize it without an explicit Unissued.
+                        match check(&key) {
+                            CredentialDecision::Unissued { instance_id, .. }
+                                if u64::try_from(instance_id) == Ok(id) => {}
+                            CredentialDecision::Unavailable => {}
+                            _ => return None,
+                        }
+                        Some((id, Sha256::digest(key.expose().as_bytes()).into()))
+                    })
+                    .collect()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let snapshot = PlaceholderCandidates { path, digests };
+        snapshot.save()?;
+        for id in ids {
+            self.register(id, vmpal::clone_address(host, id));
+        }
+        *state = Some(snapshot);
+        Ok(())
+    }
+
+    fn forget_legacy(&self, id: u64) -> anyhow::Result<()> {
+        let mut state = self.legacy();
+        if let Some(snapshot) = state.as_mut()
+            && let Some(digest) = snapshot.digests.remove(&id)
+            && let Err(error) = snapshot.save()
+        {
+            // Keep the pending removal retryable. A revoked clone has no live address.
+            snapshot.digests.insert(id, digest);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn register(&self, instance_id: u64, address: Option<IpAddr>) {
+        let slot = Arc::new(OnceLock::new());
+        if let Some(ip) = address.filter(|ip| clone_peer(*ip)) {
+            let _ = slot.set(ip);
+        }
+        self.live().insert(instance_id, slot);
         self.registrations.send_modify(|count| *count += 1);
         self.wake();
     }
@@ -123,17 +207,63 @@ impl Clones {
         !self.live().is_empty()
     }
 
-    /// Refuses the Instance's placeholder from now on.
+    /// Retire the address even if a concurrent status lookup is still in flight.
     pub(crate) fn revoke(&self, instance_id: u64) {
         self.live().remove(&instance_id);
+        if let Err(error) = self.forget_legacy(instance_id) {
+            tracing::error!(%error, "could not retire legacy model identity");
+        }
     }
 
-    /// Whether `identity` is `instance-<id>` of an Instance that exists on this node.
-    pub(crate) fn admits(&self, identity_name: &str) -> bool {
-        identity_name
-            .strip_prefix("instance-")
-            .and_then(|digits| digits.parse::<u64>().ok())
-            .is_some_and(|id| identity(id) == identity_name && self.live().contains(&id))
+    fn matches_candidate(&self, id: u64, credential: &InstanceCredential) -> bool {
+        let digest: [u8; 32] = Sha256::digest(credential.expose().as_bytes()).into();
+        self.legacy()
+            .as_ref()
+            .is_some_and(|s| s.digests.get(&id) == Some(&digest))
+    }
+
+    async fn peer(
+        &self,
+        ip: IpAddr,
+        read: impl Fn(u64) -> Option<IpAddr> + Send + 'static,
+    ) -> PeerIdentity {
+        if !clone_peer(ip) {
+            return PeerIdentity::Unknown;
+        }
+        // Coalesce concurrent misses. A late read only fills the original registration's slot.
+        if self.live().values().any(|slot| slot.get().is_none()) {
+            let _guard = self.resolving.lock().await;
+            let missing: Vec<_> = self
+                .live()
+                .iter()
+                .filter(|(_, slot)| slot.get().is_none())
+                .map(|(&id, slot)| (id, Arc::clone(slot)))
+                .collect();
+            if !missing.is_empty()
+                && tokio::task::spawn_blocking(move || {
+                    for (id, slot) in missing {
+                        if let Some(address) = read(id).filter(|ip| clone_peer(*ip)) {
+                            let _ = slot.set(address);
+                        }
+                    }
+                })
+                .await
+                .is_err()
+            {
+                return PeerIdentity::Unavailable;
+            }
+        }
+        let live = self.live();
+        let mut owners = live.iter().filter(|(_, slot)| slot.get() == Some(&ip));
+        match (owners.next(), owners.next()) {
+            (Some((&id, _)), None) => PeerIdentity::Container(identity(id)),
+            _ => PeerIdentity::Unknown,
+        }
+    }
+
+    #[cfg(test)]
+    fn admits(&self, name: &str) -> bool {
+        self.live().keys().any(|&id| identity(id) == name)
     }
 
     fn registrations(&self) -> watch::Receiver<u64> {
@@ -167,7 +297,7 @@ impl WarnOnce {
     }
 }
 
-static CLONES: LazyLock<Clones> = LazyLock::new(Clones::new);
+static CLONES: LazyLock<Arc<Clones>> = LazyLock::new(|| Arc::new(Clones::new()));
 
 /// Makes the forwarder check its listener now. Cheap and idempotent: with a live listener or no clone it does nothing.
 pub(crate) fn wake() {
@@ -189,23 +319,31 @@ pub(crate) fn codex_config() -> String {
     codex_config_for(BRIDGE)
 }
 
-/// Admits the Instance's placeholder in `clones` and answers the clone's model environment, which holds it.
-///
-/// Admission wakes the forwarder, which binds the bridge if it has no listener yet.
-///
-/// # Errors
-/// The node key could not be read. The message never holds the key.
 fn admit_in(
     clones: &Clones,
     instance_id: u64,
-    seed: impl FnOnce() -> anyhow::Result<Zeroizing<String>>,
+    address: Option<&str>,
+    fetch: impl FnOnce(i64) -> CredentialDecision,
 ) -> Result<Zeroizing<String>, String> {
-    let seed = seed().map_err(|_| "the node key is unreadable".to_owned())?;
-    let token = Zeroizing::new(placeholder(&seed, &identity(instance_id)));
-    clones.register(instance_id);
-    let model = Zeroizing::new(container_environment(BRIDGE, &token));
+    let id = i64::try_from(instance_id).map_err(|_| "invalid Instance id")?;
+    let CredentialDecision::Issued {
+        instance_id: owner,
+        credential,
+        ..
+    } = fetch(id)
+    else {
+        return Err("Hub did not issue an Instance credential".into());
+    };
+    if owner != id || !is_placeholder_for(credential.expose().as_bytes(), &identity(instance_id)) {
+        return Err("invalid Hub credential for Instance".into());
+    }
+    clones
+        .forget_legacy(instance_id)
+        .map_err(|_| "cannot retire legacy identity")?;
+    clones.register(instance_id, address.and_then(|s| s.parse().ok()));
+    let model = Zeroizing::new(container_environment(BRIDGE, credential.expose()));
     // The guest's only door to the host's Orbit services, and so to Hub. It is no credential. Sized up front, so no
-    // copy of the placeholder is left in a freed buffer.
+    // copy of the credential is left in a freed buffer.
     let services = format!("ORBIT_SERVICES_URL={}\n", base_url());
     let mut env = Zeroizing::new(String::with_capacity(model.len() + services.len()));
     env.push_str(&model);
@@ -213,23 +351,21 @@ fn admit_in(
     Ok(env)
 }
 
-/// [`admit_in`] on the node's registry, reading the seed from the node's nkey file.
-///
-/// # Errors
-/// The node key could not be read.
+/// Called on the blocking order worker inside the model phase.
 pub(crate) fn admit(
-    nkey_path: &std::path::Path,
+    client: &CredentialClient,
     instance_id: u64,
+    address: Option<&str>,
 ) -> Result<Zeroizing<String>, String> {
-    admit_in(&CLONES, instance_id, || {
-        crate::credentials::nats_seed(nkey_path).map(Zeroizing::new)
+    admit_in(&CLONES, instance_id, address, |id| {
+        tokio::runtime::Handle::current().block_on(client.fetch(id))
     })
 }
 
-/// Applies an `instance.create` or `instance.destroy` outcome to `clones`.
+/// Applies a clone lifecycle outcome to the forwarder registry.
 ///
 /// A created clone already holds its model files and its admission ([`admit`]); its output gets only
-/// `ai_router: {base_url}`, so the placeholder never reaches the Operation's output. A failed create revokes the
+/// `ai_router: {base_url}`, so the credential never reaches the Operation's output. A failed create revokes the
 /// admission, because the lifecycle already removed the clone. A destroy revokes it whatever the outcome, so a clone
 /// that could not be deleted still stops reaching the Gateway.
 pub(crate) fn settle(
@@ -248,6 +384,20 @@ pub(crate) fn settle(
             }
             Ok(output)
         }
+        (action::INSTANCE_WAKE, Ok(output)) => {
+            let address = output["address"].as_str().and_then(|ip| ip.parse().ok());
+            clones.register(id, address);
+            Ok(output)
+        }
+        (action::INSTANCE_SLEEP | action::INSTANCE_SLEEP_FROZEN, Ok(output)) => {
+            // VMPal released the address, but the guest and its credential survive.
+            clones.live().remove(&id);
+            Ok(output)
+        }
+        (action::INSTANCE_WAKE, Err(error)) => {
+            clones.live().remove(&id);
+            Err(error)
+        }
         (action::INSTANCE_CREATE | action::INSTANCE_DESTROY, outcome) => {
             clones.revoke(id);
             outcome
@@ -265,15 +415,65 @@ pub(crate) fn settle_order(
     settle(&CLONES, kind, params, outcome)
 }
 
-/// Registers the Instances whose clones VMPal still lists, after an agent restart.
-pub(crate) fn restore(instance_ids: impl IntoIterator<Item = u64>) {
-    for id in instance_ids {
-        CLONES.register(id);
+pub(crate) fn restore(
+    dir: &Path,
+    host: &dyn vmpal::Host,
+    nkey: &Path,
+    client: &CredentialClient,
+) -> anyhow::Result<()> {
+    CLONES.restore(
+        dir,
+        host,
+        || crate::credentials::nats_seed(nkey).map(Zeroizing::new),
+        |key| tokio::runtime::Handle::current().block_on(client.check(key)),
+    )
+}
+
+/// Remove with the first-start snapshot after the last pre-upgrade VM is destroyed.
+/// A wrong key for an issued Instance is never a placeholder, even after reissue.
+struct MacCredentials<H> {
+    hub: H,
+    clones: Arc<Clones>,
+}
+
+impl<H: CredentialVerifier> CredentialVerifier for MacCredentials<H> {
+    fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
+        Box::pin(async move {
+            let decision = self.hub.verify(credential).await;
+            if let CredentialDecision::Unissued {
+                instance_id,
+                guarded,
+            } = decision
+                && credential.instance_id() == Some(instance_id)
+                && let Ok(id) = u64::try_from(instance_id)
+                && self.clones.matches_candidate(id, credential)
+            {
+                return CredentialDecision::Verified {
+                    instance_id,
+                    guarded,
+                };
+            }
+            decision
+        })
+    }
+}
+
+type ReadAddress = Arc<dyn Fn(u64) -> Option<IpAddr> + Send + Sync>;
+
+fn peer_resolver(
+    clones: Arc<Clones>,
+    address: ReadAddress,
+) -> impl Fn(IpAddr) -> orbit_ai_forwarder::PeerLookup {
+    move |ip| {
+        let peers = Arc::clone(&clones);
+        let address = Arc::clone(&address);
+        Box::pin(async move { peers.peer(ip, move |id| address(id)).await })
     }
 }
 
 /// What the forwarder needs to reach the Gateway.
 pub(crate) struct Settings {
+    pub(crate) address: ReadAddress,
     pub(crate) seed: Zeroizing<String>,
     pub(crate) node: String,
     pub(crate) nats_url: String,
@@ -289,7 +489,7 @@ pub(crate) async fn run(settings: Settings) {
     }
 }
 
-async fn supervise(settings: &Settings, clones: &'static Clones) -> anyhow::Result<()> {
+async fn supervise(settings: &Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
     let seed = settings.seed.as_str();
     let proof = node_proof(
         &nkeys::KeyPair::from_seed(seed)?,
@@ -381,9 +581,18 @@ async fn supervise(settings: &Settings, clones: &'static Clones) -> anyhow::Resu
         };
         let task_guards =
             TaskGuardClient::new(client.clone(), &settings.subject_prefix, &settings.node);
-        let forwarder = match Forwarder::new(seed.to_owned(), &proof, snapshot.clone(), task_guards)
+        let credentials =
+            CredentialClient::new(client.clone(), &settings.subject_prefix, &settings.node);
+        let credentials = MacCredentials {
+            hub: credentials,
+            clones: Arc::clone(clones),
+        };
+        let forwarder = match Forwarder::issued(credentials, &proof, snapshot.clone(), task_guards)
         {
-            Ok(forwarder) => forwarder.with_identity_check(move |id| clones.admits(id)),
+            Ok(forwarder) => forwarder.with_peer_identity(peer_resolver(
+                Arc::clone(clones),
+                Arc::clone(&settings.address),
+            )),
             Err(error) => break Err(error),
         };
         serving = Some(tokio::spawn(async move {
@@ -414,11 +623,466 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use vmpal::fake::{FakeHost, FakeOrigin, ok, services};
 
     const SEED: &str = "SUAEXAMPLEEXAMPLEEXAMPLE";
 
     fn seed() -> anyhow::Result<Zeroizing<String>> {
-        Ok(Zeroizing::new(SEED.to_owned()))
+        Ok(Zeroizing::new(SEED.into()))
+    }
+
+    const KEY: &str = "instance-7.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    fn issued(id: i64) -> CredentialDecision {
+        CredentialDecision::Issued {
+            instance_id: id,
+            credential: InstanceCredential::new(KEY.into()),
+            guarded: true,
+        }
+    }
+
+    const IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 64, 9));
+    const STATUS: &str = r#"{"state":"running","vm":{"internetAddress":"192.168.64.9"}}"#;
+
+    fn create(
+        host: &FakeHost,
+        clones: &Clones,
+        fetch: fn(i64) -> CredentialDecision,
+    ) -> Result<Value, ActionError> {
+        let origin = FakeOrigin::default();
+        let mut services = services(&origin);
+        let model = |id, address: Option<&str>| {
+            admit_in(clones, id, address, fetch).map(|env| vmpal::ModelFiles {
+                env,
+                codex_config: codex_config(),
+            })
+        };
+        services.model = &model;
+        host.answer("status", ok(STATUS));
+        vmpal::create_guest(
+            host,
+            &services,
+            &json!({
+                "instance_id":7,"vm_template":{"name":"mac-base"},
+                "conn":{"listen":"10.44.0.5","port":41000,"label":"x.shop","title":"Shop"}
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn mac_credential_create_fetches_and_installs_the_hub_credential() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::with_template("mac-base");
+        host.guest_home = Some(home.path().into());
+        let clones = Clones::new();
+        let output = create(&host, &clones, |id| {
+            assert_eq!(id, 7);
+            issued(id)
+        })
+        .unwrap();
+        assert_eq!(output["address"], IP.to_string());
+        assert!(!output.to_string().contains(KEY));
+        let env = std::fs::read_to_string(home.path().join(".config/orbit/model.env")).unwrap();
+        assert!(env.contains(&format!("ROUTER_TOKEN={KEY}\n")));
+        assert!(!env.contains(SEED));
+        assert_eq!(
+            clones.peer(IP, |_| panic!("already known")).await,
+            PeerIdentity::Container(identity(7))
+        );
+    }
+
+    #[test]
+    fn mac_credential_fetch_failure_rolls_back_in_model_phase() {
+        let host = FakeHost::with_template("mac-base");
+        let clones = Clones::new();
+        let error = create(&host, &clones, |_| CredentialDecision::Unavailable).unwrap_err();
+        assert_eq!(error.phase(), Some("model"));
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(host.copies.borrow().is_empty());
+        assert!(!clones.follows_guards());
+    }
+
+    fn inventory() -> FakeHost {
+        let host = FakeHost::with_template("orbit-task-7");
+        host.answer("status", ok(STATUS));
+        host
+    }
+
+    #[tokio::test]
+    async fn mac_credential_restart_recovers_addresses_from_vmpal() {
+        let dir = tempfile::tempdir().unwrap();
+        let clones = Clones::new();
+        let host = inventory();
+        clones
+            .restore(dir.path(), &host, seed, |_| unissued())
+            .unwrap();
+        assert_eq!(host.words(), ["list", "status"]);
+        assert_eq!(
+            clones.peer(IP, |_| panic!("already resolved")).await,
+            PeerIdentity::Container(identity(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn mac_credential_unknown_address_is_refused_until_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let clones = Clones::new();
+        let host = FakeHost::with_template("orbit-task-7");
+        host.answer("status", Err("not ready".into()));
+        clones
+            .restore(dir.path(), &host, seed, |_| unissued())
+            .unwrap();
+        assert!(clones.admits("instance-7"));
+        assert_eq!(
+            clones.peer(BRIDGE.into(), |_| panic!("not a guest")).await,
+            PeerIdentity::Unknown
+        );
+        assert_eq!(clones.peer(IP, |_| None).await, PeerIdentity::Unknown);
+        assert_eq!(
+            clones
+                .peer(IP, |id| vmpal::clone_address(&inventory(), id))
+                .await,
+            PeerIdentity::Container(identity(7))
+        );
+        assert_eq!(
+            clones.peer(IP, |_| panic!("already resolved")).await,
+            PeerIdentity::Container(identity(7))
+        );
+    }
+
+    struct Hub(fn() -> CredentialDecision);
+    impl CredentialVerifier for Hub {
+        fn verify<'a>(&'a self, _: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
+            Box::pin(async { (self.0)() })
+        }
+    }
+
+    fn unissued() -> CredentialDecision {
+        CredentialDecision::Unissued {
+            instance_id: 7,
+            guarded: true,
+        }
+    }
+
+    fn verified() -> CredentialDecision {
+        CredentialDecision::Verified {
+            instance_id: 7,
+            guarded: true,
+        }
+    }
+
+    // Exercise both real HTTP entry points. With no policy snapshot, an authenticated
+    // request reaches the guard/relay check without contacting an upstream.
+    async fn request(
+        clones: &Arc<Clones>,
+        key: &str,
+        decision: fn() -> CredentialDecision,
+        status: u16,
+        code: &str,
+    ) {
+        request_from(clones, IP, key, decision, status, code).await;
+    }
+
+    async fn request_from(
+        clones: &Arc<Clones>,
+        ip: IpAddr,
+        key: &str,
+        decision: fn() -> CredentialDecision,
+        status: u16,
+        code: &str,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let forwarder = Forwarder::issued(
+            MacCredentials {
+                hub: Hub(decision),
+                clones: Arc::clone(clones),
+            },
+            "proof",
+            watch::channel(None).1,
+            TaskGuardClient::new(client, "test", "node"),
+        )
+        .unwrap();
+        let resolve = peer_resolver(Arc::clone(clones), Arc::new(|_| None));
+        let forwarder = forwarder.with_peer_identity(move |_| resolve(ip));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(forwarder.serve(listener, |_| true));
+        for path in ["/v1/models", "/api/v1/annotations"] {
+            let mut guest = TcpStream::connect(address).await.unwrap();
+            guest.write_all(format!("GET {path} HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            guest.read_to_string(&mut response).await.unwrap();
+            let expected = if code == "authenticated" {
+                if path == "/v1/models" {
+                    "model_guards_unavailable"
+                } else {
+                    "model_relay_unavailable"
+                }
+            } else {
+                code
+            };
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")) && response.contains(expected),
+                "{path} {response}"
+            );
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn mac_credential_binds_key_to_the_clone_address() {
+        let clones = Arc::new(Clones::new());
+        clones.register(7, Some(IP));
+        request(&clones, KEY, verified, 503, "authenticated").await;
+        request(
+            &clones,
+            KEY,
+            || CredentialDecision::Unavailable,
+            503,
+            "model_credentials_unavailable",
+        )
+        .await;
+        clones.register(8, Some(IP));
+        request(&clones, KEY, verified, 403, "model_peer_unknown").await;
+    }
+
+    #[tokio::test]
+    async fn mac_credential_other_clone_key_is_mismatch() {
+        let clones = Arc::new(Clones::new());
+        clones.register(7, Some("192.168.64.8".parse().unwrap()));
+        clones.register(8, Some(IP));
+        request(
+            &clones,
+            KEY,
+            || panic!("peer checked first"),
+            403,
+            "model_key_mismatch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mac_credential_revoked_key_is_revoked() {
+        let clones = Arc::new(Clones::new());
+        clones.register(7, Some(IP));
+        request(
+            &clones,
+            KEY,
+            || CredentialDecision::Revoked,
+            401,
+            "model_key_revoked",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mac_credential_reused_key_after_destroy_is_refused() {
+        let clones = Arc::new(Clones::new());
+        clones.register(7, Some(IP));
+        settle(
+            &clones,
+            action::INSTANCE_DESTROY,
+            &json!({"instance_id":7}),
+            created(),
+        )
+        .unwrap();
+        request(&clones, KEY, verified, 403, "model_peer_unknown").await;
+        clones.register(8, Some(IP));
+        request(&clones, KEY, verified, 403, "model_key_mismatch").await;
+    }
+
+    #[tokio::test]
+    async fn mac_credential_legacy_clone_keeps_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        Clones::new()
+            .restore(dir.path(), &inventory(), seed, |_| unissued())
+            .unwrap();
+        let clones = Arc::new(Clones::new());
+        clones
+            .restore(
+                dir.path(),
+                &inventory(),
+                || panic!("must not read the rotated seed"),
+                |_| panic!("already classified"),
+            )
+            .unwrap();
+        let key = placeholder(SEED, "instance-7");
+        request(
+            &clones,
+            &key,
+            || CredentialDecision::Unavailable,
+            503,
+            "model_credentials_unavailable",
+        )
+        .await;
+        request(&clones, &key, unissued, 503, "authenticated").await;
+        request(
+            &clones,
+            &key,
+            || CredentialDecision::Revoked,
+            401,
+            "model_key_revoked",
+        )
+        .await;
+        clones.revoke(7);
+        let restarted = Arc::new(Clones::new());
+        restarted
+            .restore(dir.path(), &inventory(), seed, |_| unissued())
+            .unwrap();
+        request(&restarted, &key, unissued, 401, "invalid_model_key").await;
+    }
+
+    #[tokio::test]
+    async fn mac_credential_first_start_outage_requires_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let clones = Arc::new(Clones::new());
+        clones
+            .restore(dir.path(), &inventory(), seed, |_| {
+                CredentialDecision::Unavailable
+            })
+            .unwrap();
+        let key = placeholder(SEED, "instance-7");
+        request(
+            &clones,
+            &key,
+            || CredentialDecision::Unavailable,
+            503,
+            "model_credentials_unavailable",
+        )
+        .await;
+        request(
+            &clones,
+            &key,
+            || CredentialDecision::Unknown,
+            401,
+            "invalid_model_key",
+        )
+        .await;
+        request(&clones, &key, unissued, 503, "authenticated").await;
+    }
+
+    #[tokio::test]
+    async fn mac_credential_mixed_inventory_only_accepts_unissued_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = inventory();
+        host.vms.borrow_mut().insert("orbit-task-8".into());
+        host.answer(
+            "status",
+            ok(r#"{"state":"running","vm":{"internetAddress":"192.168.64.8"}}"#),
+        );
+        let clones = Arc::new(Clones::new());
+        clones
+            .restore(dir.path(), &host, seed, |key| match key.instance_id() {
+                Some(7) => CredentialDecision::Unknown, // Issued, but this is the wrong key.
+                Some(8) => CredentialDecision::Unissued {
+                    instance_id: 8,
+                    guarded: true,
+                },
+                _ => panic!("unexpected clone"),
+            })
+            .unwrap();
+        let key = placeholder(SEED, "instance-7");
+        assert!(!clones.matches_candidate(7, &InstanceCredential::new(key.clone())));
+        request(
+            &clones,
+            &key,
+            || CredentialDecision::Unknown,
+            401,
+            "invalid_model_key",
+        )
+        .await;
+        request(&clones, KEY, verified, 503, "authenticated").await;
+
+        let legacy = placeholder(SEED, "instance-8");
+        let ip = "192.168.64.8".parse().unwrap();
+        request_from(
+            &clones,
+            ip,
+            &legacy,
+            || CredentialDecision::Unissued {
+                instance_id: 8,
+                guarded: true,
+            },
+            503,
+            "authenticated",
+        )
+        .await;
+        // A subsequent issuance supersedes even a previously confirmed placeholder.
+        request_from(
+            &clones,
+            ip,
+            &legacy,
+            || CredentialDecision::Unknown,
+            401,
+            "invalid_model_key",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mac_credential_sleep_and_wake_replace_the_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let clones = Arc::new(Clones::new());
+        clones
+            .restore(dir.path(), &inventory(), seed, |_| unissued())
+            .unwrap();
+        let params = json!({"instance_id":7,"address":IP});
+        let key = placeholder(SEED, "instance-7");
+        settle(
+            &clones,
+            action::INSTANCE_SLEEP,
+            &params,
+            Ok(json!({"stopped":true})),
+        )
+        .unwrap();
+        request(&clones, &key, unissued, 403, "model_peer_unknown").await;
+        let new_ip: IpAddr = "192.168.64.10".parse().unwrap();
+        settle(
+            &clones,
+            action::INSTANCE_WAKE,
+            &params,
+            Ok(json!({"running":true,"address":new_ip})),
+        )
+        .unwrap();
+        request(&clones, &key, unissued, 403, "model_peer_unknown").await;
+        request_from(&clones, new_ip, &key, unissued, 503, "authenticated").await;
+        clones.register(8, Some(IP));
+        assert_eq!(
+            clones.peer(IP, |_| None).await,
+            PeerIdentity::Container(identity(8))
+        );
+        request(&clones, &key, unissued, 403, "model_key_mismatch").await;
+
+        settle(
+            &clones,
+            action::INSTANCE_SLEEP_FROZEN,
+            &params,
+            Ok(json!({"stopped":true})),
+        )
+        .unwrap();
+        assert_eq!(
+            clones.peer(new_ip, |_| panic!("asleep")).await,
+            PeerIdentity::Unknown
+        );
+        settle(
+            &clones,
+            action::INSTANCE_WAKE,
+            &params,
+            Ok(json!({"running":true,"address":null})),
+        )
+        .unwrap();
+        assert_eq!(clones.peer(new_ip, |_| None).await, PeerIdentity::Unknown);
+        assert_eq!(
+            clones.peer(new_ip, move |_| Some(new_ip)).await,
+            PeerIdentity::Container(identity(7))
+        );
+        request_from(&clones, new_ip, KEY, verified, 503, "authenticated").await;
+        settle(&clones, action::INSTANCE_WAKE, &params, failed()).unwrap_err();
+        assert_eq!(clones.peer(new_ip, |_| None).await, PeerIdentity::Unknown);
     }
 
     fn created() -> Result<Value, ActionError> {
@@ -444,7 +1108,7 @@ mod tests {
     #[test]
     fn the_gateways_instance_identity_is_what_is_admitted() {
         let clones = Clones::new();
-        clones.register(7);
+        clones.register(7, None);
         assert!(clones.admits("instance-7"));
         for other in [
             "instance-8",
@@ -460,15 +1124,26 @@ mod tests {
         assert!(!clones.admits("instance-7"));
     }
 
-    #[test]
-    fn admission_answers_the_placeholder_environment_and_admits_the_identity() {
+    #[tokio::test]
+    async fn mac_credential_new_clone_never_gets_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
         let clones = Clones::new();
+        clones
+            .restore(dir.path(), &FakeHost::default(), seed, |_| unissued())
+            .unwrap();
         let mut registered = clones.registrations();
-        let env = admit_in(&clones, 7, seed).unwrap();
+        let env = admit_in(&clones, 7, None, issued).unwrap();
         assert!(clones.admits("instance-7"));
         assert!(registered.has_changed().unwrap());
         registered.mark_unchanged();
-        let token = placeholder(SEED, "instance-7");
+        let token = KEY;
+        let key = placeholder(SEED, "instance-7");
+        assert!(!env.contains(&key));
+        let restarted = Arc::new(Clones::new());
+        restarted
+            .restore(dir.path(), &inventory(), seed, |_| unissued())
+            .unwrap();
+        request(&restarted, &key, unissued, 401, "invalid_model_key").await;
         assert!(env.contains("ANTHROPIC_BASE_URL=http://192.168.64.1:8319\n"));
         assert!(env.contains(&format!("ANTHROPIC_AUTH_TOKEN={token}\n")));
         assert!(env.contains(&format!("ROUTER_TOKEN={token}\n")));
@@ -477,7 +1152,7 @@ mod tests {
 
     #[test]
     fn guest_orbit_facts_model_env_names_the_orbit_services_door() {
-        let env = admit_in(&Clones::new(), 7, seed).unwrap();
+        let env = admit_in(&Clones::new(), 7, None, issued).unwrap();
         assert!(env.ends_with("ORBIT_SERVICES_URL=http://192.168.64.1:8319\n"));
         assert_eq!(env.matches("ORBIT_SERVICES_URL=").count(), 1);
         // The Linux container environment is unchanged.
@@ -485,9 +1160,9 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_key_admits_nothing_and_names_no_key() {
+    fn a_failed_fetch_admits_nothing_and_names_no_key() {
         let clones = Clones::new();
-        let error = admit_in(&clones, 7, || anyhow::bail!("bad seed {SEED}")).unwrap_err();
+        let error = admit_in(&clones, 7, None, |_| CredentialDecision::Unavailable).unwrap_err();
         assert!(!error.contains(SEED));
         assert!(!clones.admits("instance-7"));
     }
@@ -503,7 +1178,7 @@ mod tests {
     #[test]
     fn a_created_clone_answers_only_the_base_url() {
         let clones = Clones::new();
-        admit_in(&clones, 7, seed).unwrap();
+        admit_in(&clones, 7, None, issued).unwrap();
         let params = json!({"instance_id": 7});
         let output = settle(&clones, action::INSTANCE_CREATE, &params, created()).unwrap();
         assert!(clones.admits("instance-7"));
@@ -511,9 +1186,9 @@ mod tests {
             output["ai_router"],
             json!({"base_url": "http://192.168.64.1:8319"})
         );
-        let token = placeholder(SEED, "instance-7");
+        let token = KEY;
         let output = output.to_string();
-        assert!(!output.contains(token.as_str()));
+        assert!(!output.contains(token));
         assert!(!output.contains(SEED));
         assert!(!output.contains("ANTHROPIC"));
     }
@@ -521,7 +1196,7 @@ mod tests {
     #[test]
     fn a_failed_create_revokes_the_admission_it_made() {
         let clones = Clones::new();
-        admit_in(&clones, 7, seed).unwrap();
+        admit_in(&clones, 7, None, issued).unwrap();
         let params = json!({"instance_id": 7});
         let error = settle(&clones, action::INSTANCE_CREATE, &params, failed()).unwrap_err();
         assert_eq!(error.code(), "validation.failed");
@@ -531,8 +1206,8 @@ mod tests {
     #[test]
     fn destroy_revokes_even_when_the_clone_could_not_be_deleted() {
         let clones = Clones::new();
-        clones.register(7);
-        clones.register(8);
+        clones.register(7, None);
+        clones.register(8, None);
         let params = json!({"instance_id": 7});
         let destroy = |outcome| settle(&clones, action::INSTANCE_DESTROY, &params, outcome);
         destroy(failed()).unwrap_err();
@@ -545,7 +1220,7 @@ mod tests {
     #[test]
     fn orders_without_an_instance_id_or_of_another_kind_change_nothing() {
         let clones = Clones::new();
-        clones.register(7);
+        clones.register(7, None);
         settle(&clones, action::INSTANCE_DESTROY, &json!({}), created()).unwrap();
         settle(&clones, action::PING, &json!({"instance_id": 7}), created()).unwrap();
         assert!(clones.admits("instance-7"));
@@ -569,7 +1244,7 @@ mod tests {
         let mut registered = clones.registrations();
         let mut woken = clones.wakes();
         assert!(!registered.has_changed().unwrap());
-        clones.register(7);
+        clones.register(7, None);
         assert!(registered.has_changed().unwrap());
         assert!(woken.has_changed().unwrap());
         registered.mark_unchanged();
@@ -586,7 +1261,7 @@ mod tests {
         assert!(!clones.follows_guards());
         clones.wake();
         assert!(!clones.follows_guards());
-        clones.register(7);
+        clones.register(7, None);
         assert!(clones.follows_guards());
         clones.revoke(7);
         assert!(!clones.follows_guards());

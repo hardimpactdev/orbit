@@ -402,7 +402,22 @@ async fn mac_credential_api_verify_offline(app: Application) {
         )
         .await
     };
+    let placeholder = InstanceCredential::new(orbit_ai_forwarder::placeholder(
+        "seed",
+        &format!("instance-{id}"),
+    ));
+    let unissued = CredentialDecision::Unissued {
+        instance_id: id,
+        guarded: true,
+    };
+    assert_eq!(verify(&placeholder).await, unissued);
+    assert_eq!(
+        verify(&placeholder).await,
+        unissued,
+        "discovery must not issue a credential"
+    );
     let first = fetch().await;
+    assert_eq!(verify(&placeholder).await, CredentialDecision::Unknown);
     let verified = CredentialDecision::Verified {
         instance_id: id,
         guarded: true,

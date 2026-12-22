@@ -50,6 +50,7 @@ sequenceDiagram
     GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders · <op>.instance.sleep.0 · address
     A->>I: Lock target · Routes to wake.sock<br/>freeze or stop · reclaim memory
     %%> What it does:
+    %%> - On macOS both sleep orders stop the VM and release its model and annotation address binding. The clone keeps its credential and any first-start placeholder eligibility.
     %%> - automatic sleeps honor node-side `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` and, when requested on an already-awake default, skip if recent HTTP traffic or explicit wake activity falls inside `ORBIT_HIBERNATION_IDLE_SECONDS`
     %%> - sets `boot.autostart=false` for non-exempt development defaults so host reboots keep them stopped until needed
     %%> - first reserves the recorded `address` on the container's `eth0`, so a container that sleep stops boots at the same address (`instance.address_changed` when it reserves another)

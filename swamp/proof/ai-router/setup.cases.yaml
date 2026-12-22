@@ -289,7 +289,8 @@ cases:
       - "On a Linux node, a container that presents another container's placeholder from its own bridge address is refused 403 model_key_mismatch, and the refused request never reaches CLIProxyAPI"
     summary: >-
       Configure AI Router against a local stub and create two development Instances. Each container lists the stub's
-      model with its own placeholder, and each is refused 403 model_key_mismatch when it presents the other's.
+      model with its own credential. Another Instance’s credential gets 403 model_key_mismatch on model and
+      annotation routes. The Mac agent exercises the same checks with VMPal addresses in mac_credential tests.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - http_stub:
@@ -330,8 +331,12 @@ cases:
               base=$(model_env "$1" GROK_MODELS_BASE_URL)
               token=$(model_env "$2" ROUTER_TOKEN)
               if [ -z "$base" ] || [ -z "$token" ]; then echo "$3 model-env-missing"; return; fi
+              url="$base/models"
+              if [ "$3" = annotation-with-other-key ]; then
+                url=$(printf '%s\n' "$base" | sed 's|/v1$|/api/v1/annotations|')
+              fi
               out=$(printf 'Authorization: Bearer %s\n' "$token" | incus exec --project "$P" "$1" -- \
-                curl -s --noproxy '*' -m 20 -H @- -w '\nstatus=%{http_code}' "$base/models")
+                curl -s --noproxy '*' -m 20 -H @- -w '\nstatus=%{http_code}' "$url")
               status=$(printf '%s\n' "$out" | sed -n 's/^status=//p')
               code=$(printf '%s\n' "$out" | sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' | head -n 1)
               [ -n "$code" ] || code=none
@@ -343,16 +348,18 @@ cases:
             probe "${second.container}" "${second.container}" second-own
             probe "${second.container}" "${first.container}" second-with-first
             probe "${first.container}" "${second.container}" first-with-second
+            probe "${second.container}" "${first.container}" annotation-with-other-key
           contains:
             - first-own status=200 code=none models=listed
             - second-own status=200 code=none models=listed
             - second-with-first status=403 code=model_key_mismatch models=none
             - first-with-second status=403 code=model_key_mismatch models=none
+            - annotation-with-other-key status=403 code=model_key_mismatch models=none
           lacks:
             - model-env-missing
             - proof-client-key
     expect:
-      # Only the two own-placeholder listings reach the stub; the two refusals stop at the forwarder.
+      # Only the two own-placeholder listings reach the stub; all three refusals stop at the forwarder.
       - node_sh:
           on: gateway
           cmd: >-
