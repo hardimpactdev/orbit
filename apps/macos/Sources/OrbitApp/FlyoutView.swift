@@ -51,6 +51,10 @@ struct FlyoutView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 } else {
+                    if tab == .tools, let error = state.upgradeError {
+                        upgradeErrorBanner(error)
+                        hairline
+                    }
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
                             switch tab {
@@ -321,6 +325,33 @@ struct FlyoutView: View {
 
     // MARK: - Tools Tab (matches ToolsTab.tsx)
 
+    private func upgradeErrorBanner(_ message: String) -> some View {
+        let detail = Text(message)
+            .font(.system(size: 12))
+            .foregroundStyle(Color.orbitPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+        return HStack(alignment: .top, spacing: 8) {
+            KitStatusIcon(.error, size: 16)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Update failed")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.kitErrorText)
+                ViewThatFits(in: .vertical) {
+                    detail
+                    ScrollView { detail }
+                }
+                .frame(maxHeight: 90, alignment: .topLeading)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Dismiss", action: state.dismissUpgradeError)
+                .controlSize(.small)
+        }
+        .padding(12)
+        .background(Color.kitSurface)
+    }
+
     @ViewBuilder
     private var toolsContent: some View {
         if state.tools.isEmpty {
@@ -333,21 +364,35 @@ struct FlyoutView: View {
             }
         } else {
             if !state.outdatedTools.isEmpty {
+                let conflicts = state.conflictingToolIDs
                 sectionLabel("Updates", first: true)
                 ForEach(Array(state.outdatedTools.enumerated()), id: \.element.id) { idx, tool in
                     if idx > 0 { hairline }
                     let busy = state.updatingTools.contains(tool.upgradeTarget)
+                    let version = busy ? "Updating to \(tool.latest)…" : "\(tool.current) → \(tool.latest)"
                     rowItem(
                         leading: { ToolIconTile(name: tool.name, kind: tool.kind) },
                         title: tool.name,
-                        detail: busy ? "Updating to \(tool.latest)…" : "\(tool.current) → \(tool.latest)"
+                        detail: "\(tool.kindLabel) · \(version)"
                     ) {
+                        if conflicts.contains(tool.id) {
+                            HStack(spacing: 4) {
+                                KitIconImage(.warning, size: 12)
+                                    .foregroundStyle(Color.orbitWarning)
+                                Text("Duplicate")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Color.orbitPrimary)
+                            }
+                            .fixedSize()
+                            .help("Installed with multiple package managers")
+                        }
                         if busy {
                             KitStatusIcon(.working, size: 16)
+                                .frame(width: 28, height: 28)
                         } else {
                             OrbitIconButton(
                                 icon: .hero("arrow-down-circle"),
-                                help: "Update \(tool.name)",
+                                help: "Update \(tool.name) (\(tool.kindLabel))",
                                 disabled: !state.daemonRunning
                             ) {
                                 requestUpdate([tool.upgradeTarget])
@@ -465,11 +510,14 @@ struct FlyoutView: View {
                             .scaleEffect(1.35)
                     }
                 }
-                Text("Quit \(names) to update?")
+                Text("Update \(names)?")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.orbitPrimary)
+                    .multilineTextAlignment(.center)
                     .padding(.top, 18)
-                Text("Orbit quits it, installs the update and opens it again. Save your work first.")
+                Text(confirmQuitApps.count == 1
+                    ? "Save your work and make sure the app is closed before updating."
+                    : "Save your work and make sure these apps are closed before updating.")
                     .font(.system(size: 12))
                     .foregroundStyle(Color.orbitSecondary)
                     .multilineTextAlignment(.center)
@@ -498,7 +546,7 @@ struct FlyoutView: View {
                         pendingUpgradeNames = []
                         Task { await state.upgrade(names: namesToRun) }
                     } label: {
-                        Text("Quit and Update")
+                        Text("Update")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Color.kitOnInk)
                             .frame(maxWidth: .infinity)
