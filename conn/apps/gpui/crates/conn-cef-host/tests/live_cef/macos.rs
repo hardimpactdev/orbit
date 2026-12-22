@@ -3469,6 +3469,29 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
         "the DevTools companion closed with the lock"
     );
 
+    // (6) The page's alert of the value reaches the controller without its text. The page raises
+    // it 50 ms after the fill and it blocks the renderer until answered, so answer it before
+    // anything below needs the renderer (`Page.getLayoutMetrics`). It may already have been logged
+    // by the wait above.
+    let page_dialog = |event: &HostToClient| match event {
+        HostToClient::Dialog(dialog) if dialog.page == id => Some(dialog.clone()),
+        _ => None,
+    };
+    let dialog = match log.iter().find_map(page_dialog) {
+        Some(dialog) => dialog,
+        None => wait_logged(&session.proxy, &mut log, page_dialog),
+    };
+    assert_eq!(
+        dialog.kind,
+        DialogKind::Alert {
+            message: String::new()
+        },
+        "the alert reaches the controller without its text"
+    );
+    page.reply_dialog(dialog.id, true, None).expect("dismiss");
+    log.extend(collect(&session.proxy, Duration::from_millis(400)));
+    assert!(locked(&page), "the dialog leaves the lock in place");
+
     // Scripts, CDP, hooks, screenshots, DevTools and Inspect.
     refused_locked(
         page.execute_js(document, &origin, main_world(), "pw.value", JS_TIMEOUT_MS),
@@ -3489,12 +3512,10 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
     ] {
         refused_locked(page.cdp(method, json!({"expression": "1"})), method);
     }
+    let metrics = page.cdp("Page.getLayoutMetrics", json!({}));
     assert!(
-        matches!(
-            page.cdp("Page.getLayoutMetrics", json!({})),
-            Ok(conn_web_proto::CdpOutcome::Ok { .. }),
-        ),
-        "the layout metrics still answer while locked"
+        matches!(metrics, Ok(conn_web_proto::CdpOutcome::Ok { .. })),
+        "the layout metrics still answer while locked: {metrics:?}"
     );
     page.open_devtools(None).expect("send");
     wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
@@ -3550,28 +3571,6 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
         json!(2),
         "the other page is not locked"
     );
-
-    // (6) The page's alert of the value reaches the controller without its text. The page raises
-    // it 50 ms after the fill, so on a slow machine it may already have been logged by one of the
-    // waits above.
-    let page_dialog = |event: &HostToClient| match event {
-        HostToClient::Dialog(dialog) if dialog.page == id => Some(dialog.clone()),
-        _ => None,
-    };
-    let dialog = match log.iter().find_map(page_dialog) {
-        Some(dialog) => dialog,
-        None => wait_logged(&session.proxy, &mut log, page_dialog),
-    };
-    assert_eq!(
-        dialog.kind,
-        DialogKind::Alert {
-            message: String::new()
-        },
-        "the alert reaches the controller without its text"
-    );
-    page.reply_dialog(dialog.id, true, None).expect("dismiss");
-    log.extend(collect(&session.proxy, Duration::from_millis(400)));
-    assert!(locked(&page), "the dialog leaves the lock in place");
 
     // Trusted input still works: Enter submits the form.
     page.input(InputEvent::Focus { focused: true })
