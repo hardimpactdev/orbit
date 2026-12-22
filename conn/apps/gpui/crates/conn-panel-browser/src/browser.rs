@@ -979,8 +979,7 @@ impl BrowserPanel {
         if self.last_bounds.get().is_none() {
             self.last_bounds.set(bounds);
         }
-        // Chromium may not run yet: an agent's page can be its first use. The page is made
-        // once it runs ([`Self::poll_runtime_ready`]).
+        // Join startup or retry a failed warmup. Make the page once Chromium is ready.
         if self.view.borrow().is_none() && runtime_warmup::state() != WebRuntimeState::Running {
             runtime_warmup::begin(cx);
             if !runtime_warmup::disabled() {
@@ -2073,8 +2072,7 @@ impl BrowserPanel {
         cx.notify();
     }
 
-    /// Navigates the embedded browser to `url`, lazily installing and starting
-    /// the CEF runtime on first use.
+    /// Navigates to `url`, retrying startup if Chromium is unavailable.
     pub fn navigate(&mut self, url: impl Into<String>, cx: &mut Context<'_, Self>) {
         self.load(url, Navigation::User, cx);
     }

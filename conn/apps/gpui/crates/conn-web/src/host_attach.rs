@@ -26,7 +26,9 @@
 //!
 //!   A matching peer then gets the bounded, cancellable `HELLO` exchange: a match attaches; a
 //!   protocol, archive or channel mismatch is a mismatch too; a host that says it is exiting or
-//!   replaced, or ends the connection, is looked at again shortly.
+//!   replaced, or ends the connection, is looked at again shortly. A host that already sent
+//!   `HostExiting` on the previous session can still answer one last `HELLO`. It counts as
+//!   contention until the socket is free or a different incarnation answers.
 //! - **Mismatch reboot.** A fresh authenticated connection first revalidates the target (the
 //!   same process, still Commander's host and not a match; a successor that matches is attached
 //!   to instead, an imposter refused), then sends `SHUTDOWN` (`replaced`) as its first frame and
@@ -295,7 +297,16 @@ fn authenticate_with(
             if facts.verdict() == Ok(DevVerdict::Match) {
                 facts.staged_fresh = staged_freshness(command, options);
             }
-            facts.authenticate(conn, leaving)
+            // The outgoing process may have dropped its profile lock or executable
+            // during the proof. Never replace it or send a frame on a failed proof.
+            let pid = conn.peer().pid;
+            let auth = facts.authenticate(conn, leaving);
+            if !matches!(auth, Ok(Some(Auth::Match(_))))
+                && options.departing.is_some_and(|host| host.matches(pid))
+            {
+                return Ok(Some(Auth::Busy(format!("CEF host {pid} is exiting"))));
+            }
+            auth
         }
     }
 }
@@ -434,8 +445,9 @@ fn probe(
     command: &HostCommand,
     options: &HostOptions,
     leaving: Option<i32>,
+    budget: Instant,
 ) -> Result<Probe, LaunchError> {
-    probe_with(command, options, leaving, &|requirement| {
+    probe_with(command, options, leaving, budget, &|requirement| {
         ipc::connect(&options.socket_dir, requirement)
     })
 }
@@ -445,6 +457,7 @@ fn probe_with(
     command: &HostCommand,
     options: &HostOptions,
     leaving: Option<i32>,
+    budget: Instant,
     connect: &Connector<'_>,
 ) -> Result<Probe, LaunchError> {
     if options.cancelled() {
@@ -462,11 +475,18 @@ fn probe_with(
         Some(Auth::Match(conn)) => conn,
     };
     let pid = conn.peer().pid;
-    let limit = ReadLimit::new(
-        Instant::now() + super::HANDSHAKE_TIMEOUT,
-        options.cancel.as_deref(),
-    );
+    // Capture identity before the handshake. The old acceptor can answer HELLO
+    // and exit before we read the reply. Never turn that socket into a proxy.
+    let departing = options.departing.is_some_and(|host| host.matches(pid));
+    let deadline = if departing {
+        budget.min(Instant::now() + PROBE_POLL)
+    } else {
+        (Instant::now() + super::HANDSHAKE_TIMEOUT).min(budget)
+    };
+    let limit = ReadLimit::new(deadline, options.cancel.as_deref());
     match conn.handshake_limited(&command.hello, limit) {
+        Err(IpcError::Cancelled) => Err(LaunchError::cancelled()),
+        _ if departing => Ok(Probe::Busy(format!("CEF host {pid} is exiting"))),
         Ok(()) => {
             let proxy = HostProxy::from_connection(conn)
                 .map_err(|err| LaunchError::before_spawn(WebError::Runtime(err.to_string())))?;
@@ -480,7 +500,6 @@ fn probe_with(
                 why: format!("the CEF host speaks another HELLO ({reason:?})"),
             })
         }
-        Err(IpcError::Cancelled) => Err(LaunchError::cancelled()),
         Err(err) => Ok(Probe::Busy(format!("the CEF host did not attach: {err}"))),
     }
 }
@@ -558,7 +577,7 @@ fn wait_for_exit(
     budget: Instant,
 ) -> Result<Reboot, LaunchError> {
     loop {
-        match probe(command, options, Some(target))? {
+        match probe(command, options, Some(target), budget)? {
             Probe::Attached(session) => return Ok(Reboot::Attached(session)),
             Probe::Mismatch { pid, .. } if pid != target => return Ok(Reboot::Again),
             Probe::Absent | Probe::Busy(_) | Probe::Mismatch { .. } => {}
@@ -595,7 +614,7 @@ pub(super) fn connect_or_start(
             return Err(LaunchError::cancelled());
         }
         ipc::ensure_private_dir(&options.socket_dir).map_err(ipc_error)?;
-        match probe(command, options, None)? {
+        match probe(command, options, None, budget)? {
             Probe::Attached(session) => {
                 report(
                     AttachCall::ConnectOrStart,
@@ -661,7 +680,7 @@ pub(super) fn connect_or_start(
                 options.contention_budget
             ))));
         }
-        std::thread::sleep(PROBE_POLL);
+        std::thread::sleep(PROBE_POLL.min(budget.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -674,7 +693,12 @@ pub(super) fn connect_existing(
         return Err(LaunchError::cancelled());
     }
     let call = AttachCall::ConnectExisting;
-    match probe(command, options, None)? {
+    match probe(
+        command,
+        options,
+        None,
+        Instant::now() + super::HANDSHAKE_TIMEOUT,
+    )? {
         Probe::Attached(session) => {
             report(
                 call,

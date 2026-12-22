@@ -45,7 +45,7 @@
 //!   called after the runtime's lock is released.
 
 use crate::cdp::{CdpEventSink, CdpHandle, CdpReply};
-use crate::host_client::{HostCommand, HostOptions, HostSession, LaunchError};
+use crate::host_client::{DepartingHost, HostCommand, HostOptions, HostSession, LaunchError};
 use crate::ipc::{ProcessIncarnation, process_incarnation};
 use crate::proxy::{PageClient, PageHandle, PageRequest, ProxyError};
 use crate::{
@@ -215,9 +215,24 @@ pub fn commander_read_only_connector(exe: PathBuf) -> Box<ReadOnlyConnector> {
     })
 }
 
+/// Runtime state captured atomically when a launch starts.
+#[derive(Debug)]
+pub struct StartContext {
+    cancel: Arc<AtomicBool>,
+    departing: Option<DepartingHost>,
+}
+
+impl StartContext {
+    /// Make the launch cancellable and exclude any host that already said goodbye.
+    pub fn apply_to(self, options: &mut HostOptions) {
+        options.cancel = Some(self.cancel);
+        options.departing = self.departing;
+    }
+}
+
 /// How [`HostRuntime::start`] launches a host: the command and options for Commander's executable
 /// (see [`commander_launch`]), or a test's own.
-pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), Arc<AtomicBool>) -> Result<HostSession, LaunchError>
+pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), StartContext) -> Result<HostSession, LaunchError>
     + Send;
 
 /// Commander's host for its executable at `exe`: [`HostCommand::for_commander`] (an official
@@ -225,8 +240,7 @@ pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), Arc<AtomicBool>)
 /// (`profile` for release, `profile-dev` for development), the channel's stable socket directory
 /// for that profile ([`commander_socket_dir`]) and its staging directory
 /// ([`AppChannel::staged_host_dir`]), where a launch stages a bundled host before it runs it.
-/// The host keeps its default disconnect grace and idle exit: this runtime reattaches, and turns
-/// an idle exit into a clean restart. Computing these touches nothing on disk.
+/// Keep Chromium warm even with no pages. The default disconnect grace still reaps an orphan.
 ///
 /// # Errors
 ///
@@ -245,16 +259,17 @@ pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebErr
     )?;
     let mut options = HostOptions::new(socket_dir, profile);
     options.stage_dir = Some(channel.staged_host_dir()?);
+    options.idle_exit_ms = Some(0);
     Ok((command, options))
 }
 
 /// The launcher Commander's [`HostRuntime::start`] uses for its executable at `exe`:
-/// [`commander_launch`], then [`HostSession::connect_or_start`] with the start's cancel flag,
-/// so a quit during the start ends it at any step.
+/// [`commander_launch`], then [`HostSession::connect_or_start`] with the runtime's
+/// cancellation flag and any departing host excluded.
 pub fn commander_launcher(exe: PathBuf) -> Box<Launcher> {
-    Box::new(move |progress, cancel| {
+    Box::new(move |progress, start| {
         let (command, mut options) = commander_launch(&exe)?;
-        options.cancel = Some(cancel);
+        start.apply_to(&mut options);
         HostSession::connect_or_start(&command, &options, progress)
     })
 }
@@ -271,6 +286,7 @@ pub enum QuitMode {
 
 enum Phase {
     Idle,
+    Observing,
     Starting { cancel: Arc<AtomicBool> },
     Running(Arc<Live>),
     Failed(String),
@@ -281,6 +297,10 @@ struct RuntimeState {
     progress: WebRuntimeState,
     /// How this process quit its host, once it did.
     quitting: Option<QuitMode>,
+    /// Installed once this process owns the profile. No Observer can be adopted after that.
+    exclusive_on_idle: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Survives failed retries. A surface can race the idle wakeup to start first.
+    departing: Option<DepartingHost>,
 }
 
 /// How a session ended, for [`HostRuntime::set_session_ended_hook`]. Nothing in it comes from a
@@ -338,6 +358,8 @@ impl HostRuntime {
                 phase: Phase::Idle,
                 progress: WebRuntimeState::NotInstalled,
                 quitting: None,
+                exclusive_on_idle: None,
+                departing: None,
             }),
             changed: Condvar::new(),
             generation: AtomicU64::new(0),
@@ -377,7 +399,12 @@ impl HostRuntime {
         let state = lock(&self.state);
         match &state.phase {
             Phase::Idle => WebRuntimeState::NotInstalled,
+            Phase::Observing => WebRuntimeState::Starting,
             Phase::Starting { .. } => state.progress.clone(),
+            // Surfaces need a writable connection. Only the handover can use an Observer.
+            Phase::Running(live) if live.read_only.load(Ordering::Acquire) => {
+                WebRuntimeState::Starting
+            }
             Phase::Running(_) => WebRuntimeState::Running,
             Phase::Failed(why) => WebRuntimeState::Failed(why.clone()),
         }
@@ -400,7 +427,10 @@ impl HostRuntime {
     /// Whether a start is under way.
     #[must_use]
     pub fn is_starting(&self) -> bool {
-        matches!(lock(&self.state).phase, Phase::Starting { .. })
+        matches!(
+            lock(&self.state).phase,
+            Phase::Starting { .. } | Phase::Observing
+        )
     }
 
     /// The generation of the running session, `None` without one. Each session gets a higher one.
@@ -440,24 +470,27 @@ impl HostRuntime {
     }
 
     /// Starts a session with `launch` and returns its generation. Blocking: call it off the UI
-    /// thread. A session that runs already is returned as is; a start under way is waited for.
+    /// thread. Reuses a writable session and waits for a start already under way.
     /// When the runtime quits meanwhile the start fails, and the session it made is shut down
     /// at once ([`HostRuntime::shutdown`]) or left running for the next Commander
     /// ([`HostRuntime::detach`]).
     ///
     /// # Errors
     ///
-    /// The launch's error, or [`WebError::NotRunning`] once the runtime quit.
+    /// The launch's error, or [`WebError::NotRunning`] during observation or after quit.
     pub fn start(&'static self, launch: Box<Launcher>) -> Result<u64, WebError> {
-        let cancel = {
+        let (cancel, departing) = {
             let mut state = lock(&self.state);
             loop {
                 if state.quitting.is_some() {
                     return Err(WebError::NotRunning);
                 }
                 match &state.phase {
+                    Phase::Running(live) if live.read_only.load(Ordering::Acquire) => {
+                        return Err(WebError::NotRunning);
+                    }
                     Phase::Running(live) => return Ok(live.generation),
-                    Phase::Starting { .. } => {
+                    Phase::Starting { .. } | Phase::Observing => {
                         state = self
                             .changed
                             .wait(state)
@@ -471,12 +504,18 @@ impl HostRuntime {
                 cancel: Arc::clone(&cancel),
             };
             state.progress = WebRuntimeState::Starting;
-            cancel
+            (cancel, state.departing)
         };
         let mut progress = |update: WebRuntimeState| {
             lock(&self.state).progress = update;
         };
-        let launched = launch(&mut progress, Arc::clone(&cancel));
+        let launched = launch(
+            &mut progress,
+            StartContext {
+                cancel: Arc::clone(&cancel),
+                departing,
+            },
+        );
         let mut state = lock(&self.state);
         let result = match launched {
             Ok(session) if state.quitting.is_some() || cancel.load(Ordering::Acquire) => {
@@ -499,6 +538,7 @@ impl HostRuntime {
             Ok(session) => {
                 let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 let live = Live::start(session, generation);
+                state.departing = None;
                 state.phase = Phase::Running(Arc::clone(&live));
                 Ok(generation)
             }
@@ -511,7 +551,7 @@ impl HostRuntime {
         drop(state);
         self.changed.notify_all();
         if let Ok(generation) = result
-            && let Some(live) = self.live()
+            && let Some(live) = self.live().filter(|live| live.generation == generation)
         {
             // The pump reports the host's death to this runtime.
             live.watch(self, generation);
@@ -525,10 +565,8 @@ impl HostRuntime {
         self.session_ended(generation, why, false);
     }
 
-    /// The pump's report that the session of `generation` ended with `error`. A host that left
-    /// cleanly (`SHUTDOWN`, `host_exiting`) while this process had no view, which is its idle
-    /// exit, returns the runtime to idle with nothing failed, so the next use starts (or attaches
-    /// to) a host at once; anything else is [`HostRuntime::host_lost`].
+    /// An inherited host may still exit on its idle timer. Only a clean goodbye with no
+    /// views returns to idle and asks the exclusive owner to warm a replacement.
     fn session_ended(&self, generation: u64, why: &str, clean_exit: bool) {
         let ended = {
             let mut state = lock(&self.state);
@@ -543,6 +581,10 @@ impl HostRuntime {
                             "quitting",
                         )
                     } else if idle {
+                        state.departing = live.session.as_ref().map(|session| DepartingHost {
+                            pid: session.pid(),
+                            start_time_us: live.incarnation.map(|host| host.start_time_us),
+                        });
                         (Phase::Idle, "idle")
                     } else {
                         (
@@ -558,15 +600,23 @@ impl HostRuntime {
                         view_count,
                         phase: label,
                     };
-                    Some((live, report))
+                    let on_idle = if matches!(state.phase, Phase::Idle) {
+                        state.exclusive_on_idle.clone()
+                    } else {
+                        None
+                    };
+                    Some((live, report, on_idle))
                 }
                 _ => None,
             }
         };
         self.changed.notify_all();
-        if let Some((live, report)) = ended {
+        if let Some((live, report, on_idle)) = ended {
             // The host is gone either way: nothing is asked of it.
             live.stop(CloseReason::Crashed, QuitMode::Detach);
+            if let Some(on_idle) = on_idle {
+                on_idle();
+            }
             // Outside every lock of this runtime: the hook may call back into it.
             let hook = lock(&self.session_ended_hook).clone();
             if let Some(hook) = hook {
@@ -631,6 +681,27 @@ impl HostRuntime {
         }
     }
 
+    /// Ends the guest phase without waiting for Observer I/O. Keep a promoted session, but
+    /// detach any uncaptured Observer and reject pending and future read-only connections.
+    /// The pump calls `on_idle` outside the lock if a host exits cleanly with no views.
+    pub fn claim_exclusive(&self, on_idle: impl Fn() + Send + Sync + 'static) {
+        let mut state = lock(&self.state);
+        state.exclusive_on_idle = Some(Arc::new(on_idle));
+        let discard = match &state.phase {
+            Phase::Observing => true,
+            Phase::Running(live) => live.read_only.load(Ordering::Acquire),
+            _ => false,
+        };
+        if discard {
+            let previous = std::mem::replace(&mut state.phase, Phase::Idle);
+            drop(state);
+            self.changed.notify_all();
+            if let Phase::Running(live) = previous {
+                live.stop(CloseReason::HostShutdown, QuitMode::Detach);
+            }
+        }
+    }
+
     /// Connects read-only to a compatible host that already runs, through `connect`, and returns
     /// the new session's generation, or `None` when no such host runs (the runtime stays as it
     /// was). The connection is read-only before this returns: the host refuses its page
@@ -641,30 +712,23 @@ impl HostRuntime {
     /// # Errors
     ///
     /// [`WebError::InvalidArgument`] while a session runs or starts, [`WebError::NotRunning`]
-    /// once the runtime quit, or the connector's error or the host's refusal of read-only mode
-    /// (the connection is then closed).
+    /// after exclusive takeover or quit, or the connector's error or the host's refusal of
+    /// read-only mode (the connection is then closed).
     pub fn try_connect_existing_read_only(
         &'static self,
         connect: Box<ReadOnlyConnector>,
     ) -> Result<Option<u64>, WebError> {
-        let (cancel, previous) = {
+        let previous = {
             let mut state = lock(&self.state);
-            if state.quitting.is_some() {
+            if state.quitting.is_some() || state.exclusive_on_idle.is_some() {
                 return Err(WebError::NotRunning);
             }
-            if matches!(state.phase, Phase::Running(_) | Phase::Starting { .. }) {
+            if !matches!(state.phase, Phase::Idle | Phase::Failed(_)) {
                 return Err(WebError::InvalidArgument(
                     "a CEF host session already runs or starts".into(),
                 ));
             }
-            let cancel = Arc::new(AtomicBool::new(false));
-            let previous = std::mem::replace(
-                &mut state.phase,
-                Phase::Starting {
-                    cancel: Arc::clone(&cancel),
-                },
-            );
-            (cancel, previous)
+            std::mem::replace(&mut state.phase, Phase::Observing)
         };
         let connected = connect()
             .map_err(LaunchError::into_error)
@@ -679,20 +743,18 @@ impl HostRuntime {
                 }
             });
         let mut state = lock(&self.state);
-        let quit = state.quitting.is_some() || cancel.load(Ordering::Acquire);
+        // Takeover or quit may already have replaced this probe with a writable start or
+        // session. Dropping the probe only detaches its own socket.
+        if !matches!(state.phase, Phase::Observing) {
+            return Err(WebError::NotRunning);
+        }
         let result = match connected {
-            Ok(Some(session)) if !quit => {
+            Ok(Some(session)) => {
                 let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 let live = Live::start(session, generation);
                 live.read_only.store(true, Ordering::Release);
                 state.phase = Phase::Running(live);
                 Ok(Some(generation))
-            }
-            Ok(Some(session)) => {
-                // A quit meanwhile: a read-only session only lets go.
-                state.phase = Phase::Failed("the CEF host was shut down".into());
-                session.detach();
-                Err(WebError::NotRunning)
             }
             Ok(None) => {
                 state.phase = previous;
@@ -706,7 +768,7 @@ impl HostRuntime {
         drop(state);
         self.changed.notify_all();
         if let Ok(Some(generation)) = result
-            && let Some(live) = self.live()
+            && let Some(live) = self.live().filter(|live| live.generation == generation)
         {
             live.watch(self, generation);
         }

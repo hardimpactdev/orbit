@@ -195,10 +195,10 @@ fn an_app_whose_browser_cannot_run_hosts_no_agent_tabs(cx: &mut TestAppContext) 
     wait_for("the stream to end", || server.live_streams() == 0);
 }
 
-/// Chromium starts on its first use, not at launch: opening threads asks for nothing; a Browser
-/// tab asks for it; and an agent's page in a hidden tab, made with no frame drawn, asks for it too.
+/// If Chromium is unavailable, both a visible browser and a hidden agent page request a
+/// start. Switching ordinary threads makes no additional requests.
 #[gpui_kit::test]
-fn chromium_starts_on_the_first_browser_or_agent_page(cx: &mut TestAppContext) {
+fn browser_and_agent_pages_request_chromium_when_unavailable(cx: &mut TestAppContext) {
     use crate::runtime_warmup::requests;
 
     let (window, app) = mount_two_thread_app(cx);
@@ -212,7 +212,7 @@ fn chromium_starts_on_the_first_browser_or_agent_page(cx: &mut TestAppContext) {
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
     frames(cx);
-    assert_eq!(requests(), before, "no browser yet: Chromium stays off");
+    assert_eq!(requests(), before, "thread switches need no browser");
 
     // An agent opens a page in a background tab. Its page is made without the tab showing.
     cx.update(|cx| {

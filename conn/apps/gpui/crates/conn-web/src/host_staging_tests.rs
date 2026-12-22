@@ -211,7 +211,7 @@ fn an_inherited_lock_outlives_the_parent_descriptor() {
         }),
     )
     .expect("spawn");
-    drop(staged);
+    drop_lock(staged);
     assert!(
         !staging_lock_is_free(&stage).expect("probe"),
         "the child holds it"
@@ -220,10 +220,10 @@ fn an_inherited_lock_outlives_the_parent_descriptor() {
     let stale = stage.join(".stage-3-stale");
     fs::create_dir(&stale).expect("stale");
     fs::write(source.join("Contents/Info.plist"), b"<plist>v3</plist>").expect("edit");
-    assert!(
-        stage_dev(&source, &stage).is_err(),
-        "no replacement while the child runs"
-    );
+    // The failed upgrade also opens and drops a shared lock internally. Only
+    // the child should still hold one when we test replacement after its exit.
+    let blocked = crate::spawn::without_test_spawns(|| stage_dev(&source, &stage));
+    assert!(blocked.is_err(), "no replacement while the child runs");
     assert_eq!(host_ino(&final_bundle), before, "untouched");
     assert!(stale.is_dir(), "not pruned");
 
@@ -413,7 +413,7 @@ fn a_release_bundle_stages_only_a_verified_pinned_copy() {
         .join("Contents/MacOS")
         .join(OFFICIAL_HOST_BIN_NAME);
     fs::write(&final_host, b"tampered").expect("tamper");
-    drop(stage_host_bundle(&source, &stage, &check, None).expect("repair"));
+    drop_lock(stage_host_bundle(&source, &stage, &check, None).expect("repair"));
     assert_eq!(
         fs::read(&final_host).expect("read"),
         OFFICIAL_HOST_BIN_NAME.as_bytes(),
@@ -462,7 +462,7 @@ fn the_host_spawns_detached_with_only_its_descriptors() {
         }),
     )
     .expect("spawn");
-    drop(staged);
+    drop_lock(staged);
     let pid = spawned.child.id();
     let mut lines = Vec::new();
     let mut reader = BufReader::new(&spawned.stdout);

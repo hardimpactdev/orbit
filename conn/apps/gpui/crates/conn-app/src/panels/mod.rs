@@ -959,7 +959,7 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Loads `url` in browser tab `id` (starting the CEF runtime on first use). A tab whose
+    /// Loads `url` in browser tab `id`, retrying Chromium startup if needed. A tab whose
     /// browser is not made yet loads it when it is.
     pub fn navigate_browser(&mut self, id: BrowserTabId, url: String, cx: &mut Context<'_, Self>) {
         self.load_browser(id, url, Navigation::User, cx);

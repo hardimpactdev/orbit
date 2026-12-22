@@ -880,6 +880,8 @@ fn signing_info(code: &CfOwned) -> Result<SigningInfo, PeerRejection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn::spawn_test_child;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn release_requirement_pins_identifier_team_and_developer_id_chain() {
@@ -1308,12 +1310,8 @@ mod tests {
 
     #[test]
     fn the_kernel_reports_a_platform_binary_as_platform_code() {
-        let child = Child(
-            std::process::Command::new("/bin/sleep")
-                .arg("30")
-                .spawn()
-                .expect("/bin/sleep"),
-        );
+        let child =
+            Child(spawn_test_child(Command::new("/bin/sleep").arg("30")).expect("/bin/sleep"));
         let token = audit_token_of(child.0.id());
         assert_eq!(u32::try_from(token.pid()).ok(), Some(child.0.id()));
         let facts = CsopsFacts::of(&token);
@@ -1377,11 +1375,17 @@ mod tests {
              </dict></plist>\n"
         );
         std::fs::write(bundle.join("Contents").join("Info.plist"), plist).expect("plist");
-        let signed = std::process::Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-", "--identifier", identifier])
-            .arg(bundle)
-            .output()
-            .expect("codesign");
+        let signed = spawn_test_child(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--identifier", identifier])
+                .arg(bundle)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .expect("spawn codesign")
+        .wait_with_output()
+        .expect("codesign");
         assert!(
             signed.status.success(),
             "codesign: {}",
@@ -1399,17 +1403,18 @@ mod tests {
         let socket = root.path().join("s.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
         let child = Child(
-            std::process::Command::new(bundle.join("Contents/MacOS/swap-peer"))
-                .args([
-                    "--exact",
-                    "ipc::auth::tests::swap_peer_helper",
-                    "--test-threads=1",
-                    "--quiet",
-                ])
-                .env(SWAP_PEER_ENV, &socket)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .expect("the bundled peer"),
+            spawn_test_child(
+                Command::new(bundle.join("Contents/MacOS/swap-peer"))
+                    .args([
+                        "--exact",
+                        "ipc::auth::tests::swap_peer_helper",
+                        "--test-threads=1",
+                        "--quiet",
+                    ])
+                    .env(SWAP_PEER_ENV, &socket)
+                    .stdout(Stdio::null()),
+            )
+            .expect("the bundled peer"),
         );
         let (stream, _) = listener.accept().expect("the peer connects");
         let token = peer_audit_token(stream.as_fd()).expect("token");
