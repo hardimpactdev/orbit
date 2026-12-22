@@ -4414,7 +4414,9 @@ async fn settle_check(
                 } else {
                     let mut repair =
                         format!("{message} Fix the failure and deliver a new commit.\n");
-                    context::report(&mut repair, checked.report.as_ref());
+                    let report = checked.report.map(task_checks::bounded_report);
+                    let output = task_checks::Output::of(&checked.output);
+                    context::evidence(&mut repair, report.as_ref(), Some(&output));
                     repair
                 };
                 let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());

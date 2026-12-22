@@ -5532,7 +5532,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             },
             &Ok(Checked {
                 exit_code: 0,
-                output: marker.into(),
+                output: format!("TOKEN={marker}\n42 checks passed"),
                 report: None,
             }),
         );
@@ -5598,6 +5598,8 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         if role == Role::Reviewer {
             assert!(sent.contains("Write a review receipt"));
             assert!(sent.contains(&format!("delivery handoff 7 of {HEAD}")));
+            assert!(sent.contains("| 42 checks passed") && sent.contains("[REDACTED]"));
+            assert!(state.contains("42 checks passed") && state.contains("[REDACTED]"));
             assert!(!fresh.contains("delivery handoff 7"));
         } else {
             assert!(sent.contains("Write a delivery receipt"));

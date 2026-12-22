@@ -11,7 +11,8 @@
 //! an ordinary `check` failure. The report itself is kept bounded and redacted, as the node sent it ([`CheckReport`]).
 //!
 //! The independent reviewer is told what the check verified ([`Observation`]): the live settlement as it settles, or the
-//! kept row of the same piece of work, delivery and commit when a later prompt is rebuilt. Neither path reads log text into a prompt.
+//! kept row of the same piece of work, delivery and commit when a later prompt is rebuilt. Only the live prompt
+//! carries the bounded, redacted output tail ([`Output`]). Resends use that saved prompt, never a new log read.
 
 use chrono::Utc;
 use orbit_extension::HostResult;
@@ -23,6 +24,11 @@ use crate::store::{sql, ts};
 
 /// The node's answer when the candidate is not the clean, exact commit the check was ordered on.
 const CANDIDATE_UNAVAILABLE: &str = "instance.check_candidate_unavailable";
+
+/// The most lines of a check's output tail an agent is shown: the last ones.
+pub(crate) const OUTPUT_LINES: usize = 64;
+/// The most characters of one output line an agent is shown.
+pub(crate) const OUTPUT_LINE_CHARS: usize = 160;
 
 /// What the Gateway ordered for a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +134,10 @@ impl Settlement {
                 },
                 None,
                 crate::receipt::clip(
-                    &format!("{}: {}", error.code, error.message),
+                    &orbit_redact::redact_credentials(&format!(
+                        "{}: {}",
+                        error.code, error.message
+                    )),
                     crate::receipt::MAX_DIAGNOSIS,
                 ),
             ),
@@ -141,7 +150,7 @@ impl Settlement {
                     report: Some(report),
                     ..
                 }),
-            ) => serde_json::to_string(&report.clone().bounded()).ok(),
+            ) => serde_json::to_string(&bounded_report(report.clone())).ok(),
             _ => None,
         };
         Self {
@@ -155,6 +164,64 @@ impl Settlement {
     }
 }
 
+/// Redact before limiting label characters so a cut or replaced separator cannot hide a credential.
+pub(crate) fn bounded_report(mut report: CheckReport) -> CheckReport {
+    for step in report
+        .steps
+        .iter_mut()
+        .take(orbit_proto::instance_check::REPORT_STEPS)
+    {
+        step.group = orbit_redact::redact_credentials(&step.group);
+        step.step = orbit_redact::redact_credentials(&step.step);
+    }
+    report.bounded()
+}
+
+/// The tail of a check's raw output for review or repair: redacted, every control character replaced, at most
+/// [`OUTPUT_LINES`] lines of at most [`OUTPUT_LINE_CHARS`] characters each. Bounded on its own, whatever the report says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Output {
+    pub lines: Vec<String>,
+    /// Earlier lines left out to keep the last [`OUTPUT_LINES`].
+    pub omitted: usize,
+}
+
+impl Output {
+    pub(crate) fn of(raw: &str) -> Self {
+        let redacted = orbit_redact::redact_credentials(raw);
+        let mut lines: Vec<String> = redacted.lines().map(output_line).collect();
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let leading = lines.iter().take_while(|line| line.is_empty()).count();
+        lines.drain(..leading);
+        let omitted = lines.len().saturating_sub(OUTPUT_LINES);
+        lines.drain(..omitted);
+        Self { lines, omitted }
+    }
+}
+
+/// One output line without control or line separator characters or trailing blanks, cut to [`OUTPUT_LINE_CHARS`].
+fn output_line(text: &str) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let line = line.trim_end();
+    if line.chars().count() <= OUTPUT_LINE_CHARS {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(OUTPUT_LINE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
 /// What the Gateway's check of a delivered candidate verified, as the independent reviewer is told.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Observation {
@@ -165,14 +232,18 @@ pub(crate) struct Observation {
     /// As [`Settlement::of`] names it.
     pub status: String,
     pub exit_code: Option<i64>,
+    pub summary: String,
     /// `check` or `setup` for a failed run.
     pub failure: Option<String>,
     /// The bounded, redacted report of a command run that sent one.
     pub report: Option<CheckReport>,
+    /// The live output tail; `None` when the observation is rebuilt from its kept row, which never holds output.
+    pub output: Option<Output>,
 }
 
 impl Observation {
-    /// The structured check of delivery `handoff` on `commit` as it settles.
+    /// The check of delivery `handoff` on `commit` as it settles: the same settlement [`record`] keeps, and the output
+    /// tail of a run that was not refused.
     pub(crate) fn live(
         handoff: i64,
         commit: &Commit,
@@ -180,9 +251,12 @@ impl Observation {
         result: &HostResult<Checked>,
     ) -> Self {
         let settlement = Settlement::of(run, result);
-        let report = match (run.refusal, result) {
-            (None, Ok(checked)) => checked.report.clone().map(CheckReport::bounded),
-            _ => None,
+        let (report, output) = match (run.refusal, result) {
+            (None, Ok(checked)) => (
+                checked.report.clone().map(bounded_report),
+                Some(Output::of(&checked.output)),
+            ),
+            _ => (None, None),
         };
         Self {
             handoff,
@@ -190,8 +264,10 @@ impl Observation {
             kind: settlement.kind,
             status: settlement.status.to_owned(),
             exit_code: settlement.exit_code,
+            summary: settlement.summary,
             failure: settlement.failure.map(str::to_owned),
             report,
+            output,
         }
     }
 }
@@ -205,7 +281,7 @@ pub(crate) async fn observation(
 ) -> HostResult<Option<Observation>> {
     use crate::database_error as db;
     let rows = sql(
-        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.failure, c.report
+        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.safe_summary, c.failure, c.report
          FROM task_checks c
          JOIN task_handoffs h ON h.id = c.handoff_id AND h.task_id = c.task_id AND h.work_id = c.work_id
                               AND h.kind = 'delivery' AND h.commit_sha = c.commit_sha
@@ -238,12 +314,14 @@ pub(crate) async fn observation(
         kind,
         status,
         exit_code: row.try_get(3).map_err(db)?,
-        failure: row.try_get(4).map_err(db)?,
+        summary: row.try_get(4).map_err(db)?,
+        failure: row.try_get(5).map_err(db)?,
         report: row
-            .try_get::<Option<String>>(5)
+            .try_get::<Option<String>>(6)
             .map_err(db)?
             .and_then(|report| serde_json::from_str::<CheckReport>(&report).ok())
-            .map(CheckReport::bounded),
+            .map(bounded_report),
+        output: None,
     }))
 }
 

@@ -128,8 +128,10 @@ sequenceDiagram
     else a new commit
       G->>I: Run the Project check<br/>tasks.check
       %%> What it does:
-      %%> - a failed check sends the commit, exit code and available structured results to the implementer without log text. After three consecutive failed repairs the task needs attention with reason `check_failed`
+      %%> - a failed check sends the commit, exit code, named step results when available and a bounded, redacted output tail to the implementer. After three consecutive failed repairs the task needs attention with reason `check_failed`
       G->>I: Reviewer agent turn<br/>reviewing
+      %%> What it does:
+      %%> - the reviewer gets the candidate's check summary, named step results when available and a bounded, redacted output tail. The saved prompt preserves that evidence on resend. A new review rebuilt from the stored check has no output tail
       I-->>G: Review receipt<br/>verdict on the checked commit
       alt changes requested, first or second time on this work
         G->>D: Back to running<br/>findings to the implementer · round count +1 · rejected commit kept

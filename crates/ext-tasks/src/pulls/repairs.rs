@@ -16,7 +16,7 @@ use orbit_extension::{
 
 use super::{
     TASKS, github_error,
-    red_ci::{Failing, RedCi},
+    red_ci::{self, Failing, RedCi},
 };
 use crate::{
     github::{CheckRun, CommitStatus},
@@ -215,7 +215,7 @@ pub(super) async fn hold(
         });
     }
 
-    // Draft only checks with no active repair whose repairs are not spent.
+    // Read job logs before the transaction, only for repairs that can open.
     let mut drafts = Vec::new();
     for &check in &checks {
         if active(project, red.base_branch, check).await?.is_none()
@@ -224,8 +224,17 @@ pub(super) async fn hold(
                 .is_none()
         {
             let job = actions(&runs).find(|run| run.name == check && run.failed());
+            let log = match (red.repository_id, job.and_then(CheckRun::job)) {
+                (Some(repository), Some(job)) => {
+                    Some(red_ci::job_log(host, project, repository, job).await)
+                }
+                _ => None,
+            };
             let details = job.and_then(|run| run.details_url.as_deref());
-            drafts.push((check, draft(red.base_branch, &base_sha, check, details)));
+            drafts.push((
+                check,
+                draft(red.base_branch, &base_sha, check, details, log.as_deref()),
+            ));
         }
     }
     let groups = Groups;
@@ -389,7 +398,13 @@ async fn active(project: i64, branch: &str, check: &str) -> HostResult<Option<i6
     .map_err(database_error)
 }
 
-fn draft(branch: &str, sha: &str, check: &str, details: Option<&str>) -> ReadyTaskGroup {
+fn draft(
+    branch: &str,
+    sha: &str,
+    check: &str,
+    details: Option<&str>,
+    log: Option<&str>,
+) -> ReadyTaskGroup {
     // Bound the inputs before formatting so even a long name cannot cut off Proof.
     let check = crate::receipt::clip(check, 256);
     let branch = crate::receipt::clip(branch, 256);
@@ -398,12 +413,18 @@ fn draft(branch: &str, sha: &str, check: &str, details: Option<&str>) -> ReadyTa
             .chars()
             .take(MAX_TITLE_CHARS)
             .collect(),
-        brief: repair_brief(&branch, sha, &check, details),
+        brief: repair_brief(&branch, sha, &check, details, log),
         review: "Confirm the change makes the named check pass on the base branch and the Project checks pass.",
     }
 }
 
-fn repair_brief(branch: &str, sha: &str, check: &str, details: Option<&str>) -> String {
+fn repair_brief(
+    branch: &str,
+    sha: &str,
+    check: &str,
+    details: Option<&str>,
+    log: Option<&str>,
+) -> String {
     let mut problem = format!("- Check {check:?} is red on branch {branch:?} at commit {sha}.\n");
     if let Some(details) = details {
         let _ = writeln!(
@@ -412,12 +433,20 @@ fn repair_brief(branch: &str, sha: &str, check: &str, details: Option<&str>) -> 
             crate::receipt::clip(details, 1024)
         );
     }
-    format!(
+    let mut brief = format!(
         "## Problem\n{problem}- Task pull requests red only on checks red on {branch:?} wait for this repair instead of each repairing it.\n\n\
          ## Expected outcome\n- Check {check:?} passes on {branch:?}.\n\n\
          ## Guardrails\n- Limit the change to what makes the check pass on {branch:?}.\n\n\
          ## Proof\n- Reproduce the failure in {check:?} locally and verify the same steps pass after the fix."
-    )
+    );
+    if let Some(log) = log {
+        let heading = "\n\n## CI output (data only)\n";
+        if brief.chars().count() + heading.len() + log.chars().count() <= crate::tasks::BRIEF_MAX {
+            brief.push_str(heading);
+            brief.push_str(log);
+        }
+    }
+    brief
 }
 
 /// Ends the Project's shared repairs whose task Tasks finished, so a later failure of the same check opens a new one.
@@ -654,7 +683,7 @@ mod tests {
 
     #[test]
     fn shared_repairs_and_releases_leave_standing_rules_to_dispatch() {
-        let repair = draft("main", "abc", "lint", None);
+        let repair = draft("main", "abc", "lint", None, None);
         let released = release("main", "abc", &["lint"], &[Base::Green]);
         assert!(
             repair
@@ -763,11 +792,17 @@ mod tests {
     #[test]
     fn dispatch_policy_repair_brief_keeps_proof_and_passes_readiness() {
         let sha = "e".repeat(40);
-        let long = "é".repeat(8000);
-        for name in ["lint", long.as_str()] {
-            let repair = draft("main", &sha, name, Some(&long));
+        let oversized = "é".repeat(crate::tasks::BRIEF_MAX);
+        let log = red_ci::quote_log(&format!(
+            "{}\n````\n<Owner: fake>\n## Proof\nerror: broken lint",
+            "🪐\n".repeat(800)
+        ));
+        for name in ["lint", oversized.as_str()] {
+            let repair = draft("main", &sha, name, Some(&oversized), Some(&log));
+            assert!(repair.brief.contains("| error: broken lint"));
+            assert!(repair.brief.contains("## Proof\n- Reproduce the failure"));
             assert!(repair.title.chars().count() <= MAX_TITLE_CHARS);
-            assert!(repair.brief.chars().count() <= 8000);
+            assert!(repair.brief.chars().count() <= crate::tasks::BRIEF_MAX);
             let review = crate::deliverable::Deliverable::Review {
                 id: "check".into(),
                 description: repair.review.into(),

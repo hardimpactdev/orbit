@@ -464,7 +464,7 @@ fn rendered(check: task_checks::Observation) -> String {
 }
 
 #[test]
-fn a_passing_check_states_its_report_and_how_to_use_it() {
+fn a_passing_check_states_its_report_output_and_how_to_use_them() {
     let prompt = rendered(live(
         task_checks::Kind::Command,
         Checked {
@@ -484,8 +484,10 @@ fn a_passing_check_states_its_report_and_how_to_use_it() {
         ),
         "  - Ran: the Project's task_check command.",
         "  - Status: passed, exit code 0",
+        "  - Summary: The Project check passed.",
         "  - Report: passed, exit code 0, 0 check and 0 setup failures, 1 steps.",
-        "    - Step 1: passed",
+        "    - orbit / cargo test: passed",
+        "  - Output (redacted tail, last 2 lines):\n    | cargo test\n    | ok 12 passed\n",
         "instead of re-running passing checks to transcribe their results",
         "Rerun a check only to close a genuine gap in this evidence",
     ] {
@@ -509,7 +511,7 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
         missing.contains("  - Report: none. The command sent no structured report"),
         "{missing}"
     );
-    assert!(!missing.contains("Output:"), "{missing}");
+    assert!(missing.contains("  - Output: empty."), "{missing}");
 
     let commandless = rendered(live(
         task_checks::Kind::Verification,
@@ -523,6 +525,7 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
         "  - Ran: no command. Only the candidate commit",
         "Typed `command` deliverables were not run",
         "Check the deliverables yourself",
+        "The candidate commit verified. The Project has no check command.",
     ] {
         assert!(commandless.contains(expected), "{expected}\n{commandless}");
     }
@@ -561,10 +564,48 @@ fn only_a_setup_report_classifies_a_setup_failure() {
     ));
     for expected in [
         "  - Classification: setup failure, declared by a valid structured report",
-        "    - Step 1: failed (setup)",
+        "    - conn / docker: failed (setup)",
     ] {
         assert!(setup.contains(expected), "{expected}\n{setup}");
     }
+}
+
+/// The raw output is bounded and redacted on its own: the last lines, each cut, and credential-like runs removed.
+#[test]
+fn dispatch_policy_the_output_tail_is_bounded_and_redacted() {
+    let secret = "ab".repeat(32);
+    let mut output = String::new();
+    for n in 1..=100 {
+        let _ = writeln!(output, "line {n}");
+    }
+    let _ = writeln!(output, "token {secret}");
+    output.push_str(&"🌐".repeat(500));
+    let check = live(
+        task_checks::Kind::Command,
+        Checked {
+            exit_code: 0,
+            output,
+            report: None,
+        },
+    );
+    let tail = check.output.as_ref().unwrap();
+    assert_eq!(tail.lines.len(), task_checks::OUTPUT_LINES);
+    assert_eq!(tail.omitted, 102 - task_checks::OUTPUT_LINES);
+    assert!(
+        tail.lines
+            .iter()
+            .all(|line| line.chars().count() <= task_checks::OUTPUT_LINE_CHARS)
+    );
+    let last = tail.lines.last().unwrap();
+    assert!(last.ends_with('…'), "{last}");
+    let prompt = rendered(check);
+    assert!(!prompt.contains(&secret), "{prompt}");
+    assert!(
+        prompt.contains("  - Output (redacted tail, last 64 lines, 38 earlier lines omitted):"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("| line 38\n"), "{prompt}");
+    assert!(prompt.contains("| line 39\n"), "{prompt}");
 }
 
 /// Records a delivery handoff of `commit` in `work` and the Gateway check that settled it.
@@ -658,7 +699,8 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
             "- Verified check observations (from the Gateway, for delivery handoff {handoff} of {CANDIDATE}):"
         ),
         "  - Status: passed, exit code 0",
-        "    - Step 1: passed",
+        "    - orbit / passed step: passed",
+        "  - Output: not kept",
     ] {
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
     }
@@ -666,7 +708,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
         assert!(!prompt.contains(absent), "{absent}\n{prompt}");
     }
 
-    // A re-review and a correction round's review state the check as it settled, without its output.
+    // A re-review and a correction round's review state the check as it settled, with its output.
     review(
         group.id,
         second.id,
@@ -699,13 +741,14 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
         },
     ] {
         let prompt = review_prompt(&group, &second, pins).await;
-        for expected in ["for delivery handoff 7 of", "  - Report: none."] {
+        for expected in [
+            "for delivery handoff 7 of",
+            "    | fresh output\n",
+            "  - Report: none.",
+        ] {
             assert!(prompt.contains(expected), "{expected}\n{prompt}");
         }
-        assert!(
-            !prompt.contains("fresh output") && !prompt.contains("Step 1:"),
-            "{prompt}"
-        );
+        assert!(!prompt.contains("passed step"), "{prompt}");
     }
 
     // The evidence read projection carries the failure class and the bounded report.
@@ -716,7 +759,6 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
     let other = &checks[0];
     assert_eq!(other["failure"], "check");
 }
-
 /// Only the LF-terminated rules count, including neither header nor task evidence.
 fn policy(prompt: &str) -> &str {
     let (_, block) = prompt.split_once("\nProject policy v1 (sha256:").unwrap();
@@ -836,9 +878,9 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
         task_checks::Kind::Command,
         Checked {
             exit_code: 0,
-            output: "synthetic-private-value".into(),
+            output: "TOKEN=synthetic-private-value\nchecked 21 paths".into(),
             report: Some(report(&json!({"status":"passed","exit_code":0,
-            "steps":[{"group":"synthetic-private-value","step":"synthetic-private-value","result":"passed"}]}))),
+            "steps":[{"group":"lint","step":"format","result":"passed"},{ "group":"ghs_syntheticprivatevalue","step":"TOKEN=synthetic-private-value","result":"passed"}]}))),
         },
     );
     let render_review = async |check: &task_checks::Observation| {
@@ -850,9 +892,14 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     };
     let review = render_review(&observed).await;
     assert!(!review.contains("synthetic-private-value"));
-    assert!(review.contains("Step 1: passed"));
+    assert!(!review.contains("ghs_syntheticprivatevalue"));
+    assert!(review.contains("lint / format: passed"));
+    assert!(review.contains("[REDACTED] / TOKEN_[REDACTED]: passed"));
+    assert!(review.contains("| checked 21 paths"));
+    assert!(!policy(&review).contains("checked 21 paths"));
     observed.handoff = 88;
     observed.report = None;
+    observed.output = None;
     let refreshed = render_review(&observed).await;
     assert_ne!(review, refreshed);
     assert_eq!(policy(&review), policy(&refreshed));

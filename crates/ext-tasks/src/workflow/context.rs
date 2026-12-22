@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use orbit_extension::HostResult;
 use orbit_proto::{
     INSTANCE_WORKSPACE,
-    instance_check::{CheckReport, Commit, REPORT_STEPS},
+    instance_check::{CheckReport, Commit},
 };
 use serde_json::json;
 
@@ -18,7 +18,7 @@ use crate::{
     receipt::Finding,
     runner::{self, Runner},
     store::{self as tasks_store, Row},
-    task_checks::{self, Kind, Observation},
+    task_checks::{self, Kind, Observation, Output},
 };
 
 /// Where Conn Server records a macOS task checkout: `/srv` maps to `/Users/Shared/srv` there.
@@ -286,6 +286,8 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
         let _ = write!(out, ", exit code {code}");
     }
     out.push('\n');
+    let summary = orbit_redact::redact_credentials(&check.summary);
+    let _ = writeln!(out, "  - Summary: {}", crate::receipt::bounded(&summary));
     match check.failure.as_deref() {
         Some("setup") => out.push_str(
             "  - Classification: setup failure, declared by a valid structured report; no code change fixes it.\n",
@@ -296,10 +298,11 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
     if check.report.is_none() && check.kind == Kind::Command {
         out.push_str("  - Report: none. The command sent no structured report, so no step results or setup classification are known.\n");
     }
-    report(out, check.report.as_ref());
+    evidence(out, check.report.as_ref(), check.output.as_ref());
 }
 
-pub(super) fn report(out: &mut String, report: Option<&CheckReport>) {
+/// Reviewers and repair turns see the same bounded diagnostics, outside the policy.
+pub(super) fn evidence(out: &mut String, report: Option<&CheckReport>, output: Option<&Output>) {
     if let Some(report) = report {
         let _ = writeln!(
             out,
@@ -308,15 +311,41 @@ pub(super) fn report(out: &mut String, report: Option<&CheckReport>) {
             report.exit_code,
             report.failures.check,
             report.failures.setup,
-            report.steps.len().min(REPORT_STEPS)
+            report.steps.len()
         );
-        for (index, step) in report.steps.iter().take(REPORT_STEPS).enumerate() {
-            let _ = write!(out, "    - Step {}: {}", index + 1, text(&step.result));
+        for step in &report.steps {
+            let _ = write!(
+                out,
+                "    - {} / {}: {}",
+                step.group,
+                step.step,
+                text(&step.result)
+            );
             if let Some(class) = &step.failure {
                 let _ = write!(out, " ({})", text(class));
             }
             out.push('\n');
         }
+    }
+    match output {
+        Some(output) if output.lines.is_empty() => out.push_str("  - Output: empty.\n"),
+        Some(output) => {
+            let _ = write!(
+                out,
+                "  - Output (redacted tail, last {} lines",
+                output.lines.len()
+            );
+            if output.omitted > 0 {
+                let _ = write!(out, ", {} earlier lines omitted", output.omitted);
+            }
+            out.push_str("):\n");
+            for line in &output.lines {
+                let _ = writeln!(out, "    | {line}");
+            }
+        }
+        None => out.push_str(
+            "  - Output: not kept; only the prompt queued as the check settled shows it.\n",
+        ),
     }
 }
 

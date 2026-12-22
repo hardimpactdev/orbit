@@ -105,6 +105,7 @@ async fn assert_kept_check(task: i64, prompt: &str, commit: &Commit) {
     for expected in [
         "  - Status: passed, exit code 0",
         "  - Report: none.",
+        "  - Output: not kept",
         "Write a review receipt",
         "instead of re-running passing checks",
     ] {
