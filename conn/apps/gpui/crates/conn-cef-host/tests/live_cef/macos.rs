@@ -3352,6 +3352,7 @@ fn collect(proxy: &HostProxy, window: Duration) -> Vec<HostToClient> {
 }
 
 /// Like [`wait_event`], but keeps every event it skips in `log`.
+#[track_caller]
 fn wait_logged<T>(
     proxy: &HostProxy,
     log: &mut Vec<HostToClient>,
@@ -3393,6 +3394,7 @@ fn refused_locked<T: std::fmt::Debug>(result: Result<T, ProxyError>, label: &str
 }
 
 /// Waits for a `Rejected` of `page` for `reason`, keeping what it skips.
+#[track_caller]
 fn wait_rejected(
     proxy: &HostProxy,
     log: &mut Vec<HostToClient>,
@@ -3549,11 +3551,17 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
         "the other page is not locked"
     );
 
-    // (6) The page's alert of the value reaches the controller without its text.
-    let dialog = wait_logged(&session.proxy, &mut log, |event| match event {
+    // (6) The page's alert of the value reaches the controller without its text. The page raises
+    // it 50 ms after the fill, so on a slow machine it may already have been logged by one of the
+    // waits above.
+    let page_dialog = |event: &HostToClient| match event {
         HostToClient::Dialog(dialog) if dialog.page == id => Some(dialog.clone()),
         _ => None,
-    });
+    };
+    let dialog = match log.iter().find_map(page_dialog) {
+        Some(dialog) => dialog,
+        None => wait_logged(&session.proxy, &mut log, page_dialog),
+    };
     assert_eq!(
         dialog.kind,
         DialogKind::Alert {
