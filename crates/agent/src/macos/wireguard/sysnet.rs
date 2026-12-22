@@ -302,46 +302,6 @@ fn dns_script(dns: &DnsConfig, ifname: &str) -> Option<String> {
     Some(script)
 }
 
-/// Builds the `route add` / `route change` / `route delete` recovery step for a single promoted
-/// Cluster LAN peer `/32` host route on `ifname`.
-pub fn host_route_add_step(ip: Ipv4Addr, ifname: &str) -> Step {
-    let net = format!("{ip}/32");
-    Step {
-        up: SysCommand::new(
-            ROUTE,
-            &["-q", "-n", "add", "-inet", &net, "-interface", ifname],
-        ),
-        replace: Some(RouteReplace {
-            change: SysCommand::new(
-                ROUTE,
-                &["-q", "-n", "change", "-inet", &net, "-interface", ifname],
-            ),
-            delete_existing: SysCommand::new(ROUTE, &["-q", "-n", "delete", "-inet", &net]),
-        }),
-        undo: Some(host_route_delete_cmd(ip, ifname)),
-    }
-}
-
-/// Builds the `route delete` command for a Cluster LAN peer `/32` host route on `ifname`.
-pub fn host_route_delete_cmd(ip: Ipv4Addr, ifname: &str) -> SysCommand {
-    let net = format!("{ip}/32");
-    SysCommand::new(
-        ROUTE,
-        &["-q", "-n", "delete", "-inet", &net, "-interface", ifname],
-    )
-}
-
-/// Installs one `/32` host route to `ifname`, recovering from stale `EEXIST` routes via `change`
-/// or `delete` + retry `add`.
-pub fn add_host_route(sys: &dyn SysNet, ip: Ipv4Addr, ifname: &str) -> Result<(), String> {
-    run_step(sys, &host_route_add_step(ip, ifname))
-}
-
-/// Removes one `/32` host route from `ifname`.
-pub fn remove_host_route(sys: &dyn SysNet, ip: Ipv4Addr, ifname: &str) -> Result<(), String> {
-    sys.run(&host_route_delete_cmd(ip, ifname)).map(|_| ())
-}
-
 /// Runs a single setup step, recovering cleanly from leftover route `EEXIST` via `route change` or
 /// `route delete` + retry `add`.
 fn run_step(sys: &dyn SysNet, step: &Step) -> Result<(), String> {

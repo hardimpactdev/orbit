@@ -47,7 +47,7 @@ pub enum LanPhase {
     /// still matches, whose handshake is fresh, and whose OS endpoint route has not changed.
     Probe,
     /// Promote LAN peers with a fresh handshake and active OS endpoint route to their `/32`
-    /// `AllowedIPs` and utun route; remove any LAN peer without one so traffic keeps going through
+    /// `AllowedIPs` in the engine; remove any LAN peer without one so traffic keeps going through
     /// the hub.
     Settle,
 }
@@ -67,9 +67,9 @@ pub enum ProbeOutcome {
 /// Outcome of settling Cluster LAN peers after the one-shot probe deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleOutcome {
-    /// Dynamic peer set and `/32` routes did not change.
+    /// Dynamic peers and their engine routes did not change.
     Unchanged,
-    /// Dynamic peer set or `/32` routes changed (promoted or removed) and settle is complete.
+    /// Dynamic peers or their engine routes changed (promoted or removed) and settle is complete.
     Changed,
     /// At least one probing peer's endpoint route changed during the probe window, so its session
     /// was reset and re-probed; the controller must arm one fresh one-shot settle deadline.
@@ -127,11 +127,7 @@ pub struct MacLanPlan {
     /// Existing dynamic LAN peers whose boringtun session must be reset before re-probing
     /// (changed endpoint, or promoted/probing peer whose route disappeared/changed or handshake expired).
     pub reset_keys: BTreeSet<[u8; 32]>,
-    /// Promoted `/32` host routes to add on `utun` (not yet installed).
-    pub add_routes: Vec<Ipv4Addr>,
-    /// Previously installed `/32` host routes to remove from `utun`.
-    pub remove_routes: Vec<Ipv4Addr>,
-    /// Recorded endpoint routes to persist for promoted LAN peers (keyed by base64 public key).
+    /// Endpoint routes for promoted LAN peers (keyed by base64 public key).
     pub routes: BTreeMap<String, EndpointRoute>,
     /// Endpoint routes recorded at probe start for currently probing peers (keyed by base64 public key).
     pub probing_routes: BTreeMap<String, EndpointRoute>,
@@ -252,7 +248,6 @@ pub struct PlanInput<'a> {
     pub static_keys: &'a BTreeSet<[u8; 32]>,
     pub own_public_key: Option<[u8; 32]>,
     pub live: &'a [LiveLanPeer],
-    pub installed_lan_routes: &'a BTreeSet<Ipv4Addr>,
     pub recorded_routes: &'a BTreeMap<String, EndpointRoute>,
     pub probing_routes: &'a BTreeMap<String, EndpointRoute>,
     pub current_routes: &'a BTreeMap<[u8; 32], Option<EndpointRoute>>,
@@ -407,18 +402,6 @@ pub fn plan_lan_peers(input: &PlanInput<'_>, phase: LanPhase) -> MacLanPlan {
         }
     }
 
-    let desired_promoted_ips: BTreeSet<Ipv4Addr> =
-        peers.iter().filter_map(|p| p.allowed_ip).collect();
-    let remove_routes: Vec<Ipv4Addr> = input
-        .installed_lan_routes
-        .difference(&desired_promoted_ips)
-        .copied()
-        .collect();
-    let add_routes: Vec<Ipv4Addr> = desired_promoted_ips
-        .difference(input.installed_lan_routes)
-        .copied()
-        .collect();
-
     let outcome = if active_desired_count == 0 {
         ProbeOutcome::Idle
     } else if peers.iter().any(|p| p.allowed_ip.is_none()) {
@@ -430,8 +413,6 @@ pub fn plan_lan_peers(input: &PlanInput<'_>, phase: LanPhase) -> MacLanPlan {
     MacLanPlan {
         peers,
         reset_keys,
-        add_routes,
-        remove_routes,
         routes,
         probing_routes,
         outcome,
@@ -1739,7 +1720,6 @@ mod tests {
                 static_keys: &BTreeSet::new(),
                 own_public_key: None,
                 live: &[live],
-                installed_lan_routes: &BTreeSet::new(),
                 recorded_routes: &pinned,
                 probing_routes: &pinned,
                 current_routes: &BTreeMap::from([(peer.public_key, current)]),
@@ -1814,7 +1794,6 @@ mod tests {
         ]);
 
         // Phase 1 (Probe): adds beast and shark with empty AllowedIPs and keepalive 25; skips hub and self.
-        let empty_set = BTreeSet::new();
         let empty_routes = BTreeMap::new();
         let p1 = plan_lan_peers(
             &PlanInput {
@@ -1822,7 +1801,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(own_key),
                 live: &[],
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &empty_routes,
                 current_routes: &current_routes,
@@ -1836,13 +1814,11 @@ mod tests {
                 .iter()
                 .all(|p| p.allowed_ip.is_none() && p.keepalive == 25)
         );
-        assert!(p1.add_routes.is_empty());
-        assert!(p1.remove_routes.is_empty());
         assert!(p1.reset_keys.is_empty());
         assert_eq!(p1.probing_routes.get(&beast_b64), Some(&lan_route));
 
         // Phase 2 (Settle): beast completed handshake after probe start on the probe-start route,
-        // shark did not. beast is promoted to /32 (with utun route + recorded endpoint route);
+        // shark did not. beast is promoted to /32 (with recorded endpoint route);
         // shark is removed.
         let live_after_probe = vec![
             LiveLanPeer {
@@ -1868,7 +1844,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(own_key),
                 live: &live_after_probe,
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &p1.probing_routes,
                 current_routes: &current_routes,
@@ -1878,8 +1853,6 @@ mod tests {
         assert_eq!(p2.peers.len(), 1);
         assert_eq!(p2.peers[0].public_key, beast_key);
         assert_eq!(p2.peers[0].allowed_ip, Some(Ipv4Addr::new(10, 44, 0, 10)));
-        assert_eq!(p2.add_routes, vec![Ipv4Addr::new(10, 44, 0, 10)]);
-        assert!(p2.remove_routes.is_empty());
         assert_eq!(p2.routes.get(&beast_b64), Some(&lan_route));
         assert!(p2.probing_routes.is_empty());
 
@@ -1893,14 +1866,12 @@ mod tests {
             probe_started_at: Duration::from_secs(10),
             last_handshake_monotonic: Some(Duration::from_secs(12)),
         }];
-        let installed = BTreeSet::from([Ipv4Addr::new(10, 44, 0, 10)]);
         let p3 = plan_lan_peers(
             &PlanInput {
                 desired: &desired,
                 static_keys: &static_keys,
                 own_public_key: Some(own_key),
                 live: &live_promoted,
-                installed_lan_routes: &installed,
                 recorded_routes: &p2.routes,
                 probing_routes: &empty_routes,
                 current_routes: &current_routes,
@@ -1909,8 +1880,6 @@ mod tests {
         );
         assert_eq!(p3.outcome, ProbeOutcome::NeedsSettle);
         assert!(p3.reset_keys.is_empty());
-        assert!(p3.add_routes.is_empty());
-        assert!(p3.remove_routes.is_empty());
         assert_eq!(p3.peers[0].allowed_ip, Some(Ipv4Addr::new(10, 44, 0, 10)));
         assert_eq!(p3.peers[1].allowed_ip, None);
 
@@ -1926,7 +1895,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(own_key),
                 live: &live_promoted,
-                installed_lan_routes: &installed,
                 recorded_routes: &p2.routes,
                 probing_routes: &p3.probing_routes,
                 current_routes: &changed_routes,
@@ -1935,8 +1903,6 @@ mod tests {
         );
         assert_eq!(p4.outcome, ProbeOutcome::NeedsSettle);
         assert!(p4.reset_keys.contains(&beast_key));
-        assert_eq!(p4.remove_routes, vec![Ipv4Addr::new(10, 44, 0, 10)]);
-        assert!(p4.add_routes.is_empty());
         assert!(p4.peers.iter().all(|p| p.allowed_ip.is_none()));
         assert!(p4.routes.is_empty());
 
@@ -1948,7 +1914,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(own_key),
                 live: &live_promoted,
-                installed_lan_routes: &installed,
                 recorded_routes: &p2.routes,
                 probing_routes: &empty_routes,
                 current_routes: &gone_routes,
@@ -1956,7 +1921,6 @@ mod tests {
             LanPhase::Probe,
         );
         assert!(p5.reset_keys.contains(&beast_key));
-        assert_eq!(p5.remove_routes, vec![Ipv4Addr::new(10, 44, 0, 10)]);
         assert!(p5.peers.iter().all(|p| p.allowed_ip.is_none()));
 
         // Phase 6 (Expired handshake > 180 s -> demote and reset for fresh probe).
@@ -1974,7 +1938,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(own_key),
                 live: &live_expired,
-                installed_lan_routes: &installed,
                 recorded_routes: &p2.routes,
                 probing_routes: &empty_routes,
                 current_routes: &current_routes,
@@ -1982,17 +1945,15 @@ mod tests {
             LanPhase::Probe,
         );
         assert!(p_expired.reset_keys.contains(&beast_key));
-        assert_eq!(p_expired.remove_routes, vec![Ipv4Addr::new(10, 44, 0, 10)]);
         assert!(p_expired.peers.iter().all(|p| p.allowed_ip.is_none()));
 
-        // Phase 7 (Empty order clears all dynamic peers and removes installed /32 routes).
+        // Phase 7 (Empty order clears all dynamic peers and recorded endpoint routes).
         let p6 = plan_lan_peers(
             &PlanInput {
                 desired: &[],
                 static_keys: &static_keys,
                 own_public_key: Some(own_key),
                 live: &live_promoted,
-                installed_lan_routes: &installed,
                 recorded_routes: &p2.routes,
                 probing_routes: &p4.probing_routes,
                 current_routes: &BTreeMap::new(),
@@ -2001,7 +1962,6 @@ mod tests {
         );
         assert_eq!(p6.outcome, ProbeOutcome::Idle);
         assert!(p6.peers.is_empty());
-        assert_eq!(p6.remove_routes, vec![Ipv4Addr::new(10, 44, 0, 10)]);
         assert!(p6.routes.is_empty());
         assert!(p6.probing_routes.is_empty());
     }
@@ -2010,7 +1970,6 @@ mod tests {
     fn roaming_between_probe_and_settle_never_promotes_old_handshake() {
         let (beast_b64, beast_key) = key_b64(10);
         let static_keys = BTreeSet::new();
-        let empty_set = BTreeSet::new();
         let empty_routes = BTreeMap::new();
         let desired = validate_order(&WireGuardLanPeers {
             lan_ip: None,
@@ -2031,7 +1990,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: None,
                 live: &[],
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &empty_routes,
                 current_routes: &routes_a,
@@ -2058,7 +2016,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: None,
                 live: &live_handshook_on_a,
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &probe_a.probing_routes,
                 current_routes: &routes_b,
@@ -2066,7 +2023,6 @@ mod tests {
             LanPhase::Probe,
         );
         assert!(probe_after_roam.reset_keys.contains(&beast_key));
-        assert!(probe_after_roam.add_routes.is_empty());
         assert_eq!(probe_after_roam.peers[0].allowed_ip, None);
         assert_eq!(
             probe_after_roam.probing_routes.get(&beast_b64),
@@ -2081,7 +2037,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: None,
                 live: &live_handshook_on_a,
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &probe_a.probing_routes,
                 current_routes: &routes_b,
@@ -2089,7 +2044,6 @@ mod tests {
             LanPhase::Settle,
         );
         assert!(settle_after_roam.reset_keys.contains(&beast_key));
-        assert!(settle_after_roam.add_routes.is_empty());
         assert_eq!(settle_after_roam.outcome, ProbeOutcome::NeedsSettle);
         assert_eq!(settle_after_roam.peers.len(), 1);
         assert_eq!(settle_after_roam.peers[0].allowed_ip, None);
@@ -2113,7 +2067,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: None,
                 live: &live_stale_hs,
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &settle_after_roam.probing_routes,
                 current_routes: &routes_b,
@@ -2121,7 +2074,6 @@ mod tests {
             LanPhase::Settle,
         );
         assert!(settle_stale.peers.is_empty());
-        assert!(settle_stale.add_routes.is_empty());
 
         // 4. Only once a fresh handshake completes on B after B's probe started does settle promote.
         let live_fresh_on_b = vec![LiveLanPeer {
@@ -2138,7 +2090,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: None,
                 live: &live_fresh_on_b,
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &settle_after_roam.probing_routes,
                 current_routes: &routes_b,
@@ -2150,7 +2101,6 @@ mod tests {
             settle_on_b.peers[0].allowed_ip,
             Some(Ipv4Addr::new(10, 44, 0, 10))
         );
-        assert_eq!(settle_on_b.add_routes, vec![Ipv4Addr::new(10, 44, 0, 10)]);
         assert_eq!(settle_on_b.routes.get(&beast_b64), Some(&route_b));
     }
 
@@ -2160,7 +2110,6 @@ mod tests {
         let (nick_b64, nick_key) = key_b64(10);
         let (studio_b64, studio_key) = key_b64(11);
         let static_keys = BTreeSet::from([hub_key]);
-        let empty_set = BTreeSet::new();
         let empty_routes = BTreeMap::new();
 
         let nick_desired = validate_order(&WireGuardLanPeers {
@@ -2192,7 +2141,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(nick_key),
                 live: &[],
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &empty_routes,
                 current_routes: &nick_routes,
@@ -2205,7 +2153,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(studio_key),
                 live: &[],
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &empty_routes,
                 current_routes: &studio_routes,
@@ -2238,7 +2185,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(nick_key),
                 live: &nick_live,
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &nick_probe.probing_routes,
                 current_routes: &nick_routes,
@@ -2251,7 +2197,6 @@ mod tests {
                 static_keys: &static_keys,
                 own_public_key: Some(studio_key),
                 live: &studio_live,
-                installed_lan_routes: &empty_set,
                 recorded_routes: &empty_routes,
                 probing_routes: &studio_probe.probing_routes,
                 current_routes: &studio_routes,
@@ -2844,7 +2789,6 @@ mod tests {
             live: Vec<LiveLanPeer>,
             probing_routes: BTreeMap<String, EndpointRoute>,
             recorded_routes: BTreeMap<String, EndpointRoute>,
-            installed_routes: BTreeSet<Ipv4Addr>,
             current_routes: BTreeMap<[u8; 32], Option<EndpointRoute>>,
             probes: usize,
             settles: usize,
@@ -2854,7 +2798,6 @@ mod tests {
             live: Vec::new(),
             probing_routes: BTreeMap::new(),
             recorded_routes: BTreeMap::new(),
-            installed_routes: BTreeSet::new(),
             current_routes: BTreeMap::from([
                 (peer_a_key, Some(route_a1.clone())),
                 (peer_b_key, Some(route_b.clone())),
@@ -2876,17 +2819,8 @@ mod tests {
                     last_handshake_monotonic: None,
                 })
                 .collect();
-            let changed = new_live != st.live
-                || !plan.reset_keys.is_empty()
-                || !plan.add_routes.is_empty()
-                || !plan.remove_routes.is_empty();
+            let changed = new_live != st.live || !plan.reset_keys.is_empty();
             st.live = new_live;
-            for ip in &plan.remove_routes {
-                st.installed_routes.remove(ip);
-            }
-            for ip in &plan.add_routes {
-                st.installed_routes.insert(*ip);
-            }
             st.recorded_routes = plan.routes;
             st.probing_routes = plan.probing_routes;
             changed
@@ -2935,7 +2869,6 @@ mod tests {
                             static_keys: &static_keys,
                             own_public_key: Some(own_key),
                             live: &st.live,
-                            installed_lan_routes: &st.installed_routes,
                             recorded_routes: &st.recorded_routes,
                             probing_routes: &st.probing_routes,
                             current_routes: &st.current_routes,
@@ -2960,7 +2893,6 @@ mod tests {
                             static_keys: &static_keys,
                             own_public_key: Some(own_key),
                             live: &st.live,
-                            installed_lan_routes: &st.installed_routes,
                             recorded_routes: &st.recorded_routes,
                             probing_routes: &st.probing_routes,
                             current_routes: &st.current_routes,
@@ -3015,7 +2947,7 @@ mod tests {
             assert_eq!(st.settles, 2);
             assert!(st.live.is_empty(), "both unreachable peers must be removed");
             assert!(st.probing_routes.is_empty());
-            assert!(st.installed_routes.is_empty());
+            assert!(st.recorded_routes.is_empty());
         }
         assert_eq!(state_notifies.load(Ordering::SeqCst), 2);
 
