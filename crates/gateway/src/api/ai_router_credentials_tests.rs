@@ -148,7 +148,12 @@ async fn live_nats_proxy_merge_disabled_models_keep_linux_credentials() {
         let ([node, _], (id, _, _)) = fleet(&live, &keys).await;
         // A fresh Gateway must serve Linux credentials before any model setup.
         crate::extensions::reconcile_runtime("ai-router").await;
-        live.gateway.flush().await.unwrap();
+        // The node requests on a separate connection. A socket flush can finish
+        // before NATS processes the Gateway's SUB, so wait for a reply on that connection.
+        live.gateway
+            .request("$JS.API.INFO", Default::default())
+            .await
+            .expect("NATS processed the Gateway's credential subscription");
         let (key, _) = issued(&node, id).await;
         enable_models().await;
         assert_eq!(issued(&node, id).await.0, key);
