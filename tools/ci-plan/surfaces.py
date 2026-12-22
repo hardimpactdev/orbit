@@ -329,7 +329,7 @@ CONN_INERT = (
 # Top-level entries outside conn/ that Orbit's planner already understands (or ignores on
 # purpose, as before the import). A new top-level entry is unknown and runs everything.
 ORBIT_KNOWN = (
-    "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "scripts/**", "swamp/**", "tools/**",
+    "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "proofs/**", "scripts/**", "swamp/**", "tools/**",
     ".agents/**", ".claude/**", ".config/**", ".github/**", "contracts/**",
     "AGENTS.md", "AGENTS.orbit.md", "CLAUDE.md", "README.md", "LICENSE", ".gitignore", "t3.json",
     "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", *TRUSTED_PROSE,
