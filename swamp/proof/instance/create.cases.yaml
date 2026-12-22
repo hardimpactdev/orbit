@@ -621,7 +621,12 @@ cases:
           operation_seconds: 14400
           expect:
             status: 202
-            operation: [{path: status, equals: succeeded}]
+            # This public copy is unrestricted, even though its name begins with task-.
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.instance_id, equals: "${retried}"}
+              - {path: result.phases.container.state, equals: skipped}
+              - {path: result.phases.fleet.state, equals: done}
       - api:
           method: DELETE
           path: "instances/${one}"

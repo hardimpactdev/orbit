@@ -295,8 +295,10 @@ struct ThreadView: View {
             openedAt = Date()
             store.openThread(threadId)
         }
-        .task(id: "\(threadId)|\(store.providersRevision)|\(snapshot?.modelLabel ?? "")") {
-            modelPicker = await store.modelPicker(threadId: threadId)
+        .task(id: feedSignature(threadId, store.identityEpoch, store.providersRevision,
+                                snapshot?.modelInstanceId, snapshot?.modelLabel)) {
+            let result = await store.modelPicker(threadId: threadId)
+            if !Task.isCancelled { modelPicker = result }
         }
         .sheet(isPresented: $showingModelPicker) {
             ModelPickerSheet(store: store, threadId: threadId)
@@ -460,6 +462,11 @@ struct ThreadView: View {
         return rows
     }
 
+    private var composerModel: ComposerModel {
+        ComposerModel(picker: modelPicker, fallback: snapshot?.modelLabel,
+                      executedModel: snapshot?.activeExecutedModel)
+    }
+
     private var composerSignature: Int {
         feedSignature(
             threadId,
@@ -468,8 +475,7 @@ struct ThreadView: View {
             isWorking,
             readingHistory,
             Int(viewSize.height.rounded()),
-            modelPicker?.selectedDriver,
-            modelPicker?.selectedLabel ?? snapshot?.modelLabel,
+            composerModel,
             theme.themeId
         )
     }
@@ -487,8 +493,7 @@ struct ThreadView: View {
             isWorking: isWorking,
             readingHistory: readingHistory,
             viewHeight: viewSize.height,
-            modelDriver: modelPicker?.selectedDriver,
-            modelLabel: modelPicker?.selectedLabel ?? snapshot?.modelLabel,
+            model: composerModel,
             onModelChip: { showingModelPicker = true },
             onSendReply: { sendDraft() }
         )

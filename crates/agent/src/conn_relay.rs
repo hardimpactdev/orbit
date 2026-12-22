@@ -16,8 +16,9 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile, Work};
 use orbit_proto::rpc::{
-    AnnotationDeliver, AnnotationDeliverReply, TaskHistory, TaskHistoryReply, TaskMetrics,
-    TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork,
+    AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply, TaskHistory,
+    TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply,
+    TaskWork,
 };
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -54,6 +55,7 @@ pub async fn wait_for_connect(state: &mut watch::Receiver<(u64, bool)>) {
 /// Hub's call budget includes opening the prompt session.
 const PROMPT_DEADLINE: Duration = Duration::from_secs(45);
 const DELIVERY_UNAVAILABLE: &str = "conn.unavailable: Conn could not deliver the annotation";
+const CATALOG_UNAVAILABLE: &str = "conn.unavailable: Conn did not acknowledge the model catalog";
 const ENVIRONMENT_MISMATCH: &str = "conn.environment_mismatch: Conn serves another environment";
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -80,7 +82,7 @@ pub trait Instances: Send + Sync + 'static {
     fn receipt(&self, instance: u64, handoff: &str) -> impl Future<Output = ReceiptFile> + Send;
 }
 
-/// Prompt sessions for annotation owners, including ordinary development Instances.
+/// Prompt sessions for Agent deliveries to running guests, including ordinary development Instances.
 pub trait AnnotationSessions {
     fn annotation_session(
         &self,
@@ -113,6 +115,63 @@ impl<I> Relay<I> {
         })
     }
 
+    async fn delivery_session(
+        &self,
+        instance_id: Option<u64>,
+        environment: &str,
+        host_prompt: impl FnOnce(&str) -> Result<Session, String> + Send + 'static,
+        unavailable: &'static str,
+    ) -> Result<Session, &'static str>
+    where
+        I: AnnotationSessions,
+    {
+        let session = match instance_id {
+            Some(id) => self.instances.annotation_session(id).await,
+            None => {
+                let environment = environment.to_owned();
+                tokio::task::spawn_blocking(move || host_prompt(&environment))
+                    .await
+                    .map_err(|_| unavailable)?
+            }
+        }
+        .map_err(|error| {
+            if error.starts_with("conn.environment_mismatch:") {
+                ENVIRONMENT_MISMATCH
+            } else {
+                unavailable
+            }
+        })?;
+        session
+            .verify_environment(&self.http, environment, unavailable)
+            .await?;
+        Ok(session)
+    }
+
+    /// Sends only public model metadata to a verified, already running Conn Server.
+    pub async fn model_catalog_deliver(
+        &self,
+        call: ModelCatalogDeliver,
+        host_prompt: impl FnOnce(&str) -> Result<Session, String> + Send + 'static,
+    ) -> Result<ModelCatalogReply, String>
+    where
+        I: AnnotationSessions,
+    {
+        tokio::time::timeout(PROMPT_DEADLINE, async {
+            let session = self
+                .delivery_session(
+                    call.instance_id,
+                    &call.environment_id,
+                    host_prompt,
+                    CATALOG_UNAVAILABLE,
+                )
+                .await?;
+            session.model_catalog(&self.http, &call).await
+        })
+        .await
+        .map_err(|_| CATALOG_UNAVAILABLE)?
+        .map_err(str::to_owned)
+    }
+
     /// Forwards one delivery to the owning Factory. Only host deliveries run the
     /// blocking host Station lookup. Instance sessions never start a container.
     pub async fn annotation_deliver(
@@ -124,22 +183,14 @@ impl<I> Relay<I> {
         I: AnnotationSessions,
     {
         tokio::time::timeout(PROMPT_DEADLINE, async {
-            let session = match call.instance_id {
-                Some(id) => self.instances.annotation_session(id).await,
-                None => {
-                    let environment = call.environment_id.clone();
-                    tokio::task::spawn_blocking(move || host_prompt(&environment))
-                        .await
-                        .map_err(|_| DELIVERY_UNAVAILABLE)?
-                }
-            }
-            .map_err(|error| {
-                if error.starts_with("conn.environment_mismatch:") {
-                    ENVIRONMENT_MISMATCH
-                } else {
-                    DELIVERY_UNAVAILABLE
-                }
-            })?;
+            let session = self
+                .delivery_session(
+                    call.instance_id,
+                    &call.environment_id,
+                    host_prompt,
+                    DELIVERY_UNAVAILABLE,
+                )
+                .await?;
             session.deliver(&self.http, &call).await
         })
         .await

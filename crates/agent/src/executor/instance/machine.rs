@@ -574,6 +574,8 @@ struct Container<'a> {
     /// Only a deploy fetch can establish the trusted main revision for root tooling.
     tool_commit: Option<String>,
     source: Option<Source>,
+    /// Minted only by an exclusive Incus copy in this create, never recovered from the container.
+    fresh_task: Option<nested::FreshTask>,
     agent_home_files: Option<Vec<AgentHomeFile>>,
     seed_archive: Option<SeedArchive>,
     application: String,
@@ -638,6 +640,7 @@ impl<'a> Container<'a> {
             deploy_origin: DeployOrigin::Manual,
             tool_commit: None,
             source: None,
+            fresh_task: None,
             agent_home_files: None,
             seed_archive: None,
             application: WORKSPACE.to_owned(),
@@ -1120,6 +1123,27 @@ impl Container<'_> {
     }
 }
 
+// Restricted clones can carry arbitrary home files. The task extension reserves its own branch
+// and installs its executable receipt helper before handing the workspace to an agent.
+pub(super) fn task_bootstrap(
+    name: &str,
+    branch: Option<&str>,
+    files: Option<&[AgentHomeFile]>,
+) -> bool {
+    let Some((id, nonce)) = name.strip_prefix("task-").and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    id.parse::<i64>().is_ok_and(|id| id > 0)
+        && nonce.len() == 32
+        && uuid::Uuid::try_parse(nonce).is_ok()
+        && branch == Some(name)
+        && files.is_some_and(|files| {
+            files
+                .iter()
+                .any(|file| file.path == ".orbit/orbit-receipt" && file.executable)
+        })
+}
+
 impl Machine for Container<'_> {
     fn container_exists(&mut self) -> Result<bool, ActionError> {
         Ok(incus::exists(&self.project, &self.name)?)
@@ -1163,6 +1187,7 @@ impl Machine for Container<'_> {
                             snapshot: &pair.snapshot,
                         },
                         Some((&inner.pool, fleet.memory().to_owned())),
+                        false,
                     )?;
                     "adopt"
                 }
@@ -1192,7 +1217,14 @@ impl Machine for Container<'_> {
                 } else {
                     None
                 };
-                copy_seed(
+                let task = inner.is_some()
+                    && src.replica.is_some()
+                    && task_bootstrap(
+                        &self.instance_name,
+                        self.branch.as_deref(),
+                        self.agent_home_files.as_deref(),
+                    );
+                self.fresh_task = copy_seed(
                     &self.ctx.roles,
                     &self.project,
                     self.id,
@@ -1203,6 +1235,7 @@ impl Machine for Container<'_> {
                         snapshot: &src.snapshot,
                     },
                     limits,
+                    task,
                 )?;
                 "seed"
             }
@@ -1216,6 +1249,21 @@ impl Machine for Container<'_> {
         )?;
         self.copy_ms = (inner_copy_ms, root_copy_ms, runtime.elapsed().as_millis());
         Ok(from.to_owned())
+    }
+
+    fn rollback_fresh_task(&mut self) -> Result<(), ActionError> {
+        let Some(task) = self.fresh_task.take() else {
+            return Ok(());
+        };
+        let (Some(inner), Some(fleet)) = (self.inner(), &self.nested) else {
+            return Err("missing task fleet".into());
+        };
+        let mut outer = nested::Running {
+            project: &self.project,
+            name: &self.name,
+        };
+        task.rollback(&self.ctx.roles, &inner, fleet, &mut outer, None)?;
+        super::forget_development(self.ctx, self.id, &self.project, &self.name)
     }
 
     fn start_container(&mut self) -> Result<(), ActionError> {

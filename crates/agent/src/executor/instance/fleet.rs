@@ -72,7 +72,7 @@ pid=$(systemctl show --value -p MainPID orbit-agent.service 2>/dev/null)
 true
 "#;
 
-const UNHEALTHY: &str = "instance.nested_fleet_unhealthy";
+pub(super) const UNHEALTHY: &str = "instance.nested_fleet_unhealthy";
 
 /// Maximum interval between probes and cumulative sleep budgets, excluding the reads themselves.
 const HEALTH_PAUSE: Duration = Duration::from_secs(5);

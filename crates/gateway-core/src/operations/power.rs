@@ -430,6 +430,7 @@ pub async fn record_awake(state: &AppState, i: &Instance) -> Result<(), String> 
     idb::set_power(i.id, power::AWAKE, Utc::now())
         .await
         .map_err(db_err)?;
+    state.catalog_ready.instance(i.id).await;
     crate::db::annotations::Resend::Instance(i.id)
         .after_commit()
         .await;

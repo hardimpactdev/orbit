@@ -728,7 +728,7 @@ fn stage_store(fake: &orbit_incus::fake::Fake) -> Store {
     }
 }
 
-// The fake records the clone request but does not populate container status or snapshot lists.
+// Staged imports in the fake can omit the container status and snapshot lists.
 pub(super) fn staged_instance(
     store: &Store,
     name: &str,
@@ -739,7 +739,7 @@ pub(super) fn staged_instance(
         .query_optional::<Value>(&path, deadline(5))
         .map_err(incus_error)?;
     Ok(meta.map(|c| incus::Present {
-        status: "Stopped".into(),
+        status: c["status"].as_str().unwrap_or("Stopped").into(),
         config: serde_json::from_value(c["config"].clone()).unwrap(),
         snapshots: vec![],
     }))
@@ -1561,4 +1561,43 @@ fn source_waits_expire_and_stay_bounded() {
     relay::prune(&mut waiters, later);
     assert_eq!(waiters.len(), 255);
     assert!(!waiters.contains_key(&pending));
+}
+
+/// A verified pair on the destination. A refresh can retake the same seed under a new generation.
+pub(in crate::executor::instance) fn task_replica(fake: &orbit_incus::fake::Fake) -> Verified {
+    let store = stage_store(fake);
+    let p = plan();
+    let name = replica::container(p.generation);
+    fake.insert(
+        &format!("/1.0/instances/{name}?project=nested"),
+        json!({"status":"Stopped","config":{(MARK):p.generation}}),
+    );
+    let seed = json!({"name":p.snapshot, "created_at":"2026-01-01T00:00:00Z", "config":{}});
+    fake.insert(
+        &store.path(Part::Inner, &replica::volume(p.generation), &p.snapshot),
+        seed.clone(),
+    );
+    let mut root = seed;
+    root["stateful"] = json!(false);
+    root["profiles"] = json!([]);
+    root["devices"] = json!({"root":{"type":"disk","path":"/","pool":"pool"}});
+    fake.insert(&store.path(Part::Container, &name, &p.snapshot), root);
+    Verified {
+        generation: p.generation,
+        identity: store
+            .identity(
+                &name,
+                Some(&replica::volume(p.generation)),
+                &p.snapshot,
+                false,
+            )
+            .unwrap(),
+    }
+}
+
+pub(in crate::executor::instance) fn check_task_copy(
+    fake: &orbit_incus::fake::Fake,
+    verified: &Verified,
+) -> Result<(), ActionError> {
+    check_copy_in(&stage_store(fake), &plan().snapshot, verified, true, 3)
 }

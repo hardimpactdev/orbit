@@ -1216,8 +1216,18 @@ pub(super) fn check_copy(
         return Err(invalid());
     }
     let store = Store::new(ctx, nested)?;
+    check_copy_in(&store, snapshot, verified, nested, id)
+}
+
+fn check_copy_in(
+    store: &Store,
+    snapshot: &str,
+    verified: &Verified,
+    nested: bool,
+    id: u64,
+) -> Result<(), ActionError> {
     let marker = format!("{}/{}/{}", store.project, verified.container(), snapshot);
-    if let Some(c) = incus::instance(&store.project, &super::container_name(id))?
+    if let Some(c) = store.instance(&super::container_name(id))?
         && c.config.get("user.source_snapshot") != Some(&marker)
     {
         return Err(ActionError::coded(
@@ -1225,7 +1235,7 @@ pub(super) fn check_copy(
             "An earlier copy used a different generation.",
         ));
     }
-    let c = incus::instance(&store.project, &verified.container())?.ok_or_else(invalid)?;
+    let c = store.instance(&verified.container())?.ok_or_else(invalid)?;
     if c.status != "Stopped" || c.config.get(MARK) != Some(&verified.generation.to_string()) {
         return Err(invalid());
     }
@@ -1313,4 +1323,4 @@ pub(in crate::executor) fn test_close(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

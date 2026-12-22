@@ -9316,9 +9316,15 @@ public struct FfiModelPicker: Equatable, Hashable {
      */
     public var selectedDriver: String?
     /**
-     * The thread's model name, for the chip's accessibility label.
+     * Applied selection for the chip, independent of any pending edits.
      */
     public var selectedLabel: String?
+    public var selectedVersion: String?
+    public var selectedUpdateHint: String?
+    /**
+     * The settings controls retain the exact selection, even for search-only releases.
+     */
+    public var editingRow: FfiModelPickerRow?
     public var sections: [FfiModelPickerSection]
     /**
      * The sheet's confirm button saves (`Save`) rather than closes (`Done`).
@@ -9336,14 +9342,20 @@ public struct FfiModelPicker: Equatable, Hashable {
          * The thread's provider driver, for the chip's icon (`ProviderIcon`).
          */selectedDriver: String?, 
         /**
-         * The thread's model name, for the chip's accessibility label.
-         */selectedLabel: String?, sections: [FfiModelPickerSection], 
+         * Applied selection for the chip, independent of any pending edits.
+         */selectedLabel: String?, selectedVersion: String?, selectedUpdateHint: String?, 
+        /**
+         * The settings controls retain the exact selection, even for search-only releases.
+         */editingRow: FfiModelPickerRow?, sections: [FfiModelPickerSection], 
         /**
          * The sheet's confirm button saves (`Save`) rather than closes (`Done`).
          */hasPending: Bool) {
         self.loaded = loaded
         self.selectedDriver = selectedDriver
         self.selectedLabel = selectedLabel
+        self.selectedVersion = selectedVersion
+        self.selectedUpdateHint = selectedUpdateHint
+        self.editingRow = editingRow
         self.sections = sections
         self.hasPending = hasPending
     }
@@ -9367,6 +9379,9 @@ public struct FfiConverterTypeFfiModelPicker: FfiConverterRustBuffer {
                 loaded: FfiConverterBool.read(from: &buf), 
                 selectedDriver: FfiConverterOptionString.read(from: &buf), 
                 selectedLabel: FfiConverterOptionString.read(from: &buf), 
+                selectedVersion: FfiConverterOptionString.read(from: &buf), 
+                selectedUpdateHint: FfiConverterOptionString.read(from: &buf), 
+                editingRow: FfiConverterOptionTypeFfiModelPickerRow.read(from: &buf), 
                 sections: FfiConverterSequenceTypeFfiModelPickerSection.read(from: &buf), 
                 hasPending: FfiConverterBool.read(from: &buf)
         )
@@ -9376,6 +9391,9 @@ public struct FfiConverterTypeFfiModelPicker: FfiConverterRustBuffer {
         FfiConverterBool.write(value.loaded, into: &buf)
         FfiConverterOptionString.write(value.selectedDriver, into: &buf)
         FfiConverterOptionString.write(value.selectedLabel, into: &buf)
+        FfiConverterOptionString.write(value.selectedVersion, into: &buf)
+        FfiConverterOptionString.write(value.selectedUpdateHint, into: &buf)
+        FfiConverterOptionTypeFfiModelPickerRow.write(value.editingRow, into: &buf)
         FfiConverterSequenceTypeFfiModelPickerSection.write(value.sections, into: &buf)
         FfiConverterBool.write(value.hasPending, into: &buf)
     }
@@ -9404,8 +9422,10 @@ public struct FfiModelPickerRow: Equatable, Hashable {
     public var instanceId: String
     public var model: String
     public var label: String
+    public var version: String?
+    public var updateHint: String?
     /**
-     * The sub-provider, or empty.
+     * The concrete id for an explicit family release, otherwise the sub-provider or empty.
      */
     public var subtitle: String
     public var controls: [FfiModelControl]
@@ -9418,9 +9438,9 @@ public struct FfiModelPickerRow: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(instanceId: String, model: String, label: String, 
+    public init(instanceId: String, model: String, label: String, version: String?, updateHint: String?, 
         /**
-         * The sub-provider, or empty.
+         * The concrete id for an explicit family release, otherwise the sub-provider or empty.
          */subtitle: String, controls: [FfiModelControl], isDefault: Bool, isLegacy: Bool, 
         /**
          * The checkmark: the pending pick, else the thread's model.
@@ -9428,6 +9448,8 @@ public struct FfiModelPickerRow: Equatable, Hashable {
         self.instanceId = instanceId
         self.model = model
         self.label = label
+        self.version = version
+        self.updateHint = updateHint
         self.subtitle = subtitle
         self.controls = controls
         self.isDefault = isDefault
@@ -9454,6 +9476,8 @@ public struct FfiConverterTypeFfiModelPickerRow: FfiConverterRustBuffer {
                 instanceId: FfiConverterString.read(from: &buf), 
                 model: FfiConverterString.read(from: &buf), 
                 label: FfiConverterString.read(from: &buf), 
+                version: FfiConverterOptionString.read(from: &buf), 
+                updateHint: FfiConverterOptionString.read(from: &buf), 
                 subtitle: FfiConverterString.read(from: &buf), 
                 controls: FfiConverterSequenceTypeFfiModelControl.read(from: &buf), 
                 isDefault: FfiConverterBool.read(from: &buf), 
@@ -9466,6 +9490,8 @@ public struct FfiConverterTypeFfiModelPickerRow: FfiConverterRustBuffer {
         FfiConverterString.write(value.instanceId, into: &buf)
         FfiConverterString.write(value.model, into: &buf)
         FfiConverterString.write(value.label, into: &buf)
+        FfiConverterOptionString.write(value.version, into: &buf)
+        FfiConverterOptionString.write(value.updateHint, into: &buf)
         FfiConverterString.write(value.subtitle, into: &buf)
         FfiConverterSequenceTypeFfiModelControl.write(value.controls, into: &buf)
         FfiConverterBool.write(value.isDefault, into: &buf)
@@ -17154,6 +17180,11 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
     public var title: String?
     public var branch: String?
     public var modelLabel: String?
+    public var modelInstanceId: String?
+    /**
+     * Only the active attempt's reported model, independent of catalog refreshes.
+     */
+    public var activeExecutedModel: String?
     public var entries: [FfiTimelineEntry]
     /**
      * Replies on their way from this device, in send order, under the queue (the device
@@ -17212,7 +17243,10 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
          */hasEarlier: Bool, loadingEarlier: Bool, hasNewer: Bool, loadingNewer: Bool, 
         /**
          * Last completed direct navigation. Delivered atomically with the destination rows.
-         */historyRequestId: String?, historyFailed: Bool, threadId: String, projectId: String?, title: String?, branch: String?, modelLabel: String?, entries: [FfiTimelineEntry], 
+         */historyRequestId: String?, historyFailed: Bool, threadId: String, projectId: String?, title: String?, branch: String?, modelLabel: String?, modelInstanceId: String?, 
+        /**
+         * Only the active attempt's reported model, independent of catalog refreshes.
+         */activeExecutedModel: String?, entries: [FfiTimelineEntry], 
         /**
          * Replies on their way from this device, in send order, under the queue (the device
          * outbox). The thread's own row for one replaces it.
@@ -17257,6 +17291,8 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
         self.title = title
         self.branch = branch
         self.modelLabel = modelLabel
+        self.modelInstanceId = modelInstanceId
+        self.activeExecutedModel = activeExecutedModel
         self.entries = entries
         self.outbox = outbox
         self.feedDetails = feedDetails
@@ -17302,6 +17338,8 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
                 title: FfiConverterOptionString.read(from: &buf), 
                 branch: FfiConverterOptionString.read(from: &buf), 
                 modelLabel: FfiConverterOptionString.read(from: &buf), 
+                modelInstanceId: FfiConverterOptionString.read(from: &buf), 
+                activeExecutedModel: FfiConverterOptionString.read(from: &buf), 
                 entries: FfiConverterSequenceTypeFfiTimelineEntry.read(from: &buf), 
                 outbox: FfiConverterSequenceTypeFfiOutboxRow.read(from: &buf), 
                 feedDetails: FfiConverterDictionaryStringTypeFfiFeedDetail.read(from: &buf), 
@@ -17333,6 +17371,8 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.title, into: &buf)
         FfiConverterOptionString.write(value.branch, into: &buf)
         FfiConverterOptionString.write(value.modelLabel, into: &buf)
+        FfiConverterOptionString.write(value.modelInstanceId, into: &buf)
+        FfiConverterOptionString.write(value.activeExecutedModel, into: &buf)
         FfiConverterSequenceTypeFfiTimelineEntry.write(value.entries, into: &buf)
         FfiConverterSequenceTypeFfiOutboxRow.write(value.outbox, into: &buf)
         FfiConverterDictionaryStringTypeFfiFeedDetail.write(value.feedDetails, into: &buf)
@@ -26840,6 +26880,30 @@ fileprivate struct FfiConverterOptionTypeFfiImageInfo: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiImageInfo.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiModelPickerRow: FfiConverterRustBuffer {
+    typealias SwiftType = FfiModelPickerRow?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiModelPickerRow.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiModelPickerRow.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

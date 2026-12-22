@@ -133,6 +133,8 @@ pub(crate) mod tests {
             title: None,
             branch: None,
             model_label: None,
+            model_instance_id: None,
+            active_executed_model: None,
             feed_details: Default::default(),
             delegated_task_ids: Default::default(),
             entries: vec![FfiTimelineEntry::Assistant {

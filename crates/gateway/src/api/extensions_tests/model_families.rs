@@ -144,12 +144,58 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let server = crate::nats_auth::tests::Live::boot().await;
+    let agent_key = nkeys::KeyPair::new_user();
+    let server = crate::nats_auth::tests::Live::start(&[("peer", &agent_key)]).await;
+    let agent = server.node("peer", &agent_key).await;
+    let mut calls = agent
+        .subscribe(orbit_proto::subject::rpc("alt", "peer"))
+        .await
+        .unwrap();
+    agent.flush().await.unwrap();
+    let seal = orbit_proto::seal::SealKey::generate();
     let nats = server.gateway.clone();
     let js = async_nats::jetstream::new(nats.clone());
-    let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
+    let app = crate::app::testing_mcp_with(move |state| {
+        state.nats = nats.clone();
+        state.bus = Arc::new(crate::bus::Bus::new(nats.clone(), "alt"));
+    });
     app.scope(async || {
         let s = state(&app).await;
+        let now = chrono::Utc::now();
+        crate::db::insert_node("peer", "192.0.2.11", &[], now)
+            .await
+            .unwrap();
+        crate::db::record_seal_key("peer", &seal.public())
+            .await
+            .unwrap();
+        crate::db::conn::upsert_node_env(
+            "peer",
+            "host",
+            "host",
+            "https://peer.test",
+            "synthetic-admin",
+            None,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        s.presence.test_put(crate::presence::test_beat("peer"), now);
+        let mut receipt = async |revision: u64| {
+            let msg = timeout(LIMIT, calls.next()).await.unwrap().unwrap();
+            let order: orbit_proto::Order = serde_json::from_slice(&msg.payload).unwrap();
+            assert_eq!(order.kind, orbit_proto::rpc::kind::MODEL_CATALOG_DELIVER);
+            let params = order.open("peer", &seal).unwrap();
+            assert!(!params.to_string().contains("private"));
+            assert!(!params.to_string().contains("synthetic-admin"));
+            assert_eq!(params["environment_id"], "host");
+            assert_eq!(params["catalog"]["revision"], revision);
+            let ack = json!({"ok":{"revision":revision, "applied":true}});
+            agent
+                .publish(msg.reply.unwrap(), ack.to_string().into())
+                .await
+                .unwrap();
+        };
         let cases: Value = serde_json::from_str(FIXTURE).unwrap();
         let setup = async || {
             let (status, _) = call(
@@ -187,16 +233,19 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             next(1).await["catalog"]["families"][0]["effective"],
             "gpt-6.3-astra"
         );
+        receipt(1).await;
         phase.store(1, Ordering::SeqCst);
         setup().await;
         assert_eq!(
             next(2).await["catalog"]["families"][0]["effective"],
             "gpt-6.10-astra"
         );
+        receipt(2).await;
         let pin = cases["pin"]["request"].clone();
         let pinned = patch(pin.clone()).await;
         assert_eq!(pinned.0, StatusCode::OK);
         assert_eq!(next(3).await, pinned.1);
+        receipt(3).await;
         assert_eq!(patch(pin).await, pinned);
         for request in [
             cases["invalid"]["request"].clone(),
@@ -219,6 +268,8 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         let snapshot_key = "snapshot";
         let mut snapshots = bucket.watch(snapshot_key).await.unwrap();
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        // Starting the collector replays the pin even with no new public event.
+        receipt(3).await;
         let refreshed = timeout(LIMIT, snapshots.next())
             .await
             .unwrap()
@@ -231,6 +282,7 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         phase.store(3, Ordering::SeqCst);
         setup().await;
         let missing = next(4).await;
+        receipt(4).await;
         assert_eq!(
             missing["catalog"]["families"],
             cases["unavailable"]["answer"]["catalog"]["families"]
@@ -246,9 +298,11 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         );
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         assert_eq!(call(&s, Method::GET, PATH, None).await.1, missing);
+        receipt(4).await;
         let cleared = patch(cases["clear"]["request"].clone()).await;
         assert_eq!(cleared.0, StatusCode::OK);
         assert_eq!(next(5).await, cleared.1);
+        receipt(5).await;
         assert_eq!(
             cleared.1["catalog"]["families"],
             cases["clear"]["answer"]["catalog"]["families"]

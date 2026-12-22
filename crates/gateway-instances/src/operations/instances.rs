@@ -243,6 +243,7 @@ pub async fn create(
                 out["power"] = sleep["power"].clone();
                 out["sleep"] = sleep["sleep"].clone();
             }
+            state.catalog_ready.instance(id).await;
             Ok(out)
         }
         // As Orbit: a failed create withdraws the Instance's Route; the record stays for the destroy.

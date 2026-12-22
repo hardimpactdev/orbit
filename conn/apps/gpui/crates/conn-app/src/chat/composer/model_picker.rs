@@ -6,6 +6,7 @@
 //! that `picker_settings` draws. Search covers the model column only.
 
 use conn_theme::{Appearance, Rgba, Tokens};
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -123,6 +124,17 @@ pub(super) fn picker_colors(tokens: &Tokens) -> PickerColors {
         muted: hsla(tokens.muted_foreground),
         warning: hsla(tokens.warning),
     }
+}
+
+/// The version stays secondary even when the pill is hovered or the row is selected.
+pub(super) fn version_label(version: String, tokens: &Tokens) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .text_size(px(13.0))
+        .line_height(px(20.0))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(hsla(tokens.muted_foreground))
+        .child(version)
 }
 
 /// Shell size the window and the room around the composer allow.
@@ -412,13 +424,25 @@ pub(super) fn render_model_picker(
         }));
     } else {
         for (idx, model) in models.iter().enumerate() {
-            let is_active = model.slug == view.active_model
+            let presentation = model.presentation();
+            let selection = model.picker_selection(view.query).to_owned();
+            let is_active = (selection == view.active_model || model.slug == view.active_model)
                 && view
                     .active_instance_id
                     .is_none_or(|id| id == model.instance_id);
             let is_highlighted = idx == view.highlighted_index;
             let instance_id = model.instance_id.clone();
-            let slug = model.slug.clone();
+            // Search results name the concrete id they pin, even for an unversioned family.
+            let detail = if is_searching && model.family.is_some() {
+                Some(model.slug.clone())
+            } else {
+                presentation.update_hint.clone()
+            };
+            let mut row_label = presentation.full_label();
+            if let Some(detail) = &detail {
+                row_label.push_str(", ");
+                row_label.push_str(detail);
+            }
             let is_favorite = view.catalog.is_favorite(model);
             let group_name = SharedString::from(format!(
                 "model-picker-row-group-{}-{}",
@@ -477,36 +501,34 @@ pub(super) fn render_model_picker(
                     "model-picker-row-{}-{}",
                     model.instance_id, model.slug
                 )))
+                .test_support()
                 .a11y(
                     gpui_kit::Role::ListBoxOption,
                     format!(
                         "composer.model-picker.model.{}.{}",
                         model.instance_id, model.slug
                     ),
-                    model.display_label(),
+                    row_label.clone(),
                 )
                 .aria_selected(is_active)
                 .flex()
-                .flex_row()
+                .flex_col()
                 .flex_none()
-                .items_center()
-                .gap(px(8.0))
+                .justify_center()
                 .w_full()
                 .min_w_0()
-                .h(px(MODEL_ROW_HEIGHT_PX))
+                .h(px(
+                    MODEL_ROW_HEIGHT_PX + if detail.is_some() { 16.0 } else { 0.0 }
+                ))
+                .when(detail.is_some(), |el| el.conn_tooltip(row_label, tokens))
                 .px(px(8.0))
                 .rounded(px(ROW_RADIUS_PX))
                 .cursor_pointer()
                 .hover(move |s| s.bg(selected_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |composer, _, _, cx| {
-                    composer.pick_model(instance_id.clone(), slug.clone(), cx);
-                }))
-                .child(crate::icons::provider_mark(
-                    &model.driver,
-                    PROVIDER_ICON_PX,
-                    fg,
-                ));
+                    composer.pick_model(instance_id.clone(), selection.clone(), cx);
+                }));
 
             if is_highlighted {
                 row = row.bg(selected_bg);
@@ -514,10 +536,10 @@ pub(super) fn render_model_picker(
 
             let mut label_group = div()
                 .flex()
+                .flex_1()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .flex_1()
                 .min_w_0()
                 .child(
                     div()
@@ -531,8 +553,11 @@ pub(super) fn render_model_picker(
                             FontWeight::NORMAL
                         })
                         .text_color(fg)
-                        .child(model.display_label()),
-                );
+                        .child(presentation.label),
+                )
+                .when_some(presentation.version, |el, version| {
+                    el.child(version_label(version, tokens))
+                });
 
             if let Some(sub) = model.sub_provider.as_deref() {
                 label_group = label_group.child(
@@ -562,12 +587,35 @@ pub(super) fn render_model_picker(
                 );
             }
 
-            row = row.child(label_group).child(star).child(
-                div()
-                    .flex_none()
-                    .size(px(14.0))
-                    .when(is_active, |el| el.child(icons::icon(ICON_CHECK, 14.0, fg))),
-            );
+            let title = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(crate::icons::provider_mark(
+                    &model.driver,
+                    PROVIDER_ICON_PX,
+                    fg,
+                ))
+                .child(label_group)
+                .child(star)
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(14.0))
+                        .when(is_active, |el| el.child(icons::icon(ICON_CHECK, 14.0, fg))),
+                );
+            // Let the hint use the space beneath the star and checkmark.
+            row = row.child(title).when_some(detail, |el, text| {
+                el.child(
+                    div()
+                        .ml(px(PROVIDER_ICON_PX + 8.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(muted)
+                        .child(text),
+                )
+            });
             list = list.child(row);
         }
     }
@@ -761,5 +809,257 @@ mod traits_tests {
         assert_eq!(tiny.shell_height, 256.0);
         let short = PickerGeometry::measure(900.0, 480.0, 736.0);
         assert!((short.shell_height - 226.8).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use std::sync::Arc;
+
+    use conn_state::{ThreadState, providers::ServerConfigState};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Styled as _, TestAppContext};
+    use serde_json::{Value, json};
+
+    use super::{Tokens, hsla, version_label};
+    use crate::chat::picker_settings_shots::config;
+    use crate::ui_tests::{kitchen_sink_shell, mount_app, render_twice};
+
+    const PILL: &str = "chat-composer-model-picker";
+    const OLD: &str = "model-picker-row-claudeAgent-claude-opus-5-5";
+    const NEW: &str = "model-picker-row-claudeAgent-claude-opus-5-6";
+
+    fn statuses(state: &mut Arc<ServerConfigState>, models: Value) {
+        let mut provider =
+            conn_contract::to_json(state.provider("claudeAgent").expect("Claude fixture"));
+        provider["models"] = models;
+        let change = Arc::make_mut(state).apply(
+            serde_json::from_value(json!({
+                "version":1,"type":"providerStatuses","payload":{"providers":[provider]}
+            }))
+            .expect("statuses"),
+        );
+        assert!(change.providers_changed);
+    }
+
+    fn opus(version: &str) -> Value {
+        json!({
+            "slug":format!("claude-opus-{}",version.replace('.', "-")),
+            "name":format!("Claude Opus {version}"), "isCustom":false,
+            "capabilities":{
+                "family":{"key":"opus","label":"Opus","version":version},
+                "optionDescriptors":[{"id":"fastMode","type":"boolean","label":"Fast mode"}]
+            }
+        })
+    }
+
+    #[test]
+    fn model_family_version_is_muted_in_both_themes() {
+        for theme in ["dark-ocean", "t3-code-light"] {
+            let tokens = Tokens::derive(&conn_theme::theme_by_id(theme).expect("built-in theme"));
+            let mut version = version_label("5.5".into(), &tokens);
+            assert_eq!(
+                version.text_style().color,
+                Some(hsla(tokens.muted_foreground))
+            );
+            assert_ne!(version.text_style().color, Some(hsla(tokens.foreground)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn model_family_pill_omits_unreported_version_and_execution(cx: &mut TestAppContext) {
+        let (window, app) = mount_app(cx);
+        let mut config = config();
+        let mut unversioned = opus("5.5");
+        unversioned["capabilities"] = json!({"family":{"key":"opus","label":"Opus"}});
+        statuses(&mut config, json!([unversioned]));
+        let mut shell = kitchen_sink_shell();
+        let selected = shell
+            .threads
+            .iter_mut()
+            .find(|t| t.id == "thread-selected")
+            .expect("selected thread");
+        selected.provider_instance_id = "claudeAgent".into();
+        selected.model_selection.model = json!("claude-opus-5-5");
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.set_server_config_for_test(config.clone(), cx);
+            app.set_thread_for_test(
+                "thread-selected".into(),
+                ThreadState::new("thread-selected"),
+                cx,
+            );
+        });
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, cx| {
+            assert_eq!(w.find(PILL).label(), Some("Opus"));
+            w.click(PILL, cx);
+        })
+        .expect("open unversioned picker");
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, _| {
+            assert_eq!(w.find(OLD).label(), Some("Opus"));
+        })
+        .expect("no inferred version");
+
+        statuses(
+            &mut config,
+            json!([{"name":"Claude Opus 5.5","slug":"claude-opus-5-5","isCustom":false}]),
+        );
+        app.update(cx, |app, cx| app.set_server_config_for_test(config, cx));
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, cx| {
+            assert_eq!(w.find(PILL).label(), Some("Claude Opus 5.5"));
+            assert_eq!(w.find(OLD).label(), Some("Claude Opus 5.5"));
+            w.click(OLD, cx);
+        })
+        .expect("older peer keeps native labels");
+        let selected = cx.read(|cx| {
+            app.read(cx)
+                .chat_for_test()
+                .read(cx)
+                .current_model_selection(cx)
+        });
+        assert_eq!(selected.expect("older peer selection").1, "claude-opus-5-5");
+    }
+
+    #[gpui_kit::test]
+    fn model_family_picker_refresh_keeps_running_pill_and_explicit_search(cx: &mut TestAppContext) {
+        let (window, app) = mount_app(cx);
+        let mut config = config();
+        let mut old = opus("5.5");
+        old["capabilities"]["family"]["newerVersion"] = json!("5.6");
+        statuses(&mut config, json!([old]));
+        let mut shell = kitchen_sink_shell();
+        let selected = shell
+            .threads
+            .iter_mut()
+            .find(|t| t.id == "thread-selected")
+            .expect("selected thread");
+        selected.provider_instance_id = "claudeAgent".into();
+        selected.model_selection.model = json!("claude-opus-5-5");
+        selected.active_run_id = Some("run".into());
+        let mut thread = ThreadState::new("thread-selected");
+        thread.synchronized = true;
+        for (sequence, kind, payload) in [
+            (
+                1,
+                "run.created",
+                json!({
+                    "id":"run","threadId":"thread-selected","ordinal":1,"status":"running",
+                    "providerInstanceId":"claudeAgent","modelSelection":{"instanceId":"claudeAgent","model":"opus"},
+                    "userMessageId":"message", "activeAttemptId":"attempt", "requestedAt":"2026-12-01T12:00:00Z"
+                }),
+            ),
+            (
+                2,
+                "provider-turn.updated",
+                json!({
+                    "id":"turn","ordinal":1,"status":"running","nodeId":"node","providerThreadId":"pt",
+                    "runAttemptId":"attempt","model":"claude-opus-5-5"
+                }),
+            ),
+        ] {
+            thread.apply(serde_json::from_value(json!({
+                "kind":"event","sequence":sequence,
+                "event":{"id":"ev","threadId":"thread-selected","occurredAt":"2026-12-01T12:00:00Z",
+                    "type":kind,"payload":payload}
+            })).expect("thread update"));
+        }
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.set_server_config_for_test(config.clone(), cx);
+            app.set_thread_for_test("thread-selected".into(), thread, cx);
+        });
+        let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, cx| {
+            assert_eq!(
+                w.find(PILL).label(),
+                Some("Opus 5.5, Running claude-opus-5-5, 5.6 available — update CLI, Normal")
+            );
+            w.click(PILL, cx);
+        })
+        .expect("open picker");
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, _| {
+            assert_eq!(
+                w.find(OLD).label(),
+                Some("Opus 5.5, 5.6 available — update CLI")
+            );
+        })
+        .expect("local release and hint");
+
+        old["isLegacy"] = json!(true);
+        old["capabilities"]["family"]["newerVersion"] = Value::Null;
+        statuses(&mut config, json!([old, opus("5.6")]));
+        app.update(cx, |app, cx| {
+            app.set_server_config_for_test(config.clone(), cx)
+        });
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, cx| {
+            assert_eq!(
+                w.find(PILL).label(),
+                Some("Opus 5.5, Running claude-opus-5-5, Normal")
+            );
+            assert!(w.try_find(OLD).is_none());
+            assert_eq!(w.find(NEW).label(), Some("Opus 5.6"));
+            w.click(NEW, cx);
+        })
+        .expect("fresh family pick");
+        composer.update(cx, |c, cx| {
+            c.set_model_option("fastMode".into(), json!(true), cx)
+        });
+        let selection = |cx: &TestAppContext| {
+            composer.read_with(cx, |c, _| c.current_model_selection().expect("selection"))
+        };
+        let (instance, model, options) = selection(cx);
+        assert_eq!((instance.as_str(), model.as_str()), ("claudeAgent", "opus"));
+        assert_eq!(options.expect("option")["fastMode"], true);
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, cx| {
+            assert_eq!(
+                w.find(PILL).label(),
+                Some("Opus 5.6, Running claude-opus-5-5, Fast")
+            );
+            composer.update(cx, |c, cx| {
+                c.model_search_input.update(cx, |input, cx| {
+                    input.set_value("5.5", w, cx);
+                    input.focus(w, cx);
+                })
+            });
+        })
+        .expect("search");
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, cx| {
+            assert_eq!(w.find(OLD).label(), Some("Opus 5.5, claude-opus-5-5"));
+            assert!(w.try_find(NEW).is_none());
+            w.press("enter", cx);
+        })
+        .expect("keyboard picks concrete release");
+        cx.run_until_parked();
+        let (_, model, options) = selection(cx);
+        assert_eq!(model, "claude-opus-5-5");
+        assert_eq!(options.expect("carried option")["fastMode"], true);
+        statuses(&mut config, json!([opus("5.6")]));
+        app.update(cx, |app, cx| app.set_server_config_for_test(config, cx));
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, _| {
+            assert_eq!(
+                w.find(PILL).label(),
+                Some("claude-opus-5-5, Running claude-opus-5-5")
+            );
+        })
+        .expect("report survives removal");
+        assert_eq!(selection(cx).1, "claude-opus-5-5");
+        composer.update(cx, |c, cx| c.close_overlays(cx));
+        app.update(cx, |app, cx| {
+            app.open_thread_hover_for_test("thread-selected", cx)
+        });
+        render_twice(cx, window);
+        cx.update_window(window, |_, w, _| {
+            assert_eq!(w.find("model").label(), Some("Running claude-opus-5-5"));
+        })
+        .expect("active thread preview uses the same report");
     }
 }
