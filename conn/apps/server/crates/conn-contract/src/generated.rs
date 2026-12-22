@@ -19553,9 +19553,161 @@ tagged_union! {
     fallback []
 }
 
+/// Public Hub snapshot carried unchanged inside the Agent's camelCase envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrbitModelCatalog {
+    pub schema_version: u8,
+    pub revision: u64,
+    #[serde(deserialize_with = "catalog_rows")]
+    pub families: Vec<OrbitModelFamily>,
+    #[serde(deserialize_with = "catalog_rows")]
+    pub models: Vec<OrbitCatalogModel>,
+}
+
+// Serde also accepts positional arrays for structs. Require named fields throughout
+// the delivery, preserving duplicate keys for the derived decoders to reject.
+fn catalog_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a catalog object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
+fn catalog_rows<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+    struct Row<T>(#[serde(deserialize_with = "catalog_object")] T);
+
+    let rows = Vec::<Row<T>>::deserialize(deserializer)?;
+    Ok(rows.into_iter().map(|Row(row)| row).collect())
+}
+
+/// Hub selection before intersecting with the executing node's CLI support.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrbitModelFamily {
+    pub provider: String,
+    pub family: String,
+    pub label: String,
+    // All three keys are required, even when their value is null.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub latest: Option<String>,
+    /// Null means unavailable, including when a pinned release disappears.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub effective: Option<String>,
+    /// Only an explicit null permits automatic promotion.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub pin: Option<String>,
+}
+
+/// One concrete Hub model, including search-only entries without a family.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrbitCatalogModel {
+    pub provider: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub legacy: bool,
+}
+
+/// POST /api/orbit/model-catalog. The route checks the bearer, orchestration:operate,
+/// exact orbit-agent-conn-prompt subject and local environment before applying it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrbitModelCatalogDelivery {
+    pub environment_id: String,
+    pub revision: u64,
+    pub catalog: OrbitModelCatalog,
+}
+
+impl<'de> Deserialize<'de> for OrbitModelCatalogDelivery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Envelope {
+            environment_id: String,
+            revision: u64,
+            #[serde(deserialize_with = "catalog_object")]
+            catalog: OrbitModelCatalog,
+        }
+
+        // Never reflect rejected metadata in an HTTP error.
+        let Envelope {
+            environment_id,
+            revision,
+            catalog,
+        } = catalog_object(deserializer)
+            .map_err(|_| D::Error::custom("invalid catalog delivery"))?;
+        if environment_id.trim().is_empty() {
+            return Err(D::Error::custom("missing catalog environment"));
+        }
+        if catalog.schema_version != 1 {
+            return Err(D::Error::custom("unsupported catalog schema"));
+        }
+        if revision != catalog.revision {
+            return Err(D::Error::custom("catalog revision mismatch"));
+        }
+        Ok(Self {
+            environment_id,
+            revision,
+            catalog,
+        })
+    }
+}
+
+/// Success acknowledges the current Hub revision. An identical replay returns applied=false.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrbitModelCatalogAck {
+    pub applied: bool,
+    pub revision: u64,
+}
+
+/// Family metadata for a provider model. The row's slug stays the concrete ID
+/// and isLegacy marks releases available only through explicit selection or search.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelFamily {
+    /// Stable selection key within the provider.
+    pub key: String,
+    pub label: String,
+    /// Locally supported release, omitted for unversioned models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Release available after a CLI update, omitted for operator pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer_version: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerProvidersItemItemModelsItemCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<ProviderModelFamily>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub option_descriptors:
         Option<Vec<ServerProvidersItemItemModelsItemCapabilitiesOptionDescriptorsItem>>,
