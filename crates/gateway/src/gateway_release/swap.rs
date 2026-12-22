@@ -69,6 +69,8 @@ impl Plan {
     }
 
     fn validate_in(&self, layouts: &[Layout; 2]) -> Result<()> {
+        let previous = self.previous_layout.as_ref().unwrap_or(&layouts[0]);
+        let target = self.target_layout.as_ref().unwrap_or(&layouts[0]);
         ensure!(
             install::is_hex(&self.previous, 40)
                 && install::is_hex(&self.target, 40)
@@ -82,9 +84,9 @@ impl Plan {
                     .is_none_or(|path| path.is_absolute())
                 && (self.previous_layout.is_none() || self.restore_from.is_none() || self.rollback)
                 && self.previous_layout.is_some() == self.target_layout.is_some()
-                && self.root == self.previous_layout().root
-                && layouts.contains(self.previous_layout())
-                && layouts.contains(self.target_layout()),
+                && self.root == previous.root
+                && layouts.contains(previous)
+                && layouts.contains(target),
             "invalid Gateway swap plan"
         );
         Ok(())
@@ -224,7 +226,34 @@ async fn continue_swap(
     anyhow::bail!("the transient Gateway swap unit left no result")
 }
 
+struct UnitState {
+    loaded: bool,
+    stopped: bool,
+}
+
+impl UnitState {
+    fn from_show(success: bool, properties: &str) -> Result<Self> {
+        let value = |key| properties.lines().find_map(|line| line.strip_prefix(key));
+        let load = value("LoadState=");
+        // A missing unit can report not-found with a nonzero exit status.
+        let missing = load == Some("not-found");
+        ensure!(
+            success || missing,
+            "could not query the target Gateway unit"
+        );
+        let no_process = match value("MainPID=") {
+            Some(pid) => pid == "0",
+            None => missing,
+        };
+        Ok(Self {
+            loaded: load == Some("loaded"),
+            stopped: no_process && matches!(value("ActiveState="), Some("inactive" | "failed")),
+        })
+    }
+}
+
 trait Host {
+    async fn unit_state(&mut self, layout: &Layout) -> Result<UnitState>;
     async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()>;
     async fn apply_broker_config(&mut self, commit: &str) -> Result<()>;
     fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()>;
@@ -269,8 +298,13 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultR
     // Switching back to the previous Hub intentionally keeps any applied broker config in place:
     // the newer broker config is a superset that the previous Hub accepts.
     let recovery: Result<()> = async {
-        if previous != target || plan.restore_from.is_some() {
-            host.stop(target).await?;
+        // A unit can disappear after preflight. If stop fails, confirm the
+        // target is down before replacing SQLite or starting another writer.
+        if (previous != target || plan.restore_from.is_some())
+            && let Err(stop) = host.stop(target).await
+            && !host.unit_state(target).await?.stopped
+        {
+            return Err(stop.context("could not confirm the target Gateway stopped"));
         }
         if plan.restore_from.is_some() {
             host.undo_restore().await?;
@@ -303,6 +337,19 @@ struct System<'a> {
 }
 
 impl Host for System<'_> {
+    async fn unit_state(&mut self, layout: &Layout) -> Result<UnitState> {
+        let output = systemctl_output(&[
+            "show",
+            "--property=LoadState,ActiveState,MainPID",
+            &layout.service,
+        ])
+        .await?;
+        UnitState::from_show(
+            output.status.success(),
+            std::str::from_utf8(&output.stdout)?,
+        )
+    }
+
     async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()> {
         self.gateway_pid = Some(
             service_pid(layout)
@@ -411,10 +458,14 @@ fn runs_binary(pid: u32, binary: &Path) -> bool {
     exe.is_ok_and(|exe| binary.canonicalize().is_ok_and(|path| path == exe))
 }
 
-async fn systemctl(args: &[&str]) -> Result<Vec<u8>> {
+async fn systemctl_output(args: &[&str]) -> Result<Output> {
     let mut command = Command::new("systemctl");
     command.arg("--no-ask-password").args(args);
-    let output = command_output(command, SYSTEMCTL_TIMEOUT).await?;
+    command_output(command, SYSTEMCTL_TIMEOUT).await
+}
+
+async fn systemctl(args: &[&str]) -> Result<Vec<u8>> {
+    let output = systemctl_output(args).await?;
     ensure!(
         output.status.success(),
         "systemctl {} failed ({})",
@@ -459,9 +510,9 @@ fn read_plan(path: &Path, layouts: &[Layout; 2]) -> Result<Plan> {
     Ok(plan)
 }
 
-async fn worker(path: &Path) -> Result<()> {
-    let plan = read_plan(path, &LAYOUTS)?;
-    for layout in LAYOUTS.iter().filter(|l| l.root != plan.root) {
+async fn worker(path: &Path, layouts: &[Layout; 2]) -> Result<()> {
+    let plan = read_plan(path, layouts)?;
+    for layout in layouts.iter().filter(|l| l.root != plan.root) {
         ensure!(
             !journal(&layout.root, plan.operation).try_exists()?,
             "conflicting Gateway release journals"
@@ -502,6 +553,12 @@ async fn run_worker(plan: &Plan, host: &mut impl Host) -> Result<()> {
             "the target Gateway release changed before the swap"
         );
         host.check_running(previous, &plan.previous).await?;
+        if previous != plan.target_layout() {
+            ensure!(
+                host.unit_state(plan.target_layout()).await?.loaded,
+                "the target Gateway unit is not loaded"
+            );
+        }
         install::write_json(&started, &true)?;
     }
     let result = switch(plan, host, interrupted).await;
@@ -517,7 +574,7 @@ pub(crate) fn main(path: &Path) -> ExitCode {
         .enable_all()
         .build()
         .map_err(anyhow::Error::from)
-        .and_then(|runtime| runtime.block_on(worker(path)));
+        .and_then(|runtime| runtime.block_on(worker(path, &LAYOUTS)));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -601,19 +658,24 @@ mod tests {
 
     #[tokio::test]
     async fn worker_rejects_corrupt_and_invalid_plans_before_locking_or_calling_systemd() {
-        let root = tempfile::tempdir().unwrap();
-        let plan = plan(root.path());
-        let path = plan_path(root.path(), plan.operation);
+        let dir = tempfile::tempdir().unwrap();
+        let layouts = install::layouts(dir.path());
+        let root = &layouts[0].root;
+        let plan = plan(root);
+        let path = plan_path(root, plan.operation);
         let reject = async || {
             let before = std::fs::read(&path).unwrap();
-            let error = FORBID_SYSTEMD.scope((), worker(&path)).await.unwrap_err();
+            let error = FORBID_SYSTEMD
+                .scope((), worker(&path, &layouts))
+                .await
+                .unwrap_err();
             assert_eq!(std::fs::read(&path).unwrap(), before);
             // Only .releases/<operation>/plan.json may exist, even for a dangling flip.
             assert_eq!(
                 std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
                 1
             );
-            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
             error
         };
 
@@ -630,9 +692,11 @@ mod tests {
             },
             Plan {
                 database: "relative.db".into(),
-                ..plan
+                ..plan.clone()
             },
         ] {
+            install::write_json(&path, &plan).unwrap();
+            read_plan(&path, &layouts).expect("a legacy plan in the launching journal is valid");
             install::write_json(&path, &invalid).unwrap();
             assert_eq!(reject().await.to_string(), "invalid Gateway swap plan");
         }
@@ -666,7 +730,10 @@ mod tests {
                 json[field] = value;
             }
             install::write_json(&path, &json).unwrap();
-            FORBID_SYSTEMD.scope((), worker(&path)).await.unwrap_err();
+            FORBID_SYSTEMD
+                .scope((), worker(&path, &LAYOUTS))
+                .await
+                .unwrap_err();
             if let Ok(invalid) = serde_json::from_value::<Plan>(json) {
                 invalid.validate().unwrap_err();
                 FORBID_SYSTEMD
@@ -680,7 +747,10 @@ mod tests {
         plan.validate().unwrap_err();
         // Even a valid plan at the wrong journal path must be refused.
         install::write_json(&path, &valid).unwrap();
-        FORBID_SYSTEMD.scope((), worker(&path)).await.unwrap_err();
+        FORBID_SYSTEMD
+            .scope((), worker(&path, &LAYOUTS))
+            .await
+            .unwrap_err();
         assert!(!path.with_file_name("swap.lock").exists());
     }
 
@@ -689,12 +759,25 @@ mod tests {
         events: Vec<String>,
         units: Vec<String>,
         flip_links: bool,
+        missing_unit: Option<String>,
+        stop_failure: Option<String>,
         database: Option<(PathBuf, Uuid)>,
         unhealthy: Vec<String>,
         broker_config_error: Option<String>,
     }
 
     impl Host for Fake {
+        async fn unit_state(&mut self, layout: &Layout) -> Result<UnitState> {
+            self.units.push(format!("state {}", layout.service));
+            if self.missing_unit.as_ref() == Some(&layout.service) {
+                UnitState::from_show(false, "LoadState=not-found\nActiveState=inactive\n")
+            } else if self.stop_failure.as_ref() == Some(&layout.service) {
+                UnitState::from_show(true, "LoadState=loaded\nActiveState=active\nMainPID=42\n")
+            } else {
+                UnitState::from_show(true, "LoadState=loaded\nActiveState=inactive\nMainPID=0\n")
+            }
+        }
+
         async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()> {
             assert!(install::binary(layout, commit).is_file());
             self.units.push(format!("show {}", layout.service));
@@ -721,6 +804,11 @@ mod tests {
         async fn stop(&mut self, layout: &Layout) -> Result<()> {
             self.units.push(format!("stop {}", layout.service));
             self.events.push("stop".into());
+            ensure!(
+                self.missing_unit.as_ref() != Some(&layout.service)
+                    && self.stop_failure.as_ref() != Some(&layout.service),
+                "target unit stop failed"
+            );
             Ok(())
         }
 
@@ -742,6 +830,10 @@ mod tests {
 
         async fn restart_and_probe(&mut self, layout: &Layout, commit: &str) -> Result<()> {
             self.units.push(format!("restart {}", layout.service));
+            ensure!(
+                self.missing_unit.as_ref() != Some(&layout.service),
+                "target unit restart failed"
+            );
             self.events.push(format!("probe:{commit}"));
             ensure!(
                 !self.unhealthy.iter().any(|bad| bad == commit),
@@ -790,6 +882,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_target_refuses_before_swap_intent_or_stopping_the_previous_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = bridge(&install::layouts(dir.path()), false);
+        let mut host = Fake {
+            missing_unit: Some(plan.target_layout().service.clone()),
+            ..Fake::default()
+        };
+        let error = run_worker(&plan, &mut host).await.unwrap_err();
+        assert_eq!(error.to_string(), "the target Gateway unit is not loaded");
+        assert!(!plan.started_path().exists());
+        assert_eq!(
+            host.units,
+            ["show orbit-gateway.service", "state orbit-hub.service"]
+        );
+        assert!(host.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_target_restart_and_stop_still_recover_the_previous_service() {
+        for interrupted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let plan = bridge(&install::layouts(dir.path()), false);
+            let mut host = Fake {
+                missing_unit: Some(plan.target_layout().service.clone()),
+                flip_links: true,
+                ..Fake::default()
+            };
+            let result = if interrupted {
+                install::write_json(&plan.started_path(), &true).unwrap();
+                run_worker(&plan, &mut host).await.unwrap();
+                after_helper(plan.clone()).await.unwrap().unwrap()
+            } else {
+                // Model a target disappearing between the preflight and restart.
+                switch(&plan, &mut host, false).await
+            };
+            assert_eq!(result.outcome, Outcome::SwitchedBack);
+            assert_eq!(
+                result.error_code.as_deref(),
+                Some("gateway.release_switched_back")
+            );
+            if !interrupted {
+                assert!(host.units.starts_with(&[
+                    "stop orbit-gateway.service".into(),
+                    "restart orbit-hub.service".into(),
+                ]));
+            }
+            assert!(host.units.ends_with(&[
+                "stop orbit-hub.service".into(),
+                "state orbit-hub.service".into(),
+                "restart orbit-gateway.service".into(),
+            ]));
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_never_replaces_sqlite_while_the_target_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = bridge(&install::layouts(dir.path()), true);
+        plan.restore_from = Some(dir.path().join("backup"));
+        let mut host = Fake {
+            stop_failure: Some(plan.target_layout().service.clone()),
+            ..Fake::default()
+        };
+        let result = switch(&plan, &mut host, true).await;
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert_eq!(host.events, ["stop"]);
+        assert_eq!(
+            host.units,
+            ["stop orbit-gateway.service", "state orbit-gateway.service"]
+        );
+    }
+
+    #[tokio::test]
     async fn cross_layout_deploy_and_rollback_keep_the_launchers_journal() {
         let dir = tempfile::tempdir().unwrap();
         let layouts = install::layouts(dir.path());
@@ -817,6 +982,7 @@ mod tests {
                 host.units,
                 [
                     format!("show {}", previous.service),
+                    format!("state {}", target.service),
                     format!("stop {}", previous.service),
                     format!("restart {}", target.service),
                 ]
