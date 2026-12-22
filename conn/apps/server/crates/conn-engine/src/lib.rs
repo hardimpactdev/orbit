@@ -77,7 +77,6 @@ mod shell;
 mod store;
 mod streaming;
 mod streams;
-mod t3_import;
 pub mod task_history;
 pub mod thread_actor;
 mod thread_find;
@@ -112,9 +111,6 @@ pub use retention::{
     compact_v2_storage, configured_retention_days, run_retention_sweep,
 };
 pub use streaming::ResponseStreamingMode;
-pub use t3_import::{
-    ImportProgress, ImportReport, import_t3_state, import_t3_state_with_progress, open_t3_read_only,
-};
 pub use thread_actor::{
     DEFAULT_DRAFT_FLUSH_INTERVAL, DRAFT_FLUSH_MS_ENV, StartTurnInput, StartTurnOutcome,
     SyncSubscription, TURN_STORE_ENV, ThreadActorHub, configured_draft_flush_interval,

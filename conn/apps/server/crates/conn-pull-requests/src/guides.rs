@@ -1,6 +1,6 @@
 //! Review guide rows: stored and read through the `laravel-rust` `PullRequestReviewGuide`
 //! model in `<state-dir>/app.sqlite`, with a read-only legacy fallback to `<state-dir>/review-guides.sqlite`
-//! and T3's `statev2.sqlite` when a pull request has no row in `app.sqlite` yet.
+//! when a pull request has no row in `app.sqlite` yet.
 
 use super::{Failure, operation_error};
 use conn_app_db::{AppHandle, models::PullRequestReviewGuide as StoredReviewGuide};
@@ -21,17 +21,17 @@ pub(super) const OWN_FILE: &str = "review-guides.sqlite";
 
 #[cfg(test)]
 pub(super) async fn load(
-    paths: Vec<PathBuf>,
+    state_dir: PathBuf,
     host: String,
     repository: String,
     number: u32,
 ) -> Result<Value, Failure> {
-    load_with_app(None, paths, host, repository, number).await
+    load_with_app(None, state_dir, host, repository, number).await
 }
 
 pub(super) async fn load_with_app(
     app: Option<&AppHandle>,
-    legacy_paths: Vec<PathBuf>,
+    state_dir: PathBuf,
     host: String,
     repository: String,
     number: u32,
@@ -64,12 +64,7 @@ pub(super) async fn load_with_app(
     }
 
     tokio::task::spawn_blocking(move || {
-        for path in legacy_paths {
-            if let Some(guide) = read_legacy(path, &host, &repository, number)? {
-                return Ok(Some(guide));
-            }
-        }
-        Ok::<_, ReadError>(None)
+        read_legacy(state_dir.join(OWN_FILE), &host, &repository, number)
     })
     .await
     .map_err(|_| operation_error("reviewGuide", "Could not read the stored review guide."))?
@@ -311,7 +306,7 @@ mod tests {
 
         let loaded = load_with_app(
             Some(&app),
-            vec![dir.0.join(OWN_FILE), dir.0.join("statev2.sqlite")],
+            dir.0.clone(),
             "github.com".into(),
             "a/b".into(),
             7,
@@ -344,9 +339,15 @@ mod tests {
             .expect("count rows");
         assert_eq!(count, 1, "upsert replaces row for same PR key");
 
-        let reloaded = load_with_app(Some(&app), vec![], "github.com".into(), "a/b".into(), 7)
-            .await
-            .expect("reload updated guide");
+        let reloaded = load_with_app(
+            Some(&app),
+            dir.0.clone(),
+            "github.com".into(),
+            "a/b".into(),
+            7,
+        )
+        .await
+        .expect("reload updated guide");
         assert_eq!(reloaded, updated, "reloaded guide reflects updated row");
 
         // Enforce 8 MiB size cap on store without clobbering the readable row.
@@ -358,9 +359,15 @@ mod tests {
             err, "The review guide is too large to store.",
             "exact size-cap error preserved"
         );
-        let intact = load_with_app(Some(&app), vec![], "github.com".into(), "a/b".into(), 7)
-            .await
-            .expect("previous guide stays intact");
+        let intact = load_with_app(
+            Some(&app),
+            dir.0.clone(),
+            "github.com".into(),
+            "a/b".into(),
+            7,
+        )
+        .await
+        .expect("previous guide stays intact");
         assert_eq!(
             intact, updated,
             "rejected oversized write must not replace previous guide"
@@ -378,19 +385,6 @@ mod tests {
         let fixture: Value =
             serde_json::from_str(include_str!("guide-fixture.json")).expect("fixture");
         let schema = fixture["schema"].as_str().expect("schema");
-        let stored = fixture["stored"].as_str().expect("stored");
-
-        // Seed T3's statev2.sqlite with PR #7.
-        let t3_path = dir.0.join("statev2.sqlite");
-        let t3_db = Connection::open(&t3_path).expect("open statev2");
-        t3_db.execute_batch(schema).expect("create T3 table");
-        t3_db
-            .execute(
-                "INSERT INTO pull_request_review_guides (host, repository, number, guide_json) VALUES ('github.com', 'a/b', 7, ?1)",
-                [stored],
-            )
-            .expect("insert T3 row");
-        drop(t3_db);
 
         // Seed legacy review-guides.sqlite with PR #8.
         let legacy_path = dir.0.join(OWN_FILE);
@@ -408,23 +402,9 @@ mod tests {
             .expect("insert legacy row");
         drop(legacy_db);
 
-        let legacy_paths = vec![legacy_path.clone(), t3_path.clone()];
-
-        // Fallback reads PR #7 from statev2.sqlite and PR #8 from review-guides.sqlite.
-        let from_t3 = load_with_app(
-            Some(&app),
-            legacy_paths.clone(),
-            "github.com".into(),
-            "a/b".into(),
-            7,
-        )
-        .await
-        .expect("fallback to statev2");
-        assert_eq!(from_t3, fixture["guide"], "reads T3 statev2 fallback");
-
         let from_legacy = load_with_app(
             Some(&app),
-            legacy_paths.clone(),
+            dir.0.clone(),
             "github.com".into(),
             "a/b".into(),
             8,
@@ -439,22 +419,22 @@ mod tests {
         // Once stored in app.sqlite, app.sqlite takes precedence over legacy databases.
         let mut newer = fixture["guide"].clone();
         newer["headSha"] = json!("app-sqlite-head");
-        store(&app, "github.com".into(), "a/b".into(), 7, newer.clone())
+        store(&app, "github.com".into(), "a/b".into(), 8, newer.clone())
             .await
             .expect("store newer guide in app.sqlite");
 
         let preferred = load_with_app(
             Some(&app),
-            legacy_paths,
+            dir.0.clone(),
             "github.com".into(),
             "a/b".into(),
-            7,
+            8,
         )
         .await
         .expect("load preferred guide");
         assert_eq!(
             preferred, newer,
-            "app.sqlite row must take precedence over legacy statev2.sqlite"
+            "app.sqlite row must take precedence over review-guides.sqlite"
         );
 
         app.shutdown().await;

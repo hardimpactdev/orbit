@@ -771,15 +771,6 @@ impl Tx<'_> {
         Ok(seq)
     }
 
-    /// Marks a thread's shell row for the commit to recompute, at a new sequence.
-    pub(crate) fn touch(&mut self, thread_id: &str) {
-        let seq = self.alloc();
-        match self.touched.iter_mut().find(|(id, _)| id == thread_id) {
-            Some(entry) => entry.1 = seq,
-            None => self.touched.push((thread_id.to_owned(), seq)),
-        }
-    }
-
     /// Takes the next turn item position for an item whose text is held and not stored yet
     /// (T3's `TurnItemPositionStore.allocate`). The item gets it when it is written; nothing
     /// changes when the item has a position already. Returns the reserved or existing ordinal.

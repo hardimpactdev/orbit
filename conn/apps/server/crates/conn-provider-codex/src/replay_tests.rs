@@ -54,15 +54,18 @@ fn read(path: String) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
+fn turn_fixture(name: &str) -> Value {
+    serde_json::from_str(&read(format!("testdata/ts/{name}.json"))).unwrap()
+}
+
 pub(crate) struct Replay {
     pub events: Vec<Value>,
     pub skipped: Vec<String>,
 }
 
 pub(crate) fn replay(name: &str) -> (Replay, Vec<Value>, String) {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/{name}.json"))).unwrap();
-    let transcript = read(format!("{dir}/testdata/cli/{name}.ndjson"));
+    let ts: Value = turn_fixture(name);
+    let transcript = read(format!("testdata/cli/{name}.ndjson"));
     let mut mapper = Mapper::new(FixedEnv::default());
     let mut events = Vec::new();
     let mut skipped = Vec::new();
@@ -274,8 +277,7 @@ fn replies_carry_the_users_answers() {
 
 #[test]
 fn a_frame_that_beats_the_turn_start_answer_registers_the_turn() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let mut mapper = Mapper::new(FixedEnv::default());
     mapper.begin_turn("th", &input);
@@ -307,8 +309,7 @@ fn a_frame_that_beats_the_turn_start_answer_registers_the_turn() {
 
 #[test]
 fn a_resumed_threads_old_token_usage_does_not_bind_the_new_turn() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let mut mapper = Mapper::new(FixedEnv::default());
     mapper.begin_turn("th", &input);
@@ -334,8 +335,7 @@ fn ids_for(outs: &[Out]) -> String {
 
 #[test]
 fn a_request_codex_resolved_itself_gets_no_late_answer() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let mut start = ts["startTurn"][0].clone();
     start["runtimePolicy"]["runtimeMode"] = json!("approval-required");
     let input = turn_input(&start);
@@ -372,8 +372,7 @@ fn a_request_codex_resolved_itself_gets_no_late_answer() {
 /// id (`nativeQuestionIds` in T3's CodexAdapterV2). A padded id shows trimmed.
 #[test]
 fn answers_go_back_under_codexs_own_question_ids() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let mut mapper = Mapper::new(FixedEnv::default());
     mapper.begin_turn("th", &input);
@@ -429,8 +428,7 @@ fn answers_go_back_under_codexs_own_question_ids() {
 /// reasoning, plans, commands, approvals, usage, interrupts and failures.
 #[test]
 fn mapper_state_stays_bounded_over_many_turns() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let mut start = ts["startTurn"][0].clone();
     start["runtimePolicy"]["runtimeMode"] = json!("approval-required");
     let input = turn_input(&start);
@@ -515,8 +513,7 @@ fn mapper_state_stays_bounded_over_many_turns() {
 
 #[test]
 fn a_failed_turns_text_loses_its_secrets() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let mut mapper = Mapper::new(FixedEnv::default());
     mapper.begin_turn("th", &input);
@@ -547,9 +544,7 @@ fn a_failed_turns_text_loses_its_secrets() {
 /// answer is cancelled at once.
 #[test]
 fn an_mcp_elicitation_is_an_approval_answered_with_the_forms_option() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let mut ts: Value =
-        serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let mut ts: Value = turn_fixture("simple");
     // Full access answers by itself (below); this turn asks.
     ts["startTurn"][0]["runtimePolicy"]["runtimeMode"] = json!("auto-accept-edits");
     let input = turn_input(&ts["startTurn"][0]);
@@ -628,8 +623,7 @@ fn an_mcp_elicitation_is_an_approval_answered_with_the_forms_option() {
 /// it before the client saw it), also one whose turn id is null: it finds the thread's turn.
 #[test]
 fn full_access_accepts_an_mcp_access_prompt_without_asking() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let mut mapper = Mapper::new(FixedEnv::default());
     mapper.begin_turn("th", &input);
@@ -664,8 +658,7 @@ fn full_access_accepts_an_mcp_access_prompt_without_asking() {
 /// thread's `error` status for Codex (`finalProviderThreadStatus`).
 #[test]
 fn every_codex_turn_end_leaves_the_thread_reusable() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let terminals = |outs: Vec<Out>| -> Vec<Value> {
         outs.into_iter()
@@ -717,8 +710,7 @@ fn feed(mapper: &mut Mapper<FixedEnv>, frames: &[Value]) -> Vec<Out> {
 
 /// A root turn on `th` with command `c1` running.
 fn turn_with_command(mapper: &mut Mapper<FixedEnv>) {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
     let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
     let _ = feed(
@@ -938,8 +930,7 @@ fn only_a_marked_running_command_is_on_the_roster() {
 
 /// Completes root turn `tu{n}` on `th` with command `c{n}` (process `p{n}`) left running.
 fn settle_turn_with_command(mapper: &mut Mapper<FixedEnv>, n: usize) {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
     let turn = format!("tu{n}");
     let _ = mapper.turn_start_result("th", &json!({"turn": {"id": turn, "startedAt": null}}));
@@ -1046,9 +1037,7 @@ fn a_subagent_wakes_its_parent_only_after_a_completed_root_turn() {
         (true, "completed", true),
     ] {
         let mut mapper = Mapper::new(FixedEnv::default());
-        let dir = env!("CARGO_MANIFEST_DIR");
-        let ts: Value =
-            serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+        let ts: Value = turn_fixture("simple");
         mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
         let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
         let _ = feed(
@@ -1094,9 +1083,7 @@ fn a_subagent_wakes_its_parent_only_after_a_completed_root_turn() {
 fn a_shared_close_leaves_a_running_subagent_open() {
     for shared in [true, false] {
         let mut mapper = Mapper::new(FixedEnv::default());
-        let dir = env!("CARGO_MANIFEST_DIR");
-        let ts: Value =
-            serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+        let ts: Value = turn_fixture("simple");
         mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
         let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
         let _ = feed(
@@ -1164,8 +1151,7 @@ fn a_shared_close_leaves_a_running_subagent_open() {
 #[test]
 fn each_deferred_root_terminal_waits_for_its_own_descendants() {
     let mut mapper = Mapper::new(FixedEnv::default());
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let terminals = |out: Vec<Out>| -> Vec<String> {
         out.into_iter()
             .filter_map(|o| match o {
@@ -1210,8 +1196,7 @@ fn each_deferred_root_terminal_waits_for_its_own_descendants() {
 #[test]
 fn a_stops_lineage_reaches_a_settled_subagents_terminal() {
     let mut mapper = Mapper::new(FixedEnv::default());
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
     let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
     let _ = feed(
@@ -1238,9 +1223,8 @@ fn a_stops_lineage_reaches_a_settled_subagents_terminal() {
 
 #[test]
 fn resumed_child_thread_keeps_updating_on_interacted_after_restart() {
-    let dir = env!("CARGO_MANIFEST_DIR");
     let mut mapper = Mapper::new(FixedEnv::default());
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
     let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
     let registered = feed(
@@ -1305,9 +1289,8 @@ fn resumed_child_thread_keeps_updating_on_interacted_after_restart() {
 
 #[test]
 fn interacted_targeting_root_thread_is_not_registered_as_child() {
-    let dir = env!("CARGO_MANIFEST_DIR");
     let mut mapper = Mapper::new(FixedEnv::default());
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
     let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
     let outs = feed(
@@ -1378,8 +1361,7 @@ fn codex_goal(status: &str) -> Value {
 /// The goal turn `g1` on `th`, started by a `/goal` whose updates are held while the goal
 /// activates (`runGoalCommand`, `activateGoal`), with its goal answered active.
 fn activating_goal_turn(mapper: &mut Mapper<FixedEnv>) {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let _ =
         mapper.remember_root_thread("th", conn_contract::to_json(&input.provider_thread), false);
@@ -1491,8 +1473,7 @@ fn a_hook_that_stops_a_turn_gives_its_terminal_the_reason() {
             .find(|e| e["type"] == "turn.terminal")
             .expect("a terminal")
     };
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let run = |mapper: &mut Mapper<FixedEnv>, turn: &str, status: &str, frames: &[Value]| {
         mapper.begin_turn("th", &input);
@@ -1565,8 +1546,7 @@ fn a_hook_warning_shows_as_a_system_notice() {
     let warning = json!([{"kind": "warning", "text": " Test hook warning "}]);
     let ended = json!({"method": "turn/completed", "params": {"threadId": "th",
         "turn": {"id": "tu1", "status": "completed", "completedAt": 3}}});
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let run = |frames: &[Value]| {
         let mut mapper = Mapper::new(FixedEnv::default());
@@ -1641,8 +1621,7 @@ fn a_hook_warning_shows_as_a_system_notice() {
 /// `turn/start` begins a turn with `input`, its response registers it, every inbound frame
 /// goes to the mapper. The events, and what was skipped.
 fn replay_recording(name: &str, input: &TurnInput) -> (Vec<Value>, Vec<String>) {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let transcript = read(format!("{dir}/testdata/cli/{name}.ndjson"));
+    let transcript = read(format!("testdata/cli/{name}.ndjson"));
     let mut mapper = Mapper::new(FixedEnv::default());
     let mut turn_starts: Vec<(u64, String)> = Vec::new();
     let mut outs = Vec::new();
@@ -1704,8 +1683,7 @@ fn last_items(events: &[Value], kind: &str) -> Vec<Value> {
 /// thread). Every frame maps; each summary is its own completed reasoning item.
 #[test]
 fn a_codex_0174_turn_maps_each_reasoning_summary_to_its_own_item() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let (events, skipped) =
         replay_recording("live_0174_reasoning", &turn_input(&ts["startTurn"][0]));
     assert!(skipped.is_empty(), "skipped: {skipped:?}");
@@ -1751,8 +1729,7 @@ fn a_codex_0174_turn_maps_each_reasoning_summary_to_its_own_item() {
 /// whole, with a second item's part between them. Three summaries, three items.
 #[test]
 fn concurrent_summary_parts_each_become_their_own_reasoning_item() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let mut mapper = Mapper::new(FixedEnv::default());
     mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
     let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
@@ -1978,8 +1955,7 @@ fn retry_notices_share_a_deadline_while_output_clears_it() {
 
 #[test]
 fn early_stop_marks_an_unacknowledged_prompt() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
     let input = turn_input(&ts["startTurn"][0]);
     let mut m = Mapper::new(FixedEnv::default());
     m.begin_turn("th", &input);
@@ -2001,8 +1977,7 @@ fn early_stop_marks_an_unacknowledged_prompt() {
 
 #[test]
 fn full_access_auto_accepts_dangerous_commands_unless_managed_network_or_overridden() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let ts: Value = turn_fixture("simple");
 
     let run_case = |policy_patch: Value, extra_params: Value| -> Vec<Out> {
         let mut start = ts["startTurn"][0].clone();

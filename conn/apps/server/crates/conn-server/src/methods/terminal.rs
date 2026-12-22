@@ -30,7 +30,6 @@ const STREAM_BUFFER: usize = 4;
 pub fn manager(environment: Option<&crate::environment::Environment>) -> TerminalManager {
     TerminalManager::new(TerminalConfig {
         history_dir: environment.map(|e| e.state_dir.join("terminals")),
-        t3_history_dir: environment.map(|e| e.state_dir.join("logs").join("terminals")),
         version: CONTRACT_SERVER_VERSION.into(),
         ..TerminalConfig::default()
     })
@@ -72,8 +71,6 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
                 input.env.take(),
             )?;
             let bound = r.folder_of(&input.thread_id).await?;
-            m.adopt_t3_history(&input.thread_id, &input.terminal_id)
-                .await;
             let worktree = match &bound {
                 Some(folder) => {
                     input.cwd = within_folder(folder, &input.cwd);
@@ -123,8 +120,6 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
                 let mut worktree = None;
                 if launches {
                     let bound = r.folder_of(&input.thread_id).await?;
-                    m.adopt_t3_history(&input.thread_id, &input.terminal_id)
-                        .await;
                     input.env = launch_env(
                         r.environment.as_deref(),
                         input.provider_instance_id.as_deref(),

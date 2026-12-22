@@ -987,7 +987,6 @@ dependencies = [
  "conn-provider-support",
  "conn-source-control",
  "conn-support",
- "rusqlite",
  "serde_json",
  "thiserror",
  "tokio",

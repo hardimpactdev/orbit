@@ -31,7 +31,7 @@ async fn tabs_enforce_session_limits_ownership_and_shared_render_settings() {
     let root = std::env::temp_dir().join(format!("conn-preview-owned-{}", conn_support::uuid_v4()));
     let preview = Preview::with_fixture(
         root.clone(),
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+        std::path::absolute("tests/fake-chrome.py").unwrap(),
     );
     let first = preview
         .invoke("thread", "agent", "open", json!({"url":"localhost:3000"}))
@@ -229,7 +229,7 @@ async fn viewers_take_and_release_control_resize_fill_and_enforce_a_per_tab_boun
         std::env::temp_dir().join(format!("conn-preview-viewer-{}", conn_support::uuid_v4()));
     let preview = Preview::with_fixture(
         root.clone(),
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+        std::path::absolute("tests/fake-chrome.py").unwrap(),
     );
     let opened = preview.invoke("t", "a", "open", json!({})).await.unwrap();
     let tab = opened["tabId"].as_str().unwrap();
@@ -313,7 +313,7 @@ async fn locator_and_chooser_uploads_reject_relative_paths_before_touching_the_d
         std::env::temp_dir().join(format!("conn-preview-upload-{}", conn_support::uuid_v4()));
     let preview = Preview::with_fixture(
         root.clone(),
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+        std::path::absolute("tests/fake-chrome.py").unwrap(),
     );
     preview.invoke("t", "a", "open", json!({})).await.unwrap();
     for locator in [None, Some("#file")] {

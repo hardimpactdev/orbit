@@ -2176,7 +2176,7 @@ mod tests {
             std::env::temp_dir().join(format!("conn-preview-chooser-{}", conn_support::uuid_v4()));
         let preview = Preview::with_fixture(
             root.clone(),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+            std::path::absolute("tests/fake-chrome.py").unwrap(),
         );
         preview.invoke("t", "a", "open", json!({})).await.unwrap();
         let (browser, session, mut control) = {
@@ -2214,7 +2214,7 @@ mod tests {
             std::env::temp_dir().join(format!("conn-preview-download-{}", conn_support::uuid_v4()));
         let preview = Preview::with_fixture(
             root.clone(),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+            std::path::absolute("tests/fake-chrome.py").unwrap(),
         );
         for profile in ["default", "incognito"] {
             let opened = preview
@@ -2253,7 +2253,7 @@ mod tests {
             std::env::temp_dir().join(format!("conn-preview-idle-{}", conn_support::uuid_v4()));
         let preview = Preview::with_fixture(
             root.clone(),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+            std::path::absolute("tests/fake-chrome.py").unwrap(),
         );
         preview.invoke("t", "a", "open", json!({})).await.unwrap();
         let browser = lock(&preview.0.state)
@@ -2284,7 +2284,7 @@ mod tests {
             std::env::temp_dir().join(format!("conn-preview-reuse-{}", conn_support::uuid_v4()));
         let preview = Preview::with_fixture(
             root.clone(),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+            std::path::absolute("tests/fake-chrome.py").unwrap(),
         );
         let gate = preview.0.open.lock().await;
         let browser = preview.host("__shared").await.unwrap();
@@ -2319,7 +2319,7 @@ mod tests {
             std::env::temp_dir().join(format!("conn-preview-closed-{}", conn_support::uuid_v4()));
         let preview = Preview::with_fixture(
             root.clone(),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+            std::path::absolute("tests/fake-chrome.py").unwrap(),
         );
         let gate = preview.0.open.lock().await;
         for key in ["__shared", "one", "two", "three"] {
@@ -2338,7 +2338,7 @@ mod tests {
                 std::env::temp_dir().join(format!("conn-preview-gate-{}", conn_support::uuid_v4()));
             let preview = Preview::with_fixture(
                 root.clone(),
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+                std::path::absolute("tests/fake-chrome.py").unwrap(),
             );
             preview
                 .invoke("t", "a", "open", json!({"profileId":"default"}))

@@ -8,10 +8,6 @@
 //! every write runs in a SQLite `IMMEDIATE` transaction and bumps `auth_meta.revision`, and
 //! readers reload whenever the revision changes. WebSocket tickets (bounded per session and
 //! globally) and live connection counts stay in memory.
-//!
-//! Sessions carried over from a T3 server (`t3_carry.rs`) keep the token the client already
-//! holds: T3 signs its session claims with the `server-signing-key` secret in the shared secret
-//! store, and those sessions are checked the same way (`T3SignedSession`).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -26,7 +22,6 @@ use conn_contract::{
     AuthPairingLink, from_json,
 };
 use conn_support::{
-    fs::write_private,
     hex::hex,
     hmac::{constant_time_eq, hmac_sha256},
     time::iso_from_ms,
@@ -126,9 +121,7 @@ pub const SUBJECT_MCP_CLIENT: &str = "mcp-client";
 /// Pairing links bound to one purpose (`AuthPairingLinks.ts`): only the MCP sign-in they were
 /// made for may spend them, never a plain pairing.
 pub const MCP_APPROVAL_SUBJECT_PREFIX: &str = "mcp-approval:";
-/// The subject of a historical peer-link pairing code (an old `auth.json`, or one a T3 carry
-/// brought over). This server no longer issues such codes, and none can be spent: they stay
-/// stored and inert.
+/// Historical peer-link codes stay stored and inert.
 pub const PEER_LINK_PAIRING_SUBJECT_PREFIX: &str = "mcp-approval:peer-link:";
 /// `MCP_CLIENT_SESSION_TTL`: 30 days.
 pub const MCP_CLIENT_SESSION_TTL_MS: u64 = 30 * 24 * 60 * MINUTE_MS;
@@ -520,7 +513,6 @@ pub fn mcp_client_scopes(access: &str) -> Vec<String> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExtendError {
     NotFound,
-    CarriedFromT3,
 }
 
 /// What a spent MCP sign-in code grants.
@@ -574,7 +566,7 @@ pub enum AccessChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredPairing {
     id: String,
     code_hash: String,
@@ -584,9 +576,6 @@ struct StoredPairing {
     label: Option<String>,
     created_at_ms: u64,
     expires_at_ms: u64,
-    /// Carried over from a T3 server (`t3_carry.rs`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    t3: bool,
     /// The life of the session this code grants (`sessionTtl`); none keeps the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_ttl_ms: Option<u64>,
@@ -600,7 +589,7 @@ impl StoredPairing {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredSession {
     id: String,
     token_hash: String,
@@ -620,11 +609,6 @@ struct StoredSession {
     /// An MCP client session another environment holds as its peer link.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     peer_link: bool,
-    /// A session carried over from a T3 server: its client holds a token T3 signed, not a
-    /// random one. `token_hash` is then only the map key ([`t3_session_key`]); no bearer
-    /// token is looked up by it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    t3_signed: bool,
 }
 
 fn bearer_method() -> String {
@@ -637,28 +621,6 @@ struct AuthFile {
     version: u32,
     sessions: Vec<StoredSession>,
     pairing_links: Vec<StoredPairing>,
-    /// T3 pairing codes spent or revoked here. T3's table still lists them as unspent, so
-    /// neither a later carry-over nor [`AuthStore::exchange`]'s look into T3's table may take
-    /// them again. Each goes when its code would have expired.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    spent_t3_pairing: Vec<SpentT3Pairing>,
-    /// When T3's state was last carried over into this file. A code T3's CLI wrote after it
-    /// may be exchanged from T3's table; one from before was carried (or deliberately left
-    /// out) and is decided by this file alone. A file without it (carried by an older
-    /// version, whose spent codes left no record) takes no code from T3's table.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    t3_carried_at_ms: Option<u64>,
-}
-
-/// See `exchange_t3_code`: how long before the carry a T3 code may have been stamped and
-/// still missed it.
-const T3_CARRY_MARGIN_MS: u64 = 5 * 60 * 1000;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SpentT3Pairing {
-    id: String,
-    expires_at_ms: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -668,20 +630,7 @@ struct Ticket {
     expires_at_ms: u64,
 }
 
-/// Legacy #596 marker key in `legacy_imports` (retained for backwards compatibility; NOT
-/// sufficient on its own to retire `auth.json` without a T3-only reconciliation pass).
 const LEGACY_IMPORT_SOURCE: &str = "auth_json";
-/// Versioned completion marker in `legacy_imports` written only after full #597 reconciliation;
-/// required before retiring `auth.json` on disk.
-const LEGACY_IMPORT_SOURCE_V2: &str = "auth_json_v2";
-/// Marker key in `legacy_imports` tracking that Conn-native records from `auth.json` were
-/// already imported once, so subsequent T3 carry retries only reconcile T3-origin records.
-const LEGACY_IMPORT_NATIVE_SOURCE: &str = "auth_json_native";
-/// `auth_meta` key prefix tracking the SHA-256 digest of the last applied `auth.json` carry.
-const AUTH_META_CARRY_DIGEST_PREFIX: &str = "auth_json_carry_digest:";
-/// `auth_meta` key prefix recording T3-carried sessions revoked or dropped in SQLite so a later
-/// carry pass can never resurrect them.
-const AUTH_META_REVOKED_T3_SESSION_PREFIX: &str = "t3_revoked_session:";
 /// Maximum number of WS ticket keys kept in `AuthStore`'s bounded sweep ring.
 const MAX_TRACKED_TICKET_KEYS: usize = 1024;
 /// Maximum number of active WS tickets tracked per session so one bearer cannot evict other
@@ -691,7 +640,6 @@ const MAX_TRACKED_TICKETS_PER_SESSION: usize = 64;
 #[derive(Clone, Default)]
 struct DbAuthState {
     file: AuthFile,
-    revoked_t3_sessions: HashMap<String, u64>,
     revision: i64,
 }
 
@@ -875,12 +823,6 @@ struct State {
     /// When each session last opened a socket, kept in memory so a socket open writes no
     /// file. Holds only ids of live sessions.
     last_connected: HashMap<String, u64>,
-    /// `AuthFile::spent_t3_pairing`: id to the code's expiry.
-    spent_t3: HashMap<String, u64>,
-    /// T3-carried sessions revoked or dropped here: session id to expiry.
-    revoked_t3_sessions: HashMap<String, u64>,
-    /// `AuthFile::t3_carried_at_ms`.
-    t3_carried_at: Option<u64>,
     /// Monotonically incremented `auth_meta.revision` last loaded from `app.sqlite`.
     revision: i64,
 }
@@ -904,14 +846,16 @@ impl State {
             }
             keep
         });
-        self.spent_t3
-            .retain(|_, expires_at_ms| *expires_at_ms > now);
-        self.revoked_t3_sessions
-            .retain(|_, expires_at_ms| *expires_at_ms > now);
         let sessions = &self.sessions;
         self.last_connected
             .retain(|id, _| sessions.values().any(|s| &s.id == id));
         changes
+    }
+
+    fn resolve(&self, token: &str, now: u64) -> Option<(Hash, &StoredSession)> {
+        let key = hash(token);
+        let session = self.sessions.get(&key)?;
+        (session.expires_at_ms > now).then_some((key, session))
     }
 
     fn session_by_id(&self, id: &str) -> Option<(&Hash, &StoredSession)> {
@@ -923,8 +867,6 @@ pub struct AuthStore {
     state: Mutex<State>,
     write_lock: Mutex<()>,
     desktop: Mutex<Option<DesktopBootstrap>>,
-    /// T3's `server-signing-key`, read once when a T3-signed token first arrives.
-    t3_key: Mutex<Option<Option<Vec<u8>>>>,
     /// Bounded in-memory WebSocket ticket ring enforcing per-session and global caps.
     tickets: Mutex<TicketStore>,
     /// State directory (`<state-dir>`); `None` keeps everything in memory (tests).
@@ -953,7 +895,6 @@ impl AuthStore {
             state: Mutex::default(),
             write_lock: Mutex::default(),
             desktop: Mutex::default(),
-            t3_key: Mutex::default(),
             tickets: Mutex::default(),
             state_dir,
             db,
@@ -967,17 +908,6 @@ impl AuthStore {
         if let Some(db) = &self.db {
             db.shutdown();
         }
-    }
-
-    /// Finalizes the legacy `auth.json` import marker once `t3-carry.pending` has been removed,
-    /// reconciling any final carry-digest changes without resurrecting revoked sessions.
-    pub fn finalize_legacy_import(&self) -> io::Result<()> {
-        let (Some(state_dir), Some(db)) = (&self.state_dir, &self.db) else {
-            return Ok(());
-        };
-        ensure_imported(state_dir, db)?;
-        let mut state = self.lock();
-        self.reload(&mut state)
     }
 
     /// Opens the auth store backed by `<state-dir>/app.sqlite` using an already-booted
@@ -1083,7 +1013,6 @@ impl AuthStore {
             label: request.label,
             created_at_ms: now,
             expires_at_ms: expires_at(now, request.ttl_ms),
-            t3: false,
             session_ttl_ms: request.session_ttl_ms,
         };
         let issued = IssuedPairingCode {
@@ -1142,11 +1071,6 @@ impl AuthStore {
                     let replaced =
                         s.subject == SUBJECT_DESKTOP_BOOTSTRAP && s.method == session.method;
                     if replaced {
-                        if s.t3_signed {
-                            state
-                                .revoked_t3_sessions
-                                .insert(s.id.clone(), s.expires_at_ms);
-                        }
                         changes.push(AccessChange::ClientRemoved(s.id.clone()));
                     }
                     !replaced
@@ -1166,7 +1090,7 @@ impl AuthStore {
         // Codes are case-insensitive, as `PAIRING_TOKEN_PATTERN` is.
         let key = hash(&code.trim().to_ascii_uppercase());
         let now = now_ms();
-        let client_for_write = client.clone();
+
         let written = self.write(|state| {
             // A purpose-bound code (`mcp-approval:…`) is only for the MCP sign-in it was made for.
             let Some(grant) = state
@@ -1183,10 +1107,7 @@ impl AuthStore {
             let Some(grant) = state.pairing.remove(&key) else {
                 return (Err(ExchangeError::InvalidCredential), Vec::new());
             };
-            if grant.t3 {
-                state.spent_t3.insert(grant.id.clone(), grant.expires_at_ms);
-            }
-            let mut client = client_for_write;
+            let mut client = client;
             if client.label.is_none() {
                 client.label = grant.label.clone();
             }
@@ -1207,76 +1128,6 @@ impl AuthStore {
                     AccessChange::ClientUpserted(id),
                 ],
             )
-        });
-        let outcome = match written {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                eprintln!("conn-server: could not save auth state: {error}");
-                return Err(ExchangeError::Storage);
-            }
-        };
-        if matches!(outcome, Err(ExchangeError::InvalidCredential)) {
-            return self.exchange_t3_code(code, requested, client);
-        }
-        outcome
-    }
-
-    /// A code T3's CLI made in this state folder after the carry-over (Conn desktop's SSH
-    /// setup runs `t3 auth pairing create`): spent here once, as a code of this server.
-    fn exchange_t3_code(
-        &self,
-        code: &str,
-        requested: Option<&[String]>,
-        client: ClientInfo,
-    ) -> Result<IssuedSession, ExchangeError> {
-        let Some(dir) = self.state_dir.as_deref() else {
-            return Err(ExchangeError::InvalidCredential);
-        };
-        let now = now_ms();
-        let link = match crate::t3_carry::read_t3_pairing_code(dir, code, now) {
-            Ok(Some(link)) => link,
-            Ok(None) => return Err(ExchangeError::InvalidCredential),
-            Err(error) => {
-                eprintln!("conn-server: cannot read the T3 server's pairing codes: {error}");
-                return Err(ExchangeError::InvalidCredential);
-            }
-        };
-        let written = self.write(|state| {
-            // Spent, revoked or carried over here: this server's record decides. Only a code
-            // made after the carry-over is T3's table's to give, and only while it is valid
-            // (checked again under the lock: the spent record goes at the code's expiry).
-            // T3 stamps `createdAt` before it inserts the row, so a code stamped shortly
-            // before the read may still miss the carry: a margin takes it here. A carried
-            // code inside the margin is in `state.pairing` or `spent_t3`, checked below.
-            let made_after_carry = state
-                .t3_carried_at
-                .is_some_and(|at| link.created_at_ms >= at.saturating_sub(T3_CARRY_MARGIN_MS));
-            if !made_after_carry
-                || link.expires_at_ms <= now
-                || state.spent_t3.contains_key(&link.id)
-                || state.pairing.values().any(|l| l.id == link.id)
-            {
-                return (Err(ExchangeError::InvalidCredential), Vec::new());
-            }
-            let scopes = narrow(link.scopes.clone(), requested);
-            if scopes.is_empty() {
-                return (Err(ExchangeError::ScopeNotGranted), Vec::new());
-            }
-            let mut client = client;
-            if client.label.is_none() {
-                client.label = link.label.clone();
-            }
-            let (token, session) =
-                new_session_at(link.subject.clone(), scopes, client, SESSION_TTL_MS, now);
-            let issued = IssuedSession {
-                token: token.clone(),
-                principal: principal_of(&session),
-                client: session.client.clone(),
-            };
-            let id = session.id.clone();
-            state.sessions.insert(hash(&token), session);
-            state.spent_t3.insert(link.id.clone(), link.expires_at_ms);
-            (Ok(issued), vec![AccessChange::ClientUpserted(id)])
         });
         match written {
             Ok(outcome) => outcome,
@@ -1311,7 +1162,7 @@ impl AuthStore {
         Ok(issued)
     }
 
-    /// Stores a purpose-bound one-time code the way an old `auth.json` or a T3 carry holds it,
+    /// Stores a purpose-bound one-time code the way an old `auth.json` holds it,
     /// for tests only: `subject_prefix` is [`PEER_LINK_PAIRING_SUBJECT_PREFIX`] (a historical
     /// peer-link code, which this server no longer issues or accepts) or
     /// [`MCP_APPROVAL_SUBJECT_PREFIX`] (an app approval code). The code carries exactly the
@@ -1334,7 +1185,6 @@ impl AuthStore {
             label,
             created_at_ms: now,
             expires_at_ms: expires_at(now, PAIRING_CODE_TTL_MS),
-            t3: false,
             session_ttl_ms,
         };
         let issued = IssuedPairingCode {
@@ -1367,7 +1217,7 @@ impl AuthStore {
             let Some(grant) = state.pairing.get(&key) else {
                 return (Err(McpCodeError::UnknownOrUsed), Vec::new());
             };
-            // A stored peer-link code (an old file, a T3 carry) is refused before anything
+            // A stored peer-link code is refused before anything
             // else is said about it, and stays unspent.
             if grant.subject.starts_with(PEER_LINK_PAIRING_SUBJECT_PREFIX) {
                 return (Err(McpCodeError::UnknownOrUsed), Vec::new());
@@ -1382,9 +1232,6 @@ impl AuthStore {
             let Some(grant) = state.pairing.remove(&key) else {
                 return (Err(McpCodeError::UnknownOrUsed), Vec::new());
             };
-            if grant.t3 {
-                state.spent_t3.insert(grant.id.clone(), grant.expires_at_ms);
-            }
             let outcome = Ok(McpGrant {
                 access: access.to_owned(),
                 session_ttl_ms: grant.session_ttl_ms.unwrap_or(MCP_CLIENT_SESSION_TTL_MS),
@@ -1485,10 +1332,10 @@ impl AuthStore {
     ) -> Result<Option<McpClientSession>, AuthError> {
         let now = now_ms();
         let state = self.try_refresh_read()?;
-        let Some((_, session)) = self.resolve(&state, token, now) else {
+        let Some((_, session)) = state.resolve(token, now) else {
             return Ok(None);
         };
-        if session.subject != SUBJECT_MCP_CLIENT || !may_enter(&session) {
+        if session.subject != SUBJECT_MCP_CLIENT || !may_enter(session) {
             return Ok(None);
         }
         let access = if session.scopes.iter().any(|s| s == "orchestration:operate") {
@@ -1517,10 +1364,10 @@ impl AuthStore {
     pub fn authenticate_bearer(&self, token: &str) -> Result<Option<Principal>, AuthError> {
         let now = now_ms();
         let state = self.try_refresh_read()?;
-        Ok(self
-            .resolve(&state, token, now)
+        Ok(state
+            .resolve(token, now)
             .filter(|(_, s)| native_audience(s) && may_enter(s))
-            .map(|(_, s)| principal_of(&s)))
+            .map(|(_, s)| principal_of(s)))
     }
 
     /// A short-lived ticket for a WebSocket upgrade, which cannot carry headers.
@@ -1541,8 +1388,8 @@ impl AuthStore {
     ) -> Result<Option<(String, u64)>, AuthError> {
         let now = now_ms();
         let state = self.try_refresh_read()?;
-        let Some((session, _)) = self
-            .resolve(&state, bearer_token, now)
+        let Some((session, _)) = state
+            .resolve(bearer_token, now)
             .filter(|(_, s)| native_audience(s) && may_enter(s))
         else {
             return Ok(None);
@@ -1647,35 +1494,10 @@ impl AuthStore {
             .map(|(_, s)| session_to_contract(s, &state, current))
     }
 
-    /// Drops every session carried over from T3. An inert rehearsal copy calls it, so the
-    /// original's clients cannot drive the copy; sessions issued here stay.
-    pub fn drop_t3_sessions(&self) -> io::Result<usize> {
-        self.write(|state| {
-            let before = state.sessions.len();
-            let revoked_t3 = &mut state.revoked_t3_sessions;
-            state.sessions.retain(|_, s| {
-                if s.t3_signed {
-                    revoked_t3.insert(s.id.clone(), s.expires_at_ms);
-                    false
-                } else {
-                    true
-                }
-            });
-            (before - state.sessions.len(), Vec::new())
-        })
-    }
-
     pub fn revoke_pairing_link(&self, id: &str) -> io::Result<bool> {
         self.write(|state| {
             let before = state.pairing.len();
-            let spent = &mut state.spent_t3;
-            state.pairing.retain(|_, l| {
-                let keep = l.id != id;
-                if !keep && l.t3 {
-                    spent.insert(l.id.clone(), l.expires_at_ms);
-                }
-                keep
-            });
+            state.pairing.retain(|_, link| link.id != id);
             let revoked = state.pairing.len() != before;
             let changes = if revoked {
                 vec![AccessChange::PairingLinkRemoved(id.to_owned())]
@@ -1703,32 +1525,22 @@ impl AuthStore {
     pub fn logout(&self, token: &str) -> io::Result<Option<String>> {
         let now = now_ms();
         self.write(|state| {
-            let Some((key, session)) = self.resolve(state, token, now) else {
+            let Some((key, session)) = state.resolve(token, now) else {
                 return (None, Vec::new());
             };
-            if let Some(removed) = state.sessions.remove(&key)
-                && removed.t3_signed
-            {
-                state
-                    .revoked_t3_sessions
-                    .insert(removed.id, removed.expires_at_ms);
-            }
             let ended = session.id.clone();
-            (Some(ended), vec![AccessChange::ClientRemoved(session.id)])
+            state.sessions.remove(&key);
+            (
+                Some(ended.clone()),
+                vec![AccessChange::ClientRemoved(ended)],
+            )
         })
     }
 
     fn end_session(&self, id: &str) -> io::Result<bool> {
         self.write(|state| {
             let before = state.sessions.len();
-            let revoked_t3 = &mut state.revoked_t3_sessions;
-            state.sessions.retain(|_, s| {
-                let keep = s.id != id;
-                if !keep && s.t3_signed {
-                    revoked_t3.insert(s.id.clone(), s.expires_at_ms);
-                }
-                keep
-            });
+            state.sessions.retain(|_, session| session.id != id);
             let revoked = state.sessions.len() != before;
             let changes = if revoked {
                 vec![AccessChange::ClientRemoved(id.to_owned())]
@@ -1739,17 +1551,13 @@ impl AuthStore {
         })
     }
 
-    /// Moves session `id`'s end out to `ttl_ms` from now. Never shortens it. A session carried
-    /// over from T3 is refused: the `exp` in its signed token bounds it. Returns the new end.
+    /// Extends a session without shortening its lifetime. Returns the new end.
     pub fn extend_session(&self, id: &str, ttl_ms: u64) -> io::Result<Result<u64, ExtendError>> {
         let now = now_ms();
         self.write(|state| {
             let Some(session) = state.sessions.values_mut().find(|s| s.id == id) else {
                 return (Err(ExtendError::NotFound), Vec::new());
             };
-            if session.t3_signed {
-                return (Err(ExtendError::CarriedFromT3), Vec::new());
-            }
             session.expires_at_ms = session.expires_at_ms.max(expires_at(now, ttl_ms));
             (
                 Ok(session.expires_at_ms),
@@ -1762,13 +1570,9 @@ impl AuthStore {
     pub fn revoke_other_sessions(&self, current: &str) -> io::Result<usize> {
         self.write(|state| {
             let mut removed = Vec::new();
-            let revoked_t3 = &mut state.revoked_t3_sessions;
             state.sessions.retain(|_, s| {
                 let keep = s.id == current;
                 if !keep {
-                    if s.t3_signed {
-                        revoked_t3.insert(s.id.clone(), s.expires_at_ms);
-                    }
                     removed.push(s.id.clone());
                 }
                 keep
@@ -1814,73 +1618,6 @@ impl AuthStore {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         crate::lock(&self.state)
-    }
-
-    /// The live session a bearer token names, with its map key. A token this server issued
-    /// is found by its hash. A token a T3 server issued before the switch is checked as T3's
-    /// `SessionStore.verify` checks it: signature, claims, expiry, and a session that was
-    /// carried over and not revoked since; the claims' expiry, runtime mode ceiling and peer
-    /// link mark then apply.
-    fn resolve(&self, state: &State, token: &str, now: u64) -> Option<(Hash, StoredSession)> {
-        let key = hash(token);
-        if let Some(session) = state.sessions.get(&key) {
-            return (!session.t3_signed && session.expires_at_ms > now)
-                .then(|| (key, session.clone()));
-        }
-        if !token.contains('.') || !state.sessions.values().any(|s| s.t3_signed) {
-            return None;
-        }
-        let claims = self.t3_claims(token, now)?;
-        let key = t3_session_key(&claims.sid);
-        let session = state
-            .sessions
-            .get(&key)
-            .filter(|s| s.t3_signed && s.id == claims.sid && s.expires_at_ms > now)?;
-        // T3 picks the audience (native or MCP) by the signed subject; the row's must match.
-        if session.subject != claims.sub {
-            return None;
-        }
-        let mut session = session.clone();
-        session.expires_at_ms = session.expires_at_ms.min(claims.exp);
-        session.runtime_mode_ceiling = claims.rtc;
-        session.peer_link = claims.plk == Some(1);
-        Some((key, session))
-    }
-
-    /// The claims of a session token T3 signed with its `server-signing-key`, when the
-    /// signature holds and it has not expired. DPoP-bound tokens (`jkt`) are refused: this
-    /// server checks no proofs.
-    fn t3_claims(&self, token: &str, now: u64) -> Option<T3SessionClaims> {
-        let (payload, signature) = token.split_once('.')?;
-        let key = self.t3_signing_key()?;
-        let expected = hmac_sha256(&key, payload.as_bytes());
-        let given = conn_support::base64::url_decode(signature)?;
-        if !constant_time_eq(&expected, &given) {
-            return None;
-        }
-        let claims: T3SessionClaims =
-            serde_json::from_slice(&conn_support::base64::url_decode(payload)?).ok()?;
-        (matches!(claims.v, 1 | 2)
-            && claims.kind == "session"
-            && claims.jkt.is_none()
-            && claims.method == METHOD_BEARER
-            && claims.exp > now)
-            .then_some(claims)
-    }
-
-    fn t3_signing_key(&self) -> Option<Vec<u8>> {
-        let mut cached = crate::lock(&self.t3_key);
-        if cached.is_none() {
-            let dir = self.state_dir.as_ref()?.join("secrets");
-            let key = conn_support::secret_store::read(&dir, T3_SIGNING_SECRET_NAME)
-                .unwrap_or_else(|error| {
-                    eprintln!("conn-server: cannot read the T3 signing key: {error}");
-                    None
-                })
-                .filter(|k| !k.is_empty());
-            *cached = Some(key);
-        }
-        cached.clone().flatten()
     }
 
     /// Locks `self.state` after checking whether another process incremented `auth_meta.revision`
@@ -1984,10 +1721,7 @@ impl AuthStore {
             // another process.
             let persisted_changed = !mutation_changes.is_empty()
                 || next.pairing != before_state.pairing
-                || next.sessions != before_state.sessions
-                || next.spent_t3 != before_state.spent_t3
-                || next.revoked_t3_sessions != before_state.revoked_t3_sessions
-                || next.t3_carried_at != before_state.t3_carried_at;
+                || next.sessions != before_state.sessions;
 
             if !persisted_changed {
                 drop(tx);
@@ -2075,7 +1809,6 @@ fn new_session_at(
         last_connected_at_ms: None,
         runtime_mode_ceiling: None,
         peer_link: false,
-        t3_signed: false,
     };
     (token, session)
 }
@@ -2118,8 +1851,7 @@ fn native_audience(session: &StoredSession) -> bool {
 /// Whether a session may still enter this server on its incoming routes: `/mcp`, the native
 /// HTTP routes, WebSocket tickets and upgrades. Plan 227 ends standalone access, so two kinds
 /// stay out whatever their scopes or label:
-/// - a session an ordinary pairing code granted ([`SUBJECT_ONE_TIME_TOKEN`]), here or carried
-///   over from T3. The Orbit Gateway mints only held codes, so no Hub caller has one;
+/// - a session an ordinary pairing code granted ([`SUBJECT_ONE_TIME_TOKEN`]);
 /// - a stored peer link's MCP session. Calls between environments go through Orbit's held
 ///   sessions instead.
 ///
@@ -2128,150 +1860,6 @@ fn native_audience(session: &StoredSession) -> bool {
 /// `/api/auth/logout` still takes any session, so an old client can end its own.
 fn may_enter(session: &StoredSession) -> bool {
     !session.peer_link && session.subject != SUBJECT_ONE_TIME_TOKEN
-}
-
-/// T3's session signing secret (`SessionStore.ts`, `SIGNING_SECRET_NAME`).
-const T3_SIGNING_SECRET_NAME: &str = "server-signing-key";
-
-/// `SessionClaims` in T3's `SessionStore.ts`, the fields this server reads.
-#[derive(Deserialize)]
-struct T3SessionClaims {
-    v: u8,
-    kind: String,
-    sid: String,
-    sub: String,
-    method: String,
-    #[serde(default)]
-    jkt: Option<String>,
-    #[serde(default)]
-    rtc: Option<String>,
-    #[serde(default)]
-    plk: Option<u8>,
-    exp: u64,
-}
-
-/// The map key of a session carried over from T3. No bearer token reaches it: tokens are
-/// hashed alone, and a session with `t3_signed` is never found by a token's hash.
-fn t3_session_key(session_id: &str) -> Hash {
-    hash(&format!("t3-signed-session:{session_id}"))
-}
-
-/// A T3 session as `t3_carry.rs` reads it from `auth_sessions`.
-pub(crate) struct T3Session {
-    pub id: String,
-    pub subject: String,
-    pub scopes: Vec<String>,
-    pub client: ClientInfo,
-    pub issued_at_ms: u64,
-    pub expires_at_ms: u64,
-    pub last_connected_at_ms: Option<u64>,
-}
-
-/// A T3 pairing link as `t3_carry.rs` reads it from `auth_pairing_links`.
-pub(crate) struct T3PairingLink {
-    pub id: String,
-    pub credential: String,
-    pub scopes: Vec<String>,
-    pub subject: String,
-    pub label: Option<String>,
-    pub created_at_ms: u64,
-    pub expires_at_ms: u64,
-}
-
-/// Writes `auth.json` from a T3 server's live sessions and pairing links. Pairing codes are
-/// kept as their hash, as every code here is; the T3 sessions keep their tokens valid
-/// ([`AuthStore::resolve`]).
-/// Under the auth file's lock, so a CLI write cannot be lost. An `auth.json` that appeared
-/// meanwhile is kept (`false`). With `replace` (an earlier carry-over's file, read again from
-/// T3), sessions and pairing links issued here since are kept; T3's are read afresh.
-///
-/// `read_at` is when T3's table was read: a code T3 makes after it is the fallback's
-/// (`t3CarriedAtMs`). On `replace` over an existing file, T3's sessions and codes come back
-/// only when this file still holds them or T3 made them after the file's carry: one revoked
-/// or spent here never returns, even from a file an older version wrote.
-pub(crate) fn write_t3_import(
-    path: &Path,
-    mut sessions: Vec<T3Session>,
-    mut links: Vec<T3PairingLink>,
-    replace: bool,
-    read_at: u64,
-) -> io::Result<bool> {
-    let _lock = lock_file(path)?;
-    if !replace && path.exists() {
-        return Ok(false);
-    }
-    // A file that cannot be read stops the start: it may hold sessions issued here.
-    let (earlier, existed): (AuthFile, bool) = match fs::read(path) {
-        Ok(bytes) => (
-            serde_json::from_slice(&bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            true,
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (AuthFile::default(), false),
-        Err(error) => return Err(error),
-    };
-    if existed {
-        let after = |at: u64| earlier.t3_carried_at_ms.is_some_and(|cut| at >= cut);
-        sessions.retain(|s| {
-            after(s.issued_at_ms) || earlier.sessions.iter().any(|e| e.t3_signed && e.id == s.id)
-        });
-        links.retain(|l| {
-            after(l.created_at_ms) || earlier.pairing_links.iter().any(|e| e.t3 && e.id == l.id)
-        });
-    }
-    let own_sessions: Vec<StoredSession> = earlier
-        .sessions
-        .into_iter()
-        .filter(|s| !s.t3_signed)
-        .collect();
-    let own_links: Vec<StoredPairing> = earlier
-        .pairing_links
-        .into_iter()
-        .filter(|l| !l.t3)
-        .collect();
-    let spent = earlier.spent_t3_pairing;
-    let mut file = AuthFile {
-        version: 1,
-        sessions: sessions
-            .into_iter()
-            .map(|s| StoredSession {
-                token_hash: hex(&t3_session_key(&s.id)),
-                id: s.id,
-                subject: s.subject,
-                scopes: s.scopes,
-                method: METHOD_BEARER.into(),
-                client: s.client,
-                issued_at_ms: s.issued_at_ms,
-                expires_at_ms: s.expires_at_ms,
-                last_connected_at_ms: s.last_connected_at_ms,
-                runtime_mode_ceiling: None,
-                peer_link: false,
-                t3_signed: true,
-            })
-            .collect(),
-        pairing_links: links
-            .into_iter()
-            .filter(|l| !spent.iter().any(|s| s.id == l.id))
-            .map(|l| StoredPairing {
-                id: l.id,
-                code_hash: hex(&hash(&l.credential.trim().to_ascii_uppercase())),
-                scopes: l.scopes,
-                subject: l.subject,
-                label: l.label,
-                created_at_ms: l.created_at_ms,
-                expires_at_ms: l.expires_at_ms,
-                t3: true,
-                session_ttl_ms: None,
-            })
-            .collect(),
-        spent_t3_pairing: spent,
-        t3_carried_at_ms: Some(read_at),
-    };
-    file.sessions.extend(own_sessions);
-    file.pairing_links.extend(own_links);
-    let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-    write_private(path, &bytes)?;
-    Ok(true)
 }
 
 fn principal_of(session: &StoredSession) -> Principal {
@@ -2375,14 +1963,18 @@ fn has_auth_schema(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
            AND name IN (
                'auth_sessions',
                'pairing_links',
-               'auth_spent_t3_pairings',
                'auth_meta',
                'legacy_imports'
            )",
         [],
         |row| row.get(0),
     )?;
-    Ok(count == 5)
+    Ok(count == 4
+        && conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('auth_sessions') WHERE name = 't3_signed')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
 }
 
 /// Runs `AppHandle::boot` + `shutdown` once on a fresh state directory to initialize
@@ -2415,21 +2007,6 @@ fn bootstrap_app_db(state_dir: &Path) -> io::Result<()> {
     } else {
         boot(dir)
     }
-}
-
-fn t3_carry_pending_lists_auth(state_dir: &Path) -> io::Result<bool> {
-    match fs::read_to_string(state_dir.join("t3-carry.pending")) {
-        Ok(content) => Ok(content.lines().any(|line| line.trim() == "auth.json")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// Returns `true` when `state_dir` is a T3 state directory whose first Conn daemon cutover
-/// has not started yet (`statev2.sqlite` exists, `engine.sqlite` does not).
-fn t3_cutover_unstarted(state_dir: &Path) -> io::Result<bool> {
-    Ok(state_dir.join("statev2.sqlite").try_exists()?
-        && !state_dir.join("engine.sqlite").try_exists()?)
 }
 
 fn retire_legacy_auth_file(state_dir: &Path) {
@@ -2471,78 +2048,40 @@ fn i64_to_ms(ms: i64) -> u64 {
     u64::try_from(ms).unwrap_or(0)
 }
 
+// Any prior native import is final. Reading the file again could revive revoked credentials.
+// An interrupted import may have committed only the digest alongside the native rows.
+fn auth_file_imported(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy_imports
+                       WHERE source IN (?1, 'auth_json_v2', 'auth_json_native'))
+             OR EXISTS(SELECT 1 FROM auth_meta WHERE key GLOB 'auth_json_carry_digest:*')",
+        [LEGACY_IMPORT_SOURCE],
+        |row| row.get(0),
+    )
+}
+
 /// Safe one-shot legacy import of `<state-dir>/auth.json` into `app.sqlite`.
-///
-/// - Skips if `legacy_imports` already has the verified completion marker `source = "auth_json_v2"`
-///   (rechecked inside the write transaction after acquiring SQLite's write lock), and retries
-///   retiring any leftover `auth.json` on disk once T3 cutover is complete.
-/// - Handles upgrades from PR #596 cleanly:
-///   - If legacy `legacy_imports("auth_json")` exists without `"auth_json_v2"` and `auth.json` is
-///     still on disk, runs T3-only reconciliation against `auth.json` (never re-inserting native
-///     rows), records `"auth_json_native"` and `"auth_json_v2"`, durably checkpoints, and only then
-///     retires `auth.json`.
-///   - If an interrupted #596 carry already wrote `auth_json_carry_digest:*` without
-///     `"auth_json_native"`, treats native credentials as already imported, records
-///     `"auth_json_native"` without re-inserting native rows, and reconciles only T3 rows.
-/// - Holds `auth.lock` across checking pending/cutover markers, reading and hashing `auth.json`,
-///   applying the SQLite transaction, and retiring `auth.json`, so no process can read a stale
-///   carry generation and apply it after a newer generation.
-/// - Whenever the carry digest changed (including during finalization when `mark_imported` is
-///   true) or when upgrading from #596, reconciles all T3-origin rows from the latest `auth.json`
-///   so sessions/links revoked upstream in T3 are removed, while skipping any T3 session
-///   previously revoked locally in SQLite (`t3_revoked_session:<id>`).
-/// - Tracks Conn-native `auth.json` import separately (`legacy_imports("auth_json_native")`) so
-///   subsequent T3 carry retries or finalization with a changed digest only reconcile T3-origin
-///   records and never resurrect revoked native sessions or spent native pairing links.
-/// - Writes `legacy_imports("auth_json_v2")` (and `"auth_json"`) and retires `auth.json` on disk
-///   ONLY when `t3-carry.pending` does not list `auth.json` AND T3 cutover is not unstarted
-///   (`!(statev2.sqlite && !engine.sqlite)`).
 fn ensure_imported(state_dir: &Path, db: &AuthDb) -> io::Result<()> {
-    let already_imported_v2 = db.with_conn(|conn| {
-        Ok(conn
-            .query_row(
-                "SELECT 1 FROM legacy_imports WHERE source = ?1",
-                [LEGACY_IMPORT_SOURCE_V2],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(|error| io::Error::other(format!("cannot check legacy_imports: {error}")))?
-            .is_some())
-    })?;
+    let already_imported =
+        db.with_conn(|conn| auth_file_imported(conn).map_err(io::Error::other))?;
     let auth_path = state_dir.join("auth.json");
-    if already_imported_v2 {
+    if already_imported {
         if auth_path.try_exists().unwrap_or(false) {
             let _import_lock = lock_file(&auth_path)?;
-            if !t3_carry_pending_lists_auth(state_dir).unwrap_or(true)
-                && !t3_cutover_unstarted(state_dir).unwrap_or(true)
-            {
-                retire_legacy_auth_file_after_checkpoint(state_dir, db);
-            }
+            retire_legacy_auth_file_after_checkpoint(state_dir, db);
         }
         return Ok(());
     }
 
-    // Hold `auth.lock` across reading `auth.json` and applying it to SQLite so concurrent CLI and
-    // daemon processes cannot read an older carry generation, pause, and overwrite a newer one.
     let _import_lock = lock_file(&auth_path)?;
-    let pending = t3_carry_pending_lists_auth(state_dir)?;
-    let unstarted_t3 = t3_cutover_unstarted(state_dir)?;
-    let legacy_file: Option<(AuthFile, String)> = if auth_path.try_exists()? {
-        match fs::read(&auth_path) {
-            Ok(bytes) => {
-                let digest = hex(&Sha256::digest(&bytes));
-                let parsed: AuthFile = serde_json::from_slice(&bytes)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                Some((parsed, digest))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        }
-    } else {
-        None
+    let legacy_file = match fs::read(&auth_path) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid auth.json credentials")
+        })?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
     };
 
-    let mark_imported = !pending && !unstarted_t3;
     let imported_at_ms = ms_to_i64(now_ms());
     db.with_conn(|conn| {
         let tx = conn
@@ -2550,224 +2089,92 @@ fn ensure_imported(state_dir: &Path, db: &AuthDb) -> io::Result<()> {
             .map_err(|error| {
                 io::Error::other(format!("cannot import legacy auth.json: {error}"))
             })?;
-        apply_legacy_import_tx(&tx, legacy_file, mark_imported, imported_at_ms)
+        apply_legacy_import_tx(&tx, legacy_file, imported_at_ms)
             .and_then(|()| tx.commit())
             .map_err(|error| io::Error::other(format!("cannot import legacy auth.json: {error}")))
     })?;
 
-    if mark_imported {
-        retire_legacy_auth_file_after_checkpoint(state_dir, db);
-    }
+    retire_legacy_auth_file_after_checkpoint(state_dir, db);
     Ok(())
 }
 
 fn apply_legacy_import_tx(
     tx: &rusqlite::Transaction<'_>,
-    legacy_file: Option<(AuthFile, String)>,
-    mark_imported: bool,
+    legacy_file: Option<AuthFile>,
     imported_at_ms: i64,
 ) -> rusqlite::Result<()> {
-    let already_v2 = tx
-        .query_row(
-            "SELECT 1 FROM legacy_imports WHERE source = ?1",
-            [LEGACY_IMPORT_SOURCE_V2],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if already_v2 {
+    if auth_file_imported(tx)? {
         return Ok(());
     }
 
-    let legacy_v1_present = tx
-        .query_row(
-            "SELECT 1 FROM legacy_imports WHERE source = ?1",
-            [LEGACY_IMPORT_SOURCE],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-
-    let native_marker_present = tx
-        .query_row(
-            "SELECT 1 FROM legacy_imports WHERE source = ?1",
-            [LEGACY_IMPORT_NATIVE_SOURCE],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-
-    let applied_digest_key: Option<String> = tx
-        .query_row(
-            "SELECT key FROM auth_meta WHERE key LIKE 'auth_json_carry_digest:%' LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-
-    // Upgrading from PR #596:
-    // 1) Legacy `auth_json` exists without `auth_json_v2` (may have skipped T3
-    //    deletion on finalize), OR
-    // 2) An interrupted #596 carry wrote `auth_json_carry_digest:*` without
-    //    `auth_json_native`.
-    // In both cases, native credentials were already imported by #596 and MUST NOT
-    // be re-inserted, while T3-origin rows must be reconciled against `auth.json`.
-    let upgrading_from_596 =
-        legacy_v1_present || (!native_marker_present && applied_digest_key.is_some());
-    let native_already_imported =
-        native_marker_present || legacy_v1_present || applied_digest_key.is_some();
-
-    if let Some((file, digest)) = legacy_file {
-        let digest_key = format!("{AUTH_META_CARRY_DIGEST_PREFIX}{digest}");
-        let should_reconcile =
-            upgrading_from_596 || applied_digest_key.as_deref() != Some(digest_key.as_str());
-        if should_reconcile {
-            // Whenever the carry digest changed (including during finalization when `mark_imported`
-            // is true) or when upgrading from #596, reconcile all T3-origin rows from the latest
-            // `auth.json` so sessions/links revoked upstream in T3 are deleted, while Conn-native
-            // credentials stay untouched.
-            tx.execute("DELETE FROM auth_sessions WHERE t3_signed = 1", [])?;
-            tx.execute("DELETE FROM pairing_links WHERE t3 = 1", [])?;
-            {
-                let mut insert_session = tx.prepare(
+    if let Some(file) = legacy_file {
+        {
+            let mut insert_session = tx.prepare(
                     "INSERT OR IGNORE INTO auth_sessions (
                         session_id, token_hash, subject, scopes_json, method,
                         client_label, client_ip_address, client_user_agent,
                         client_device_type, client_os, client_browser,
                         issued_at_ms, expires_at_ms, last_connected_at_ms,
-                        runtime_mode_ceiling, peer_link, t3_signed
-                    ) SELECT
-                        ?1, ?2, ?3, ?4, ?5,
-                        ?6, ?7, ?8,
-                        ?9, ?10, ?11,
-                        ?12, ?13, ?14,
-                        ?15, ?16, ?17
-                      WHERE NOT (?17 AND EXISTS (
-                          SELECT 1 FROM auth_meta WHERE key = ?18
-                      ))",
+                        runtime_mode_ceiling, peer_link
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 )?;
-                for s in file.sessions {
-                    if native_already_imported && !s.t3_signed {
-                        continue;
-                    }
-                    let scopes_json =
-                        serde_json::to_string(&s.scopes).unwrap_or_else(|_| "[]".into());
-                    let issued_at_ms = ms_to_i64(s.issued_at_ms);
-                    let expires_at_ms = ms_to_i64(s.expires_at_ms);
-                    let last_connected_at_ms = s.last_connected_at_ms.map(ms_to_i64);
-                    let revoked_key = format!("{AUTH_META_REVOKED_T3_SESSION_PREFIX}{}", s.id);
-                    insert_session.execute(params![
-                        s.id,
-                        s.token_hash,
-                        s.subject,
-                        scopes_json,
-                        s.method,
-                        s.client.label,
-                        s.client.ip_address,
-                        s.client.user_agent,
-                        s.client.device_type,
-                        s.client.os,
-                        s.client.browser,
-                        issued_at_ms,
-                        expires_at_ms,
-                        last_connected_at_ms,
-                        s.runtime_mode_ceiling,
-                        s.peer_link,
-                        s.t3_signed,
-                        revoked_key,
-                    ])?;
-                }
+            for s in file.sessions {
+                let scopes_json = serde_json::to_string(&s.scopes).unwrap_or_else(|_| "[]".into());
+                let issued_at_ms = ms_to_i64(s.issued_at_ms);
+                let expires_at_ms = ms_to_i64(s.expires_at_ms);
+                let last_connected_at_ms = s.last_connected_at_ms.map(ms_to_i64);
+                insert_session.execute(params![
+                    s.id,
+                    s.token_hash,
+                    s.subject,
+                    scopes_json,
+                    s.method,
+                    s.client.label,
+                    s.client.ip_address,
+                    s.client.user_agent,
+                    s.client.device_type,
+                    s.client.os,
+                    s.client.browser,
+                    issued_at_ms,
+                    expires_at_ms,
+                    last_connected_at_ms,
+                    s.runtime_mode_ceiling,
+                    s.peer_link,
+                ])?;
             }
-            {
-                let mut insert_spent = tx.prepare(
-                    "INSERT OR IGNORE INTO auth_spent_t3_pairings (id, expires_at_ms)
-                     VALUES (?1, ?2)",
-                )?;
-                for spent in file.spent_t3_pairing {
-                    insert_spent.execute(params![spent.id, ms_to_i64(spent.expires_at_ms)])?;
-                }
-            }
-            {
-                let mut insert_link = tx.prepare(
-                    "INSERT OR IGNORE INTO pairing_links (
-                        id, code_hash, scopes_json, subject, label,
-                        created_at_ms, expires_at_ms, t3, session_ttl_ms
-                    ) SELECT
-                        ?1, ?2, ?3, ?4, ?5,
-                        ?6, ?7, ?8, ?9
-                      WHERE NOT EXISTS (
-                          SELECT 1 FROM auth_spent_t3_pairings WHERE id = ?1
-                      )",
-                )?;
-                for l in file.pairing_links {
-                    if native_already_imported && !l.t3 {
-                        continue;
-                    }
-                    let scopes_json =
-                        serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
-                    insert_link.execute(params![
-                        l.id,
-                        l.code_hash,
-                        scopes_json,
-                        l.subject,
-                        l.label,
-                        ms_to_i64(l.created_at_ms),
-                        ms_to_i64(l.expires_at_ms),
-                        l.t3,
-                        l.session_ttl_ms.map(ms_to_i64),
-                    ])?;
-                }
-            }
-            if let Some(carried_at) = file.t3_carried_at_ms {
-                tx.execute(
-                    "INSERT INTO auth_meta (key, int_value)
-                     VALUES ('t3_carried_at_ms', ?1)
-                     ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value",
-                    [ms_to_i64(carried_at)],
-                )?;
-            } else {
-                tx.execute("DELETE FROM auth_meta WHERE key = 't3_carried_at_ms'", [])?;
-            }
-            if !native_marker_present {
-                tx.execute(
-                    "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
-                     VALUES (?1, ?2)",
-                    params![LEGACY_IMPORT_NATIVE_SOURCE, imported_at_ms],
-                )?;
-            }
-            tx.execute(
-                "DELETE FROM auth_meta WHERE key LIKE 'auth_json_carry_digest:%'",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO auth_meta (key, int_value) VALUES (?1, 1)",
-                [digest_key],
-            )?;
-            tx.execute(
-                "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
-                 ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0) + 1",
-                [],
-            )?;
         }
-    } else if !native_marker_present && native_already_imported {
+        {
+            let mut insert_link = tx.prepare(
+                "INSERT OR IGNORE INTO pairing_links (
+                        id, code_hash, scopes_json, subject, label,
+                        created_at_ms, expires_at_ms, session_ttl_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for l in file.pairing_links {
+                let scopes_json = serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
+                insert_link.execute(params![
+                    l.id,
+                    l.code_hash,
+                    scopes_json,
+                    l.subject,
+                    l.label,
+                    ms_to_i64(l.created_at_ms),
+                    ms_to_i64(l.expires_at_ms),
+                    l.session_ttl_ms.map(ms_to_i64),
+                ])?;
+            }
+        }
         tx.execute(
-            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
-             VALUES (?1, ?2)",
-            params![LEGACY_IMPORT_NATIVE_SOURCE, imported_at_ms],
+            "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
+                 ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0) + 1",
+            [],
         )?;
     }
-    if mark_imported {
-        tx.execute(
-            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
+    tx.execute(
+        "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
              VALUES (?1, ?2)",
-            params![LEGACY_IMPORT_SOURCE, imported_at_ms],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
-             VALUES (?1, ?2)",
-            params![LEGACY_IMPORT_SOURCE_V2, imported_at_ms],
-        )?;
-    }
+        params![LEGACY_IMPORT_SOURCE, imported_at_ms],
+    )?;
     Ok(())
 }
 
@@ -2778,7 +2185,7 @@ fn load_db_state_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<DbAuthSt
                     client_label, client_ip_address, client_user_agent,
                     client_device_type, client_os, client_browser,
                     issued_at_ms, expires_at_ms, last_connected_at_ms,
-                    runtime_mode_ceiling, peer_link, t3_signed
+                    runtime_mode_ceiling, peer_link
              FROM auth_sessions",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -2803,7 +2210,6 @@ fn load_db_state_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<DbAuthSt
                 last_connected_at_ms: row.get::<_, Option<i64>>(13)?.map(i64_to_ms),
                 runtime_mode_ceiling: row.get(14)?,
                 peer_link: row.get(15)?,
-                t3_signed: row.get(16)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -2812,7 +2218,7 @@ fn load_db_state_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<DbAuthSt
     let pairing_links = {
         let mut stmt = tx.prepare(
             "SELECT id, code_hash, scopes_json, subject, label,
-                    created_at_ms, expires_at_ms, t3, session_ttl_ms
+                    created_at_ms, expires_at_ms, session_ttl_ms
              FROM pairing_links",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -2826,52 +2232,26 @@ fn load_db_state_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<DbAuthSt
                 label: row.get(4)?,
                 created_at_ms: i64_to_ms(row.get::<_, i64>(5)?),
                 expires_at_ms: i64_to_ms(row.get::<_, i64>(6)?),
-                t3: row.get(7)?,
-                session_ttl_ms: row.get::<_, Option<i64>>(8)?.map(i64_to_ms),
+                session_ttl_ms: row.get::<_, Option<i64>>(7)?.map(i64_to_ms),
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    let spent_t3_pairing = {
-        let mut stmt = tx.prepare("SELECT id, expires_at_ms FROM auth_spent_t3_pairings")?;
-        let rows = stmt.query_map([], |row| {
-            Ok(SpentT3Pairing {
-                id: row.get(0)?,
-                expires_at_ms: i64_to_ms(row.get::<_, i64>(1)?),
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let mut revision = 0i64;
-    let mut t3_carried_at_ms = None;
-    let mut revoked_t3_sessions = HashMap::new();
-    {
-        let mut stmt = tx.prepare("SELECT key, int_value FROM auth_meta")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            let val: Option<i64> = row.get(1)?;
-            if key == "revision" {
-                revision = val.unwrap_or(0);
-            } else if key == "t3_carried_at_ms" {
-                t3_carried_at_ms = val.map(i64_to_ms);
-            } else if let Some(session_id) = key.strip_prefix(AUTH_META_REVOKED_T3_SESSION_PREFIX) {
-                revoked_t3_sessions.insert(session_id.to_owned(), val.map_or(0, i64_to_ms));
-            }
-        }
-    }
-
+    let revision = tx
+        .query_row(
+            "SELECT COALESCE(int_value, 0) FROM auth_meta WHERE key = 'revision'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
     Ok(DbAuthState {
         file: AuthFile {
             version: 1,
             sessions,
             pairing_links,
-            spent_t3_pairing,
-            t3_carried_at_ms,
         },
-        revoked_t3_sessions,
         revision,
     })
 }
@@ -2882,17 +2262,7 @@ fn snapshot_from_state(state: &State) -> DbAuthState {
             version: 1,
             sessions: state.sessions.values().cloned().collect(),
             pairing_links: state.pairing.values().cloned().collect(),
-            spent_t3_pairing: state
-                .spent_t3
-                .iter()
-                .map(|(id, expires_at_ms)| SpentT3Pairing {
-                    id: id.clone(),
-                    expires_at_ms: *expires_at_ms,
-                })
-                .collect(),
-            t3_carried_at_ms: state.t3_carried_at,
         },
-        revoked_t3_sessions: state.revoked_t3_sessions.clone(),
         revision: state.revision,
     }
 }
@@ -2909,13 +2279,13 @@ fn persist_db_state_tx(
                 client_label, client_ip_address, client_user_agent,
                 client_device_type, client_os, client_browser,
                 issued_at_ms, expires_at_ms, last_connected_at_ms,
-                runtime_mode_ceiling, peer_link, t3_signed
+                runtime_mode_ceiling, peer_link
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8,
                 ?9, ?10, ?11,
                 ?12, ?13, ?14,
-                ?15, ?16, ?17
+                ?15, ?16
             )",
         )?;
         for s in &snapshot.file.sessions {
@@ -2937,7 +2307,6 @@ fn persist_db_state_tx(
                 s.last_connected_at_ms.map(ms_to_i64),
                 s.runtime_mode_ceiling,
                 s.peer_link,
-                s.t3_signed,
             ])?;
         }
     }
@@ -2947,8 +2316,8 @@ fn persist_db_state_tx(
         let mut insert_link = tx.prepare(
             "INSERT INTO pairing_links (
                 id, code_hash, scopes_json, subject, label,
-                created_at_ms, expires_at_ms, t3, session_ttl_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                created_at_ms, expires_at_ms, session_ttl_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for l in &snapshot.file.pairing_links {
             let scopes_json = serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
@@ -2960,41 +2329,9 @@ fn persist_db_state_tx(
                 l.label,
                 ms_to_i64(l.created_at_ms),
                 ms_to_i64(l.expires_at_ms),
-                l.t3,
                 l.session_ttl_ms.map(ms_to_i64),
             ])?;
         }
-    }
-
-    tx.execute("DELETE FROM auth_spent_t3_pairings", [])?;
-    {
-        let mut insert_spent =
-            tx.prepare("INSERT INTO auth_spent_t3_pairings (id, expires_at_ms) VALUES (?1, ?2)")?;
-        for spent in &snapshot.file.spent_t3_pairing {
-            insert_spent.execute(params![spent.id, ms_to_i64(spent.expires_at_ms)])?;
-        }
-    }
-
-    tx.execute(
-        "DELETE FROM auth_meta WHERE key LIKE 't3_revoked_session:%'",
-        [],
-    )?;
-    {
-        let mut insert_revoked =
-            tx.prepare("INSERT INTO auth_meta (key, int_value) VALUES (?1, ?2)")?;
-        for (session_id, expires_at_ms) in &snapshot.revoked_t3_sessions {
-            let key = format!("{AUTH_META_REVOKED_T3_SESSION_PREFIX}{session_id}");
-            insert_revoked.execute(params![key, ms_to_i64(*expires_at_ms)])?;
-        }
-    }
-
-    if let Some(carried_at) = snapshot.file.t3_carried_at_ms {
-        tx.execute(
-            "INSERT INTO auth_meta (key, int_value)
-             VALUES ('t3_carried_at_ms', ?1)
-             ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value",
-            [ms_to_i64(carried_at)],
-        )?;
     }
 
     tx.execute(
@@ -3015,14 +2352,6 @@ fn persist_db_state_tx(
 fn replace_persistent_at(state: &mut State, loaded: DbAuthState, now: u64) {
     state.sessions.clear();
     state.pairing.clear();
-    state.spent_t3 = loaded
-        .file
-        .spent_t3_pairing
-        .into_iter()
-        .map(|s| (s.id, s.expires_at_ms))
-        .collect();
-    state.revoked_t3_sessions = loaded.revoked_t3_sessions;
-    state.t3_carried_at = loaded.file.t3_carried_at_ms;
     for session in loaded.file.sessions {
         if let Some(hash) = decode_hex(&session.token_hash) {
             state.sessions.insert(hash, session);
@@ -3783,8 +3112,68 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn restore_previous_auth_schema(dir: &Path) {
+        rusqlite::Connection::open(dir.join(crate::laravel_app::APP_DB_FILE))
+            .expect("open auth database")
+            .execute_batch(
+                "DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth';
+                 ALTER TABLE auth_sessions ADD COLUMN t3_signed BOOLEAN DEFAULT 0;
+                 ALTER TABLE pairing_links ADD COLUMN t3 BOOLEAN DEFAULT 0;
+                 CREATE TABLE auth_spent_t3_pairings (id TEXT PRIMARY KEY, expires_at_ms INTEGER);",
+            )
+            .expect("restore previous auth schema");
+    }
+
     #[test]
-    fn state_survives_a_restart_and_only_hashes_are_stored() {
+    fn digest_only_import_keeps_revoked_sessions_and_spent_links_absent() {
+        let dir = temp_dir("auth-digest-only");
+        let file = dir.join("auth.json");
+        let store = AuthStore::open(file.clone()).unwrap();
+        let code = held_code(&store, PAIRING_CODE_TTL_MS).code;
+        let session = store.exchange(&code, None, ClientInfo::default()).unwrap();
+        let link = store.issue_pairing_code(None, PAIRING_CODE_TTL_MS).unwrap();
+        let stale = serde_json::to_vec(&snapshot_from_state(&store.lock()).file).unwrap();
+
+        assert!(
+            store
+                .revoke_session(None, &session.principal.session_id)
+                .unwrap()
+                .unwrap()
+        );
+        store
+            .exchange(&link.code, None, ClientInfo::default())
+            .unwrap();
+        store
+            .exec_sql_for_test(
+                "DELETE FROM legacy_imports
+             WHERE source IN ('auth_json', 'auth_json_v2', 'auth_json_native');
+             INSERT INTO auth_meta (key, int_value) VALUES ('auth_json_carry_digest:abc123', 1);",
+            )
+            .unwrap();
+        drop(store);
+        restore_previous_auth_schema(&dir);
+
+        for _ in 0..2 {
+            // Simulate a leftover file even if the previous open retired it.
+            conn_support::fs::write_private(&file, &stale).unwrap();
+            let reopened = AuthStore::open(file.clone()).unwrap();
+            assert!(
+                reopened
+                    .authenticate_bearer(&session.token)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(reopened.pairing_links().is_empty());
+            assert!(matches!(
+                reopened.exchange(&link.code, None, ClientInfo::default()),
+                Err(ExchangeError::InvalidCredential)
+            ));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_auth_survives_the_drop_migration_and_only_hashes_are_stored() {
         let dir = temp_dir("auth");
         let file = dir.join("auth.json");
         let store = AuthStore::open(file.clone()).unwrap();
@@ -3813,6 +3202,8 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        drop(store);
+        restore_previous_auth_schema(&dir);
         let reopened = AuthStore::open(file).unwrap();
         assert_eq!(
             reopened.authenticate_bearer(&session.token).unwrap(),
@@ -4045,261 +3436,24 @@ mod tests {
         assert_eq!(contract.ip_address.as_deref(), Some("10.0.0.2"));
     }
 
-    /// A session token as T3's `SessionStore.signClaims` makes it.
-    fn t3_token(key: &[u8], claims: serde_json::Value) -> String {
-        let payload = conn_support::base64::url_encode(claims.to_string().as_bytes());
-        let signature = conn_support::base64::url_encode(&hmac_sha256(key, payload.as_bytes()));
-        format!("{payload}.{signature}")
-    }
-
-    fn t3_session(id: &str, subject: &str, expires_at_ms: u64) -> T3Session {
-        T3Session {
-            id: id.into(),
-            subject: subject.into(),
-            scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
-            client: ClientInfo {
-                label: Some("phone".into()),
-                device_type: "mobile".into(),
-                ..ClientInfo::default()
-            },
-            issued_at_ms: now_ms() - 1_000,
-            expires_at_ms,
-            last_connected_at_ms: None,
-        }
-    }
-
     #[test]
-    fn a_repeated_carry_keeps_what_was_issued_here() {
-        let dir = temp_dir("auth-t3-recarry");
+    fn auth_import_rejects_unknown_credential_fields_without_logging_values() {
+        let dir = temp_dir("auth-unknown-field");
         let file = dir.join("auth.json");
-        let later = now_ms() + 60 * MINUTE_MS;
-        let link = |id: &str, code: &str| T3PairingLink {
-            id: id.into(),
-            credential: code.into(),
-            scopes: vec![],
-            subject: "one-time-token".into(),
-            label: None,
-            created_at_ms: now_ms(),
-            expires_at_ms: later,
-        };
-        let session = |id: &str| T3Session {
-            id: id.into(),
-            subject: "one-time-token".into(),
-            scopes: vec![],
-            client: ClientInfo::default(),
-            issued_at_ms: now_ms(),
-            expires_at_ms: later,
-            last_connected_at_ms: None,
-        };
-        assert!(
-            write_t3_import(
-                &file,
-                vec![session("a"), session("b")],
-                vec![link("p1", "AAAA")],
-                false,
-                now_ms(),
-            )
-            .unwrap()
+        let (_, session) = new_session(
+            SUBJECT_CLI_SESSION.into(),
+            vec![],
+            ClientInfo::default(),
+            MINUTE_MS,
         );
-        // Without `replace`, an existing file is kept.
-        assert!(!write_t3_import(&file, vec![], vec![], false, now_ms()).unwrap());
-        // Simulate `t3_carry::carry_t3_state` marking `auth.json` pending until thread import.
-        fs::write(dir.join("t3-carry.pending"), "auth.json\n").unwrap();
-        let store = AuthStore::open(file.clone()).unwrap();
-        let own = store
-            .issue_session(SessionRequest {
-                scopes: vec!["orchestration:read".into()],
-                label: Some("cli".into()),
-                subject: None,
-                ttl_ms: 60 * MINUTE_MS,
-            })
-            .unwrap();
-        drop(store);
-        // T3 revoked "b" and spent "p1" in between: the re-read drops them, keeps the CLI one.
-        assert!(write_t3_import(&file, vec![session("a")], vec![], true, now_ms()).unwrap());
-        let store = AuthStore::open(file.clone()).unwrap();
-        let ids: Vec<String> = store
-            .client_sessions(None)
-            .into_iter()
-            .map(|s| s.session_id)
-            .collect();
-        assert!(ids.contains(&"a".to_owned()) && !ids.contains(&"b".to_owned()));
-        assert!(store.authenticate_bearer(&own.token).unwrap().is_some());
-        assert!(store.pairing_links().is_empty());
-        drop(store);
-        // A re-read never brings back what this file dropped (revoked or spent here), even
-        // from a file without a carry time; what T3 made after the carry comes in.
-        let mut bare: serde_json::Value =
-            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        bare.as_object_mut().unwrap().remove("t3CarriedAtMs");
-        fs::write(&file, serde_json::to_vec(&bare).unwrap()).unwrap();
-        assert!(
-            write_t3_import(&file, vec![session("b")], vec![link("p1", "AAAA")], true, 0).unwrap()
-        );
-        let store = AuthStore::open(file.clone()).unwrap();
-        assert!(
-            store
-                .client_sessions(None)
-                .iter()
-                .all(|s| s.session_id != "b")
-        );
-        assert!(store.pairing_links().is_empty());
-        drop(store);
-        let mut late = link("p2", "BBBB");
-        late.created_at_ms = u64::MAX / 2;
-        assert!(write_t3_import(&file, vec![], vec![late], true, 0).unwrap());
-        assert_eq!(AuthStore::open(file).unwrap().pairing_links().len(), 1);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn accepts_tokens_of_sessions_carried_over_from_t3() {
-        let dir = temp_dir("auth-t3-carry");
-        let key = [7u8; 32];
-        conn_support::secret_store::write(&dir.join("secrets"), "server-signing-key", &key)
-            .unwrap();
-        let later = now_ms() + 60 * MINUTE_MS;
-        write_t3_import(
-            &dir.join("auth.json"),
-            vec![
-                t3_session("s-native", SUBJECT_CLI_SESSION, later),
-                t3_session("s-paired", SUBJECT_ONE_TIME_TOKEN, later),
-                t3_session("s-peer", SUBJECT_MCP_CLIENT, later),
-            ],
-            vec![T3PairingLink {
-                id: "p1".into(),
-                credential: "abcdefghjkmn".into(),
-                scopes: vec!["orchestration:read".into()],
-                subject: "one-time-token".into(),
-                label: Some("laptop".into()),
-                created_at_ms: now_ms(),
-                expires_at_ms: later,
-            }],
-            false,
-            now_ms(),
-        )
-        .unwrap();
-        let store = AuthStore::open(dir.join("auth.json")).unwrap();
-        let claims = |sid: &str, exp: u64| {
-            serde_json::json!({"v": 1, "kind": "session", "sid": sid, "sub": SUBJECT_CLI_SESSION,
-                "scopes": ["orchestration:read"], "method": "bearer-access-token",
-                "iat": now_ms(), "exp": exp})
-        };
-        let token = t3_token(&key, claims("s-native", later));
-        let principal = store
-            .authenticate_bearer(&token)
-            .unwrap()
-            .expect("T3 token accepted");
-        assert_eq!(principal.session_id, "s-native");
-        assert!(
-            principal.has_scope("orchestration:operate"),
-            "the row's scopes apply"
-        );
-        assert!(store.issue_ticket(&token, Some("rpc")).unwrap().is_some());
-        assert!(store.authenticate_mcp_client(&token).unwrap().is_none());
-
-        // Another key, an expired token, a DPoP-bound one, an unknown session: refused.
-        assert!(
-            store
-                .authenticate_bearer(&t3_token(&[8u8; 32], claims("s-native", later)))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            store
-                .authenticate_bearer(&t3_token(&key, claims("s-native", now_ms() - 1)))
-                .unwrap()
-                .is_none()
-        );
-        let mut bound = claims("s-native", later);
-        bound["jkt"] = "thumb".into();
-        assert!(
-            store
-                .authenticate_bearer(&t3_token(&key, bound))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            store
-                .authenticate_bearer(&t3_token(&key, claims("s-other", later)))
-                .unwrap()
-                .is_none()
-        );
-        // A version T3 does not know, or a subject other than the session's: refused.
-        let mut unknown = claims("s-native", later);
-        unknown["v"] = 9.into();
-        assert!(
-            store
-                .authenticate_bearer(&t3_token(&key, unknown))
-                .unwrap()
-                .is_none()
-        );
-        let mut other_sub = claims("s-native", later);
-        other_sub["sub"] = SUBJECT_MCP_CLIENT.into();
-        assert!(
-            store
-                .authenticate_mcp_client(&t3_token(&key, other_sub))
-                .unwrap()
-                .is_none()
-        );
-        // The map key is no token.
-        assert!(
-            store
-                .authenticate_bearer("t3-signed-session:s-native")
-                .unwrap()
-                .is_none()
-        );
-
-        // A carried session an ordinary pairing code granted enters nowhere (plan 227).
-        let mut paired = claims("s-paired", later);
-        paired["sub"] = SUBJECT_ONE_TIME_TOKEN.into();
-        let paired = t3_token(&key, paired);
-        assert!(store.authenticate_bearer(&paired).unwrap().is_none());
-        assert!(store.issue_ticket(&paired, Some("rpc")).unwrap().is_none());
-
-        // An MCP client's session keeps its signed ceiling; one marked as a peer link is
-        // refused on /mcp too, as stored links are.
-        let mut agent = claims("s-peer", later);
-        agent["sub"] = SUBJECT_MCP_CLIENT.into();
-        agent["rtc"] = "full-access".into();
-        let mut peer = agent.clone();
-        let agent = t3_token(&key, agent);
-        let mcp = store
-            .authenticate_mcp_client(&agent)
-            .unwrap()
-            .expect("agent token accepted on /mcp");
-        assert_eq!(mcp.access, "full-access");
-        assert!(!mcp.peer_link);
-        assert!(
-            store.authenticate_bearer(&agent).unwrap().is_none(),
-            "MCP sessions stay off native paths"
-        );
-        peer["plk"] = 1.into();
-        let peer = t3_token(&key, peer);
-        assert!(
-            store.authenticate_mcp_client(&peer).unwrap().is_none(),
-            "a carried peer link is refused on /mcp"
-        );
-        assert!(store.authenticate_bearer(&peer).unwrap().is_none());
-
-        // The pairing code is spent as any code here, case-insensitively.
-        assert_eq!(store.pairing_links().len(), 1);
-        assert!(
-            store
-                .exchange("ABCDEFGHJKMN", None, ClientInfo::default())
-                .is_ok()
-        );
-
-        // Its signed `exp` bounds it, so it cannot be extended.
-        assert_eq!(
-            store.extend_session("s-native", MAX_TTL_MS).unwrap(),
-            Err(ExtendError::CarriedFromT3)
-        );
-
-        // Revoking ends the carried session.
-        assert!(store.revoke_session(None, "s-native").unwrap().unwrap());
-        assert!(store.authenticate_bearer(&token).unwrap().is_none());
-        let _ = fs::remove_dir_all(&dir);
+        let mut row = serde_json::to_value(session).unwrap();
+        row["synthetic-private-field"] = serde_json::json!("synthetic-private-value");
+        let legacy = serde_json::json!({"version": 1, "sessions": [row], "pairingLinks": []});
+        fs::write(&file, legacy.to_string()).unwrap();
+        let err = AuthStore::open(file).expect_err("unknown credential format");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!err.to_string().contains("synthetic-private"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -4325,13 +3479,10 @@ mod tests {
                 last_connected_at_ms: None,
                 runtime_mode_ceiling: None,
                 peer_link: false,
-                t3_signed: false,
             }],
             pairing_links: Vec::new(),
-            spent_t3_pairing: Vec::new(),
-            t3_carried_at_ms: None,
         };
-        write_private(&auth_path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        conn_support::fs::write_private(&auth_path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
 
         // Make auth.json unreadable: open must fail and leave legacy_imports unmarked.
         fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o000)).unwrap();
@@ -4490,10 +3641,10 @@ mod tests {
             tx.execute(
                 "INSERT INTO auth_sessions (
                     session_id, token_hash, subject, scopes_json, method,
-                    client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
+                    client_device_type, issued_at_ms, expires_at_ms, peer_link
                 ) VALUES (
                     'rev-1', ?1, 'cli-issued-session', '[]', 'bearer-access-token',
-                    'bot', ?2, ?3, 0, 0
+                    'bot', ?2, ?3, 0
                 )",
                 params![hash_hex, issued, later],
             )
@@ -4522,10 +3673,10 @@ mod tests {
                 tx.execute(
                     "INSERT INTO auth_sessions (
                         session_id, token_hash, subject, scopes_json, method,
-                        client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
+                        client_device_type, issued_at_ms, expires_at_ms, peer_link
                     ) VALUES (
                         ?1, ?2, 'cli-issued-session', '[]', 'bearer-access-token',
-                        'bot', ?3, ?4, 0, 0
+                        'bot', ?3, ?4, 0
                     )",
                     params![sid, tok, issued, later],
                 )
@@ -4558,175 +3709,6 @@ mod tests {
         }
         writer.join().expect("writer thread");
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Finding 3: Revoking a T3-carried session (or dropping all T3 sessions in `--inert`) while
-    /// `t3-carry.pending` lists `auth.json` must NEVER be undone when `finish_carry()` removes
-    /// `t3-carry.pending` and `AuthStore` reopens; `legacy_imports("auth_json")` must be cleanly
-    /// finalized.
-    #[test]
-    fn revoked_carried_sessions_stay_revoked_after_finish_carry() {
-        let dir = temp_dir("auth-carry-revoke-persist");
-        let key = [9u8; 32];
-        conn_support::secret_store::write(&dir.join("secrets"), "server-signing-key", &key)
-            .expect("write signing key");
-        let later = now_ms() + 60 * MINUTE_MS;
-        let auth_path = dir.join("auth.json");
-        let pending_path = dir.join("t3-carry.pending");
-
-        write_t3_import(
-            &auth_path,
-            vec![
-                t3_session("s-keep", SUBJECT_CLI_SESSION, later),
-                t3_session("s-revoked", SUBJECT_CLI_SESSION, later),
-            ],
-            Vec::new(),
-            false,
-            now_ms(),
-        )
-        .expect("write carried auth.json");
-        fs::write(&pending_path, "auth.json\n").expect("write t3-carry.pending");
-
-        let claims = |sid: &str| {
-            serde_json::json!({
-                "v": 1, "kind": "session", "sid": sid, "sub": SUBJECT_CLI_SESSION,
-                "scopes": ["orchestration:read"], "method": "bearer-access-token",
-                "iat": now_ms(), "exp": later
-            })
-        };
-        let keep_tok = t3_token(&key, claims("s-keep"));
-        let revoked_tok = t3_token(&key, claims("s-revoked"));
-
-        let store = AuthStore::open(auth_path.clone()).expect("open during pending carry");
-        assert!(
-            store
-                .authenticate_bearer(&keep_tok)
-                .expect("auth keep")
-                .is_some(),
-            "s-keep should authenticate after initial carry"
-        );
-        assert!(
-            store
-                .authenticate_bearer(&revoked_tok)
-                .expect("auth revoked")
-                .is_some(),
-            "s-revoked should authenticate before revoke"
-        );
-
-        // Revoke s-revoked in SQLite while t3-carry.pending still lists auth.json.
-        assert!(
-            store
-                .revoke_session(None, "s-revoked")
-                .expect("revoke io")
-                .expect("revoke ok"),
-            "s-revoked must be revoked"
-        );
-        drop(store);
-
-        // Reopen while t3-carry.pending still exists (e.g., CLI open): s-revoked must stay gone.
-        let mid = AuthStore::open(auth_path.clone()).expect("reopen while pending");
-        assert!(
-            mid.authenticate_bearer(&revoked_tok)
-                .expect("mid check revoked")
-                .is_none(),
-            "s-revoked must not resurrect while carry is still pending"
-        );
-        assert!(
-            mid.authenticate_bearer(&keep_tok)
-                .expect("mid check keep")
-                .is_some(),
-            "s-keep must remain valid"
-        );
-        drop(mid);
-
-        // Simulate finish_carry() removing t3-carry.pending while auth.json remains on disk.
-        fs::remove_file(&pending_path).expect("remove t3-carry.pending");
-        assert!(
-            auth_path.exists(),
-            "auth.json is still present before finalization"
-        );
-
-        // Reopen after finish_carry(): s-revoked must stay revoked, legacy_imports finalized,
-        // and auth.json cleanly retired from disk.
-        let after = AuthStore::open(auth_path.clone()).expect("reopen after finish_carry");
-        assert!(
-            !auth_path.exists(),
-            "auth.json must be retired on disk after verified complete import"
-        );
-        assert!(
-            after
-                .authenticate_bearer(&revoked_tok)
-                .expect("after check revoked")
-                .is_none(),
-            "s-revoked must stay revoked after finish_carry removes t3-carry.pending"
-        );
-        assert!(
-            after
-                .authenticate_bearer(&keep_tok)
-                .expect("after check keep")
-                .is_some(),
-            "s-keep must remain valid after finish_carry"
-        );
-        let finalized = after
-            .db
-            .as_ref()
-            .expect("auth db")
-            .with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
-                        [LEGACY_IMPORT_SOURCE],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .expect("query legacy_imports")
-                    .is_some())
-            })
-            .expect("query legacy_imports");
-        assert!(
-            finalized,
-            "legacy_imports('auth_json') must be finalized after carry finishes"
-        );
-        drop(after);
-        let _ = fs::remove_dir_all(&dir);
-
-        // Also verify `--inert` (`drop_t3_sessions`) stays dropped across finish_carry().
-        let inert_dir = temp_dir("auth-carry-inert-drop");
-        conn_support::secret_store::write(&inert_dir.join("secrets"), "server-signing-key", &key)
-            .expect("write inert signing key");
-        let inert_auth = inert_dir.join("auth.json");
-        let inert_pending = inert_dir.join("t3-carry.pending");
-        write_t3_import(
-            &inert_auth,
-            vec![t3_session("s-keep", SUBJECT_CLI_SESSION, later)],
-            Vec::new(),
-            false,
-            now_ms(),
-        )
-        .expect("write inert carried auth.json");
-        fs::write(&inert_pending, "auth.json\n").expect("write inert pending");
-
-        let inert_store = AuthStore::open(inert_auth.clone()).expect("open inert store");
-        assert_eq!(
-            inert_store.drop_t3_sessions().expect("drop t3 sessions"),
-            1,
-            "inert should drop the carried T3 session"
-        );
-        fs::remove_file(&inert_pending).expect("finish inert carry");
-        inert_store
-            .finalize_legacy_import()
-            .expect("finalize inert legacy import");
-        drop(inert_store);
-
-        let reopened_inert = AuthStore::open(inert_auth).expect("reopen inert store");
-        assert!(
-            reopened_inert
-                .authenticate_bearer(&keep_tok)
-                .expect("inert auth check")
-                .is_none(),
-            "inert-dropped T3 session must never resurrect after finish_carry"
-        );
-        let _ = fs::remove_dir_all(&inert_dir);
     }
 
     /// Finding 5: Authorization paths must fail closed with `AuthError::StoreUnavailable` when
@@ -4826,96 +3808,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Finding 6: Invalid UTF-8 or unreadable `t3-carry.pending` must return an `io::Error`
-    /// (only `NotFound` returns `Ok(false)`) and must not prematurely mark `legacy_imports`.
-    #[test]
-    fn t3_carry_pending_invalid_utf8_and_unreadable_fail_without_marking_imported() {
-        let dir = temp_dir("auth-pending-io-errors");
-        let auth_path = dir.join("auth.json");
-        let pending_path = dir.join("t3-carry.pending");
-        let token = "pending-err-token";
-        let legacy = AuthFile {
-            version: 1,
-            sessions: vec![StoredSession {
-                id: "s-pending-err".into(),
-                token_hash: hex(&hash(token)),
-                subject: SUBJECT_CLI_SESSION.into(),
-                scopes: vec!["orchestration:read".into()],
-                method: METHOD_BEARER.into(),
-                client: ClientInfo::default(),
-                issued_at_ms: now_ms(),
-                expires_at_ms: now_ms() + 60 * MINUTE_MS,
-                last_connected_at_ms: None,
-                runtime_mode_ceiling: None,
-                peer_link: false,
-                t3_signed: false,
-            }],
-            pairing_links: Vec::new(),
-            spent_t3_pairing: Vec::new(),
-            t3_carried_at_ms: None,
-        };
-        write_private(
-            &auth_path,
-            &serde_json::to_vec(&legacy).expect("serialize legacy"),
-        )
-        .expect("write auth.json");
-
-        // Invalid UTF-8 in `t3-carry.pending` -> Err(InvalidData), open fails, marker unmarked.
-        fs::write(&pending_path, [0xff, 0xfe, 0x80]).expect("write invalid utf8 pending");
-        let utf8_err = t3_carry_pending_lists_auth(&dir)
-            .expect_err("invalid UTF-8 in t3-carry.pending must error");
-        assert_eq!(
-            utf8_err.kind(),
-            io::ErrorKind::InvalidData,
-            "invalid UTF-8 should yield InvalidData"
-        );
-        let open_err = AuthStore::open(auth_path.clone())
-            .expect_err("AuthStore::open must fail on invalid UTF-8 t3-carry.pending");
-        assert_eq!(
-            open_err.kind(),
-            io::ErrorKind::InvalidData,
-            "open should propagate InvalidData"
-        );
-
-        // Unreadable `t3-carry.pending` -> Err(PermissionDenied), open fails, marker unmarked.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(&pending_path, "auth.json\n").expect("write valid pending");
-            fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o000))
-                .expect("chmod 000");
-            let perm_err = t3_carry_pending_lists_auth(&dir)
-                .expect_err("unreadable t3-carry.pending must error");
-            assert_eq!(
-                perm_err.kind(),
-                io::ErrorKind::PermissionDenied,
-                "unreadable t3-carry.pending should yield PermissionDenied"
-            );
-            let open_perm_err = AuthStore::open(auth_path.clone())
-                .expect_err("AuthStore::open must fail on unreadable t3-carry.pending");
-            assert_eq!(
-                open_perm_err.kind(),
-                io::ErrorKind::PermissionDenied,
-                "open should propagate PermissionDenied"
-            );
-            fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600))
-                .expect("restore permissions");
-        }
-
-        // Removing `t3-carry.pending` allows import to succeed because legacy_imports was unmarked.
-        fs::remove_file(&pending_path).expect("remove pending");
-        let store = AuthStore::open(auth_path).expect("open succeeds after fixing pending file");
-        let principal = store
-            .authenticate_bearer(token)
-            .expect("auth check ok")
-            .expect("legacy session imported once pending error resolved");
-        assert_eq!(
-            principal.session_id, "s-pending-err",
-            "expected legacy session id"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     /// Finding 7: Expired WS tickets are actively evicted from `AuthStore`'s bounded ticket ring
     /// so memory cannot grow without bound.
     #[test]
@@ -4993,213 +3885,6 @@ mod tests {
     }
 
     #[test]
-    fn cli_open_before_first_daemon_boot_leaves_t3_import_eligible() {
-        let dir = std::env::temp_dir().join(format!(
-            "conn-auth-t3-cli-first-{}-{}",
-            std::process::id(),
-            conn_support::uuid_v4()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-
-        // Simulate an unstarted T3 state dir: statev2.sqlite exists, engine.sqlite does NOT.
-        fs::write(dir.join("statev2.sqlite"), b"stub").expect("write statev2.sqlite");
-
-        // CLI opens AuthStore (e.g. `auth session list` / `auth session issue`) before daemon boot.
-        let cli_store = AuthStore::open(dir.join("auth.json")).expect("cli open");
-        let pre_boot_session = cli_store
-            .issue_session(SessionRequest {
-                scopes: vec!["orchestration:read".into()],
-                label: Some("pre-boot-cli".into()),
-                subject: None,
-                ttl_ms: SESSION_TTL_MS,
-            })
-            .expect("issue pre-boot session");
-        drop(cli_store);
-
-        // Now simulate daemon carry_t3_state writing auth.json + t3-carry.pending, then creating
-        // engine.sqlite, opening AuthStore, removing t3-carry.pending, and calling finalize.
-        let t3_token = "t3-carried-token-00000000000000000000000000000000000000000000000";
-        let now = now_ms();
-        let auth_file = AuthFile {
-            version: 1,
-            pairing_links: Vec::new(),
-            sessions: vec![StoredSession {
-                id: "s-t3-carried".into(),
-                token_hash: hex(&hash(t3_token)),
-                subject: "owner".into(),
-                scopes: vec!["orchestration:read".into()],
-                method: "pairing".into(),
-                client: ClientInfo {
-                    label: Some("carried-client".into()),
-                    ..Default::default()
-                },
-                issued_at_ms: now,
-                expires_at_ms: now + SESSION_TTL_MS,
-                last_connected_at_ms: None,
-                runtime_mode_ceiling: None,
-                peer_link: false,
-                t3_signed: true,
-            }],
-            spent_t3_pairing: Vec::new(),
-            t3_carried_at_ms: Some(now),
-        };
-        let auth_path = dir.join("auth.json");
-        let pending_path = dir.join("t3-carry.pending");
-        fs::write(&pending_path, "auth.json\n").expect("write t3-carry.pending");
-        fs::write(
-            &auth_path,
-            serde_json::to_vec(&auth_file).expect("serialize auth.json"),
-        )
-        .expect("write auth.json");
-        fs::write(dir.join("engine.sqlite"), b"stub").expect("write engine.sqlite");
-
-        let daemon_store = AuthStore::open(auth_path.clone()).expect("daemon open");
-        assert!(
-            daemon_store
-                .authenticate_bearer(&pre_boot_session.token)
-                .expect("check pre-boot")
-                .is_some(),
-            "pre-boot Conn session must be preserved"
-        );
-        assert!(
-            daemon_store
-                .client_sessions(None)
-                .iter()
-                .any(|s| s.session_id == "s-t3-carried"),
-            "T3 carried session must be imported even after CLI opened AuthStore first"
-        );
-        assert!(
-            auth_path.exists(),
-            "auth.json must stay while t3-carry.pending is present"
-        );
-
-        fs::remove_file(&pending_path).expect("remove pending");
-        daemon_store
-            .finalize_legacy_import()
-            .expect("finalize legacy import");
-        assert!(
-            !auth_path.exists(),
-            "auth.json must be retired after finalize_legacy_import"
-        );
-
-        drop(daemon_store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn changed_carry_digest_does_not_resurrect_revoked_native_credentials() {
-        let dir = std::env::temp_dir().join(format!(
-            "conn-auth-native-no-resurrect-{}-{}",
-            std::process::id(),
-            conn_support::uuid_v4()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let auth_path = dir.join("auth.json");
-        let pending_path = dir.join("t3-carry.pending");
-        let now = now_ms();
-
-        let native_tok = "native-token-000000000000000000000000000000000000000000000000000";
-        let native_code = "native-pair-code-1234";
-        let t3_tok = "t3-token-0000000000000000000000000000000000000000000000000000000";
-
-        let mut auth_file = AuthFile {
-            version: 1,
-            pairing_links: vec![StoredPairing {
-                id: "p-native".into(),
-                code_hash: hex(&hash(native_code)),
-                scopes: vec!["orchestration:read".into()],
-                subject: "owner".into(),
-                label: Some("native-link".into()),
-                created_at_ms: now,
-                expires_at_ms: now + SESSION_TTL_MS,
-                t3: false,
-                session_ttl_ms: None,
-            }],
-            sessions: vec![
-                StoredSession {
-                    id: "s-native".into(),
-                    token_hash: hex(&hash(native_tok)),
-                    subject: "owner".into(),
-                    scopes: vec!["orchestration:read".into()],
-                    method: "pairing".into(),
-                    client: ClientInfo {
-                        label: Some("native-client".into()),
-                        ..Default::default()
-                    },
-                    issued_at_ms: now,
-                    expires_at_ms: now + SESSION_TTL_MS,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: false,
-                },
-                StoredSession {
-                    id: "s-t3".into(),
-                    token_hash: hex(&hash(t3_tok)),
-                    subject: "owner".into(),
-                    scopes: vec!["orchestration:read".into()],
-                    method: "pairing".into(),
-                    client: ClientInfo {
-                        label: Some("t3-client".into()),
-                        ..Default::default()
-                    },
-                    issued_at_ms: now,
-                    expires_at_ms: now + SESSION_TTL_MS,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: true,
-                },
-            ],
-            spent_t3_pairing: Vec::new(),
-            t3_carried_at_ms: Some(now),
-        };
-        fs::write(&pending_path, "auth.json\n").expect("write pending");
-        fs::write(&auth_path, serde_json::to_vec(&auth_file).unwrap()).expect("write auth.json");
-
-        let first = AuthStore::open(auth_path.clone()).expect("first open");
-        assert!(
-            first
-                .revoke_session(None, "s-native")
-                .expect("revoke native ok")
-                .expect("not current")
-        );
-        assert!(
-            first
-                .revoke_pairing_link("p-native")
-                .expect("revoke native link")
-        );
-        drop(first);
-
-        // Change carry digest by updating t3_carried_at_ms in auth.json while still pending.
-        auth_file.t3_carried_at_ms = Some(now + 1000);
-        fs::write(&auth_path, serde_json::to_vec(&auth_file).unwrap()).expect("rewrite auth.json");
-
-        let second = AuthStore::open(auth_path).expect("second open");
-        assert!(
-            second
-                .authenticate_bearer(native_tok)
-                .expect("check native tok")
-                .is_none(),
-            "revoked Conn-native session must NOT be resurrected on changed carry digest"
-        );
-        assert!(
-            second.pairing_link("p-native").is_none(),
-            "revoked/spent Conn-native pairing link must NOT be resurrected on changed carry digest"
-        );
-        assert!(
-            second
-                .client_sessions(None)
-                .iter()
-                .any(|s| s.session_id == "s-t3"),
-            "T3-origin session must still be reconciled"
-        );
-
-        drop(second);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn per_session_ws_ticket_cap_prevents_cross_session_eviction() {
         let dir = std::env::temp_dir().join(format!(
             "conn-auth-ticket-cap-{}-{}",
@@ -5268,242 +3953,6 @@ mod tests {
             store.tracked_ticket_count(),
             MAX_TRACKED_TICKETS_PER_SESSION + 1
         );
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn final_carry_digest_change_reconciles_upstream_revoked_t3_session_when_mark_imported() {
-        let dir = std::env::temp_dir().join(format!(
-            "conn-auth-final-reconcile-{}-{}",
-            std::process::id(),
-            conn_support::uuid_v4()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let auth_path = dir.join("auth.json");
-        let pending_path = dir.join("t3-carry.pending");
-        let now = now_ms();
-
-        let native_tok = "native-final-0000000000000000000000000000000000000000000000000000";
-        let gen_a = AuthFile {
-            version: 1,
-            pairing_links: vec![StoredPairing {
-                id: "p-t3-revoked".into(),
-                code_hash: hex(&hash("t3-pair-code-revoked")),
-                scopes: vec!["orchestration:read".into()],
-                subject: "owner".into(),
-                label: Some("t3-link".into()),
-                created_at_ms: now,
-                expires_at_ms: now + SESSION_TTL_MS,
-                t3: true,
-                session_ttl_ms: None,
-            }],
-            sessions: vec![
-                StoredSession {
-                    id: "s-native".into(),
-                    token_hash: hex(&hash(native_tok)),
-                    subject: "owner".into(),
-                    scopes: vec!["orchestration:read".into()],
-                    method: "pairing".into(),
-                    client: ClientInfo {
-                        label: Some("native-client".into()),
-                        ..Default::default()
-                    },
-                    issued_at_ms: now,
-                    expires_at_ms: now + SESSION_TTL_MS,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: false,
-                },
-                StoredSession {
-                    id: "s-revoked-upstream".into(),
-                    token_hash: hex(&t3_session_key("s-revoked-upstream")),
-                    subject: "owner".into(),
-                    scopes: vec!["orchestration:read".into()],
-                    method: "pairing".into(),
-                    client: ClientInfo {
-                        label: Some("revoked-t3".into()),
-                        ..Default::default()
-                    },
-                    issued_at_ms: now,
-                    expires_at_ms: now + SESSION_TTL_MS,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: true,
-                },
-                StoredSession {
-                    id: "s-kept-t3".into(),
-                    token_hash: hex(&t3_session_key("s-kept-t3")),
-                    subject: "owner".into(),
-                    scopes: vec!["orchestration:read".into()],
-                    method: "pairing".into(),
-                    client: ClientInfo {
-                        label: Some("kept-t3".into()),
-                        ..Default::default()
-                    },
-                    issued_at_ms: now,
-                    expires_at_ms: now + SESSION_TTL_MS,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: true,
-                },
-            ],
-            spent_t3_pairing: Vec::new(),
-            t3_carried_at_ms: Some(now),
-        };
-        fs::write(&pending_path, "auth.json\n").expect("write pending");
-        fs::write(&auth_path, serde_json::to_vec(&gen_a).unwrap()).expect("write gen A");
-
-        let store = AuthStore::open(auth_path.clone()).expect("open gen A");
-        assert!(
-            store
-                .client_sessions(None)
-                .iter()
-                .any(|s| s.session_id == "s-revoked-upstream"),
-            "gen A imports T3 session"
-        );
-        // Revoke the Conn-native session locally and issue a fresh Conn-native session in SQLite.
-        assert!(
-            store
-                .revoke_session(None, "s-native")
-                .expect("revoke native")
-                .expect("not current")
-        );
-        let local = store
-            .issue_session(SessionRequest {
-                scopes: vec!["orchestration:read".into()],
-                label: Some("fresh-local".into()),
-                subject: None,
-                ttl_ms: SESSION_TTL_MS,
-            })
-            .expect("issue fresh local");
-
-        // Upstream T3 revokes `s-revoked-upstream` and `p-t3-revoked`, writes gen B, and clears
-        // `t3-carry.pending` so finalization runs with `mark_imported == true`.
-        let gen_b = AuthFile {
-            version: 1,
-            pairing_links: Vec::new(),
-            sessions: vec![gen_a.sessions[0].clone(), gen_a.sessions[2].clone()],
-            spent_t3_pairing: Vec::new(),
-            t3_carried_at_ms: Some(now + 2_000),
-        };
-        fs::write(&auth_path, serde_json::to_vec(&gen_b).unwrap()).expect("write gen B");
-        fs::remove_file(&pending_path).expect("clear pending");
-
-        store
-            .finalize_legacy_import()
-            .expect("finalize legacy import with digest change");
-
-        let sessions = store.client_sessions(None);
-        assert!(
-            !sessions
-                .iter()
-                .any(|s| s.session_id == "s-revoked-upstream"),
-            "T3 session revoked upstream must be deleted even when mark_imported == true"
-        );
-        assert!(
-            store.pairing_link("p-t3-revoked").is_none(),
-            "T3 pairing link removed upstream must be deleted even when mark_imported == true"
-        );
-        assert!(
-            sessions.iter().any(|s| s.session_id == "s-kept-t3"),
-            "remaining T3 session must stay valid"
-        );
-        assert!(
-            !sessions.iter().any(|s| s.session_id == "s-native"),
-            "locally revoked Conn-native session must stay revoked"
-        );
-        assert!(
-            store
-                .authenticate_bearer(&local.token)
-                .expect("local auth")
-                .is_some(),
-            "Conn-native session issued in SQLite must stay intact"
-        );
-        assert!(
-            !auth_path.exists(),
-            "auth.json must be retired after finalization"
-        );
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ensure_imported_holds_auth_lock_across_read_and_apply() {
-        let dir = std::env::temp_dir().join(format!(
-            "conn-auth-lock-order-{}-{}",
-            std::process::id(),
-            conn_support::uuid_v4()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let auth_path = dir.join("auth.json");
-        let pending_path = dir.join("t3-carry.pending");
-        let now = now_ms();
-
-        let mk_file = |ids: &[&str], carried: u64| AuthFile {
-            version: 1,
-            pairing_links: Vec::new(),
-            sessions: ids
-                .iter()
-                .map(|id| StoredSession {
-                    id: (*id).to_owned(),
-                    token_hash: hex(&t3_session_key(id)),
-                    subject: "owner".into(),
-                    scopes: vec!["orchestration:read".into()],
-                    method: "pairing".into(),
-                    client: ClientInfo::default(),
-                    issued_at_ms: now,
-                    expires_at_ms: now + SESSION_TTL_MS,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: true,
-                })
-                .collect(),
-            spent_t3_pairing: Vec::new(),
-            t3_carried_at_ms: Some(carried),
-        };
-
-        fs::write(&pending_path, "auth.json\n").expect("write pending");
-        fs::write(
-            &auth_path,
-            serde_json::to_vec(&mk_file(&["s-a"], now)).unwrap(),
-        )
-        .expect("write gen A");
-
-        // Hold auth.lock while updating auth.json to gen B; a concurrent AuthStore::open must
-        // block on auth.lock until gen B is in place and never observe stale gen A.
-        let lock = lock_file(&auth_path).expect("acquire auth.lock");
-        let auth_path_bg = auth_path.clone();
-        let opener = std::thread::spawn(move || AuthStore::open(auth_path_bg));
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(
-            !opener.is_finished(),
-            "ensure_imported must wait on auth.lock before reading auth.json"
-        );
-        fs::write(
-            &auth_path,
-            serde_json::to_vec(&mk_file(&["s-b"], now + 1_000)).unwrap(),
-        )
-        .expect("write gen B under lock");
-        fs::remove_file(&pending_path).expect("clear pending under lock");
-        drop(lock);
-
-        let store = opener
-            .join()
-            .expect("opener thread")
-            .expect("open succeeded");
-        let ids: Vec<String> = store
-            .client_sessions(None)
-            .into_iter()
-            .map(|s| s.session_id)
-            .collect();
-        assert_eq!(ids, vec!["s-b".to_owned()]);
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
@@ -5602,404 +4051,6 @@ mod tests {
             "session 0's oldest live ticket must STILL remain valid"
         );
         assert_eq!(store.tracked_ticket_count(), MAX_TRACKED_TICKET_KEYS);
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Round 3 H1(a): Upgrading from PR #596 with legacy `legacy_imports("auth_json")` (without
-    /// `"auth_json_v2"`) and `auth.json` still on disk must reconcile T3-origin rows against
-    /// `auth.json` (removing upstream-revoked T3 rows that #596 left behind) WITHOUT resurrecting
-    /// revoked native sessions or spent native pairing links, record `"auth_json_v2"`, and only
-    /// then retire `auth.json`.
-    #[test]
-    fn upgrading_from_596_auth_json_marker_reconciles_t3_without_resurrecting_native() {
-        let dir = temp_dir("auth-upgrade-596-marker");
-        let key = [17u8; 32];
-        conn_support::secret_store::write(&dir.join("secrets"), "server-signing-key", &key)
-            .expect("write signing key");
-        let now = now_ms();
-        let later = now + 60 * MINUTE_MS;
-        let auth_path = dir.join("auth.json");
-
-        // Final `auth.json` left on disk by #596: T3 upstream revoked `s-t3-revoked` and
-        // `p-t3-revoked`, keeping `s-t3-keep` and `p-t3-keep`, while still containing an old
-        // native session (`s-native-revoked`) and native pairing link (`p-native-spent`) that
-        // were already imported and revoked/spent in SQLite.
-        let native_revoked_token =
-            "1111111111111111111111111111111111111111111111111111111111111111";
-        let native_keep_token = "2222222222222222222222222222222222222222222222222222222222222222";
-        let t3_keep_hash = hex(&t3_session_key("s-t3-keep"));
-        let t3_revoked_hash = hex(&t3_session_key("s-t3-revoked"));
-        let auth_file = AuthFile {
-            version: 1,
-            t3_carried_at_ms: Some(now),
-            spent_t3_pairing: Vec::new(),
-            sessions: vec![
-                StoredSession {
-                    id: "s-t3-keep".to_owned(),
-                    token_hash: t3_keep_hash.clone(),
-                    subject: SUBJECT_CLI_SESSION.to_owned(),
-                    scopes: vec!["orchestration:read".to_owned()],
-                    method: METHOD_BEARER.to_owned(),
-                    client: ClientInfo::default(),
-                    issued_at_ms: now,
-                    expires_at_ms: later,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: true,
-                },
-                StoredSession {
-                    id: "s-native-revoked".to_owned(),
-                    token_hash: hex(&hash(native_revoked_token)),
-                    subject: SUBJECT_CLI_SESSION.to_owned(),
-                    scopes: vec!["orchestration:read".to_owned()],
-                    method: METHOD_BEARER.to_owned(),
-                    client: ClientInfo::default(),
-                    issued_at_ms: now,
-                    expires_at_ms: later,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: false,
-                },
-            ],
-            pairing_links: vec![
-                StoredPairing {
-                    id: "p-t3-keep".to_owned(),
-                    code_hash: hex(&hash("T3KEEP123456")),
-                    scopes: vec!["orchestration:read".to_owned()],
-                    subject: SUBJECT_CLI_SESSION.to_owned(),
-                    label: Some("T3 Keep".to_owned()),
-                    created_at_ms: now,
-                    expires_at_ms: later,
-                    t3: true,
-                    session_ttl_ms: None,
-                },
-                StoredPairing {
-                    id: "p-native-spent".to_owned(),
-                    code_hash: hex(&hash("NATIVESPENT1")),
-                    scopes: vec!["orchestration:read".to_owned()],
-                    subject: SUBJECT_CLI_SESSION.to_owned(),
-                    label: Some("Native Spent".to_owned()),
-                    created_at_ms: now,
-                    expires_at_ms: later,
-                    t3: false,
-                    session_ttl_ms: None,
-                },
-            ],
-        };
-        let bytes = serde_json::to_vec(&auth_file).expect("serialize auth.json");
-        let digest = hex(&Sha256::digest(&bytes));
-        fs::write(&auth_path, &bytes).expect("write auth.json");
-
-        // Seed #596 SQLite state: legacy `auth_json` marker WITHOUT `auth_json_v2` or
-        // `auth_json_native`, matching carry digest, stale upstream-revoked T3 rows left behind
-        // by #596, plus an existing native session (and `s-native-revoked` / `p-native-spent`
-        // already deleted).
-        bootstrap_app_db(&dir).expect("bootstrap app.sqlite");
-        let digest_key = format!("{AUTH_META_CARRY_DIGEST_PREFIX}{digest}");
-        let native_keep_hash = hex(&hash(native_keep_token));
-        let t3_link_revoked_hash = hex(&hash("T3REVOKED123"));
-        let now_i64 = ms_to_i64(now);
-        let later_i64 = ms_to_i64(later);
-        {
-            let conn =
-                open_sqlite_conn(&dir.join(crate::laravel_app::APP_DB_FILE)).expect("open db");
-            conn.execute(
-                "INSERT INTO legacy_imports (source, imported_at_ms) VALUES (?1, ?2)",
-                params![LEGACY_IMPORT_SOURCE, now_i64],
-            )
-            .expect("seed v1 marker");
-            conn.execute(
-                "INSERT INTO auth_meta (key, int_value) VALUES (?1, 1)",
-                [&digest_key],
-            )
-            .expect("seed digest");
-            conn.execute(
-                "INSERT INTO auth_sessions (
-                    session_id, token_hash, subject, scopes_json, method,
-                    client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
-                ) VALUES
-                    ('s-t3-revoked', ?1, 'cli-issued-session', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 1),
-                    ('s-t3-keep', ?2, 'cli-issued-session', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 1),
-                    ('s-native-keep', ?3, 'cli-issued-session', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 0)",
-                params![t3_revoked_hash, t3_keep_hash, native_keep_hash, now_i64, later_i64],
-            )
-            .expect("seed sessions");
-            conn.execute(
-                "INSERT INTO pairing_links (
-                    id, code_hash, scopes_json, subject, label,
-                    created_at_ms, expires_at_ms, t3, session_ttl_ms
-                ) VALUES (
-                    'p-t3-revoked', ?1, '[\"orchestration:read\"]',
-                    'cli-issued-session', 'Revoked T3', ?2, ?3, 1, NULL
-                )",
-                params![t3_link_revoked_hash, now_i64, later_i64],
-            )
-            .expect("seed pairing");
-        }
-
-        let claims = |sid: &str| {
-            serde_json::json!({
-                "v": 1, "kind": "session", "sid": sid, "sub": SUBJECT_CLI_SESSION,
-                "scopes": ["orchestration:read"], "method": "bearer-access-token",
-                "iat": now, "exp": later
-            })
-        };
-        let t3_revoked_tok = t3_token(&key, claims("s-t3-revoked"));
-        let t3_keep_tok = t3_token(&key, claims("s-t3-keep"));
-
-        // Opening AuthStore upgrades from #596: reconciles T3 rows, skips native rows, writes v2,
-        // and retires auth.json.
-        let store = AuthStore::open(auth_path.clone()).expect("open upgraded store");
-        assert!(
-            !auth_path.exists(),
-            "auth.json must be retired after #596 upgrade reconciliation and v2 marker"
-        );
-        assert!(
-            store
-                .authenticate_bearer(&t3_revoked_tok)
-                .expect("check t3 revoked")
-                .is_none(),
-            "upstream-revoked T3 session left behind by #596 must be removed on upgrade"
-        );
-        assert!(
-            store
-                .authenticate_bearer(&t3_keep_tok)
-                .expect("check t3 keep")
-                .is_some(),
-            "surviving T3 session must remain valid"
-        );
-        assert!(
-            store
-                .authenticate_bearer(native_keep_token)
-                .expect("check native keep")
-                .is_some(),
-            "existing native session must remain valid"
-        );
-        assert!(
-            store
-                .authenticate_bearer(native_revoked_token)
-                .expect("check native revoked")
-                .is_none(),
-            "revoked native session from legacy auth.json must NOT be resurrected on #596 upgrade"
-        );
-        let links = store.pairing_links();
-        let link_ids: Vec<&str> = links.iter().map(|l| l.id.as_str()).collect();
-        assert_eq!(
-            link_ids,
-            vec!["p-t3-keep"],
-            "upstream-revoked T3 link must be removed and spent native link must NOT resurrect"
-        );
-
-        let (has_v2, has_native) = store
-            .db
-            .as_ref()
-            .expect("auth db")
-            .with_conn(|conn| {
-                let has_v2 = conn
-                    .query_row(
-                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
-                        [LEGACY_IMPORT_SOURCE_V2],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .expect("query v2 marker")
-                    .is_some();
-                let has_native = conn
-                    .query_row(
-                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
-                        [LEGACY_IMPORT_NATIVE_SOURCE],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .expect("query native marker")
-                    .is_some();
-                Ok((has_v2, has_native))
-            })
-            .expect("query markers");
-        assert!(has_v2, "auth_json_v2 marker must be recorded");
-        assert!(has_native, "auth_json_native marker must be recorded");
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Round 3 H1(b): Upgrading from an interrupted PR #596 carry that already recorded
-    /// `auth_json_carry_digest:*` WITHOUT `auth_json_native` must treat native credentials as
-    /// already imported (recording `auth_json_native` without re-inserting native rows) and
-    /// reconcile only T3-origin rows when the carry digest changes.
-    #[test]
-    fn upgrading_from_interrupted_596_carry_digest_does_not_resurrect_native() {
-        let dir = temp_dir("auth-upgrade-596-carry-digest");
-        let key = [19u8; 32];
-        conn_support::secret_store::write(&dir.join("secrets"), "server-signing-key", &key)
-            .expect("write signing key");
-        let now = now_ms();
-        let later = now + 60 * MINUTE_MS;
-        let auth_path = dir.join("auth.json");
-        let pending_path = dir.join("t3-carry.pending");
-        fs::write(&pending_path, "auth.json\n").expect("write t3-carry.pending");
-
-        let native_revoked_token =
-            "3333333333333333333333333333333333333333333333333333333333333333";
-        let refreshed_file = AuthFile {
-            version: 1,
-            t3_carried_at_ms: Some(now),
-            spent_t3_pairing: Vec::new(),
-            sessions: vec![
-                StoredSession {
-                    id: "s-t3-new".to_owned(),
-                    token_hash: hex(&t3_session_key("s-t3-new")),
-                    subject: SUBJECT_CLI_SESSION.to_owned(),
-                    scopes: vec!["orchestration:read".to_owned()],
-                    method: METHOD_BEARER.to_owned(),
-                    client: ClientInfo::default(),
-                    issued_at_ms: now,
-                    expires_at_ms: later,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: true,
-                },
-                StoredSession {
-                    id: "s-native-revoked".to_owned(),
-                    token_hash: hex(&hash(native_revoked_token)),
-                    subject: SUBJECT_CLI_SESSION.to_owned(),
-                    scopes: vec!["orchestration:read".to_owned()],
-                    method: METHOD_BEARER.to_owned(),
-                    client: ClientInfo::default(),
-                    issued_at_ms: now,
-                    expires_at_ms: later,
-                    last_connected_at_ms: None,
-                    runtime_mode_ceiling: None,
-                    peer_link: false,
-                    t3_signed: false,
-                },
-            ],
-            pairing_links: vec![StoredPairing {
-                id: "p-native-spent".to_owned(),
-                code_hash: hex(&hash("NATIVESPENT2")),
-                scopes: vec!["orchestration:read".to_owned()],
-                subject: SUBJECT_CLI_SESSION.to_owned(),
-                label: Some("Native Spent".to_owned()),
-                created_at_ms: now,
-                expires_at_ms: later,
-                t3: false,
-                session_ttl_ms: None,
-            }],
-        };
-        fs::write(
-            &auth_path,
-            serde_json::to_vec(&refreshed_file).expect("serialize refreshed auth.json"),
-        )
-        .expect("write refreshed auth.json");
-
-        // Seed interrupted #596 carry state: `auth_json_carry_digest:<old>` exists, NO
-        // `auth_json`, NO `auth_json_v2`, NO `auth_json_native`, and stale T3 row `s-t3-old`.
-        bootstrap_app_db(&dir).expect("bootstrap app.sqlite");
-        let old_digest_key = format!("{AUTH_META_CARRY_DIGEST_PREFIX}deadbeef");
-        let old_t3_hash = hex(&t3_session_key("s-t3-old"));
-        let now_i64 = ms_to_i64(now);
-        let later_i64 = ms_to_i64(later);
-        {
-            let conn =
-                open_sqlite_conn(&dir.join(crate::laravel_app::APP_DB_FILE)).expect("open db");
-            conn.execute(
-                "INSERT INTO auth_meta (key, int_value) VALUES (?1, 1)",
-                [&old_digest_key],
-            )
-            .expect("seed old digest");
-            conn.execute(
-                "INSERT INTO auth_sessions (
-                    session_id, token_hash, subject, scopes_json, method,
-                    client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
-                ) VALUES (
-                    's-t3-old', ?1, 'cli-issued-session', '[\"orchestration:read\"]',
-                    'bearer-access-token', 'bot', ?2, ?3, 0, 1
-                )",
-                params![old_t3_hash, now_i64, later_i64],
-            )
-            .expect("seed old t3 session");
-        }
-
-        let claims = |sid: &str| {
-            serde_json::json!({
-                "v": 1, "kind": "session", "sid": sid, "sub": SUBJECT_CLI_SESSION,
-                "scopes": ["orchestration:read"], "method": "bearer-access-token",
-                "iat": now, "exp": later
-            })
-        };
-        let t3_old_tok = t3_token(&key, claims("s-t3-old"));
-        let t3_new_tok = t3_token(&key, claims("s-t3-new"));
-
-        let store = AuthStore::open(auth_path.clone()).expect("open upgraded store");
-        assert!(
-            auth_path.exists(),
-            "auth.json must stay on disk while t3-carry.pending is present"
-        );
-        assert!(
-            store
-                .authenticate_bearer(&t3_old_tok)
-                .expect("check t3 old")
-                .is_none(),
-            "old T3 session must be reconciled away"
-        );
-        assert!(
-            store
-                .authenticate_bearer(&t3_new_tok)
-                .expect("check t3 new")
-                .is_some(),
-            "new T3 session must be imported"
-        );
-        assert!(
-            store
-                .authenticate_bearer(native_revoked_token)
-                .expect("check native revoked")
-                .is_none(),
-            "revoked native session must NOT resurrect when upgrading from interrupted #596 carry"
-        );
-        assert!(
-            store.pairing_links().is_empty(),
-            "spent native pairing link must NOT resurrect when upgrading from interrupted #596 carry"
-        );
-
-        let (has_v2, has_native) = store
-            .db
-            .as_ref()
-            .expect("auth db")
-            .with_conn(|conn| {
-                let has_v2 = conn
-                    .query_row(
-                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
-                        [LEGACY_IMPORT_SOURCE_V2],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .expect("query v2 marker")
-                    .is_some();
-                let has_native = conn
-                    .query_row(
-                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
-                        [LEGACY_IMPORT_NATIVE_SOURCE],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .expect("query native marker")
-                    .is_some();
-                Ok((has_v2, has_native))
-            })
-            .expect("query markers");
-        assert!(
-            !has_v2,
-            "auth_json_v2 must NOT be written while t3-carry.pending is still present"
-        );
-        assert!(
-            has_native,
-            "auth_json_native must be backfilled on upgrade from interrupted #596 carry"
-        );
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);

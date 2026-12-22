@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Grok's `providerInstances.grok` settings as the settings store reads `<state_dir>/settings.json`
-/// (legacy provider map and history included), so a Grok task due at start does not meet a
+/// (legacy provider map included), so a Grok task due at start does not meet a
 /// disabled instance before the first status refresh. Reads the file with `std::fs`: call it
 /// before the runtime starts. A file that does not decode gives Grok's default (off); the
 /// settings store logs it.
@@ -134,19 +134,13 @@ impl ServeOptions {
     }
 }
 
+pub use crate::environment::inert;
+
 /// The caller reads the login environment first (`conn_support::login_env::hydrate`), before
 /// it detects `providers`.
 ///
 /// Runs until SIGTERM or SIGINT, then stops cleanly: no new connections, open sockets close,
 /// and the runtime drops every task, which kills provider children (`kill_on_drop`).
-/// T3's migration log messages (`packages/shared/src/databaseMigrationLog.ts`). The desktop's
-/// readiness check keeps waiting while the last one in the output is not the finished one.
-const T3_MIGRATIONS_STARTED: &str = "Running database migrations";
-const T3_MIGRATION_PROGRESS: &str = "Upgrading database";
-const T3_MIGRATIONS_FINISHED: &str = "Migrations ran successfully";
-
-pub use crate::environment::inert;
-
 pub async fn serve(options: ServeOptions, providers: Vec<Arc<dyn Provider>>) {
     serve_with_instances(options, providers, None).await;
 }
@@ -227,15 +221,6 @@ pub async fn serve_with_instances(
         })
         .collect();
     let restart = crate::restart::Restart::detect(desktop.is_some()).await;
-    // A state folder the T3 server used: its sessions, pairing links and scheduled tasks,
-    // once, before the stores that read them open (`t3_carry.rs`).
-    let carry_dir = state_dir.clone();
-    match tokio::task::spawn_blocking(move || crate::t3_carry::carry_t3_state(&carry_dir)).await {
-        Ok(Ok(Some(report))) => eprintln!("conn-server: {}", report.summary()),
-        Ok(Ok(None)) => {}
-        Ok(Err(error)) => or_exit(Err(error), "cannot carry over the T3 server's state"),
-        Err(error) => or_exit(Err(error), "cannot carry over the T3 server's state"),
-    }
     // Boot `app.sqlite` before `Environment::load_with_app` so `AuthStore` shares the same
     // `AppHandle` and registers itself into the Laravel container.
     let laravel_app = or_exit(
@@ -265,14 +250,6 @@ pub async fn serve_with_instances(
     crate::reload::start(environment.clone(), hangup);
     let restart = environment.restart.clone();
     let auth = environment.auth.clone();
-    if inert {
-        // The original's clients hold these sessions: they must not reach the copy.
-        let auth = auth.clone();
-        match tokio::task::spawn_blocking(move || auth.drop_t3_sessions()).await {
-            Ok(Ok(n)) => eprintln!("conn-server: inert: dropped {n} sessions carried from T3"),
-            _ => or_exit(Err("cannot drop the carried sessions"), "inert copy"),
-        }
-    }
     let providers = conn_provider::ProviderSet::from(providers);
     if let Some(instances) = &instances {
         instances
@@ -314,62 +291,6 @@ pub async fn serve_with_instances(
         .with_local_servers(local_servers.clone()),
     );
 
-    // A state folder the T3 server used: its threads and projects, once (`t3_import.rs`).
-    // It takes minutes on a large T3 home and the server listens only after it, as the T3
-    // server listens only after its migrations. The lines carry T3's migration messages
-    // (`databaseMigrationLog.ts`): a desktop that waits for readiness reads them in the output
-    // and keeps waiting instead of reporting a failed start.
-    let import_dir = state_dir.clone();
-    let imported = tokio::task::spawn_blocking(move || {
-        let started = std::time::Instant::now();
-        let mut announced = false;
-        let result = conn_engine::import_t3_state_with_progress(&import_dir, &mut |p| {
-            if !announced {
-                announced = true;
-                eprintln!(
-                    "conn-server: {} to import the T3 server's threads (once; a large T3 home \
-                     takes minutes, and the server answers when it is done)",
-                    T3_MIGRATIONS_STARTED
-                );
-            }
-            let threads = p
-                .threads
-                .map(|(done, all)| format!(", {done} of {all} threads"))
-                .unwrap_or_default();
-            eprintln!(
-                "conn-server: {}: T3 import step {} of {} ({}{threads}), {} s",
-                T3_MIGRATION_PROGRESS,
-                p.step,
-                p.steps,
-                p.name,
-                started.elapsed().as_secs()
-            );
-        });
-        if announced && result.as_ref().is_ok_and(Option::is_some) {
-            eprintln!(
-                "conn-server: {} (T3 import done in {} s)",
-                T3_MIGRATIONS_FINISHED,
-                started.elapsed().as_secs()
-            );
-        }
-        result
-    })
-    .await;
-    if matches!(imported, Ok(Ok(_))) {
-        crate::t3_carry::finish_carry(&state_dir);
-        let auth = auth.clone();
-        if let Ok(Err(error)) =
-            tokio::task::spawn_blocking(move || auth.finalize_legacy_import()).await
-        {
-            eprintln!("conn-server: cannot finalize legacy auth import: {error}");
-        }
-    }
-    match imported {
-        Ok(Ok(Some(report))) => eprintln!("conn-server: {}", report.summary()),
-        Ok(Ok(None)) => {}
-        Ok(Err(error)) => or_exit(Err(error), "cannot import the T3 server's state"),
-        Err(error) => or_exit(Err(error), "cannot import the T3 server's state"),
-    }
     // Bound (or adopted from systemd socket activation) before the engine opens: every `/mcp`
     // credential carries this address. Clients wait in the backlog until the router serves, below.
     let listener = match activated_listener {

@@ -37,8 +37,7 @@ async fn native_target_budgets_are_independent_and_survive_forced_shutdown() {
         let mut hosts = vec![];
         for _ in 0..2 {
             let browser = Browser::launch(Launch {
-                executable: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/fake-chrome.py"),
+                executable: std::path::absolute("tests/fake-chrome.py").unwrap(),
                 args: vec![],
                 directory: root.clone(),
             })
@@ -75,8 +74,7 @@ async fn frame_acks_reach_chrome_when_regular_commands_fill_the_pending_budget()
     ));
     tokio::fs::create_dir(&root).await.unwrap();
     let browser = Browser::launch(Launch {
-        executable: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fake-chrome.py"),
+        executable: std::path::absolute("tests/fake-chrome.py").unwrap(),
         args: vec![],
         directory: root.clone(),
     })

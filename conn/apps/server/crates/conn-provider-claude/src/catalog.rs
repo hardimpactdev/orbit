@@ -996,6 +996,12 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(crate) fn bundled_manifest() -> Value {
+    let path = "../conn-server/src/model_manifest/bundled.json";
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[cfg(test)]
 mod live_tests {
     use super::*;
 
@@ -1003,12 +1009,7 @@ mod live_tests {
     /// T3's own function gave (`model_catalog.json`, generated). Badges depend on the clock.
     #[test]
     fn the_bundled_manifest_resolves_to_t3s_catalog() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../conn-server/src/model_manifest/bundled.json"
-        );
-        let manifest: Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let manifest = bundled_manifest();
         let resolved = resolve(&manifest["providers"]["claudeAgent"], 0).expect("resolves");
         let strip = |models: &Value| -> Vec<Value> {
             models
@@ -1035,14 +1036,6 @@ mod live_tests {
             Value::from("not a version");
         live.set(broken);
         assert_eq!(current(&live, 0)["compatibility"], bundled["compatibility"]);
-    }
-
-    fn bundled_manifest() -> Value {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../conn-server/src/model_manifest/bundled.json"
-        );
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
     fn selection(model: &str, options: Value) -> Value {

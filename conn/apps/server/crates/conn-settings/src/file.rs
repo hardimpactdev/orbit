@@ -1,6 +1,6 @@
 //! `settings.json` as T3's `loadSettingsFromDisk` reads it (`apps/server/src/serverSettings.ts`):
 //! lenient JSON, the persisted-only values, the legacy fields decoded apart, and the legacy
-//! provider map moved to provider instances with the provider history T3 kept.
+//! provider map moved to provider instances.
 
 use std::{fs, io, path::Path};
 
@@ -10,18 +10,6 @@ use conn_contract::ServerSettings;
 
 use super::ensure_object;
 use super::generated::{DEFAULT_DISABLED_DRIVERS, NULL_RULES};
-
-#[cfg(test)]
-thread_local! {
-    /// How often this thread read T3's provider history.
-    pub(super) static HISTORY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// T3's database beside the settings file; the provider history lives there.
-const T3_STATE_FILE: &str = "statev2.sqlite";
-
-/// `HISTORY_RESTORED_DRIVERS`: drivers off by default that T3 turns on when they ran before.
-const HISTORY_RESTORED_DRIVERS: [&str; 3] = ["cursor", "grok", "opencode"];
 
 /// The file as read.
 pub(super) struct Decoded {
@@ -33,7 +21,7 @@ pub(super) struct Decoded {
     pub migrated: bool,
     /// Why the file cannot be trusted. Then nothing may write it until the user repairs it.
     pub failure: Option<String>,
-    /// The failure may pass by itself (a read or the provider history failed), so the next
+    /// A read failure may pass by itself, so the next
     /// load tries again: T3 keeps a failed load for no time.
     pub retryable: bool,
 }
@@ -53,12 +41,12 @@ pub(super) fn decode(path: &Path) -> Decoded {
                 retryable: false,
             };
         }
-        Err(error) => return untrusted(error.to_string(), Fallback::default()).retry(),
+        Err(error) => return untrusted(error.to_string(), None).retry(),
     };
     let mut doc = match parse_lenient(&raw) {
         Ok(Value::Object(doc)) => doc,
-        Ok(_) => return untrusted("the settings are not an object".into(), Fallback::default()),
-        Err(error) => return untrusted(error, Fallback::default()),
+        Ok(_) => return untrusted("the settings are not an object".into(), None),
+        Err(error) => return untrusted(error, None),
     };
     // `LegacyProviderSettingsJson`: decoded apart, so a readable opt-out holds even when an
     // unrelated field does not decode.
@@ -75,44 +63,18 @@ pub(super) fn decode(path: &Path) -> Decoded {
             failure: None,
             retryable: false,
         },
-        (Ok(()), Ok(Some(providers))) => match provider_history(path) {
-            Ok(history) => {
-                doc.remove("providers");
-                migrate_legacy_providers(&mut doc, providers, &history);
-                Decoded {
-                    doc,
-                    migrated: true,
-                    failure: None,
-                    retryable: false,
-                }
+        (Ok(()), Ok(Some(providers))) => {
+            doc.remove("providers");
+            migrate_legacy_providers(&mut doc, providers);
+            Decoded {
+                doc,
+                migrated: true,
+                failure: None,
+                retryable: false,
             }
-            // T3's load fails on `read-provider-history`; the file stays for the next load.
-            // The instance map and project overrides decoded, so their explicit choices hold
-            // meanwhile; the history is not read again.
-            Err(error) => {
-                let failure = format!("read-provider-history: {error}");
-                let fallback = Fallback {
-                    legacy: Some((providers, Vec::new())),
-                    instances: doc.get("providerInstances").cloned(),
-                    projects: doc.get("projectSettingsOverrides").cloned(),
-                };
-                untrusted(failure, fallback).retry()
-            }
-        },
-        (Err(error), legacy) => {
-            let legacy = legacy
-                .ok()
-                .flatten()
-                .map(|providers| (providers, provider_history(path).unwrap_or_default()));
-            untrusted(
-                error,
-                Fallback {
-                    legacy,
-                    ..Fallback::default()
-                },
-            )
         }
-        (Ok(()), Err(error)) => untrusted(error, Fallback::default()),
+        (Err(error), legacy) => untrusted(error, legacy.ok().flatten()),
+        (Ok(()), Err(error)) => untrusted(error, None),
     }
 }
 
@@ -123,34 +85,13 @@ impl Decoded {
     }
 }
 
-/// `(providerName, providerInstanceId)` rows of T3's provider history.
-type History = Vec<(String, Option<String>)>;
-
-/// What still holds when a file cannot be trusted: a legacy provider map T3 could read (with
-/// the provider history that read), and, when only the history failed, the provider instance
-/// map and project overrides that decoded.
-#[derive(Default)]
-struct Fallback {
-    legacy: Option<(Map<String, Value>, History)>,
-    instances: Option<Value>,
-    projects: Option<Value>,
-}
-
-/// T3's fallback for a file it cannot trust: the defaults, with restart continuation off and
-/// usage history kept, and what [`Fallback`] carries.
-fn untrusted(failure: String, fallback: Fallback) -> Decoded {
+fn untrusted(failure: String, legacy: Option<Map<String, Value>>) -> Decoded {
     let mut doc = Map::new();
     // The file may hold an opt-out this server cannot read; never resume threads on a guess.
     doc.insert("continueThreadsAfterServerUpdate".into(), json!(false));
     doc.insert("usageHistoryRetentionDays".into(), json!("unlimited"));
-    if let Some(instances) = fallback.instances {
-        doc.insert("providerInstances".into(), instances);
-    }
-    if let Some(projects) = fallback.projects {
-        doc.insert("projectSettingsOverrides".into(), projects);
-    }
-    if let Some((providers, history)) = fallback.legacy {
-        migrate_legacy_providers(&mut doc, providers, &history);
+    if let Some(providers) = legacy {
+        migrate_legacy_providers(&mut doc, providers);
     }
     Decoded {
         doc,
@@ -454,97 +395,26 @@ fn check_auto_settle_days(settings: &Map<String, Value>) -> Result<(), String> {
     }
 }
 
-/// `(providerName, providerInstanceId)` of the cursor, grok and opencode sessions T3 recorded
-/// in `statev2.sqlite` beside the settings file, read-only. Empty only when there is no such
-/// file; an error when anything there cannot be read.
-fn provider_history(settings_path: &Path) -> Result<History, String> {
-    #[cfg(test)]
-    HISTORY_READS.with(|reads| reads.set(reads.get() + 1));
-    let Some(db) = settings_path.parent().map(|dir| dir.join(T3_STATE_FILE)) else {
-        return Ok(Vec::new());
-    };
-    // Only nothing at that path means no history: a link to a missing file is an error.
-    match fs::symlink_metadata(&db) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("{}: {error}", db.display())),
-        Ok(_) => {}
-    }
-    match fs::metadata(&db) {
-        Err(error) => return Err(format!("{}: {error}", db.display())),
-        Ok(meta) if !meta.is_file() => return Err(format!("{}: not a file", db.display())),
-        Ok(_) => {}
-    }
-    let read = || -> rusqlite::Result<Vec<(String, Option<String>)>> {
-        let conn = rusqlite::Connection::open_with_flags(
-            &db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let mut statement = conn.prepare(
-            "SELECT DISTINCT provider_name, provider_instance_id FROM projection_thread_sessions
-               WHERE provider_name IN ('cursor', 'grok', 'opencode')
-             UNION
-             SELECT DISTINCT provider_name, provider_instance_id FROM provider_session_runtime
-               WHERE provider_name IN ('cursor', 'grok', 'opencode')",
-        )?;
-        let rows = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    };
-    read().map_err(|error| format!("{}: {error}", db.display()))
-}
-
-/// `migrateLegacyProviderSettings`. An instance of a driver T3 turns on from history that
-/// ran before is turned on unless it says otherwise. Each legacy entry whose key is a driver
+/// Each legacy entry whose key is a driver
 /// becomes that driver's default instance, unless the settings name that instance already;
 /// an entry that only restates the driver's default is dropped.
-fn migrate_legacy_providers(
-    settings: &mut Map<String, Value>,
-    legacy: Map<String, Value>,
-    history: &[(String, Option<String>)],
-) {
-    let used_driver = |driver: &str| history.iter().any(|(name, _)| name == driver);
-    let used_instance = |id: &str| {
-        history
-            .iter()
-            .any(|(name, instance)| instance.as_deref().unwrap_or(name) == id)
-    };
+fn migrate_legacy_providers(settings: &mut Map<String, Value>, legacy: Map<String, Value>) {
     let named = settings.contains_key("providerInstances");
     let instances = ensure_object(
         settings
             .entry("providerInstances")
             .or_insert_with(|| json!({})),
     );
-    for (id, instance) in instances.iter_mut() {
-        let restored = instance["driver"]
-            .as_str()
-            .is_some_and(|driver| HISTORY_RESTORED_DRIVERS.contains(&driver));
-        if let Value::Object(instance) = instance
-            && !instance.contains_key("enabled")
-            && restored
-            && used_instance(id)
-        {
-            instance.insert("enabled".into(), json!(true));
-        }
-    }
-    let mut entries: Vec<(String, Value)> = legacy.into_iter().collect();
-    for driver in HISTORY_RESTORED_DRIVERS {
-        if !entries.iter().any(|(kind, _)| kind == driver) {
-            entries.push((driver.to_owned(), json!({})));
-        }
-    }
-    for (driver, blob) in entries {
+    for (driver, blob) in legacy {
         let Value::Object(mut config) = blob else {
             continue;
         };
         if !is_slug(&driver) || instances.contains_key(&driver) {
             continue;
         }
-        let restored = HISTORY_RESTORED_DRIVERS.contains(&driver.as_str());
         let enabled = config
             .remove("enabled")
-            .and_then(|enabled| enabled.as_bool())
-            .or_else(|| (restored && used_driver(&driver)).then_some(true));
+            .and_then(|enabled| enabled.as_bool());
         let driver_default = !DEFAULT_DISABLED_DRIVERS.contains(&driver.as_str());
         if config.is_empty() && enabled.is_none_or(|enabled| enabled == driver_default) {
             continue;

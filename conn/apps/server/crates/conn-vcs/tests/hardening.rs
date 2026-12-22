@@ -664,7 +664,11 @@ fn no_unguarded_git_spawns() {
         "conn-server/src/cli_thread.rs",
         "conn-source-control/src/repository.rs",
     ];
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // Cargo runs tests in the package directory, even with a shared target.
+    // Scan the checkout under test, which may differ from the build location.
+    let package = std::env::current_dir().unwrap();
+    let crates = package.parent().unwrap();
+    assert!(crates.join("conn-server/src").is_dir());
     let mut pending = vec![crates.to_owned()];
     let mut found = Vec::new();
     while let Some(dir) = pending.pop() {
