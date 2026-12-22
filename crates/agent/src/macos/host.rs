@@ -145,6 +145,82 @@ pub fn user_command(
     command_for_identity(is_root(), primary_user, &[], program, args)
 }
 
+fn run_mas_write(
+    primary_user: Option<&str>,
+    action: &str,
+    package: &str,
+) -> Result<String, String> {
+    if !valid_mas_id(package) {
+        return Err(format!("invalid mas app id: {package}"));
+    }
+    run_output(mas_write_command(
+        is_root(),
+        primary_user,
+        &[
+            Path::new("/opt/homebrew/bin/mas"),
+            Path::new("/usr/local/bin/mas"),
+        ],
+        &[action, package],
+    )?)
+}
+
+/// mas 7 requires root for writes and uses sudo's caller identity for the App Store account.
+fn mas_write_command(
+    root: bool,
+    primary_user: Option<&str>,
+    candidates: &[&Path],
+    args: &[&str],
+) -> Result<Command, String> {
+    if !root {
+        return command_for_identity(false, primary_user, &[], "mas", args);
+    }
+    let account = primary_account(primary_user)?;
+    let mut cmd = Command::new(trusted_mas_path(candidates, account.uid)?);
+    cmd.args(args)
+        .env("SUDO_UID", account.uid.to_string())
+        .env("SUDO_GID", account.gid.to_string())
+        .env("SUDO_USER", account.name)
+        .env("HOME", account.home);
+    Ok(cmd)
+}
+
+fn trusted_mas_path(candidates: &[&Path], uid: u32) -> Result<PathBuf, String> {
+    let trusted_metadata = |path: &Path| {
+        let metadata = path
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if (metadata.uid() != 0 && metadata.uid() != uid) || metadata.mode() & 0o002 != 0 {
+            return Err(format!("untrusted mas path: {}", path.display()));
+        }
+        Ok(metadata)
+    };
+    for candidate in candidates {
+        // Only an absent entry permits trying the next prefix. A broken link must fail closed.
+        if let Err(e) = candidate.symlink_metadata() {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(format!("stat {}: {e}", candidate.display()));
+        }
+        let target = candidate
+            .canonicalize()
+            .map_err(|e| format!("resolve {}: {e}", candidate.display()))?;
+        // Homebrew links bin/mas into the Cellar. Check both directories and run the resolved file.
+        for path in [*candidate, &target] {
+            trusted_metadata(path.parent().ok_or("missing mas parent directory")?)?;
+        }
+        let file = trusted_metadata(&target)?;
+        if !file.is_file() || file.mode() & 0o111 == 0 {
+            return Err(format!(
+                "mas is not an executable file: {}",
+                target.display()
+            ));
+        }
+        return Ok(target);
+    }
+    Err("mas not found in Homebrew bin directories".into())
+}
+
 /// Keeps a read-only `brew` command read-only: no automatic `brew update` (which writes the
 /// Homebrew checkout and takes its lock) and no environment hints.
 const BREW_READ_ENV: [(&str, &str); 2] = [
@@ -823,13 +899,34 @@ fn scan_bun_outcome(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<ManagerScanOutcome>, String> {
-    if find_program_for_user(primary_user, "bun").is_none() {
+    let list = find_program_for_user(primary_user, "bun")
+        .map(|_| user_command(primary_user, "bun", &["pm", "ls", "-g"]))
+        .transpose()?;
+    scan_bun_with_list(primary_user, mode, list)
+}
+
+fn scan_bun_with_list(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+    list: Option<Command>,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    let Some(list) = list else {
         return Ok(None);
+    };
+    let output = run_scan_allow_nonzero(list, SCAN_LOCAL_TIMEOUT, None)?;
+    // Bun creates the global lockfile on first install. There is nothing to check upstream yet.
+    if matches!(output.status.code(), Some(code) if code != 0)
+        && output
+            .stderr
+            .split(|&b| b == b'\n')
+            .any(|line| line.trim_ascii() == b"error: missing lockfile, nothing to list")
+    {
+        return Ok(Some(ManagerScanOutcome {
+            items: vec![],
+            outdated_checked: false,
+        }));
     }
-    let list_out = run_scan_output(
-        user_command(primary_user, "bun", &["pm", "ls", "-g"])?,
-        SCAN_LOCAL_TIMEOUT,
-    )?;
+    let list_out = format_output_result(output)?;
     let (outdated_out, outdated_checked) = match mode {
         ScanMode::WithOutdated => match run_scan_allow_nonzero(
             user_command(primary_user, "bun", &["outdated", "-g"])?,
@@ -2367,12 +2464,7 @@ pub fn upgrade_tool(
                 &["upgrade", "--cask", "--greedy", package],
             )?)
         }
-        "mas" => {
-            if !valid_mas_id(package) {
-                return Err(format!("invalid mas app id: {package}"));
-            }
-            run_output(user_command(primary_user, "mas", &["upgrade", package])?)
-        }
+        "mas" => run_mas_write(primary_user, "upgrade", package),
         "composer" => {
             if !valid_composer_package(package) {
                 return Err(format!("invalid composer package: {package}"));
@@ -2471,12 +2563,7 @@ pub fn install_tool(
                 &["install", "--cask", "--adopt", package],
             )?)
         }
-        "mas" => {
-            if !valid_mas_id(package) {
-                return Err(format!("invalid mas app id: {package}"));
-            }
-            run_output(user_command(primary_user, "mas", &["install", package])?)
-        }
+        "mas" => run_mas_write(primary_user, "install", package),
         "composer" => {
             if !valid_composer_package(package) {
                 return Err(format!("invalid composer package: {package}"));
@@ -2604,12 +2691,7 @@ pub fn remove_tool(
                 &["uninstall", "--cask", package],
             )?)
         }
-        "mas" => {
-            if !valid_mas_id(package) {
-                return Err(format!("invalid mas app id: {package}"));
-            }
-            run_output(user_command(primary_user, "mas", &["uninstall", package])?)
-        }
+        "mas" => run_mas_write(primary_user, "uninstall", package),
         "composer" => {
             if !valid_composer_package(package) {
                 return Err(format!("invalid composer package: {package}"));
@@ -2733,6 +2815,29 @@ mod tests {
     }
 
     #[test]
+    fn bun_scan_missing_lockfile_observes_empty_inventory_only() {
+        let scan = |list| scan_bun_with_list(None, ScanMode::WithOutdated, list);
+        assert!(scan(None).unwrap().is_none());
+        let failed_list = |message: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", r#"echo "$1" >&2; exit 1"#, "sh", message]);
+            scan(Some(cmd))
+        };
+        let empty =
+            failed_list("error: missing lockfile, nothing to list\nnote: run 'bun install' first")
+                .unwrap()
+                .unwrap();
+        assert!(empty.items.is_empty());
+        assert!(!empty.outdated_checked);
+        for error in ["permission denied", "corrupt lockfile"] {
+            assert_eq!(
+                failed_list(error).unwrap_err(),
+                format!("exited with status 1: {error}")
+            );
+        }
+    }
+
+    #[test]
     fn privileged_commands_require_an_unprivileged_account() {
         for name in [
             None,
@@ -2777,6 +2882,82 @@ mod tests {
                 .get_program(),
             "mas"
         );
+    }
+
+    #[test]
+    fn mas_write_root_uses_validated_executable_and_primary_identity() {
+        let account = primary_account(Some("daemon")).unwrap();
+        let path = Path::new("/usr/bin/../bin/true");
+        for action in ["install", "upgrade", "uninstall"] {
+            let args = [action, "123"];
+            let cmd = mas_write_command(true, Some("daemon"), &[path], &args).unwrap();
+            assert_eq!(cmd.get_program(), path.canonicalize().unwrap());
+            assert!(cmd.get_args().eq(args));
+            let env: BTreeMap<_, _> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+                .collect();
+            assert_eq!(env["SUDO_UID"], account.uid.to_string());
+            assert_eq!(env["SUDO_GID"], account.gid.to_string());
+            assert_eq!(env["SUDO_USER"], account.name);
+            assert_eq!(env["HOME"], account.home);
+            assert!(!env.contains_key("PATH"));
+        }
+    }
+
+    #[test]
+    fn mas_write_keeps_reads_unprivileged_and_dev_mode_direct() {
+        for action in ["list", "outdated"] {
+            let cmd = command_for_identity(true, Some("daemon"), &[], "mas", &[action]).unwrap();
+            assert_eq!(cmd.get_program(), "/usr/bin/sudo");
+            assert!(cmd.get_args().take(3).eq(["-n", "-H", "-u"]));
+        }
+        let args = ["upgrade", "123"];
+        let cmd = mas_write_command(false, None, &[], &args).unwrap();
+        assert_eq!(cmd.get_program(), "mas");
+        assert!(cmd.get_args().eq(args));
+        assert!(cmd.get_envs().all(|(key, _)| key == "PATH"));
+    }
+
+    #[test]
+    fn mas_write_requires_account_and_fixed_binary() {
+        let args = ["install", "123"];
+        for user in [None, Some("root"), Some("orbit-no-such-account")] {
+            assert!(mas_write_command(true, user, &[Path::new("/usr/bin/true")], &args).is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("mas");
+        assert!(mas_write_command(true, Some("daemon"), &[&missing], &args).is_err());
+    }
+
+    #[test]
+    fn mas_write_checks_link_directory_and_resolved_executable() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let cellar = dir.path().join("Cellar");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&cellar).unwrap();
+        let link = bin.join("mas");
+        let target = cellar.join("mas");
+        symlink(&target, &link).unwrap();
+        let uid = effective_uid();
+        let resolve = || trusted_mas_path(&[&link, Path::new("/usr/bin/true")], uid);
+        assert!(resolve().is_err(), "broken link");
+        fs::write(&target, b"fixture").unwrap();
+        assert!(resolve().is_err(), "not executable");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve().unwrap(), target.canonicalize().unwrap());
+        if uid != 0 {
+            assert!(trusted_mas_path(&[&link], 0).is_err(), "unexpected owner");
+        }
+        for path in [&target, &cellar, &bin] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(resolve().is_err(), "world-writable {}", path.display());
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     /// A fake `vp` packages folder: `<root>/<package>.json` and its install folder.

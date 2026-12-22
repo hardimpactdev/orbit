@@ -25,6 +25,8 @@ use super::wireguard::WireGuardManager;
 
 /// How often an active `Orbit.app` push subscription refreshes live local CPU/Mem/Disk rings.
 const SUBSCRIPTION_METRICS_INTERVAL: Duration = Duration::from_secs(3);
+/// Keep command stderr small in the Activity history included in every status snapshot.
+const ACTIVITY_DETAIL_BYTES: usize = 1024;
 
 #[derive(Clone)]
 pub struct NatsHandle {
@@ -432,9 +434,16 @@ fn snapshot_event_json(state: &IpcState) -> Value {
 }
 
 async fn handle(state: Arc<IpcState>, req: IpcRequest) -> Value {
-    match handle_inner(state, req).await {
+    let is_upgrade = req.method == "tools.upgrade";
+    match handle_inner(Arc::clone(&state), req).await {
         Ok(data) => json!({ "ok": true, "data": data }),
-        Err(error) => json!({ "ok": false, "error": error }),
+        Err(error) => {
+            if is_upgrade {
+                let detail = orbit_redact::redact_tail_bytes(&error, ACTIVITY_DETAIL_BYTES);
+                state.record_activity("update", "Tool upgrade failed", Some(detail), "error");
+            }
+            json!({ "ok": false, "error": error })
+        }
     }
 }
 
@@ -1042,6 +1051,79 @@ mod tests {
         assert_eq!(second["event"], "snapshot");
         assert_eq!(second["data"]["tools"][0]["name"], "ripgrep");
         assert_eq!(second["data"]["tools"][0]["outdated"], true);
+    }
+
+    #[tokio::test]
+    async fn tools_upgrade_failure_activity_rejection_and_upgrade_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "a".repeat(64);
+        // An adopted but invalid ID reaches upgrade_tool and fails before spawning mas.
+        let package = format!("{} {secret}", "x".repeat(4096));
+        for pending in [true, false] {
+            let mut st = state(dir.path());
+            Arc::get_mut(&mut st).unwrap().awaiting_fixed_path = pending;
+            st.sync.set_managed(orbit_proto::managed::Inventory {
+                tools: vec![orbit_proto::managed::Tool {
+                    id: 1,
+                    manager: "mas".into(),
+                    package: package.clone(),
+                    display_name: None,
+                    pinned: false,
+                }],
+                processes: vec![],
+            });
+            let resp = handle(
+                Arc::clone(&st),
+                IpcRequest {
+                    method: "tools.upgrade".into(),
+                    params: json!({"names": [format!("mas:{package}")]}),
+                },
+            )
+            .await;
+            let error = if pending {
+                "orbit-agent fixed-path activation is pending; finish agent update before running tool upgrades".to_owned()
+            } else {
+                format!("invalid mas app id: {package}")
+            };
+            assert_eq!(resp, json!({"ok": false, "error": error}));
+            let entries = st.activity.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].status, "error");
+            let detail = entries[0].detail.as_deref().unwrap();
+            assert!(!detail.contains(&secret));
+            assert!(detail.len() <= ACTIVITY_DETAIL_BYTES);
+            if pending {
+                assert_eq!(detail, error);
+            } else {
+                assert!(detail.contains(orbit_redact::REDACTED));
+            }
+        }
+    }
+
+    #[test]
+    fn tools_upgrade_failure_activity_cancelled_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        // A stopped runtime cancels spawn_blocking, exercising the real JoinError path.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let executor = runtime.handle().clone();
+        drop(runtime);
+        let resp = executor.block_on(handle(
+            Arc::clone(&st),
+            IpcRequest {
+                method: "tools.upgrade".into(),
+                params: json!({}),
+            },
+        ));
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.starts_with("panic: ") && error.ends_with("was cancelled"));
+        assert_eq!(resp, json!({"ok": false, "error": error}));
+        let entries = st.activity.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, "error");
+        assert_eq!(entries[0].detail.as_deref(), Some(error));
     }
 
     #[tokio::test]
