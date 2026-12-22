@@ -24681,7 +24681,14 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Invalid request body, role or selection (`validation_failed`). When present, `error.details.fields` maps field paths to arrays of error messages. A non-object body, including null, has no field details. Neither role changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
