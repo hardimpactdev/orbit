@@ -35,8 +35,9 @@ use crate::journal::Journal;
 use crate::orders::{
     ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
 };
+use orbit_agent::conn_guest::host::{HostSystem, LiveHost, StationCli};
 use orbit_agent::conn_guest::{GuestInstances, IssueParams};
-use orbit_agent::conn_relay::Relay;
+use orbit_agent::conn_relay::{Access, Relay, Session};
 
 const LAUNCHD_LABEL: &str = "dev.hardimpact.orbit-agent";
 
@@ -231,7 +232,35 @@ fn conn_guest(ctx: &MacContext) -> vmpal::SystemGuest {
     })
 }
 
-/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`, `task:turn`, `task.metrics`,
+/// The Mac's WireGuard address: the one its host Station registers with Hub.
+pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<std::net::Ipv4Addr> {
+    wg.interface()?;
+    wg.list()
+        .into_iter()
+        .find(|network| network.active)?
+        .ip?
+        .parse()
+        .ok()
+}
+
+/// A prompt session of the Mac's own Conn Server serving `environment`, reached at the address it registers with Hub.
+/// `locate` refuses a Station of another environment. It needs no Instance facts.
+fn host_annotation_session(
+    system: &dyn HostSystem,
+    run: StationCli<'_>,
+    wireguard_ip: Option<std::net::Ipv4Addr>,
+    environment: &str,
+) -> Result<Session, String> {
+    let station = orbit_agent::conn_guest::host::locate(system, environment)?;
+    let ip = wireguard_ip.ok_or("conn.unavailable: the node has no WireGuard address")?;
+    orbit_agent::conn_guest::relay_session(
+        &|args| run(&station, args),
+        format!("http://{ip}:{}", station.port),
+        Access::Prompt,
+    )
+}
+
+/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`, `annotation.deliver`, `task:turn`, `task.metrics`,
 /// `task.work`, `operation.cancel`).
 pub struct MacRpcHandler {
     ctx: Arc<MacContext>,
@@ -338,6 +367,27 @@ impl rpc::Handler for MacRpcHandler {
         let scan = host::scan_all_tools(user, host::ScanMode::LocalOnly)
             .map_err(|err| format!("tool.scan_failed: {err}"))?;
         Ok(tool_scan_reply_from(scan))
+    }
+
+    /// With an Instance, the clone's guest Conn Server while the clone runs; without one, the Mac's own Conn Server.
+    async fn annotation_deliver(
+        &self,
+        call: rpc::AnnotationDeliver,
+    ) -> Result<rpc::AnnotationDeliverReply, String> {
+        let system = LiveHost {
+            user: self.ctx.primary_user.clone(),
+        };
+        let wireguard = self.ctx.wireguard.clone();
+        self.relay
+            .annotation_deliver(call, move |environment| {
+                host_annotation_session(
+                    &system,
+                    &|station, args| station.cli(args),
+                    wireguard_ip(&wireguard),
+                    environment,
+                )
+            })
+            .await
     }
 
     async fn task_turn(&self, call: rpc::TaskTurn) -> Result<rpc::TaskTurnReply, String> {
@@ -1641,6 +1691,9 @@ fn cleanup_and_stop(state_dir: &str) {
             .status();
     }
 }
+
+#[cfg(test)]
+mod annotation_tests;
 
 #[cfg(test)]
 mod tests {

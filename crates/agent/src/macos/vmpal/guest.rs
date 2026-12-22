@@ -322,6 +322,36 @@ impl<S: HostSource> Guest for VmGuest<S> {
         Ok(format!("http://{}", self.forward(instance)?))
     }
 
+    fn running_origin(&self, instance: u64) -> Result<String, String> {
+        let host = self
+            .source
+            .host()
+            .map_err(|_| "conn.unavailable: vmpal list: account unavailable")?;
+        let list = session_output(
+            host.as_ref(),
+            &VmpalCommand::List,
+            "vmpal list",
+            conn_guest::session_deadline(),
+        )
+        .map_err(|error| format!("conn.unavailable: {error}"))?;
+        let clones =
+            parse_list(&list).map_err(|_| "conn.unavailable: vmpal list: invalid VM list")?;
+        let name = clone_name(instance);
+        let running = clones.iter().any(|vm| {
+            vm.name == name
+                && vm
+                    .state
+                    .as_deref()
+                    .is_some_and(|state| state.eq_ignore_ascii_case("running"))
+        });
+        if !running {
+            return Err(format!(
+                "conn.unavailable: the clone of instance {instance} is not running"
+            ));
+        }
+        self.origin(instance)
+    }
+
     fn cli(&self, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String> {
         self.cli_until(instance, args, conn_guest::session_deadline())
     }

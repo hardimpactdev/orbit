@@ -890,15 +890,7 @@ async fn serve(
                 user: ctx.primary_user.clone(),
             },
             fleet_root_ca: None,
-            wireguard_ip: Box::new(move || {
-                wg.interface()?;
-                wg.list()
-                    .into_iter()
-                    .find(|network| network.active)?
-                    .ip?
-                    .parse()
-                    .ok()
-            }),
+            wireguard_ip: Box::new(move || nats::wireguard_ip(&wg)),
         })
     }));
 

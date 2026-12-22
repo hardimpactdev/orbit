@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::conn_relay::{Access, Instances, Session};
+use crate::conn_relay::{Access, AnnotationSessions, Instances, Session};
 
 pub mod host;
 pub mod orbit_instance;
@@ -971,6 +971,12 @@ pub trait Guest: Send + Sync + 'static {
     /// # Errors
     /// `conn.environment_missing` when the Instance publishes no server.
     fn origin(&self, instance: u64) -> Result<String, String>;
+    /// [`Self::origin`] only while the guest already runs. It only reads the guest's state, so it never starts or
+    /// wakes the guest.
+    ///
+    /// # Errors
+    /// `conn.unavailable` when the guest is not running, or `conn.environment_missing` as [`Self::origin`].
+    fn running_origin(&self, instance: u64) -> Result<String, String>;
     /// Runs the server's CLI in the guest on the Instance's own state.
     ///
     /// # Errors
@@ -1007,6 +1013,19 @@ impl<G: Guest> Instances for GuestInstances<G> {
         tokio::task::spawn_blocking(move || guest.receipt(id, &handoff))
             .await
             .unwrap_or(ReceiptFile::Unreadable)
+    }
+}
+
+/// Annotation deliveries reach a guest only while it runs ([`Guest::running_origin`]).
+impl<G: Guest> AnnotationSessions for GuestInstances<G> {
+    async fn annotation_session(&self, id: u64) -> Result<Session, String> {
+        let guest = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let origin = guest.running_origin(id)?;
+            relay_session(&|args| guest.cli(id, args), origin, Access::Prompt)
+        })
+        .await
+        .map_err(|_| "conn.session_failed: the session worker stopped")?
     }
 }
 

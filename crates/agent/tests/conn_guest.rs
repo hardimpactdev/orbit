@@ -27,6 +27,10 @@ impl Guest for FakeGuest {
         Ok(self.origin.clone())
     }
 
+    fn running_origin(&self, instance: u64) -> Result<String, String> {
+        self.origin(instance)
+    }
+
     fn cli(&self, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String> {
         assert_eq!(instance, 7);
         assert_eq!(&args[..3], ["auth", "session", "issue"]);
