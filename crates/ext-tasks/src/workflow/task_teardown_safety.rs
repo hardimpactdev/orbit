@@ -852,6 +852,47 @@ async fn task_teardown_safety_a_cancelled_parked_task_with_unsaved_work_is_kept_
 }
 
 #[laravel::test(app = app)]
+async fn mac_safety_wake_waits_for_its_host_then_checks_work(_app: Application) {
+    let (group, fake) = waiting("asleep").await;
+    mac_vm(&fake, group.id).await;
+    *fake.node_offline.lock().unwrap() = true;
+    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+        "dirty",
+        &[checkout_row(WORKSPACE, &["wip.rs"], 0, 0)],
+    )));
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::WAKING);
+    wake::settled_claims().await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+    assert!(
+        !tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .slot_held
+    );
+    *fake.node_offline.lock().unwrap() = false;
+    wake::drain_mac(&fake.host()).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    held(&fake, group.id, "wip.rs").await;
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .slot_held
+    );
+}
+
+#[laravel::test(app = app)]
 async fn task_teardown_safety_a_safety_wake_that_times_out_holds_unknown_work_and_never_wakes_again(
     _app: Application,
 ) {
