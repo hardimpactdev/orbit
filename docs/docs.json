@@ -480,6 +480,8 @@
               "api/task/show",
               "api/task/update",
               "api/task/model-set",
+              "api/task-models/show",
+              "api/task-models/update",
               "api/task/destroy",
               "api/task/start",
               "api/task/turn",

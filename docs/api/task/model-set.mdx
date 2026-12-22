@@ -54,11 +54,12 @@ curl -s -X PUT "$GATEWAY/api/v1/tasks/1/models/reviewer" \
 
 ## How a selection takes effect
 
-Each role uses the first of these, read when the Gateway builds the next request to the agent:
+When the Gateway builds the next request to the agent, it uses the first selection set for that role.
 
 1. The task's own selection from `task:model-set`.
 2. The Project default for that role in the `task_models` setting (see [`project:update`](/api/project/update#task-models-setting)).
-3. The built-in default: `claudeAgent` with `claude-opus-5-5` for both roles, at effort `medium` for the implementer and `high` for the reviewer.
+3. The Hub default from [`task-models:update`](/api/task-models/update).
+4. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
 
 The turn freezes its selection at that moment. A change that arrives later applies from the turn after it. The Gateway records the selection of every turn, and [`task:agent:list`](/api/task/agent-list) returns those records as `turns`, so you can see which model each turn used.
 

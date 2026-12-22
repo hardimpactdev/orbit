@@ -38,7 +38,8 @@ sequenceDiagram
       %%> - clears the previous turn's candidate commit until this turn writes a new delivery receipt
       G->>D: Freeze the effective selection and record the turn<br/>one record per request_id · state pending
       %%> What it does:
-      %%> - the effective selection for the implementer is the task's own choice from `task:model-set`, else the Project's `task_models` default, else the built-in default (see `task/model-set`); the Gateway reads it now, so a choice set before this point applies to this turn and a choice set after it applies to the next one
+      %%> - For the implementer, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
+      %%> - The Gateway freezes the selection now. Later changes apply to the next turn.
       %%> - the Gateway records the provider instance, the model and the effort with the turn's `request_id` before it contacts Conn, in the state `pending` (sent, outcome unknown); a replay of a `pending` or `accepted` `request_id` reuses that record and keeps its selection exactly, whatever was set in between, and no later change rewrites it
       %%> - only a `refused` record (the Conn Server refused its model or effort) is resolved again: a retry with the same `request_id` and the original prompt takes the selection that is effective then, and the same record goes back to `pending`
       %%> - `task:agent:list` shows the records as the agent's `turns`, oldest first, so an earlier turn always shows the selection it was sent with

@@ -1,0 +1,47 @@
+---
+title: "task-models:update"
+sidebarTitle: "task-models:update"
+openapi: "/openapi.json PATCH /api/v1/task-models"
+description: "Set or clear Hub defaults for one or both task roles."
+---
+
+Set a default across Projects. This request sets the implementer's effort to `high` and clears the Hub selection for the reviewer.
+
+```bash
+curl -s -X PATCH "$GATEWAY/api/v1/task-models" \
+  -H "Content-Type: application/json" \
+  -d '{"implementer":{"provider_instance_id":"claudeAgent","model":"claude-opus-5-5","effort":"high"},"reviewer":null}'
+```
+
+## Request
+
+Send a JSON object with optional `implementer` and `reviewer` fields. Omit a role to leave it unchanged. Set a role to `null` to restore its built-in default. To replace a role's selection, send an object with these fields.
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `provider_instance_id` | Yes | Conn provider instance ID, such as `claudeAgent`. |
+| `model` | Yes | Exact model ID offered by that provider instance. |
+| `effort` | No | Reasoning effort. Omit it or send `null` to use the model's own default. |
+
+The [selection field rules](/api/task/model-set#request) apply. Unknown fields and a `null` request body are invalid.
+
+## Behavior
+
+- **Atomic update** The Gateway validates both roles before saving either. It returns `200 OK` with both selections and their sources, as in [`task-models:show`](/api/task-models/show).
+- **Precedence** For each turn, the Gateway takes the first selection set for the role, starting with the task override ([`task:model-set`](/api/task/model-set)), followed by the Project default ([`task_models`](/api/project/update#task-models-setting)), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
+- **Timing** Frozen turns keep their selections. Conn Server checks [model and effort availability](/api/task/model-set#unavailable-models-and-efforts) at dispatch.
+- **Brief reviews** After saving a changed reviewer selection, the Gateway rechecks requested Backlog starts. An unchanged reviewer triggers no review.
+- **Access** Requires [WireGuard peer identity and Gateway access](/api/overview#authentication) with the `tasks` extension enabled.
+- **MCP** Available on [`POST /mcp`](/api/mcp/tools) as `task-models-update`.
+
+## Flow
+
+<div className="flow-at" data-chart="task/task-models"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `422` | `validation_failed` | Invalid body, role or selection. Neither role changes. When present, `error.details.fields` lists messages by field path. |

@@ -48,7 +48,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>task_id · role · provider_instance_id · model · effort · source task · revision · updated_at
     end
     %%> Effect on turns:
-    %%> - the effective selection for a role is, in order: this task's selection, the Project's `task_models` default for the role, then the built-in default (`claudeAgent` `claude-opus-5-5`, effort `medium` for the implementer and `high` for the reviewer)
+    %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
     %%> - the choice freezes when the Gateway builds the next relay request for that role (see `task/turn`); it never rewrites an earlier turn, and each turn keeps the selection it was sent with
     %%> - a turn record has a `state`: `pending` (sent, outcome unknown), `accepted` (the Conn Server took it) or `refused` (the Conn Server refused its model or effort); only an `accepted` turn counts as the selection the thread runs, and `task:agent:list` returns the state of each turn
     %%> - sending the same `request_id` again replays a `pending` or `accepted` turn with its frozen selection, whatever you set in between; only a `refused` turn is resolved again, to the selection that is effective at the retry, on the same record
