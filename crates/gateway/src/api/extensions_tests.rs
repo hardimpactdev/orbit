@@ -292,6 +292,49 @@ async fn project_documents_routes_tools_and_destroy_share_the_tree(app: Applicat
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
+async fn project_document_bodies_over_two_mib_reach_the_handler(app: Application) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let s = state(&app).await;
+    seed_document_versions(&s).await;
+    let encoded = STANDARD.encode(vec![0; 1600 * 1024]);
+    assert!(encoded.len() > 2 * 1024 * 1024);
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/v1/projects/library/documents",
+            json!({"kind":"file", "name":"large.bin", "content_base64":encoded}),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/projects/library/documents/1/content",
+            json!({"expected_version":20, "content_base64":encoded}),
+        ),
+    ] {
+        let (status, reply) = call(&s, method, path, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {reply}");
+        assert_eq!(code(&reply), "project_documents.storage_not_configured");
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn project_document_bodies_over_max_request_are_refused_before_the_handler(app: Application) {
+    let s = state(&app).await;
+    seed_document_versions(&s).await;
+    // 14 MiB exceeds the base64 allowance for 10 MiB plus 64 KiB of JSON metadata.
+    let body = json!({"content_base64":"A".repeat(14 * 1024 * 1024)});
+    for (method, path) in [
+        (Method::POST, "/api/v1/projects/library/documents"),
+        (Method::PUT, "/api/v1/projects/library/documents/1/content"),
+    ] {
+        let reply = app.request(method, path).json(&body).await;
+        assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        // The Gateway wraps framework errors in its generic API envelope.
+        reply.assert_json(json!({"error": {"code": "bad_request"}}));
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn project_documents_search_archive_restore_and_destroy_share_http_and_mcp(app: Application) {
     const PATH: &str = "/api/v1/projects/library/documents";
     let s = state(&app).await;
@@ -411,13 +454,10 @@ async fn project_documents_search_archive_restore_and_destroy_share_http_and_mcp
     assert_eq!(found["data"], json!([]));
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
-async fn project_documents_version_routes_share_http_and_mcp_preconditions(app: Application) {
-    const ENTRY: &str = "/api/v1/projects/library/documents/1";
-    let s = state(&app).await;
-    assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
+async fn seed_document_versions(s: &TestState) {
+    assert_eq!(switch(s, "documents", "enable").await.0, StatusCode::OK);
     let (status, project) = call(
-        &s,
+        s,
         Method::POST,
         "/api/v1/projects",
         Some(json!({"slug":"library", "type":"generic"})),
@@ -446,6 +486,13 @@ async fn project_documents_version_routes_share_http_and_mcp_preconditions(app: 
     })
     .await
     .unwrap();
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn project_documents_version_routes_share_http_and_mcp_preconditions(app: Application) {
+    const ENTRY: &str = "/api/v1/projects/library/documents/1";
+    let s = state(&app).await;
+    seed_document_versions(&s).await;
 
     let history_path = format!("{ENTRY}/versions");
     let (status, history) = call(&s, Method::GET, &history_path, None).await;

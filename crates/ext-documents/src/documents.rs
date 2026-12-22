@@ -12,7 +12,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{StreamExt as _, stream};
-use laravel::{container::Inject, db::Connection};
+use laravel::{container::Inject, db::Connection, http::middleware::LimitBody};
 use orbit_extension::{Api, Caller, Host, HostResult, ProjectFacts, Refusal};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,8 @@ const EDITABLE_TYPES: &[&str] = &[
 pub(super) fn routes(api: &mut Api<'_>) {
     const ROOT: &str = "/projects/{project}/documents";
     const ENTRY: &str = "/projects/{project}/documents/{entry}";
-    api.post("project:document:create", ROOT, create);
+    api.post("project:document:create", ROOT, create)
+        .middleware(LimitBody::bytes(MAX_REQUEST));
     api.get("project:document:list", ROOT, list);
     api.get("project:document:show", ENTRY, show);
     api.get(
@@ -58,7 +59,8 @@ pub(super) fn routes(api: &mut Api<'_>) {
         "project:document:write",
         "/projects/{project}/documents/{entry}/content",
         write,
-    );
+    )
+    .middleware(LimitBody::bytes(MAX_REQUEST));
     api.get(
         "project:document:download",
         "/projects/{project}/documents/{entry}/download",

@@ -561,6 +561,43 @@ async fn destroy_queues_each_version_of_an_archived_descendant_and_retries_s3() 
 }
 
 #[tokio::test]
+async fn content_over_ten_mib_is_refused_as_content_too_large() {
+    fixture(async |db, mock| {
+        let requests = mock.state.lock().unwrap().requests.len();
+        let encoded = STANDARD.encode(vec![0; MAX_BYTES + 1]);
+        // The extra byte fits in the same base64 quartet as the last allowed byte.
+        assert_eq!(encoded.len(), MAX_BASE64);
+        let body = serde_json::to_vec(&json!({
+            "kind": "file", "name": "large.bin", "content_base64": encoded,
+        }))
+        .unwrap();
+        assert!(body.len() <= MAX_REQUEST);
+        let result = async {
+            let input: Create = serde_json::from_slice(&body).unwrap();
+            let (entry, content) = input.into_entry()?;
+            create_file(
+                &db,
+                &mock.client,
+                1,
+                entry,
+                content.unwrap(),
+                None,
+                || async { Ok(()) },
+            )
+            .await
+        }
+        .await;
+        let error = result.err().expect("oversized document was accepted");
+        assert_eq!(error.status, 413);
+        assert_eq!(error.code, "project_documents.content_too_large");
+        let state = mock.state.lock().unwrap();
+        assert_eq!(state.requests.len(), requests);
+        assert!(state.objects.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn nested_file_round_trip_and_project_cleanup() {
     fixture(async |db, mock| {
         let root = folder(&db, 1, "plans", None).await;
