@@ -22,7 +22,7 @@ sequenceDiagram
     C->>G: Pull request merged or closed · task:cancel · task:complete<br/>task with a macOS runner Instance
     %%> What it does:
     %%> - a task completes only after its pull request merges (see `task/publish-and-merge`); a merge, a pull request closed without merging, `task:cancel` and a `task:complete` cleanup retry all end by destroying the task's Instance
-    %%> - a cancelled task that is only queued holds no slot: its queue entry and reservation are removed and no one is woken
+    %%> - a cancelled task that is only queued holds no slot: its queue entry is removed and no one is woken
     G->>I: Destroy the task's VM<br/>instance.destroy · reserved name
     I->>H: Remove the VM<br/>VMPal delete · clone disk
     alt VM removed
@@ -59,7 +59,7 @@ sequenceDiagram
       G->>D: Take the oldest queued start and a slot<br/>FIFO by queued_at · one drain per host
       %%> What it does:
       %%> - one drain runs per host; a wake that comes while it runs makes it read the queue again once it ends
-      %%> - a start cancelled meanwhile has no reservation any more and is skipped; the slot is taken in the same transaction that removes the queue entry
+      %%> - Skip removed or cancelled requests. Claim the free slot and reserve provisioning together, then recheck the complete task before cloning.
       G->>I: Create the copy<br/>new tasks.provision · same reserved name · stored policy · typed vm_template
       I->>H: Clone the template<br/>VMPal copy-on-write clone
       alt clone succeeds

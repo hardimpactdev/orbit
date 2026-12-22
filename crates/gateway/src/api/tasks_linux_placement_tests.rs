@@ -239,7 +239,7 @@ async fn settle_linux_wakeups(app: &Application) {
 }
 
 async fn queued_at_col(task: &Value) -> Option<String> {
-    db::sql("SELECT queued_at FROM task_instances WHERE task_id = ?1")
+    db::sql("SELECT queued_at FROM task_starts WHERE task_id = ?1")
         .unwrap()
         .bind(task.as_i64().unwrap())
         .scalar::<String>()
@@ -1900,8 +1900,8 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
         assert_eq!(shown["start_waiting"]["position"], place, "{task}");
     }
 
-    // task:start on a waiting task: admitted again, same place, one reservation, no copy.
-    let name = reserved(&moved).await.unwrap();
+    // task:start on a waiting task: admitted again, same place, no reservation or copy.
+    let name = super::queued_name(&moved).await;
     let queued_at = queued_at_col(&moved).await;
     let (st, body) = call(
         &s,
@@ -1914,7 +1914,7 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
     let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
     assert_eq!(done.status, orbit_extension::OperationStatus::Succeeded);
     settle_linux_wakeups(&app).await;
-    assert_eq!(reserved(&moved).await.as_deref(), Some(name.as_str()));
+    assert_eq!(super::queued_name(&moved).await, name);
     assert_eq!(queued_at_col(&moved).await, queued_at);
     assert_eq!(show(&s, &moved).await["start_waiting"]["position"], 2);
     assert!(task_copy(project, &moved).await.is_none());
@@ -2103,4 +2103,64 @@ async fn a_resumed_start_whose_copy_holds_the_last_slot_replays_it_before_the_qu
         .count();
     assert_eq!(creates, 1, "the replay sent no second create order");
     assert_eq!(show(&s, &waiter).await["start_waiting"]["position"], 1);
+}
+
+#[laravel::test(app = linux_app)]
+async fn queued_task_edit_capacity_wait_keeps_position_until_release(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let default = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    add_active_task_copy(project, default, "beast", "holder").await;
+    let mut ids = Vec::new();
+    for position in 1..=2 {
+        let (status, created) = call(
+            &s,
+            Method::POST,
+            T,
+            Some(json!({
+                "project_id": project, "title": "Routine", "brief": super::READY,
+                "deliverables": super::command(), "status": "todo"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = &created["data"]["id"];
+        super::auto_start(&app).await;
+        let before = show(&s, id).await;
+        assert_eq!(before["start_waiting"]["position"], position, "{before}");
+        assert_eq!(reserved(id).await, None);
+        let at = queued_at_col(id).await;
+        assert!(at.is_some());
+        let (status, edited) = call(
+            &s,
+            Method::PATCH,
+            &format!("{T}/{id}"),
+            Some(json!({"title":"Updated"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        for key in [
+            "id",
+            "start_requested_at",
+            "ready_at",
+            "start_waiting",
+            "brief",
+            "deliverables",
+        ] {
+            assert_eq!(edited["data"][key], before[key], "{key}");
+        }
+        assert_eq!(queued_at_col(id).await, at);
+        ids.push(id.clone());
+    }
+    let (status, deleted) = call(&s, Method::DELETE, &format!("{T}/{}", ids[0]), None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["data"]["title"], "Updated");
+    assert_eq!(show(&s, &ids[1]).await["start_waiting"]["position"], 1);
+    patch_task_settings(&s, "beast", json!(true), json!(2)).await;
+    settle_linux_wakeups(&app).await;
+    crate::api::tests::task_settled(&app, &ids[1]).await;
+    assert!(task_copy(project, &ids[1]).await.is_some());
+    assert_eq!(show(&s, &ids[1]).await["title"], "Updated");
+    assert_eq!(reserved(&ids[0]).await, None);
 }

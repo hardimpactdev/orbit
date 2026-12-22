@@ -20,7 +20,7 @@ pub struct HubTaskState {
     /// unknown, and a copy still being created or that failed before the task recorded it. Send it with task:wake, which
     /// refuses a task instance that was replaced since.
     pub instance_id: Option<i64>,
-    /// Admitted transitions. An empty list grants nothing.
+    /// Admitted transitions. Move to todo and first start check the mechanical todo contract independently of optional brief review. An empty list grants nothing.
     pub available_actions: Vec<TaskAction>,
     /// The open pull request's head while `request_changes` is offered, otherwise null. Send it as `head_sha` with
     /// task:request-changes, which refuses a head that moved since.
@@ -77,7 +77,7 @@ pub enum TaskStation {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
 pub enum TaskInstanceState {
-    /// The task never reserved a task instance: `backlog`, or `todo` before a start or while the start waits.
+    /// No task Instance is assigned. A requested start can wait for blockers or capacity before provisioning reserves it.
     Unassigned,
     /// The task reserved its task instance and creation has not finished.
     Creating,
@@ -103,9 +103,9 @@ pub enum TaskInstanceState {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
 pub enum TaskAction {
-    /// Move a ready backlog task to todo with task:update.
+    /// Move a backlog task to todo after the structural, evidence and runner checks. Brief review is optional.
     MoveToTodo,
-    /// Start or retry the task.
+    /// Start or retry the task. First start rechecks the current todo contract independently of brief verdicts.
     Start,
     /// Complete reviewed work.
     Complete,

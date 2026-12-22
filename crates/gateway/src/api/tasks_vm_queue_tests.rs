@@ -233,8 +233,7 @@ async fn tasks_queue_fifo_and_each_release_wakes_the_oldest(app: Application) {
             INSTANCE_VM_LIMIT_REACHED
         );
         queued_at(&s, task, position).await;
-        // The reservation holds the task's name, and a queued start holds no slot and no VM.
-        assert!(reserved(&task["id"]).await.is_some());
+        assert_eq!(reserved(&task["id"]).await, None);
     }
     assert!(creates(&s).is_empty());
     assert_eq!(slots().await, 2);
@@ -311,7 +310,7 @@ async fn tasks_a_host_at_its_own_vm_limit_requeues_at_the_original_place(app: Ap
     queued_at(&s, &limited, 1).await;
     assert_eq!(slots().await, 0);
     let place = |task: Value| async move {
-        db::sql("SELECT queued_at FROM task_instances WHERE task_id = ?1")
+        db::sql("SELECT queued_at FROM task_starts WHERE task_id = ?1")
             .unwrap()
             .bind(task["id"].as_i64().unwrap())
             .scalar::<String>()

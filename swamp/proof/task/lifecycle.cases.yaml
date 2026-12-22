@@ -285,7 +285,9 @@ cases:
       - "POST /api/v1/tasks and PATCH /api/v1/tasks/{task} take blocked_by, a list of top-level task IDs, and task:show returns each blocker with its status"
       - "PATCH /api/v1/tasks/{task} refuses blocked_by naming the task itself, an unknown task, an ID twice or a cycle with 422 validation_failed"
       - "PATCH /api/v1/tasks/{task} blocked_by [] clears the list and records no new brief version"
-    summary: Set, refuse and clear blocked_by on backlog tasks.
+      - "unreviewed blocked work can be edited over MCP and deleted before reservation"
+      - "a combined invalid brief and blocker change rolls back together"
+    summary: Validate dependencies, then edit and delete an unreserved todo.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -346,9 +348,58 @@ cases:
           - unchanged: {since: act, what: [operations]}
       - act:
           - api:
-              method: POST
-              path: "tasks/${task_id}/cancel"
-              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+              method: PATCH
+              path: "tasks/${task_id}"
+              body:
+                status: todo
+                blocked_by: ["${blocker_id}"]
+                brief: |
+                  ## Problem
+                  - A typo in the queue.
+                  ## Expected outcome
+                  - The record stays in place.
+                  ## Guardrails
+                  - Keep blockers.
+                deliverables:
+                  - {id: tests, type: command, description: Tests pass., command: "true"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.start_waiting.code, equals: tasks.blocked}
+                  - {path: data.brief_review.state, equals: pending}
+                  - {path: data.start_requested_at, not_null: true}
+          - mcp:
+              tool: task-update
+              arguments: {task: "${task_id}", title: Corrected}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${task_id}"}
+                  - {path: data.blocked_by.0.id, equals: "${blocker_id}"}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {title: Rejected, brief: Incomplete., blocked_by: []}
+              expect: {status: 422, code: tasks.brief_invalid, request: none}
+          - api:
+              method: DELETE
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.title, equals: Corrected}
+                  - {path: data.blocked_by.0.id, equals: "${blocker_id}"}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect: {status: 404, code: not_found, request: none}
+      - act:
           - api:
               method: POST
               path: "tasks/${blocker_id}/cancel"

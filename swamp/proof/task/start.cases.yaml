@@ -117,6 +117,10 @@ cases:
               path: "tasks/${waiting.id}"
               body: {status: backlog}
               expect: {status: 409, code: tasks.provisioning, request: none}
+          - api:
+              method: DELETE
+              path: "tasks/${waiting.id}"
+              expect: {status: 409, code: tasks.provisioning, request: none}
       - act:
           - agent_pause: {on: app-dev, paused: false}
           - api:
@@ -608,6 +612,17 @@ cases:
                   - {path: status, equals: succeeded}
                   - {path: result.task_id, equals: "${second.id}"}
                   - {path: result.waiting.code, equals: instance.task_capacity_reached}
+          - api:
+              method: PATCH
+              path: "tasks/${second.id}"
+              body: {title: Edited while waiting}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${second.id}"}
+                  - {path: data.start_waiting.position, equals: 1}
+                  - {path: data.brief_review.state, equals: pending}
         expect:
           - api:
               method: GET

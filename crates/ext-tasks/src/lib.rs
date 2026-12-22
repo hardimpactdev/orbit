@@ -103,6 +103,15 @@ mod reservation;
 mod retries;
 mod roles;
 mod runner;
+/// The migration that creates the start queue, for the tests of its backfill.
+#[cfg(test)]
+#[expect(dead_code, reason = "the tests run only its backfill again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the tests read the backfill from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_22_970000_create_task_start_queue.rs"]
+mod start_queue_migration;
 mod store;
 mod task_checks;
 mod tasks;
@@ -264,7 +273,7 @@ impl Extension for Tasks {
                         );
                     }
                 });
-                brief_review::recover_requested().await?;
+                tasks::recover_requested().await?;
                 // A blocker that ended while no Gateway listened, or whose release a restart cut off, releases or
                 // flags the tasks that wait for it now; a blocked task holds its start.
                 dependencies::recover(&host).await?;
@@ -1372,9 +1381,9 @@ mod tests {
                 project_id: project,
                 parent: None,
                 title: "t",
-                brief: "b",
+                brief: "## Problem\n- Broken\n## Expected outcome\n- Fixed\n## Guardrails\n- Keep scope\n## Proof\n- Check results",
                 status: "todo",
-                deliverables: None,
+                deliverables: Some(&[crate::deliverable::Deliverable::Review { id: "look".into(), description: "Inspect.".into() }]),
                 issue: None,
                 runner: None,
                 mode: None,
@@ -1574,7 +1583,7 @@ mod tests {
                 .unwrap(),
             Slot("studio".into())
         );
-        assert_eq!(store::take_next(&nodes, &[], now).await.unwrap(), None);
+        assert_eq!(queue::take_next(&nodes, &[], now).await.unwrap(), None);
         // A queued start is no requested start for the Project resume: the Mac FIFO starts it.
         assert_eq!(store::requested_starts(None).await.unwrap(), vec![a, other]);
         assert!(store::has_mac_queued_starts().await.unwrap());
@@ -1591,8 +1600,8 @@ mod tests {
         store::end(a, crate::model::TaskStatus::Cancelled, now)
             .await
             .unwrap();
-        assert_eq!(store::take_next(&nodes, &[], now).await.unwrap(), Some(b));
-        assert_eq!(store::take_next(&nodes, &[], now).await.unwrap(), None);
+        assert_eq!(queue::take_next(&nodes, &[], now).await.unwrap(), Some(b));
+        assert_eq!(queue::take_next(&nodes, &[], now).await.unwrap(), None);
         assert_eq!(store::position(c).await.unwrap(), Some(1));
 
         // A requeue gives the slot back and keeps the original place, ahead of a later start.
@@ -1612,7 +1621,7 @@ mod tests {
         assert_eq!(store::position(b).await.unwrap(), Some(1));
         assert_eq!(store::position(c).await.unwrap(), Some(2));
         nodes[0].max_concurrent_vms = 2;
-        assert_eq!(store::take_next(&nodes, &[], now).await.unwrap(), Some(b));
+        assert_eq!(queue::take_next(&nodes, &[], now).await.unwrap(), Some(b));
         assert!(store::give_back_slot(b).await.unwrap());
         assert!(
             store::task_instance(b)
@@ -1625,9 +1634,9 @@ mod tests {
         assert_eq!(store::position(b).await.unwrap(), Some(1));
         assert_eq!(queued_at(b).await, before);
         // A raised cap hands out every free slot, oldest first.
-        assert_eq!(store::take_next(&nodes, &[], now).await.unwrap(), Some(b));
-        assert_eq!(store::take_next(&nodes, &[], now).await.unwrap(), Some(c));
-        assert_eq!(store::take_next(&nodes, &[], now).await.unwrap(), None);
+        assert_eq!(queue::take_next(&nodes, &[], now).await.unwrap(), Some(b));
+        assert_eq!(queue::take_next(&nodes, &[], now).await.unwrap(), Some(c));
+        assert_eq!(queue::take_next(&nodes, &[], now).await.unwrap(), None);
         // A failure that waiting cannot fix leaves the queue and frees the slot.
         // A task that already has its Instance keeps its slot, whoever asks for it back.
         store::sql("UPDATE task_instances SET instance_id = 4242 WHERE task_id = ?1")
@@ -1645,7 +1654,7 @@ mod tests {
         );
         assert!(store::drop_slot(c).await.unwrap());
         assert_eq!(store::position(c).await.unwrap(), None);
-        assert_eq!(store::take_next(&nodes, &[], now).await.unwrap(), None);
+        assert_eq!(queue::take_next(&nodes, &[], now).await.unwrap(), None);
     }
 
     /// A top-level task in `status`, ready at `ready_at` (seconds after `t0`).
@@ -1696,8 +1705,7 @@ mod tests {
         let ended = ready_task("todo", Some(30), t0).await;
         store::reserve_instance(ended, "task-ended").await.unwrap();
         ready_task("backlog", None, t0).await;
-        // A Backlog Save and start: its start is requested and its Instance name reserved, but it is not in todo, so
-        // neither the sweep nor the resume of requested starts takes it past its brief review.
+        // Requested backlog tasks pass through promotion before the todo sweep sees them.
         let pending = ready_task("backlog", None, t0).await;
         store::reserve_instance(pending, "task-pending")
             .await

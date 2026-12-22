@@ -470,6 +470,7 @@ pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
 /// The reserved clone name survives an interrupted create. The ID is set only once the clone is ready.
 #[derive(Clone)]
 pub(crate) struct TaskInstance {
+    pub reserved: bool,
     pub name: String,
     pub instance_id: Option<i64>,
     /// Whether a start was requested and has not yet gone through or failed for good.
@@ -495,10 +496,15 @@ pub(crate) struct Waiting {
 }
 
 pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
+    Ok(start_record(task).await?.filter(|b| b.reserved))
+}
+
+/// Read the request wherever it is in its lifecycle, including before reservation.
+pub(crate) async fn start_record(task: i64) -> Result<Option<TaskInstance>> {
     sql(
         "SELECT name, instance_id, waiting_code, waiting_message, waiting_since, start_policy,
-            start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held, start_requested_at
-         FROM task_instances WHERE task_id = ?1",
+            start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held, start_requested_at, reserved
+         FROM task_starts WHERE task_id = ?1 ORDER BY reserved DESC LIMIT 1",
     )?
     .bind(task)
     .select_one()
@@ -514,6 +520,7 @@ pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
             _ => None,
         };
         Ok(TaskInstance {
+            reserved: r.try_get::<i64>(10)? != 0,
             name: r.try_get(0)?,
             instance_id: r.try_get(1)?,
             waiting,
@@ -525,6 +532,45 @@ pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
         })
     })
     .transpose()
+}
+
+/// Transfer the request, including its original FIFO time and policy, in the caller's transaction.
+pub(crate) async fn reserve_queued(task: i64) -> Result<()> {
+    sql("INSERT INTO task_instances (task_id, name, start_requested_at, start_policy, waiting_code, waiting_message, waiting_since, queued_at)
+         SELECT task_id, name, start_requested_at, start_policy, waiting_code, waiting_message, waiting_since, queued_at
+         FROM task_start_queue WHERE task_id = ?1")?
+        .bind(task).statement().await?;
+    dequeue(task).await
+}
+
+pub(crate) async fn dequeue(task: i64) -> Result<()> {
+    sql("DELETE FROM task_start_queue WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Only a fenced admission that made no copy can return the request to the editable queue.
+pub(crate) async fn return_to_queue(task: i64) -> Result<()> {
+    let transferred = sql("INSERT INTO task_start_queue
+         SELECT task_id, name, start_requested_at, start_policy, waiting_code, waiting_message, waiting_since, queued_at
+         FROM task_instances WHERE task_id = ?1 AND instance_id IS NULL AND slot_taken_at IS NULL")?
+        .bind(task).update().await?;
+    if transferred > 0 {
+        release_reservation(task).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn enqueue(task: i64, name: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("INSERT INTO task_start_queue (task_id, name, start_requested_at) VALUES (?1, ?2, ?3)")?
+        .bind(task)
+        .bind(name)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn reserve_instance(task: i64, name: &str) -> Result<()> {
@@ -839,6 +885,10 @@ pub(crate) async fn wait_linux_capacity(
 /// Clears any recorded wait and Linux queue entry once core has admitted the clone, while keeping
 /// `start_requested_at` until provisioning finishes so a Gateway restart still resumes.
 pub(crate) async fn clear_wait(task: i64) -> Result<bool> {
+    if sql("UPDATE task_start_queue SET waiting_code=NULL, waiting_message=NULL, waiting_since=NULL, queued_at=NULL
+        WHERE task_id=?1 AND waiting_code IS NOT NULL")?.bind(task).update().await? > 0 {
+        return Ok(true);
+    }
     Ok(sql("UPDATE task_instances
          SET waiting_code = NULL,
              waiting_message = NULL,
@@ -882,6 +932,12 @@ pub(crate) async fn park_start(
     .await?
     .flatten();
     let now = ts(now);
+    if sql("UPDATE task_start_queue SET queued_at = NULL, waiting_code = ?2, waiting_message = ?3,
+            waiting_since = CASE WHEN waiting_code IS ?2 THEN COALESCE(waiting_since, ?4) ELSE ?4 END,
+            start_policy = COALESCE(?5, start_policy) WHERE task_id = ?1")?
+        .bind(task).bind(code).bind(message).bind(&now).bind(start_policy).update().await? > 0 {
+        return Ok(None);
+    }
     sql("UPDATE task_instances
          SET host = NULL, slot_taken_at = NULL, queued_at = NULL,
              waiting_code = ?2, waiting_message = ?3,
@@ -910,6 +966,14 @@ pub(crate) enum StartPolicy {
 /// Ends a start's request and any wait, and its place in the Mac FIFO. Returns whether it was waiting. A held slot
 /// stays: [`give_back_slot`] returns it once no VM can exist.
 pub(crate) async fn end_request(task: i64, policy: StartPolicy) -> Result<bool> {
+    if sql("DELETE FROM task_start_queue WHERE task_id = ?1")?
+        .bind(task)
+        .update()
+        .await?
+        > 0
+    {
+        return Ok(true);
+    }
     Ok(sql("UPDATE task_instances
             SET start_requested_at = NULL, waiting_code = NULL, waiting_message = NULL, waiting_since = NULL,
                 start_policy = CASE WHEN ?2 THEN start_policy END, queued_at = NULL
@@ -923,6 +987,13 @@ pub(crate) async fn end_request(task: i64, policy: StartPolicy) -> Result<bool> 
 
 /// Gives a start an automatic retry requested again the start policy its failed attempt kept, unless it has one.
 pub(crate) async fn restore_start_policy(task: i64, policy: &str) -> Result<()> {
+    sql(
+        "UPDATE task_start_queue SET start_policy = COALESCE(start_policy, ?2) WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(policy)
+    .statement()
+    .await?;
     sql("UPDATE task_instances SET start_policy = COALESCE(start_policy, ?2) WHERE task_id = ?1")?
         .bind(task)
         .bind(policy)
@@ -947,14 +1018,14 @@ pub(crate) async fn drop_kept_start_policy(task: i64) -> Result<()> {
 /// their dedicated queues drain them in FIFO order ([`crate::queue`]). A start that waits for its blockers, or has a
 /// blocker that has not completed, is excluded too: its blockers' end releases it ([`crate::dependencies`]).
 pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
-    sql("SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
+    sql("SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
             AND (
                 (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3, ?4)))
                 OR b.slot_taken_at IS NOT NULL
             )
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
+                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
          ORDER BY t.ready_at, b.task_id")?
     .bind(project)
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
@@ -970,7 +1041,7 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
 /// Requested backlog starts without an Instance, oldest first.
 pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
     sql(
-        "SELECT t.id FROM tasks t JOIN task_instances b ON b.task_id = t.id
+        "SELECT t.id FROM tasks t JOIN task_starts b ON b.task_id = t.id
          WHERE t.parent_id IS NULL AND t.status = 'backlog'
             AND b.start_requested_at IS NOT NULL AND b.instance_id IS NULL
          ORDER BY b.start_requested_at, t.id",
@@ -987,11 +1058,11 @@ pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
 /// completed waits for it ([`crate::dependencies::recover`] holds it).
 pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {
     sql(
-        "SELECT t.id FROM tasks t LEFT JOIN task_instances b ON b.task_id = t.id
+        "SELECT t.id FROM tasks t LEFT JOIN task_starts b ON b.task_id = t.id
          WHERE t.parent_id IS NULL AND t.status = 'todo' AND t.attention_reason IS NULL
             AND b.instance_id IS NULL AND b.start_requested_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
+                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
          ORDER BY t.ready_at, t.id",
     )?
     .select()
@@ -1119,6 +1190,7 @@ pub(crate) async fn end(
     .bind(&now)
     .statement()
     .await?;
+    dequeue(task).await?;
     sql("DELETE FROM task_instances WHERE task_id = ?1")?
         .bind(task)
         .statement()
@@ -1190,7 +1262,7 @@ pub(crate) async fn select_mac_task_placement<'a>(
     Ok(best.map(|(_, _, _, std::cmp::Reverse(name))| name))
 }
 
-async fn take_slot(task: i64, host: &str, now: DateTime<Utc>) -> Result<()> {
+pub(crate) async fn take_slot(task: i64, host: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE task_instances SET host = ?2, queued_at = COALESCE(queued_at, ?3), slot_taken_at = ?3
          WHERE task_id = ?1")?.bind(task).bind(host).bind(ts(now)).statement().await?;
     Ok(())
@@ -1213,18 +1285,18 @@ pub(crate) async fn spillover(
 
 /// Resolve the current task override or Project default. An override without a hint never inherits
 /// the Project hint. A changed execution policy must go back through lifecycle validation.
-async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
+pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
     sql("SELECT b.task_id, b.queued_at,
             CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
             CASE WHEN e.execution = 'web_lab' OR (e.execution = 'mac_runner' AND r.vm_template IS NULL)
                  THEN NULL ELSE COALESCE(t.runner_template, r.vm_template) END
-         FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         FROM task_starts b JOIN tasks t ON t.id = b.task_id
          LEFT JOIN task_project_runners r ON r.project_id = t.project_id
          LEFT JOIN task_project_execution e ON e.project_id = t.project_id
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
             AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL AND b.instance_id IS NULL AND t.status = 'todo'
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
+                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
          ORDER BY b.queued_at, b.task_id")?
         .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?,r.try_get(3)?))))
@@ -1295,27 +1367,6 @@ pub(crate) async fn admit(
     })
 }
 
-/// Claim the oldest compatible start, skipping templates with no free host.
-pub(crate) async fn take_next(
-    nodes: &[NodeFacts],
-    tried: &[i64],
-    now: DateTime<Utc>,
-) -> Result<Option<i64>> {
-    for (task, _, runner) in mac_waiters().await? {
-        if tried.contains(&task) {
-            continue;
-        }
-        if let Some(runner) = runner {
-            let Some(host) = select_mac_task_placement(&runner, nodes, &[]).await? else {
-                continue;
-            };
-            take_slot(task, host, now).await?;
-        }
-        return Ok(Some(task));
-    }
-    Ok(None)
-}
-
 /// Gives a held slot back and keeps the start queued at its original place, with its wait recorded.
 pub(crate) async fn requeue(
     task: i64,
@@ -1372,7 +1423,7 @@ pub(crate) async fn release_destroyed_slot(project: i64, name: &str, node: &str)
 /// A queued start's 1-based place in the shared Mac FIFO or the Linux capacity FIFO queue, or
 /// none when it is not queued.
 pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
-    let Some(row) = sql("SELECT queued_at, waiting_code FROM task_instances
+    let Some(row) = sql("SELECT queued_at, waiting_code FROM task_starts
          WHERE task_id = ?1 AND slot_taken_at IS NULL AND queued_at IS NOT NULL
            AND start_requested_at IS NOT NULL AND instance_id IS NULL")?
     .bind(task)
@@ -1395,7 +1446,7 @@ pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
 /// Waiting capacity-queued starts that sort before (`queued_at`, `task`).
 async fn queued_ahead(code: &str, queued_at: &str, task: i64) -> Result<i64> {
     Ok(sql(
-        "SELECT COUNT(*) FROM task_instances b JOIN tasks t ON t.id = b.task_id
+        "SELECT COUNT(*) FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'
@@ -1412,12 +1463,12 @@ async fn queued_ahead(code: &str, queued_at: &str, task: i64) -> Result<i64> {
 /// Waiting Linux task starts in strict FIFO order (`queued_at ASC, task_id ASC`).
 pub(crate) async fn linux_queued_starts() -> Result<Vec<i64>> {
     sql(
-        "SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
+        "SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'
            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
+                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
          ORDER BY b.queued_at ASC, b.task_id ASC",
     )?
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
@@ -1431,7 +1482,7 @@ pub(crate) async fn linux_queued_starts() -> Result<Vec<i64>> {
 /// Whether at least one Linux task start is waiting in the FIFO capacity queue.
 pub(crate) async fn has_linux_queued_starts() -> Result<bool> {
     Ok(sql(
-        "SELECT 1 FROM task_instances b JOIN tasks t ON t.id = b.task_id
+        "SELECT 1 FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'
@@ -1446,7 +1497,7 @@ pub(crate) async fn has_linux_queued_starts() -> Result<bool> {
 /// Whether another Linux task start (excluding `task`) is waiting in the FIFO capacity queue.
 pub(crate) async fn has_other_linux_queued_starts(task: i64) -> Result<bool> {
     Ok(sql(
-        "SELECT 1 FROM task_instances b JOIN tasks t ON t.id = b.task_id
+        "SELECT 1 FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.task_id != ?1 AND b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?2 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'

@@ -37,7 +37,7 @@ sequenceDiagram
     G->>D: Record the task and its subtasks<br/>backlog or todo · subtasks todo
     %%> What it records:
     %%> - in the same transaction, a draft's provenance and its submission keyed by caller, `submission_id` and request fingerprint; a refusal or failure records none of them. `base_ref` and `base_commit` are provenance only and pin no checkout
-    %%> - Save and start, in the same transaction: the task's reserved Instance name (`task_instances`) and `start_requested_at`, also on the task an earlier Save of the same `submission_id` created while it is still in `backlog`. The task stays in `backlog` with no `ready_at`; no resume or Gateway restart selects a `backlog` task, so its start waits for its brief review and the move to `todo`
+    %%> - Save and start records start_requested_at once. After commit and on restart the Gateway promotes requested drafts that pass the todo checks. An invalid draft keeps its request and readiness issues until corrected. Ordinary drafts stay in backlog.
     G-->>C: 201 Created<br/>status · todo_readiness
     %%> Result:
     %%> - a `backlog` task shows `todo_readiness`: whether it can move to `todo` and each issue that stops it
@@ -70,9 +70,16 @@ sequenceDiagram
     C->>G: task:agent:list<br/>GET /api/v1/tasks/{task}/agents
     G-->>C: Persisted environment and thread links<br/>history survives teardown
   end
-  opt delete during backlog preparation
+  opt delete before provisioning
     C->>G: task:destroy · DELETE /api/v1/tasks/{task}
-    alt top-level task
+    alt unreserved top-level todo task
+      G->>D: Mark incoming dependencies deleted and delete task atomically
+      G-)C: task.deleted after commit
+      G->>D: Recheck dependants and flag blocker_ended even if the ID is reused
+      G-->>C: 200 deleted task
+    else reserved todo task
+      G--xC: 409 tasks.provisioning
+    else other top-level task
       G--xC: 409 tasks.not_a_subtask · use task:cancel
     else subtask of a backlog task
       G->>D: Delete subtask and reorder siblings
@@ -86,7 +93,7 @@ sequenceDiagram
     G->>D: Save the change<br/>todo only under the todo brief contract
     %%> What it does:
     %%> - `backlog` is free preparation; `todo` means ready to start. `task:update` moves a task only between these two
-    %%> - once a task has left `backlog`, its title and brief are fixed; only a subtask that has not started still changes
+    %%> - Title, brief and deliverables remain editable until the Gateway reserves provisioning.
   end
   C->>G: task:start<br/>tasks.provision · see task/start
   G->>I: Create the task Instance<br/>restricted copy of the default · or macOS VM

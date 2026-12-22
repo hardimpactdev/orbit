@@ -1,17 +1,5 @@
-# Brief-review verdicts (`task:brief-review`, POST /api/v1/tasks/{task}/brief-reviews): a verdict is bound to one exact
-# brief version, a verdict on any other version is refused as stale and stores nothing, and a task moves to `todo` only
-# under an approval of its current version. Every edit of the brief records a new version that no earlier verdict
-# covers.
-#
-# A queued start that an edit races is refused at the durable dispatch boundary, inside the transaction that would bind
-# the task Instance and save the first turn. A clean proof fleet cannot hold a copy mid-creation while an edit lands,
-# so the ext-tasks tests prove it against a fake Host: the edit fails the bind, nothing is bound, no first turn is saved,
-# and the same start binds once the new version is approved (`brief_review_dispatch_race_blocks_unapproved_edit` in
-# crates/ext-tasks/src/workflow/durable_start_tests.rs); a running task's recovery needs no fresh approval
-# (`brief_review_running_task_recovery_needs_no_fresh_approval`); the Gateway's start leaves an unapproved `todo` task
-# unqueued (`brief_review_restart_sweep_skips_an_unapproved_todo_task`); a task group the Gateway creates ready carries
-# a `system:create_ready` approval of its version 1 only (`brief_review_create_ready_records_versioned_approval` in
-# crates/ext-tasks/src/brief_review.rs). Every `task_fixture` task reaches `todo` through this command.
+# Manual review records a verdict on one exact version. Admission depends on structural checks.
+# queued_task_edit_reservation_wins_while_clone_is_in_flight exercises the reservation race with a fake Host.
 command: task:brief-review
 chart: task/brief-review
 target: gateway
@@ -20,18 +8,16 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: verdicts-bind-to-one-brief-version-and-gate-the-move-to-todo
+  - id: verdicts-bind-to-one-brief-version-without-gating-todo
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "a new task's brief is version 1 with brief_review.state pending, and its todo_readiness lists tasks.brief_review_required last"
-      - "PATCH /api/v1/tasks/{task} refuses the move to todo with 409 tasks.brief_review_required while the current version has no approval"
-      - "POST /api/v1/tasks/{task}/brief-reviews records changes_requested with findings, and the move to todo is still refused"
+      - "a lint-clean draft offers move_to_todo with a pending verdict or changes_requested"
       - "an unchanged title records no version, a deliverables edit records version 2, and a verdict on version 1 is refused with 409 tasks.brief_review_stale and details.current_version 2"
       - "a Gateway reviewer name, a missing finding, an invalid task ID and an unknown task are refused with 422 or 404"
-      - "an approval of the current version over HTTP and MCP makes todo_readiness ready and offers move_to_todo, and starts no Operation"
-      - "an edit and a move to todo in one request are refused with 409 tasks.brief_review_required and the edit rolls back"
-    summary: Review a backlog task's brief versions, refuse stale verdicts and the unapproved move, then approve it.
+      - "an approval of the current version over HTTP and MCP keeps todo_readiness ready and offers move_to_todo, and starts no Operation"
+      - "an invalid edit with promotion returns 422 tasks.brief_invalid and preserves the approved version"
+    summary: Record optional verdicts, reject stale reviews and check atomic promotion.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -64,8 +50,8 @@ cases:
                   - {path: data.brief_review.version, equals: 1}
                   - {path: data.brief_review.state, equals: pending}
                   - {path: data.brief_review.verdict, is_null: true}
-                  - {path: data.todo_readiness.ready, equals: false}
-                  - {path: data.todo_readiness.issues.0.code, equals: tasks.brief_review_required}
+                  - {path: data.todo_readiness.ready, equals: true}
+                  - {path: data.todo_readiness.issues, equals: []}
           - api:
               method: PATCH
               path: "tasks/${task_id}"
@@ -88,11 +74,6 @@ cases:
                 json:
                   - {path: data.brief_review.version, equals: 2}
                   - {path: data.brief_review.state, equals: pending}
-          - api:
-              method: PATCH
-              path: "tasks/${task_id}"
-              body: {status: todo}
-              expect: {status: 409, code: tasks.brief_review_required, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
           - api:
@@ -104,7 +85,7 @@ cases:
                 json:
                   - {path: data.status, equals: backlog}
                   - {path: data.brief_review.version, equals: 2}
-                  - {path: data.hub.available_actions, equals: [cancel]}
+                  - {path: data.hub.available_actions, equals: [move_to_todo, cancel]}
       - act:
           - api:
               method: POST
@@ -115,12 +96,9 @@ cases:
                 request: none
                 json:
                   - {path: data.brief_review.state, equals: changes_requested}
+                  - {path: data.todo_readiness.ready, equals: true}
+                  - {path: data.hub.available_actions, equals: [move_to_todo, cancel]}
                   - {path: data.brief_review.verdict.findings, equals: Name the file to change.}
-          - api:
-              method: PATCH
-              path: "tasks/${task_id}"
-              body: {status: todo}
-              expect: {status: 409, code: tasks.brief_review_required, request: none}
           - api:
               method: POST
               path: "tasks/${task_id}/brief-reviews"
@@ -187,8 +165,8 @@ cases:
           - api:
               method: PATCH
               path: "tasks/${task_id}"
-              body: {title: Proof reviewed brief, edited, status: todo}
-              expect: {status: 409, code: tasks.brief_review_required, request: none}
+              body: {title: Edited, brief: Draft., status: todo}
+              expect: {status: 422, code: tasks.brief_invalid, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
           - api:
