@@ -14,11 +14,12 @@ use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use chrono::{DateTime, Utc};
+use orbit_proto::lan_route::handshake_fresh;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::super::lan_peers::{DesiredDynamicPeer, LiveLanPeer, LivePeerStats, handshake_fresh};
+use super::super::lan_peers::{DesiredDynamicPeer, LiveLanPeer, LivePeerStats};
 use super::config::{Endpoint, WgConfig};
 use super::routes::{Cidr, RouteTable};
 use super::utun::TunDevice;
@@ -46,6 +47,7 @@ const MAX_PEER_IDX: u32 = 0x00FF_FFFF;
 /// Live snapshot of the running WireGuard engine, returned over [`EngineCommand::Snapshot`].
 #[derive(Debug, Clone)]
 pub(super) struct EngineSnapshot {
+    pub elapsed: Duration,
     pub own_public_key: [u8; 32],
     pub static_keys: BTreeSet<[u8; 32]>,
     pub live_lan_peers: Vec<LiveLanPeer>,
@@ -385,6 +387,7 @@ impl Engine {
             });
         }
         EngineSnapshot {
+            elapsed: self.started_at.elapsed(),
             own_public_key: *self.static_public.as_bytes(),
             static_keys,
             live_lan_peers,
@@ -757,6 +760,11 @@ pub(super) mod tests {
     use super::super::utun::ChannelTun;
     use super::*;
 
+    fn handshook_after_probe(peer: &LiveLanPeer) -> bool {
+        peer.last_handshake_monotonic
+            .is_some_and(|at| at >= peer.probe_started_at)
+    }
+
     fn decode_key(b64: &str) -> [u8; 32] {
         base64::engine::general_purpose::STANDARD
             .decode(b64)
@@ -883,7 +891,9 @@ pub(super) mod tests {
             self.engine
                 .inbound(response, self.desired.endpoint, &mut self.out)
                 .await;
-            assert!(self.engine.snapshot().live_lan_peers[0].handshook_after_probe());
+            assert!(handshook_after_probe(
+                &self.engine.snapshot().live_lan_peers[0]
+            ));
             // Drain the handshake confirmation and the queued probe keepalive.
             receive(&self.lan).await;
             receive(&self.lan).await;
@@ -1048,13 +1058,15 @@ pub(super) mod tests {
             .inbound(response, h.hub.local_addr().unwrap(), &mut h.out)
             .await;
         let live = &h.engine.snapshot().live_lan_peers[0];
-        assert!(!live.handshook_after_probe());
+        assert!(!handshook_after_probe(live));
         assert_eq!(live.time_since_last_handshake, None);
         assert_eq!(h.engine.routes.lookup(LAN_DEST), Some(0));
         h.engine
             .inbound(response, h.desired.endpoint, &mut h.out)
             .await;
-        assert!(h.engine.snapshot().live_lan_peers[0].handshook_after_probe());
+        assert!(handshook_after_probe(
+            &h.engine.snapshot().live_lan_peers[0]
+        ));
     }
 
     #[tokio::test]

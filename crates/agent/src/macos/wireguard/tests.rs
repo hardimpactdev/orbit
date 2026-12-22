@@ -802,10 +802,7 @@ async fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &
     // Wait for handshake confirmation before settling. The engine expires a
     // promoted peer without a session on its next timer tick.
     engine::tests::answer_lan_probe(&lan, KEY_C).await;
-    assert_eq!(
-        wg.settle_lan_peers().unwrap(),
-        lan_peers::SettleOutcome::Changed
-    );
+    assert_eq!(wg.settle_lan_peers().unwrap(), SettleOutcome::Changed);
     assert_eq!(
         handle.snapshot().unwrap().live_lan_peers[0].promoted_ip,
         Some(ip)
@@ -960,10 +957,7 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
         handshook,
         "LAN peer probe handshake did not complete in time"
     );
-    assert_eq!(
-        wg.settle_lan_peers().unwrap(),
-        lan_peers::SettleOutcome::Changed
-    );
+    assert_eq!(wg.settle_lan_peers().unwrap(), SettleOutcome::Changed);
 
     assert!(!wg.dir.join("lan-routes.json").exists());
     assert_eq!(sys.commands(), profile_commands);
@@ -998,10 +992,7 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
         out_interface: 4,
         source_ip: Some("172.20.10.3".parse().unwrap()),
     });
-    assert_eq!(
-        wg.probe_lan_peers().unwrap(),
-        lan_peers::ProbeOutcome::NeedsSettle
-    );
+    assert_eq!(wg.probe_lan_peers().unwrap(), ProbeOutcome::NeedsSettle);
     assert_eq!(sys.commands(), profile_commands);
     let ping_fallback = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"back-to-hub");
     mac_in.send(ping_fallback.clone()).await.unwrap();
@@ -1109,10 +1100,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(handshook);
-    assert_eq!(
-        wg.settle_lan_peers().unwrap(),
-        lan_peers::SettleOutcome::Changed
-    );
+    assert_eq!(wg.settle_lan_peers().unwrap(), SettleOutcome::Changed);
 
     // Now inject a rebind failure and send an empty order (`listen_port: None, lan_peers: []`).
     fail_rebind.store(true, AtomicOrdering::SeqCst);
@@ -1257,10 +1245,7 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
         "remote-initiated handshake did not complete in time"
     );
 
-    assert_eq!(
-        wg.settle_lan_peers().unwrap(),
-        lan_peers::SettleOutcome::Changed
-    );
+    assert_eq!(wg.settle_lan_peers().unwrap(), SettleOutcome::Changed);
     let obs = wg.observe().unwrap();
     let peers = obs.peers.unwrap();
     let lan_obs = peers.iter().find(|p| p.public_key == lan_pub).unwrap();

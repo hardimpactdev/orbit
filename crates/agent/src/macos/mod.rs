@@ -25,7 +25,9 @@ use std::time::Duration;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
+use orbit_agent::lan_controller;
 use orbit_agent_tools::agent_install::{self, Health, launchd, runtime};
+use orbit_proto::lan_route::LAN_PROBE_DEADLINE;
 use orbit_proto::state::{AgentState, STATE_INTERVAL_SECS};
 use orbit_proto::{
     DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallRecord, kv, managed, rpc,
@@ -637,12 +639,12 @@ async fn serve(
         let state_changed = Arc::clone(&network_changed);
         let shutdown = shutdown.clone();
         async move {
-            lan_peers::run_controller_loop(
+            lan_controller::run(
                 trigger,
                 net_rx,
                 state_changed,
                 shutdown,
-                lan_peers::LAN_PROBE_DEADLINE,
+                LAN_PROBE_DEADLINE,
                 move || {
                     let wg = wg_probe.clone();
                     async move {
