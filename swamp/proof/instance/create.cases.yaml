@@ -2,6 +2,10 @@
 # Ported from hardimpactdev/orbit swamp/proof/instance/create.cases.yaml.
 # Adapted to Orbit: GET/POST /api/v1/instances over NATS -> agent (seed + fast clone containers);
 # drops PHP numeric node id and Swamp-run creation quirks.
+# The two-Instance model and annotation source checks run in ai-router/setup,
+# forwarding-binds-each-placeholder-to-its-own-container. The Linux proof fleet has no
+# VMPal host. The Mac agent's mac_credential tests cover guest provisioning, rollback,
+# recovery, revocation and the first-start placeholder roster.
 command: instance:create
 commands:
   - instance:list

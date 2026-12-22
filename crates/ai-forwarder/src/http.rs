@@ -32,8 +32,8 @@ use tokio::{
 };
 
 use crate::{
-    CredentialClient, CredentialDecision, InstanceCredential, NODE_PROOF, PORT, RELAY_PATH, Route,
-    Snapshot, TaskGuardClient, TaskGuardDecision, annotation_route, authenticate, route,
+    CredentialDecision, InstanceCredential, NODE_PROOF, PORT, RELAY_PATH, Route, Snapshot,
+    TaskGuardClient, TaskGuardDecision, annotation_route, authenticate, route,
     task_guard::{CredentialVerifier, TaskGuards},
 };
 
@@ -172,9 +172,9 @@ fn admitted<'a>(
 
 /// How a forwarder tells which Instance a presented model key belongs to.
 enum Authentication {
-    /// macOS: a stateless placeholder, an HMAC of the container under the node's NATS seed.
+    /// A stateless placeholder, an HMAC of the container under the node's NATS seed.
     Seed(String),
-    /// Linux: a random per-Instance credential the Hub issued and records, so the Hub alone admits or revokes it.
+    /// A random per-Instance credential the Hub issued and records, so the Hub alone admits or revokes it.
     Issued(Arc<dyn CredentialVerifier>),
 }
 
@@ -310,7 +310,7 @@ impl std::fmt::Debug for Forwarder {
 }
 
 impl Forwarder {
-    /// Constructs a node HTTP forwarder that admits seed placeholders ([`crate::placeholder`]), as macOS clones hold.
+    /// Constructs a node HTTP forwarder that admits seed placeholders ([`crate::placeholder`]).
     ///
     /// # Errors
     ///
@@ -329,7 +329,7 @@ impl Forwarder {
         )
     }
 
-    /// Constructs a Linux node's HTTP forwarder that admits only the Hub-issued per-Instance credentials the Hub
+    /// Constructs a node's HTTP forwarder that admits only the Hub-issued per-Instance credentials the Hub
     /// confirms on each request, so a revoked credential is refused at once, also after the forwarder restarts or the
     /// node's NATS seed changes. The node's seed never admits a request.
     ///
@@ -337,7 +337,7 @@ impl Forwarder {
     ///
     /// The node proof must be a valid HTTP header.
     pub fn issued(
-        credentials: CredentialClient,
+        credentials: impl CredentialVerifier + 'static,
         proof: &str,
         snapshot: watch::Receiver<Option<Snapshot>>,
         task_guards: TaskGuardClient,
@@ -388,8 +388,7 @@ impl Forwarder {
     }
 
     /// Binds every request to the container that holds its bridge peer address: `resolve` answers that container from
-    /// live state, and a request is admitted only when its placeholder names that same container. Without it, as on
-    /// macOS, a placeholder is not tied to a peer address.
+    /// live state, and a request is admitted only when its key names that same container.
     #[must_use]
     pub fn with_peer_identity(
         mut self,

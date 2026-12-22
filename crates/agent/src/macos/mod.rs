@@ -834,7 +834,7 @@ async fn serve(
         }
     }));
 
-    // Clones that outlive this process keep their placeholders; the forwarder binds once a clone runs.
+    // Recover clone identities and addresses before opening the bridge or taking new orders.
     nats::restore_ai_clones(&ctx, &shutdown).await;
     // A converge never outlives its process: its work and verify clones go before any order runs.
     if !shutdown.is_cancelled() {
@@ -845,7 +845,9 @@ async fn serve(
         state_loop.abort();
         return Ok(());
     }
+    let user = ctx.primary_user.clone();
     let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
+        address: Arc::new(move |id| nats::clone_address(user.as_deref(), id)),
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
         node: node.clone(),
         nats_url: nats_url.clone(),

@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, future::Future, pin::Pin};
 use serde::{Deserialize, Serialize};
 
 /// A Hub answer a forwarder waits for.
-pub(crate) type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The Hub's per-request task guard, behind [`TaskGuardClient`] on a node.
 pub(crate) trait TaskGuards: Send + Sync {
@@ -15,8 +15,8 @@ pub(crate) trait TaskGuards: Send + Sync {
     ) -> Pending<'a, TaskGuardDecision>;
 }
 
-/// The Hub's record of per-Instance credentials, behind [`CredentialClient`] on a Linux node.
-pub(crate) trait CredentialVerifier: Send + Sync {
+/// The Hub's record of per-Instance credentials, behind [`CredentialClient`] on a node.
+pub trait CredentialVerifier: Send + Sync {
     /// Which Instance holds `credential`, and whether the Hub tagged it as guarded.
     fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, CredentialDecision>;
 }

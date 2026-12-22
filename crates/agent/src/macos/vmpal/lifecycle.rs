@@ -154,17 +154,20 @@ const GUEST_MODEL_ENV: &str = ".config/orbit/model.env";
 /// cannot write `/etc` without root, so `model.env` names it by its absolute path in `ORBIT_INSTANCE_FILE`.
 const GUEST_INSTANCE_FILE: &str = ".config/orbit/instance";
 
-/// The files a clone's model clients read: the environment, which holds the clone's placeholder, and Codex's
+/// The files a clone's model clients read: the environment, which holds the clone's credential, and Codex's
 /// provider configuration, which holds no secret.
 pub(crate) struct ModelFiles {
     pub(crate) env: Zeroizing<String>,
     pub(crate) codex_config: String,
 }
 
+/// Builds the guest files for the Instance and its optional VMPal address.
+pub(crate) type ModelProvider<'a> = dyn Fn(u64, Option<&str>) -> Result<ModelFiles, String> + 'a;
+
 /// What `instance.create` needs besides the `vmpal` CLI.
 pub(crate) struct Services<'a> {
     /// Admits the clone's AI forwarder identity and answers its model files.
-    pub(crate) model: &'a dyn Fn(u64) -> Result<ModelFiles, String>,
+    pub(crate) model: &'a ModelProvider<'a>,
     /// Reads the Conn Server environment document once through the host port.
     pub(crate) environment: &'a dyn Fn(u16) -> Result<conn_guest::Environment, String>,
     /// The host mirror the checkout is fetched through.
@@ -609,7 +612,7 @@ fn start_guest(
     };
 
     phases["start"] = done(started.elapsed());
-    install_guest_files(host, services, params, phases)?;
+    install_guest_files(host, services, params, address.as_deref(), phases)?;
     let started = Instant::now();
     restart_conn(host, name).map_err(|e| failed("conn", e))?;
     Ok((address, started.elapsed()))
@@ -692,10 +695,11 @@ fn install_guest_files(
     host: &dyn Host,
     services: &Services<'_>,
     params: &CreateParams,
+    address: Option<&str>,
     phases: &mut Value,
 ) -> Result<(), ActionError> {
     let started = Instant::now();
-    let model = (services.model)(params.instance_id).map_err(|e| failed("model", e))?;
+    let model = (services.model)(params.instance_id, address).map_err(|e| failed("model", e))?;
     let file = GuestFile::new("install");
     let instance_file = params.conn.orbit_instance_file();
     let has_model = !model.env.is_empty() || !model.codex_config.is_empty();
@@ -1088,6 +1092,19 @@ pub(crate) fn clone_instances(host: &dyn Host) -> Result<Vec<u64>, String> {
         .collect())
 }
 
+/// Only a running clone can own its shared-network address.
+pub(crate) fn clone_address(host: &dyn Host, id: u64) -> Option<std::net::IpAddr> {
+    let output = checked(
+        host,
+        &VmpalCommand::Status {
+            name: clone_name(id),
+        },
+    )
+    .ok()?;
+    let status = parse_status(&output.stdout).ok()?;
+    status.running.then_some(status.address?)?.parse().ok()
+}
+
 /// A run that exited 0.
 fn checked(host: &dyn Host, command: &VmpalCommand) -> Result<CmdOutput, String> {
     let output = host.run(command)?;
@@ -1235,7 +1252,7 @@ pub(crate) mod fake {
         }
     }
 
-    pub(crate) fn model_files(id: u64) -> Result<ModelFiles, String> {
+    pub(crate) fn model_files(id: u64, _: Option<&str>) -> Result<ModelFiles, String> {
         Ok(ModelFiles {
             env: Zeroizing::new(format!("ROUTER_TOKEN=placeholder-{id}\n")),
             codex_config: "model_provider = \"orbit\"\n".into(),
@@ -1928,7 +1945,7 @@ mod tests {
         let host = FakeHost::default();
         let origin = FakeOrigin::default();
         let services = Services {
-            model: &|_| {
+            model: &|_, _| {
                 Ok(ModelFiles {
                     env: Zeroizing::default(),
                     codex_config: String::new(),
@@ -1938,7 +1955,7 @@ mod tests {
         };
         let params = serde_json::from_value(order(json!({}))).unwrap();
         let mut phases = json!({});
-        install_guest_files(&host, &services, &params, &mut phases).unwrap();
+        install_guest_files(&host, &services, &params, None, &mut phases).unwrap();
         assert_eq!(phases, json!({}));
         assert!(host.runs.borrow().is_empty());
     }
@@ -1959,7 +1976,7 @@ mod tests {
     const SERVICES_LINE: &str = "ORBIT_SERVICES_URL=http://192.168.64.1:8319\n";
 
     /// The production model environment's tail: the placeholder and the Orbit-services door.
-    fn model_with_services(id: u64) -> Result<ModelFiles, String> {
+    fn model_with_services(id: u64, _: Option<&str>) -> Result<ModelFiles, String> {
         Ok(ModelFiles {
             env: Zeroizing::new(format!("ROUTER_TOKEN=placeholder-{id}\n{SERVICES_LINE}")),
             codex_config: "model_provider = \"orbit\"\n".into(),
@@ -2292,8 +2309,9 @@ fi"#,
     fn refusing_model_admission_prevents_all_guest_writes() {
         let host = FakeHost::with_template("mac-base");
         let origin = FakeOrigin::default();
-        let refuse =
-            |_: u64| -> Result<ModelFiles, String> { Err("the node key is unreadable".into()) };
+        let refuse = |_: u64, _: Option<&str>| -> Result<ModelFiles, String> {
+            Err("the node key is unreadable".into())
+        };
         let services = Services {
             model: &refuse,
             ..services(&origin)
