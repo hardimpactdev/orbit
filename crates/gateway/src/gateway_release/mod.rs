@@ -29,6 +29,7 @@ use crate::{
     operations::{self, Job, JobError, db_err},
 };
 
+use install::{LAYOUTS, Layout};
 pub(crate) use install::{Version, is_hex, release_id};
 
 pub use orbit_gateway_core::operations::kinds::GATEWAY_RELEASE as KIND;
@@ -49,7 +50,7 @@ pub(crate) struct Health {
 
 #[derive(Clone)]
 pub(crate) struct Settings {
-    root: PathBuf,
+    layout: &'static Layout,
     database: PathBuf,
     health_url: String,
     keep: usize,
@@ -65,7 +66,7 @@ impl Settings {
             _ => host,
         };
         Ok(Self {
-            root: "/opt/orbit-gateway".into(),
+            layout: &LAYOUTS[0],
             database: std::path::absolute(db)?,
             health_url: format!("http://{host}:{port}/health"),
             keep,
@@ -77,8 +78,8 @@ impl Settings {
             cfg!(target_os = "linux"),
             "Gateway releases require Linux systemd"
         );
-        let current = install::current(&self.root)?;
-        let binary = install::binary(&self.root, &current.commit).canonicalize()?;
+        let current = install::current(self.layout)?;
+        let binary = install::binary(self.layout, &current.commit).canonicalize()?;
         ensure!(
             current.commit == VERSION && std::env::current_exe()?.canonicalize()? == binary,
             "the Gateway is not running from the selected release"
@@ -87,11 +88,19 @@ impl Settings {
     }
 
     pub fn needs_download(&self, commit: &str) -> bool {
-        install::needs_download(&self.root, commit)
+        matches!(install::select(&*LAYOUTS, commit), Ok(None))
     }
 
     pub fn version(&self, id: &str) -> Result<Version> {
-        install::read_version(&self.root, id)
+        ensure!(is_hex(id, 12), "invalid release version");
+        let mut found = None;
+        for layout in LAYOUTS.iter() {
+            if layout.root.join(id).try_exists()? {
+                ensure!(found.is_none(), "conflicting Gateway release layouts");
+                found = Some(install::read_version(layout, id)?);
+            }
+        }
+        found.context("missing Gateway release")
     }
 
     pub(crate) fn database_path(&self) -> &std::path::Path {
@@ -176,18 +185,22 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         "invalid recorded release commit"
     );
     let settings = &service.settings;
-    let root = settings.root.clone();
+    let target = install::select(&*LAYOUTS, &rec.sha)?.unwrap_or(settings.layout);
     let sha = rec.sha.clone();
     match rec.trigger {
         records::Trigger::Deploy | records::Trigger::Auto => {
-            if !tokio::task::spawn_blocking(move || install::stage_local(&root, &sha)).await?? {
+            if !tokio::task::spawn_blocking(move || install::stage_local(target, &sha)).await?? {
+                ensure!(
+                    target == settings.layout,
+                    "staged Gateway release disappeared"
+                );
                 let download = service
                     .source
                     .download(
                         api,
                         crate::github::release::Binary::Gateway,
                         &rec.sha,
-                        &settings.root,
+                        &target.root,
                     )
                     .await
                     .context("download the Gateway release from builds-main")?
@@ -195,19 +208,17 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
                 if rec.trigger == records::Trigger::Auto {
                     check_promoted_gateway(&rec.sha, &download.sha256).await?;
                 }
-                let root = settings.root.clone();
                 let sha = rec.sha.clone();
                 tokio::task::spawn_blocking(move || {
-                    install::stage(&root, &sha, download.file.path(), &download.sha256)
+                    install::stage(target, &sha, download.file.path(), &download.sha256)
                 })
                 .await??;
             }
             if rec.trigger == records::Trigger::Auto {
                 // The staged binary, downloaded now or earlier, is the one the swap installs.
-                let root = settings.root.clone();
                 let sha = rec.sha.clone();
                 let staged = tokio::task::spawn_blocking(move || {
-                    install::read_version(&root, release_id(&sha))
+                    install::read_version(target, release_id(&sha))
                 })
                 .await??;
                 check_promoted_gateway(&rec.sha, &staged.sha256).await?;
@@ -215,15 +226,16 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         }
         records::Trigger::Rollback => {
             tokio::task::spawn_blocking(move || {
-                let version = install::read_version(&root, release_id(&sha))?;
+                let version = install::read_version(target, release_id(&sha))?;
                 ensure!(version.commit == sha, "the rollback version changed");
-                install::verify(&install::binary(&root, &sha), &version.sha256)
+                install::verify(&install::binary(target, &sha), &version.sha256)
             })
             .await??;
         }
     }
 
     let snapshot = settings
+        .layout
         .root
         .join(release_id(&rec.previous))
         .join("backups")
@@ -234,9 +246,12 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
     if let Some(source) = &rec.restore_from {
         backup::check_restore(source, &snapshot).context("check the previous release backup")?;
     }
+    let explicit = settings.layout != &LAYOUTS[0] || target != &LAYOUTS[0];
     let plan = swap::Plan {
         operation: rec.operation_id,
-        root: settings.root.clone(),
+        root: settings.layout.root.clone(),
+        previous_layout: explicit.then(|| settings.layout.clone()),
+        target_layout: explicit.then(|| target.clone()),
         previous: rec.previous.clone(),
         target: rec.sha.clone(),
         snapshot,
@@ -245,11 +260,12 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         database: settings.database.canonicalize()?,
         health_url: settings.health_url.clone(),
     };
+    plan.validate()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(swap::journal(&settings.root, rec.operation_id))?;
-    install::write_json(&swap::plan_path(&settings.root, rec.operation_id), &plan)?;
+        .create(swap::journal(&plan.root, rec.operation_id))?;
+    install::write_json(&swap::plan_path(&plan.root, rec.operation_id), &plan)?;
     Ok(plan)
 }
 
@@ -263,8 +279,7 @@ async fn check_promoted_gateway(sha: &str, sha256: &str) -> Result<()> {
 
 async fn release(service: &Service, api: &str, rec: &records::Record) -> ResultRecord {
     let settings = &service.settings;
-    let path = swap::plan_path(&settings.root, rec.operation_id);
-    let plan = match install::read_json(&path) {
+    let plan = match swap::resume(rec, settings.layout) {
         Ok(Some(plan)) => plan,
         Ok(None) => match prepare(service, api, rec).await {
             Ok(plan) => plan,
@@ -310,7 +325,7 @@ async fn retain(settings: &Settings, rec: &records::Record, outcome: Outcome) ->
     let installed = records::retained_order()
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))?;
-    install::prune(&settings.root, pinned, &installed, settings.keep)
+    install::prune(settings.layout, pinned, &installed, settings.keep)
 }
 
 #[derive(Clone)]

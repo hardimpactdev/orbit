@@ -8,7 +8,26 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 
-pub(super) const BINARY: &str = "bin/orbit-gateway";
+/// Only these complete triples may be used for a release. The first is the legacy default.
+pub(super) static LAYOUTS: std::sync::LazyLock<[Layout; 2]> =
+    std::sync::LazyLock::new(|| layouts(Path::new("/opt")));
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Layout {
+    pub root: PathBuf,
+    pub binary: String,
+    pub service: String,
+}
+
+pub(super) fn layouts(base: &Path) -> [Layout; 2] {
+    ["orbit-gateway", "orbit-hub"].map(|name| Layout {
+        root: base.join(name),
+        binary: format!("bin/{name}"),
+        service: format!("{name}.service"),
+    })
+}
+
 const MANIFEST: &str = "release.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,11 +61,12 @@ pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-pub(super) fn binary(root: &Path, commit: &str) -> PathBuf {
-    root.join(release_id(commit)).join(BINARY)
+pub(super) fn binary(layout: &Layout, commit: &str) -> PathBuf {
+    layout.root.join(release_id(commit)).join(&layout.binary)
 }
 
-pub(crate) fn read_version(root: &Path, version: &str) -> Result<Version> {
+pub(super) fn read_version(layout: &Layout, version: &str) -> Result<Version> {
+    let root = &layout.root;
     ensure!(is_hex(version, 12), "invalid release version");
     let dir = root.join(version);
     ensure!(
@@ -61,15 +81,19 @@ pub(crate) fn read_version(root: &Path, version: &str) -> Result<Version> {
         "invalid release manifest"
     );
     ensure!(
-        dir.join(BINARY).symlink_metadata()?.is_file(),
+        dir.join(&layout.binary).symlink_metadata()?.is_file(),
         "missing Gateway binary"
     );
     Ok(manifest)
 }
 
-pub(super) fn current(root: &Path) -> Result<Version> {
+pub(super) fn current(layout: &Layout) -> Result<Version> {
+    let root = &layout.root;
     let link = fs::read_link(root.join("current"))?;
-    read_version(root, link.to_str().context("invalid current release link")?)
+    read_version(
+        layout,
+        link.to_str().context("invalid current release link")?,
+    )
 }
 
 fn digest(file: &Path) -> Result<String> {
@@ -92,9 +116,10 @@ enum Local {
 }
 
 /// Inspect the same sources for admission and preparation. Only preparation installs files.
-fn local(root: &Path, commit: &str) -> io::Result<Option<Local>> {
+fn local(layout: &Layout, commit: &str) -> io::Result<Option<Local>> {
+    let root = &layout.root;
     let source = root.join("artifacts").join(commit);
-    let file = source.join("orbit-gateway");
+    let file = source.join(layout.binary.trim_start_matches("bin/"));
     match fs::read_to_string(source.join("sha256")) {
         Ok(expected) if file.try_exists()? => return Ok(Some(Local::Staged(file, expected))),
         Ok(_) => {}
@@ -107,45 +132,53 @@ fn local(root: &Path, commit: &str) -> io::Result<Option<Local>> {
         .then_some(Local::Retained))
 }
 
-pub(super) fn needs_download(root: &Path, commit: &str) -> bool {
-    // Local read errors, collisions and corrupt artifacts remain release preparation failures.
-    matches!(local(root, commit), Ok(None))
+/// A staged pair or retained version selects its own layout. A download still
+/// uses the serving layout. Never resolve two local copies by search order.
+pub(super) fn select<'a>(layouts: &'a [Layout], commit: &str) -> Result<Option<&'a Layout>> {
+    let mut selected = None;
+    for layout in layouts {
+        if local(layout, commit)?.is_some() {
+            ensure!(selected.is_none(), "conflicting Gateway release layouts");
+            selected = Some(layout);
+        }
+    }
+    Ok(selected)
 }
 
 /// Use a manually staged artifact or an already installed version, when present.
-pub(super) fn stage_local(root: &Path, commit: &str) -> Result<bool> {
-    match local(root, commit)? {
+pub(super) fn stage_local(layout: &Layout, commit: &str) -> Result<bool> {
+    match local(layout, commit)? {
         None => return Ok(false),
         Some(Local::Staged(file, expected)) => {
-            stage(root, commit, &file, expected.trim())?;
+            stage(layout, commit, &file, expected.trim())?;
             return Ok(true);
         }
         Some(Local::Retained) => {}
     }
-    let dest = root.join(release_id(commit));
-    let version = read_version(root, release_id(commit))?;
+    let version = read_version(layout, release_id(commit))?;
     ensure!(
         version.commit == commit,
         "release version already holds another artifact"
     );
-    verify(&dest.join(BINARY), &version.sha256)?;
+    verify(&binary(layout, commit), &version.sha256)?;
     Ok(true)
 }
 
 /// Installs only a completely staged and verified version. A commit cannot be replaced with other bytes.
-pub(super) fn stage(root: &Path, commit: &str, source: &Path, expected: &str) -> Result<()> {
+pub(super) fn stage(layout: &Layout, commit: &str, source: &Path, expected: &str) -> Result<()> {
+    let root = &layout.root;
     let dest = root.join(release_id(commit));
     if dest.symlink_metadata().is_ok() {
-        let version = read_version(root, release_id(commit))?;
+        let version = read_version(layout, release_id(commit))?;
         ensure!(
             version.commit == commit && version.sha256 == expected,
             "release version already holds another artifact"
         );
-        return verify(&dest.join(BINARY), expected);
+        return verify(&dest.join(&layout.binary), expected);
     }
 
     let stage = tempfile::tempdir_in(root)?;
-    let target = stage.path().join(BINARY);
+    let target = stage.path().join(&layout.binary);
     let bin_dir = target.parent().context("missing binary directory")?;
     fs::create_dir(bin_dir)?;
     fs::copy(source, &target)?;
@@ -177,11 +210,12 @@ pub(super) fn flip(root: &Path, commit: &str) -> Result<()> {
 
 /// Keeps active and rollback versions first, then the most recently verified versions that remain on disk.
 pub(super) fn prune(
-    root: &Path,
+    layout: &Layout,
     pinned: [&str; 2],
     verified: &[String],
     keep: usize,
 ) -> Result<()> {
+    let root = &layout.root;
     let mut versions = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -189,7 +223,7 @@ pub(super) fn prune(
         let Some(version) = name.to_str().filter(|version| is_hex(version, 12)) else {
             continue;
         };
-        if entry.file_type()?.is_dir() && read_version(root, version).is_ok() {
+        if entry.file_type()?.is_dir() && read_version(layout, version).is_ok() {
             versions.push((version.to_owned(), entry.metadata()?.modified()?));
         }
     }
@@ -241,47 +275,56 @@ mod tests {
 
     #[test]
     fn only_a_matching_sha256_installs_an_immutable_version() {
-        let root = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let [layout, _] = layouts(dir.path());
+        let root = &layout.root;
+        let needs_download = |commit| {
+            select(std::slice::from_ref(&layout), commit)
+                .unwrap()
+                .is_none()
+        };
         let commit = "a".repeat(40);
-        assert!(needs_download(root.path(), &commit));
-        artifact(root.path(), &commit, b"wrong");
-        assert!(!needs_download(root.path(), &commit));
-        assert!(!binary(root.path(), &commit).exists());
+        assert!(needs_download(&commit));
+        artifact(root, &commit, b"wrong");
+        assert!(!needs_download(&commit));
+        assert!(!binary(&layout, &commit).exists());
         assert!(
-            stage_local(root.path(), &commit)
+            stage_local(&layout, &commit)
                 .unwrap_err()
                 .to_string()
                 .contains("SHA-256")
         );
-        assert!(!binary(root.path(), &commit).exists());
+        assert!(!binary(&layout, &commit).exists());
 
-        artifact(root.path(), &commit, b"abc");
-        stage_local(root.path(), &commit).unwrap();
-        assert_eq!(digest(&binary(root.path(), &commit)).unwrap(), SHA256_ABC);
-        let source = root.path().join("artifacts").join(&commit);
+        artifact(root, &commit, b"abc");
+        stage_local(&layout, &commit).unwrap();
+        assert_eq!(digest(&binary(&layout, &commit)).unwrap(), SHA256_ABC);
+        let source = root.join("artifacts").join(&commit);
         fs::write(source.join("sha256"), "3".repeat(64)).unwrap();
-        assert!(stage_local(root.path(), &commit).is_err());
+        assert!(stage_local(&layout, &commit).is_err());
         fs::remove_dir_all(source).unwrap();
-        assert!(!needs_download(root.path(), &commit));
-        assert!(stage_local(root.path(), &commit).unwrap());
-        assert_eq!(digest(&binary(root.path(), &commit)).unwrap(), SHA256_ABC);
+        assert!(!needs_download(&commit));
+        assert!(stage_local(&layout, &commit).unwrap());
+        assert_eq!(digest(&binary(&layout, &commit)).unwrap(), SHA256_ABC);
     }
 
     #[test]
     fn retention_protects_the_current_and_previous_releases_and_counts_only_kept_versions() {
-        let root = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let [layout, _] = layouts(dir.path());
+        let root = &layout.root;
         let [a, b, c, d] = ['a', 'b', 'c', 'd'].map(|c| c.to_string().repeat(40));
         for commit in [&a, &b, &c, &d] {
-            artifact(root.path(), commit, b"abc");
-            stage_local(root.path(), commit).unwrap();
+            artifact(root, commit, b"abc");
+            stage_local(&layout, commit).unwrap();
         }
-        flip(root.path(), &a).unwrap();
+        flip(root, &a).unwrap();
         let missing = "e".repeat(40);
-        prune(root.path(), [&a, &b], &[missing, d.clone(), c.clone()], 3).unwrap();
-        assert_eq!(current(root.path()).unwrap().commit, a);
-        assert!(binary(root.path(), &b).exists());
-        assert!(binary(root.path(), &d).exists());
-        assert!(!binary(root.path(), &c).exists());
-        assert!(root.path().join("artifacts").is_dir());
+        prune(&layout, [&a, &b], &[missing, d.clone(), c.clone()], 3).unwrap();
+        assert_eq!(current(&layout).unwrap().commit, a);
+        assert!(binary(&layout, &b).exists());
+        assert!(binary(&layout, &d).exists());
+        assert!(!binary(&layout, &c).exists());
+        assert!(root.join("artifacts").is_dir());
     }
 }
