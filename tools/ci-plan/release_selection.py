@@ -49,6 +49,7 @@ STATION_LINUX = "station-linux-x86_64"
 STATION_DARWIN = "station-darwin-arm64"
 COMMANDER_MACOS = "commander-darwin-arm64"
 COMMANDER_IOS = "commander-ios-arm64"
+REMOTE_CONTROL = "remote-control-darwin-arm64"
 ORBIT_MACOS = "orbit-darwin-arm64"
 
 # Every shipped artifact, by stable ID. Hub is the Orbit Gateway, Technician the Orbit agent, DNS the
@@ -63,6 +64,7 @@ COMPONENTS = {
     STATION_DARWIN: {"component": "station", "platform": "darwin-arm64"},
     COMMANDER_MACOS: {"component": "commander", "platform": "darwin-arm64"},
     COMMANDER_IOS: {"component": "commander", "platform": "ios-arm64"},
+    REMOTE_CONTROL: {"component": "remote-control", "platform": "darwin-arm64"},
     ORBIT_MACOS: {"component": "orbit", "platform": "darwin-arm64"},
 }
 STATION = (STATION_LINUX, STATION_DARWIN)
@@ -129,6 +131,7 @@ RELEASE_WORKFLOWS = {
     ".github/workflows/apple-signing-inputs.yml": {
         "build-station": (STATION_DARWIN,),
         "build-commander": (COMMANDER_MACOS,),
+        "build-remote-control": (REMOTE_CONTROL,),
         "build-orbit": (ORBIT_MACOS,),
     },
 }
@@ -817,6 +820,13 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     finally:
         if older is not None:
             older.close()
+    # This standalone workspace shares the check surface, except for dependency
+    # tests and modules excluded by the resolved production features above.
+    for path in paths:
+        if surfaces.remote_control_input(path) and (
+            path.startswith(surfaces.REMOTE_CONTROL) or (path not in result.excluded and not plan.test_path(path))
+        ):
+            result.add((REMOTE_CONTROL,), f"{path}: Remote Control bundle or dependency", path)
     station = _station_verdict(result, before, selection)
     if station["selected"] and publishing.enabled("builds-main"):
         current_releases.append(STATION_LINUX)

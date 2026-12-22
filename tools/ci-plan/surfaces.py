@@ -374,6 +374,11 @@ def conn_renderer_input(path: str) -> bool:
     return conn_chart(path) or path in CONN_RENDERER_FILES
 
 
+def remote_control_input(path: str) -> bool:
+    return path.startswith((REMOTE_CONTROL, *REMOTE_CONTROL_INPUTS)) and not any(
+        match(path, pattern) for pattern in CONTRACTS_INERT)
+
+
 def under(path: str, folder: str) -> bool:
     return folder in (".", "") or path == folder or path.startswith(folder + "/")
 
@@ -838,7 +843,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if not under(path, "conn"):
             result.orbit_paths.add(path)
             inert = any(match(path, pattern) for pattern in CONTRACTS_INERT)
-            if not inert and path.startswith((REMOTE_CONTROL, *REMOTE_CONTROL_INPUTS)):
+            if remote_control_input(path):
                 result.remote_control = True
             api_input = not inert and (
                 any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS)

@@ -72,12 +72,28 @@ class InterfaceTests(unittest.TestCase):
             "station-darwin-arm64": {"component": "station", "platform": "darwin-arm64"},
             "commander-darwin-arm64": {"component": "commander", "platform": "darwin-arm64"},
             "commander-ios-arm64": {"component": "commander", "platform": "ios-arm64"},
+            "remote-control-darwin-arm64": {"component": "remote-control", "platform": "darwin-arm64"},
             "orbit-darwin-arm64": {"component": "orbit", "platform": "darwin-arm64"},
         })
         reached = {a for ids in rs.BINARY_ARTIFACTS.values() for a in ids}
         reached |= {a for ids in rs.CONN_PRODUCTS.values() for a in ids}
-        reached.add(ORBIT_MACOS)
+        reached.update((ORBIT_MACOS, rs.REMOTE_CONTROL))
         self.assertEqual(reached, set(COMPONENTS), "every artifact has a real build root")
+
+    def test_remote_control_release_tracks_its_own_workspace_and_shared_inputs(self):
+        empty = plan.Plan([], [], [], False, False)
+        with (
+            mock.patch.object(rs, "orbit_current", return_value=empty),
+            mock.patch.object(plan, "metadata", return_value=mock.Mock(paths={})),
+            mock.patch.object(plan, "plan", return_value=empty),
+            mock.patch.object(rs, "_conn"),
+        ):
+            for path in ("apps/remote-control/src/main.rs", "apps/remote-control/macos/Package.swift",
+                         "apps/remote-control/tools/build-app.sh", "apps/remote-control/Cargo.lock",
+                         "crates/proto/src/lib.rs", rs.CORE_YAML):
+                with self.subTest(path=path):
+                    self.assertEqual(set(select(path)["artifacts"]), {rs.REMOTE_CONTROL})
+            self.assertEqual(select("docs/index.mdx")["artifacts"], {})
 
     def test_orbit_dns_is_a_linux_only_artifact_of_release_binaries(self):
         self.assertEqual(rs.BINARY_ARTIFACTS["orbit-dns"], (DNS_LINUX,))
@@ -146,6 +162,7 @@ class RealSourceTests(unittest.TestCase):
             ("conn-server-release.yml", "macos"): "release-tarball.mjs --platform macos-arm64",
             ("apple-signing-inputs.yml", "build-station"): "release-tarball.mjs --platform macos-arm64",
             ("apple-signing-inputs.yml", "build-commander"): "scripts/bundle-app.sh --unsigned-release",
+            ("apple-signing-inputs.yml", "build-remote-control"): "tools/build-app.sh --unsigned",
             ("apple-signing-inputs.yml", "build-orbit"): "apps/macos/scripts/bundle-unsigned.sh",
         }
         for workflow, jobs in rs.RELEASE_WORKFLOWS.items():
@@ -559,15 +576,15 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/broker-handoff/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
 
     def test_shared_runtime_selects_its_real_dependents(self):
-        self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         # The wire types both products build: the Hub, the agent (through orbit-proto), Station and both
         # Commanders.
         result = select("contracts/gateway-operations/src/wire.rs")
-        self.assertSelects(result, {*HUB_AND_TECHNICIANS, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS},
+        self.assertSelects(result, {*HUB_AND_TECHNICIANS, rs.REMOTE_CONTROL, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS},
                            HUB_AND_TECHNICIANS)
-        # The Hub's own wire types: the Hub and the agent only, no Station and no Commander.
+        # The Hub's own wire types: the Hub, agent and Remote Control, no Station and no Commander.
         result = select("contracts/hub-operations/src/task.rs")
-        self.assertSelects(result, HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         # A Conn core crate reaches both clients through the graph; conn-ws reaches the server too.
         self.assertSelects(select("conn/crates/conn-orbit/src/fleet.rs"), {COMMANDER_MACOS, COMMANDER_IOS})
         graph = rs.load_conn(ROOT)
@@ -590,21 +607,21 @@ class ScenarioTests(unittest.TestCase):
         result = select("contracts/gateway-openapi/src/lib.rs", "docs/openapi.json")
         self.assertSelects(result, {HUB}, {HUB})
 
-    def test_core_yaml_pin_releases_hub_and_technicians_today_and_nothing_simulated(self):
+    def test_core_yaml_pin_releases_its_consumers_today_and_nothing_simulated(self):
         result = select(rs.CORE_YAML)
-        self.assertSelects(result, HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         self.assertEqual(result["manifest_simulation"]["artifacts"], {})
         self.assertEqual(result["manifest_simulation"]["recipes"], {"core.yaml": ["changed"]})
         # Combined with a Station change, the simulation keeps the genuine build.
         result = select(rs.CORE_YAML, "conn/apps/server/helpers/sdk-host/index.mjs")
         self.assertEqual(set(result["manifest_simulation"]["artifacts"]), STATIONS)
-        self.assertEqual(set(result["artifacts"]), STATIONS | HUB_AND_TECHNICIANS)
+        self.assertEqual(set(result["artifacts"]), STATIONS | HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL})
 
     def test_past_the_per_path_limit_the_simulation_still_removes_only_the_recipe(self):
         docs = [f"docs/bulk/page-{i:03}.mdx" for i in range(rs.PER_PATH_LIMIT + 1)]
         handler = "crates/gateway/src/api/gateway.rs"
         result = select(rs.CORE_YAML, handler, *docs)
-        self.assertSelects(result, HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         self.assertEqual(result["manifest_simulation"]["artifacts"],
                          {HUB: ["orbit-gateway: release input in this diff (plan.py)"]})
         # The recipe is still named past the limit, so its reasons stay attributed.
@@ -622,7 +639,7 @@ class ScenarioTests(unittest.TestCase):
         with mock.patch.object(rs, "orbit_current", spy):
             result = select(rs.CORE_YAML, "crates/proto/src/lib.rs")
         self.assertEqual(calls[-1], {"crates/proto/src/lib.rs"})
-        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), HUB_AND_TECHNICIANS)
+        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL})
         with mock.patch.object(rs, "orbit_current", spy):
             select("crates/proto/src/lib.rs")
         self.assertEqual(calls[-1], {"crates/proto/src/lib.rs"}, "no recipe: no second planner run")

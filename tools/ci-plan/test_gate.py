@@ -53,6 +53,18 @@ CONN = ["conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "con
 
 
 class GateTests(unittest.TestCase):
+    def test_remote_control_requires_verification_in_the_current_attempt(self):
+        selected = ["remote-control"]
+        options = dict(proved=False, event="push", publish=True, apple_sign_remote_control=True,
+                       run_attempt="2", plan_attempt="2", verdict_attempt="2")
+        ok = needs(selected, apple_signing=APPLE_SIGNING_JOBS)
+        self.assertEqual(verdict(ok, selected, remote_control_attempt="2", **options), [])
+        self.assertTrue(verdict(needs(selected), selected, remote_control_attempt="2", **options))
+        for attempt in (None, "1"):
+            errors = verdict(ok, selected, remote_control_attempt=attempt, **options)
+            self.assertTrue(any("remote-control" in error for error in errors))
+        self.assertEqual(check(needs(selected), selected), [])
+
     def test_every_selected_job_passing_passes(self):
         selected = ["rust", "docs", *CONN]
         self.assertEqual(check(needs(selected), selected), [])
