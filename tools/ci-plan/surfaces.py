@@ -298,6 +298,10 @@ SERVER_RELEASE_WORKFLOWS = (".github/workflows/conn-server-release.yml",)
 RELEASE_TOOLS = "conn/apps/server/tools/release/"
 # Orbit's macOS app: OrbitCore's IPC tests and the onboarding state (macos-ipc.yml through ci.yml).
 MACOS_APP = "apps/macos/"
+REMOTE_CONTROL = "apps/remote-control/"
+REMOTE_CONTROL_INPUTS = (
+    "crates/proto/", "crates/core-yaml/", "contracts/gateway-operations/", "contracts/hub-operations/",
+)
 # The static PHP definition, its pins and the build and proof scripts, whose tests also read the
 # publishing workflow. Validated in tooling; static-php.yml builds, proves and publishes on main.
 STATIC_PHP = ("tools/static-php/", ".github/workflows/static-php.yml")
@@ -339,7 +343,7 @@ def is_prose(path: str) -> bool:
 
 # `station-linux` (the Linux Station archive) is added by station.py for pull requests, merge groups
 # and manual runs only; a main push builds and publishes it in station-linux.yml instead.
-CHECK_JOBS = ("lint", "rust", "rust-clippy", "nats", "macos-agent", "macos-ipc", "docs", "swamp",
+CHECK_JOBS = ("lint", "rust", "rust-clippy", "nats", "macos-agent", "macos-ipc", "remote-control", "docs", "swamp",
               "tooling", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios",
               "station-linux")
 
@@ -667,6 +671,7 @@ class Selection:
     gateway_inventory: bool = False
     release_tools: bool = False  # Conn Server's release-tool Node suite (in tooling unless the server checks run)
     macos_ipc: bool = False  # Orbit's macOS app: OrbitCore IPC tests and the onboarding state
+    remote_control: bool = False
     static_php: bool = False  # static PHP definition, pins and script tests (in tooling)
     full: list[str] = field(default_factory=list)  # why every check runs
     clean: bool = False  # run without restored caches
@@ -714,6 +719,8 @@ class Selection:
             jobs.add("tooling")
         if self.macos_ipc:
             jobs.add("macos-ipc")
+        if self.remote_control:
+            jobs.add("remote-control")
         if self.core or self.gpui or self.gpui_scripts:
             jobs.add("conn-gpui")
         if self.server:
@@ -740,7 +747,7 @@ def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
         orbit_paths=set(), core={""}, gpui=True, gpui_scripts=True, server=True, server_packages={""},
         server_release=True, gateway_api=True, contracts=True, typescript=True, decode_check=False,
         panels=set(panel_folders(root)), panel_starter=True, overlay=True, conn_docs=True,
-        ios=True, ios_rust=True, tooling=True, macos_ipc=True, static_php=True, gateway_inventory=True,
+        ios=True, ios_rust=True, tooling=True, macos_ipc=True, remote_control=True, static_php=True, gateway_inventory=True,
         full=[reason], clean=clean,
     )
 
@@ -831,6 +838,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if not under(path, "conn"):
             result.orbit_paths.add(path)
             inert = any(match(path, pattern) for pattern in CONTRACTS_INERT)
+            if not inert and path.startswith((REMOTE_CONTROL, *REMOTE_CONTROL_INPUTS)):
+                result.remote_control = True
             api_input = not inert and (
                 any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS)
                 or any(match(path, pattern) for pattern in GATEWAY_API_INPUTS))

@@ -700,6 +700,16 @@ def patch_argv(argv):
 
 
 class SelectorOnRealGraphs(unittest.TestCase):
+    def test_remote_control_inputs_match_locked_path_dependencies(self):
+        metadata = surfaces.cargo_metadata(ROOT, "apps/remote-control")
+        inputs = {
+            Path(pkg["manifest_path"]).parent.relative_to(ROOT).as_posix() + "/"
+            for pkg in metadata["packages"]
+            if pkg["source"] is None and pkg["id"] != metadata["resolve"]["root"]
+        }
+        self.assertEqual(inputs, set(surfaces.REMOTE_CONTROL_INPUTS))
+        self.assertIn("apps/remote-control/Cargo.lock", check.LOCKFILES)
+
     def test_the_products_share_no_path_dependency(self):
         # Conn reaches outside conn/ only into the neutral contracts/ workspace.
         shared = set()
@@ -735,7 +745,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 result = select(path)
                 self.assertTrue(result.contracts and result.gateway_api and result.typescript
                                 and result.gateway_inventory)
-                self.assertEqual(heavy(result), {"conn-checks"})
+                self.assertEqual(heavy(result), {"remote-control", "conn-checks"})
                 self.assertFalse(result.gpui or result.core or result.server or result.ios or result.full)
         orbit, conn = check.selection(sources)
         self.assertTrue({"orbit-hub-operations", "orbit-proto", "orbit-ext-tasks", "orbit-gateway", "orbit-agent"}
@@ -753,9 +763,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         Its tests/ build in the contracts workspace alone (a path dependency compiles only the
         library), so they run the contracts workspace, the API contract (which runs them by name)
         and the TypeScript check, plus the own check of a Conn crate that reads one of their
-        fixtures, never the users' builds. Only its library releases, and only the Gateway and
+        fixtures. Remote Control checks the entire crate folder. Only its library releases, and only the Gateway and
         Agent. Its PROVENANCE.md is prose: no check beyond Swamp's, no release."""
-        users = {"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
+        users = {"remote-control", "conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
         self.assertTrue({"conn/apps/server/crates/conn-gateway-api"} <= GRAPHS.normal[SHARED_OPERATIONS])
         files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / SHARED_OPERATIONS).rglob("*") if p.is_file())
         self.assertIn(f"{SHARED_OPERATIONS}/Cargo.toml", files)
@@ -775,7 +785,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 if path in tests:
                     readers = fixture_readers.get(path, set())
                     self.assertEqual(result.core, readers)
-                    self.assertEqual(heavy(result), {"conn-checks"} | ({"conn-gpui"} if readers else set()))
+                    self.assertEqual(heavy(result), {"remote-control", "conn-checks"} | ({"conn-gpui"} if readers else set()))
                     self.assertFalse(result.server or result.ios or result.server_release)
                     continue
                 self.assertEqual(heavy(result), users)
@@ -1140,8 +1150,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 result = select(*paths)
                 self.assertEqual(result.core, set())
                 self.assertFalse(result.gpui or result.gpui_scripts or result.ios or result.server)
-                self.assertEqual(heavy(result), set())
-                self.assertEqual(result.jobs(), {"tooling"})
+                expected = {"remote-control"} if any(p.startswith("crates/proto/") for p in paths) else set()
+                self.assertEqual(heavy(result), expected)
+                self.assertEqual(result.jobs(), expected | {"tooling"})
                 self.assertTrue(result.gateway_inventory)
         orbit, conn = check.selection(pr_794_paths)
         out = check.ci_plan.outputs(orbit, conn)
@@ -1180,7 +1191,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             self.assertEqual(part.full, [], part.unknown[:5])
             union.core |= part.core
             for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
-                         "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "static_php"):
+                         "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "static_php"):
                 setattr(union, name, getattr(union, name) or getattr(part, name))
             union.panels |= part.panels
         reference = surfaces.everything(ROOT, "reference")
@@ -1189,14 +1200,14 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual("" in union.core, "" in reference.core)
         self.assertTrue(set(reference.panels) <= union.panels)
         for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
-                     "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "static_php"):
+                     "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "static_php"):
             self.assertEqual(getattr(union, name), getattr(reference, name), name)
 
     def test_checkout_attributes_run_every_conn_check_but_not_every_orbit_check(self):
         result = select("conn/.gitattributes")
         self.assertEqual(result.full, [])
         # Orbit's macOS app check is not Conn's: checkout attributes under conn/ do not reach it.
-        self.assertEqual(result.jobs(), surfaces.everything(ROOT, "").jobs() - {"tooling", "macos-ipc"})
+        self.assertEqual(result.jobs(), surfaces.everything(ROOT, "").jobs() - {"tooling", "macos-ipc", "remote-control"})
         self.assertEqual(result.orbit_paths, set())
 
     def test_more_than_300_real_paths_are_planned_one_by_one(self):
@@ -1412,17 +1423,17 @@ class SelectorOnRealGraphs(unittest.TestCase):
         found, _ = labels("tools/static-php/test_build.py")
         self.assertEqual(found, {("static-php", "pins name their definition"), ("static-php", "build and proof script tests")})
         found, steps = labels("crates/core-yaml/src/bin/nightly/main.rs")
-        # Every crates/*/src file is the static Gateway inventory's (it looks for route registrations):
-        # that light step, in tooling, and no other job.
+        # Remote Control checks the entire core-yaml folder, including nightly sources.
         self.assertEqual({f for f in found if f[0] != "gateway-inventory"},
-                         {("orbit-core-yaml-nightly", "clippy"), ("orbit-core-yaml-nightly", "test")})
-        steps = [s for s in steps if s.group != "gateway-inventory"]
+                         {("orbit-core-yaml-nightly", "clippy"), ("orbit-core-yaml-nightly", "test"),
+                          ("remote-control", "fmt"), ("remote-control", "clippy"), ("remote-control", "test")})
+        steps = [s for s in steps if s.group == "orbit-core-yaml-nightly"]
         self.assertTrue(all("--features" in s.argv and "core-yaml-nightly" in s.argv and "run" not in s.argv for s in steps))
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/bin/nightly/main.rs"})
         out = check.ci_plan.outputs(orbit, selection)
         self.assertEqual((json.loads(out["selected"]), out["releases"], out["nats_packages"], out["macos_agent"],
                           out["tooling_checks"], out["gateway_inventory"]),
-                         (["lint", "rust", "rust-clippy", "tooling"], "[]", "", False, False, True))
+                         (["lint", "remote-control", "rust", "rust-clippy", "tooling"], "[]", "", False, False, True))
         # The library stays conservative (its dependents and both binaries) and runs the updater's check.
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/lib.rs"})
         out = check.ci_plan.outputs(orbit, selection)
@@ -1431,7 +1442,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
         # Mixed: each check once.
         found, _ = labels("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift", "tools/static-php/build.py",
                           "crates/core-yaml/src/bin/nightly/tests.rs")
-        self.assertEqual({g for g, _ in found}, {"orbit-macos", "static-php", "orbit-core-yaml-nightly", "gateway-inventory"})
+        self.assertEqual({g for g, _ in found},
+                         {"orbit-macos", "static-php", "orbit-core-yaml-nightly", "gateway-inventory", "remote-control"})
 
     def test_the_root_t3_json_offers_conns_actions_in_conn(self):
         """Conn Desktop reads t3.json only at the opened root. The combined repository's root offers Conn's two
@@ -1824,6 +1836,25 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual({s.deferred for s in steps if s.deferred} - {check.DEFERRED_REASON}, set())
         return kept, deferred
 
+    def test_remote_control_runs_locally_for_app_and_proto(self):
+        expected = {("remote-control", label) for label in ("fmt", "clippy", "test")}
+        for path in ("apps/remote-control/src/main.rs", "apps/remote-control/README.md", "crates/proto/src/lib.rs"):
+            with self.subTest(path):
+                kept, deferred = self.profiled(path)
+                self.assertTrue(expected <= kept)
+                self.assertFalse(expected & deferred)
+        steps, info = check.plan(["apps/remote-control/src/main.rs"], graphs=GRAPHS, workspace=WORKSPACE)
+        self.assertEqual(info["jobs"], ["remote-control"])
+        self.assertEqual([s.argv for s in steps], [
+            ["cargo", "fmt", "--all", "--", "--check"],
+            ["cargo", "clippy", "--locked", "--tests", "--", "-D", "warnings"],
+            ["cargo", "test", "--locked"],
+        ])
+        for step in steps:
+            self.assertEqual(step.cwd, "apps/remote-control")
+            self.assertEqual(step.env["CARGO_INCREMENTAL"], "0")
+            self.assertFalse(step.needs)
+
     def test_an_openapi_diff_defers_the_gateway_api_script_only(self):
         kept, deferred = self.profiled(*self.DOCUMENT_DIFF)
         self.assertEqual(deferred, {("api-contract", self.GATEWAY_API)})
@@ -1957,7 +1988,7 @@ class TaskCheckProfile(unittest.TestCase):
 
 
 class MacTaskCheckProfile(unittest.TestCase):
-    """--task-check on a Mac: only the macOS-only steps run locally; every step Linux can run is deferred to hosted
+    """--task-check on a Mac: macOS checks, Remote Control and prose run locally. Other Linux steps go to hosted
     Linux CI and reported as skipped with its reason. A run where nothing ran passes only when something was deferred
     and every other step is Linux-only; a macOS step blocked by a missing Swift or Xcode fails it closed."""
 
@@ -1999,6 +2030,16 @@ class MacTaskCheckProfile(unittest.TestCase):
 
     def results(self, document):
         return {(r["group"], r["step"]): r for r in document["steps"]}
+
+    def test_remote_control_runs_locally_for_app_and_proto(self):
+        for path in ("apps/remote-control/src/main.rs", "crates/proto/src/lib.rs"):
+            with self.subTest(path):
+                local, deferred, _ = self.sets(self.profiled(path))
+                expected = {("remote-control", label) for label in ("fmt", "clippy", "test")}
+                if path.startswith("crates/proto/"):
+                    expected.add(("orbit", "macOS agent tests"))
+                    self.assertIn(("orbit", "clippy"), deferred)
+                self.assertEqual(local, expected)
 
     def test_a_desktop_and_gateway_diff_runs_only_the_desktop_checks(self):
         steps = self.profiled("conn/apps/gpui/src/main.rs", "crates/gateway/src/app.rs")

@@ -4,7 +4,7 @@
     python3 monorepo/check.py plan  [--diff A..B | --paths P... | --worktree]   # which checks a change needs
     python3 monorepo/check.py run   [--diff A..B | --paths P... | --worktree] [--report out.json]
                                     # either with --task-check: monorepo/task-check.sh's profile (TASK_CHECK_DEFERRED;
-                                    # on a Mac only the macOS-only steps, MAC_TASK_CHECK_GROUPS and _STEPS)
+                                    # on a Mac only local steps, MAC_TASK_CHECK_GROUPS and _STEPS)
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift [--catalogue F]   # conn-gateway-api's operations and pin against Orbit's
@@ -67,8 +67,8 @@ sys.path.insert(0, str(ROOT / "tools/ci-plan"))
 import plan as ci_plan  # noqa: E402
 import surfaces  # noqa: E402
 
-# Every Cargo workspace with its own lockfile: Conn's five (surfaces.CONN_WORKSPACES) and Orbit's root.
-WORKSPACE_DIRS = [ws.dir for ws in surfaces.CONN_WORKSPACES] + ["."]
+REMOTE_CONTROL = surfaces.REMOTE_CONTROL.rstrip("/")
+WORKSPACE_DIRS = [ws.dir for ws in surfaces.CONN_WORKSPACES] + [".", REMOTE_CONTROL]
 # Lockfiles that must not change during a check run (the fixture lockfile included).
 LOCKFILES = [f"{d}/Cargo.lock".removeprefix("./") for d in WORKSPACE_DIRS] + [
     "crates/proto/tests/fixtures/dependencies/Cargo.lock",
@@ -207,7 +207,7 @@ def selection(paths: list[str], *, graphs=None, workspace=None):
 
 
 def cargo_group(group: str, cwd: str, packages: list[str] | None, linux: bool, cargo=("cargo",), lint=("--all-targets",)) -> list[Step]:
-    """fmt, clippy and test for a workspace; packages None means the whole workspace."""
+    """fmt, clippy and test for a workspace; None selects the whole workspace, [] its default members."""
     env = {"CARGO_INCREMENTAL": "0"}
     needs = "" if linux or IS_MAC else "macos"
     sel = ["--workspace"] if packages is None else [a for n in packages for a in ("-p", n)]
@@ -246,6 +246,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         swift = "" if IS_MAC and shutil.which("swift") else "macos and Swift"
         steps.append(Step("orbit-macos", "OrbitCore IPC tests and onboarding state", ".", ["apps/macos/scripts/test-ipc.sh"],
                           needs=swift, kind="platform"))
+    if sel.remote_control:
+        steps += cargo_group("remote-control", REMOTE_CONTROL, [], True, lint=("--tests",))
     if sel.static_php:
         # CI's tooling step; static-php.yml builds, proves and publishes on main.
         steps += [
@@ -667,11 +669,11 @@ TASK_CHECK_DEFERRED = {
 }
 DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
 
-# --task-check on a Mac: a macOS task VM (two slots per host) runs only what needs macOS, plus the offline prose check
+# --task-check on a Mac: a macOS task VM (two slots per host) runs macOS checks, Remote Control and the prose check
 # that a prose-only change selects. Every other step Linux can run is deferred to hosted Linux CI, which runs it for
 # every pull request; compiling Orbit's Linux crates, Conn's core and server or the contracts on a Mac checks nothing
 # CI does not. Whole groups by name, single steps by (group, label).
-MAC_TASK_CHECK_GROUPS = {"conn-desktop", "orbit-macos", "prose"}
+MAC_TASK_CHECK_GROUPS = {"conn-desktop", "orbit-macos", "remote-control", "prose"}
 MAC_TASK_CHECK_STEPS = {("orbit", "macOS agent tests"), ("conn-ios", "ConnCore.xcframework")}
 MAC_DEFERRED_REASON = "deferred to hosted Linux CI in macOS --task-check mode"
 
@@ -682,7 +684,7 @@ def mac_task_check_step(s: Step) -> bool:
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
     """The task check's selection. On Linux: TASK_CHECK_DEFERRED steps marked deferred, every other step unchanged. On a
-    Mac: every step but the macOS-only ones marked deferred (MAC_TASK_CHECK_GROUPS, MAC_TASK_CHECK_STEPS). Either way a
+    Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
     step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
     for s in steps:
         if s.needs and s.kind == "platform":
@@ -948,7 +950,7 @@ def main() -> int:
         g.add_argument("--worktree", action="store_true", help="uncommitted changes only")
         p.add_argument("--task-check", action="store_true",
                        help="monorepo/task-check.sh's profile: skip the steps hosted CI runs (TASK_CHECK_DEFERRED; "
-                            "on a Mac every step but the macOS-only ones)")
+                            "on a Mac defer checks outside the local profile)")
         if name == "run":
             p.add_argument("--report", help="write the outcome and step results as JSON, also on a setup failure")
             p.add_argument("--group", action="append", help="run only these groups")
