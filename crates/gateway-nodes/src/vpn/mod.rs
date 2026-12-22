@@ -1313,6 +1313,22 @@ async fn send_macos_lan_peers_claimed(
     .await
 }
 
+async fn sync_linux_peer_on_reconnect(state: &AppState, node: &str) -> Result<(), JobError> {
+    if !hub()
+        .await
+        .map_err(db_err)?
+        .is_some_and(|hub| hub.settings.converged_at.is_some())
+    {
+        return Ok(());
+    }
+    let (_, key_recorded) = converge_peer_inner(state, node, PeerConverge::IfChanged).await?;
+    if key_recorded {
+        // The returning agent may have regenerated its key while applying the missed policy.
+        publish_hub(state, Push::Changed).await?;
+    }
+    Ok(())
+}
+
 /// Catches up one reconnecting node even if the fleet policy was acknowledged while it was offline.
 /// A former member must receive empty LAN peers and firewall rules.
 pub async fn sync_cluster_lan_for(state: &AppState, node: &str) {
@@ -1324,10 +1340,7 @@ pub async fn sync_cluster_lan_for(state: &AppState, node: &str) {
             return Ok(());
         }
         if record.platform == "linux" {
-            // converge_peer takes its own peer claim. Firewall rules also apply without a tunnel.
-            if hub().await?.is_some_and(|hub| hub.settings.converged_at.is_some())
-                && let Err(error) = converge_peer(state, node, PeerConverge::IfChanged).await
-            {
+            if let Err(error) = sync_linux_peer_on_reconnect(state, node).await {
                 tracing::warn!(%node, error = %error.message(), "could not sync Linux WireGuard peers on reconnect");
             }
             sync_cluster_lan_firewall_for(state, node).await;

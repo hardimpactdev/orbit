@@ -728,6 +728,8 @@ fn lan_state(node: &str, lan_addresses: &[&str]) -> orbit_proto::state::NodeStat
 static FAIL_MACOS_LAN_PEERS_ON: std::sync::Mutex<Option<&'static str>> =
     std::sync::Mutex::new(None);
 
+static NEXT_SHARK_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 fn macos_lan_agent() -> Application {
     crate::app::testing_with(|state| {
         let agent = Agent::new_with_node(|node, kind, params| match kind {
@@ -735,10 +737,17 @@ fn macos_lan_agent() -> Application {
                 "wireguard": {"public_key": cluster_lan_key("vpn")},
                 "dns": {"digest": crate::vpn::zone::expected_digest(kind, params).unwrap_or_default()}
             })),
-            action::NODE_WIREGUARD_CONVERGE => Ok(json!({
-                "public_key": cluster_lan_key(node),
-                "key_created": false
-            })),
+            action::NODE_WIREGUARD_CONVERGE => {
+                let replacement = if node == "shark" {
+                    NEXT_SHARK_KEY.lock().unwrap().take()
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "key_created": replacement.is_some(),
+                    "public_key": replacement.unwrap_or_else(|| cluster_lan_key(node)),
+                }))
+            }
             action::FIREWALL_CLUSTER_LAN => Ok(json!({"changed": true})),
             action::NODE_WIREGUARD_LAN_PEERS => {
                 let mut fail = FAIL_MACOS_LAN_PEERS_ON.lock().unwrap();
@@ -928,7 +937,10 @@ async fn disconnect_shark(s: &crate::api::tests::TestState) -> i64 {
     cluster_id
 }
 
-async fn reconnect_shark(s: &crate::api::tests::TestState) -> (Option<Value>, Value) {
+async fn reconnect_shark(
+    s: &crate::api::tests::TestState,
+    expected_hub_key: Option<&str>,
+) -> (Option<Value>, Value) {
     let agent = s.bus.agent().unwrap();
     let before = agent.runs().len();
     super::publish(s, super::Push::Changed).await.unwrap();
@@ -953,6 +965,22 @@ async fn reconnect_shark(s: &crate::api::tests::TestState) -> (Option<Value>, Va
     s.bus.release_held();
     let runs = agent.runs();
     let orders = &runs[before..];
+    assert!(orders.iter().all(|r| r.node == "shark" || r.node == "vpn"));
+    let mut hub_orders = orders.iter().filter(|r| r.kind == action::VPN_CONVERGE);
+    if let Some(key) = expected_hub_key {
+        let hub = hub_orders
+            .next()
+            .expect("hub must authorize Shark's replacement key");
+        assert_eq!(hub.node, "vpn");
+        let shark = hub.params["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "shark")
+            .unwrap();
+        assert_eq!(shark["public_key"], key);
+    }
+    assert!(hub_orders.next().is_none(), "unexpected extra hub converge");
     let peer = orders
         .iter()
         .find(|r| r.kind == action::NODE_WIREGUARD_CONVERGE);
@@ -977,7 +1005,21 @@ async fn linux_member_reconnect_gets_new_peers_and_cluster_lan_order(app: Applic
     disconnect_shark(&s).await;
     s.node_states
         .record(lan_state("nick", &["192.168.6.50"]), Utc::now());
-    let (peer, firewall) = reconnect_shark(&s).await;
+    let (peer, firewall) = reconnect_shark(&s, None).await;
+    assert_eq!(peer.unwrap()["lan_peers"][1]["name"], "nick");
+    assert!(!firewall["allows"].as_array().unwrap().is_empty());
+}
+
+#[laravel::test(app = macos_lan_agent)]
+async fn linux_member_reconnect_authorizes_replacement_key_on_hub(app: Application) {
+    let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
+    let s = state(&app).await;
+    disconnect_shark(&s).await;
+    s.node_states
+        .record(lan_state("nick", &["192.168.6.50"]), Utc::now());
+    let replacement = cluster_lan_key("replacement");
+    *NEXT_SHARK_KEY.lock().unwrap() = Some(replacement.clone());
+    let (peer, firewall) = reconnect_shark(&s, Some(&replacement)).await;
     assert_eq!(peer.unwrap()["lan_peers"][1]["name"], "nick");
     assert!(!firewall["allows"].as_array().unwrap().is_empty());
 }
@@ -987,7 +1029,7 @@ async fn linux_member_reconnect_without_changes_sends_no_peer_converge(app: Appl
     let _serial = CLUSTER_LAN_TEST_LOCK.lock().await;
     let s = state(&app).await;
     disconnect_shark(&s).await;
-    let (peer, firewall) = reconnect_shark(&s).await;
+    let (peer, firewall) = reconnect_shark(&s, None).await;
     assert_eq!(peer, None);
     assert!(!firewall["allows"].as_array().unwrap().is_empty());
 }
@@ -1000,7 +1042,7 @@ async fn linux_member_reconnect_after_cluster_removal_clears_allows_and_peers(ap
     clusters::remove_member(cluster_id, "shark", Utc::now())
         .await
         .unwrap();
-    let (peer, firewall) = reconnect_shark(&s).await;
+    let (peer, firewall) = reconnect_shark(&s, None).await;
     let peer = peer.unwrap();
     assert!(peer.get("listen_port").is_none());
     assert!(peer.get("lan_peers").is_none());
