@@ -26,7 +26,7 @@ Search also includes models outside the curated families, such as Hydrogen, Argo
 
 ### Catalog updates
 
-The Gateway publishes a NATS update when the catalog changes. Consumers can replay the latest snapshot on reconnect and use its revision to recognize updates they have already seen. An unchanged collection or repeated pin keeps the same revision. A failed refresh leaves the last good snapshot in place. The catalog, updates and related diagnostics exclude account data and credentials.
+The Gateway publishes a NATS update when the catalog changes. Authorized NATS consumers watch the `catalog` key in `orbit_ai_router_snapshot` with history to receive the latest catalog on reconnect followed by changes. Each value matches the GET response’s `catalog` object. Use its revision to recognize updates already seen. An unchanged collection or repeated pin keeps the same revision. A failed refresh leaves the last good snapshot in place. The catalog, updates and related diagnostics exclude account data and credentials.
 
 ## Switch vs. setup and teardown
 

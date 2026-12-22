@@ -1,12 +1,21 @@
 ---
 title: "ai-router:model:pin"
 sidebarTitle: "ai-router:model:pin"
+openapi: "/openapi.json PATCH /api/v1/ai-router/models"
 description: "Hold a model family at a specific release or resume automatic promotion."
 ---
 
-<Note>This endpoint is being built.</Note>
-
 Use `PATCH /api/v1/ai-router/models` to change one family's selection. Run these commands from an [authenticated WireGuard peer with Gateway access](/api/overview#authentication). A peer with access only to a worker Node receives `403 node_access.required`.
+
+## Use the Gateway command
+
+Run `orbit-gateway ai-router-models` with the Gateway origin to inspect the catalog. The command calls GET or PATCH using the same WireGuard peer access as curl. Both interfaces apply changes immediately and return the updated catalog.
+
+```bash
+orbit-gateway ai-router-models "$GATEWAY"
+orbit-gateway ai-router-models "$GATEWAY" pin codex astra gpt-6.3-astra
+orbit-gateway ai-router-models "$GATEWAY" clear codex astra
+```
 
 ## Pin a release
 
