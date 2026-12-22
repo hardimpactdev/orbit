@@ -1,0 +1,81 @@
+command: ai-router:model:pin
+chart: ai-router/model-pin
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: hold-an-older-release
+    batch: fresh-fleet
+    exclusive: true
+    summary: Pin an offered Astra release, reject an unrelated model and resume automatic selection on a stub.
+    covers:
+      - "PATCH /api/v1/ai-router/models pins a family without changing latest and clears it with explicit null"
+      - "An invalid model cannot replace the last successful pin"
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "GET /v8/management/credentials":
+              status: 200
+              body: {files: [{name: proof.json, provider: codex}]}
+            "GET /v8/management/credentials/models?name=proof.json":
+              status: 200
+              body:
+                models:
+                  - {id: gpt-5.9-astra, display_name: GPT-5.9 Astra}
+                  - {id: gpt-5.10-astra, display_name: GPT-5.10 Astra}
+                  - {id: gpt-image-1}
+            "*": {status: 200, body: {}}
+      - api:
+          method: POST
+          path: ai-router
+          body: {cliproxy_url: "${cliproxy.url}", cliproxy_management_key: proof-management-key}
+          expect: {status: 200, request: none}
+    act:
+      - api:
+          method: GET
+          path: ai-router/models
+          until_seconds: 30
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog.families.0.effective, equals: gpt-5.10-astra}
+      - api:
+          method: PATCH
+          path: ai-router/models
+          body: {provider: codex, family: astra, model: gpt-5.9-astra}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog.families.0.effective, equals: gpt-5.9-astra}
+              - {path: catalog.families.0.latest, equals: gpt-5.10-astra}
+      - api:
+          method: PATCH
+          path: ai-router/models
+          body: {provider: codex, family: astra, model: gpt-image-1}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: ai-router/models
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog.families.0.pin, equals: gpt-5.9-astra}
+      - api:
+          method: PATCH
+          path: ai-router/models
+          body: {provider: codex, family: astra, model: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog.families.0.effective, equals: gpt-5.10-astra}
+    expect:
+      - api: {method: DELETE, path: ai-router, expect: {status: 200, request: none}}
