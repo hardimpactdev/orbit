@@ -638,12 +638,21 @@ fn guest_command(name: &str, timeout: Duration, command: &[&str]) -> VmpalComman
     }
 }
 
+/// Only these public settings are exported to shells and the GUI session.
+fn proxy_environment() -> String {
+    let origin = format!("http://{}", super::INTERNET);
+    let bypass = orbit_proxy::no_proxy(&super::BRIDGE.to_string());
+    format!(
+        "HTTP_PROXY={origin}\nHTTPS_PROXY={origin}\nhttp_proxy={origin}\nhttps_proxy={origin}\nNO_PROXY={bypass}\nno_proxy={bypass}\n"
+    )
+}
+
 /// Only host-validated paths, modes and byte counts enter argv. Read the concatenated bytes from
 /// the unlinked file, replacing each destination without writing through a symlink or hard link.
 /// Exit 70 identifies a home file failure, 71 a model file failure.
 ///
-/// `$2` names the file that gets `ORBIT_INSTANCE_FILE=<home>/$3` appended after its bytes, where `<home>` is the
-/// installer's working directory (the guest account's home) resolved with `pwd -P`; an empty `$2` appends nothing.
+/// The .zshenv payload contains just the public proxy variables. Reuse those for launchd and
+/// append them to model.env ($2), then add the absolute Instance file path when $3 is present.
 const INSTALL_FILES: &str = r#"set -eu
 PATH=/usr/bin:/bin
 umask 077
@@ -677,7 +686,30 @@ while [ "$#" -gt 0 ]; do
     dd bs="$3" count=1 <&3 > "$tmp" 2>/dev/null
     [ "$(wc -c < "$tmp")" -eq "$3" ]
   fi
-  if [ -n "$env_file" ] && [ "$1" = "$env_file" ]; then
+  if [ "$1" = .zshenv ]; then
+    proxy=$(cat "$tmp")
+    if [ -f "$1" ]; then
+      awk '
+        /^# >>> Orbit proxy >>>$/ { if (managed) exit 1; managed=1; next }
+        /^# <<< Orbit proxy <<<$/ { if (!managed) exit 1; managed=0; next }
+        !managed
+        END { if (managed) exit 1 }
+      ' "$1" > "$tmp"
+    else
+      : > "$tmp"
+    fi
+    echo '# >>> Orbit proxy >>>' >> "$tmp"
+    while IFS='=' read -r key value; do
+      printf 'export %s=%s\n' "$key" "$value" >> "$tmp"
+      /bin/launchctl setenv "$key" "$value" </dev/null
+    done <<EOF
+$proxy
+EOF
+    echo '# <<< Orbit proxy <<<' >> "$tmp"
+  elif [ "$1" = "$env_file" ]; then
+    printf '%s\n' "$proxy" >> "$tmp"
+  fi
+  if [ "$1" = "$env_file" ] && [ -n "$instance_file" ]; then
     home=$(pwd -P)
     case "$home" in /*) ;; *) false ;; esac
     case "$home" in *"$nl"*) false ;; esac
@@ -703,11 +735,12 @@ fn install_guest_files(
     let file = GuestFile::new("install");
     let instance_file = params.conn.orbit_instance_file();
     let has_model = !model.env.is_empty() || !model.codex_config.is_empty();
-    let (env_file, instance_path) = if has_model && instance_file.is_some() {
-        (GUEST_MODEL_ENV, GUEST_INSTANCE_FILE)
+    let instance_path = if instance_file.is_some() {
+        GUEST_INSTANCE_FILE
     } else {
-        ("", "")
+        ""
     };
+    let proxy = proxy_environment();
     let mut command = Vec::from(
         [
             "/bin/sh",
@@ -715,7 +748,7 @@ fn install_guest_files(
             INSTALL_FILES,
             "orbit-guest",
             file.name(),
-            env_file,
+            GUEST_MODEL_ENV,
             instance_path,
         ]
         .map(String::from),
@@ -730,6 +763,7 @@ fn install_guest_files(
         .sum::<usize>();
     let mut payload = Zeroizing::new(Vec::with_capacity(
         bytes
+            + proxy.len()
             + model.env.len()
             + model.codex_config.len()
             + instance_file.as_ref().map_or(0, String::len),
@@ -751,6 +785,7 @@ fn install_guest_files(
         if let Some(content) = &instance_file {
             append(GUEST_INSTANCE_FILE, "0644", content);
         }
+        append(".zshenv", "0600", &proxy);
         append(GUEST_MODEL_ENV, "0600", &model.env);
         append(".codex/config.toml", "0644", &model.codex_config);
     } else if !has_home {
@@ -1488,6 +1523,12 @@ pub(crate) mod fake {
                 } = command
                 && (command.get(2).is_some_and(|s| s == INSTALL_FILES) || command[0] == "/bin/rm")
             {
+                let mut command = command.clone();
+                if command[0] == "/bin/sh" {
+                    // Record GUI environment writes without touching the host's launchd session.
+                    command[2] =
+                        command[2].replace("/bin/launchctl setenv", "echo >> launchctl.env");
+                }
                 let out = std::process::Command::new(&command[0])
                     .args(&command[1..])
                     .current_dir(home)
@@ -1960,7 +2001,7 @@ mod tests {
             (".orbit/notes", content, 0o600),
             (
                 ".config/orbit/model.env",
-                "ROUTER_TOKEN=placeholder-7\n",
+                &format!("ROUTER_TOKEN=placeholder-7\n{}", proxy_environment()),
                 0o600,
             ),
             (".codex/config.toml", "model_provider = \"orbit\"\n", 0o644),
@@ -1995,6 +2036,7 @@ mod tests {
             (".config", "model"),
             (".config/orbit", "model"),
             (".config/orbit/model.env", "model"),
+            (".zshenv", "model"),
             (".codex/config.toml", "model"),
         ] {
             let home = tempfile::tempdir().unwrap();
@@ -2096,6 +2138,75 @@ mod tests {
     }
 
     #[test]
+    fn mac_internet_door_guest_gets_proxy_variables_in_all_three_places() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::with_template("mac-base");
+        host.guest_home = Some(home.path().into());
+        std::fs::write(home.path().join(".zshenv"),
+            "export FIRST=1\n# >>> Orbit proxy >>>\nexport HTTP_PROXY=stale\n# <<< Orbit proxy <<<\nexport LAST=2\n"
+        ).unwrap();
+        run(&host, &task_order()).unwrap();
+        assert_eq!(host.copies.borrow().len(), 1);
+        assert_eq!(
+            guest_commands(&host)
+                .iter()
+                .filter(|cmd| cmd[2] == INSTALL_FILES)
+                .count(),
+            1
+        );
+        assert_clean(&host);
+        let model = read(&home, GUEST_MODEL_ENV);
+        let mut shell = String::from("export FIRST=1\nexport LAST=2\n# >>> Orbit proxy >>>\n");
+        let mut gui = String::new();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            let value = if key.eq_ignore_ascii_case("NO_PROXY") {
+                "localhost,127.0.0.1,::1,192.168.64.1,.orbit,.test,.prod"
+            } else {
+                "http://192.168.64.1:3128"
+            };
+            assert!(
+                model.lines().any(|line| line == format!("{key}={value}")),
+                "{key}"
+            );
+            shell.push_str(&format!("export {key}={value}\n"));
+            gui.push_str(&format!("{key} {value}\n"));
+        }
+        shell.push_str("# <<< Orbit proxy <<<\n");
+        assert_eq!(read(&home, ".zshenv"), shell);
+        assert_eq!(read(&home, "launchctl.env"), gui);
+        #[cfg(target_os = "macos")]
+        {
+            let zsh = std::process::Command::new("/bin/zsh")
+                .env_clear()
+                .env("HOME", home.path())
+                .args(["-c", "/usr/bin/env"])
+                .output()
+                .unwrap();
+            assert!(zsh.status.success());
+            let exported = String::from_utf8(zsh.stdout).unwrap();
+            for entry in proxy_environment().lines() {
+                assert!(exported.lines().any(|line| line == entry), "{entry}");
+            }
+        }
+    }
+
+    #[test]
+    fn mac_internet_door_no_proxy_lists_bridge_and_private_tlds() {
+        let env = proxy_environment();
+        let bypass = "localhost,127.0.0.1,::1,192.168.64.1,.orbit,.test,.prod";
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert!(env.lines().any(|line| line == format!("{key}={bypass}")));
+        }
+    }
+
+    #[test]
     fn guest_orbit_facts_written_in_the_one_transfer() {
         use std::os::unix::fs::MetadataExt;
         let (home, host, out) = run_in_home(&facts_order(json!({})));
@@ -2130,7 +2241,8 @@ mod tests {
         assert_eq!(
             read(&home, ".config/orbit/model.env"),
             format!(
-                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
+                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
+                proxy_environment(),
                 canonical.display()
             )
         );
@@ -2191,14 +2303,17 @@ mod tests {
             let env = read(&home, ".config/orbit/model.env");
             assert_eq!(
                 env,
-                format!("ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}"),
+                format!(
+                    "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{}",
+                    proxy_environment()
+                ),
                 "{conn}"
             );
             let install = guest_commands(&host)
                 .into_iter()
                 .find(|c| c.get(2).is_some_and(|s| s == INSTALL_FILES))
                 .unwrap();
-            assert_eq!(install[5..7], ["", ""], "{conn}");
+            assert_eq!(install[5..7], [GUEST_MODEL_ENV, ""], "{conn}");
         }
     }
 

@@ -1098,7 +1098,7 @@ impl Host for LaunchdHost {
     }
 }
 
-/// One services job per host, independent of the agent's swap job and process group.
+/// One proxy job per host, independent of the agent's swap job and process group.
 pub const PROXY_UNIT: &str = "dev.hardimpact.orbit-proxy";
 /// Allow the full 15-minute HTTP drain before launchd enforces termination.
 const PROXY_EXIT_TIMEOUT: Duration = Duration::from_secs(910);
@@ -1144,6 +1144,7 @@ impl ProxyJob {
                 .map(xml_escape)
                 .ok_or_else(|| io::Error::other("expected an absolute launchd path"))
         };
+        let log = path(&state.join("proxy.log"))?;
         let binary = path(binary)?;
         let state = path(state)?;
         let plist = format!(
@@ -1159,6 +1160,8 @@ impl ProxyJob {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ExitTimeOut</key><integer>{exit_timeout}</integer>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
 </dict></plist>
 "#,
             exit_timeout = PROXY_EXIT_TIMEOUT.as_secs(),

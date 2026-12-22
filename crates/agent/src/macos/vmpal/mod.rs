@@ -71,6 +71,11 @@ pub(crate) use system::SystemHost;
 #[cfg(target_os = "macos")]
 pub(crate) use tunnel::tunnel_admit;
 
+/// The host side of VMPal's `shared` NAT network: the address clones reach the host on.
+pub(crate) const BRIDGE: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 1);
+/// The internet door on the same bridge as the services forwarder.
+pub(super) const INTERNET: SocketAddrV4 = SocketAddrV4::new(BRIDGE, orbit_proxy::PORT);
+
 /// What the Conn relay needs of this Mac's guests, and the workspace it finds in them.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use guest::GUEST_CONN_WORKSPACE_ROOT;
