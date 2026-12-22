@@ -6,6 +6,10 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+The Orbit event and history tests exercise turns in a plain project folder. They wait for
+the engine to report completion even when no Git checkpoint exists. The line-diff test
+still checks both turns against a temporary Git repository.
+
 `conn_thread_read` includes `thread.lastWorkProgressAt` after Conn observes work. The
 engine checkpoints the latest UTC time per thread, including output from running commands
 and work from children that hold completion. Older databases start without this field.
