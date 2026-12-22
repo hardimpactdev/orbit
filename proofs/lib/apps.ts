@@ -128,9 +128,12 @@ install -d -m700 /root/origin
 cd /root/origin
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=proof-origin-ca \
   -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.crt
-openssl req -new -newkey rsa:2048 -nodes -subj /CN=${ip} -keyout host.key -out host.csr
+# Ubuntu's apache2.service hides /root. Keep the CA key there and put only
+# the server credentials where Apache's root process can read them.
+tls=/etc/ssl/private/proof-origin
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=${ip} -keyout "$tls.key" -out host.csr
 echo 'subjectAltName=IP:${ip}' >san
-openssl x509 -req -in host.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile san -out host.crt
+openssl x509 -req -in host.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile san -out "$tls.crt"
 git init -q -b main work
 cd work
 mkdir public
@@ -155,8 +158,8 @@ echo 'Listen ${ip}:443' >/etc/apache2/ports.conf
 cat >/etc/apache2/sites-enabled/origin.conf <<SITE
 <VirtualHost ${ip}:443>
   SSLEngine on
-  SSLCertificateFile /root/origin/host.crt
-  SSLCertificateKeyFile /root/origin/host.key
+  SSLCertificateFile $tls.crt
+  SSLCertificateKeyFile $tls.key
   SetEnv GIT_PROJECT_ROOT /srv
   SetEnv GIT_HTTP_EXPORT_ALL
   ScriptAlias /origin.git/ /usr/lib/git-core/git-http-backend/origin.git/
