@@ -80,6 +80,7 @@ pub enum SettleOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedLanPeer {
     pub name: String,
+    pub required_source: Option<Ipv4Addr>,
     pub public_key_b64: String,
     pub public_key: [u8; 32],
     pub endpoint: SocketAddr,
@@ -234,6 +235,7 @@ pub fn validate_order(order: &WireGuardLanPeers) -> Result<Vec<ValidatedLanPeer>
         }
         parsed.push(ValidatedLanPeer {
             name: peer.name.clone(),
+            required_source: order.lan_ip,
             public_key_b64: peer.public_key.clone(),
             public_key,
             endpoint,
@@ -277,9 +279,20 @@ pub fn plan_lan_peers(input: &PlanInput<'_>, phase: LanPhase) -> MacLanPlan {
         {
             continue;
         }
+        let current_route = input
+            .current_routes
+            .get(&lan.public_key)
+            .and_then(Option::as_ref);
+        // The wildcard UDP socket follows the kernel's source selection. Omit ineligible
+        // peers from both phases so even an existing session stops sending keepalives.
+        if let Some(ip) = lan.required_source
+            && current_route.and_then(|route| route.source_ip) != Some(IpAddr::V4(ip))
+        {
+            continue;
+        }
         active_desired_count += 1;
         let existing = input.live.iter().find(|p| p.public_key == lan.public_key);
-        let current_route = input.current_routes.get(&lan.public_key).cloned().flatten();
+        let current_route = current_route.cloned();
         let fresh = existing.is_some_and(|p| handshake_fresh(p.time_since_last_handshake));
         let endpoint_matches = existing.is_some_and(|p| p.endpoint == Some(lan.endpoint));
         let is_promoted = existing.is_some_and(|p| p.promoted_ip == Some(lan.allowed_ip));
@@ -765,7 +778,7 @@ pub fn parse_rtm_get_reply(buf: &[u8], expected_pid: i32, expected_seq: i32) -> 
 ///
 /// Triggers:
 /// - one startup probe (for persisted `lan_peers` if a tunnel is already up),
-/// - `order_or_tunnel_trigger` (new `node.wireguard_lan_peers` order or tunnel connect),
+/// - `order_or_tunnel_trigger` (new `node.wireguard_lan_peers` order, tunnel connect, or LAN session expiry),
 /// - `network_events` (`SCDynamicStore` IPv4 change notification),
 /// - at most one active one-shot settle deadline (`deadline`, 10 s).
 ///
@@ -1696,6 +1709,82 @@ mod tests {
             .code(),
             "wireguard.input_invalid"
         );
+    }
+
+    fn source_plan(
+        lan_ip: Option<Ipv4Addr>,
+        current: Option<EndpointRoute>,
+        phase: LanPhase,
+    ) -> MacLanPlan {
+        let desired = validate_order(&WireGuardLanPeers {
+            lan_ip,
+            listen_port: Some(51820),
+            lan_peers: vec![lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32")],
+        })
+        .unwrap();
+        let peer = &desired[0];
+        let live = LiveLanPeer {
+            public_key: peer.public_key,
+            endpoint: Some(peer.endpoint),
+            promoted_ip: (phase == LanPhase::Probe).then_some(peer.allowed_ip),
+            time_since_last_handshake: Some(Duration::ZERO),
+            probe_started_at: Duration::ZERO,
+            last_handshake_monotonic: Some(Duration::from_secs(1)),
+        };
+        let pinned =
+            BTreeMap::from([(peer.public_key_b64.clone(), route(4, Some("192.168.6.50")))]);
+        plan_lan_peers(
+            &PlanInput {
+                desired: &desired,
+                static_keys: &BTreeSet::new(),
+                own_public_key: None,
+                live: &[live],
+                installed_lan_routes: &BTreeSet::new(),
+                recorded_routes: &pinned,
+                probing_routes: &pinned,
+                current_routes: &BTreeMap::from([(peer.public_key, current)]),
+            },
+            phase,
+        )
+    }
+
+    const LAN_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 6, 50);
+
+    #[test]
+    fn lan_source_mismatch_is_not_probed() {
+        for phase in [LanPhase::Probe, LanPhase::Settle] {
+            let plan = source_plan(Some(LAN_IP), Some(route(5, Some("192.168.6.51"))), phase);
+            assert!(plan.peers.is_empty());
+            assert!(plan.probing_routes.is_empty());
+        }
+    }
+
+    #[test]
+    fn lan_source_unknown_route_is_not_probed() {
+        for current in [None, Some(route(4, None))] {
+            assert!(
+                source_plan(Some(LAN_IP), current, LanPhase::Probe)
+                    .peers
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn lan_source_match_promotes() {
+        let plan = source_plan(
+            Some(LAN_IP),
+            Some(route(4, Some("192.168.6.50"))),
+            LanPhase::Settle,
+        );
+        assert_eq!(plan.peers[0].allowed_ip, Some(Ipv4Addr::new(10, 44, 0, 10)));
+    }
+
+    #[test]
+    fn lan_source_absent_keeps_old_behaviour() {
+        let plan = source_plan(None, None, LanPhase::Probe);
+        assert_eq!(plan.outcome, ProbeOutcome::NeedsSettle);
+        assert_eq!(plan.peers[0].allowed_ip, None);
     }
 
     #[test]
