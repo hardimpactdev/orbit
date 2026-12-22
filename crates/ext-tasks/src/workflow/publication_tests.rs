@@ -302,7 +302,7 @@ async fn an_approved_workflow_without_an_independent_receipt_cannot_publish(_app
     let fake = fake("awake").await;
     let refused = publish::release(&fake.host(), group.id).await.unwrap_err();
     assert_eq!(refused.code, "tasks.approval_unavailable");
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<&str>::new());
     assert!(publish::pull_request(group.id).await.unwrap().is_none());
 }
 
