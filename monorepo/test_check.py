@@ -640,11 +640,11 @@ class ApiDrift(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             check.cmd_api_drift()
-        self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
-        self.assertIn("listed: 46", out.getvalue())
+        self.assertIn("generated: 13; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
+        self.assertIn("listed: 47", out.getvalue())
         # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/gateway-operations.
-        # That file also holds ids no Conn crate lists (instance-resolve, project-destination-resolve,
-        # remote-control-token, ...), so the check is a subset and a new Hub-only id changes nothing here.
+        # Hub also defines operations that Conn does not list or generates from OpenAPI
+        # (remote-control-token), so only the contract ids must be a subset.
         self.assertLessEqual({"conn-environment-session", "operation-show", "instance-wake", "conn-me"},
                              check.shared_operation_ids())
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())

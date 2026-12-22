@@ -1588,6 +1588,7 @@ dependencies = [
  "conn-assets",
  "conn-client",
  "conn-contract",
+ "conn-orbit",
  "conn-state",
  "conn-theme",
  "conn-ui",

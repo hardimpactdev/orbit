@@ -27,6 +27,9 @@ project-list     # /api/v1/projects
 realtime-show    # /api/v1/realtime
 task-insights    # /api/v1/task-insights
 
+# Added after release 2214:
+remote-control-token # POST /api/v1/instances/{instance}/remote-control/token
+
 # Served by docs/openapi.json at another path or parameter than in release 2214:
 realtime-auth    # POST /api/v1/realtime/auth; was /api/v1/broadcasting/auth
 

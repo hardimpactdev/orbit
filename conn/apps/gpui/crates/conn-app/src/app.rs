@@ -1047,6 +1047,9 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::SendPrompt(prompt) => {
                     app.send_prompt(prompt.clone(), cx);
                 }
+                crate::panels::RightPanelEvent::RefreshVirtualMachines => {
+                    app.refresh_orbit_fleet(cx)
+                }
                 crate::panels::RightPanelEvent::Annotation { browser, action } => {
                     // The pin belongs to the thread that owns the tab it was made in, named now:
                     // a thread switch while it saves never moves it.

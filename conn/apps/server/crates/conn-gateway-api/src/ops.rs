@@ -15,6 +15,7 @@ pub const OPERATION_IDS: &[&str] = &[
     "project-list",
     "realtime-auth",
     "realtime-show",
+    "remote-control-token",
     "task-insights",
 ];
 /// Operations Conn reads with their Rust definitions in `orbit-gateway-operations` (`contract` in operations.txt). Nothing is generated for them.
@@ -500,6 +501,47 @@ impl crate::GatewayOperation for RealtimeShow {
     type Error = crate::types::ErrorResponse;
     fn path(&self) -> String {
         "/api/v1/realtime".to_owned()
+    }
+    fn query(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn headers(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn body(&self) -> Option<&Self::Body> {
+        None
+    }
+    fn decode_success(
+        status: u16,
+        body: &[u8],
+    ) -> Result<Self::Success, crate::DecodeError> {
+        match status {
+            200 => crate::decode_json(status, body),
+            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
+        }
+    }
+}
+///`POST /api/v1/instances/{instance}/remote-control/token`: Issue a Remote Control connect token
+#[derive(Debug, Clone)]
+pub struct RemoteControlToken {
+    /// Numeric Instance ID.
+    pub instance: i64,
+}
+impl crate::GatewayOperation for RemoteControlToken {
+    const ID: &'static str = "remote-control-token";
+    const METHOD: crate::Method = crate::Method::Post;
+    const PATH_TEMPLATE: &'static str = "/api/v1/instances/{instance}/remote-control/token";
+    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
+    const SUCCESS_STATUSES: &'static [u16] = &[200];
+    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
+    type Body = crate::NoBody;
+    type Success = crate::types::RemoteControlTokenResponse;
+    type Error = crate::types::ErrorResponse;
+    fn path(&self) -> String {
+        format!(
+            "/api/v1/instances/{}/remote-control/token", crate ::encode_component(& self
+            .instance.to_string())
+        )
     }
     fn query(&self) -> Vec<(&'static str, String)> {
         Vec::new()

@@ -149,7 +149,6 @@ impl ConnApp {
         self.push_server_config(cx);
         self.right_panel
             .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
-        self.sync_screen_candidates(cx);
         self.sync_chat(cx);
         self.sync_linked_environments(cx);
         self.refresh_settings_orbit_info(cx);

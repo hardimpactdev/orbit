@@ -30,8 +30,7 @@
 //! view says so with a distributed notification, and taps the chord the Annotator hands back on
 //! the VM ([`super::vm_hotkey`]).
 //!
-//! The open VM follows the app's candidates: when its environment leaves the list, or comes
-//! back over another connection or environment id, the session stops and the screen closes.
+//! The open screen closes when its instance leaves the Hub's ready list.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -67,10 +66,10 @@ use super::ui::{
 };
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_stream::{
-    HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenCandidate, VmConfig, VmDisplayMode, VmEntry,
-    VmEvent, VmHello, VmProbeOutcome, VmStatus, VmStreamHandle, candidate_keys, chord_messages,
-    clipboard_payload, configure_message, dynamic_size, input_epoch, is_capture_exit_chord,
-    is_resize, is_stale_frame, mods_of, probe_candidates, route_key_down, start_vm_stream,
+    HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenCandidate, VmConfig, VmDisplayMode, VmEvent,
+    VmHello, VmStatus, VmStreamHandle, chord_messages, clipboard_payload, configure_message,
+    dynamic_size, input_epoch, is_capture_exit_chord, is_resize, is_stale_frame, mods_of,
+    route_key_down, start_vm_stream,
 };
 
 /// How long Paste waits for `clipboard_ack` before giving up on the keystroke.
@@ -80,14 +79,10 @@ const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The Virtual Machines list and the open VM screen, kept on [`DevicePanel`].
 pub(super) struct VmState {
-    candidates: Vec<ScreenCandidate>,
-    probed_keys: Option<Vec<String>>,
-    pub(super) entries: Vec<VmEntry>,
-    probing: bool,
+    entries: Vec<ScreenCandidate>,
     /// Set when the user clicked "Find VMs" or "Refresh", so an empty result ends in a visible
     /// "No Mac VMs found on your nodes" state instead of disappearing silently.
     pub(super) searched: bool,
-    probe_gen: u64,
 
     pub(super) selected: Option<ScreenCandidate>,
     pub(super) stream: Option<VmStreamHandle>,
@@ -146,7 +141,7 @@ impl std::fmt::Debug for VmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmState")
             .field("entries", &self.entries.len())
-            .field("selected", &self.selected.as_ref().map(|c| &c.key))
+            .field("selected", &self.selected.as_ref().map(|c| c.instance_id))
             .field("status", &self.status)
             .field("capture", &self.capture)
             .finish_non_exhaustive()
@@ -186,12 +181,8 @@ impl VmState {
             })
         });
         Self {
-            candidates: Vec::new(),
-            probed_keys: None,
             entries: Vec::new(),
-            probing: false,
             searched: false,
-            probe_gen: 0,
             selected: None,
             stream: None,
             stream_tasks: Vec::new(),
@@ -273,84 +264,34 @@ const fn screen_button(button: MouseButton) -> Option<ScreenButton> {
 }
 
 impl DevicePanel {
-    /// The environments that may serve a Mac screen: the open thread's and every connected
-    /// linked Orbit environment. Probed again when the set changes while the panel shows.
+    /// Apply a complete Hub snapshot without probing the guests.
     pub fn set_screen_candidates(
         &mut self,
-        candidates: Vec<ScreenCandidate>,
+        mut candidates: Vec<ScreenCandidate>,
         cx: &mut Context<'_, Self>,
     ) {
-        // A VM whose environment left, or now answers over another connection or id, is not
-        // the one that was opened or listed: stop it, so no reopen reaches a stale target.
-        let current = |c: &ScreenCandidate| candidates.iter().any(|n| n.same_target(c));
-        if self.vm.selected.as_ref().is_some_and(|c| !current(c)) {
-            self.vm_close(cx);
+        if let Some(selected) = &self.vm.selected {
+            if let Some(updated) = candidates
+                .iter()
+                .find(|vm| vm.instance_id == selected.instance_id)
+            {
+                self.vm.selected = Some(updated.clone());
+            } else {
+                self.vm_close(cx);
+            }
         }
-        let listed = self.vm.entries.len();
-        self.vm.entries.retain(|e| current(&e.candidate));
-        // The same keys over another connection or id: a probe still in flight asked the old
-        // target, so it must not publish, and the new one is probed afresh.
-        let retargeted = !self.vm.candidates.iter().all(current);
-        if retargeted {
-            self.vm.probe_gen = self.vm.probe_gen.wrapping_add(1);
-            self.vm.probing = false;
-            self.vm.probed_keys = None;
-        }
-        self.vm.candidates = candidates;
-        let stale = self.vm.entries.len() != listed || retargeted;
-        if stale {
-            cx.notify();
-        }
-        if self.visible
-            && (stale
-                || self.vm.probed_keys.as_deref()
-                    != Some(candidate_keys(&self.vm.candidates).as_slice()))
-        {
-            self.vm_probe(cx);
-        }
+        candidates.sort_by_cached_key(|vm| (!vm.current, vm.label.to_ascii_lowercase()));
+        self.vm.entries = candidates;
+        cx.notify();
     }
 
-    /// Triggered by the user's "Find VMs" or "Refresh" button: always ends in a visible state
-    /// (rows, or "No Mac VMs found on your nodes").
     pub(crate) fn vm_find(&mut self, cx: &mut Context<'_, Self>) {
         self.vm.searched = true;
-        self.vm_probe(cx);
-    }
-
-    /// Asks every candidate for its screen status, within 1.5 s each, in parallel.
-    pub(crate) fn vm_probe(&mut self, cx: &mut Context<'_, Self>) {
-        self.vm.probe_gen = self.vm.probe_gen.wrapping_add(1);
-        let generation = self.vm.probe_gen;
-        let candidates = self.vm.candidates.clone();
-        self.vm.probed_keys = Some(candidate_keys(&candidates));
-        if candidates.is_empty() {
-            self.vm.entries.clear();
-            self.vm.probing = false;
-            cx.notify();
-            return;
-        }
-        self.vm.probing = true;
+        cx.emit(super::RefreshVirtualMachines);
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let entries = probe_candidates(candidates).await;
-            let _ = this.update(cx, |panel, cx| {
-                if panel.vm.probe_gen != generation {
-                    return;
-                }
-                panel.vm.probing = false;
-                panel.vm.entries = entries;
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    /// Called when visibility changes: probes again on every show (a VM may have started since),
-    /// and starts or stops the stream.
     pub(super) fn vm_visibility_changed(&mut self, cx: &mut Context<'_, Self>) {
-        if self.visible && self.vm.selected.is_none() {
-            self.vm_probe(cx);
-        }
         if !self.visible {
             self.vm.searched = false;
             self.vm_set_capture(false, cx);
@@ -366,12 +307,10 @@ impl DevicePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if candidate.connection.is_none() {
-            return;
-        }
-        if self.vm.selected.as_ref().map(|c| &c.key) != Some(&candidate.key) {
+        if self.vm.selected.as_ref().map(|c| c.instance_id) != Some(candidate.instance_id) {
             self.vm_stop_stream(cx);
         }
+        self.vm.status = VmStatus::Connecting(None);
         self.vm.selected = Some(candidate);
         self.vm.note = None;
         self.vm_sync_stream(cx);
@@ -406,27 +345,30 @@ impl DevicePanel {
         self.vm.requested_size = None;
         self.vm.config = None;
         self.vm.hello = None;
-        self.vm.status = VmStatus::Connecting(None);
+        if !matches!(self.vm.status, VmStatus::Disconnected(_)) {
+            self.vm.status = VmStatus::Connecting(None);
+        }
         self.vm_announce_focus();
     }
 
     /// Runs the stream exactly while the panel shows a selected VM.
     fn vm_sync_stream(&mut self, cx: &mut Context<'_, Self>) {
+        // Hiding and showing a displaced viewer must never take the session back.
+        if self.visible && matches!(self.vm.status, VmStatus::Disconnected(_)) {
+            return;
+        }
         let desired = self.visible.then(|| self.vm.selected.clone()).flatten();
-        let running = self.vm.stream.as_ref().map(|s| s.key.clone());
-        if desired.as_ref().map(|c| &c.key) == running.as_ref() {
+        let running = self.vm.stream.as_ref().map(|s| s.instance_id);
+        if desired.as_ref().map(|c| c.instance_id) == running {
             return;
         }
         self.vm_stop_stream(cx);
         let Some(target) = desired else {
             return;
         };
-        let Some(connection) = target.connection.clone() else {
-            return;
-        };
         self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
         let generation = self.vm.stream_gen;
-        let (handle, receivers) = start_vm_stream(&target, connection);
+        let (handle, receivers) = start_vm_stream(&target);
         self.vm.stream = Some(handle);
 
         let slot = receivers.surface_slot;
@@ -497,6 +439,13 @@ impl DevicePanel {
                     self.vm.config = None;
                     self.vm.frame_epoch = None;
                 }
+                if matches!(status, VmStatus::Disconnected(_)) {
+                    // Invalidate queued frame wakes before clearing the last image.
+                    self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
+                    self.vm.stream = None;
+                    self.vm.frame = None;
+                    self.vm.hello = None;
+                }
                 self.vm.status = status;
             }
             VmEvent::Hello(hello) => {
@@ -522,7 +471,7 @@ impl DevicePanel {
                     && config.mode.is_none()
                 {
                     self.vm.note = Some(
-                        "Factory Portal on this VM cannot resize its display, so it is fitted instead."
+                        "Remote Control on this VM cannot resize its display, so it is fitted instead."
                             .to_owned(),
                     );
                 }
@@ -1063,7 +1012,7 @@ impl DevicePanel {
     /// The **Virtual Machines** section above the device list, or `None` while there is
     /// nothing to show.
     pub(super) fn render_vm_section(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
-        if self.vm.entries.is_empty() && !self.vm.probing && !self.vm.searched {
+        if self.vm.entries.is_empty() && !self.vm.searched {
             return None;
         }
         let tokens = &self.tokens;
@@ -1080,19 +1029,11 @@ impl DevicePanel {
             .border_color(chrome::alpha(tokens.border, 0.70))
             .bg(to_hsla(tokens.shell_card));
         if self.vm.entries.is_empty() {
-            let (id, a11y_id, text) = if self.vm.probing {
-                (
-                    "vm-probing-state",
-                    "panel.device.vm-probing",
-                    "Looking for Mac VMs with screen sharing…",
-                )
-            } else {
-                (
-                    "vm-empty-state",
-                    "panel.device.vm-empty",
-                    "No Mac VMs found on your nodes",
-                )
-            };
+            let (id, a11y_id, text) = (
+                "vm-empty-state",
+                "panel.device.vm-empty",
+                "No Mac VMs found on your nodes",
+            );
             card = card.child(
                 div()
                     .id(id)
@@ -1106,140 +1047,76 @@ impl DevicePanel {
                     .test_support(),
             );
         }
-        for (idx, entry) in self.vm.entries.iter().enumerate() {
-            let candidate = entry.candidate.clone();
-            let slug = vm_slug(&candidate.key);
-            match &entry.outcome {
-                VmProbeOutcome::Usable(status) => {
-                    let mut subtitle =
-                        vec![candidate.host.clone().unwrap_or_else(|| "Orbit".to_owned())];
-                    if candidate.current {
-                        subtitle.push("this thread".to_owned());
-                    }
-                    subtitle.push(if status.socket_present {
-                        "Screen ready".to_owned()
-                    } else {
-                        "Factory Portal not loaded".to_owned()
-                    });
-                    let entity_open = entity.clone();
-                    card = card.child(
-                        h_flex()
-                            .id(SharedString::from(format!("vm-row-{slug}")))
-                            .a11y_button(
-                                SharedString::from(format!("panel.device.vm.{slug}")),
-                                SharedString::from(format!("Open {} screen", candidate.label)),
-                            )
-                            .w_full()
+        for (idx, candidate) in self.vm.entries.iter().enumerate() {
+            let instance_id = candidate.instance_id;
+            let mut subtitle = vec![candidate.host.clone().unwrap_or_else(|| "Orbit".to_owned())];
+            if candidate.current {
+                subtitle.push("this thread".to_owned());
+            }
+            subtitle.push("Screen ready".to_owned());
+            let entity_open = entity.clone();
+            card = card.child(
+                h_flex()
+                    .id(SharedString::from(format!("vm-row-{instance_id}")))
+                    .a11y_button(
+                        SharedString::from(format!("panel.device.vm.{instance_id}")),
+                        SharedString::from(format!("Open {} screen", candidate.label)),
+                    )
+                    .w_full()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(to_hsla(tokens.shell_highlight)))
+                    .when(idx > 0, |el| el.border_t_1().border_color(divider))
+                    .on_click(move |_, window, cx| {
+                        entity_open.update(cx, |p, cx| {
+                            // A fleet update may have removed the row since it was painted.
+                            if let Some(vm) =
+                                p.vm.entries.iter().find(|vm| vm.instance_id == instance_id)
+                            {
+                                p.vm_open(vm.clone(), window, cx);
+                            }
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .size(px(32.0))
                             .items_center()
-                            .gap(px(12.0))
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(to_hsla(tokens.shell_highlight)))
-                            .when(idx > 0, |el| el.border_t_1().border_color(divider))
-                            .on_click(move |_, window, cx| {
-                                let candidate = candidate.clone();
-                                entity_open.update(cx, |p, cx| p.vm_open(candidate, window, cx));
-                            })
+                            .justify_center()
+                            .rounded(px(CONTROL_RADIUS_PX))
+                            .border_1()
+                            .border_color(chrome::alpha(tokens.border, 0.60))
+                            .child(superhero_icon("superhero/desktop.svg", 16.0, muted)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .size(px(32.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(CONTROL_RADIUS_PX))
-                                    .border_1()
-                                    .border_color(chrome::alpha(tokens.border, 0.60))
-                                    .child(superhero_icon("superhero/desktop.svg", 16.0, muted)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(SM_TEXT_PX))
-                                            .line_height(px(SM_LINE_HEIGHT_PX))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(fg)
-                                            .child(entry.candidate.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(XS_TEXT_PX))
-                                            .line_height(px(XS_LINE_HEIGHT_PX))
-                                            .text_color(muted)
-                                            .child(subtitle.join(" · ")),
-                                    ),
-                            )
-                            .child(superhero_icon("superhero/arrow-up-right.svg", 16.0, muted))
-                            .test_support(),
-                    );
-                }
-                VmProbeOutcome::Connecting | VmProbeOutcome::Rejected(_) => {
-                    let reason = entry.outcome.reason_label().unwrap_or("No screen view");
-                    let icon = if matches!(entry.outcome, VmProbeOutcome::Connecting) {
-                        "superhero/spinner.svg"
-                    } else {
-                        "superhero/desktop.svg"
-                    };
-                    let mut detail = Vec::with_capacity(2);
-                    if let Some(host) = &candidate.host {
-                        detail.push(host.clone());
-                    }
-                    detail.push(reason.to_owned());
-                    let detail_text = detail.join(" · ");
-                    card = card.child(
-                        h_flex()
-                            .id(SharedString::from(format!("vm-row-{slug}")))
-                            .a11y(
-                                gpui_kit::Role::Status,
-                                SharedString::from(format!("panel.device.vm.{slug}")),
-                                SharedString::from(format!("{} · {reason}", candidate.label)),
-                            )
-                            .w_full()
-                            .items_center()
-                            .gap(px(10.0))
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .when(idx > 0, |el| el.border_t_1().border_color(divider))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .size(px(24.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(CONTROL_RADIUS_PX))
-                                    .border_1()
-                                    .border_color(chrome::alpha(tokens.border, 0.40))
-                                    .child(superhero_icon(icon, 13.0, muted.opacity(0.65))),
+                                    .truncate()
+                                    .text_size(px(SM_TEXT_PX))
+                                    .line_height(px(SM_LINE_HEIGHT_PX))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(candidate.label.clone()),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .truncate()
                                     .text_size(px(XS_TEXT_PX))
                                     .line_height(px(XS_LINE_HEIGHT_PX))
                                     .text_color(muted)
-                                    .child(entry.candidate.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(XS_TEXT_PX))
-                                    .line_height(px(XS_LINE_HEIGHT_PX))
-                                    .text_color(muted.opacity(0.80))
-                                    .child(detail_text),
-                            )
-                            .test_support(),
-                    );
-                }
-            }
+                                    .child(subtitle.join(" · ")),
+                            ),
+                    )
+                    .child(superhero_icon("superhero/arrow-up-right.svg", 16.0, muted))
+                    .test_support(),
+            );
         }
 
         let entity_refresh = entity;
@@ -1256,14 +1133,10 @@ impl DevicePanel {
             .child(
                 compact_outline_button(
                     "vm-refresh-list",
-                    Some(if self.vm.probing {
-                        "superhero/spinner.svg"
-                    } else {
-                        "superhero/refresh.svg"
-                    }),
+                    Some("superhero/refresh.svg"),
                     "Refresh",
                     tokens,
-                    self.vm.probing,
+                    false,
                     move |_, _, cx| entity_refresh.update(cx, |p, cx| p.vm_find(cx)),
                 )
                 .test_support(),
@@ -1532,6 +1405,7 @@ impl DevicePanel {
                 toolbar_actions.child(button("vm-reconnect", "Reconnect", false, |p, cx| {
                     if matches!(p.vm.status, VmStatus::Disconnected(_)) {
                         p.vm_stop_stream(cx);
+                        p.vm.status = VmStatus::Connecting(None);
                         p.vm_sync_stream(cx);
                     } else if let Some(stream) = p.vm.stream.as_ref() {
                         stream.reconnect_now();
@@ -1694,6 +1568,13 @@ impl DevicePanel {
         if let Some((message, is_error)) = notice {
             column = column.child(
                 div()
+                    .id("vm-notice")
+                    .a11y(
+                        gpui_kit::Role::Status,
+                        "panel.device.vm-notice",
+                        message.clone(),
+                    )
+                    .test_support()
                     .w_full()
                     .flex_shrink_0()
                     .px(px(12.0))
@@ -1713,7 +1594,7 @@ impl DevicePanel {
 
     /// A small "Find VMs" button for the device list footer while no VM section is shown.
     pub(super) fn render_vm_refresh_hint(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
-        if !self.vm.entries.is_empty() || self.vm.probing || self.vm.searched {
+        if !self.vm.entries.is_empty() || self.vm.searched {
             return None;
         }
         let entity = cx.entity();
@@ -1857,33 +1738,5 @@ impl PaintableFrame {
         window.paint_surface(fitted, self.buffer);
         #[cfg(not(target_os = "macos"))]
         let _ = (fitted, window);
-    }
-}
-
-/// An AX/element id slug for an environment key (an Orbit id or a URL).
-fn vm_slug(key: &str) -> String {
-    let mut slug = String::with_capacity(key.len());
-    for c in key.chars() {
-        if c.is_ascii_alphanumeric() {
-            slug.push(c.to_ascii_lowercase());
-        } else if !slug.ends_with('-') {
-            slug.push('-');
-        }
-    }
-    slug.trim_matches('-').to_owned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slugs_environment_keys() {
-        assert_eq!(vm_slug("env_01ABC"), "env-01abc", "ids keep their letters");
-        assert_eq!(
-            vm_slug("https://vm.example:4100/"),
-            "https-vm-example-4100",
-            "URLs become dotted-id safe"
-        );
     }
 }

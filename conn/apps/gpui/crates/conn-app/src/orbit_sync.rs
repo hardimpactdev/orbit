@@ -38,7 +38,8 @@ pub(crate) struct OrbitFetchResult {
     pub(crate) node: OrbitNode,
     pub(crate) profiles: Vec<OrbitProfile>,
     pub(crate) settings: Option<OrbitProfileSettings>,
-    pub(crate) fleet: OrbitFleet,
+    /// Absent on periodic profile checks. Fleet changes have their own realtime event.
+    pub(crate) fleet: Option<OrbitFleet>,
     /// The Hub's `project-sync` read that went with this fetch: `None` when none was asked for,
     /// an error when it failed (the last valid snapshot stays applied).
     pub(crate) project_sync: Option<ProjectSyncRead>,
@@ -587,6 +588,9 @@ pub(crate) struct OrbitSyncState {
     pub(crate) node: Option<OrbitNode>,
     pub(crate) profiles: Vec<OrbitProfile>,
     pub(crate) fleet: OrbitFleet,
+    /// Shared by event-driven fleet refreshes and per-viewer token requests.
+    pub(crate) fleet_client: Option<OrbitFleetClient>,
+    pub(crate) fleet_generation: u64,
     pub(crate) sessions: OrbitSessionStore,
     pub(crate) active_server_id: Option<String>,
     pub(crate) connecting_server_id: Option<String>,
@@ -655,6 +659,8 @@ impl Default for OrbitSyncState {
             node: None,
             profiles: Vec::new(),
             fleet: OrbitFleet::default(),
+            fleet_client: None,
+            fleet_generation: 0,
             sessions,
             active_server_id: None,
             connecting_server_id: None,
@@ -828,6 +834,13 @@ impl OrbitSyncState {
         Some((effects, app_backup, desktop_backup))
     }
 
+    pub(crate) fn fleet_client(&mut self) -> Option<OrbitFleetClient> {
+        if self.fleet_client.is_none() && !cfg!(test) {
+            self.fleet_client = OrbitFleetClient::live().ok();
+        }
+        self.fleet_client.clone()
+    }
+
     pub(crate) fn apply_fleet(&mut self, mut fleet: OrbitFleet) {
         let mut new_instance = false;
         for target in &fleet.instances {
@@ -861,7 +874,9 @@ impl OrbitSyncState {
         }
         self.node = Some(result.node.clone());
         self.profiles = result.profiles;
-        self.apply_fleet(result.fleet);
+        if let Some(fleet) = result.fleet {
+            self.apply_fleet(fleet);
+        }
 
         let Some(profile) = result.node.profile else {
             self.status = OrbitSyncStatus::Unbound {
@@ -1358,7 +1373,20 @@ async fn read_after_me(
     };
     let ((profiles, profiles_ms), (fleet, fleet_ms), settings) = tokio::join!(
         timed(client.profiles()),
-        timed(fleet_client.list_fleet(Some(&node.name))),
+        timed(async {
+            // ProfileChanged also fires on the fallback timer while NATS is offline.
+            // FleetChanged handles both live instance changes and reconnect catch-up.
+            if matches!(trigger, ProfileTrigger::Renewal | ProfileTrigger::Realtime) {
+                None
+            } else {
+                Some(
+                    fleet_client
+                        .list_fleet(Some(&node.name))
+                        .await
+                        .unwrap_or_default(),
+                )
+            }
+        }),
         settings_then_project_sync,
     );
     let (settings, settings_ms, project_sync, project_sync_ms) = settings?;
@@ -1375,7 +1403,7 @@ async fn read_after_me(
         node,
         profiles: profiles.unwrap_or_default(),
         settings,
-        fleet: fleet.unwrap_or_default(),
+        fleet,
         confirmed,
         project_sync,
     })
@@ -1716,16 +1744,6 @@ pub(crate) mod agent_link_gateway {
             .get(&task_id)
             .cloned()
     }
-}
-
-/// Refreshes only the Orbit Nodes & Instances fleet from `gateway.orbit` (called on Orbit NATS
-/// `FleetChanged` notices so waking/stopping Instances updates live without polling).
-pub(crate) async fn fetch_orbit_fleet(
-    local_node_name: Option<String>,
-) -> Result<OrbitFleet, ProfileError> {
-    let client =
-        OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    client.list_fleet(local_node_name.as_deref()).await
 }
 
 /// Requests Orbit to wake a stopped Instance (`POST /api/v1/instances/{id}/wake`).
@@ -2396,6 +2414,20 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn device_inventory_is_not_polled_by_profile_timers() {
+        for trigger in [ProfileTrigger::Renewal, ProfileTrigger::Realtime] {
+            let gateway = Arc::new(CountedHub::default());
+            let mut node = panel_fetch(7, 1, json!([])).node;
+            node.profile = None;
+            let result =
+                futures::executor::block_on(read_after_me(gateway.clone(), node, 0, None, trigger))
+                    .unwrap();
+            assert!(result.fleet.is_none());
+            assert_eq!(gateway.reads(), 1, "only the profiles request");
+        }
+    }
+
     /// A fetch whose settings read fails never reaches `project-sync`: the reader's cache is
     /// neither confirmed nor written, and the fetch fails as before.
     #[test]
@@ -2459,7 +2491,7 @@ pub(crate) mod tests {
                 profile_channel: None,
             },
             profiles: Vec::new(),
-            fleet: OrbitFleet::default(),
+            fleet: Some(OrbitFleet::default()),
             project_sync: None,
             confirmed: None,
             settings: Some(OrbitProfileSettings {
@@ -2574,7 +2606,7 @@ pub(crate) mod tests {
             },
             profiles: Vec::new(),
             settings: None,
-            fleet: OrbitFleet::default(),
+            fleet: Some(OrbitFleet::default()),
             project_sync: None,
             confirmed: None,
         };
