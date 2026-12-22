@@ -1082,7 +1082,7 @@ pub(super) fn the_grace_queue_rechecks_and_bounds_waiting_requests() {
     std::thread::sleep(Duration::from_millis(200));
     let mut moved = config.clone();
     moved.upstream_key = Some("u2".into());
-    attach_with(&mut c, session.session_id, Some(moved));
+    attach_with(&mut c, session.session_id, Some(moved.clone()));
     let (status, body) = queued.join().expect("join");
     assert_eq!(
         (status, body["kind"].clone()),
@@ -1090,6 +1090,22 @@ pub(super) fn the_grace_queue_rechecks_and_bounds_waiting_requests() {
         "{body}"
     );
     assert_quiet(&mut c, Duration::from_millis(300), is_forward);
+
+    // The same upstream under another context (the panel changed threads while its link was
+    // down): the attachment's configuration applies before the queue runs, so it is refused.
+    let mut c2 = connect(&options);
+    let queued = call_later(&session, "POST", "/conn/rpc", rpc("pullRequests.list"));
+    std::thread::sleep(Duration::from_millis(200));
+    let mut retargeted = moved;
+    retargeted.context_key = Some("ctx-2".into());
+    attach_with(&mut c2, session.session_id, Some(retargeted));
+    let (status, body) = queued.join().expect("join");
+    assert_eq!(
+        (status, body["kind"].clone()),
+        (409, json!("context_changed")),
+        "{body}"
+    );
+    assert_quiet(&mut c2, Duration::from_millis(300), is_forward);
 
     // The grant revoked while it waited: 403.
     let mut d = connect(&options);

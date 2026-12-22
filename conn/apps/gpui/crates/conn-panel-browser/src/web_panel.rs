@@ -1170,9 +1170,15 @@ pub struct WebPanelHost {
     owner_panel_key: String,
     /// The transport, for `Drop`.
     transport: Option<Arc<dyn crate::panel_session::ServiceTransport>>,
-    /// The upstream streams the session's `/conn/events` relay: the owner's server refreshes
-    /// and shell updates, and the Orbit Tasks feed.
-    upstream_pump: Option<tokio::task::JoinHandle<()>>,
+    /// Stops the pump relaying the upstream streams to the session's `/conn/events`: the
+    /// owner's server refreshes and shell updates, and the Orbit Tasks feed. Dropping it ends
+    /// the pump cooperatively, so it cancels its server streams on the way out.
+    upstream_stop: Option<oneshot::Sender<()>>,
+    /// Whether the session's connection ended and the session waits to be attached again. The
+    /// session and the page stay; nothing names the session to the service meanwhile.
+    session_suspended: bool,
+    /// The connection the session is attached on; `None` while suspended.
+    session_link: Option<crate::panel_service::ConnectionId>,
     orbit_tasks: Option<Arc<crate::orbit_tasks::OrbitTasksRuntime>>,
     /// The MCP context the session was last given, and whether its editor is on screen.
     mcp_context: Option<conn_panel_service_proto::McpContextConfig>,
@@ -1244,18 +1250,24 @@ impl EventEmitter<WebPanelEvent> for WebPanelHost {}
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
         self.detach_preview();
-        if let Some(pump) = self.upstream_pump.take() {
-            pump.abort();
-        }
+        self.stop_upstream_pump();
         // A panel that goes without its tab closing (its owner went, the app quit) ends its
         // session, unless this Commander detached for the next one, which reattaches to it.
-        if let (Some(session), Some(transport)) = (self.session.take(), self.transport.take())
-            && !transport.detaching()
+        // Only on the connection the session is attached on: a suspended session is closed by
+        // the hub when the link comes back to the same service, and never on another.
+        if let (Some(session), Some(transport), Some(link)) = (
+            self.session.take(),
+            self.transport.take(),
+            self.session_link.take(),
+        ) && !transport.detaching()
         {
-            let _ = transport.send(ShellToService::CloseSession {
-                request_id: conn_panel_service_proto::RequestId(0),
-                session_id: session.session_id,
-            });
+            let _ = transport.send_on(
+                link,
+                ShellToService::CloseSession {
+                    request_id: conn_panel_service_proto::RequestId(0),
+                    session_id: session.session_id,
+                },
+            );
         }
     }
 }
@@ -1275,6 +1287,50 @@ impl fmt::Debug for WebPanelHost {
 pub enum ToolCallContextScope {
     Any,
     Bound,
+}
+
+/// The keys a forwarded request was made under, as the service reports them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ForwardKeys {
+    pub upstream_key: Option<String>,
+    pub context_key: Option<String>,
+}
+
+/// A reattachment under way: what its answer is checked against.
+struct Reattach {
+    session_id: BridgeSessionId,
+    generation: u64,
+    connection: crate::panel_service::ConnectionId,
+    /// The bridge the page uses: a session answering with another one is not the page's.
+    base_url: String,
+    /// What was sent, so a change made meanwhile follows.
+    sent_config: SessionConfig,
+}
+
+impl Reattach {
+    /// The panel went before the answer: an attached session is closed where it was attached;
+    /// one whose connection ended waits for the next link (which closes it there).
+    fn host_gone(
+        &self,
+        reply: crate::panel_session::Reply,
+        host: gpui_kit::WeakEntity<WebPanelHost>,
+        cx: &mut gpui_kit::App,
+    ) {
+        match reply {
+            crate::panel_session::Reply::Session(_) => {
+                crate::panel_session::PanelSessions::close_on(
+                    Some(self.connection),
+                    self.session_id,
+                    None,
+                    cx,
+                );
+            }
+            crate::panel_session::Reply::Error { code: None, .. } => {
+                crate::panel_session::PanelSessions::reattach_later(self.session_id, host, cx);
+            }
+            _ => crate::panel_session::PanelSessions::forget_session(self.session_id, cx),
+        }
+    }
 }
 
 /// What a page's view is made from.
@@ -1430,7 +1486,9 @@ impl WebPanelHost {
             recovered: None,
             owner_panel_key,
             transport: None,
-            upstream_pump: None,
+            upstream_stop: None,
+            session_suspended: false,
+            session_link: None,
             orbit_tasks,
             mcp_context: None,
             mcp_visible: false,
@@ -1831,6 +1889,9 @@ impl WebPanelHost {
             self.recovered = Some(snapshot.config.clone());
         }
         self.session = Some(snapshot);
+        self.session_suspended = false;
+        // The reply being handled came on the hub's connection: the session is attached there.
+        self.session_link = crate::panel_session::PanelSessions::connection(cx);
         self.replace_view(cx);
         // The service holds this Commander's configuration now (keeping the recorded page until
         // the view decides).
@@ -1958,11 +2019,8 @@ impl WebPanelHost {
         self.update_session(cx);
     }
 
-    /// Sends the configuration the panel wants now.
-    fn update_session(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(session_id) = self.session.as_ref().map(|s| s.session_id) else {
-            return;
-        };
+    /// The configuration the panel wants the service to hold now.
+    fn wanted_config(&self, cx: &gpui_kit::App) -> SessionConfig {
         let mut config = self.session_config(cx);
         if let Some(recorded) = &self.recovered {
             // Until the view decides, the page recorded stays recorded.
@@ -1971,15 +2029,52 @@ impl WebPanelHost {
             config.cef_nav_seq = recorded.cef_nav_seq;
             config.cef_host_incarnation = recorded.cef_host_incarnation;
         }
+        config
+    }
+
+    /// The attached session's id: `None` while there is none, or while it is suspended.
+    fn attached_session(&self) -> Option<BridgeSessionId> {
+        self.session
+            .as_ref()
+            .filter(|_| !self.session_suspended)
+            .map(|session| session.session_id)
+    }
+
+    /// Sends `make`'s session command on the session's connection only, with its reply to
+    /// [`WebPanelHost::session_reply`]. Nothing is sent while suspended or once that connection
+    /// ended: the reattachment carries the configuration the panel wants then.
+    fn session_request(
+        &self,
+        session_id: BridgeSessionId,
+        make: impl FnOnce(conn_panel_service_proto::RequestId) -> ShellToService + 'static,
+        cx: &mut Context<'_, Self>,
+    ) {
         let host = cx.entity().downgrade();
-        crate::panel_session::PanelSessions::request(
+        let sent = crate::panel_session::PanelSessions::request_on(
+            self.session_link,
+            make,
+            move |reply, cx| {
+                let _ = host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
+            },
+            cx,
+        );
+        if sent.is_err() {
+            log::debug!("panel session {session_id:?}: its connection ended; not updated");
+        }
+    }
+
+    /// Sends the configuration the panel wants now.
+    fn update_session(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(session_id) = self.attached_session() else {
+            return;
+        };
+        let config = self.wanted_config(cx);
+        self.session_request(
+            session_id,
             move |request_id| ShellToService::UpdateSession {
                 request_id,
                 session_id,
                 config,
-            },
-            move |reply, cx| {
-                let _ = host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
             },
             cx,
         );
@@ -2013,8 +2108,14 @@ impl WebPanelHost {
     /// session (a new bearer) and a new view.
     fn replace_session(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(session) = self.session.take() {
-            crate::panel_session::PanelSessions::close(session.session_id, cx);
+            crate::panel_session::PanelSessions::close_on(
+                self.session_link.take(),
+                session.session_id,
+                None,
+                cx,
+            );
         }
+        self.session_suspended = false;
         self.stop_upstream_pump();
         self.recovered = None;
         self.open_session(cx);
@@ -2029,10 +2130,170 @@ impl WebPanelHost {
         if let Some(session) = self.session.take() {
             crate::panel_session::PanelSessions::forget_session(session.session_id, cx);
         }
+        self.session_suspended = false;
+        self.session_link = None;
         self.stop_upstream_pump();
         self.recovered = None;
         self.live_tools = None;
         self.open_session(cx);
+    }
+
+    /// The connection to the service ended; the service may still hold the session through its
+    /// grace. The session and the page stay as they are (no new view), but nothing names the
+    /// session to the service until it is attached again: the upstream pump stops (cancelling
+    /// its server streams) and every session command is held back.
+    pub(crate) fn link_lost(&mut self, _cx: &mut Context<'_, Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        self.session_suspended = true;
+        self.session_link = None;
+        self.stop_upstream_pump();
+    }
+
+    /// Whether the session waits to be attached again after its connection ended.
+    #[must_use]
+    pub fn session_suspended(&self) -> bool {
+        self.session_suspended
+    }
+
+    /// The same service answered on `connection` after the link ended: attach `session_id`
+    /// again in place, keeping the page. The record the host kept decides first, since an
+    /// attachment with a configuration overwrites what the service recorded: another owner's
+    /// session is only forgotten; a session whose host no longer fits is closed. The
+    /// attachment carries the configuration the panel wants now, so the service applies it
+    /// before it runs the calls its pages queued during the grace (a call made under another
+    /// context gets `409 context_changed`).
+    pub(crate) fn reattach(
+        &mut self,
+        session_id: BridgeSessionId,
+        connection: crate::panel_service::ConnectionId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let held = self.session.clone().filter(|session| {
+            self.wants_session && self.session_suspended && session.session_id == session_id
+        });
+        let Some(existing) = held else {
+            // Given up while the link was down (the tab closed): an orphan on this service.
+            crate::panel_session::PanelSessions::close_on(
+                Some(connection),
+                session_id,
+                Some(cx.entity().downgrade()),
+                cx,
+            );
+            return;
+        };
+        if existing.config.owner_panel_key.as_deref() != Some(self.owner_panel_key.as_str()) {
+            // Someone else's: never closed, never taken over. Only the record goes.
+            self.session_lost(cx);
+            return;
+        }
+        let fits = existing.config.host_compat_fingerprint.as_deref()
+            == Some(self.host_fingerprint(Some(&existing.base_url())).as_str());
+        if !fits {
+            self.session = None;
+            crate::panel_session::PanelSessions::close_on(Some(connection), session_id, None, cx);
+            self.session_lost(cx);
+            return;
+        }
+        let generation = self.session_generation;
+        let config = self.wanted_config(cx);
+        let sent_config = config.clone();
+        let base_url = existing.base_url();
+        let host = cx.entity().downgrade();
+        let answer_host = host.clone();
+        let sent = crate::panel_session::PanelSessions::request_on(
+            Some(connection),
+            move |request_id| ShellToService::AttachSession {
+                request_id,
+                session_id,
+                config: Some(config),
+            },
+            move |reply, cx| {
+                let attach = Reattach {
+                    session_id,
+                    generation,
+                    connection,
+                    base_url,
+                    sent_config,
+                };
+                let Some(entity) = answer_host.upgrade() else {
+                    Reattach::host_gone(&attach, reply, answer_host, cx);
+                    return;
+                };
+                entity.update(cx, |host, cx| host.reattached(&attach, reply, cx));
+            },
+            cx,
+        );
+        if sent.is_err() {
+            // The connection ended again: the next one tries again.
+            crate::panel_session::PanelSessions::reattach_later(session_id, host, cx);
+        }
+    }
+
+    /// The answer to a reattachment.
+    fn reattached(
+        &mut self,
+        attach: &Reattach,
+        reply: crate::panel_session::Reply,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let session_id = attach.session_id;
+        match reply {
+            crate::panel_session::Reply::Session(snapshot) => {
+                let current = self.wants_session
+                    && self.session_suspended
+                    && self.session_generation == attach.generation
+                    && self.session_id() == Some(session_id)
+                    && snapshot.session_id == session_id
+                    && snapshot.base_url() == attach.base_url;
+                if !current {
+                    // Closed, dropped or superseded meanwhile, or its bridge moved: the session
+                    // is closed where it was attached, and never resurrected.
+                    crate::panel_session::PanelSessions::close_on(
+                        Some(attach.connection),
+                        session_id,
+                        None,
+                        cx,
+                    );
+                    if self.wants_session && self.session_id() == Some(session_id) {
+                        self.session = None;
+                        self.session_lost(cx);
+                    }
+                    return;
+                }
+                crate::panel_session::PanelSessions::register(
+                    session_id,
+                    cx.entity().downgrade(),
+                    cx,
+                );
+                self.session_suspended = false;
+                self.session_link = Some(attach.connection);
+                self.session = Some(snapshot);
+                self.start_upstream_pump(cx);
+                // Whatever changed while the attachment was under way goes now.
+                if self.wanted_config(cx) != attach.sent_config {
+                    self.update_session(cx);
+                }
+            }
+            crate::panel_session::Reply::Error { code: None, .. } => {
+                // The connection ended before the answer: the next one tries again.
+                crate::panel_session::PanelSessions::reattach_later(
+                    session_id,
+                    cx.entity().downgrade(),
+                    cx,
+                );
+            }
+            _ => {
+                // The service refused it (unknown, ambiguous scope...): only this panel starts
+                // over.
+                crate::panel_session::PanelSessions::forget_session(session_id, cx);
+                if self.session_id() == Some(session_id) {
+                    self.session = None;
+                    self.session_lost(cx);
+                }
+            }
+        }
     }
 
     /// The session's id, while it has one.
@@ -2046,19 +2307,41 @@ impl WebPanelHost {
     pub(crate) fn forward(
         &mut self,
         forward_id: conn_panel_service_proto::ForwardedRequestId,
+        keys: ForwardKeys,
         request: conn_panel_service_proto::ForwardKind,
+        handle: crate::panel_service::ReplyHandle,
         cx: &mut Context<'_, Self>,
     ) {
         use conn_panel_service_proto::{ForwardKind, ForwardOutcome};
+        // Only ever back on the connection the request came on: after it ended, the answer is
+        // dropped (a later service may number its forwards from 1 again).
         let reply =
             move |outcome: ForwardOutcome,
                   transport: &Arc<dyn crate::panel_session::ServiceTransport>| {
-                let _ = transport.send(ShellToService::ForwardReply {
-                    forward_id,
-                    outcome,
-                });
+                let _ = transport.send_on(
+                    handle.connection(),
+                    ShellToService::ForwardReply {
+                        forward_id,
+                        outcome,
+                    },
+                );
             };
         let transport = crate::panel_session::PanelSessions::transport(cx);
+        let stale =
+            |key: &Option<String>, current: String| key.as_ref().is_some_and(|key| *key != current);
+        if self.session_suspended
+            || self.session_link != Some(handle.connection())
+            || stale(&keys.upstream_key, self.upstream_key())
+            || stale(&keys.context_key, self.context_key())
+        {
+            reply(
+                ForwardOutcome::Forbidden {
+                    message: "Panel context changed".into(),
+                },
+                &transport,
+            );
+            return;
+        }
         let capabilities = self.config.bridge_config().capabilities;
         match request {
             ForwardKind::HostAction { action } => {
@@ -2174,7 +2457,7 @@ impl WebPanelHost {
     /// session's `/conn/events` streams, for a panel holding the bridge switch.
     fn start_upstream_pump(&mut self, cx: &mut Context<'_, Self>) {
         self.stop_upstream_pump();
-        let Some(session_id) = self.session_id() else {
+        let (Some(session_id), Some(link)) = (self.attached_session(), self.session_link) else {
             return;
         };
         if !super::web_host_bridge::bridge_enabled(&self.config.bridge_config().capabilities) {
@@ -2187,23 +2470,28 @@ impl WebPanelHost {
         let transport = Arc::downgrade(&crate::panel_session::PanelSessions::transport(cx));
         let connection = self.connection_tx.subscribe();
         let orbit_tasks = self.orbit_tasks.clone();
-        self.upstream_pump = Some(conn_ui::RT.spawn(upstream_pump(
+        let (stop, stopped) = oneshot::channel();
+        // Detached: it ends on its own once `stop` goes, after cancelling its streams.
+        drop(conn_ui::RT.spawn(upstream_pump(
             session_id,
+            link,
             transport,
             connection,
             orbit_tasks,
+            stopped,
         )));
+        self.upstream_stop = Some(stop);
     }
 
+    /// Ends the upstream pump cooperatively: it cancels its server streams and returns.
     fn stop_upstream_pump(&mut self) {
-        if let Some(pump) = self.upstream_pump.take() {
-            pump.abort();
-        }
+        drop(self.upstream_stop.take());
     }
 
     fn notify_nodes_input(&self, cx: &mut Context<'_, Self>) {
-        if let Some(session_id) = self.session_id() {
-            crate::panel_session::PanelSessions::send(
+        if let Some(session_id) = self.attached_session() {
+            crate::panel_session::PanelSessions::send_on(
+                self.session_link,
                 ShellToService::NotifyNodesUserInput {
                     session_id,
                     input_monotonic_ms: conn_web::monotonic_clock_ms(),
@@ -2214,14 +2502,8 @@ impl WebPanelHost {
     }
 
     fn revoke_nodes(&self, reason: &str, cx: &mut Context<'_, Self>) {
-        if let Some(session_id) = self.session_id() {
-            crate::panel_session::PanelSessions::send(
-                ShellToService::RevokeNodes {
-                    session_id,
-                    reason: reason.to_owned(),
-                },
-                cx,
-            );
+        if let Some(session_id) = self.attached_session() {
+            self.revoke_nodes_for(session_id, reason, cx);
         }
     }
 
@@ -2246,9 +2528,9 @@ impl WebPanelHost {
                 true
             }
         });
-        if changed {
+        if changed && !self.session_suspended {
             self.update_session(cx);
-            if self.upstream_pump.is_none() {
+            if self.upstream_stop.is_none() {
                 self.start_upstream_pump(cx);
             }
         }
@@ -2735,7 +3017,8 @@ impl WebPanelHost {
     /// then gets a new session and view.
     #[cfg(feature = "panel-api")]
     fn update_requests_scope(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(session_id) = self.session_id() else {
+        let Some(session_id) = self.attached_session() else {
+            // A suspended session gets the scope with its reattachment.
             return;
         };
         if let Some(scope) = &self.context.requests_scope
@@ -2745,15 +3028,12 @@ impl WebPanelHost {
             log::warn!("could not migrate saved API requests: {error}");
         }
         let scope = self.requests_scope_config();
-        let host = cx.entity().downgrade();
-        crate::panel_session::PanelSessions::request(
+        self.session_request(
+            session_id,
             move |request_id| ShellToService::UpdateRequestsScope {
                 request_id,
                 session_id,
                 scope,
-            },
-            move |reply, cx| {
-                let _ = host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
             },
             cx,
         );
@@ -2777,6 +3057,12 @@ impl WebPanelHost {
     #[cfg(any(test, feature = "test-support"))]
     pub fn views_for_test(&self) -> usize {
         self.views_for_test
+    }
+
+    /// Whether the upstream pump runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn upstream_pumping_for_test(&self) -> bool {
+        self.upstream_stop.is_some()
     }
 
     /// The session configuration the panel would send now.
@@ -2816,13 +3102,20 @@ impl WebPanelHost {
             return;
         };
         let session_id = session.session_id;
-        // The flush below can outlast the service: close only the session this lease names.
-        let lease = crate::panel_session::PanelSessions::lease(session_id, cx);
         self.session_generation += 1;
-        self.revoke_nodes_for(session_id, "Panel closed", cx);
+        let link = self.session_link.take();
+        if std::mem::take(&mut self.session_suspended) {
+            // Its connection ended: nothing goes out now. The hub closes the session when the
+            // link comes back to the same service, and nowhere else.
+            return;
+        }
+        // The flush below can outlast the connection: close only on the one this lease names.
+        let lease = crate::panel_session::SessionLease::new(session_id, link);
+        self.revoke_nodes_on(link, session_id, "Panel closed", cx);
         let surface = self.surface.clone();
         let cdp = self.tool_cdp(cx);
-        crate::panel_session::PanelSessions::request(
+        let sent = crate::panel_session::PanelSessions::request_on(
+            link,
             move |request_id| ShellToService::BeginRequestsClose {
                 request_id,
                 session_id,
@@ -2861,6 +3154,11 @@ impl WebPanelHost {
             },
             cx,
         );
+        if sent.is_err() {
+            // The connection ended under it: the hub closes the session when the link comes
+            // back to the same service.
+            log::debug!("panel session {session_id:?}: its connection ended before the close");
+        }
     }
 
     fn revoke_nodes_for(
@@ -2869,7 +3167,19 @@ impl WebPanelHost {
         reason: &str,
         cx: &mut Context<'_, Self>,
     ) {
-        crate::panel_session::PanelSessions::send(
+        self.revoke_nodes_on(self.session_link, session_id, reason, cx);
+    }
+
+    /// Revokes the session's Nodes grants on `link` only.
+    fn revoke_nodes_on(
+        &self,
+        link: Option<crate::panel_service::ConnectionId>,
+        session_id: BridgeSessionId,
+        reason: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        crate::panel_session::PanelSessions::send_on(
+            link,
             ShellToService::RevokeNodes {
                 session_id,
                 reason: reason.to_owned(),
@@ -2900,18 +3210,16 @@ impl WebPanelHost {
             return;
         }
         self.mcp_context = context.clone();
-        let Some(session_id) = self.session_id() else {
+        // A suspended session gets it with its reattachment.
+        let Some(session_id) = self.attached_session() else {
             return;
         };
-        let host = cx.entity().downgrade();
-        crate::panel_session::PanelSessions::request(
+        self.session_request(
+            session_id,
             move |request_id| ShellToService::SetMcpContext {
                 request_id,
                 session_id,
                 context,
-            },
-            move |reply, cx| {
-                let _ = host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
             },
             cx,
         );
@@ -2932,17 +3240,14 @@ impl WebPanelHost {
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         if self.mcp_visible != visible {
             self.mcp_visible = visible;
-            if let Some(session_id) = self.session_id() {
-                let host = cx.entity().downgrade();
-                crate::panel_session::PanelSessions::request(
+            // A suspended session gets it with its reattachment.
+            if let Some(session_id) = self.attached_session() {
+                self.session_request(
+                    session_id,
                     move |request_id| ShellToService::SetMcpEditorVisible {
                         request_id,
                         session_id,
                         visible,
-                    },
-                    move |reply, cx| {
-                        let _ =
-                            host.update(cx, |host, cx| host.session_reply(session_id, reply, cx));
                     },
                     cx,
                 );
