@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::approvals::FfiPendingApproval;
+use crate::model_picker::selection_instance;
 use crate::questions::FfiPendingQuestion;
 use conn_client::{ClientError, ConnectionStatus, Credential, commands::format_client_error};
 use conn_contract::{
@@ -606,6 +607,11 @@ pub struct FfiThreadSnapshot {
     pub title: Option<String>,
     pub branch: Option<String>,
     pub model_label: Option<String>,
+    #[serde(default)]
+    pub model_instance_id: Option<String>,
+    /// Only the active attempt's reported model, independent of catalog refreshes.
+    #[serde(default)]
+    pub active_executed_model: Option<String>,
     pub entries: Vec<FfiTimelineEntry>,
     /// Replies on their way from this device, in send order, under the queue (the device
     /// outbox). The thread's own row for one replaces it.
@@ -794,6 +800,7 @@ pub(crate) struct ThreadSnapshotMeta {
     pub title: Option<String>,
     pub branch: Option<String>,
     pub model_label: Option<String>,
+    pub model_instance_id: Option<String>,
     /// The open thread's shared state, from the same record as the header.
     pub open: crate::open_thread::FfiOpenThreadState,
 }
@@ -833,6 +840,10 @@ impl ThreadSnapshotMeta {
             title: non_empty_str(&thread.title),
             branch: thread.branch.as_deref().and_then(non_empty_str),
             model_label: non_empty_str(&model),
+            model_instance_id: selection_instance(
+                &thread.model_selection,
+                &thread.provider_instance_id,
+            ),
             open: crate::open_thread::FfiOpenThreadState::default(),
         }
     }
@@ -844,6 +855,10 @@ impl ThreadSnapshotMeta {
             title: non_empty_str(&thread.title),
             branch: thread.branch.as_deref().and_then(non_empty_str),
             model_label: non_empty_str(&model),
+            model_instance_id: selection_instance(
+                &thread.model_selection,
+                &thread.provider_instance_id,
+            ),
             open: crate::open_thread::FfiOpenThreadState::default(),
         }
     }
@@ -1464,6 +1479,8 @@ pub(crate) fn build_thread_snapshot(
         title: meta.and_then(|m| m.title.clone()),
         branch: meta.and_then(|m| m.branch.clone()),
         model_label: meta.and_then(|m| m.model_label.clone()),
+        model_instance_id: meta.and_then(|m| m.model_instance_id.clone()),
+        active_executed_model: thread.active_executed_model().map(str::to_owned),
         entries,
         feed_details,
         delegated_task_ids: completions.task_ids,
@@ -2445,6 +2462,7 @@ mod tests {
             title: Some("Fix build".to_owned()),
             branch: Some("feat/ios-spike".to_owned()),
             model_label: Some("claude-sonnet-4-5".to_owned()),
+            model_instance_id: Some("claudeAgent".to_owned()),
             open: crate::open_thread::FfiOpenThreadState::default(),
         };
 

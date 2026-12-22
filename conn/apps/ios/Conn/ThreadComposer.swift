@@ -13,8 +13,7 @@ struct ThreadComposerArea: View {
     /// An older window of the thread is on screen: nothing can be sent.
     let readingHistory: Bool
     let viewHeight: CGFloat
-    let modelDriver: String?
-    let modelLabel: String?
+    let model: ComposerModel
     let onModelChip: () -> Void
     let onSendReply: () -> Void
 
@@ -179,7 +178,7 @@ struct ThreadComposerArea: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Stop")
                         }
-                        ConnComposerModelChip(driver: modelDriver, modelLabel: modelLabel, action: onModelChip)
+                        ConnComposerModelChip(model: model, action: onModelChip)
                     }
                     .disabled(store.status != .connected)
                 }

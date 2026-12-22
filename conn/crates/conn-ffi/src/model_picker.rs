@@ -66,7 +66,9 @@ pub struct FfiModelPickerRow {
     pub instance_id: String,
     pub model: String,
     pub label: String,
-    /// The sub-provider, or empty.
+    pub version: Option<String>,
+    pub update_hint: Option<String>,
+    /// The concrete id for an explicit family release, otherwise the sub-provider or empty.
     pub subtitle: String,
     pub controls: Vec<FfiModelControl>,
     pub is_default: bool,
@@ -95,8 +97,12 @@ pub struct FfiModelPicker {
     pub loaded: bool,
     /// The thread's provider driver, for the chip's icon (`ProviderIcon`).
     pub selected_driver: Option<String>,
-    /// The thread's model name, for the chip's accessibility label.
+    /// Applied selection for the chip, independent of any pending edits.
     pub selected_label: Option<String>,
+    pub selected_version: Option<String>,
+    pub selected_update_hint: Option<String>,
+    /// The settings controls retain the exact selection, even for search-only releases.
+    pub editing_row: Option<FfiModelPickerRow>,
     pub sections: Vec<FfiModelPickerSection>,
     /// The sheet's confirm button saves (`Save`) rather than closes (`Done`).
     pub has_pending: bool,
@@ -136,6 +142,9 @@ impl FfiModelPicker {
             loaded: false,
             selected_driver: None,
             selected_label: None,
+            selected_version: None,
+            selected_update_hint: None,
+            editing_row: None,
             sections: Vec::new(),
             has_pending: false,
         }
@@ -189,13 +198,7 @@ impl PickerThread {
     ) -> Self {
         let non_empty = |value: &str| Some(value.to_owned()).filter(|value| !value.is_empty());
         Self {
-            instance_id: selection
-                .instance_id
-                .clone()
-                .flatten()
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .or_else(|| non_empty(provider_instance_id))
-                .filter(|id| !id.is_empty()),
+            instance_id: selection_instance(selection, provider_instance_id),
             model: selection.model.as_str().and_then(non_empty),
             started,
             options: selection
@@ -233,10 +236,20 @@ impl PickerThread {
         }
     }
 
-    fn applies(&self, model: &ModelOption) -> bool {
-        self.instance_id.as_deref() == Some(model.instance_id.as_str())
-            && self.model.as_deref() == Some(model.slug.as_str())
+    fn selection(&self) -> Option<(&str, &str)> {
+        Some((self.instance_id.as_deref()?, self.model.as_deref()?))
     }
+}
+
+pub(crate) fn selection_instance(selection: &ModelSelection, provider: &str) -> Option<String> {
+    selection
+        .instance_id
+        .as_ref()
+        .and_then(Option::as_ref)
+        .and_then(|value| value.as_str())
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!provider.is_empty()).then_some(provider))
+        .map(str::to_owned)
 }
 
 /// The sheet's view state that lives in Swift.
@@ -249,21 +262,46 @@ pub(crate) struct PickerInput<'a> {
     pub pending: Option<(&'a str, &'a str)>,
 }
 
-/// `buildThreadSettingsCatalogItems` over the thread's catalog: offered providers, minus hidden
-/// models, legacy models unless picked, and anything the search misses. Favorites, filters and
-/// sub-provider headers are not ported yet.
+/// Use the same selection and presentation as Desktop. A row's action is fixed at
+/// projection time, so clearing a search cannot turn a concrete pick into a family.
 pub(crate) fn build_model_picker(
     catalog: &ModelCatalog,
     loaded: bool,
     thread: &PickerThread,
     input: &PickerInput<'_>,
 ) -> FfiModelPicker {
-    let displayed = |m: &ModelOption| match input.pending {
-        Some((instance, model)) => m.instance_id == instance && m.slug == model,
-        None => thread.applies(m),
-    };
+    let current = thread.selection();
+    let editing = input.pending.or(current);
     let query = input.query.trim().to_lowercase();
     let narrowed = !query.is_empty();
+    let row = |m: &ModelOption, action: &str| {
+        let presentation = m.presentation();
+        let identity = (m.instance_id.as_str(), action);
+        FfiModelPickerRow {
+            instance_id: m.instance_id.clone(),
+            model: action.to_owned(),
+            label: presentation.label,
+            version: presentation.version,
+            update_hint: presentation.update_hint,
+            subtitle: if m.family.is_some() && action == m.slug {
+                m.slug.clone()
+            } else {
+                m.sub_provider.clone().unwrap_or_default()
+            },
+            is_default: m.is_default,
+            is_legacy: m.is_legacy,
+            selected: editing == Some(identity),
+            controls: model_controls(m, Some(&thread.options)),
+        }
+    };
+    let editing_row = editing.and_then(|(instance, action)| {
+        if !catalog.offers(instance, action) {
+            return None;
+        }
+        catalog
+            .selection_model(instance, action)
+            .map(|m| row(m, action))
+    });
 
     let sections = catalog
         .providers
@@ -274,14 +312,22 @@ pub(crate) fn build_model_picker(
                 .models
                 .iter()
                 .filter(|m| !catalog.is_hidden(m))
-                .filter(|m| !m.is_legacy || displayed(m))
-                .filter(|m| matches_query(m, &group.display_name, &query))
+                .filter(|m| {
+                    if narrowed {
+                        m.matches_query(&query)
+                    } else {
+                        !m.is_legacy
+                    }
+                })
                 .collect();
-            if models.is_empty() {
+            // Keep a provider with only search results reachable from the provider page.
+            if models.is_empty()
+                && (narrowed || !group.models.iter().any(|m| !catalog.is_hidden(m)))
+            {
                 return None;
             }
             let default_expanded = PRIMARY_DRIVERS.contains(&group.driver.as_str())
-                || group.models.iter().any(|m| thread.applies(m));
+                || thread.instance_id.as_deref() == Some(group.instance_id.as_str());
             let overridden = input.toggled.contains(&group.instance_id);
             let collapsed = !narrowed && (default_expanded == overridden);
             Some(FfiModelPickerSection {
@@ -296,19 +342,7 @@ pub(crate) fn build_model_picker(
                 } else {
                     models
                         .into_iter()
-                        .map(|m| FfiModelPickerRow {
-                            instance_id: m.instance_id.clone(),
-                            model: m.slug.clone(),
-                            label: m.name.clone(),
-                            subtitle: m.sub_provider.clone().unwrap_or_default(),
-                            is_default: m.is_default,
-                            is_legacy: m.is_legacy,
-                            selected: displayed(m),
-                            controls: model_controls(
-                                m,
-                                thread.applies(m).then_some(&thread.options),
-                            ),
-                        })
+                        .map(|m| row(m, m.picker_selection(&query)))
                         .collect()
                 },
             })
@@ -320,19 +354,21 @@ pub(crate) fn build_model_picker(
         .as_deref()
         .and_then(|id| catalog.driver_for_instance(id))
         .map(str::to_owned);
-    let selected_label = thread.model.as_deref().map(|slug| {
-        catalog
-            .find_model(thread.instance_id.as_deref(), slug)
-            .map_or_else(|| slug.to_owned(), |m| m.name.clone())
-    });
-    let has_pending = input.pending.is_some_and(|(instance, model)| {
-        thread.instance_id.as_deref() != Some(instance) || thread.model.as_deref() != Some(model)
-    });
+    let selected = current
+        .and_then(|(instance, model)| catalog.selection_model(instance, model))
+        .map(ModelOption::presentation);
+    let has_pending = input.pending.is_some() && editing != current;
 
     FfiModelPicker {
         loaded,
         selected_driver,
-        selected_label,
+        selected_label: selected
+            .as_ref()
+            .map(|p| p.label.clone())
+            .or_else(|| thread.model.clone()),
+        selected_version: selected.as_ref().and_then(|p| p.version.clone()),
+        selected_update_hint: selected.and_then(|p| p.update_hint),
+        editing_row,
         sections,
         has_pending,
     }
@@ -354,16 +390,15 @@ pub(crate) fn model_to_save(
     if !catalog.offers(instance_id, model) {
         return SaveDecision::Unavailable;
     }
-    let Some(offered) = catalog
-        .find_model(Some(instance_id), model)
-        .filter(|m| m.instance_id == instance_id && m.slug == model)
-    else {
+    let Some(offered) = catalog.selection_model(instance_id, model) else {
         return SaveDecision::Unavailable;
     };
     let mut options = if current {
         thread.options.clone()
     } else {
-        OptionMap::new()
+        offered
+            .supported_options(&thread.options)
+            .unwrap_or_default()
     };
     let controls = model_controls(offered, Some(&options));
     for (id, value) in changes {
@@ -387,19 +422,6 @@ pub(crate) fn model_to_save(
         model: model.to_owned(),
         options: (!options.is_empty()).then_some(options),
     }
-}
-
-/// `modelMatchesCatalogQuery`: label, sub-provider, slug or provider name.
-fn matches_query(model: &ModelOption, provider_label: &str, query: &str) -> bool {
-    query.is_empty()
-        || [
-            model.name.as_str(),
-            model.sub_provider.as_deref().unwrap_or_default(),
-            model.slug.as_str(),
-            provider_label,
-        ]
-        .iter()
-        .any(|value| value.to_lowercase().contains(query))
 }
 
 #[cfg(test)]
@@ -458,6 +480,213 @@ mod tests {
     }
 
     #[test]
+    fn family_refresh_keeps_the_active_report_and_explicit_search_action() {
+        use conn_state::{ThreadState, providers::ServerConfigState};
+
+        let mut state = ServerConfigState::new();
+        let mut selected = thread("claude-work", "opus");
+        selected.started = true;
+        selected.options.insert("fastMode".into(), json!(true));
+        let refresh = |state: &mut ServerConfigState, models| {
+            let item = provider("claude-work", "claudeAgent", "Claude", models);
+            state.apply(
+                serde_json::from_value(json!({
+                    "version": 1, "type": "providerStatuses", "payload": {"providers": [item]}
+                }))
+                .expect("provider statuses"),
+            );
+            state.thread_catalog(&selected.scope())
+        };
+        let mut old = json!({
+            "name":"Native Opus", "slug":"claude-opus-5-5", "isCustom":false,
+            "capabilities":{
+                "family":{"key":"opus","label":"Opus","version":"5.5","newerVersion":"5.6"},
+                "optionDescriptors":[{"type":"boolean","id":"fastMode","label":"Fast"}]
+            }
+        });
+        let before = refresh(&mut state, json!([old]));
+        let initial = build_model_picker(&before, true, &selected, &PickerInput::default());
+        let row = &initial.sections[0].models[0];
+        assert!(row.selected);
+        assert_eq!(
+            (&*row.model, &*row.label, row.version.as_deref()),
+            ("opus", "Opus", Some("5.5"))
+        );
+        assert_eq!(
+            row.update_hint.as_deref(),
+            Some("5.6 available — update CLI")
+        );
+        assert_eq!(initial.selected_update_hint, row.update_hint);
+        assert_eq!(initial.selected_version, row.version);
+        assert_eq!(row.controls[0].current, "true");
+        assert_eq!(
+            model_to_save(
+                &before,
+                &thread("claude-work", "other"),
+                &row.instance_id,
+                &row.model,
+                &Default::default()
+            ),
+            SaveDecision::Send {
+                instance_id: "claude-work".into(),
+                model: "opus".into(),
+                options: None
+            }
+        );
+        assert_eq!(
+            model_to_save(
+                &before,
+                &selected,
+                "other-node",
+                "opus",
+                &Default::default()
+            ),
+            SaveDecision::Unavailable
+        );
+
+        let mut active = ThreadState::new("thread");
+        let event = |sequence: i64, kind: &str, payload: Value| {
+            serde_json::from_value(json!({"kind":"event","sequence":sequence,
+                "event":{"id":format!("ev-{sequence}"),"threadId":"thread","occurredAt":"2026-12-01T12:00:00Z",
+                    "type":kind,"payload":payload}
+            })).expect("thread event")
+        };
+        active.apply(event(1,"run.created",json!({
+            "id":"run","threadId":"thread","ordinal":1,"status":"running",
+            "providerInstanceId":"claude-work","modelSelection":{"instanceId":"claude-work","model":"opus"},
+            "userMessageId":"message","activeAttemptId":"attempt","requestedAt":"2026-12-01T12:00:00Z"
+        })));
+        assert_eq!(
+            crate::types::build_thread_snapshot(&active, None, &before).active_executed_model,
+            None
+        );
+        active.apply(event(
+            2,
+            "provider-turn.updated",
+            json!({
+                "id":"turn","ordinal":1,"status":"running","nodeId":"node","providerThreadId":"pt",
+                "runAttemptId":"attempt","model":"claude-opus-5-5"
+            }),
+        ));
+        let report = |catalog| {
+            crate::types::build_thread_snapshot(&active, None, catalog).active_executed_model
+        };
+        assert_eq!(report(&before).as_deref(), Some("claude-opus-5-5"));
+
+        old["isLegacy"] = json!(true);
+        old["capabilities"]["family"]["newerVersion"] = Value::Null;
+        let after = refresh(
+            &mut state,
+            json!([old,
+                {"name":"Independent","slug":"independent","isCustom":false},
+                {"name":"Native Opus","slug":"new-release","isCustom":false,
+                 "capabilities":{"family":{"key":"opus","label":"Opus","version":"5.6"}}}
+            ]),
+        );
+        let latest = build_model_picker(&after, true, &selected, &PickerInput::default());
+        assert_eq!(latest.sections[0].models.len(), 1);
+        assert_eq!(latest.selected_version.as_deref(), Some("5.6"));
+        assert_eq!(latest.selected_update_hint, None);
+        assert_eq!(report(&after).as_deref(), Some("claude-opus-5-5"));
+        let search = |query| {
+            build_model_picker(
+                &after,
+                true,
+                &selected,
+                &PickerInput {
+                    query,
+                    ..Default::default()
+                },
+            )
+        };
+        let results = search(" 5.5 ");
+        let legacy = &results.sections[0].models[0];
+        assert!(legacy.is_legacy && !legacy.selected);
+        assert_eq!(legacy.subtitle, "claude-opus-5-5");
+        assert_eq!(search("5.6").sections[0].models[0].model, "new-release");
+        assert_eq!(
+            search("independent").sections[0].models[0].model,
+            "independent"
+        );
+        let pending = PickerInput {
+            pending: Some((&legacy.instance_id, &legacy.model)),
+            ..Default::default()
+        };
+        let settings = build_model_picker(&after, true, &selected, &pending);
+        assert!(settings.has_pending);
+        assert_eq!(settings.sections[0].models.len(), 1);
+        assert!(!settings.sections[0].models[0].selected);
+        let editing = settings
+            .editing_row
+            .expect("search pick remains editable after clearing search");
+        assert_eq!(editing.version.as_deref(), Some("5.5"));
+        assert_eq!(
+            model_to_save(
+                &after,
+                &selected,
+                &editing.instance_id,
+                &editing.model,
+                &Default::default()
+            ),
+            SaveDecision::Send {
+                instance_id: "claude-work".into(),
+                model: "claude-opus-5-5".into(),
+                options: Some(selected.options.clone())
+            }
+        );
+        let explicit = PickerThread {
+            options: selected.options.clone(),
+            ..thread("claude-work", "claude-opus-5-5")
+        };
+        let pinned = build_model_picker(&after, true, &explicit, &PickerInput::default());
+        assert_eq!(pinned.selected_version.as_deref(), Some("5.5"));
+        assert_eq!(pinned.editing_row, Some(editing));
+    }
+
+    #[test]
+    fn missing_version_and_older_peers_do_not_borrow_another_instances_metadata() {
+        let catalog = ModelCatalog::from_providers(&[
+            provider(
+                "node-a",
+                "codex",
+                "A",
+                json!([{
+                    "name":"GPT 6.3 Astra", "slug":"gpt-6.3-astra", "isCustom":false,
+                    "capabilities":{"family":{"key":"astra","label":"Astra"}}
+                }]),
+            ),
+            provider(
+                "node-b",
+                "codex",
+                "B",
+                json!([{
+                    "name":"Older peer", "slug":"gpt-6.3-astra", "isCustom":false
+                }]),
+            ),
+        ]);
+        let picker = |node, model| {
+            build_model_picker(
+                &catalog,
+                true,
+                &thread(node, model),
+                &PickerInput::default(),
+            )
+        };
+        let current = picker("node-a", "astra");
+        assert_eq!(current.selected_label.as_deref(), Some("Astra"));
+        assert_eq!(current.selected_version, None);
+        assert_eq!(current.sections[0].models[0].version, None);
+        let old = picker("node-b", "gpt-6.3-astra");
+        assert_eq!(old.selected_label.as_deref(), Some("Older peer"));
+        assert_eq!(old.sections[1].models[0].model, "gpt-6.3-astra");
+        assert_eq!(old.selected_update_hint, None);
+        assert_eq!(
+            picker("node-b", "astra").selected_label.as_deref(),
+            Some("astra")
+        );
+    }
+
+    #[test]
     fn primary_sections_open_and_others_fold_until_toggled() {
         let claude = thread("claudeAgent", "sonnet");
         let picker = build_model_picker(&catalog(), true, &claude, &PickerInput::default());
@@ -476,7 +705,7 @@ mod tests {
         assert_eq!(
             first.models.len(),
             1,
-            "legacy models stay out unless selected"
+            "legacy models stay out of default rows"
         );
         assert!(
             first.models[0].selected && first.models[0].is_default,

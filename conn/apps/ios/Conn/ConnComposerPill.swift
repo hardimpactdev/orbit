@@ -392,18 +392,61 @@ struct ConnComposerPill<Trailing: View>: View {
     }
 }
 
-/// `ComposerModelControl` collapsed (`iconOnly`): the provider icon at 16 and a 10pt chevron in a
-/// 44pt target. It opens the thread settings sheet.
-struct ConnComposerModelChip: View {
+/// The selection and the provider's report change independently during a run.
+struct ComposerModel: Hashable {
     let driver: String?
-    let modelLabel: String?
+    let title: String
+    let version: String?
+    let updateHint: String?
+    let runningDetail: String?
+
+    init(picker: FfiModelPicker?, fallback: String?, executedModel: String?) {
+        driver = picker?.selectedDriver
+        title = picker?.selectedLabel ?? fallback ?? "Model"
+        version = picker?.selectedVersion
+        updateHint = picker?.selectedUpdateHint
+        runningDetail = Self.runningDetail(executedModel)
+    }
+
+    static func runningDetail(_ executedModel: String?) -> String? {
+        executedModel.map { "Running \($0)" }
+    }
+
+    var accessibilityLabel: String {
+        let name = [title, version].compactMap { $0 }.joined(separator: " ")
+        return [name == "Model" ? name : "Model, " + name, runningDetail, updateHint]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
+}
+
+struct ModelName: View {
+    let title: String
+    let version: String?
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(title).foregroundStyle(theme.foreground)
+            if let version {
+                Text(version).foregroundStyle(theme.mutedForeground).layoutPriority(1)
+            }
+        }
+    }
+}
+
+/// Tap to see the running model and edit the next selection in thread settings.
+struct ConnComposerModelChip: View {
+    let model: ComposerModel
     let action: () -> Void
     @Environment(\.connTheme) private var theme
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 3.5) {
-                ProviderIcon(driver: driver, size: 16)
+                ProviderIcon(driver: model.driver, size: 16)
+                ModelName(title: model.title, version: model.version)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1).frame(maxWidth: 105)
                 ThreadGlyph(name: "chevron-down", size: 10)
                     .foregroundStyle(theme.foreground)
             }
@@ -412,7 +455,8 @@ struct ConnComposerModelChip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(modelLabel.map { "Model, \($0)" } ?? "Model")
+        .accessibilityLabel(model.accessibilityLabel)
+        .accessibilityHint("Opens thread settings and model details")
         .accessibilityIdentifier("composer.modelButton")
     }
 }
