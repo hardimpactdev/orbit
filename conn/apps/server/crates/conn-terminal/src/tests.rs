@@ -825,6 +825,17 @@ async fn close_idle_closes_only_shells_at_their_prompt() {
     assert_eq!(manager.list().len(), 3);
     assert!(alive(job_shell) && alive(execd) && alive(background));
 
+    // The background job has its own process group. Reap it before closing
+    // the shell so it cannot outlive the test with inherited build locks.
+    write(
+        &manager,
+        "t11",
+        "background",
+        "kill $! && { wait $!; echo REAPED-$((40+2)); }\n",
+    )
+    .await;
+    output_contains(&mut streams[3], "REAPED-42").await;
+
     // `terminalActivityMark`: input that arrives while the table is read keeps the terminal,
     // before it produced any output.
     let mut typed = manager.attach(attach_input("t13", "typed"), 1).unwrap();
