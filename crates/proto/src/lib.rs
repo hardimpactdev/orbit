@@ -51,6 +51,7 @@ pub mod object;
 pub mod pki;
 pub mod polar_release;
 pub mod production;
+pub mod provider_template;
 pub mod remote_control;
 pub mod replica;
 pub mod role_settings;
@@ -392,6 +393,10 @@ pub mod action {
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
     pub const NODE_CONVERGE: &str = "node.converge";
+    /// Read-only VMPal inspection, refresh and fenced cleanup. See [`crate::provider_template`].
+    pub const PROVIDER_TEMPLATE_INSPECT: &str = "provider_template.inspect";
+    pub const PROVIDER_TEMPLATE_REFRESH: &str = "provider_template.refresh";
+    pub const PROVIDER_TEMPLATE_RECONCILE: &str = "provider_template.reconcile";
     pub const NODE_APT_UPGRADE: &str = "node.apt_upgrade";
     /// Params `{"pki": {root, intermediate, key}}`. The node's new intermediate CA under the same Fleet Root CA, before
     /// the old one runs out: the agent records it, writes it into Caddy's storage and has Caddy read it again. Nothing

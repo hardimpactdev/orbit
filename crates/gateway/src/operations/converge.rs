@@ -1030,6 +1030,12 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     if op.kind != kind::NODE_CONVERGE {
         return None;
     }
+    if op.input.get("provider_template").is_some() {
+        return Some(Resumed::from(Box::pin(super::provider_template::recover(
+            state.clone(),
+            op.clone(),
+        )) as Job));
+    }
     let full = op.input["full"].as_bool()?;
     let (names, scope): (Vec<String>, Option<Vec<String>>) =
         if op.node == crate::api::converge::MANY {

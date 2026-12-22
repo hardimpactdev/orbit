@@ -1281,10 +1281,17 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     })
     .await?;
     // Also fires when a freeze-only sleep resumes after restart, with no park waiter left.
-    if op.kind == crate::operations::power::SLEEP
+    let parked = if op.kind == crate::operations::power::SLEEP
         && op.status == Status::Succeeded
         && let Some(instance) = op.input["instance_id"].as_i64()
-        && instances::vm_template(instance).await?.is_some()
+    {
+        instances::vm_template(instance).await?.is_some()
+    } else {
+        false
+    };
+    if parked
+        || (op.kind == crate::operations::kind::NODE_CONVERGE
+            && op.input["provider_template"].is_object())
     {
         crate::extensions::vm_capacity_raised(&op.node).await?;
     }

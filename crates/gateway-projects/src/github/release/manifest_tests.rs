@@ -275,6 +275,108 @@ fn a_successor_carries_unaffected_entries_and_never_presents_pending_as_built() 
     );
 }
 
+fn harmonize(manifest: &mut Value) {
+    for (old, new, component) in [
+        ("commander-darwin-arm64", "conn-darwin-arm64", "conn"),
+        ("commander-ios-arm64", "conn-ios-arm64", "conn"),
+        (
+            "station-darwin-arm64",
+            "conn-server-darwin-arm64",
+            "conn-server",
+        ),
+        (
+            "station-linux-x86_64",
+            "conn-server-linux-x86_64",
+            "conn-server",
+        ),
+        ("technician-darwin-arm64", "agent-darwin-arm64", "agent"),
+        ("technician-linux-x86_64", "agent-linux-x86_64", "agent"),
+    ] {
+        let artifacts = manifest["artifacts"].as_object_mut().unwrap();
+        let mut entry = artifacts.remove(old).unwrap();
+        entry["component"] = json!(component);
+        artifacts.insert(new.into(), entry);
+        if let Some(item) = manifest["pending"].as_object_mut().unwrap().remove(old) {
+            manifest["pending"][new] = item;
+        }
+    }
+}
+
+#[test]
+fn harmonized_successor_keeps_the_promoted_build_and_pending_history() {
+    let prior = successor(&bootstrap(), S1, "1.0.1", 101);
+    let next = successor(&prior, S2, "1.0.2", 102).with(|m| {
+        m["pending"] = prior.manifest["pending"].clone();
+        harmonize(m);
+    });
+    let facts = successor_facts(S2, 102);
+    let verified = check(&next, Some(&prior), &facts).unwrap();
+    assert_eq!(verified.bytes, next.bytes());
+    assert_eq!(verified.previous_sha256, Some(sha256_hex(&prior.bytes())));
+    assert_eq!(
+        verified.artifacts["conn-server-linux-x86_64"].origin,
+        Origin::Carried
+    );
+    assert_eq!(verified.artifacts["conn-ios-arm64"].origin, Origin::Pending);
+    assert_eq!(verified.pending["conn-ios-arm64"].1, S1);
+    let release = PromotedRelease::read(&verified.bytes).unwrap();
+    assert_eq!(release.approved_commit("technician-linux-x86_64"), Some(S0));
+    assert_eq!(release.approved_commit("agent-linux-x86_64"), Some(S0));
+    let altered =
+        next.with(|m| m["artifacts"]["agent-linux-x86_64"]["build"]["run_id"] = json!(123));
+    assert_eq!(
+        refusal(check(&altered, Some(&prior), &facts)),
+        Refusal::CarriedForward
+    );
+}
+
+#[test]
+fn harmonized_build_still_requires_the_trusted_external_run() {
+    let candidate = bootstrap().with(harmonize);
+    let mut facts = bootstrap_facts();
+    let run = facts.external_runs.remove("station-linux-x86_64").unwrap();
+    assert_eq!(
+        refusal(check(&candidate, None, &facts)),
+        Refusal::Provenance
+    );
+    facts
+        .external_runs
+        .insert("conn-server-linux-x86_64".into(), run);
+    check(&candidate, None, &facts).unwrap();
+}
+
+#[test]
+fn one_naming_set_is_required_across_artifacts_components_and_pending() {
+    for duplicate in [false, true] {
+        let mixed = bootstrap().with(|m| {
+            let entries = m["artifacts"].as_object_mut().unwrap();
+            let mut agent = entries["technician-linux-x86_64"].clone();
+            agent["component"] = json!("agent");
+            entries.insert("agent-linux-x86_64".into(), agent);
+            if !duplicate {
+                entries.remove("technician-linux-x86_64");
+            }
+        });
+        assert_eq!(
+            refusal(check(&mixed, None, &bootstrap_facts())),
+            Refusal::Artifacts
+        );
+        assert!(PromotedRelease::read(&mixed.bytes()).is_err());
+    }
+    let mismatch = bootstrap()
+        .with(|m| m["artifacts"]["station-darwin-arm64"]["component"] = json!("conn-server"));
+    assert_eq!(
+        refusal(check(&mismatch, None, &bootstrap_facts())),
+        Refusal::Artifacts
+    );
+    let mixed = successor(&bootstrap(), S1, "1.0.1", 101).with(|m| {
+        harmonize(m);
+        m["pending"] =
+            json!({"commander-ios-arm64": {"reason": "private-apple-build", "since_commit": S1}});
+    });
+    assert!(PromotedRelease::read(&mixed.bytes()).is_err());
+}
+
 #[test]
 fn tampered_bytes_are_refused() {
     let first = bootstrap();

@@ -19,6 +19,34 @@ use sha2::{Digest as _, Sha256};
 
 use crate::db::{self, opt_time, time, ts};
 
+/// Renamed schema-1 artifacts (legacy ID, harmonized ID, harmonized component).
+/// Storage pins and manifest verification must agree on each logical build.
+pub const RENAMED_ARTIFACTS: [(&str, &str, &str); 6] = [
+    ("commander-darwin-arm64", "conn-darwin-arm64", "conn"),
+    ("commander-ios-arm64", "conn-ios-arm64", "conn"),
+    (
+        "station-darwin-arm64",
+        "conn-server-darwin-arm64",
+        "conn-server",
+    ),
+    (
+        "station-linux-x86_64",
+        "conn-server-linux-x86_64",
+        "conn-server",
+    ),
+    ("technician-darwin-arm64", "agent-darwin-arm64", "agent"),
+    ("technician-linux-x86_64", "agent-linux-x86_64", "agent"),
+];
+
+/// Stable key for comparing verified builds across manifests and looking up their storage pins.
+#[must_use]
+pub fn logical_artifact(id: &str) -> &str {
+    RENAMED_ARTIFACTS
+        .iter()
+        .find(|(_, new, _)| *new == id)
+        .map_or(id, |(old, ..)| old)
+}
+
 /// A verified candidate to promote.
 #[derive(Clone, Copy, Debug)]
 pub struct NewPromotion<'a> {

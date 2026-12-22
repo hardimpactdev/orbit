@@ -383,7 +383,18 @@ impl ConnApp {
     ) {
         // GPUI still calls the first key handler of the window after an interceptor stopped
         // the key; `keystroke_consumed` tells the root's handler to leave it.
-        self.keystroke_consumed = false;
+        let in_context = |name: &str| {
+            event
+                .context_stack
+                .iter()
+                .any(|context| context.contains(name))
+        };
+        // A live VM handles shortcuts in its own interceptor and printable text via
+        // macOS. Skip both shell handlers, including thread jumps and discard undo.
+        self.keystroke_consumed = in_context("VmScreen");
+        if self.keystroke_consumed {
+            return;
+        }
         let keystroke = &event.keystroke;
         let mods = key_mods(&keystroke.modifiers);
         // `Escape` lets go of a row held or swept (`SidebarPointerSensor` `keydown`).
@@ -422,12 +433,6 @@ impl ConnApp {
             }
             return;
         }
-        let in_context = |name: &str| {
-            event
-                .context_stack
-                .iter()
-                .any(|context| context.contains(name))
-        };
         let scene = UndoShortcutScene {
             terminal_focus: in_context("Terminal"),
             editable_focus: in_context("Input"),

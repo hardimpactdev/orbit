@@ -1,5 +1,6 @@
 //! Headless renders of the Device panel's loading and failure states.
 
+use conn_client::screen::{KeyPhase, ScreenClientMessage, mods};
 use conn_contract::DeviceServiceState;
 use conn_theme::Tokens;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -10,6 +11,7 @@ use gpui_kit::{
 use serde_json::json;
 
 use super::DevicePanel;
+use super::vm_stream::{VmEvent, VmStatus};
 use conn_ui::theme::apply_kit_theme;
 
 const HUB_DETAIL: &str = "Device support failed during waiting for the device hub to answer.";
@@ -376,21 +378,25 @@ fn lists_mac_vms_and_opens_one_without_device_chrome(cx: &mut TestAppContext) {
     })
     .expect("window");
     let open = labels(cx, window);
-    for expected in [
+    for expected in ["mac-vm-1", "Dynamic", "Disconnect"] {
+        assert_eq!(
+            open.iter().filter(|l| *l == expected).count(),
+            1,
+            "{open:?}"
+        );
+    }
+    for removed in [
+        "studio",
         "Capture shortcuts",
-        "Dynamic",
         "Fit",
         "⌘Tab",
         "⌘Space",
         "Paste",
         "Copy",
         "Refresh",
-        "Disconnect",
+        "Unplug",
     ] {
-        assert!(
-            open.iter().any(|l| l == expected),
-            "toolbar has {expected}: {open:?}"
-        );
+        assert!(!open.iter().any(|l| l == removed), "{open:?}");
     }
     assert!(
         open.iter().any(|l| l.starts_with("Connecting")),
@@ -431,6 +437,8 @@ fn open_vm(
     cx.update_window(window, |_, window, cx| {
         panel.update(cx, |p, cx| {
             p.vm_open(candidate, window, cx);
+            p.vm.stream.as_mut().expect("open stream").sent = Some(p.vm.sent.clone());
+            p.vm.status = VmStatus::Connected;
             p.vm.config = Some(super::vm_stream::VmConfig {
                 epoch: 1,
                 logical_width: 1440,
@@ -446,89 +454,385 @@ fn open_vm(
     .expect("window");
 }
 
-#[gpui_kit::test]
-fn the_vm_toolbar_wraps_inside_a_narrow_panel(cx: &mut TestAppContext) {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .expect("runtime");
-    let width = 420.0;
-    let (window, panel) = mount_wide(cx, width);
-    open_vm(cx, window, &panel, vm_candidate(&rt));
-    let toolbar = [
-        "Dynamic",
-        "Fit",
-        "Capture shortcuts",
-        "⌘Tab",
-        "⌘Space",
-        "Paste",
-        "Copy",
-        "Refresh",
-        "Disconnect",
-    ];
-    let placed: Vec<(String, f32)> = cx
-        .update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window
-                .elements()
-                .iter()
-                .filter_map(|e| {
-                    let label = e.label()?;
-                    toolbar
-                        .contains(&label)
-                        .then(|| (label.to_owned(), f32::from(e.bounds().right())))
-                })
-                .collect()
+fn vm_event(cx: &mut TestAppContext, panel: &Entity<DevicePanel>, event: VmEvent) {
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm_apply_event(event, cx);
+            cx.notify();
         })
+    });
+}
+
+fn live_vm(
+    cx: &mut TestAppContext,
+    rt: &tokio::runtime::Runtime,
+) -> (AnyWindowHandle, Entity<DevicePanel>) {
+    let (window, panel) = mount_wide(cx, 420.0);
+    open_vm(cx, window, &panel, vm_candidate(rt));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
         .expect("window");
-    assert_eq!(
-        placed.len(),
-        toolbar.len(),
-        "every control renders: {placed:?}"
-    );
-    for (label, right) in &placed {
-        assert!(
-            *right <= width,
-            "{label} ends at {right}, past the {width}pt panel: {placed:?}"
+    (window, panel)
+}
+
+fn sent(cx: &TestAppContext, panel: &Entity<DevicePanel>) -> Vec<ScreenClientMessage> {
+    cx.read(|cx| panel.read(cx).vm.sent.take())
+}
+
+fn key_up(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
+    let keystroke = gpui_kit::Keystroke::parse(key).expect("keystroke");
+    gpui_kit::VisualTestContext::from_window(window, cx)
+        .simulate_event(gpui_kit::KeyUpEvent { keystroke });
+}
+
+fn command_key(key: &str, phase: KeyPhase) -> ScreenClientMessage {
+    ScreenClientMessage::Key {
+        epoch: 1,
+        phase,
+        key: key.to_owned(),
+        mods: mods::COMMAND,
+    }
+}
+
+fn advance(cx: &TestAppContext, millis: u64) {
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(millis));
+    cx.run_until_parked();
+}
+
+fn blur(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        window.blur(cx);
+        window.render_frame(cx);
+    })
+    .expect("window");
+    cx.run_until_parked();
+}
+
+gpui_kit::actions!(vm_tests, [HostShortcut]);
+
+#[gpui_kit::test]
+fn focused_vm_intercepts_commander_shortcuts_only_with_a_visible_epoch(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    // Commander also checks this context before handling root-level thread shortcuts.
+    let vm_context = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.context_stack()
+                .iter()
+                .any(|context| context.contains("VmScreen"))
+        })
+        .expect("window")
+    };
+    assert!(vm_context(cx));
+    let host = std::rc::Rc::new(std::cell::Cell::new(0));
+    cx.update(|cx| {
+        let host = host.clone();
+        cx.bind_keys(
+            ["cmd-w", "cmd-q", "cmd-t"]
+                .map(|key| gpui_kit::KeyBinding::new(key, HostShortcut, None)),
+        );
+        cx.on_action(move |_: &HostShortcut, _| host.set(host.get() + 1));
+    });
+    for (shortcut, key) in [("cmd-w", "w"), ("cmd-q", "q"), ("cmd-t", "t")] {
+        cx.simulate_keystrokes(window, shortcut);
+        key_up(cx, window, shortcut);
+        assert_eq!(
+            sent(cx, &panel),
+            [
+                command_key(key, KeyPhase::Down),
+                command_key(key, KeyPhase::Up)
+            ]
         );
     }
-    cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
-    rt.shutdown_background();
+    assert_eq!(host.get(), 0);
+    cx.update(|cx| panel.update(cx, |p, _| p.vm.frame_epoch = None));
+    assert!(!vm_context(cx));
+    cx.simulate_keystrokes(window, "cmd-w cmd-q cmd-t");
+    assert_eq!(host.get(), 3);
+    assert!(sent(cx, &panel).is_empty());
+    cx.update(|cx| panel.update(cx, |p, _| p.vm.frame_epoch = Some(1)));
+    blur(cx, window);
+    assert!(!vm_context(cx));
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
+    cx.simulate_keystrokes(window, "cmd-w cmd-q cmd-t");
+    assert_eq!(host.get(), 6);
+    assert!(sent(cx, &panel).is_empty());
+}
+
+#[gpui_kit::test]
+fn command_release_finishes_shortcuts_if_appkit_omits_key_up(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    cx.simulate_keystrokes(window, "cmd-c");
+    gpui_kit::VisualTestContext::from_window(window, cx)
+        .simulate_event(gpui_kit::ModifiersChangedEvent::default());
+    advance(cx, 250);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            command_key("c", KeyPhase::Down),
+            ScreenClientMessage::Key {
+                epoch: 1,
+                phase: KeyPhase::Up,
+                key: "c".into(),
+                mods: 0
+            },
+            ScreenClientMessage::GetClipboard,
+        ]
+    );
+    key_up(cx, window, "c");
+    advance(cx, 300);
+    assert!(
+        sent(cx, &panel).is_empty(),
+        "a late key-up must not copy twice"
+    );
+    cx.simulate_keystrokes(window, "cmd-x");
+    key_up(cx, window, "cmd-x");
+    advance(cx, 300);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            command_key("x", KeyPhase::Down),
+            command_key("x", KeyPhase::Up)
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn window_deactivation_releases_held_keys_and_cancels_copy(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    cx.simulate_keystrokes(window, "cmd-c");
+    key_up(cx, window, "cmd-c");
+    cx.simulate_keystrokes(window, "cmd-t");
+    assert_eq!(
+        sent(cx, &panel).last(),
+        Some(&command_key("t", KeyPhase::Down))
+    );
+    gpui_kit::VisualTestContext::from_window(window, cx).deactivate_window();
+    advance(cx, 300);
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
+    assert_eq!(
+        cx.read(|cx| panel.read(cx).vm.announced.clone()),
+        [true, false]
+    );
+}
+
+#[gpui_kit::test]
+fn hiding_switching_and_disconnecting_release_the_old_vm(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(false, cx)));
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll], "hide");
+    open_vm(cx, window, &panel, vm_candidate(&rt));
+    cx.simulate_keystrokes(window, "cmd-c");
+    key_up(cx, window, "cmd-c");
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            command_key("c", KeyPhase::Down),
+            command_key("c", KeyPhase::Up)
+        ]
+    );
+    let mut next = vm_candidate(&rt);
+    next.instance_id = 2;
+    open_vm(cx, window, &panel, next);
+    advance(cx, 300);
+    assert_eq!(
+        sent(cx, &panel),
+        [ScreenClientMessage::ReleaseAll],
+        "switch cancels delayed copy"
+    );
+    cx.update_window(window, |_, w, cx| w.click("vm-disconnect", cx))
+        .expect("window");
+    assert_eq!(
+        sent(cx, &panel),
+        [ScreenClientMessage::ReleaseAll],
+        "disconnect"
+    );
+    assert!(cx.read(|cx| panel.read(cx).vm.selected.is_none()));
+}
+
+#[gpui_kit::test]
+fn paste_taps_command_v_only_after_ack_and_ignores_timeout_and_blur(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("host".into())));
+    let paste = |cx: &mut TestAppContext| {
+        cx.simulate_keystrokes(window, "cmd-v");
+        key_up(cx, window, "cmd-v");
+        assert_eq!(
+            sent(cx, &panel),
+            [ScreenClientMessage::SetClipboard {
+                text: "host".into()
+            }]
+        );
+    };
+    paste(cx);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            command_key("v", KeyPhase::Down),
+            command_key("v", KeyPhase::Up)
+        ]
+    );
+    paste(cx);
+    advance(cx, 1501);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert!(sent(cx, &panel).is_empty());
+    assert!(
+        labels(cx, window)
+            .iter()
+            .any(|l| l == "The VM did not confirm the clipboard; nothing pasted.")
+    );
+    paste(cx);
+    blur(cx, window);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
+}
+
+#[gpui_kit::test]
+fn command_c_fetches_the_guest_clipboard_after_key_up_without_a_note(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    cx.simulate_keystrokes(window, "cmd-c");
+    advance(cx, 300);
+    assert_eq!(sent(cx, &panel), [command_key("c", KeyPhase::Down)]);
+    key_up(cx, window, "cmd-c");
+    advance(cx, 249);
+    assert_eq!(sent(cx, &panel), [command_key("c", KeyPhase::Up)]);
+    advance(cx, 1);
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::GetClipboard]);
+    vm_event(cx, &panel, VmEvent::Clipboard("guest".into()));
+    let clipboard = |cx: &mut TestAppContext| {
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    };
+    assert_eq!(clipboard(cx).as_deref(), Some("guest"));
+    assert!(!labels(cx, window).iter().any(|l| l.contains("Copied")));
+    cx.simulate_keystrokes(window, "cmd-c");
+    key_up(cx, window, "c");
+    advance(cx, 250);
+    assert_eq!(
+        sent(cx, &panel).last(),
+        Some(&ScreenClientMessage::GetClipboard)
+    );
+    blur(cx, window);
+    vm_event(cx, &panel, VmEvent::Clipboard("late".into()));
+    assert_eq!(clipboard(cx).as_deref(), Some("guest"));
+}
+
+#[gpui_kit::test]
+fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut TestAppContext) {
+    use super::vm_stream::{VmDisplayMode, VmHello};
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    let check = |cx: &mut TestAppContext, status: &str, checked: bool, extra: Option<&str>| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let elements = w.elements();
+            let mut expected = vec![status, "mac-vm-1", "Dynamic"];
+            expected.extend(extra);
+            expected.push("Disconnect");
+            let toolbar = elements
+                .iter()
+                .find(|e| e.label() == Some("VM screen toolbar"))
+                .expect("toolbar")
+                .bounds();
+            let mut placed = Vec::new();
+            for element in elements
+                .iter()
+                .filter(|e| e.bounds().center().y < toolbar.bottom())
+            {
+                let Some(label) = element.label() else {
+                    continue;
+                };
+                if label == "VM screen toolbar" {
+                    continue;
+                }
+                let bounds = element.bounds();
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(420.),
+                    "{label} {bounds:?}"
+                );
+                match label {
+                    "Dynamic" => assert_eq!(element.checked(), Some(checked)),
+                    "Disconnect" => assert_eq!(bounds.size, size(px(24.), px(24.))),
+                    s if s == status => assert_eq!(bounds.size, size(px(8.), px(8.))),
+                    _ => {}
+                }
+                placed.push((bounds.left(), label));
+            }
+            placed.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("coordinates"));
+            assert_eq!(
+                placed.iter().map(|(_, label)| *label).collect::<Vec<_>>(),
+                expected
+            );
+        })
+        .expect("window");
+    };
+    check(cx, "Connected", true, None);
+    let toggle = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, w, cx| w.click("vm-mode-dynamic", cx))
+            .expect("window")
+    };
+    toggle(cx);
+    assert_eq!(cx.read(|cx| panel.read(cx).vm.mode), VmDisplayMode::Fit);
+    vm_event(
+        cx,
+        &panel,
+        VmEvent::Hello(VmHello {
+            tcc: conn_client::screen::ScreenTccStatus {
+                screen_capture: true,
+                accessibility: true,
+                post_events: true,
+            },
+            control_granted: false,
+            screen_locked: false,
+            secure_input: false,
+        }),
+    );
+    check(cx, "Connected", false, Some("Take control"));
+    toggle(cx);
+    assert_eq!(cx.read(|cx| panel.read(cx).vm.mode), VmDisplayMode::Dynamic);
+    vm_event(
+        cx,
+        &panel,
+        VmEvent::Status(VmStatus::Disconnected("taken over".into())),
+    );
+    check(cx, "Disconnected", true, Some("Reconnect"));
+    toggle(cx);
+    assert_eq!(cx.read(|cx| panel.read(cx).vm.mode), VmDisplayMode::Dynamic);
+    assert!(labels(cx, window).iter().any(|l| l == "taken over"));
 }
 
 #[gpui_kit::test]
 fn typed_text_waits_for_macos_to_compose_it(cx: &mut TestAppContext) {
-    use gpui_kit::{EntityInputHandler as _, Keystroke};
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .expect("runtime");
-    let (window, panel) = mount(cx);
-    open_vm(cx, window, &panel, vm_candidate(&rt));
-    let typed = |source: &'static str, ch: &str| {
-        let mut k = Keystroke::parse(source).expect("keystroke");
-        k.key_char = Some(ch.to_owned());
-        k
-    };
+    use gpui_kit::{EntityInputHandler as _, InputEvent as _, KeyDownEvent, Keystroke};
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
     cx.update_window(window, |_, window, cx| {
+        // Option+E on a US layout includes an accent and a no-break space. Leave
+        // both it and printable characters to the text input handler.
+        for (key, ch) in [("alt-e", "´\u{a0}"), ("a", "a")] {
+            let mut keystroke = Keystroke::parse(key).expect("keystroke");
+            keystroke.key_char = Some(ch.to_owned());
+            let down = KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            };
+            assert!(
+                window
+                    .dispatch_event(down.to_platform_input(), cx)
+                    .propagate
+            );
+        }
+        assert!(window.dispatch_keystroke(Keystroke::parse("enter").expect("enter"), cx));
         panel.update(cx, |p, cx| {
-            // Option+E on a US layout: the keystroke's key_char is the accent plus a no-break
-            // space, which must not reach the VM.
-            assert!(
-                !p.vm_key_down(&typed("alt-e", "´\u{a0}"), cx),
-                "a dead key is left for macOS to compose"
-            );
-            assert!(
-                !p.vm_key_down(&typed("a", "a"), cx),
-                "printable keys come back as composed text"
-            );
-            assert!(
-                p.vm_key_down(&Keystroke::parse("enter").expect("keystroke"), cx),
-                "named keys still go straight to the VM"
-            );
-
             p.replace_and_mark_text_in_range(None, "´", None, window, cx);
             assert_eq!(
                 p.marked_text_range(window, cx),
@@ -540,6 +844,21 @@ fn typed_text_waits_for_macos_to_compose_it(cx: &mut TestAppContext) {
                 p.marked_text_range(window, cx),
                 None,
                 "the composed é is sent and the accent dropped"
+            );
+            assert_eq!(
+                p.vm.sent.take(),
+                [
+                    ScreenClientMessage::Key {
+                        epoch: 1,
+                        phase: KeyPhase::Down,
+                        key: "enter".into(),
+                        mods: 0
+                    },
+                    ScreenClientMessage::Text {
+                        epoch: 1,
+                        text: "é".into()
+                    },
+                ]
             );
             assert!(
                 p.accepts_text_input(window, cx),
@@ -579,7 +898,6 @@ fn select_vm(
 
 #[gpui_kit::test]
 fn only_a_pending_copy_reaches_the_host_clipboard(cx: &mut TestAppContext) {
-    use super::vm_stream::{VmEvent, VmStatus};
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -728,8 +1046,6 @@ fn a_displaced_viewer_stays_disconnected_when_the_panel_reopens(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn passes_the_annotator_hotkey_only_to_a_focused_connected_vm(cx: &mut TestAppContext) {
-    use super::vm_stream::{VmEvent, VmStatus};
-    use conn_client::screen::{KeyPhase, ScreenClientMessage, mods};
     use conn_video::distributed::UserInfo;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -751,10 +1067,7 @@ fn passes_the_annotator_hotkey_only_to_a_focused_connected_vm(cx: &mut TestAppCo
     };
     cx.update_window(window, |_, _window, cx| {
         panel.update(cx, |p, cx| {
-            let forward = |p: &mut DevicePanel,
-                           capture: bool,
-                           cx: &mut gpui_kit::Context<'_, DevicePanel>| {
-                p.vm_set_capture(capture, cx);
+            let forward = |p: &mut DevicePanel| {
                 p.vm.sent.borrow_mut().clear();
                 p.vm_forward_hotkey(&chord);
                 p.vm.sent.take()
@@ -764,28 +1077,22 @@ fn passes_the_annotator_hotkey_only_to_a_focused_connected_vm(cx: &mut TestAppCo
             p.vm.in_key_window = false;
             p.vm.status = VmStatus::Connecting(None);
             p.vm_announce_focus();
-            assert!(forward(p, false, cx).is_empty(), "unfocused, no session");
+            assert!(forward(p).is_empty(), "unfocused, no session");
             p.vm.in_key_window = true;
             p.vm_announce_focus();
-            assert!(forward(p, true, cx).is_empty(), "focused, no session");
+            assert!(forward(p).is_empty(), "focused, no session");
             assert!(p.vm.announced.is_empty(), "no session: nothing announced");
             p.vm.status = VmStatus::Connected;
             p.vm.in_key_window = false;
             p.vm_announce_focus();
-            assert!(forward(p, true, cx).is_empty(), "connected, unfocused");
+            assert!(forward(p).is_empty(), "connected, unfocused");
             assert!(p.vm.announced.is_empty(), "unfocused: nothing announced");
 
-            // Focused on a connected session: exactly one down/up pair, capture on or off.
+            // Focused on a connected session: exactly one down/up pair.
             p.vm.in_key_window = true;
             p.vm_announce_focus();
             assert_eq!(p.vm.announced, vec![true], "focus is announced once");
-            for capture in [false, true] {
-                assert_eq!(
-                    forward(p, capture, cx),
-                    vec![tap(KeyPhase::Down), tap(KeyPhase::Up)],
-                    "one key press with capture {capture}"
-                );
-            }
+            assert_eq!(forward(p), vec![tap(KeyPhase::Down), tap(KeyPhase::Up)]);
             let unmapped = UserInfo::from([
                 ("keyCode".to_owned(), 0x37),
                 ("modifiers".to_owned(), 0x900),
@@ -808,10 +1115,7 @@ fn passes_the_annotator_hotkey_only_to_a_focused_connected_vm(cx: &mut TestAppCo
             );
             p.vm_apply_event(VmEvent::Status(VmStatus::Connected), cx);
             assert_eq!(p.vm.announced, vec![true, false], "no epoch yet");
-            assert!(
-                forward(p, false, cx).is_empty(),
-                "no epoch: nothing forwarded"
-            );
+            assert!(forward(p).is_empty(), "no epoch: nothing forwarded");
             p.vm.config = Some(super::vm_stream::VmConfig {
                 epoch: 1,
                 logical_width: 1440,
@@ -828,10 +1132,7 @@ fn passes_the_annotator_hotkey_only_to_a_focused_connected_vm(cx: &mut TestAppCo
             // Hiding the panel stops the session and loses focus; teardown posts nothing more.
             p.set_visible(false, cx);
             assert_eq!(p.vm.announced, vec![true, false, true, false], "hidden");
-            assert!(
-                forward(p, false, cx).is_empty(),
-                "hidden: nothing forwarded"
-            );
+            assert!(forward(p).is_empty(), "hidden: nothing forwarded");
             p.vm.shutdown();
             assert_eq!(
                 p.vm.announced,
@@ -846,7 +1147,6 @@ fn passes_the_annotator_hotkey_only_to_a_focused_connected_vm(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn panel_teardown_announces_lost_focus(cx: &mut TestAppContext) {
-    use super::vm_stream::VmStatus;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()

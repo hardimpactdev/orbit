@@ -860,3 +860,6 @@ async fn release_during_spillover_redrains_after_the_second_mac_refuses(app: App
     assert_eq!(creates(&s)[1].node, "studio");
     assert_eq!(slots().await, 1);
 }
+
+#[path = "tasks_provider_template_tests.rs"]
+mod provider_template;
