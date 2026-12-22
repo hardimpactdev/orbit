@@ -1,8 +1,10 @@
 //! Linux listeners and process handover for `orbit-agent proxy --listen <addr:port> [--cidr <ipv4/prefix>] [--upstream-proxy <url>]`.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::Child;
 use std::sync::Arc;
@@ -11,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use orbit_agent_tools::agent_install::swap;
 use orbit_proxy::{Config, Ipv4Cidr, UpstreamProxy};
+use rustix::process::{Pid, WaitOptions, set_child_subreaper, wait};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -48,10 +51,7 @@ fn inherited() -> anyhow::Result<Vec<RawFd>> {
     Ok(Vec::new())
 }
 
-fn listener(fd: Option<RawFd>, addr: SocketAddr) -> std::io::Result<TcpListener> {
-    let Some(fd) = fd else {
-        return bind(addr);
-    };
+fn inherited_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
     // SAFETY: F_GETFD only checks the descriptor number. Runtime-owned FDs
     // have CLOEXEC and cannot be mistaken for an inherited listener.
     if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 {
@@ -59,8 +59,46 @@ fn listener(fd: Option<RawFd>, addr: SocketAddr) -> std::io::Result<TcpListener>
     }
     // SAFETY: systemd or our parent transferred ownership through exec.
     // Marking it CLOEXEC immediately also prevents taking the same FD twice.
-    let socket = unsafe { std::net::TcpListener::from_raw_fd(fd) };
-    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    rustix::io::fcntl_setfd(&owned, rustix::io::FdFlags::CLOEXEC)?;
+    Ok(owned)
+}
+
+// All generations share one anonymous PID record. A draining grandparent
+// must reap its child without restarting it if a later handover already
+// promoted another process. No state persists across service restarts.
+struct Listeners {
+    sockets: Vec<OwnedFd>,
+    main: File,
+}
+
+impl Listeners {
+    fn new(sockets: Vec<OwnedFd>) -> anyhow::Result<Self> {
+        let main = match std::env::var("ORBIT_PROXY_MAIN_FD") {
+            Ok(raw) => File::from(inherited_fd(raw.parse()?)?),
+            Err(_) => {
+                let file = File::from(rustix::fs::memfd_create(
+                    "orbit-proxy-main",
+                    rustix::fs::MemfdFlags::CLOEXEC,
+                )?);
+                file.write_all_at(&std::process::id().to_ne_bytes(), 0)?;
+                file
+            }
+        };
+        Ok(Self { sockets, main })
+    }
+
+    fn is_main(&self, pid: u32) -> bool {
+        let mut bytes = [0; 4];
+        self.main.read_exact_at(&mut bytes, 0).is_ok() && u32::from_ne_bytes(bytes) == pid
+    }
+}
+
+fn listener(fd: Option<RawFd>, addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let Some(fd) = fd else {
+        return bind(addr);
+    };
+    let socket = std::net::TcpListener::from(inherited_fd(fd)?);
     if !rustix::net::sockopt::socket_acceptconn(&socket)? || socket.local_addr()? != addr {
         return Err(std::io::Error::other("unexpected proxy listener address"));
     }
@@ -79,6 +117,9 @@ pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
         address.ip() == services.ip(),
         "both listeners must use the bridge gateway"
     );
+    // If a second upgrade finishes while an older transfer is draining,
+    // the nearest remaining proxy must adopt and supervise the new main.
+    set_child_subreaper(Some(Pid::INIT))?;
     let mut reload = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut drain = signal(SignalKind::user_defined1())?;
@@ -97,10 +138,11 @@ pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    let listeners: Arc<[OwnedFd]> = std::iter::once(&internet)
+    let sockets = std::iter::once(&internet)
         .chain(service.as_ref())
         .map(|socket| socket.as_fd().try_clone_to_owned())
         .collect::<Result<_, _>>()?;
+    let listeners = Arc::new(Listeners::new(sockets)?);
     let servers = async {
         match service {
             Some(socket) => serve_pair(config, internet, socket, shutdown).await,
@@ -123,62 +165,148 @@ pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
         }
     };
     tokio::pin!(servers);
-    let retired_at = loop {
-        let replacement = async {
-            reload.recv().await;
-            let fds = Arc::clone(&listeners);
-            tokio::task::spawn_blocking(move || replace(address, services, fds)).await
-        };
-        let child = tokio::select! {
+    let (retired_at, successor) = loop {
+        tokio::select! {
             result = &mut servers => return result,
             _ = terminate.recv() => return Ok(()),
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = drain.recv() => break tokio::time::Instant::now(),
-            result = replacement => match result {
-                Ok(Ok(child)) => child,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "proxy replacement failed, keeping current listeners");
-                    continue;
-                }
+            _ = drain.recv() => break (tokio::time::Instant::now(), None),
+            _ = reload.recv() => {}
+        }
+        // Keep accepting while the candidate starts. Do not lose the Child
+        // if the external commit arrives just before the notify barrier returns.
+        let mut child = tokio::select! {
+            result = &mut servers => return result,
+            _ = terminate.recv() => return Ok(()),
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            result = promote(address, services, &listeners) => match result {
+                Ok(child) => child,
                 Err(error) => {
-                    tracing::warn!(%error, "proxy replacement task failed");
+                    tracing::warn!(%error, "proxy replacement failed, keeping current listeners");
                     continue;
                 }
             }
         };
 
-        // MAINPID has changed, but the installer or converge still has to
-        // verify the new process. Pause polling both accept loops, retaining
-        // their exact state. Already spawned connections continue independently.
-        // A manual reload or a lost installer must not leave a standby forever.
+        // Pause both accept loops until the installer or converge decides.
+        // Already spawned connections continue independently.
         let paused = tokio::time::Instant::now();
-        tokio::select! {
+        let exited = tokio::select! {
+            biased;
             _ = terminate.recv() => return Ok(()),
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = drain.recv() => break paused,
-            _ = tokio::time::sleep(swap::PROXY_HEALTH_WAIT * 2) => break paused,
-            _ = resume.recv() => {
-                // Reclaim MAINPID before asking the rejected child to drain:
-                // otherwise systemd could tear down the whole service on exit.
-                if tokio::task::spawn_blocking(|| notify_main(std::process::id())).await? {
-                    retire_child(child);
-                    tracing::warn!("resuming previous proxy after failed external readiness");
-                } else {
-                    tracing::error!("failed to restore the previous proxy as main process");
+            _ = drain.recv() => break (paused, Some(child)),
+            _ = tokio::time::sleep(swap::PROXY_HEALTH_WAIT * 2) => break (paused, Some(child)),
+            _ = resume.recv() => false,
+            status = child_exit(&mut child) => {
+                tracing::warn!(status = ?status, "proxy successor exited before commit");
+                if !listeners.is_main(child.id()) {
+                    break (paused, Some(child));
                 }
+                true
             }
+        };
+        // Reclaim MAINPID before asking the rejected child to drain.
+        let fds = Arc::clone(&listeners);
+        if tokio::task::spawn_blocking(move || notify_main(&fds, std::process::id())).await? {
+            if !exited {
+                retire_child(child);
+            }
+            tracing::warn!("resuming previous proxy after failed external readiness");
+        } else {
+            tracing::error!("failed to restore the previous proxy as main process");
         }
     };
-    drop(listeners);
     retire.send_replace(());
     // Charge time spent waiting for the external decision to the drain limit.
-    if tokio::time::timeout_at(retired_at + Duration::from_mins(15), servers)
-        .await
-        .is_err()
-    {
-        tracing::warn!("proxy drain limit reached");
+    let deadline = retired_at + Duration::from_mins(15);
+    let mut supervision = tokio::task::JoinSet::new();
+    if let Some(child) = successor {
+        supervision.spawn(supervise(child, address, services, listeners));
+    } else {
+        drop(listeners);
+    }
+    tokio::select! {
+        _ = terminate.recv() => return Ok(()),
+        _ = tokio::signal::ctrl_c() => return Ok(()),
+        result = tokio::time::timeout_at(deadline, servers) => match result {
+            Ok(result) => return result,
+            Err(_) => tracing::warn!("proxy drain limit reached"),
+        },
     }
     Ok(())
+}
+
+async fn promote(
+    internet: SocketAddr,
+    services: SocketAddr,
+    listeners: &Arc<Listeners>,
+) -> anyhow::Result<Child> {
+    let fds = Arc::clone(listeners);
+    tokio::task::spawn_blocking(move || replace(internet, services, fds)).await?
+}
+
+// Register before try_wait so an exit between the check and await cannot
+// be missed. Other child exits (including systemd-notify) only wake the loop.
+async fn child_exit(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    let mut exited = signal(SignalKind::child())?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        exited.recv().await;
+    }
+}
+
+// A promoted MAINPID is our child, so systemd may see a running service
+// for as long as we drain even after the accepting process dies. Reap it
+// and launch the installed binary on the same queues. When we finish our
+// drain the next ancestor (eventually systemd) inherits the live child.
+async fn supervise(
+    mut child: Child,
+    internet: SocketAddr,
+    services: SocketAddr,
+    listeners: Arc<Listeners>,
+) {
+    loop {
+        let pid = child.id();
+        if let Err(error) = child_exit(&mut child).await {
+            tracing::error!(%error, "could not wait for proxy successor");
+            return;
+        }
+        // Our direct child may have promoted a newer proxy and finished
+        // draining first. Reap adopted descendants until the main exits.
+        if !listeners.is_main(pid)
+            && let Err(error) = wait_for_adopted_main(&listeners).await
+        {
+            tracing::error!(%error, "could not wait for adopted proxy");
+            return;
+        }
+        tracing::warn!("proxy main exited during drain, replacing it");
+        child = loop {
+            match promote(internet, services, &listeners).await {
+                Ok(next) => break next,
+                Err(error) => {
+                    tracing::warn!(%error, "retrying proxy recovery");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        };
+    }
+}
+
+// This runs only after promotion and between launches, so no notification
+// helper is running. Linux may have reparented several draining generations.
+async fn wait_for_adopted_main(listeners: &Listeners) -> std::io::Result<()> {
+    let mut exited = signal(SignalKind::child())?;
+    loop {
+        while let Some((pid, _)) = wait(WaitOptions::NOHANG)? {
+            if listeners.is_main(pid.as_raw_nonzero().get() as u32) {
+                return Ok(());
+            }
+        }
+        exited.recv().await;
+    }
 }
 
 fn awaiting_cutover(config: &Config) -> bool {
@@ -233,7 +361,7 @@ async fn serve_pair(
     Ok(())
 }
 
-fn notify_main(pid: u32) -> bool {
+fn notify_main(listeners: &Listeners, pid: u32) -> bool {
     let mut notify = orbit_command::BoundedCommand::new("systemd-notify", Duration::from_secs(3));
     // A pre-merge process acquired notification access at daemon-reload.
     if std::env::var_os("NOTIFY_SOCKET").is_none() {
@@ -241,17 +369,19 @@ fn notify_main(pid: u32) -> bool {
     }
     notify.args([format!("--pid={pid}")]);
     notify.run().is_ok_and(|out| out.success())
+        && listeners.main.write_all_at(&pid.to_ne_bytes(), 0).is_ok()
 }
 
 fn replace(
     internet: SocketAddr,
     services: SocketAddr,
-    listeners: Arc<[OwnedFd]>,
+    listeners: Arc<Listeners>,
 ) -> anyhow::Result<Child> {
     let mut args = std::env::args_os();
     let binary = args.next().context("missing stable agent path")?;
     let mut candidate = std::process::Command::new(binary);
     let descriptors = listeners
+        .sockets
         .iter()
         .map(|fd| fd.as_raw_fd().to_string())
         .collect::<Vec<_>>()
@@ -261,12 +391,18 @@ fn replace(
         .env_remove("LISTEN_PID")
         .env_remove("LISTEN_FDS")
         .env("ORBIT_PROXY_FDS", descriptors)
+        .env(
+            "ORBIT_PROXY_MAIN_FD",
+            listeners.main.as_raw_fd().to_string(),
+        )
         .env("ORBIT_PROXY_SERVICES", services.to_string());
+    let fds = Arc::clone(&listeners);
     // SAFETY: the command owns these duplicates. Only the child clears CLOEXEC,
     // using the async-signal-safe fcntl syscall without allocating after fork.
     unsafe {
         candidate.pre_exec(move || {
-            for fd in listeners.iter() {
+            rustix::io::fcntl_setfd(&listeners.main, rustix::io::FdFlags::empty())?;
+            for fd in &listeners.sockets {
                 rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
             }
             Ok(())
@@ -281,11 +417,11 @@ fn replace(
         if swap::services_ready(services, child.id())
             && std::net::TcpStream::connect_timeout(&internet, Duration::from_millis(500)).is_ok()
         {
-            if notify_main(child.id()) {
+            if notify_main(&fds, child.id()) {
                 return Ok(child);
             }
             // The manager may have received MAINPID before its barrier timed out.
-            if !notify_main(std::process::id()) {
+            if !notify_main(&fds, std::process::id()) {
                 tracing::warn!("could not confirm original proxy PID");
             }
             break;

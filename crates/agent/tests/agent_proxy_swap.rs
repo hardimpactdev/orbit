@@ -82,6 +82,13 @@ impl RealProxyHost {
             .find_map(|line| line.strip_prefix("MAINPID=")?.parse().ok())
     }
 
+    fn acknowledge_barrier(&self) {
+        // recv drops the accompanying file descriptor, just like systemd.
+        let mut bytes = [0; 512];
+        let count = self.notify.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"BARRIER=1");
+    }
+
     fn stop_proxy(&mut self) {
         if let Some(pid) = self.successor.take() {
             let _ = kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::KILL);
@@ -176,16 +183,12 @@ impl Host for RealProxyHost {
         let old = self.proxy_alive_pid().unwrap();
         self.previous_proxy = Some(ProxyHandover::open(old).unwrap());
         kill_process(Pid::from_raw(old as i32).unwrap(), Signal::HUP).unwrap();
-        // Simulate systemd's notify socket, including acknowledgement of its
-        // barrier (recv drops the accompanying file descriptor).
         self.successor = self.receive_pid();
         if self.successor.is_none() {
             return false;
         }
-        let mut bytes = [0; 512];
-        let count = self.notify.recv(&mut bytes).unwrap();
-        assert_eq!(&bytes[..count], b"BARRIER=1");
-        self.successor.is_some()
+        self.acknowledge_barrier();
+        true
     }
 
     fn commit_proxy(&mut self, unit: &str) {
@@ -198,9 +201,7 @@ impl Host for RealProxyHost {
         let old = self.proxy_child.as_ref().unwrap().id();
         self.previous_proxy.take().unwrap().resume().unwrap();
         assert_eq!(self.receive_pid(), Some(old));
-        let mut bytes = [0; 512];
-        let count = self.notify.recv(&mut bytes).unwrap();
-        assert_eq!(&bytes[..count], b"BARRIER=1");
+        self.acknowledge_barrier();
         self.successor = None;
         Some(old)
     }
@@ -417,6 +418,66 @@ fn running_proxy() -> (tempfile::TempDir, RealProxyHost, Plan) {
     assert!(host.spawn_proxy(), "start initial v1 proxy");
     host.wait_initial_proxy_ready();
     (dir, host, plan)
+}
+
+fn assert_reaped(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(Instant::now() < deadline, "proxy {pid} was not reaped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn crash_during_download(another_reload: bool) {
+    let (_dir, mut host, plan) = running_proxy();
+    let original = host.proxy_alive_pid().unwrap();
+    let (mut download, mut upstream) = begin_download(&host);
+    assert_eq!(
+        swap::run(&plan, &mut host).unwrap().outcome,
+        InstallOutcome::Installed
+    );
+    if another_reload {
+        // The intermediate generation has no active download and can exit
+        // before the original parent. Its successor must remain supervised.
+        let intermediate = host.successor.unwrap();
+        assert!(host.replace_proxy(PROXY_UNIT));
+        host.commit_proxy(PROXY_UNIT);
+        assert_reaped(intermediate);
+    }
+    let promoted = host.successor.take().unwrap();
+    assert!(swap::services_ready(host.services, promoted));
+    kill_process(Pid::from_raw(promoted as i32).unwrap(), Signal::KILL).unwrap();
+    host.successor = host.receive_pid();
+    let recovered = host
+        .successor
+        .expect("no new MAINPID while download was open");
+    host.acknowledge_barrier();
+    assert_reaped(promoted);
+    assert_ne!(recovered, original);
+    assert_ne!(recovered, promoted);
+    assert_eq!(host.exe(recovered), Some(runtime::agent(&plan.root, "v2")));
+    assert_proxy_serves_http(host.listen);
+    assert!(swap::services_ready(host.services, recovered));
+    let old = host.proxy_child.as_mut().unwrap();
+    assert!(old.try_wait().unwrap().is_none());
+    upstream.write_all(b"last").unwrap();
+    let mut remainder = String::new();
+    download.read_to_string(&mut remainder).unwrap();
+    assert_eq!(remainder, "last");
+    assert!(old.wait().unwrap().success());
+    assert!(swap::services_ready(host.services, recovered));
+}
+
+#[test]
+#[ignore = "kills the committed proxy during a real download"]
+fn proxy_merge_committed_main_exit_recovers_both_doors_before_download_finishes() {
+    crash_during_download(false);
+}
+
+#[test]
+#[ignore = "kills a promoted grandchild during the original proxy drain"]
+fn proxy_merge_supervises_a_later_main_after_intermediate_drain_finishes() {
+    crash_during_download(true);
 }
 
 #[test]
