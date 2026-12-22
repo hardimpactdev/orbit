@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { chart, compareDeploy } from "../diff";
 import {
   chartName,
+  checkStage,
   digest,
   evidence,
   marker,
@@ -14,6 +15,7 @@ import {
   type Cycle,
   type Stage,
 } from "../instance/evidence";
+import { Events, observe } from "../lib/api";
 import { revisions, station } from "../lib/apps";
 import { domain } from "../lib/https";
 import { down } from "../lib/world";
@@ -209,6 +211,59 @@ function fixture() {
 }
 
 const sample = fixture();
+
+for (const delivered of [true, false]) {
+  test(
+    delivered
+      ? "deploy accepts a terminal event queued during HTTP readback"
+      : "deploy fails when only another Operation's event follows HTTP readback",
+    async () => {
+      const stage = structuredClone(sample.stages[1]);
+      const { id, kind, node, status } = stage.operation;
+      const events = new Events();
+      const feed = (frame: string) =>
+        events.feed(
+          Buffer.from(frame),
+          () => {},
+          () => {},
+        );
+      feed("PONG\r\n");
+      const eventId = delivered ? id : randomUUID();
+      const body = JSON.stringify({
+        type: "operation.updated",
+        id: eventId,
+        data: { id: eventId, kind, node, status },
+      });
+      let reads = 0;
+      const result = await observe(
+        id,
+        events,
+        () => {
+          reads++;
+          // The WebSocket callback cannot run until the synchronous GET returns.
+          setImmediate(() =>
+            feed(`MSG orbit.events.operation.updated 1 ${Buffer.byteLength(body)}\r\n${body}\r\n`),
+          );
+          return stage.operation;
+        },
+        delivered ? 1000 : 75,
+        0,
+      );
+      expect(reads).toBe(1);
+      expect(result.transport).toBe(delivered ? "operation.updated" : "http");
+      stage.transport = result.transport;
+      stage.event = result.update;
+      if (delivered) {
+        expect(result.terminalAt).toBeLessThanOrEqual(events.finished.get(id)!);
+        checkStage(sample, stage, 1);
+      } else {
+        expect(result.update).toBeUndefined();
+        expect(() => checkStage(sample, stage, 1)).toThrow("terminal WebSocket event");
+      }
+    },
+  );
+}
+
 test("real production chart covers A, F, B, C and D and lists every gap", () => {
   const result = compareDeploy(sample, binding);
   expect(result.errors).toEqual([]);

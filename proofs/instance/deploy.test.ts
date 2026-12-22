@@ -94,7 +94,12 @@ async function deploy(
     const stored = { id: first.id, status: first.status };
     check(stored.id === post.id && ["running", "queued"].includes(stored.status), "stored Operation");
     let candidate: Stage["candidate"] = null;
-    const { op, transport } = await observe(
+    const {
+      op,
+      transport,
+      update,
+      readAt: terminal,
+    } = await observe(
       post.id,
       channel.events,
       () => {
@@ -116,7 +121,6 @@ async function deploy(
       },
       420000,
     );
-    const terminal = Date.now();
     const facts = records(
       get(w, base),
       get(w, base + "/releases"),
@@ -152,7 +156,7 @@ async function deploy(
       stored,
       operation: operationFact(op),
       transport,
-      event: channel.events.updates.get(post.id),
+      event: update,
       hook: step,
       capacity: resources,
       active,
