@@ -967,11 +967,11 @@ async fn on_came_online(state: &AppState, node: &str) {
     }
     task_node_came_online(node).await;
     retry_replicas(state, node);
-    sync_macos_lan_peers(state, node);
+    sync_cluster_lan(state, node);
 }
 
-fn sync_macos_lan_peers(state: &AppState, node: &str) {
-    let Some(sync) = state.hooks.sync_macos_lan_peers else {
+fn sync_cluster_lan(state: &AppState, node: &str) {
+    let Some(sync) = state.hooks.sync_cluster_lan else {
         return;
     };
     let state = state.clone();

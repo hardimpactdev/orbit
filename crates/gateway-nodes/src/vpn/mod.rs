@@ -186,6 +186,33 @@ struct Desired {
     cluster_lan_allows: BTreeMap<String, Vec<ClusterLanAllow>>,
 }
 
+impl Desired {
+    fn lan_input(&self, node: &str, port: u16) -> (Option<u16>, Vec<LanPeer>) {
+        let listen_port = self.lan_listen_nodes.contains(node).then_some(port);
+        let peers = self.lan_peers.get(node).cloned().unwrap_or_default();
+        (listen_port, peers)
+    }
+
+    fn macos_order(&self, node: &db::Node, port: u16) -> WireGuardLanPeers {
+        let (listen_port, lan_peers) = self.lan_input(&node.name, port);
+        WireGuardLanPeers {
+            lan_ip: node.lan_ip.as_deref().and_then(crate::lan::private_host),
+            listen_port,
+            lan_peers,
+        }
+    }
+}
+
+fn macos_order_eligible(state: &AppState, hub: &Hub, node: &db::Node, removing: bool) -> bool {
+    node.agent
+        && node.platform == "macos"
+        && node.wireguard_ip.is_some()
+        && !state.is_serving_node(&node.name)
+        && state.presence.is_online(&node.name)
+        && hub.node.name != node.name
+        && !removing
+}
+
 /// The Gateway's serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`), independent of the VPN hub.
 pub fn serving(state: &AppState) -> Option<zone::Serving> {
     zone::serving(state.serving_node.as_deref(), state.node_http_address)
@@ -586,6 +613,7 @@ async fn peer_input(
     let desired = desired(&hub.settings, Some(&hub.node.name), None, node_states)
         .await
         .map_err(db_err)?;
+    let (listen_port, lan_peers) = desired.lan_input(&node.name, hub.settings.listen_port);
     let mut policy = peer_policy_with_domains(hub, &owner, desired.domains)?;
     if let Some(server) = resolver_override(node, &owner)? {
         policy.dns.check = (Some(server) != owner.wireguard_ip).then(|| PeerDnsCheck {
@@ -594,15 +622,6 @@ async fn peer_input(
         });
         policy.dns.server = server;
     }
-    let listen_port = desired
-        .lan_listen_nodes
-        .contains(&node.name)
-        .then_some(hub.settings.listen_port);
-    let lan_peers = desired
-        .lan_peers
-        .get(&node.name)
-        .cloned()
-        .unwrap_or_default();
     params(PeerInput {
         address: format!("{address}/{}", hub.address.subnet.prefix_len()),
         listen_port,
@@ -1212,12 +1231,10 @@ pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> 
     )
     .await
     .map_err(db_err)?;
-    if let Some(record) = db::get_node(node).await.map_err(db_err)?
-        && record.agent
-        && state.presence.is_online(node)
-        && !db::node_removal::claimed(node).await.map_err(db_err)?
-    {
-        if record.platform == "linux" {
+    if let Some(record) = db::get_node(node).await.map_err(db_err)? {
+        let removing = db::node_removal::claimed(node).await.map_err(db_err)?;
+        if record.platform == "linux" && record.agent && state.presence.is_online(node) && !removing
+        {
             let allows = desired
                 .cluster_lan_allows
                 .get(node)
@@ -1226,13 +1243,9 @@ pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> 
             out["cluster_lan_firewall"] = send_cluster_lan_firewall(state, node, &allows)
                 .await
                 .unwrap_or_else(|e| json!({"error": e.message()}));
-        } else if record.platform == "macos" && record.wireguard_ip.is_some() {
-            let listen_port = desired
-                .lan_listen_nodes
-                .contains(node)
-                .then_some(hub.settings.listen_port);
-            let lan_peers = desired.lan_peers.get(node).cloned().unwrap_or_default();
-            out["macos_lan_peers"] = send_macos_lan_peers(state, node, listen_port, &lan_peers)
+        } else if macos_order_eligible(state, &hub, &record, removing) {
+            let order = desired.macos_order(&record, hub.settings.listen_port);
+            out["macos_lan_peers"] = send_macos_lan_peers(state, node, order)
                 .await
                 .unwrap_or_else(|e| json!({"error": e.message()}));
         }
@@ -1268,12 +1281,7 @@ async fn send_cluster_lan_firewall(
     .await
 }
 
-async fn send_macos_lan_peers(
-    state: &AppState,
-    node: &str,
-    listen_port: Option<u16>,
-    lan_peers: &[LanPeer],
-) -> JobResult {
+async fn send_macos_lan_peers(state: &AppState, node: &str, order: WireGuardLanPeers) -> JobResult {
     let _peer = state
         .locks
         .claim(
@@ -1282,19 +1290,15 @@ async fn send_macos_lan_peers(
         )
         .await
         .expect("an untimed peer claim waits until free");
-    send_macos_lan_peers_claimed(state, node, listen_port, lan_peers).await
+    send_macos_lan_peers_claimed(state, node, order).await
 }
 
 async fn send_macos_lan_peers_claimed(
     state: &AppState,
     node: &str,
-    listen_port: Option<u16>,
-    lan_peers: &[LanPeer],
+    order: WireGuardLanPeers,
 ) -> JobResult {
-    let input = params(WireGuardLanPeers {
-        listen_port,
-        lan_peers: lan_peers.to_vec(),
-    })?;
+    let input = params(order)?;
     let step = format!(
         "{:x}",
         Sha256::digest(format!("{node}/lan-peers/{}", digest(&input)?))
@@ -1309,12 +1313,40 @@ async fn send_macos_lan_peers_claimed(
     .await
 }
 
-/// Sends a single managed macOS node its current `node.wireguard_lan_peers` payload (including
-/// `{"lan_peers": []}` with no `listen_port` when it is no longer a Cluster member), regardless of
-/// the fleet's stored `peer_policy` digest. Called when a macOS node comes online so it catches up
-/// on membership or peer changes that happened while it was asleep or disconnected.
-pub async fn sync_macos_lan_peers_for(state: &AppState, node: &str) {
+async fn sync_linux_peer_on_reconnect(state: &AppState, node: &str) -> Result<(), JobError> {
+    if !hub()
+        .await
+        .map_err(db_err)?
+        .is_some_and(|hub| hub.settings.converged_at.is_some())
+    {
+        return Ok(());
+    }
+    let (_, key_recorded) = converge_peer_inner(state, node, PeerConverge::IfChanged).await?;
+    if key_recorded {
+        // The returning agent may have regenerated its key while applying the missed policy.
+        publish_hub(state, Push::Changed).await?;
+    }
+    Ok(())
+}
+
+/// Catches up one reconnecting node even if the fleet policy was acknowledged while it was offline.
+/// A former member must receive empty LAN peers and firewall rules.
+pub async fn sync_cluster_lan_for(state: &AppState, node: &str) {
     let result = async {
+        let Some(record) = db::get_node(node).await? else {
+            return Ok(());
+        };
+        if !record.agent || !state.presence.is_online(node) {
+            return Ok(());
+        }
+        if record.platform == "linux" {
+            if let Err(error) = sync_linux_peer_on_reconnect(state, node).await {
+                tracing::warn!(%node, error = %error.message(), "could not sync Linux WireGuard peers on reconnect");
+            }
+            sync_cluster_lan_firewall_for(state, node).await;
+            return Ok(());
+        }
+
         let _peer = state
             .locks
             .claim(
@@ -1326,20 +1358,14 @@ pub async fn sync_macos_lan_peers_for(state: &AppState, node: &str) {
         let Some(hub) = hub().await? else {
             return Ok(());
         };
-        if hub.settings.converged_at.is_none() || hub.node.name == node {
+        if hub.settings.converged_at.is_none() {
             return Ok(());
         }
-        if state.is_serving_node(node) || !state.presence.is_online(node) {
-            return Ok(());
-        }
+        // Re-read the recorded address after waiting for any preceding order.
         let Some(record) = db::get_node(node).await? else {
             return Ok(());
         };
-        if !record.agent
-            || record.platform != "macos"
-            || record.wireguard_ip.is_none()
-            || db::node_removal::claimed(node).await?
-        {
+        if !macos_order_eligible(state, &hub, &record, db::node_removal::claimed(node).await?) {
             return Ok(());
         }
         let desired = desired(
@@ -1349,13 +1375,8 @@ pub async fn sync_macos_lan_peers_for(state: &AppState, node: &str) {
             Some(&state.node_states),
         )
         .await?;
-        let listen_port = desired
-            .lan_listen_nodes
-            .contains(node)
-            .then_some(hub.settings.listen_port);
-        let lan_peers = desired.lan_peers.get(node).cloned().unwrap_or_default();
-        if let Err(error) = send_macos_lan_peers_claimed(state, node, listen_port, &lan_peers).await
-        {
+        let order = desired.macos_order(&record, hub.settings.listen_port);
+        if let Err(error) = send_macos_lan_peers_claimed(state, node, order).await {
             tracing::warn!(
                 %node,
                 error = %error.message(),
@@ -1366,7 +1387,7 @@ pub async fn sync_macos_lan_peers_for(state: &AppState, node: &str) {
     }
     .await;
     if let Err(error) = result {
-        tracing::error!(%node, %error, "could not compute macOS Cluster LAN WireGuard peers");
+        tracing::error!(%node, %error, "could not compute Cluster LAN state on reconnect");
     }
 }
 
@@ -1532,7 +1553,7 @@ async fn publish_peer_policy(
     if push == Push::Changed && hub.settings.converged_at.is_none() {
         return Ok(json!({"skipped": "vpn.inactive"}));
     }
-    let desired = desired(
+    let mut desired = desired(
         &hub.settings,
         Some(&hub.node.name),
         None,
@@ -1540,7 +1561,11 @@ async fn publish_peer_policy(
     )
     .await
     .map_err(db_err)?;
-    let shared_policy = peer_policy_with_domains(&hub, &dns_owner().await?, desired.domains)?;
+    let shared_policy = peer_policy_with_domains(
+        &hub,
+        &dns_owner().await?,
+        std::mem::take(&mut desired.domains),
+    )?;
     let policy = digest(&json!({
         "policy": params(&shared_policy)?,
         "lan_listen_nodes": desired.lan_listen_nodes,
@@ -1623,30 +1648,15 @@ async fn publish_peer_policy(
                 .collect(),
         );
     }
-    let macos_targets: Vec<(&str, Option<u16>, Vec<LanPeer>)> = nodes
+    let macos_targets: Vec<_> = nodes
         .iter()
-        .filter(|n| {
-            n.agent
-                && n.platform == "macos"
-                && !state.is_serving_node(&n.name)
-                && state.presence.is_online(&n.name)
-                && hub.node.name != n.name
-                && n.wireguard_ip.is_some()
-                && !removing.contains(&n.name)
-        })
-        .map(|n| {
-            let listen_port = desired
-                .lan_listen_nodes
-                .contains(&n.name)
-                .then_some(hub.settings.listen_port);
-            let lan_peers = desired.lan_peers.get(&n.name).cloned().unwrap_or_default();
-            (n.name.as_str(), listen_port, lan_peers)
-        })
+        .filter(|n| macos_order_eligible(state, &hub, n, removing.contains(&n.name)))
         .collect();
     let mut macos_lan_peers_ok = true;
     if !macos_targets.is_empty() {
-        let macos_results = join_all(macos_targets.iter().map(|(node, listen_port, lan_peers)| {
-            send_macos_lan_peers(state, node, *listen_port, lan_peers)
+        let macos_results = join_all(macos_targets.iter().map(|node| {
+            let order = desired.macos_order(node, hub.settings.listen_port);
+            send_macos_lan_peers(state, &node.name, order)
         }))
         .await;
         macos_lan_peers_ok = macos_results.iter().all(Result::is_ok);
@@ -1654,9 +1664,9 @@ async fn publish_peer_policy(
             macos_targets
                 .into_iter()
                 .zip(macos_results)
-                .map(|((node, _, _), result)| {
+                .map(|(node, result)| {
                     (
-                        node.to_owned(),
+                        node.name.clone(),
                         result.unwrap_or_else(|e| json!({"error": e.message()})),
                     )
                 })

@@ -486,8 +486,8 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         refresh_vpn: Some(|state| Box::pin(crate::vpn::refresh(state))),
         refresh_vpn_peers: Some(|state| Box::pin(crate::vpn::refresh_peers(state))),
-        sync_macos_lan_peers: Some(|state, node| {
-            Box::pin(crate::vpn::sync_macos_lan_peers_for(state, node))
+        sync_cluster_lan: Some(|state, node| {
+            Box::pin(crate::vpn::sync_cluster_lan_for(state, node))
         }),
         settle_release: Some(|op, outcome| {
             Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))

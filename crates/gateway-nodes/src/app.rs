@@ -9,8 +9,8 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
     orbit_gateway_test_support::with_routes(
         orbit_gateway_test_support::builder(move |state| {
             state.hooks.refresh_vpn_peers = Some(|s| Box::pin(crate::vpn::refresh_peers(s)));
-            state.hooks.sync_macos_lan_peers =
-                Some(|s, node| Box::pin(crate::vpn::sync_macos_lan_peers_for(s, node)));
+            state.hooks.sync_cluster_lan =
+                Some(|s, node| Box::pin(crate::vpn::sync_cluster_lan_for(s, node)));
             change(state);
         }),
         |api| {
