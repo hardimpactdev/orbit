@@ -126,7 +126,7 @@ def emit(env: dict, select, *, run=RUN, version=VERSION, builds=None, tamper_bui
         build_doc = tamper_builds(build_doc)
     rebuilt = {name: {**rs.COMPONENTS[name], "version": version, "ref": b["ref"], "sha256": b["sha256"]}
                for name, b in build_doc["artifacts"].items()}
-    artifacts = {name: rebuilt.get(name, entry) for name, entry in prior_artifacts.items()} or rebuilt
+    artifacts = prior_artifacts | rebuilt
     evidence = evidence_for(artifacts, plan["recipe"], plan["required"], head, run)
     if tamper_evidence:
         evidence = tamper_evidence(evidence)
@@ -180,6 +180,17 @@ class CandidateRules(unittest.TestCase):
             self.assertEqual(select.calls[0]["base"], env["source"])
             evidence = json.loads((env["scratch"] / "evidence.json").read_bytes())
             self.assertEqual(result["manifest"]["evidence_sha256"], rm.sha256(rm.canonical(evidence)))
+
+    def test_first_remote_control_release_requires_a_fresh_build(self):
+        def before_remote_control(manifest, repo):
+            del manifest["artifacts"][rs.REMOTE_CONTROL]
+            return manifest
+
+        with synthetic(*ICON_EDIT, tamper=before_remote_control) as env:
+            with self.assertRaisesRegex(rm.ManifestError, "first release must build"):
+                emit(env, off.stand_in(MAC_BUNDLES))
+            result = emit(env, off.stand_in([rs.REMOTE_CONTROL]))
+            self.check_candidate(result, env, [rs.REMOTE_CONTROL])
 
     def test_a_missed_promotion_stays_in_the_diff(self):
         # C1 changed the iPhone app and emitted a candidate that the Hub never promoted. C2's candidate still

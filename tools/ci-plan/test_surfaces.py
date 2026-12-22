@@ -665,6 +665,13 @@ class SelectorTests(unittest.TestCase):
                 if folder.startswith("contracts/"):
                     self.assertEqual(self.select(folder + "/PROVENANCE.md").jobs(), set())
         self.assertNotIn("remote-control", self.select("conn/crates/conn-orbit/src/lib.rs").jobs())
+        for path in ("Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml", "apps/rust-toolchain",
+                     "apps/.cargo/config"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertIn("remote-control", result.jobs())
+                self.assertFalse(result.unknown)
+        self.assertNotIn("remote-control", self.select("Cargo.lock").jobs())
 
     def test_orbit_macos_app_and_static_php_select_their_checks(self):
         result = self.select("apps/macos/Sources/OrbitCore/Models.swift")
@@ -764,6 +771,16 @@ class SelectorTests(unittest.TestCase):
                 self.assertEqual(result.jobs(), {"tooling"})
         result = self.select(".github/workflows/static-php.yml")
         self.assertEqual((result.jobs(), result.clean), ({"tooling"}, False))
+
+    def test_firewall_proof_spike(self):
+        proof = self.select("proofs/world.ts", "proofs/firewall-rule/create.test.ts")
+        self.assertFalse(proof.full)
+        self.assertEqual(proof.jobs(), set())
+        workflow = self.select(".github/workflows/proofs-spike.yml")
+        self.assertEqual(workflow.jobs(), {"tooling"})
+        self.assertTrue(workflow.release_tools)
+        for path in ("tools/ci-plan/surfaces.py", "unknown-proof/world.ts"):
+            self.assertTrue(self.select(path).full)
 
     def test_large_diffs(self):
         # Over 300 paths (GitHub's file list limit) is planned path by path, not truncated.

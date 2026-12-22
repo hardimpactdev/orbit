@@ -6,8 +6,10 @@ license.workspace = true
 
 [features]
 egress = ["dep:flate2"]
+macos-signing-plist = ["dep:plist"]
 
 [dependencies]
+plist = { version = "1", optional = true }
 async-nats.workspace = true
 orbit-core-yaml = { path = "../core-yaml" }
 orbit-hub-operations.workspace = true

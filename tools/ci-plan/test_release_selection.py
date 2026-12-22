@@ -72,11 +72,12 @@ class InterfaceTests(unittest.TestCase):
             "station-darwin-arm64": {"component": "station", "platform": "darwin-arm64"},
             "commander-darwin-arm64": {"component": "commander", "platform": "darwin-arm64"},
             "commander-ios-arm64": {"component": "commander", "platform": "ios-arm64"},
+            "remote-control-darwin-arm64": {"component": "remote-control", "platform": "darwin-arm64"},
             "orbit-darwin-arm64": {"component": "orbit", "platform": "darwin-arm64"},
         })
         reached = {a for ids in rs.BINARY_ARTIFACTS.values() for a in ids}
         reached |= {a for ids in rs.CONN_PRODUCTS.values() for a in ids}
-        reached.add(ORBIT_MACOS)
+        reached.update((ORBIT_MACOS, rs.REMOTE_CONTROL))
         self.assertEqual(reached, set(COMPONENTS), "every artifact has a real build root")
 
     def test_orbit_dns_is_a_linux_only_artifact_of_release_binaries(self):
@@ -92,6 +93,58 @@ class InterfaceTests(unittest.TestCase):
         self.assertLessEqual({"checks", "artifacts", "current_releases", "uncertainties", "station_linux",
                               "manifest_simulation"}, set(result))
         self.assertEqual(set(result["manifest_simulation"]), {"artifacts", "recipes", "uncertainties", "note"})
+
+
+class RemoteControlTests(unittest.TestCase):
+    def setUp(self):
+        # Exercise the selector offline without resolving other products' Cargo graphs.
+        self.enterContext(mock.patch.object(rs, "orbit_current", return_value=plan.Plan([], [], [], False, False)))
+        orbit = {"releases": set(), "gated": set(), "attributed": {}}
+        self.enterContext(mock.patch.object(rs, "_orbit", return_value=orbit))
+        self.enterContext(mock.patch.object(rs, "_conn"))
+
+    def test_feature_gates_use_the_standalone_darwin_resolution(self):
+        paths = ["crates/proto/src/egress.rs", "crates/proto/src/egress/worker.rs"]
+        for enabled in ([], ["egress"]):
+            metadata = {
+                "packages": [{"id": "proto", "manifest_path": str(ROOT / "crates/proto/Cargo.toml")}],
+                "resolve": {"nodes": [{"id": "proto", "features": enabled}]},
+            }
+            with self.subTest(enabled=enabled), mock.patch.object(rs, "run", return_value=json.dumps(metadata)) as run:
+                result = select(*paths)
+                run.assert_called_once_with("cargo", "metadata", "--locked", "--format-version", "1",
+                                            "--filter-platform", "aarch64-apple-darwin", cwd=ROOT / "apps/remote-control")
+                self.assertEqual(rs.REMOTE_CONTROL in result["artifacts"], bool(enabled))
+                self.assertEqual(rs.REMOTE_CONTROL in result["manifest_simulation"]["artifacts"], bool(enabled))
+
+    def test_remote_control_release_tracks_its_own_workspace_and_shared_inputs(self):
+        for path in ("apps/remote-control/src/main.rs", "apps/remote-control/macos/Package.swift",
+                     "apps/remote-control/tools/build-app.sh", "apps/remote-control/Cargo.lock",
+                     "crates/proto/src/lib.rs", "crates/core-yaml/src/lib.rs", rs.CORE_YAML,
+                     "rust-toolchain.toml", ".cargo/config.toml", "apps/.cargo/config"):
+            with self.subTest(path=path):
+                result = select(path)
+                self.assertEqual(set(result["artifacts"]), {rs.REMOTE_CONTROL})
+                self.assertEqual(result["uncertainties"], [])
+        for path in ("docs/index.mdx", "crates/core-yaml/src/bin/nightly/main.rs",
+                     "crates/core-yaml/src/bin/provider-releases/feeds.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(select(path)["artifacts"], {})
+
+    def test_remote_control_compares_inherited_workspace_inputs_with_the_release_base(self):
+        manifest = (ROOT / "Cargo.toml").read_text()
+        for field, replacement, expected in (
+            ('"rt-multi-thread"', '"rt"', True),  # tokio features inherited by orbit-proto
+            ('edition = "2024"', 'edition = "2021"', True),
+            ('axum = "0.8"', 'axum = "0.7"', False),  # the app declares its own axum
+            ('tempfile = "3"', 'tempfile = "2"', False),  # optional updater dependency
+        ):
+            previous = manifest.replace(field, replacement)
+            self.assertNotEqual(previous, manifest)
+            with self.subTest(field=field), mock.patch.object(rs, "git_show", return_value=previous):
+                result = select("Cargo.toml", base="HEAD")
+                self.assertEqual(rs.REMOTE_CONTROL in result["artifacts"], expected)
+                self.assertEqual(rs.REMOTE_CONTROL in result["manifest_simulation"]["artifacts"], expected)
 
 
 class RealSourceTests(unittest.TestCase):
@@ -146,6 +199,7 @@ class RealSourceTests(unittest.TestCase):
             ("conn-server-release.yml", "macos"): "release-tarball.mjs --platform macos-arm64",
             ("apple-signing-inputs.yml", "build-station"): "release-tarball.mjs --platform macos-arm64",
             ("apple-signing-inputs.yml", "build-commander"): "scripts/bundle-app.sh --unsigned-release",
+            ("apple-signing-inputs.yml", "build-remote-control"): "tools/build-app.sh --unsigned",
             ("apple-signing-inputs.yml", "build-orbit"): "apps/macos/scripts/bundle-unsigned.sh",
         }
         for workflow, jobs in rs.RELEASE_WORKFLOWS.items():
@@ -559,15 +613,16 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/broker-handoff/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
 
     def test_shared_runtime_selects_its_real_dependents(self):
-        self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(select("crates/proto/src/egress.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         # The wire types both products build: the Hub, the agent (through orbit-proto), Station and both
         # Commanders.
         result = select("contracts/gateway-operations/src/wire.rs")
-        self.assertSelects(result, {*HUB_AND_TECHNICIANS, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS},
+        self.assertSelects(result, {*HUB_AND_TECHNICIANS, rs.REMOTE_CONTROL, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS},
                            HUB_AND_TECHNICIANS)
-        # The Hub's own wire types: the Hub and the agent only, no Station and no Commander.
+        # The Hub's own wire types: the Hub, agent and Remote Control, no Station and no Commander.
         result = select("contracts/hub-operations/src/task.rs")
-        self.assertSelects(result, HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         # A Conn core crate reaches both clients through the graph; conn-ws reaches the server too.
         self.assertSelects(select("conn/crates/conn-orbit/src/fleet.rs"), {COMMANDER_MACOS, COMMANDER_IOS})
         graph = rs.load_conn(ROOT)
@@ -590,21 +645,21 @@ class ScenarioTests(unittest.TestCase):
         result = select("contracts/gateway-openapi/src/lib.rs", "docs/openapi.json")
         self.assertSelects(result, {HUB}, {HUB})
 
-    def test_core_yaml_pin_releases_hub_and_technicians_today_and_nothing_simulated(self):
+    def test_core_yaml_pin_releases_its_consumers_today_and_nothing_simulated(self):
         result = select(rs.CORE_YAML)
-        self.assertSelects(result, HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         self.assertEqual(result["manifest_simulation"]["artifacts"], {})
         self.assertEqual(result["manifest_simulation"]["recipes"], {"core.yaml": ["changed"]})
         # Combined with a Station change, the simulation keeps the genuine build.
         result = select(rs.CORE_YAML, "conn/apps/server/helpers/sdk-host/index.mjs")
         self.assertEqual(set(result["manifest_simulation"]["artifacts"]), STATIONS)
-        self.assertEqual(set(result["artifacts"]), STATIONS | HUB_AND_TECHNICIANS)
+        self.assertEqual(set(result["artifacts"]), STATIONS | HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL})
 
     def test_past_the_per_path_limit_the_simulation_still_removes_only_the_recipe(self):
         docs = [f"docs/bulk/page-{i:03}.mdx" for i in range(rs.PER_PATH_LIMIT + 1)]
         handler = "crates/gateway/src/api/gateway.rs"
         result = select(rs.CORE_YAML, handler, *docs)
-        self.assertSelects(result, HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+        self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         self.assertEqual(result["manifest_simulation"]["artifacts"],
                          {HUB: ["orbit-gateway: release input in this diff (plan.py)"]})
         # The recipe is still named past the limit, so its reasons stay attributed.
@@ -622,7 +677,7 @@ class ScenarioTests(unittest.TestCase):
         with mock.patch.object(rs, "orbit_current", spy):
             result = select(rs.CORE_YAML, "crates/proto/src/lib.rs")
         self.assertEqual(calls[-1], {"crates/proto/src/lib.rs"})
-        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), HUB_AND_TECHNICIANS)
+        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL})
         with mock.patch.object(rs, "orbit_current", spy):
             select("crates/proto/src/lib.rs")
         self.assertEqual(calls[-1], {"crates/proto/src/lib.rs"}, "no recipe: no second planner run")

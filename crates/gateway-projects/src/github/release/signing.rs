@@ -1,5 +1,5 @@
 //! Fail-closed GitHub CI provenance verification and bounded artifact download for automated
-//! Hub macOS release signing (Agent Station, Darwin Technician, and Commander Desktop).
+//! Hub macOS release signing and Polar delivery.
 //!
 //! Aligns strictly with `.github/workflows/ci.yml`, `.github/workflows/apple-signing-inputs.yml`,
 //! and `tools/ci-plan/apple_signing_plan.py`:
@@ -86,6 +86,8 @@ pub enum SigningProduct {
     Commander,
     /// Orbit macOS menu-bar app (`Orbit.app`, `.zip`).
     OrbitApp,
+    /// Orbit Remote Control.app with its sealed helper.
+    RemoteControl,
     /// Conn iOS (`Conn.app`, `.zip`) for automated Polar delivery on `nick`.
     CommanderIos,
 }
@@ -219,6 +221,24 @@ const ORBIT_APP_CONTRACT: ProductContract = ProductContract {
     max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
 };
 
+const REMOTE_CONTROL_CONTRACT: ProductContract = ProductContract {
+    id: "remote-control",
+    verified_artifact_prefix: "apple-signing-verified-remote-control-darwin-arm64",
+    stage_artifact_prefix: Some("apple-signing-stage-remote-control-darwin-arm64"),
+    build_job: "Apple signing inputs / Build Remote Control unsigned (macos-arm64)",
+    attest_job: "Apple signing inputs / Attest Remote Control unsigned provenance",
+    verify_job: "Apple signing inputs / Verify Remote Control unsigned provenance",
+    verify_steps: &[
+        "Verify Remote Control provenance and bundle",
+        "Upload verified Remote Control signing input",
+        "Confirm verified Remote Control artifact record",
+    ],
+    build_job_implies_signing_intent: true,
+    build_after_checks_verdict: true,
+    max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
+};
+
 const COMMANDER_IOS_CONTRACT: ProductContract = ProductContract {
     id: "commander-ios-arm64",
     verified_artifact_prefix: "apple-signing-verified-commander-ios-arm64",
@@ -241,11 +261,12 @@ const COMMANDER_IOS_CONTRACT: ProductContract = ProductContract {
 impl SigningProduct {
     /// All closed products eligible for production automatic Hub signing / Polar delivery, in
     /// deterministic order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::AgentStation,
         Self::DarwinTechnician,
         Self::Commander,
         Self::OrbitApp,
+        Self::RemoteControl,
         Self::CommanderIos,
     ];
 
@@ -257,6 +278,7 @@ impl SigningProduct {
             Self::DarwinTechnician => &DARWIN_TECHNICIAN_CONTRACT,
             Self::Commander => &COMMANDER_CONTRACT,
             Self::OrbitApp => &ORBIT_APP_CONTRACT,
+            Self::RemoteControl => &REMOTE_CONTROL_CONTRACT,
             Self::CommanderIos => &COMMANDER_IOS_CONTRACT,
         }
     }
@@ -337,6 +359,7 @@ pub struct SigningInspection {
     pub darwin_technician: ProductDiscovery,
     pub commander: ProductDiscovery,
     pub orbit_app: ProductDiscovery,
+    pub remote_control: ProductDiscovery,
     pub commander_ios: ProductDiscovery,
 }
 
@@ -349,6 +372,7 @@ impl SigningInspection {
             SigningProduct::DarwinTechnician => &self.darwin_technician,
             SigningProduct::Commander => &self.commander,
             SigningProduct::OrbitApp => &self.orbit_app,
+            SigningProduct::RemoteControl => &self.remote_control,
             SigningProduct::CommanderIos => &self.commander_ios,
         }
     }
@@ -607,6 +631,7 @@ struct RunIntentFlags {
     technician: bool,
     commander: bool,
     orbit_app: bool,
+    remote_control: bool,
     commander_ios: bool,
 }
 
@@ -666,6 +691,7 @@ pub struct SigningSettledWatermarks {
     pub darwin_technician: Option<SigningWatermark>,
     pub commander: Option<SigningWatermark>,
     pub orbit_app: Option<SigningWatermark>,
+    pub remote_control: Option<SigningWatermark>,
     pub commander_ios: Option<SigningWatermark>,
 }
 
@@ -676,6 +702,7 @@ impl SigningSettledWatermarks {
             SigningProduct::DarwinTechnician => self.darwin_technician.as_ref(),
             SigningProduct::Commander => self.commander.as_ref(),
             SigningProduct::OrbitApp => self.orbit_app.as_ref(),
+            SigningProduct::RemoteControl => self.remote_control.as_ref(),
             SigningProduct::CommanderIos => self.commander_ios.as_ref(),
         }
     }
@@ -851,11 +878,13 @@ impl SigningSource<'_> {
         let mut technician: Option<ProductDiscovery> = None;
         let mut commander: Option<ProductDiscovery> = None;
         let mut orbit_app: Option<ProductDiscovery> = None;
+        let mut remote_control: Option<ProductDiscovery> = None;
         let mut commander_ios: Option<ProductDiscovery> = None;
         let mut station_done = false;
         let mut technician_done = false;
         let mut commander_done = false;
         let mut orbit_app_done = false;
+        let mut remote_control_done = false;
         let mut commander_ios_done = false;
         let repo_path = self.settings.repository.path();
 
@@ -864,6 +893,7 @@ impl SigningSource<'_> {
                 && (technician.is_some() || technician_done)
                 && (commander.is_some() || commander_done)
                 && (orbit_app.is_some() || orbit_app_done)
+                && (remote_control.is_some() || remote_control_done)
                 && (commander_ios.is_some() || commander_ios_done)
             {
                 break;
@@ -896,6 +926,8 @@ impl SigningSource<'_> {
                 && check_watermark(SigningProduct::Commander, &mut commander_done);
             let need_orbit_app = orbit_app.is_none()
                 && check_watermark(SigningProduct::OrbitApp, &mut orbit_app_done);
+            let need_remote_control = remote_control.is_none()
+                && check_watermark(SigningProduct::RemoteControl, &mut remote_control_done);
             let need_commander_ios = commander_ios.is_none()
                 && check_watermark(SigningProduct::CommanderIos, &mut commander_ios_done);
 
@@ -903,6 +935,7 @@ impl SigningSource<'_> {
                 && !need_technician
                 && !need_commander
                 && !need_orbit_app
+                && !need_remote_control
                 && !need_commander_ios
             {
                 continue;
@@ -933,6 +966,7 @@ impl SigningSource<'_> {
                     || (need_technician && cached.technician)
                     || (need_commander && cached.commander)
                     || (need_orbit_app && cached.orbit_app)
+                    || (need_remote_control && cached.remote_control)
                     || (need_commander_ios && cached.commander_ios))
             {
                 continue;
@@ -951,21 +985,23 @@ impl SigningSource<'_> {
                 Ok(run) => run,
                 Err(err) => {
                     // Fail closed per product if any run for this commit showed signing activity.
-                    let (saw_station, saw_tech, saw_commander, saw_orbit, saw_ios) =
-                        self.runs_signing_activity(&valid_runs).await?;
-                    if saw_station && need_station {
+                    let active = self.runs_signing_activity(&valid_runs).await?;
+                    if active.contains(&SigningProduct::AgentStation) && need_station {
                         station = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_tech && need_technician {
+                    if active.contains(&SigningProduct::DarwinTechnician) && need_technician {
                         technician = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_commander && need_commander {
+                    if active.contains(&SigningProduct::Commander) && need_commander {
                         commander = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_orbit && need_orbit_app {
+                    if active.contains(&SigningProduct::OrbitApp) && need_orbit_app {
                         orbit_app = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_ios && need_commander_ios {
+                    if active.contains(&SigningProduct::RemoteControl) && need_remote_control {
+                        remote_control = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::CommanderIos) && need_commander_ios {
                         commander_ios = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
@@ -981,22 +1017,25 @@ impl SigningSource<'_> {
                 Ok(run) => run,
                 Err(AuthoritativeAttemptError::Transport(err)) => return Err(err),
                 Err(AuthoritativeAttemptError::Rejected(err)) => {
-                    let (saw_station, saw_tech, saw_commander, saw_orbit, saw_ios) = self
+                    let active = self
                         .run_signing_activity(latest_run.id, latest_run.run_attempt)
                         .await?;
-                    if saw_station && need_station {
+                    if active.contains(&SigningProduct::AgentStation) && need_station {
                         station = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_tech && need_technician {
+                    if active.contains(&SigningProduct::DarwinTechnician) && need_technician {
                         technician = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_commander && need_commander {
+                    if active.contains(&SigningProduct::Commander) && need_commander {
                         commander = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_orbit && need_orbit_app {
+                    if active.contains(&SigningProduct::OrbitApp) && need_orbit_app {
                         orbit_app = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_ios && need_commander_ios {
+                    if active.contains(&SigningProduct::RemoteControl) && need_remote_control {
+                        remote_control = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::CommanderIos) && need_commander_ios {
                         commander_ios = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
@@ -1016,6 +1055,8 @@ impl SigningSource<'_> {
                 has_product_signing_intent(SigningProduct::Commander, &jobs, &artifacts);
             let any_orbit_app_intent =
                 has_product_signing_intent(SigningProduct::OrbitApp, &jobs, &artifacts);
+            let any_remote_control_intent =
+                has_product_signing_intent(SigningProduct::RemoteControl, &jobs, &artifacts);
             let any_commander_ios_intent =
                 has_product_signing_intent(SigningProduct::CommanderIos, &jobs, &artifacts);
 
@@ -1036,6 +1077,7 @@ impl SigningSource<'_> {
                         technician: any_technician_intent,
                         commander: any_commander_intent,
                         orbit_app: any_orbit_app_intent,
+                        remote_control: any_remote_control_intent,
                         commander_ios: any_commander_ios_intent,
                     },
                 );
@@ -1045,11 +1087,13 @@ impl SigningSource<'_> {
             let technician_intent = need_technician && any_technician_intent;
             let commander_intent = need_commander && any_commander_intent;
             let orbit_app_intent = need_orbit_app && any_orbit_app_intent;
+            let remote_control_intent = need_remote_control && any_remote_control_intent;
             let commander_ios_intent = need_commander_ios && any_commander_ios_intent;
             if !station_intent
                 && !technician_intent
                 && !commander_intent
                 && !orbit_app_intent
+                && !remote_control_intent
                 && !commander_ios_intent
             {
                 continue;
@@ -1113,6 +1157,17 @@ impl SigningSource<'_> {
                     now,
                 ));
             }
+            if remote_control_intent {
+                remote_control = Some(verify_product_in_run(
+                    SigningProduct::RemoteControl,
+                    &latest_attempt,
+                    sha,
+                    required_check_passed,
+                    &jobs,
+                    &artifacts,
+                    now,
+                ));
+            }
             if commander_ios_intent {
                 commander_ios = Some(verify_product_in_run(
                     SigningProduct::CommanderIos,
@@ -1133,6 +1188,7 @@ impl SigningSource<'_> {
             darwin_technician: technician.unwrap_or(ProductDiscovery::None),
             commander: commander.unwrap_or(ProductDiscovery::None),
             orbit_app: orbit_app.unwrap_or(ProductDiscovery::None),
+            remote_control: remote_control.unwrap_or(ProductDiscovery::None),
             commander_ios: commander_ios.unwrap_or(ProductDiscovery::None),
         })
     }
@@ -1410,48 +1466,32 @@ impl SigningSource<'_> {
         Err(GitHubError::Unavailable)
     }
 
-    async fn runs_signing_activity(
-        &self,
-        runs: &[WorkflowRun],
-    ) -> Result<(bool, bool, bool, bool, bool)> {
-        let mut saw_station = false;
-        let mut saw_tech = false;
-        let mut saw_commander = false;
-        let mut saw_orbit = false;
-        let mut saw_ios = false;
+    async fn runs_signing_activity(&self, runs: &[WorkflowRun]) -> Result<HashSet<SigningProduct>> {
+        let mut active = HashSet::new();
         for run in runs {
-            let (st, dt, cmd, orb, ios) =
-                self.run_signing_activity(run.id, run.run_attempt).await?;
-            saw_station |= st;
-            saw_tech |= dt;
-            saw_commander |= cmd;
-            saw_orbit |= orb;
-            saw_ios |= ios;
-            if saw_station && saw_tech && saw_commander && saw_orbit && saw_ios {
+            active.extend(self.run_signing_activity(run.id, run.run_attempt).await?);
+            if active.len() == SigningProduct::ALL.len() {
                 break;
             }
         }
-        Ok((saw_station, saw_tech, saw_commander, saw_orbit, saw_ios))
+        Ok(active)
     }
 
     async fn run_signing_activity(
         &self,
         run_id: i64,
         run_attempt: u32,
-    ) -> Result<(bool, bool, bool, bool, bool)> {
+    ) -> Result<HashSet<SigningProduct>> {
         let artifacts = self.list_run_artifacts(run_id).await?;
         let jobs = if run_attempt > 0 {
             self.list_attempt_jobs(run_id, run_attempt).await?
         } else {
             Vec::new()
         };
-        Ok((
-            has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts),
-            has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts),
-            has_product_signing_intent(SigningProduct::Commander, &jobs, &artifacts),
-            has_product_signing_intent(SigningProduct::OrbitApp, &jobs, &artifacts),
-            has_product_signing_intent(SigningProduct::CommanderIos, &jobs, &artifacts),
-        ))
+        Ok(SigningProduct::ALL
+            .into_iter()
+            .filter(|&product| has_product_signing_intent(product, &jobs, &artifacts))
+            .collect())
     }
 }
 
@@ -4027,6 +4067,7 @@ mod tests {
             }),
             commander: None,
             orbit_app: None,
+            remote_control: None,
             commander_ios: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
@@ -4034,6 +4075,7 @@ mod tests {
         assert_eq!(steady.darwin_technician, ProductDiscovery::None);
         assert_eq!(steady.commander, ProductDiscovery::None);
         assert_eq!(steady.orbit_app, ProductDiscovery::None);
+        assert_eq!(steady.remote_control, ProductDiscovery::None);
         assert_eq!(
             per_commit_calls.load(Ordering::SeqCst),
             0,
@@ -4049,6 +4091,7 @@ mod tests {
             darwin_technician: watermarks.darwin_technician.clone(),
             commander: None,
             orbit_app: None,
+            remote_control: None,
             commander_ios: None,
         };
         let partial = source.inspect(&partial_wm, Utc::now()).await.unwrap();
@@ -4441,6 +4484,7 @@ mod tests {
                 run_attempt: 1,
             }),
             orbit_app: None,
+            remote_control: None,
             commander_ios: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
@@ -4448,6 +4492,7 @@ mod tests {
         assert_eq!(steady.darwin_technician, ProductDiscovery::None);
         assert_eq!(steady.commander, ProductDiscovery::None);
         assert_eq!(steady.orbit_app, ProductDiscovery::None);
+        assert_eq!(steady.remote_control, ProductDiscovery::None);
         assert_eq!(per_commit_calls.load(Ordering::SeqCst), 0);
 
         // 3. Direct negative verification checks on Commander: missing verify step, untrusted
@@ -5300,6 +5345,7 @@ mod tests {
             SigningProduct::AgentStation,
             SigningProduct::Commander,
             SigningProduct::OrbitApp,
+            SigningProduct::RemoteControl,
             SigningProduct::CommanderIos,
         ] {
             let (jobs, artifacts) =
@@ -5315,26 +5361,14 @@ mod tests {
                 "{product:?} must reject build_job starting before Checks verdict completed"
             );
         }
-        let (orbit_jobs, orbit_artifacts) = build_fixture(
-            SigningProduct::OrbitApp,
-            (0, 10),
-            (10, 25),
-            (25, 35),
-            (35, 45),
-            (45, 55),
-        );
-        assert!(matches!(
-            verify_product_in_run(
-                SigningProduct::OrbitApp,
-                &run,
-                COMMIT_A,
-                true,
-                &orbit_jobs,
-                &orbit_artifacts,
-                now,
-            ),
-            ProductDiscovery::Candidate(cand) if cand.product == SigningProduct::OrbitApp
-        ));
+        for product in [SigningProduct::OrbitApp, SigningProduct::RemoteControl] {
+            let (jobs, artifacts) =
+                build_fixture(product, (0, 10), (10, 25), (25, 35), (35, 45), (45, 55));
+            assert!(matches!(
+                verify_product_in_run(product, &run, COMMIT_A, true, &jobs, &artifacts, now),
+                ProductDiscovery::Candidate(cand) if cand.product == product
+            ));
+        }
 
         // 5. CommanderIos accepts valid ordered DAG on both `xcode-27` (GitHub-hosted) and
         //    `orbit-studio` (self-hosted in `Default` runner group), and evaluates revalidation.
@@ -5385,6 +5419,7 @@ mod tests {
                 darwin_technician: ProductDiscovery::None,
                 commander: ProductDiscovery::None,
                 orbit_app: ProductDiscovery::None,
+                remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::Candidate(cand.clone()),
             };
             assert!(matches!(

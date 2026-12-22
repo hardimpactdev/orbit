@@ -30,10 +30,12 @@ TECHNICIANS = ["technician-darwin-arm64", "technician-linux-x86_64"]
 DNS = "dns-linux-x86_64"
 STATIONS = ["station-darwin-arm64", "station-linux-x86_64"]
 COMMANDERS = ["commander-darwin-arm64", "commander-ios-arm64"]
+REMOTE_CONTROL = "remote-control-darwin-arm64"
 ORBIT_APP = "orbit-darwin-arm64"
 VERSION = "0.0.0-preview.4"
 # The versions each artifact last changed in, in the fictional previous release 0.0.0-fixture.3.
 LAST_CHANGED = {
+    REMOTE_CONTROL: "0.0.0-fixture.2",
     HUB: "0.0.0-fixture.3", "technician-linux-x86_64": "0.0.0-fixture.3",
     "technician-darwin-arm64": "0.0.0-fixture.3", DNS: "0.0.0-fixture.3", "station-linux-x86_64": "0.0.0-fixture.2",
     "station-darwin-arm64": "0.0.0-fixture.2", "commander-darwin-arm64": "0.0.0-fixture.1",
@@ -158,7 +160,7 @@ SCENARIOS = {
             "contracts/gateway-operations/src/operation_show.rs": appended("// preview\n")})],
         # Compiled into the Gateway (ext-conn, extension), the agent (through orbit-proto) and, through
         # conn-gateway-api, into Conn Server, conn-ffi (iPhone) and the desktop app.
-        "today": [HUB, *TECHNICIANS, *STATIONS, *COMMANDERS],
+        "today": [HUB, *TECHNICIANS, REMOTE_CONTROL, *STATIONS, *COMMANDERS],
     },
     "dns-only": {
         # orbit-dns's own server: no other binary links it.
@@ -186,7 +188,7 @@ SCENARIOS = {
     },
     "recipe-caddy-pin": {
         "commits": [("Caddy pin in the recipe", {rp.RECIPE: caddy_pin})],
-        "today": [HUB, *TECHNICIANS],
+        "today": [HUB, *TECHNICIANS, REMOTE_CONTROL],
         "phase7-simulated": [],
         "nodes": {"schema": rp.NODES_SCHEMA, "nodes": [
             {"name": "edge-1", "roles": ["ingress"], "packages": {"caddy": "2.11.8"}},
@@ -206,7 +208,7 @@ SCENARIOS = {
         # The recipe also reaches the Hub today; dropping it in phase 7 must not drop the manifest's cause.
         "commits": [("Gateway manifest description and Caddy pin", {
             GATEWAY_MANIFEST: gateway_description, rp.RECIPE: caddy_pin})],
-        "today": [HUB, *TECHNICIANS],
+        "today": [HUB, *TECHNICIANS, REMOTE_CONTROL],
         "phase7-simulated": [HUB],
     },
     "workspace-version-and-caddy-pin": {
@@ -214,8 +216,8 @@ SCENARIOS = {
         # plan.py sees only by comparing the resolved inputs with base. Every binary keeps rebuilding.
         "commits": [("workspace version and Caddy pin", {
             "Cargo.toml": workspace_version, "Cargo.lock": workspace_lock, rp.RECIPE: caddy_pin})],
-        "today": [HUB, *TECHNICIANS, DNS],
-        "phase7-simulated": [HUB, *TECHNICIANS, DNS],
+        "today": [HUB, *TECHNICIANS, DNS, REMOTE_CONTROL],
+        "phase7-simulated": [HUB, *TECHNICIANS, DNS, REMOTE_CONTROL],
     },
     "embedded-font": {
         # Embedded by conn-assets' RustEmbed folder (no build script, outside src): only the Mac client,

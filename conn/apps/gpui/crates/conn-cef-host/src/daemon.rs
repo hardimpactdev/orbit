@@ -749,6 +749,26 @@ mod tests {
     }
 
     #[test]
+    fn disabling_idle_exit_keeps_an_empty_host_until_the_last_client_disconnects() {
+        let mut config = DaemonConfig::new(PeerRequirement::SameUser, Hello::new(ARCHIVE, "dev"));
+        config.idle_exit = None;
+        let mut registry = Registry::new(StubBackend::new());
+        let start = Instant::now();
+        let mut timers = Timers::new(&config, start);
+        assert_eq!(timers.tick(&mut registry, 1, start), None);
+        let later = start + Duration::from_secs(3600);
+        assert_eq!(timers.tick(&mut registry, 1, later), None);
+        assert_eq!(timers.next_deadline(&registry, 1), None);
+        assert_eq!(timers.tick(&mut registry, 0, later), None);
+        let deadline = later + DEFAULT_DISCONNECT_GRACE;
+        assert_eq!(timers.next_deadline(&registry, 0), Some(deadline));
+        assert_eq!(
+            timers.tick(&mut registry, 0, deadline),
+            Some(Exit::Orphaned)
+        );
+    }
+
+    #[test]
     fn the_disconnect_grace_runs_from_the_start_and_a_client_cancels_it() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;

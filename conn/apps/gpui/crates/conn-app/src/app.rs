@@ -1312,8 +1312,17 @@ impl ConnApp {
         });
         Self::pump_preview_requests(preview_ui_rx, cx);
         let weak = cx.weak_entity();
+        let window_handle = window.window_handle();
         crate::runtime_warmup::on_settled(move |cx| {
-            let _ = weak.update(cx, |app, cx| app.browser_runtime_settled(cx));
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    app.browser_runtime_settled(cx);
+                    // An update poll may have deferred its guest while Chromium was starting.
+                    if app.available_update.is_some() {
+                        app.reconcile_prewarm(window, cx);
+                    }
+                });
+            });
         });
         // A recovery pass that found the panel service an earlier Commander left: mount the
         // panels its sessions belong to, open and parked, so they reattach before their grace

@@ -194,6 +194,9 @@ thread_local! {
     /// The window can hand over in this test, at a stand-in spot (tests have no bundle).
     pub(crate) static PREWARM_SPOT_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Identity a test can put in the real offer without connecting to a host.
+    pub(super) static HOST_FOR_TEST: std::cell::Cell<Option<HostIncarnation>> =
+        const { std::cell::Cell::new(None) };
     /// Whether a test's pre-warm launch succeeds (tests never run `open`).
     pub(crate) static PREWARM_LAUNCH_SUCCEEDS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(true) };
@@ -423,6 +426,8 @@ impl ConnApp {
         let cef_host_incarnation = conn_web::host_runtime::HostRuntime::global()
             .incarnation()
             .map(HostIncarnation::from_web);
+        #[cfg(test)]
+        let cef_host_incarnation = HOST_FOR_TEST.get().or(cef_host_incarnation);
         let offer = Offer {
             outgoing: cutover::own_identity(),
             cef_host_incarnation,
@@ -833,21 +838,33 @@ impl ConnApp {
             commit: &warm.commit,
             warmed_at: warm.warmed_at,
         });
-        match self.handover.planner.decide(warm, poll, now) {
-            prewarm::Action::Idle | prewarm::Action::Keep => {}
-            prewarm::Action::Start(commit) => self.start_prewarm(commit, window, cx),
+        let commit = match self.handover.planner.decide(warm, poll, now) {
+            prewarm::Action::Idle | prewarm::Action::Keep => return,
+            prewarm::Action::Start(commit) => commit,
             prewarm::Action::Retire { reason, then } => {
                 self.retire_prewarm(reason, cx);
-                if let Some(commit) = then {
-                    self.start_prewarm(commit, window, cx);
-                }
+                let Some(commit) = then else { return };
+                commit
             }
+        };
+        // Use the very identity we will write. A guest without one can only observe absence.
+        // Defer an unknown host without consuming a retry or interfering with a manual click.
+        let (offer, _) = self.current_offer(cutover::new_handover_nonce(), cx);
+        if offer.cef_host_incarnation.is_none() && !self.cef_host_absent(cx) {
+            return;
         }
+        self.start_prewarm(commit, offer, window, cx);
     }
 
     /// Launches the installed update `commit` as a pre-warmed guest behind this window: it
     /// reads the state written now, observes the visible pages and says READY, and waits.
-    fn start_prewarm(&mut self, commit: String, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn start_prewarm(
+        &mut self,
+        commit: String,
+        offer: Offer,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.handover.prewarm.is_some() || !handover::exclusive() {
             return;
         }
@@ -873,13 +890,13 @@ impl ConnApp {
         }
         // The guest loads what is on disk now; GO carries what changes before the click.
         self.flush_all_state_now(Some(window), cx);
-        let handover_nonce = cutover::new_handover_nonce();
-        // Read with the offer: only a host absent by every measure lets a guest that observes
-        // no host take over by itself later.
-        let offered_cef_host = !self.cef_host_absent(cx);
-        let (offer, _) = self.current_offer(handover_nonce, cx);
+        let handover_nonce = offer.handover_nonce;
+        let offered_cef_host = offer.cef_host_incarnation.is_some();
         if let Err(err) = handover::write_message(&dir, cutover::OFFER, &offer) {
             log::warn!("handover: could not write the pre-warm offer: {err}");
+            let _ = std::fs::remove_dir_all(&dir);
+            self.handover.planner.note_failure(Instant::now());
+            return;
         }
         let prior = std::env::args()
             .skip(1)
@@ -2069,8 +2086,8 @@ impl ConnApp {
         }
         // The browser host runs already when this copy promoted pages in it: releasing the hold
         // starts nothing twice, and surfaces reuse the promoted views.
-        crate::runtime_warmup::release_hold(cx);
-        crate::runtime_warmup::prepare_after_launch();
+        crate::runtime_warmup::release_hold();
+        crate::runtime_warmup::start_exclusive(cx, handover::exclusive);
         #[cfg(test)]
         self.handover.exclusive_steps.push("release_hold");
         if let Some(incoming) = handover::incoming() {

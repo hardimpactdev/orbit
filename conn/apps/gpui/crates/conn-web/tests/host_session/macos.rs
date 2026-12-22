@@ -124,6 +124,10 @@ const TESTS: &[(&str, fn())] = &[
         connect_or_start_launches_then_attaches_and_drop_only_detaches,
     ),
     (
+        "idle_recovery_skips_the_departing_hosts_final_hello",
+        idle_recovery_skips_the_departing_hosts_final_hello,
+    ),
+    (
         "racing_commanders_share_one_host",
         racing_commanders_share_one_host,
     ),
@@ -392,6 +396,36 @@ fn persistent_host(args: &[String], dir: &Path, archive: &str, channel: &str) ->
         "READY {}",
         dir.join(conn_web::ipc::SOCKET_FILE).display()
     ));
+    if flag("--fake-final-hello") {
+        // The first Commander detaches. Its successor inherits this host, which says
+        // goodbye but still has one accept in flight, as older daemons sometimes do.
+        let accept = || {
+            let mut conn = server
+                .accept_timeout(Duration::from_secs(5))
+                .expect("accept");
+            assert!(
+                matches!(
+                    conn.accept_preamble(&hello, Duration::from_secs(2)),
+                    Ok(FirstFrame::Hello)
+                ),
+                "expected HELLO"
+            );
+            conn
+        };
+        drop(accept());
+        accept().close(ShutdownReason::HostExiting);
+        let last = accept();
+        std::fs::write(dir.join("final-hello"), b"").expect("record final HELLO");
+        drop(last);
+        std::process::exit(0);
+    }
+    if flag("--fake-require-warm") {
+        assert_eq!(
+            value_of(args, "--idle-exit-ms").as_deref(),
+            Some("0"),
+            "the replacement host must disable connected idle exit"
+        );
+    }
     let grace = Duration::from_millis(millis("--fake-grace-ms", 3000));
     let clients = Arc::new(AtomicUsize::new(0));
     let mut alone_since = Some(Instant::now());
@@ -844,10 +878,10 @@ fn a_runtime_quit_during_a_start_reaps_the_child() {
     let launch_fx = Arc::clone(&fx);
     let seen = Arc::clone(&pid_seen);
     let start = std::thread::spawn(move || {
-        runtime.start(Box::new(move |progress, cancel| {
+        runtime.start(Box::new(move |progress, start| {
             let mut options = launch_fx.options("silent", &["--fake-steps", "5"]);
             options.stall_timeout = Duration::from_secs(30);
-            options.cancel = Some(cancel);
+            start.apply_to(&mut options);
             let result = HostSession::start_with_progress(&launch_fx.command, &options, progress);
             if let Err(err) = &result {
                 seen.store(err.pid().map_or(0, |pid| pid as usize), Ordering::SeqCst);
@@ -885,9 +919,9 @@ fn a_runtime_restarts_cleanly_after_its_host_dies() {
     let runtime = leaked_runtime();
     let start = |mode: &'static str| {
         let fx = Arc::clone(&fx);
-        runtime.start(Box::new(move |progress, cancel| {
+        runtime.start(Box::new(move |progress, start| {
             let mut options = fx.options(mode, &[]);
-            options.cancel = Some(cancel);
+            start.apply_to(&mut options);
             HostSession::start_with_progress(&fx.command, &options, progress)
         }))
     };
@@ -1003,6 +1037,55 @@ fn connect_or_start_launches_then_attaches_and_drop_only_detaches() {
         "the directory is free"
     );
     assert!(options.socket_dir.is_dir(), "and no Commander removed it");
+}
+
+fn idle_recovery_skips_the_departing_hosts_final_hello() {
+    let fx = Arc::new(fixture());
+    let original = connect(&fx.command, &fx.persist(&["--fake-final-hello"])).expect("old host");
+    let old_pid = original.pid();
+    drop(original);
+
+    let runtime = leaked_runtime();
+    let (wake, idle) = std::sync::mpsc::channel();
+    runtime.claim_exclusive(move || wake.send(()).expect("wake owner"));
+    let start = || {
+        let fx = Arc::clone(&fx);
+        runtime.start(Box::new(move |progress, start| {
+            let mut options = fx.persist(&["--fake-require-warm"]);
+            options.idle_exit_ms = Some(0);
+            start.apply_to(&mut options);
+            HostSession::connect_or_start(&fx.command, &options, progress)
+        }))
+    };
+    let inherited = start().expect("attach to inherited host");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("clean idle exit");
+    let recovered = start().expect("recover");
+    wait_reaped(old_pid, Duration::from_secs(5));
+    assert!(
+        fx.root.path().join("ns/final-hello").exists(),
+        "old host answered another HELLO"
+    );
+    assert_eq!(
+        recovered,
+        inherited + 1,
+        "the last HELLO never became a session"
+    );
+    let new_pid = runtime.host_pid().expect("writable replacement");
+    assert_ne!(new_pid, old_pid, "never reattach to the departing process");
+    assert_eq!(
+        runtime.generation(),
+        Some(recovered),
+        "the replacement generation must survive the old host exiting"
+    );
+    assert_eq!(
+        runtime.state(),
+        WebRuntimeState::Running,
+        "the replacement must stay running after the final socket closes"
+    );
+    assert!(!runtime.is_read_only(), "the successor is writable");
+    runtime.shutdown();
+    wait_reaped(new_pid, Duration::from_secs(5));
 }
 
 fn racing_commanders_share_one_host() {

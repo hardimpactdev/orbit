@@ -352,10 +352,8 @@ fn main() {
         if guest.is_none() {
             // Become the active app with the window in front, as a launched app should.
             cx.activate(true);
-            // Chromium starts on its first use (a Browser tab, an agent's page, an embedded
-            // document). Only its download and helper apps are prepared now, off the main
-            // thread. A handover guest prepares them once the old process exits.
-            runtime_warmup::prepare_after_launch();
+            // Window creation and its first draw never wait for Chromium.
+            runtime_warmup::start_exclusive(cx, handover::exclusive);
         }
         window
             .update(cx, |_, window, cx| {

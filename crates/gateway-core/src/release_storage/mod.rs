@@ -56,6 +56,8 @@ pub enum ArtifactKey {
     MacosStation,
     /// `macos/orbit` — revision is `<commit_40hex>`.
     MacosOrbit,
+    /// Standalone Remote Control releases by source commit.
+    MacosRemoteControl,
     /// `macos/technician` — revision is `<commit_40hex>`.
     MacosTechnician,
     /// `macos/chromium` — revision is `<cef_version>/<platform>`.
@@ -87,6 +89,7 @@ impl ArtifactKey {
             "macos/commander" => Ok(Self::MacosCommander),
             "macos/station" => Ok(Self::MacosStation),
             "macos/orbit" => Ok(Self::MacosOrbit),
+            "macos/remote-control" => Ok(Self::MacosRemoteControl),
             "macos/technician" => Ok(Self::MacosTechnician),
             "macos/chromium" => Ok(Self::MacosChromium),
             "linux/station" => Ok(Self::LinuxStation),
@@ -108,6 +111,7 @@ impl ArtifactKey {
             Self::MacosCommander => "macos/commander".to_owned(),
             Self::MacosStation => "macos/station".to_owned(),
             Self::MacosOrbit => "macos/orbit".to_owned(),
+            Self::MacosRemoteControl => "macos/remote-control".to_owned(),
             Self::MacosTechnician => "macos/technician".to_owned(),
             Self::MacosChromium => "macos/chromium".to_owned(),
             Self::LinuxStation => "linux/station".to_owned(),
@@ -124,6 +128,7 @@ impl ArtifactKey {
             Self::MacosCommander
             | Self::MacosStation
             | Self::MacosOrbit
+            | Self::MacosRemoteControl
             | Self::MacosTechnician
             | Self::LinuxStation
             | Self::Static(_) => 1,
@@ -136,6 +141,7 @@ impl ArtifactKey {
             Self::MacosCommander
             | Self::MacosStation
             | Self::MacosOrbit
+            | Self::MacosRemoteControl
             | Self::MacosTechnician
             | Self::LinuxStation => {
                 if !is_valid_source_commit(revision) {

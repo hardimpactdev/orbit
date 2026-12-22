@@ -15,6 +15,7 @@ unsigned Apple signing inputs ONLY for products affected by a push to protected 
 set is copied onto Orbit nodes by `crates/agent/src/executor/instance/fleet/runtime.rs`).
 
 Targets and signing posture:
+- `remote-control-darwin-arm64`: standalone Orbit Remote Control.app with its nested helper.
 - `station-darwin-arm64`: production automatic signing enabled (Agent Station, Conn Server.app).
 - `technician-darwin-arm64`: production automatic signing enabled (Darwin Technician, `Orbit Agent.app`),
   reusing the exact unsigned `.zip` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
@@ -129,6 +130,20 @@ TARGETS = {
             "Confirm verified Orbit artifact record",
         ),
     },
+    rs.REMOTE_CONTROL: {
+        "output_key": "apple_sign_remote_control",
+        "signing_enabled": True,
+        "stage_artifact_prefix": "apple-signing-stage-remote-control-darwin-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-remote-control-darwin-arm64",
+        "build_job": f"{CALLER_JOB_NAME} / Build Remote Control unsigned (macos-arm64)",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest Remote Control unsigned provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify Remote Control unsigned provenance",
+        "verify_steps": (
+            "Verify Remote Control provenance and bundle",
+            "Upload verified Remote Control signing input",
+            "Confirm verified Remote Control artifact record",
+        ),
+    },
     rs.COMMANDER_IOS: {
         "output_key": POLAR_OUTPUT_KEY,
         "signing_enabled": True,
@@ -236,7 +251,7 @@ def is_eligible_main_push(*, event: str, ref: str, repository: str, base: str | 
 
 
 def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> tuple[dict[str, bool], list[str]]:
-    """Map changed paths to the three Apple signing-input booleans using `release_selection.select`.
+    """Map changed paths to the Apple signing-input booleans using `release_selection.select`.
 
     - `station-darwin-arm64` runs when `release_selection` selects it.
     - `technician-darwin-arm64` runs when `release_selection` selects it AND `plan.py`'s
@@ -268,6 +283,7 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
             rs.TECHNICIAN_DARWIN in artifacts and rs.TECHNICIAN_DARWIN in current_releases
         ),
         "apple_sign_commander": rs.COMMANDER_MACOS in artifacts,
+        "apple_sign_remote_control": rs.REMOTE_CONTROL in artifacts,
         "apple_sign_orbit": rs.ORBIT_MACOS in artifacts,
         POLAR_OUTPUT_KEY: rs.COMMANDER_IOS in artifacts,
         CHROMIUM_OUTPUT_KEY: chromium_changed,

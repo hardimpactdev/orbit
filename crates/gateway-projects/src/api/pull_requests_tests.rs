@@ -731,6 +731,10 @@ async fn graphql_errors_redact_credentials_in_logs_and_502_responses(app: Applic
         })
         .prevent_stray_requests();
 
+    // With only one registered dispatch, tracing caches interest from whichever thread
+    // first hits the warning. A parallel resolver test can then disable it for this test.
+    // Keep both interests registered so tracing checks the subscriber on each request.
+    let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let logs = CaptureLogs::default();
     let (status, body) = call(
         &s,
@@ -741,20 +745,20 @@ async fn graphql_errors_redact_credentials_in_logs_and_502_responses(app: Applic
     .with_subscriber(logs.clone())
     .await;
 
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(body["error"]["code"], "github.unavailable");
     let message = body["error"]["message"].as_str().unwrap_or("");
     assert!(
         message.contains("Field 'name' doesn't exist on type 'Actor'"),
-        "expected safe schema diagnostic to surface, got: {message}"
+        "expected safe schema diagnostic in 502 message"
     );
     assert!(
         message.contains("[REDACTED]"),
-        "expected redaction marker in 502 message: {message}"
+        "expected redaction marker in 502 message"
     );
     assert!(
         !message.contains(leaked_ghs) && !message.contains(leaked_ghp),
-        "502 body must never leak credentials: {message}"
+        "502 body must never leak credentials"
     );
 
     // Also exercise overlay error logging with a secret inside an oversized upstream error.
@@ -767,21 +771,21 @@ async fn graphql_errors_redact_credentials_in_logs_and_502_responses(app: Applic
     let captured = logs.snapshot();
     assert!(
         captured.contains("Field 'name' doesn't exist on type 'Actor'"),
-        "expected schema diagnostic in logs: {captured}"
+        "expected schema diagnostic in logs"
     );
     assert!(
         !captured.contains(leaked_ghs)
             && !captured.contains(leaked_ghp)
             && !captured.contains(leaked_gho),
-        "tracing logs must never leak credentials: {captured}"
+        "tracing logs must never leak credentials"
     );
     assert!(
         captured.contains("Overlay rejected for [REDACTED]:"),
-        "expected redacted overlay warning in logs: {captured}"
+        "expected redacted overlay warning in logs"
     );
     assert!(
         !captured.contains(&"z".repeat(300)),
-        "overlay warning log must be bounded: {captured}"
+        "overlay warning log must be bounded"
     );
 }
 
