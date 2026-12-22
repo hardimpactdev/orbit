@@ -1,0 +1,591 @@
+use super::*;
+use crate::executor::{converge::converge_with_hooks, tests::ctx};
+use host::{Account, Descriptor};
+use runtime::tests::native_stub;
+use serde_json::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt as _,
+    process::Command,
+};
+
+fn fixtures(dir: &Path) -> [Pin; 4] {
+    let cache = dir.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    Target::LinuxX64.pins().map(|mut pin| {
+        let src = dir.join(pin.cli.folder());
+        let archive = dir.join("archive");
+        let v = pin.version;
+        match pin.cli {
+            provider_cli::AgentCli::Claude => {
+                native_stub(
+                    &src.join("package/claude"),
+                    &format!("echo '{v} (Claude Code)'"),
+                );
+                let manifest = json!({
+                    "version":v, "name":"@anthropic-ai/claude-code-linux-x64",
+                    "os":["linux"], "cpu":["x64"]
+                });
+                fs::write(src.join("package/package.json"), manifest.to_string()).unwrap();
+            }
+            provider_cli::AgentCli::Codex => {
+                let target = "x86_64-unknown-linux-musl";
+                native_stub(&src.join("bin/codex"), &format!("echo 'codex-cli {v}'"));
+                for file in [
+                    "bin/codex-exec-server",
+                    "bin/codex-code-mode-host",
+                    "codex-path/rg",
+                    "codex-resources/bwrap",
+                    "codex-resources/voice/bin/codex-voice-host",
+                ] {
+                    let path = src.join(file);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::copy("/bin/true", path).unwrap();
+                }
+                let manifest = json!({
+                    "version":v, "target":target, "entrypoint":"bin/codex",
+                    "execServer":"bin/codex-exec-server", "pathDir":"codex-path",
+                    "resourcesDir":"codex-resources"
+                });
+                fs::write(src.join("codex-package.json"), manifest.to_string()).unwrap();
+                let voice = json!({"appVersion":v,"appTarget":target});
+                fs::write(
+                    src.join("codex-resources/voice/manifest.json"),
+                    voice.to_string(),
+                )
+                .unwrap();
+            }
+            provider_cli::AgentCli::Agy => {
+                native_stub(&src.join("antigravity"), &format!("echo {v}"))
+            }
+            provider_cli::AgentCli::Grok => native_stub(&archive, &format!("echo grok {v}")),
+        }
+        if pin.cli != provider_cli::AgentCli::Grok {
+            assert!(
+                Command::new("tar")
+                    .arg("-czf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&src)
+                    .arg(".")
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        }
+        let hash = orbit_agent_tools::agent_install::runtime::sha256_file(&archive).unwrap();
+        fs::rename(archive, cache.join(&hash)).unwrap();
+        pin.artifact.sha256 = hash.leak();
+        pin
+    })
+}
+
+pub(super) struct Absent;
+impl HostSystem for Absent {
+    fn descriptors(&self) -> Vec<Result<Descriptor, String>> {
+        Vec::new()
+    }
+    fn account(&self, _: &str) -> Result<Account, String> {
+        unreachable!()
+    }
+    fn executable(&self, _: &Path) -> bool {
+        unreachable!()
+    }
+    fn environment_id(&self, _: &Path) -> Result<Option<String>, String> {
+        unreachable!()
+    }
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    units: RefCell<Vec<Descriptor>>,
+    process: RefCell<Process>,
+    restarts: Cell<usize>,
+    reloads: Cell<usize>,
+    account: Account,
+    pins: [Pin; 4],
+    listener: TcpListener,
+}
+
+impl HostSystem for Fixture {
+    fn descriptors(&self) -> Vec<Result<Descriptor, String>> {
+        self.units.borrow().iter().cloned().map(Ok).collect()
+    }
+    fn account(&self, _: &str) -> Result<Account, String> {
+        Ok(self.account.clone())
+    }
+    fn executable(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+    fn environment_id(&self, _: &Path) -> Result<Option<String>, String> {
+        Ok(Some("fixture".into()))
+    }
+}
+
+impl Manager for Fixture {
+    fn process(&self, _: &Station) -> Result<Option<Process>, &'static str> {
+        if fs::remove_file(self.dir.path().join("replaced")).is_ok() {
+            self.process.borrow_mut().pid += 1;
+        }
+        Ok(Some(self.process.borrow().clone()))
+    }
+    fn control(&self, s: &Station, args: &[&str]) -> Result<String, &'static str> {
+        match args {
+            ["daemon-reload"] => self.reloads.set(self.reloads.get() + 1),
+            ["try-restart", SYSTEMD_UNIT] => {
+                self.restarts.set(self.restarts.get() + 1);
+                let scope = if s.user { "user" } else { "system" };
+                let folder = self.dir.path().join(scope).join("conn-server.service.d");
+                let config = fs::read_to_string(folder.join("99-orbit-provider.conf"))
+                    .unwrap()
+                    .replace("%U", &self.account.uid.to_string());
+                let d = host::parse_systemd_unit(
+                    &s.station.source,
+                    &format!("[Service]\nExecStart=/bin/true\n{config}"),
+                    None,
+                    &|path| fs::read_to_string(path).ok(),
+                )
+                .unwrap();
+                let mut p = self.process.borrow_mut();
+                for (key, value) in d.environment {
+                    match key.as_str() {
+                        "PATH" => p.path = value,
+                        "SHELL" => p.shell = value,
+                        "ORBIT_CONN_SHELL" => p.original_shell = Some(value),
+                        _ => panic!("unexpected setting"),
+                    }
+                }
+                p.pid += 1;
+            }
+            _ => panic!("unexpected service change"),
+        }
+        Ok(String::new())
+    }
+}
+
+impl Fixture {
+    fn new(user: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir(base.join("proc")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let account = Account {
+            name: "fixture".into(),
+            home: base.into(),
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let cli = base.join("conn-server");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+[ "$3" = issue ] || exit 1
+if [ -f "$HOME/replace" ]; then mv "$HOME/replace" "$HOME/replaced"; fi
+if [ -f "$HOME/refuse" ]; then echo synthetic-private >&2; exit 1; fi
+echo '{"sessionId":"00000000-0000-0000-0000-000000000001","token":"synthetic-private"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let shadow = base.join(".vite-plus/bin");
+        native_stub(&shadow.join("codex"), "echo shadow");
+        let path = format!("{}:/user/shims:/usr/bin:/bin", shadow.display());
+        let shell = base.join("fixture-shell");
+        fs::write(
+            &shell,
+            format!(
+                r#"#!/bin/sh
+[ "$1" = -ilc ] || exit 1
+export PATH={path}
+exec /bin/sh -c "$2"
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        let unit = host::parse_systemd_unit(
+            &base.join(SYSTEMD_UNIT),
+            &format!(
+                "[Service]\nEnvironment=PATH={path}\nExecStart={} serve --port {}\n",
+                cli.display(),
+                listener.local_addr().unwrap().port()
+            ),
+            user.then_some(&account),
+            &|_| None,
+        )
+        .unwrap();
+        let pins = fixtures(base);
+        Self {
+            dir,
+            listener,
+            account,
+            units: RefCell::new(vec![unit]),
+            process: RefCell::new(Process {
+                pid: 42,
+                path,
+                shell: shell.display().to_string(),
+                original_shell: None,
+                needs_reload: false,
+            }),
+            pins,
+            restarts: Cell::new(0),
+            reloads: Cell::new(0),
+        }
+    }
+    fn host(&self) -> Host<'_> {
+        let dir = self.dir.path();
+        Host {
+            root: dir.join("runtime").display().to_string(),
+            cache: dir.join("cache").display().to_string(),
+            pending: dir.join("pending"),
+            systemd: dir.into(),
+            host: self,
+            manager: self,
+            pins: self.pins,
+            inspect: runtime::Inspect {
+                proc_root: dir.join("proc"),
+                incus_dir: dir.join("incus"),
+                incus_socket: dir.join("socket"),
+            },
+        }
+    }
+    fn converge(&self, roles: &[&str], expected: &[&str]) -> (Value, Vec<bool>) {
+        let listener = self.listener.try_clone().unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
+        let expected = expected.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let server = std::thread::spawn(move || {
+            let mut steps = expected.into_iter();
+            loop {
+                let (stream, _) = listener.accept().unwrap();
+                if finished.load(std::sync::atomic::Ordering::Acquire) {
+                    assert_eq!(steps.next(), None);
+                    break;
+                }
+                respond(stream, &steps.next().expect("unexpected request"));
+            }
+        });
+        let mut ctx = ctx();
+        ctx.roles.state = self.dir.path().join("state").display().to_string();
+        let host = self.host();
+        let mut guests = Vec::new();
+        let out = converge_with_hooks(
+            &host,
+            &ctx,
+            &json!({"roles":roles,"provider_cli":host.needs_work()}),
+            || Ok(()),
+            |_, _| unreachable!(),
+            |_, _| Ok(()),
+            |_, _, _, run| {
+                run.providers(&host.root, &host.cache, host.pins)?;
+                Ok(vec![])
+            },
+            crate::observer::state::observe,
+            |_, _, changed, _| {
+                guests.push(
+                    changed
+                        != crate::executor::instance::RuntimeChange::AppDev { cli_changed: false },
+                );
+                Ok(Default::default())
+            },
+        )
+        .unwrap();
+        // An early return must fail the outstanding expectation instead of
+        // leaving the test blocked in accept.
+        done.store(true, std::sync::atomic::Ordering::Release);
+        drop(TcpStream::connect(self.listener.local_addr().unwrap()).unwrap());
+        server.join().unwrap();
+        assert!(!out.to_string().contains("synthetic-private"));
+        (out, guests)
+    }
+}
+
+fn respond(stream: TcpStream, step: &str) {
+    let mut reader = BufReader::new(stream);
+    let mut request = String::new();
+    while !request.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut request).unwrap(), 0)
+    }
+    if step != "env" {
+        assert!(request.contains("Authorization: Bearer synthetic-private"))
+    }
+    let body = match step {
+        "env" => {
+            assert!(request.starts_with("GET /.well-known"));
+            json!({"environmentId":"fixture"})
+        }
+        "logout" => {
+            assert!(request.starts_with("POST /api/auth/logout"));
+            json!({})
+        }
+        "active" | "shell" => {
+            assert!(request.starts_with("GET /api/orchestration/shell "));
+            let status = if step == "active" { "running" } else { "idle" };
+            json!({
+                "snapshotSequence":7,
+                "threads":[{"id":"one","status":status}],
+                "archivedThreads":[]
+            })
+        }
+        "running" | "stopped" | "queued" => {
+            assert!(request.starts_with("GET /api/orchestration/threads/one "));
+            let (session, run) = if step == "queued" {
+                ("stopped", "queued")
+            } else {
+                (step, "completed")
+            };
+            json!({"snapshotSequence":7,"projection":{
+                "thread":{"id":"one"}, "providerSessions":[{"status":session}],
+                "runs":[{"status":run}]
+            }})
+        }
+        "refused" => {
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\nsynthetic-private")
+                .unwrap();
+            return;
+        }
+        "ws" | "stale" => {
+            assert!(request.starts_with("GET /ws?"));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            let mut tags = vec!["server.getConfig", "server.refreshProviders"];
+            if step == "stale" {
+                tags.push("server.refreshProviders");
+            }
+            let version = if step == "stale" {
+                "0.0.0"
+            } else {
+                orbit_agent::pins::CODEX_VERSION
+            };
+            for tag in tags {
+                let mut head = [0; 6];
+                reader.read_exact(&mut head).unwrap();
+                let mut data = vec![0; usize::from(head[1] & 127)];
+                reader.read_exact(&mut data).unwrap();
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b ^= head[2 + i % 4]
+                }
+                let req: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(req["tag"], tag);
+                let providers = json!([{
+                    "driver":"codex", "instanceId":"codex", "enabled":true,
+                    "installed":true, "version":version
+                }]);
+                let reply = json!({
+                    "_tag":"Exit", "requestId":req["id"],
+                    "exit":{"_tag":"Success","value":{"providers":providers}}
+                })
+                .to_string();
+                let mut buf = vec![0x81, 126];
+                buf.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                buf.extend_from_slice(reply.as_bytes());
+                reader.get_mut().write_all(&buf).unwrap();
+            }
+            return;
+        }
+        _ => panic!("unexpected step"),
+    };
+    let body = body.to_string();
+    write!(
+        reader.get_mut(),
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+const ADOPT: &[&str] = &[
+    "env", "shell", "stopped", "shell", "logout", "env", "ws", "logout",
+];
+
+#[test]
+fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repairs_without_restart()
+{
+    let f = Fixture::new(true);
+    let host = f.host();
+    for steps in [
+        &["env", "active", "logout"][..],
+        &["env", "refused", "logout"],
+        &["env", "shell", "running", "logout"],
+        &["env", "shell", "queued", "logout"],
+        &["env", "shell", "stopped", "active", "logout"],
+    ] {
+        let (out, guests) = f.converge(&[], steps);
+        assert!(guests.is_empty());
+        assert_eq!(out["provider_cli_problem"], BUSY);
+        assert_eq!(f.restarts.get(), 0);
+        assert!(host.needs_work());
+    }
+    assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+    assert_eq!(f.restarts.get(), 1);
+    assert!(!host.needs_work());
+    let root = Path::new(&host.root);
+    assert!(!root.join("php").exists());
+    let p = f.process.borrow().clone();
+    assert!(
+        p.path
+            .ends_with("/.vite-plus/bin:/user/shims:/usr/bin:/bin")
+    );
+    let output = Command::new(&p.shell)
+        .env_clear()
+        .env("PATH", &p.path)
+        .env("ORBIT_CONN_SHELL", p.original_shell.as_ref().unwrap())
+        .args(["-ilc", "codex --version"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("codex-cli {}", orbit_agent::pins::CODEX_VERSION)
+    );
+    for pin in f.pins {
+        let out = Command::new(pin.cli.folder())
+            .env_clear()
+            .env("PATH", &p.path)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains(pin.version));
+    }
+    assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
+    assert_eq!(f.reloads.get(), 1);
+    fs::remove_file(root.join("bin/agy")).unwrap();
+    assert!(host.needs_work());
+    let out = f.converge(&[], &["env", "refused", "logout"]).0;
+    assert_eq!(out["provider_cli_problem"], PENDING);
+    assert!(host.needs_work());
+    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(!host.needs_work());
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery() {
+    let mut f = Fixture::new(false);
+    let (out, guests) = f.converge(&["app-dev", "app-prod"], ADOPT);
+    assert!(out["provider_cli_problem"].is_null());
+    assert_eq!(guests, [true]);
+    assert_eq!(f.restarts.get(), 1);
+    let root = f.dir.path().join("runtime");
+    fs::remove_file(root.join("codex/current/codex-path/rg")).unwrap();
+    assert!(f.host().needs_work());
+    assert_eq!(f.converge(&["app-dev"], &["env", "ws", "logout"]).1, [true]);
+    assert!(root.join("codex/current/codex-path/rg").exists());
+    fs::remove_file(root.join("bin/claude")).unwrap();
+    let grok = &mut f.pins[3];
+    let bad = f.dir.path().join("bad");
+    fs::write(&bad, b"wrong target").unwrap();
+    grok.artifact.sha256 = orbit_agent_tools::agent_install::runtime::sha256_file(&bad)
+        .unwrap()
+        .leak();
+    fs::rename(bad, f.dir.path().join("cache").join(grok.artifact.sha256)).unwrap();
+    let (out, guests) = f.converge(&["app-dev"], &["env", "ws", "logout"]);
+    assert_eq!(out["roles"]["app-dev"]["status"], "failed");
+    assert_eq!(guests, [true]);
+    assert_eq!(f.restarts.get(), 1);
+    let unit = f.units.borrow()[0].clone();
+    f.units.borrow_mut().push(unit);
+    assert_eq!(
+        f.converge(&[], &[]).0["provider_cli_problem"],
+        "conn.host_station_ambiguous"
+    );
+}
+
+#[test]
+fn provider_cli_host_unrelated_node_has_no_work() {
+    let f = Fixture::new(false);
+    f.units.borrow_mut().clear();
+    assert!(!f.host().needs_work());
+    let (out, guests) = f.converge(&[], &[]);
+    assert!(out["provider_cli_problem"].is_null() && guests.is_empty());
+    assert!(!Path::new(&f.host().root).exists());
+}
+
+#[test]
+fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
+    let f = Fixture::new(false);
+    let host = f.host();
+    assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+    let file = f
+        .dir
+        .path()
+        .join("system/conn-server.service.d/orbit-provider.env");
+    fs::write(&file, "PATH=/shims").unwrap();
+    assert!(host.needs_work());
+    let refusal = f.dir.path().join("refuse");
+    fs::write(&refusal, "").unwrap();
+    assert_eq!(f.converge(&[], &["env"]).0["provider_cli_problem"], PENDING);
+    fs::remove_file(refusal).unwrap();
+    fs::write(f.dir.path().join("replace"), "").unwrap();
+    assert_eq!(
+        f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"],
+        PENDING
+    );
+    assert!(host.needs_work());
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .starts_with(&format!("PATH='{}/bin:", host.root))
+    );
+    assert_eq!(
+        f.converge(&[], &["env", "stale", "logout"]).0["provider_cli_problem"],
+        PENDING
+    );
+    assert!(host.needs_work());
+    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert_eq!(f.restarts.get(), 1);
+    f.process.borrow_mut().path.insert_str(0, "/extra/shim:");
+    assert!(host.needs_work());
+    assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+    assert!(
+        f.process
+            .borrow()
+            .path
+            .starts_with(&format!("{}/bin:/extra/shim:", host.root))
+    );
+    assert!(!host.needs_work());
+    assert_eq!(f.restarts.get(), 2);
+
+    let unit = f.units.borrow()[0].clone();
+    f.units.borrow_mut().push(unit);
+    assert_eq!(
+        f.converge(&[], &[]).0["provider_cli_problem"],
+        "conn.host_station_ambiguous"
+    );
+    let unit = f.units.borrow_mut().pop().unwrap();
+    f.units.borrow_mut().clear();
+    assert_eq!(
+        f.converge(&[], &[]).0["provider_cli_problem"],
+        "conn.host_station_missing"
+    );
+    f.units.borrow_mut().push(unit);
+    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(!host.needs_work());
+}
+
+#[test]
+fn provider_cli_host_every_install_and_link_triggers_refresh() {
+    let s = roles::tests::settings("orbit");
+    for pin in Target::LinuxX64.pins() {
+        let cli = pin.cli.folder();
+        for change in [
+            format!("runtime {cli} {}", pin.version),
+            format!("link /opt/orbit-runtime/{cli}/current -> {}", pin.version),
+            format!(
+                "link /opt/orbit-runtime/bin/{cli} -> {}",
+                pin.cli.bin_target()
+            ),
+        ] {
+            assert!(runtime::agent_cli_step_changed(&s, &[&change]));
+        }
+    }
+    assert!(runtime::agent_cli_step_changed(
+        &s,
+        &["file /opt/orbit-runtime/conn-login"]
+    ));
+}

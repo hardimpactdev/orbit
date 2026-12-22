@@ -782,15 +782,31 @@ impl HostSystem for LiveHost {
                 }
             }
         } else {
-            let system = PathBuf::from("/etc/systemd/system").join(SYSTEMD_UNIT);
-            if let Some(unit) = read_text(&system) {
-                out.push(parse_systemd_unit(&system, &unit, None, &read_text));
+            let mut add = |path: &Path, owner: Option<&Account>| {
+                match std::fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                    _ => {}
+                }
+                out.push(
+                    read_text(path)
+                        .ok_or_else(|| format!("cannot read {}", path.display()))
+                        .and_then(|text| parse_systemd_unit(path, &text, owner, &read_text)),
+                );
+                true
+            };
+            for folder in [
+                "/etc/systemd/system",
+                "/run/systemd/system",
+                "/usr/local/lib/systemd/system",
+                "/usr/lib/systemd/system",
+            ] {
+                if add(&Path::new(folder).join(SYSTEMD_UNIT), None) {
+                    break;
+                }
             }
             for owner in self.owners() {
                 let path = owner.home.join(".config/systemd/user").join(SYSTEMD_UNIT);
-                if let Some(unit) = read_text(&path) {
-                    out.push(parse_systemd_unit(&path, &unit, Some(&owner), &read_text));
-                }
+                add(&path, Some(&owner));
             }
         }
         out

@@ -82,6 +82,9 @@ pub(super) fn describe(step: &Step) -> String {
 /// role that depend on it.
 #[derive(Default)]
 pub struct Run {
+    provider_links: BTreeMap<String, super::runtime::AgentCli>,
+    verified_providers: HashSet<String>,
+    pub provider_changed: bool,
     /// Paths that changed in this run; services restart or reload on them.
     changed: HashSet<String>,
     /// A unit file changed and systemd has not reloaded since.
@@ -146,6 +149,35 @@ impl Run {
         Ok(report)
     }
 
+    /// Standalone Conn hosts only own the provider cache entries and links.
+    /// The portable publisher refuses unmanaged destinations. No role, apt
+    /// package, service or other part of the development runtime is applied.
+    pub(crate) fn providers(
+        &mut self,
+        root: &str,
+        cache: &str,
+        pins: [orbit_agent::provider_cli::Pin; 4],
+    ) -> Result<(), ActionError> {
+        use std::os::unix::fs::MetadataExt as _;
+        for path in [
+            Path::new(root).to_owned(),
+            Path::new(root).join("bin"),
+            Path::new(cache).to_owned(),
+        ] {
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && (!meta.is_dir()
+                    || meta.uid() != rustix::process::geteuid().as_raw()
+                    || meta.mode() & 0o022 != 0)
+            {
+                return Err("unmanaged provider directory".to_owned().into());
+            }
+        }
+        for step in super::runtime::provider_steps(root, cache, pins) {
+            self.step(&step)?;
+        }
+        Ok(())
+    }
+
     fn step(&mut self, step: &Step) -> Result<bool, ActionError> {
         let result = match step {
             Step::OsRelease { releases } => {
@@ -207,11 +239,20 @@ impl Run {
                 }
             }
             Step::Link { path, target } => {
-                let changed = link(path, target)?;
+                let changed = if let Some(cli) = self.provider_links.get(path) {
+                    let changed = orbit_agent::provider_cli::switch(Path::new(path), target, *cli)?;
+                    self.provider_changed |= changed;
+                    changed
+                } else {
+                    link(path, target)?
+                };
                 self.mark(path, changed);
                 Ok(changed)
             }
             Step::Fetch { url, sha256, dest } => {
+                if self.verified_providers.contains(dest) {
+                    return Ok(false);
+                }
                 let changed = fetch(url, sha256, Path::new(dest))?;
                 self.mark(dest, changed);
                 Ok(changed)
@@ -274,14 +315,26 @@ impl Run {
                 cli,
                 root,
                 version,
+                sha256,
                 archive,
             } => {
+                if self.verified_providers.contains(archive) {
+                    return Ok(false);
+                }
                 let changed = super::runtime::install_agent_cli(
                     *cli,
                     Path::new(root),
                     version,
+                    sha256,
                     Path::new(archive),
                 )?;
+                self.verified_providers.insert(archive.clone());
+                let name = cli.folder();
+                self.provider_links
+                    .insert(format!("{root}/{name}/current"), *cli);
+                self.provider_links
+                    .insert(format!("{root}/bin/{name}"), *cli);
+                self.provider_changed |= changed;
                 // A change marks the paths it names.
                 self.mark(root, changed);
                 self.mark(archive, changed);

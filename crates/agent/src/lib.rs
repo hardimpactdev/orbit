@@ -18,6 +18,9 @@ pub mod conn_relay;
 
 pub mod dependencies;
 pub mod lan_controller;
+pub mod pins;
+pub mod provider_cli;
 #[cfg(target_os = "linux")]
 pub mod scaleset_runner;
+pub mod stage;
 pub mod task_check;

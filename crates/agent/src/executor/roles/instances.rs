@@ -5231,7 +5231,7 @@ mod tests {
             project,
             &[name.into()],
             &[],
-            false,
+            crate::executor::instance::RuntimeChange::AppDev { cli_changed: false },
         )
         .unwrap();
         assert_eq!(conn, problems);

@@ -694,6 +694,9 @@ async fn apply(
             &state.github_api,
         )
         .await?;
+        if work.provider_cli {
+            params["provider_cli"] = json!(true);
+        }
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
@@ -715,6 +718,9 @@ async fn apply(
         out["roles"] = res["roles"].clone();
         if let Some((role, error)) = failed {
             return Err(error.map_message(|text| format!("role {role}: {text}")));
+        }
+        if let Some(problem) = res["provider_cli_problem"].as_str() {
+            return Err(format!("Conn provider maintenance pending: {problem}").into());
         }
         role_outcomes = Some(res["roles"].clone());
         // The roles may have made or removed the bridge: compare with the state the agent answered.

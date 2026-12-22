@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
 use orbit_agent::conn_guest::{
     self, DEFERRED_STATION_SWEEP_INTERVAL, DeferredSweepStep, ENVIRONMENT_PATH, IssueParams,
-    MAX_ANSWER, RevokeParams, TurnActivity, http, issue, run_deferred_station_sweep_with,
+    MAX_ANSWER, RevokeParams, TurnActivity, run_deferred_station_sweep_with,
     sweep_deferred_stations_with, text,
 };
 use orbit_agent::conn_relay::{Access, Session};
@@ -306,10 +306,19 @@ pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
     unit_for_mode(s, id, conn, false)
 }
 
+// systemd expands the inherited PATH as one argument. Keep the Instance's
+// selected PHP and Bun minors, proxies and other unit variables intact.
+fn service_command(binary: &str) -> String {
+    let Some(root) = binary.strip_suffix("/conn-server/current/conn-server") else {
+        return binary.into();
+    };
+    format!("/usr/bin/env PATH={root}/bin:${{PATH}} SHELL={root}/conn-login {binary}")
+}
+
 /// Renders `conn-server.service` either with systemd socket activation (`Requires=`/`After=`
 /// `conn-server.socket`) or without it for legacy Station binaries that bind port 3773 directly.
 pub fn unit_for_mode(s: &roles::Settings, id: u64, conn: &Conn, socket_activation: bool) -> String {
-    let binary = runtime_binary(s);
+    let binary = service_command(&runtime_binary(s));
     let (after, requires) = if socket_activation {
         (
             format!("network.target user@{AGENT_UID}.service {SOCKET_UNIT}"),
@@ -749,13 +758,19 @@ pub(crate) fn rewrite_unit_exec_start(unit_text: &str, target_binary: &str) -> O
             None => (segment, ""),
         };
         if let Some(rest) = line.strip_prefix("ExecStart=") {
+            let rest = if rest.starts_with("/usr/bin/env PATH=") && rest.contains("/conn-login ") {
+                rest.split_once("/conn-login ").map_or(rest, |(_, cmd)| cmd)
+            } else {
+                rest
+            };
             let split_at = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let (binary, args) = rest.split_at(split_at);
             let is_conn_binary =
                 binary == LEGACY_BINARY || binary.ends_with("/conn-server/current/conn-server");
-            if is_conn_binary && binary != target_binary {
+            let command = service_command(target_binary);
+            if is_conn_binary && line != format!("ExecStart={command}{args}") {
                 out.push_str("ExecStart=");
-                out.push_str(target_binary);
+                out.push_str(&command);
                 out.push_str(args);
                 out.push_str(newline);
                 changed = true;
@@ -976,12 +991,11 @@ unit=$1
 props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
 active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
 pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
-case "$pid" in
-    ''|*[!0-9]*) exit 0 ;;
+case "$active" in
+    inactive|failed) exit 0 ;;
+    active) test "$pid" -gt 0; readlink -n "/proc/$pid/exe" ;;
+    *) exit 1 ;;
 esac
-if [ "$active" = active ] && [ "$pid" -ne 0 ]; then
-    readlink -n "/proc/$pid/exe" 2>/dev/null || true
-fi
 "#;
 
 fn running_service_exe(project: &str, name: &str) -> Result<Option<String>, String> {
@@ -1001,6 +1015,49 @@ fn running_service_exe_with_limit(
     )?;
     let exe = out.trim();
     Ok((!exe.is_empty()).then(|| exe.to_owned()))
+}
+
+// Inspect only the two managed values. Never return the process environment.
+fn service_path(project: &str, name: &str, root: &str) -> Result<(u32, bool), String> {
+    let out = exec(
+        project,
+        name,
+        15,
+        &[
+            "sh",
+            "-c",
+            r#"
+set -eu
+pid=$(systemctl show --property=MainPID --value -- "$1")
+test "$pid" -gt 0
+env=/proc/$pid/environ
+test -r "$env"
+status=current
+grep -zq "^PATH=$2/bin:" "$env" || { test "$?" -eq 1; status=old; }
+grep -zFxq "SHELL=$2/conn-login" "$env" || { test "$?" -eq 1; status=old; }
+echo "$pid $status"
+"#,
+            "sh",
+            UNIT,
+            root,
+        ],
+    )?;
+    let (pid, status) = out.trim().split_once(' ').ok_or("conn.station_changed")?;
+    let pid = pid.parse::<u32>().map_err(|_| "conn.station_changed")?;
+    match status {
+        "current" => Ok((pid, true)),
+        "old" => Ok((pid, false)),
+        _ => Err("conn.station_changed".into()),
+    }
+}
+
+pub(super) fn requires_path_adoption(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
+    Ok(running_service_exe(project, name)?.is_some()
+        && !service_path(project, name, &roles::runtime::root(s))?.1)
 }
 
 fn is_socket_unit_active(project: &str, name: &str) -> bool {
@@ -1156,30 +1213,17 @@ fn probe_active_turns(
     running_exe: Option<&str>,
 ) -> Result<TurnActivity, String> {
     let at = published(project, name)?;
-    let probe_subject = format!("orbit-turn-probe-{}", uuid::Uuid::new_v4().simple());
-    let args = [
-        "--label",
-        "Orbit active-turn probe",
-        "--subject",
-        probe_subject.as_str(),
-        "--ttl",
-        "5m",
-        "--scope",
-        "orchestration:read",
-    ];
-    let session = issue(
+    conn_guest::with_provider_session(
+        at,
         &|a| cli_with_exe(s, project, name, id, running_exe, a, None),
-        &args,
-    )?;
-    let outcome = conn_guest::active_turns(at, &session.token);
-    if http(at, "POST", "/api/auth/logout", Some(&session.token), None).map(|(st, _)| st) != Ok(200)
-    {
-        tracing::warn!(
-            instance = id,
-            "conn: the active-turn probe session did not log out; it ends in 5 minutes"
-        );
-    }
-    outcome
+        |token| {
+            Ok(if conn_guest::idle_for_adoption(at, token)? {
+                TurnActivity::Idle
+            } else {
+                TurnActivity::Active(1)
+            })
+        },
+    )
 }
 
 /// Outcome of reconciling a running container's Conn Server against the host's active Station.
@@ -1309,10 +1353,15 @@ pub(super) fn reconcile_running_station(
     } else {
         !socket_active && !service_has_socket && socket_file_text.is_none()
     };
+    let process = active_exe
+        .as_ref()
+        .map(|_| service_path(project, name, &runtime_root))
+        .transpose()?;
+    let path_current = process.is_none_or(|(_, current)| current);
     let (decision, probe_error) = decide_station_reconcile_with_socket(
         active_exe.as_deref(),
         &expected_exe,
-        socket_converged,
+        socket_converged && path_current,
         || probe_active_turns(s, project, name, id, active_exe.as_deref()),
     );
     match decision {
@@ -1322,7 +1371,14 @@ pub(super) fn reconcile_running_station(
             Ok(StationReconcileOutcome::UpToDate { target: active_id })
         }
         ReconcileDecision::RestartNow => {
-            if socket_supported {
+            if running_service_exe(project, name)? != active_exe
+                || Some(service_path(project, name, &runtime_root)?) != process
+            {
+                return Err("conn.station_changed".into());
+            }
+            if !path_current && socket_converged {
+                exec(project, name, 65, &["systemctl", "try-restart", "--", UNIT])?;
+            } else if socket_supported {
                 if socket_converged {
                     // Already socket-activated: `conn-server.socket` stays open across restart.
                     exec(project, name, 65, &["systemctl", "restart", "--", UNIT])?;
@@ -1382,8 +1438,10 @@ pub(super) fn reconcile_running_station(
                 exec(project, name, 30, &["systemctl", "daemon-reload"])?;
                 exec(project, name, 65, &["systemctl", "start", "--", UNIT])?;
             }
-            if let Ok(at) = published(project, name) {
-                conn_guest::environment(at)?;
+            conn_guest::environment(published(project, name)?)?;
+            let (pid, current) = service_path(project, name, &runtime_root)?;
+            if !current || process.is_some_and(|(old, _)| old == pid) {
+                return Err("conn.provider_path_pending".into());
             }
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
             tracing::info!(
@@ -1783,33 +1841,16 @@ pub(super) fn refresh_providers_if_needed(
     if available_drivers.is_empty() {
         return Ok(false);
     }
-    let Ok(at) = published(project, name) else {
+    let Some(exe) = running_service_exe(project, name)? else {
         return Ok(false);
     };
-    if conn_guest::environment(at).is_err() {
-        return Ok(false);
-    }
-    let refresh_subject = format!("orbit-refresh-{}", uuid::Uuid::new_v4().simple());
-    let args = [
-        "--label",
-        "Orbit provider refresh",
-        "--subject",
-        refresh_subject.as_str(),
-        "--ttl",
-        "5m",
-        "--scope",
-        "orchestration:read",
-    ];
-    let session = issue(&|a| cli(s, project, name, id, a, None), &args)?;
-    let outcome =
-        conn_guest::refresh_providers_if_needed(at, &session.token, available_drivers, force);
-    if http(at, "POST", "/api/auth/logout", Some(&session.token), None).map(|(s, _)| s) != Ok(200) {
-        tracing::warn!(
-            instance = id,
-            "conn: the provider refresh session did not log out; it ends in 5 minutes"
-        );
-    }
-    outcome
+    let at = published(project, name)?;
+    conn_guest::environment(at)?;
+    conn_guest::with_provider_session(
+        at,
+        &|a| cli_with_exe(s, project, name, id, Some(&exe), a, None),
+        |token| conn_guest::refresh_providers_if_needed(at, token, available_drivers, force),
+    )
 }
 
 pub(crate) enum RelayPurpose {
@@ -2484,7 +2525,7 @@ mod tests {
         let s = roles::tests::settings("orbit");
         let u = unit(&s, 12, &conn());
         assert!(u.contains(
-            "ExecStart=/opt/orbit-runtime/conn-server/current/conn-server serve --host 127.0.0.1 --port 3773 \
+            "ExecStart=/usr/bin/env PATH=/opt/orbit-runtime/bin:${PATH} SHELL=/opt/orbit-runtime/conn-login /opt/orbit-runtime/conn-server/current/conn-server serve --host 127.0.0.1 --port 3773 \
              --base-dir /home/agent/.conn/instance-12 --label feature.shop --no-browser"
         ));
         assert!(u.contains("User=agent\n"));
@@ -2495,7 +2536,7 @@ mod tests {
         let u_alt = unit(&alt, 12, &conn());
         assert!(
             u_alt.contains(
-                "ExecStart=/opt/orbit-alt-runtime/conn-server/current/conn-server serve "
+                "ExecStart=/usr/bin/env PATH=/opt/orbit-alt-runtime/bin:${PATH} SHELL=/opt/orbit-alt-runtime/conn-login /opt/orbit-alt-runtime/conn-server/current/conn-server serve "
             )
         );
     }
@@ -2774,7 +2815,7 @@ mod tests {
         let target = "/opt/orbit-alt-runtime/conn-server/current/conn-server";
         let updated = rewrite_unit_exec_start(legacy, target).expect("unit rewritten");
         assert!(updated.contains(&format!(
-            "ExecStart={target} serve --host 127.0.0.1 --port 3773 \
+            "ExecStart=/usr/bin/env PATH=/opt/orbit-alt-runtime/bin:${{PATH}} SHELL=/opt/orbit-alt-runtime/conn-login {target} serve --host 127.0.0.1 --port 3773 \
              --base-dir /home/agent/.conn/instance-42 --label dev.app --no-browser\n"
         )));
         assert!(updated.contains("Environment=CARGO_BUILD_JOBS=2\n"));
@@ -3037,7 +3078,7 @@ mod tests {
         let client = Local::at(&fake.socket());
         let s = roles::tests::settings("orbit");
         let legacy = "[Service]\nExecStart=/opt/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
-        let expected = "[Service]\nExecStart=/opt/orbit-runtime/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
+        let expected = "[Service]\nExecStart=/usr/bin/env PATH=/opt/orbit-runtime/bin:${PATH} SHELL=/opt/orbit-runtime/conn-login /opt/orbit-runtime/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
         let url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service HTTP/1.0";
         let get_reply = format!(
             "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0644\r\nContent-Length: {}\r\n\r\n{legacy}",
