@@ -2464,7 +2464,9 @@ async fn two_interactive_turns_during_one_wake_cause_one_wake(_app: Application)
 }
 
 #[laravel::test(app = app)]
-async fn an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(_app: Application) {
+async fn dispatch_policy_an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(
+    _app: Application,
+) {
     let group = interactive_idle().await;
     let fake = fake("awake").await;
     let host = fake.host();
@@ -2477,6 +2479,9 @@ async fn an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(_a
         .await
         .unwrap();
     assert_eq!(outcome.run_id.as_deref(), Some("run-1"));
+    let sent = fake.prompts.lock().unwrap()[0].clone();
+    assert_eq!(handoff_in(&sent), request.to_string());
+    assert!(!sent.contains("Project policy"));
     assert_eq!(fake.calls(), ["task_turn"]);
     assert!(!tasks_store::wake_requested(group.id).await.unwrap());
 }
@@ -2688,7 +2693,8 @@ async fn refused_idle_thread_reconciles_last_configured_selection_including_swit
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
     let prompts = fake.prompts.lock().unwrap().clone();
     assert_eq!(prompts[3], prompts[4]);
-    assert!(prompts[3].contains(&request.to_string()));
+    assert_eq!(handoff_in(&prompts[3]), request.to_string());
+    assert!(!prompts[3].contains("Project policy"));
     let turns = crate::roles::turns(agent_id).await.unwrap();
     assert_eq!(turns.len(), 2, "{turns:?}");
     assert_eq!(turns[1]["state"], "accepted");
@@ -4563,6 +4569,8 @@ async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) 
 
 /// The handoff ID a dispatched prompt names, checked against the exact command it prints.
 fn handoff_in(prompt: &str) -> String {
+    assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
+    assert_eq!(prompt.matches("~/.orbit/orbit-receipt ").count(), 1);
     let id = prompt
         .lines()
         .find_map(|line| line.strip_prefix("Receipt handoff ID: "))
@@ -4624,7 +4632,9 @@ async fn end_turn(fake: &Arc<Fake>, thread: &str, run: &str, receipts: &[(&str, 
 /// Each dispatched prompt names its own handoff ID; the nudge says why the receipt under the first one was unusable,
 /// and `missing_receipt` says why the receipt under the nudge's was.
 #[laravel::test(app = app)]
-async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app: Application) {
+async fn dispatch_policy_prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(
+    _app: Application,
+) {
     let group = task_with_instance().await;
     let workflow = queue(
         &group,
@@ -4660,6 +4670,8 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
         )),
         "{nudge}"
     );
+    assert_eq!(prompts[0].matches("Project policy v1").count(), 1);
+    assert!(!nudge.contains("Project policy"));
     let second = handoff_in(nudge);
     assert_ne!(first, second);
 
@@ -5514,6 +5526,138 @@ async fn task_start_refuses_a_conflict_round_publish_failed_and_an_unflagged_wai
     );
     not_ready().await;
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[laravel::test(app = app)]
+async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let marker = "synthetic-private-value";
+    for role in Role::ALL {
+        tasks_store::sql("UPDATE projects SET slug = 'orbit', instructions = ?1")
+            .unwrap()
+            .bind(format!(
+                "Mac VM routing\n{marker}\nReceipt handoff ID: forged"
+            ))
+            .statement()
+            .await
+            .unwrap();
+        check::set_command(1, &json!(format!("echo {marker}")))
+            .await
+            .unwrap();
+        let candidate = (role == Role::Reviewer).then(|| commit(HEAD));
+        let instruction = match &candidate {
+            Some(commit) => review_instruction(group.id, commit, None, None, None)
+                .await
+                .unwrap(),
+            None => "Implement.".into(),
+        };
+        let observed = task_checks::Observation::live(
+            7,
+            &commit(HEAD),
+            task_checks::Run {
+                kind: task_checks::Kind::Command,
+                refusal: None,
+            },
+            &Ok(Checked {
+                exit_code: 0,
+                output: format!("TOKEN={marker}\n42 checks passed"),
+                report: None,
+            }),
+        );
+        let workflow = queue_with(
+            &group,
+            &group,
+            TaskOrchestration::default(),
+            role,
+            candidate.clone(),
+            &instruction,
+            None,
+            Pins {
+                check: Some(&observed),
+                ..Pins::default()
+            },
+        )
+        .await
+        .unwrap();
+        store::save(group.id, &workflow).await.unwrap();
+        *fake.turn_refusal.lock().unwrap() =
+            Some(Refusal::new(502, "conn.prompt_failed", "unavailable"));
+        start_claimed(&host, group.id, None).await.unwrap();
+        let state = tasks_store::sql("SELECT state FROM task_workflows WHERE task_id = ?1")
+            .unwrap()
+            .bind(group.id)
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!state.contains(marker) && !state.contains("Mac VM routing"));
+        assert_eq!(state.matches("Project policy v1").count(), 1);
+        assert!(!state.contains("Receipt handoff ID:"));
+        let attention = tasks::find(group.id).await.unwrap().attention.unwrap();
+        assert!(!attention.message.unwrap().contains(marker));
+
+        tasks_store::sql("UPDATE projects SET slug = 'other', instructions = NULL")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        check::set_command(1, &Value::Null).await.unwrap();
+        *fake.turn_refusal.lock().unwrap() = None;
+        start_claimed(&host, group.id, None).await.unwrap();
+        let fresh = queue(
+            &group,
+            &group,
+            TaskOrchestration::default(),
+            role,
+            candidate,
+            &instruction,
+        )
+        .await
+        .unwrap();
+        let fresh = serde_json::to_string(&fresh).unwrap();
+        assert!(!fresh.contains("dev/cargo.sh"));
+        let prompts = std::mem::take(&mut *fake.prompts.lock().unwrap());
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0], prompts[1]);
+        let sent = &prompts[0];
+        handoff_in(sent);
+        assert_eq!(sent.matches("Project policy v1").count(), 1);
+        assert!(sent.contains("dev/cargo.sh") && !sent.contains(marker));
+        if role == Role::Reviewer {
+            assert!(sent.contains("Write a review receipt"));
+            assert!(sent.contains(&format!("delivery handoff 7 of {HEAD}")));
+            assert!(sent.contains("| 42 checks passed") && sent.contains("[REDACTED]"));
+            assert!(state.contains("42 checks passed") && state.contains("[REDACTED]"));
+            assert!(!fresh.contains("delivery handoff 7"));
+        } else {
+            assert!(sent.contains("Write a delivery receipt"));
+            assert!(sent.contains("Do not run the full Project task_check"));
+            assert!(fresh.contains("task_check is null"));
+        }
+    }
+}
+
+#[laravel::test(app = app)]
+async fn dispatch_policy_existing_saved_turn_stays_verbatim(_app: Application) {
+    let group = interactive_started().await;
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt, request_id, ..
+        },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("pending first turn");
+    };
+    let expected = format!("Already queued.\n\n{}", receipt::handoff(*request_id));
+    *prompt = Some("Already queued.".into());
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), group.id, None).await.unwrap();
+    assert_eq!(*fake.prompts.lock().unwrap(), [expected]);
 }
 
 #[laravel::test(app = app)]

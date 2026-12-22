@@ -365,6 +365,40 @@ fn summary(red: &RedCi<'_>, failing: &[Failing<'_>]) -> String {
     body
 }
 
+/// The host redacts before cutting the tail. Quote every line so log text cannot introduce
+/// a brief section, open a fence or leave an unresolved planning marker.
+pub(super) async fn job_log(host: &dyn Host, project: i64, repository: u64, job: u64) -> String {
+    match host
+        .github_job_log_tail(project, repository, job, LOG_TAIL_BYTES)
+        .await
+    {
+        Ok(tail) => quote_log(&tail),
+        Err(error) => {
+            tracing::warn!(
+                project,
+                job,
+                code = error.code,
+                "Could not read a failing job's log"
+            );
+            "(log unavailable: GitHub did not return the job log)".into()
+        }
+    }
+}
+
+pub(super) fn quote_log(tail: &str) -> String {
+    let mut quoted = String::new();
+    for line in tail.trim_end().lines() {
+        let line = crate::receipt::clip(line, LOG_TAIL_BYTES);
+        let _ = writeln!(quoted, "| {}", line.replace('<', "&lt;"));
+    }
+    // Quoting can lengthen the excerpt. Preserve the last failure on a UTF-8 boundary.
+    if quoted.len() > LOG_TAIL_BYTES {
+        let start = quoted.ceil_char_boundary(quoted.len() - LOG_TAIL_BYTES + "| …".len());
+        quoted.replace_range(..start, "| …");
+    }
+    quoted
+}
+
 /// Appends the redacted log tails of up to [`MAX_LOGS`] failing jobs to `body`, within [`MAX_BODY_BYTES`]: concrete
 /// jobs first, a summary job only when no concrete job failed. A log GitHub does not give is noted, never fatal.
 async fn logs(
@@ -390,27 +424,8 @@ async fn logs(
             );
             intro = true;
         }
-        let section = match host
-            .github_job_log_tail(project, repository_id, job, LOG_TAIL_BYTES)
-            .await
-        {
-            Ok(tail) => format!(
-                "\n#### Log tail: {name}\n````text\n{}\n````\n",
-                tail.trim_end()
-            ),
-            Err(error) => {
-                tracing::warn!(
-                    project,
-                    job,
-                    code = error.code,
-                    "Could not read a failing job's log"
-                );
-                format!(
-                    "\n#### Log tail: {name}\n(log unavailable: {})\n",
-                    error.message
-                )
-            }
-        };
+        let tail = job_log(host, project, repository_id, job).await;
+        let section = format!("\n#### Log tail: {name}\n{tail}\n");
         if body.len() + section.len() > MAX_BODY_BYTES {
             let _ = write!(
                 body,

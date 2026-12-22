@@ -476,7 +476,7 @@ pub(crate) fn instruction(round: &MergeRound) -> String {
             "GitHub confirmed a merge conflict between the published head {head} and {branch}. ",
             "The node fetched {branch} at {base} into this checkout. Merge that exact commit into the task branch, ",
             "keeping the published head {head} as a parent and every completed subtask's work. Resolve the conflicts, ",
-            "run the relevant checks, commit the merge, and write a delivery receipt for the new commit. ",
+            "run the relevant checks and commit the merge. ",
             "When only generated files or recorded digests conflicted and no source file changed, regenerate them and ",
             "run the checks that cover them instead of the full test suite."
         ),

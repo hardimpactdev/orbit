@@ -935,11 +935,6 @@ fn prompt(group: &Row, work: &Row, instruction: &str, facts: &Facts) -> String {
         let _ = write!(prompt, "\n{}", context::completed(&facts.completed));
     }
     let _ = write!(prompt, "\n{}", context::render(facts));
-    if let Some(instructions) = facts.project_instructions.as_deref() {
-        let _ = write!(prompt, "\nProject instructions:\n{instructions}\n");
-    }
-    // Dispatch adds the receipt handoff ID and the command that writes the receipt (`receipt::handoff`).
-    prompt.push_str("\nWrite your receipt before finishing.");
     prompt
 }
 
@@ -1147,30 +1142,37 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                 let work = tasks::find(workflow.work).await?;
                 let previous = match reason {
                     AttentionReason::MissingReceipt => {
-                        "Retry the previous turn, which ended without a valid receipt,"
+                        "Retry the previous turn, which ended without a valid receipt"
                     }
                     _ => "Retry the previous failed turn",
                 };
-                let instruction = if interactive_editing {
-                    format!("{previous}. {INTERACTIVE_START_INSTRUCTION}")
+                let instruction = if let Some(commit) = &active.candidate {
+                    let review = review_instruction(
+                        task,
+                        commit,
+                        workflow.correction.as_ref(),
+                        workflow.merge_round.as_ref(),
+                        workflow.feedback_source.as_deref(),
+                    )
+                    .await?;
+                    format!("{previous}. {review}")
                 } else {
-                    match &active.candidate {
-                        Some(commit) => format!(
-                            "{previous} and independently review checked commit {}.",
-                            commit.as_str(),
-                        ),
-                        None => format!("{previous} and implement the requested work."),
+                    let action = if interactive_editing {
+                        INTERACTIVE_START_INSTRUCTION
+                    } else {
+                        "Implement the requested work."
+                    };
+                    let mut instruction = format!("{previous}. {action}");
+                    if let Some(round) = &workflow.correction {
+                        let _ = write!(
+                            instruction,
+                            "\n\n{}",
+                            crate::correction::context(task, round).await?
+                        );
                     }
+                    let instruction = with_merge_round(instruction, workflow.merge_round.as_ref());
+                    with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?
                 };
-                let instruction = match &workflow.correction {
-                    Some(round) => format!(
-                        "{instruction}\n\n{}",
-                        crate::correction::context(task, round).await?
-                    ),
-                    None => instruction,
-                };
-                let instruction =
-                    with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?;
                 let facts = context::gather(
                     &group,
                     &work,
@@ -1201,10 +1203,11 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
 }
 
 /// What the implementer does after `task:start` resumes a check refused for naming an unchanged commit.
-const RESUME_CHECK_INSTRUCTION: &str = "Inspect HEAD in the task instance, ensure it holds a new verified commit, and send a new delivery receipt.";
+const RESUME_CHECK_INSTRUCTION: &str =
+    "Inspect HEAD in the task instance and ensure it holds a new verified commit.";
 
 /// What the implementer does after `task:start` resumes a check that failed too often to repair on its own.
-const RESUME_REPAIR_INSTRUCTION: &str = "Inspect HEAD in the task instance, fix the failure or ensure it holds a new verified commit, and send a new delivery receipt.";
+const RESUME_REPAIR_INSTRUCTION: &str = "Inspect HEAD in the task instance and fix the failure or ensure it holds a new verified commit.";
 
 /// What `task:start` does on a task the review round guard stopped. After `review_limit` it releases the held
 /// implementer turn for one more round, the count kept at the limit. After `review_blocked` it releases the held
@@ -4434,10 +4437,12 @@ async fn settle_check(
                 let prompt = if unchanged {
                     refusal_prompt(task, workflow.work, &commit).await?
                 } else {
-                    format!(
-                        "{message}\n\nCheck output (tail):\n{}\n\nFix the failure and send a new delivery receipt.",
-                        checked.output
-                    )
+                    let mut repair =
+                        format!("{message} Fix the failure and deliver a new commit.\n");
+                    let report = checked.report.map(task_checks::bounded_report);
+                    let output = task_checks::Output::of(&checked.output);
+                    context::evidence(&mut repair, report.as_ref(), Some(&output));
+                    repair
                 };
                 let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
                 let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
@@ -4642,10 +4647,7 @@ async fn review_instruction(
     merge_round: Option<&MergeRound>,
     fixup: Option<&str>,
 ) -> HostResult<String> {
-    let instruction = format!(
-        "Independently review checked commit {}. Use the review receipt to record your verdict.",
-        commit.as_str()
-    );
+    let instruction = format!("Independently review checked commit {}.", commit.as_str());
     let mut instruction = with_fixup(task, instruction, fixup).await?;
     if let Some(round) = correction {
         let _ = write!(

@@ -1456,6 +1456,11 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
                 .collect::<Vec<_>>()
         };
         let initial = turns().pop().unwrap();
+        let prompt = initial.params["prompt"].as_str().unwrap();
+        assert_eq!(prompt.matches("Project policy v1").count(), 1);
+        assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
+        assert!(prompt.contains("Write a delivery receipt"));
+        assert!(!prompt.contains(command));
         let delivery = Observation {
             instance_id: instance,
             event_id: format!("delivery-{instance}"),
@@ -1563,6 +1568,11 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
                 assert!(
                     prompt.contains(&format!("Independently review checked commit {CANDIDATE}"))
                 );
+                assert!(prompt.contains("Status: passed, exit code 0"));
+                assert!(prompt.contains("Write a review receipt"));
+                assert_eq!(prompt.matches("Project policy v1").count(), 1);
+                assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
+                assert!(!prompt.contains(command));
             }
             "exit 7" => {
                 assert_eq!(shown["status"], "running");
@@ -1571,8 +1581,17 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
                 assert_eq!(turns[1].params["target"]["thread_id"], delivery.thread_id);
                 let prompt = turns[1].params["prompt"].as_str().unwrap();
                 assert!(
-                    prompt.contains("exited with code 7") && prompt.contains("assertion failed")
+                    prompt.contains(&format!("Project check on {CANDIDATE} exited with code 7"))
                 );
+                assert!(prompt.contains("Fix the failure and deliver a new commit"));
+                assert!(prompt.contains("Write a delivery receipt"));
+                assert_eq!(prompt.matches("Project policy v1").count(), 1);
+                assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
+                assert!(prompt.contains("| assertion failed"));
+                assert!(
+                    prompt.contains("[REDACTED]") && !prompt.contains("synthetic-private-value")
+                );
+                assert!(!prompt.contains(command));
             }
             "missing candidate" => {
                 assert_eq!(turns.len(), 1);
@@ -2380,7 +2399,9 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     "phases": {},
                 }),
                 action::INSTANCE_CHECK => match params["command"].as_str() {
-                    Some("exit 7") => json!({"exit_code": 7, "output": "assertion failed"}),
+                    Some("exit 7") => {
+                        json!({"exit_code": 7, "output": "TOKEN=synthetic-private-value\nassertion failed"})
+                    }
                     Some("missing candidate") => {
                         return Err(orbit_proto::ActionError::coded(
                             "instance.check_candidate_unavailable",

@@ -184,7 +184,7 @@ fn timed_output(mut summary: Value, elapsed: Duration) -> HostResult<OperationOu
     OperationOutput::new(summary)
 }
 
-/// Keep the settlement verdict and timing only. Diagnostics belong to the live review.
+/// Keep the settlement verdict and timing without command output.
 fn summary(
     task: i64,
     commit: &Commit,
