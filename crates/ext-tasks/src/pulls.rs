@@ -476,11 +476,13 @@ async fn admit(
         return Err(ci_not_green());
     }
     match queue_state(repository, pull, &head).await? {
-        QueueState::Queued => return Ok(()),
-        QueueState::Unavailable => return Err(merge_queue_unavailable()),
-        QueueState::Available => {}
+        QueueState::Queued => Ok(()),
+        QueueState::Unavailable => {
+            check_direct_merge_base(host, repository.project, pull).await?;
+            direct_merge(host, repository, pull, &head).await
+        }
+        QueueState::Available => enqueue(host, repository, pull, head).await,
     }
-    enqueue(host, repository, pull, head).await
 }
 
 async fn reviewed_head(
@@ -525,6 +527,59 @@ pub(super) async fn queue_state(
         .queue_state(&pull.node_id, head.as_str())
         .await
         .map_err(github_error)
+}
+
+async fn default_branch(host: &dyn Host, project: i64) -> HostResult<Option<String>> {
+    Ok(host
+        .project_by_id(project)
+        .await?
+        .and_then(|project| project.default_branch))
+}
+
+// GitHub's expected SHA guards only the head. A retargeted PR can still have an approved head.
+async fn check_direct_merge_base(
+    host: &dyn Host,
+    project: i64,
+    pull: &PullRequest,
+) -> HostResult<()> {
+    if default_branch(host, project).await?.as_deref() != Some(pull.base.name.as_str()) {
+        return Err(outside_task());
+    }
+    Ok(())
+}
+
+async fn direct_merge(
+    host: &dyn Host,
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<()> {
+    if pull.mergeable != Some(true) {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.mergeability_unknown",
+            "GitHub has not confirmed that the pull request can be merged.",
+        ));
+    }
+    auto_merge_enabled(host, repository.project).await?;
+    match repository
+        .github
+        .squash_merge(pull.number, head.as_str())
+        .await
+    {
+        Ok(()) => Ok(()),
+        // A 409 means the expected head changed. Let the next read check its review and CI.
+        Err(Error::Http(status)) if status.is_client_error() && status != StatusCode::CONFLICT => {
+            state::record_dequeue(
+                repository.project,
+                pull.number,
+                head,
+                Some(state::DIRECT_MERGE_REFUSED),
+            )
+            .await?;
+            Err(state::direct_merge_refused(head))
+        }
+        Err(error) => Err(github_error(error)),
+    }
 }
 
 async fn enqueue(
@@ -580,8 +635,7 @@ fn conflicted(number: u64) -> Refusal {
     )
 }
 
-/// GitHub refuses to enqueue onto a base branch without a merge queue. Admission stops before the mutation and starts
-/// again once the repository enables one.
+/// Standalone pull requests need a queue. A task enqueue can also lose its queue mid-mutation.
 pub(super) fn merge_queue_unavailable() -> Refusal {
     Refusal::conflict(
         "tasks.pr_merge.merge_queue_unavailable",
@@ -737,7 +791,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_base_branch_without_a_merge_queue_refuses_as_a_recorded_conflict() {
+    fn losing_the_queue_during_enqueue_reports_a_conflict() {
         let refusal = merge_queue_unavailable();
         assert_eq!(refusal.status, 409);
         assert_eq!(refusal.code, "tasks.pr_merge.merge_queue_unavailable");

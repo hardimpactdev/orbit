@@ -8,19 +8,32 @@ use orbit_proto::instance_check::Commit;
 
 /// GitHub's dequeue reason for a pull request someone took out of the queue by hand.
 const MANUAL: &str = "MANUAL";
+/// A refused squash merge uses the same head-scoped hold as a manual dequeue.
+pub(super) const DIRECT_MERGE_REFUSED: &str = "DIRECT_MERGE_REFUSED";
+
 /// The reason a destroyed merge group gives when it took the pull request out of the queue, until the pull request's
 /// own dequeue names a more specific one.
 const GROUP_DEQUEUED: &str = "dequeued";
 /// The failure recorded when GitHub evicts a pull request for red CI without naming the check.
 pub(super) const MERGE_QUEUE_CHECK: &str = "merge_queue";
 
-/// The recorded dequeue of one pull request. Its head's first red check is recorded too, as audit evidence only:
+pub(super) fn direct_merge_refused(head: &Commit) -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.direct_merge_refused",
+        format!(
+            "GitHub refused to merge head {}. Push a new commit, reopen the pull request or merge it manually.",
+            head.as_str()
+        ),
+    )
+}
+
+/// The recorded admission hold of one pull request. Its head's first red check is recorded too, as audit evidence only:
 /// admission reads live checks, so a rerun that turns them green admits the head.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct PullState {
-    /// The head GitHub last took out of its merge queue.
+    /// The head last dequeued or refused a direct merge.
     pub sha: Option<String>,
-    /// GitHub's reason for that dequeue.
+    /// The dequeue or direct merge refusal reason.
     pub reason: Option<String>,
     /// The merge group GitHub last destroyed with the pull request in it.
     pub group_sha: Option<String>,
@@ -41,11 +54,14 @@ impl PullState {
             .flatten()
     }
 
-    /// Why `head` must not join the queue: GitHub evicted it from the queue for red CI, which a green head would only
-    /// repeat, took it out by hand, or destroyed its merge group without its dequeue having said why yet. A new commit
-    /// clears each. A red check on the head itself holds nothing here: admission reads live checks, so a rerun that
-    /// turns them green admits it.
+    /// A dequeue or a refused direct merge holds only that head. Live CI decides ordinary check failures.
     pub(super) fn hold(&self, head: &Commit) -> Option<Refusal> {
+        if self.sha.as_deref() != Some(head.as_str()) {
+            return None;
+        }
+        if self.reason.as_deref() == Some(DIRECT_MERGE_REFUSED) {
+            return Some(direct_merge_refused(head));
+        }
         if self.evicted_for_ci(head) {
             return Some(Refusal::conflict(
                 "tasks.pr_merge.failed_check",
@@ -57,7 +73,7 @@ impl PullState {
                 ),
             ));
         }
-        if self.sha.as_deref() == Some(head.as_str()) && self.reason.as_deref() == Some(MANUAL) {
+        if self.reason.as_deref() == Some(MANUAL) {
             return Some(Refusal::conflict(
                 "tasks.pr_merge.manually_dequeued",
                 format!(
@@ -66,9 +82,7 @@ impl PullState {
                 ),
             ));
         }
-        if self.sha.as_deref() == Some(head.as_str())
-            && self.reason.as_deref() == Some(GROUP_DEQUEUED)
-        {
+        if self.reason.as_deref() == Some(GROUP_DEQUEUED) {
             return Some(Refusal::conflict(
                 "tasks.pr_merge.dequeue_pending",
                 format!(
@@ -492,6 +506,19 @@ mod tests {
             assert_eq!(state.group_sha.as_deref(), Some(group.as_str()));
             assert_eq!(state.hold(&y).map(|hold| hold.code), held);
         }
+
+        record_dequeue(project, 5, &x, Some(DIRECT_MERGE_REFUSED))
+            .await
+            .unwrap();
+        let state = read(project, 5).await.unwrap();
+        assert_eq!(
+            state.hold(&x).unwrap().code,
+            "tasks.pr_merge.direct_merge_refused"
+        );
+        assert!(state.hold(&y).is_none());
+        assert!(!state.evicted_for_ci(&x));
+        release_dequeue(project, 5).await.unwrap();
+        assert!(read(project, 5).await.unwrap().hold(&x).is_none());
 
         // A group that merged records nothing.
         remove(project, 5).await.unwrap();

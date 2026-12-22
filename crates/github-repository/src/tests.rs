@@ -130,6 +130,37 @@ async fn statuses(
 }
 
 #[tokio::test]
+async fn squash_merge_sends_only_the_reviewed_head_and_method_and_preserves_http_errors() {
+    use axum::{extract::Path, routing::put};
+
+    let server = Server::start(Router::new().route(
+        "/repos/org/app/pulls/{number}/merge",
+        put(
+            |Path(number): Path<u16>, Json(body): Json<Value>| async move {
+                assert_eq!(body, json!({"sha": HEAD, "merge_method": "squash"}));
+                StatusCode::from_u16(number).unwrap()
+            },
+        ),
+    ))
+    .await;
+    let client = server
+        .client("")
+        .with_refresh(Refresh::new(|| panic!("a merge must not be replayed")));
+    client.squash_merge(200, HEAD).await.unwrap();
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::METHOD_NOT_ALLOWED,
+        StatusCode::CONFLICT,
+        StatusCode::BAD_GATEWAY,
+    ] {
+        assert_eq!(
+            client.squash_merge(status.as_u16().into(), HEAD).await,
+            Err(Error::Http(status))
+        );
+    }
+}
+
+#[tokio::test]
 async fn enqueue_binds_the_expected_head_and_refuses_graphql_errors() {
     let mock = Server::start(Router::new().route(
         "/api/graphql",

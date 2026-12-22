@@ -100,7 +100,9 @@ The tasks extension reacts to every GitHub event on its own open pull requests, 
 
 In a round the task shows `running` while the implementer fixes the work and the Project check runs, then `reviewing` while the reviewer reviews the new commit. When the Gateway has pushed the approved commit to the same pull request, the task returns to `waiting_for_review`. The pull request stays open throughout.
 
-Two per-Project settings on [`project:update`](/api/project/update) add autonomy: with `auto_merge` on, a pull request whose approved head has green CI joins GitHub's merge queue, and `maintenance` runs dependency maintenance rounds (see [Factory](/concepts/factory)).
+With `auto_merge` on, Hub queues a task pull request once CI passes on the exact commit the reviewer approved. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, Hub squash-merges that commit directly once GitHub confirms it can merge. With `auto_merge` off, a person merges.
+
+Set `auto_merge` and `maintenance` (for dependency maintenance rounds) per Project with [`project:update`](/api/project/update). See [Factory](/concepts/factory).
 
 <div className="flow-at" data-chart="task/publish-and-merge"></div>
 
@@ -110,7 +112,7 @@ GitHub sends no pull request event when the default branch moves, so a signed `p
 
 A conflict round starts only when every check passes: the repository, Project, pull request, branch and target branch match the task's publication, the live head is the approved commit, the pull request is open and not a draft, no operator hold applies, and the task's own Instance has room to run. A red check alone never starts one. The round pins the head and base commits and runs in the task's original Instance with its existing implementer, then the Project check, a fresh reviewer and a push to the same pull request. One task, pull request, head and base get at most one round, so a racing event and request, or a repeated request, find the same round.
 
-The round invalidates the old head's approval for merging at once, and the new head needs green CI and the usual merge queue admission. Resolving a conflict never merges, never queues the pull request and never changes `auto_merge`. When the implementer turn was not delivered or the approved fix could not be published, `task:resolve-conflicts` resumes that saved round or retries only its publication, without running the implementer or reviewer again. A conflict round acts only on a published pull request; [`task:request-changes`](#request-changes-on-an-approved-task) corrects an approved head for another reason.
+The round invalidates the old head's approval for merging at once, and the new head needs green CI and the usual merge checks. Resolving a conflict never merges, never queues the pull request and never changes `auto_merge`. When the implementer turn was not delivered or the approved fix could not be published, `task:resolve-conflicts` resumes that saved round or retries only its publication, without running the implementer or reviewer again. A conflict round acts only on a published pull request; [`task:request-changes`](#request-changes-on-an-approved-task) corrects an approved head for another reason.
 
 <div className="flow-at" data-chart="task/resolve-conflicts"></div>
 
@@ -137,7 +139,7 @@ A request with the same `request_id`, task and `instance_id` returns the Operati
 <div className="flow-at" data-chart="task/wake"></div>
 
 <Note>
-Removing the unused `failed` status is being built. Tasks reacts to red CI, trusted feedback and merge conflicts on its pull requests whether or not the [Factory](/concepts/factory) extension is on, and none of these rounds needs `auto_merge`. Only joining GitHub's merge queue needs Factory's `auto_merge` setting.
+Removing the unused `failed` status is being built. Tasks reacts to red CI, trusted feedback and merge conflicts on its pull requests whether or not the [Factory](/concepts/factory) extension is on, and none of these rounds needs `auto_merge`. Factory's `auto_merge` setting controls both queuing and direct merging.
 </Note>
 
 ## Trust boundary and zero-credential containers

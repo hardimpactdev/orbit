@@ -138,6 +138,7 @@ impl RepositoryClient {
     }
 
     /// Replaces a token GitHub refuses (`401`) once per call through `refresh`, then sends the call again.
+    /// A [squash merge](Self::squash_merge) is never replayed.
     #[must_use]
     pub fn with_refresh(mut self, refresh: Refresh) -> Self {
         self.refresh = Some(refresh);
@@ -320,6 +321,31 @@ impl RepositoryClient {
             Ok((page.statuses, Some(page.total_count)))
         })
         .await
+    }
+
+    /// Squashes the reviewed head using GitHub's default commit message. Requires Contents write.
+    ///
+    /// # Errors
+    ///
+    /// Preserves HTTP refusals, including 409 when the head changed.
+    pub async fn squash_merge(&self, number: u64, sha: &str) -> Result<()> {
+        ensure_sha(sha)?;
+        let url = path(&self.repository, &["pulls", &pull_number(number)?, "merge"])?;
+        // A refusal holds this head. Do not replay the merge even on a 401.
+        let response = self
+            .request(Method::PUT, url)
+            .json(&SquashMerge {
+                sha,
+                merge_method: "squash",
+            })
+            .header(AUTHORIZATION, self.authorization())
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?;
+        if !response.status().is_success() {
+            return Err(Error::Http(response.status()));
+        }
+        Ok(())
     }
 
     /// Enqueues a PR using the head SHA that GitHub must still see when it applies the mutation.
@@ -821,6 +847,12 @@ struct QueuePull {
 #[derive(Deserialize)]
 struct QueueNode {
     id: String,
+}
+
+#[derive(Serialize)]
+struct SquashMerge<'a> {
+    sha: &'a str,
+    merge_method: &'static str,
 }
 
 #[derive(Serialize)]

@@ -104,6 +104,8 @@ struct GitHub {
     merge_on_close: bool,
     /// The base branch has no GitHub merge queue while set: GitHub refuses each enqueue.
     no_merge_queue: bool,
+    merges: Vec<(u64, String)>,
+    merge_status: StatusCode,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -138,6 +140,10 @@ fn merge_app_with(
         .route(
             "/repos/acme/probe-project/pulls/{number}/reviews",
             get(pull_reviews),
+        )
+        .route(
+            "/repos/acme/probe-project/pulls/{number}/merge",
+            axum::routing::put(merge_pull),
         )
         .route("/users/{login}", get(bot))
         .route("/repos/acme/probe-project/commits/{reference}", get(tip))
@@ -493,6 +499,28 @@ async fn job_log(
             .into_response(),
         None => panic!("unexpected job {job}"),
     }
+}
+
+async fn merge_pull(
+    State(github): State<MockGitHub>,
+    Path(number): Path<u64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    token_auth(&headers);
+    let mut github = github.lock().unwrap();
+    let sha = body["sha"].as_str().unwrap();
+    github.merges.push((number, sha.to_owned()));
+    assert!(github.no_merge_queue);
+    assert_eq!(body["merge_method"], "squash");
+    if github.merge_status == StatusCode::OK {
+        let pull = github.pulls.get_mut(&number).unwrap();
+        assert_eq!(pull["head"]["sha"], sha);
+        assert_eq!(pull["mergeable"], true);
+        pull["merged"] = json!(true);
+        pull["state"] = json!("closed");
+    }
+    github.merge_status
 }
 
 async fn graphql(

@@ -5,7 +5,9 @@ description: "Gateway extension for the auto_merge policy, dependency scanning, 
 
 **Factory** (`factory`) is an Orbit [extension](/concepts/extensions) (depending on [`tasks`](/concepts/tasks) and [`ai-router`](/concepts/ai-router)) that closes the autonomous delivery loop on top of Tasks.
 
-Factory works on the part of the [task lifecycle](/concepts/tasks#task-lifecycle) after a task's pull request opens. Tasks itself reacts to its open pull requests: red CI, trusted feedback and merge conflicts start fixup rounds whether or not Factory is on. Factory adds the `auto_merge` policy that lets a reviewed, green pull request join GitHub's merge queue. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
+With Factory's `auto_merge` policy on, Hub queues a task pull request once CI passes on the approved head. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, Hub squash-merges that head directly.
+
+Tasks responds to red CI, trusted feedback and merge conflicts whether or not Factory is on. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
 
 <Note>
 Factory is being folded into [Tasks](/concepts/tasks). Tasks already owns the reactions to its own open pull requests; `auto_merge` and `maintenance` will become Tasks Project settings.
@@ -20,12 +22,14 @@ Configure autonomy per Project via extension-owned Project settings on [`project
 
 ## Webhook-driven auto-merge and authorship guard
 
-The merge queue belongs to Tasks. These rules apply to every task pull request, and with `auto_merge` on its admission to GitHub's merge queue:
+Both paths require an approved review receipt and green CI on the same commit. Hub always uses the queue when the base branch has one. Without a queue, Hub can merge only into the Project's default branch and only after GitHub confirms the pull request is mergeable. GitHub still enforces branch protection.
 
-- **Webhook-driven:** The merge queue reacts to GitHub webhook events, and reads each open task pull request again every two minutes in case a delivery was lost.
-- **Authorship guard:** The merge queue verifies that every pull request was authored by the Orbit GitHub App before touching it, so outside pull requests are never modified or merged. A merged pull request completes its task (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)).
+If [`task:show`](/api/task/show) reports `tasks.pr_merge.direct_merge_refused`, Hub holds that head until you push a new commit or reopen the pull request. You can also merge it manually on GitHub.
+
+- **Webhook-driven:** Tasks reacts to GitHub webhook events and reads each open task pull request again every ten minutes in case a delivery was lost.
+- **Authorship guard:** Hub only queues or merges task pull requests opened by the Orbit GitHub App. A merged pull request completes its task (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)).
 - **Trusted feedback:** A `changes_requested` review or a `/fix` comment from an account on the repository's trusted list adds a fixup subtask to the task, withdraws its pull request from the merge queue, and wakes the task's Instance so its agents address the change and push to the same pull request.
-- **Merge conflicts:** When GitHub reports `mergeable: false` for a task pull request, the node fetches the pinned base commit and the task's implementer merges it in the task's Instance before a fresh reviewer reviews the result. Conflict rounds belong to Tasks and run with `auto_merge` off too (see [Resolve merge conflicts](/concepts/tasks#resolve-merge-conflicts)); a resolved conflict joins the merge queue only through the usual admission.
+- **Merge conflicts:** When GitHub reports `mergeable: false` for a task pull request, the node fetches the pinned base commit and the task's implementer merges it in the task's Instance before a fresh reviewer reviews the result. Conflict rounds belong to Tasks and run with `auto_merge` off too (see [Resolve merge conflicts](/concepts/tasks#resolve-merge-conflicts)). The new head needs approval and green CI before Hub can queue or merge it.
 
 ## Dependency scanning and maintenance rounds
 
