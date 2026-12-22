@@ -693,9 +693,15 @@ impl ChatView {
         self.composer.read(cx).dictation_idle()
     }
 
-    /// Whether a text selection drag is under way in the timeline.
+    /// Whether a text selection drag (or a queued run's drag) is under way.
     pub(crate) fn selection_drag_active(&self) -> bool {
-        self.selection_drag_active
+        self.selection_drag_active || self.queue.dragging()
+    }
+
+    /// Whether a popover or menu of this chat is open: any composer popover, the link menu or
+    /// the queued-message menu.
+    pub(crate) fn overlay_open(&self, cx: &App) -> bool {
+        self.composer.read(cx).overlay_open() || self.link_menu.is_some() || self.queue.menu_open()
     }
 
     /// Creates a new [`ChatView`] styled with `tokens`.

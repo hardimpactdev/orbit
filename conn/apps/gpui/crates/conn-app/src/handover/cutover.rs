@@ -552,6 +552,39 @@ pub(crate) fn rollback(
     guest_gone
 }
 
+/// An automatic handover deferred before its pages were sealed: the input captured since GO
+/// was being prepared goes back to this app's own pages, in order and with its replay ids, and
+/// the queue is emptied and reopened, so the warm guest's later GO never replays stale input.
+/// Runs under [`COMMIT_LOCK`], as [`rollback`] does, after the capture stopped. The pages were
+/// never frozen, so nothing is reclaimed. Returns how many records went back.
+pub(crate) fn take_back_before_seal(
+    dir: &Path,
+    pages: &dyn OutgoingPages,
+    handover_nonce: u64,
+) -> usize {
+    let records = match CommitLock::take(dir, COMMIT_LOCK_WAIT) {
+        Ok(lock) => lock
+            .lock_queue()
+            .and_then(|queue| {
+                let records = queue.close_and_drain()?;
+                queue.reset()?;
+                Ok(records)
+            })
+            .unwrap_or_else(|err| {
+                log::warn!("handover: could not take the input queue back: {err}");
+                Vec::new()
+            }),
+        Err(err) => {
+            log::warn!("handover: could not take the commit lock for a deferral: {err}");
+            Vec::new()
+        }
+    };
+    pages.replay(&records);
+    pages.finalize(handover_nonce);
+    super::note(format_args!("deferral replayed={}", records.len()));
+    records.len()
+}
+
 /// The outgoing app's live pages: each binding's page and a handle on its commands.
 pub(crate) struct ClientPages(pub(crate) Vec<(u64, conn_web::proxy::PageClient)>);
 

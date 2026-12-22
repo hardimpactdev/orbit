@@ -2969,6 +2969,11 @@ impl RightPanel {
         self.server_config = Some(config);
     }
 
+    /// Whether the panel header's add menu is open.
+    pub(crate) fn header_menu_open(&self) -> bool {
+        self.add_menu_open
+    }
+
     /// What the right panel's subsystems hold that an app reload would cut off: a live local
     /// shell, Database work (a running query, unsaved SQL, a failed save, a waiting query) and a
     /// live device or Mac screen stream. A panel that is not mounted holds nothing.

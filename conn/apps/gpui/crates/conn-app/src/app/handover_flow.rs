@@ -2061,33 +2061,70 @@ async fn hand_over_ready(
             may_signal = false;
         }
         (true, Some(started)) => {
-            let prepared = this.update_in(cx, |app, window, cx| app.prepare_go(&dir, window, cx));
-            // The final admission gate: new agent calls are refused from here, and GO
-            // waits for every admitted one to reply (its server reply included).
-            let drained = match prepared {
-                Ok(Some(_)) => drain_agent_calls(&executor).await,
-                _ => false,
-            };
-            if let (Ok(Some((go, pages))), true) = (prepared, drained) {
-                // An automatic handover reads every signal again, right before the pages are
-                // frozen and GO goes: anything busy or unknown now defers it, and the warm guest
-                // goes back untouched.
-                if let Some(restore) = auto {
-                    let decision = this.update_in(cx, |app, window, cx| {
-                        auto_reload::pre_go(&app.pre_go_signals(&restore, window, cx))
-                    });
-                    let blocker = match decision {
-                        Ok(PreGo::Go) => None,
-                        Ok(PreGo::Defer(blocker)) => Some(blocker),
-                        Err(_) => return,
-                    };
-                    if let Some(blocker) = blocker {
+            // An automatic handover checks the gate once more before anything is captured: a
+            // signal that turned busy since the poll defers it with nothing to give back.
+            if let Some(restore) = &auto {
+                let decision = this.update_in(cx, |app, window, cx| {
+                    auto_reload::pre_go(&app.pre_go_signals(restore, window, cx))
+                });
+                match decision {
+                    Ok(PreGo::Go) => {}
+                    Ok(PreGo::Defer(blocker)) => {
+                        let restore = restore.clone();
                         let _ = this.update(cx, |app, cx| {
                             app.defer_auto_handover(restore, blocker, cx);
                         });
                         return;
                     }
+                    Err(_) => return,
                 }
+            }
+            let prepared = this.update_in(cx, |app, window, cx| app.prepare_go(&dir, window, cx));
+            // The final admission gate: new agent calls are refused from here, and GO
+            // waits for every admitted one to reply (its server reply included). An automatic
+            // handover never waits: a call admitted since its check defers it instead.
+            let drained = match (&prepared, auto.is_some()) {
+                (Ok(Some(_)), true) => {
+                    handover::drain_agent_calls();
+                    handover::in_flight_agent_calls() == 0
+                }
+                (Ok(Some(_)), false) => drain_agent_calls(&executor).await,
+                _ => false,
+            };
+            if let (Ok(Some((_, pages))), Some(restore)) = (&prepared, auto.as_ref()) {
+                // Right before the pages are frozen and GO goes, every signal again. Input to
+                // the offered pages has been captured since `prepare_go`: a deferral now gives
+                // it back to this app's own pages and empties the queue, so nothing is lost
+                // and the warm guest's later GO replays nothing stale.
+                let blocker = if drained {
+                    let decision = this.update_in(cx, |app, window, cx| {
+                        auto_reload::pre_go(&app.pre_go_signals(restore, window, cx))
+                    });
+                    match decision {
+                        Ok(PreGo::Go) => None,
+                        Ok(PreGo::Defer(blocker)) => Some(blocker),
+                        Err(_) => return,
+                    }
+                } else {
+                    Some(auto_reload::AutoReloadBlocker::AgentCallInFlight)
+                };
+                if let Some(blocker) = blocker {
+                    let back = ClientPages(pages.0.clone());
+                    let back_dir = dir.clone();
+                    executor
+                        .spawn(async move {
+                            handover_queue::stop_capture();
+                            cutover::take_back_before_seal(&back_dir, &back, handover_nonce);
+                        })
+                        .await;
+                    let restore = restore.clone();
+                    let _ = this.update(cx, |app, cx| {
+                        app.defer_auto_handover(restore, blocker, cx);
+                    });
+                    return;
+                }
+            }
+            if let (Ok(Some((go, pages))), true) = (prepared, drained) {
                 let pages = Arc::new(pages);
                 let sealing = Arc::clone(&pages);
                 let count = executor

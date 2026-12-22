@@ -384,6 +384,19 @@ impl Composer {
         self.dictation == DictationState::Idle
     }
 
+    /// Whether a composer popover, menu or drawer is open: the model picker, the permission
+    /// menus, the implement menu, the context meter, the stash menu, the branch or workspace
+    /// picker, or the slash and mention popup.
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.any_overlay_open()
+    }
+
+    /// Test helper: opens the model picker.
+    #[cfg(test)]
+    pub(crate) fn open_model_picker_for_test(&mut self) {
+        self.model_picker_open = true;
+    }
+
     /// Test helper: dictation is recording.
     #[cfg(test)]
     pub(crate) fn start_recording_for_test(&mut self) {

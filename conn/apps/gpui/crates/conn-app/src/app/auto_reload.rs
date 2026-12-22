@@ -383,7 +383,16 @@ impl ConnApp {
                 .task_agent
                 .as_ref()
                 .is_none_or(|agent| agent.chat.read(cx).dictation_idle(cx));
-        let app_modal = self.command_palette.is_some()
+        let chat_overlay = self.chat.read(cx).overlay_open(cx)
+            || self
+                .task_agent
+                .as_ref()
+                .is_some_and(|agent| agent.chat.read(cx).overlay_open(cx));
+        let app_modal = chat_overlay
+            || self.right_panel.read(cx).header_menu_open()
+            || self.thread_details.scripts_menu_open
+            || self.thread_details.copy_menu.is_some()
+            || self.command_palette.is_some()
             || self.settings_modal.is_some()
             || self.thread_menu.is_some()
             || self.image_viewer.is_some()
@@ -871,6 +880,118 @@ mod tests {
         let old: crate::handover::Ready = serde_json::from_str("{\"pid\":7}").expect("ready");
         assert_eq!(old.observer, None);
     }
+
+    // ---- A deferral after capture started: the input goes back here, nothing stays queued ---
+
+    use std::sync::{Arc, Mutex};
+
+    use conn_panel_browser::handover_observer::PageId;
+    use conn_panel_browser::handover_queue::{self, Appended, QueuedInput, QueuedRecord};
+
+    use crate::handover::cutover::{CommitStep, GuestPages, OutgoingPages};
+
+    const NONCE: u64 = 0xa070;
+
+    fn typed(code: i32) -> QueuedInput {
+        QueuedInput::Event {
+            event: conn_web::host_runtime::key_input(&conn_web::KeyEvent {
+                kind: conn_web::KeyEventKind::RawKeyDown,
+                windows_key_code: code,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// This app's own pages: what was replayed to them, and whether they were finalized.
+    #[derive(Default)]
+    struct OwnPages {
+        replayed: Mutex<Vec<(u64, u64)>>,
+        reclaimed: Mutex<usize>,
+        finalized: Mutex<Vec<u64>>,
+    }
+
+    impl OutgoingPages for OwnPages {
+        fn reclaim(&self) {
+            *self.reclaimed.lock().expect("reclaimed") += 1;
+        }
+        fn replay(&self, records: &[QueuedRecord]) {
+            self.replayed.lock().expect("replayed").extend(
+                records
+                    .iter()
+                    .map(|record| (record.page, record.replay.seq)),
+            );
+        }
+        fn finalize(&self, nonce: u64) {
+            self.finalized.lock().expect("finalized").push(nonce);
+        }
+    }
+
+    /// The warm guest's pages at a later GO.
+    #[derive(Default)]
+    struct LaterGuest(Arc<Mutex<Vec<u64>>>);
+
+    impl GuestPages for LaterGuest {
+        fn promote(&mut self, _pages: &[u64]) {}
+        fn replay(&mut self, records: &[QueuedRecord]) {
+            self.0
+                .lock()
+                .expect("replayed")
+                .extend(records.iter().map(|record| record.replay.seq));
+        }
+    }
+
+    #[test]
+    fn auto_reload_deferral_after_capture_replays_input_here_and_empties_the_queue() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = handover::channel_dir(temp.path(), 9, "a1");
+        handover::create_channel(&dir).expect("channel");
+        // Captured between `prepare_go` and the deferral: two keys and a click's worth of input
+        // for the visible page, one for another page.
+        for (page, code) in [(1, 65), (2, 66), (1, 67)] {
+            assert!(matches!(
+                handover_queue::append(&dir, NONCE, PageId(page), typed(code)),
+                Ok(Appended::Queued(_))
+            ));
+        }
+        let own = OwnPages::default();
+        assert_eq!(cutover::take_back_before_seal(&dir, &own, NONCE), 3);
+        assert_eq!(
+            *own.replayed.lock().expect("replayed"),
+            vec![(1, 1), (2, 2), (1, 3)],
+            "every queued input goes back to this app's pages, in order"
+        );
+        assert_eq!(*own.finalized.lock().expect("finalized"), vec![NONCE]);
+        assert_eq!(
+            *own.reclaimed.lock().expect("reclaimed"),
+            0,
+            "the pages were never frozen"
+        );
+        let queue =
+            handover_queue::LockedQueue::lock(&dir, Duration::from_millis(500)).expect("queue");
+        assert!(
+            queue.records().expect("records").is_empty(),
+            "the queue is empty"
+        );
+        assert!(!queue.is_closed(), "and open again for the next GO");
+        drop(queue);
+
+        // The warm guest's later GO replays nothing stale; input captured for that GO starts
+        // again from the first sequence number.
+        assert!(matches!(
+            handover_queue::append(&dir, NONCE, PageId(1), typed(68)),
+            Ok(Appended::Queued(id)) if id.seq == 1
+        ));
+        handover::write_message(&dir, handover::GO, &handover::Go::default()).expect("go");
+        let later = LaterGuest::default();
+        let seen = Arc::clone(&later.0);
+        let mut guest = later;
+        assert_eq!(cutover::guest_commit(&dir, &mut guest), CommitStep::Done);
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![1],
+            "only the new GO's own input"
+        );
+    }
 }
 
 /// The gate on a mounted app: what it reads, and how a deferral right before GO leaves things.
@@ -1060,6 +1181,34 @@ mod app_tests {
         let unknown = signals(cx, window, &app, &restore);
         assert_eq!(unknown.pointer_down, None);
         assert!(evaluate(&unknown).is_err(), "unknown never opens the gate");
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_reads_open_composer_popovers_and_app_menus_as_modal(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let _system = QuietSystem::on();
+        let (window, app) = mount(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let restore = restore(temp.path());
+        assert_eq!(signals(cx, window, &app, &restore).modal_open, Some(false));
+
+        // The model picker, open (perhaps with a filter typed) and left alone.
+        let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+        cx.update(|cx| composer.update(cx, |composer, _| composer.open_model_picker_for_test()));
+        let open = signals(cx, window, &app, &restore);
+        assert_eq!(open.modal_open, Some(true), "a composer popover is busy");
+        let mut idle_otherwise = open;
+        idle_otherwise.opted_in = Some(true);
+        idle_otherwise.idle_for = Some(AUTO_RELOAD_IDLE * 6);
+        idle_otherwise.warm_guest = Some(WarmGuestState::Ready);
+        idle_otherwise.can_hand_over = Some(true);
+        assert_eq!(evaluate(&idle_otherwise), Err(AutoReloadBlocker::ModalOpen));
+
+        // The header details' scripts menu, with the composer closed again.
+        cx.update(|cx| composer.update(cx, |composer, cx| composer.close_overlays(cx)));
+        assert_eq!(signals(cx, window, &app, &restore).modal_open, Some(false));
+        cx.update(|cx| app.update(cx, |app, _| app.thread_details.scripts_menu_open = true));
+        assert_eq!(signals(cx, window, &app, &restore).modal_open, Some(true));
     }
 
     #[gpui_kit::test]
