@@ -313,6 +313,16 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Checks the task pool inside the transaction that reserves the Mac for
+    /// a template converge. Only the extension owning placement can admit it.
+    fn provider_template_idle<'a>(
+        &'a self,
+        _node: &'a NodeFacts,
+        _template: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// A Mac's capacity, eligibility or template inventory may have changed.
     /// The extension rechecks admission after commit without waiting for provisioning.
     fn vm_capacity_raised<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
