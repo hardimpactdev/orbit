@@ -452,6 +452,7 @@ where
     let outcome =
         apply_peers().map_err(|err| ActionError::coded("wireguard.lan_peers_apply_failed", err))?;
     let with_previous_port = WireGuardLanPeers {
+        lan_ip: order.lan_ip,
         listen_port: previous.listen_port,
         lan_peers: order.lan_peers.clone(),
     };
@@ -1605,6 +1606,7 @@ mod tests {
     #[test]
     fn validates_lan_peers_order_and_rejects_bad_fields() {
         let valid = WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![
                 lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32"),
@@ -1625,6 +1627,7 @@ mod tests {
 
         // Port 0 rejected with `wireguard.input_invalid`.
         let port_zero_err = validate_order(&WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(0),
             lan_peers: Vec::new(),
         })
@@ -1633,6 +1636,7 @@ mod tests {
 
         // Duplicate public key rejected.
         let dup_key = WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![
                 lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32"),
@@ -1646,6 +1650,7 @@ mod tests {
 
         // Duplicate /32 IP rejected.
         let dup_ip = WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![
                 lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32"),
@@ -1659,6 +1664,7 @@ mod tests {
 
         // Non-/32 prefix rejected.
         let non_host = WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.0/24")],
         };
@@ -1669,6 +1675,7 @@ mod tests {
 
         // Bad endpoint port 0 or bad key rejected.
         let bad_ep = WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![lan_peer("beast", 10, "192.168.6.20:0", "10.44.0.10/32")],
         };
@@ -1681,6 +1688,7 @@ mod tests {
         bad_key.public_key = "not-a-key".into();
         assert_eq!(
             validate_order(&WireGuardLanPeers {
+                lan_ip: None,
                 listen_port: Some(51820),
                 lan_peers: vec![bad_key],
             })
@@ -1699,6 +1707,7 @@ mod tests {
         let static_keys = BTreeSet::from([hub_key]);
 
         let order = WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![
                 lan_peer("hub-collision", 1, "192.168.6.1:51820", "10.44.0.1/32"),
@@ -1915,6 +1924,7 @@ mod tests {
         let empty_set = BTreeSet::new();
         let empty_routes = BTreeMap::new();
         let desired = validate_order(&WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32")],
         })
@@ -2065,6 +2075,7 @@ mod tests {
         let empty_routes = BTreeMap::new();
 
         let nick_desired = validate_order(&WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![lan_peer(
                 "studio",
@@ -2075,6 +2086,7 @@ mod tests {
         })
         .unwrap();
         let studio_desired = validate_order(&WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![lan_peer("nick", 10, "192.168.6.30:51820", "10.44.0.6/32")],
         })
@@ -2212,10 +2224,14 @@ mod tests {
     #[test]
     fn apply_order_clears_peers_and_keeps_previous_port_when_rebind_fails() {
         let previous = WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32")],
         };
-        let empty = WireGuardLanPeers::default();
+        let empty = WireGuardLanPeers {
+            lan_ip: Some(Ipv4Addr::new(192, 168, 6, 50)),
+            ..Default::default()
+        };
         let peers_applied = std::cell::Cell::new(false);
         let mut saved: Vec<WireGuardLanPeers> = Vec::new();
 
@@ -2245,6 +2261,7 @@ mod tests {
         assert_eq!(err.code(), "wireguard.lan_peers_apply_failed", "{err}");
         assert!(peers_applied.get());
         assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].lan_ip, empty.lan_ip);
         assert!(saved[0].lan_peers.is_empty(), "empty peer list persisted");
         assert_eq!(
             saved[0].listen_port,
@@ -2721,6 +2738,7 @@ mod tests {
         let (peer_a_b64, peer_a_key) = key_b64(10);
         let (_, peer_b_key) = key_b64(11);
         let desired = validate_order(&WireGuardLanPeers {
+            lan_ip: None,
             listen_port: Some(51820),
             lan_peers: vec![
                 lan_peer("beast", 10, "192.168.6.20:51820", "10.44.0.10/32"),

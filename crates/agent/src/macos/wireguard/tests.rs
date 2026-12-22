@@ -835,6 +835,7 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
 
     // Apply `node.wireguard_lan_peers`: rebinds UDP socket to `fixed_port` and probes `lan_peer_side`.
     let order = WireGuardLanPeers {
+        lan_ip: None,
         listen_port: Some(fixed_port),
         lan_peers: vec![LanPeer {
             name: "beast".into(),
@@ -1012,6 +1013,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
 
     // Promote a LAN peer on `fixed_port`.
     let order = WireGuardLanPeers {
+        lan_ip: None,
         listen_port: Some(fixed_port),
         lan_peers: vec![LanPeer {
             name: "beast".into(),
@@ -1159,6 +1161,7 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
 
     // Now the Mac starts its LAN peer probe.
     let order = WireGuardLanPeers {
+        lan_ip: None,
         listen_port: Some(fixed_port),
         lan_peers: vec![LanPeer {
             name: "studio".into(),

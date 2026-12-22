@@ -5,7 +5,7 @@
 //! while its LAN endpoint still resolves through the same output interface and preferred source,
 //! and demote it immediately back to the hub if the route disappeared or moved.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,11 +22,12 @@ pub struct LanPeer {
     pub allowed_ips: String,
 }
 
-/// Input parameters for [`crate::action::NODE_WIREGUARD_LAN_PEERS`], carrying only the Cluster LAN
-/// WireGuard peer set and optional listen port so macOS members keep their hand-imported hub peer
-/// untouched.
+/// Input parameters for [`crate::action::NODE_WIREGUARD_LAN_PEERS`], which leaves the hand-imported hub peer untouched.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireGuardLanPeers {
+    /// The receiving node's recorded LAN address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ip: Option<Ipv4Addr>,
     /// Fixed WireGuard UDP listen port for Cluster members with a recorded `lan_ip`, omitted when
     /// the node is not in a Cluster or has no `lan_ip`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +79,19 @@ pub fn decide_promoted_peer_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_peers_order_lan_ip_is_optional() {
+        let old = serde_json::json!({"lan_peers": []});
+        let order: WireGuardLanPeers = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(order.lan_ip, None);
+        assert_eq!(serde_json::to_value(order).unwrap(), old);
+
+        let new = serde_json::json!({"lan_ip": "192.168.6.50", "lan_peers": []});
+        let order: WireGuardLanPeers = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(order.lan_ip, Some(Ipv4Addr::new(192, 168, 6, 50)));
+        assert_eq!(serde_json::to_value(order).unwrap(), new);
+    }
 
     fn route(oif: u32, src: Option<&str>) -> EndpointRoute {
         EndpointRoute {

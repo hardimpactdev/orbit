@@ -589,7 +589,7 @@ pub struct Hooks {
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
     pub refresh_vpn: Option<RefreshVpn>,
     pub refresh_vpn_peers: Option<RefreshVpn>,
-    pub sync_macos_lan_peers: Option<SyncMacosLanPeers>,
+    pub sync_cluster_lan: Option<SyncClusterLan>,
     pub settle_release: Option<SettleRelease>,
     pub apply_websocket: Option<fn(AppState, String) -> operations::Job>,
     pub rebind_bridge: Option<RebindBridge>,
@@ -624,7 +624,7 @@ pub type RefreshClusterRoutes = for<'a> fn(
     &'a std::collections::BTreeMap<i64, Vec<&'a str>>,
 ) -> BoxFuture<'a, Result<(), JobError>>;
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
-pub type SyncMacosLanPeers = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
+pub type SyncClusterLan = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
 pub type DnsPin = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Option<serde_json::Value>>;
 pub type ResolveBootstrapAgent =
     fn(&AppState) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
