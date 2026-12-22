@@ -5,15 +5,9 @@ sources: [gateway]
 baseline: [operations]
 parallel: 1
 
-cases:
-  - id: hold-an-older-release
-    batch: fresh-fleet
-    exclusive: true
-    summary: Pin an offered Astra release, reject an unrelated model and resume automatic selection on a stub.
-    covers:
-      - "PATCH /api/v1/ai-router/models pins a family without changing latest and clears it with explicit null"
-      - "An invalid model cannot replace the last successful pin"
-    setup:
+fixtures:
+  astra-router:
+    steps:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - http_stub:
           as: cliproxy
@@ -21,30 +15,87 @@ cases:
           routes:
             "GET /v8/management/credentials":
               status: 200
-              body: {files: [{name: proof.json, provider: codex}]}
+              body: {files: [{name: proof.json, provider: codex, label: synthetic-account}]}
             "GET /v8/management/credentials/models?name=proof.json":
               status: 200
               body:
                 models:
                   - {id: gpt-5.9-astra, display_name: GPT-5.9 Astra}
                   - {id: gpt-5.10-astra, display_name: GPT-5.10 Astra}
-                  - {id: gpt-image-1}
+                  - {id: gpt-image-1, display_name: synthetic-account}
             "*": {status: 200, body: {}}
       - api:
           method: POST
           path: ai-router
           body: {cliproxy_url: "${cliproxy.url}", cliproxy_management_key: proof-management-key}
           expect: {status: 200, request: none}
-    act:
+  pin-older-astra:
+    steps:
       - api:
           method: GET
           path: ai-router/models
           until_seconds: 30
+          save: {catalog.revision: initial_revision, catalog.models: initial_models}
+          expect:
+            status: 200
+            json:
+              - {path: catalog.revision, gte: 1}
+              - {path: catalog.families, len: 1}
+              - {path: catalog.families.0.provider, equals: codex}
+              - {path: catalog.families.0.family, equals: astra}
+              - {path: catalog.families.0.pin, is_null: true}
+              - {path: catalog.families.0.effective, equals: gpt-5.10-astra}
+              - {path: catalog.models.0.id, equals: gpt-5.10-astra}
+              - {path: catalog.models.0.display_name, equals: GPT-5.10 Astra}
+              - {path: catalog.models.0.version, equals: "5.10"}
+              - {path: catalog.models.0.legacy, equals: false}
+              - {path: catalog.models.1.id, equals: gpt-5.9-astra}
+              - {path: catalog.models.1.legacy, equals: true}
+              - {path: catalog.models.2.id, equals: gpt-image-1}
+              - {path: catalog.models.2.legacy, equals: true}
+              - {path: catalog.models.2.display_name, absent: true}
+      - api:
+          method: PATCH
+          path: ai-router/models
+          body: {provider: codex, family: astra, model: gpt-5.9-astra}
+          save: {catalog: pinned_catalog, catalog.revision: pinned_revision}
           expect:
             status: 200
             request: none
             json:
-              - {path: catalog.families.0.effective, equals: gpt-5.10-astra}
+              - {path: catalog.revision, gte: "${initial_revision}", not_equals: "${initial_revision}"}
+              - {path: catalog.families.0.pin, equals: gpt-5.9-astra}
+              - {path: catalog.families.0.effective, equals: gpt-5.9-astra}
+              - {path: catalog.families.0.latest, equals: gpt-5.10-astra}
+              - {path: catalog.models.0.legacy, equals: true}
+              - {path: catalog.models.1.legacy, equals: false}
+  verify-and-destroy:
+    params: {expected_catalog: null}
+    steps:
+      - api:
+          method: GET
+          path: ai-router/models
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog, equals: "${expected_catalog}"}
+      # Cover the initial collection wait too. A waiting GET cannot use request: none.
+      - unchanged: {since: act, what: [operations]}
+      - api: {method: DELETE, path: ai-router, expect: {status: 200, request: none}}
+
+cases:
+  - id: hold-an-older-release
+    batch: fresh-fleet
+    exclusive: true
+    summary: Pin an older Astra release, repeat the pin and clear it to resume automatic selection.
+    covers:
+      - "PATCH /api/v1/ai-router/models keeps latest while pinned and preserves the revision on a repeated pin"
+      - "Explicit null clears the pin and restores the numerically latest release on the next GET"
+    setup:
+      - use: astra-router
+    act:
+      - use: pin-older-astra
       - api:
           method: PATCH
           path: ai-router/models
@@ -53,29 +104,43 @@ cases:
             status: 200
             request: none
             json:
-              - {path: catalog.families.0.effective, equals: gpt-5.9-astra}
-              - {path: catalog.families.0.latest, equals: gpt-5.10-astra}
-      - api:
-          method: PATCH
-          path: ai-router/models
-          body: {provider: codex, family: astra, model: gpt-image-1}
-          expect: {status: 422, code: validation.failed, request: none}
-      - api:
-          method: GET
-          path: ai-router/models
-          expect:
-            status: 200
-            request: none
-            json:
-              - {path: catalog.families.0.pin, equals: gpt-5.9-astra}
+              - {path: catalog, equals: "${pinned_catalog}"}
       - api:
           method: PATCH
           path: ai-router/models
           body: {provider: codex, family: astra, model: null}
+          save: {catalog: cleared_catalog}
           expect:
             status: 200
             request: none
             json:
+              - {path: catalog.revision, gte: "${pinned_revision}", not_equals: "${pinned_revision}"}
+              - {path: catalog.families.0.pin, is_null: true}
               - {path: catalog.families.0.effective, equals: gpt-5.10-astra}
+              - {path: catalog.models, equals: "${initial_models}"}
     expect:
-      - api: {method: DELETE, path: ai-router, expect: {status: 200, request: none}}
+      - use: {fixture: verify-and-destroy, expected_catalog: "${cleared_catalog}"}
+
+  - id: refuse-invalid-change
+    batch: fresh-fleet
+    exclusive: true
+    summary: Reject an invalid change and read back the entire pinned catalog unchanged.
+    covers:
+      - "PATCH /api/v1/ai-router/models refuses invalid members, unknown families and omitted model with 422 validation.failed"
+      - "GET retains the last valid pin, effective selection and revision"
+    variants:
+      - {name: unrelated-model, change: {provider: codex, family: astra, model: gpt-image-1}}
+      - {name: unoffered-release, change: {provider: codex, family: astra, model: gpt-5.11-astra}}
+      - {name: unknown-family, change: {provider: codex, family: unknown, model: null}}
+      - {name: omitted-model, change: {provider: codex, family: astra}}
+    setup:
+      - use: astra-router
+    act:
+      - use: pin-older-astra
+      - api:
+          method: PATCH
+          path: ai-router/models
+          body: "${change}"
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - use: {fixture: verify-and-destroy, expected_catalog: "${pinned_catalog}"}
