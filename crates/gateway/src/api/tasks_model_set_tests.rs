@@ -2175,3 +2175,143 @@ async fn hub_task_models_project_null_restores_inheritance() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn task_family_settings_validate_keys_without_freezing_a_release() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = todo(&s, project, "Family validation").await;
+        for (provider, model) in [
+            ("codex", "unknown"),
+            ("claudeAgent", "astra"),
+            ("codex", "opus"),
+            ("custom", "neon"),
+        ] {
+            let (status, reply) =
+                put(&s, &task, "implementer", body(provider, model, None, 0)).await;
+            assert_eq!(
+                (status, code(&reply)),
+                (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+            );
+        }
+        let (status, reply) = call(
+            &s,
+            Method::PATCH,
+            PROJECT,
+            Some(json!({"task_models":{
+                "reviewer":chosen("antigravity", "astra", "high")
+            }})),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&reply)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+        );
+        assert_eq!(overrides(&task).await, 0);
+        let saved = set(
+            &s,
+            &task,
+            "implementer",
+            body("codex", "astra", Some("high"), 0),
+        )
+        .await;
+        assert_eq!(saved["model"], "astra");
+        assert_eq!(saved["source"], "task");
+        let (status, reply) = begin(
+            &app,
+            &s,
+            &task,
+            Some(json!({"allowed_models":["astra","claude-opus-5-5"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert!(reply.to_string().contains("catalog"));
+        assert_eq!(conn.received(), Vec::<Value>::new());
+
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("claudeAgent", "claude-opus-5-5[1m]", Some("high"), 1),
+        )
+        .await;
+        started(&app, &s, project, &task).await;
+        assert_eq!(
+            conn.last()["target"]["model"],
+            sel("claudeAgent", "claude-opus-5-5[1m]", Some("high"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion() {
+    let conn = Arc::new(FakeConn::default());
+    let (_live, app) = live(&conn).await;
+    app.scope(async || {
+        let (s, project) = live_gateway(&app).await;
+        let catalog = async_nats::jetstream::new(s.nats.clone())
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: "orbit_ai_router_snapshot".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        db::sql(
+            "INSERT INTO ai_router_setups (id, router_url, management_key, created_at, updated_at)
+             VALUES (1, 'http://127.0.0.1:9', 'fixture', '', '')",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        let publish = async |release: &str| {
+            let snapshot = json!({
+                "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
+                "models":[{"provider":"codex","id":release},{"provider":"claude","id":"claude-opus-5-5"}],
+                "offered":{"codex":[release],"claude":["claude-opus-5-5"]}
+            });
+            catalog.put("snapshot", serde_json::to_vec(&snapshot).unwrap().into()).await.unwrap();
+        };
+        publish("gpt-6.3-astra").await;
+        project_models(&s, json!({"implementer": chosen("codex", "astra", "high")})).await;
+        let task = todo(&s, project, "Family guard").await;
+        set(&s, &task, "reviewer", body("claudeAgent", "opus", None, 0)).await;
+        let instance = copy(project, task.as_i64().unwrap()).await;
+        let invalid = json!({"allowed_models":["astra","claude-opus-5-5"]});
+        let (status, reply) = begin(&app, &s, &task, Some(invalid)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert!(reply.to_string().contains("gpt-6.3-astra"));
+        assert_eq!(conn.received(), Vec::<Value>::new());
+
+        let (status, reply) = begin(&app, &s, &task, Some(json!({"max_requests":6}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let kv = guard_store(&s).await;
+        let initial = ["gpt-6.3-astra", "claude-opus-5-5"];
+        assert_eq!(read_guard(&kv, instance).await.0, guard_entry(&initial, Some(6), 0));
+        let launch = sel("codex", initial[0], Some("high"));
+        assert_eq!(conn.last()["target"]["model"], launch);
+        put_guard(&kv, instance, &guard_entry(&initial, Some(6), 2)).await;
+        assert_eq!(deliver(&app, &conn, instance, C1).await.status, db::Status::Succeeded);
+        assert_eq!(conn.last()["target"]["model"], sel("claudeAgent", initial[1], None));
+
+        publish("gpt-6.10-astra").await;
+        conn.finish(instance, &conn.last(), rejection(C1)).await;
+        let next = conn.last();
+        assert_eq!(next["target"]["type"], "configure");
+        assert_eq!(next["target"]["model"], sel("codex", "gpt-6.10-astra", Some("high")));
+        let promoted = next["target"]["model"]["model"].as_str().unwrap();
+        assert_eq!(
+            read_guard(&kv, instance).await.0,
+            guard_entry(&[initial[0], initial[1], promoted], Some(6), 2)
+        );
+        assert_eq!(
+            history(&agent(&s, &task, "implementer").await),
+            [launch, next["target"]["model"].clone()]
+        );
+    })
+    .await;
+}

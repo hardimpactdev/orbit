@@ -493,7 +493,7 @@ fn brief_review_auto_verdict_follows_the_submission_rules() {
 #[laravel::test(app = app)]
 async fn hub_task_models_retry_unsupported_only_after_reviewer_commit(_app: Application) {
     let (fake, reviewer) = setup().await;
-    let initial = json!({"reviewer":{"provider_instance_id":"codex","model":"old"}});
+    let initial = json!({"reviewer":{"provider_instance_id":"codex","model":"gpt-old"}});
     tasks::transaction(crate::update_hub_models(&initial))
         .await
         .unwrap();
@@ -506,7 +506,7 @@ async fn hub_task_models_retry_unsupported_only_after_reviewer_commit(_app: Appl
 
     for patch in [
         initial,
-        json!({"implementer":{"provider_instance_id":"codex","model":"other"}}),
+        json!({"implementer":{"provider_instance_id":"codex","model":"gpt-other"}}),
     ] {
         tasks::transaction(crate::update_hub_models(&patch))
             .await
@@ -529,7 +529,7 @@ async fn hub_task_models_retry_unsupported_only_after_reviewer_commit(_app: Appl
     assert_eq!(reviewer.calls(), 1);
     assert_eq!(
         crate::roles::hub_view().await.unwrap()["reviewer"]["model"],
-        "old"
+        "gpt-old"
     );
 
     tasks::transaction(crate::update_hub_models(&clear))
@@ -540,5 +540,44 @@ async fn hub_task_models_retry_unsupported_only_after_reviewer_commit(_app: Appl
     assert_eq!(
         reviewer.requests.lock().unwrap()[1].model,
         "claude-opus-5-5"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn task_family_brief_review_retries_unavailable_pin_and_records_release(_app: Application) {
+    let (fake, reviewer) = setup().await;
+    roles::set_hub(
+        &json!({"reviewer":{"provider_instance_id":"codex","model":"astra","effort":"high"}}),
+    )
+    .await
+    .unwrap();
+    wake_tests::catalog("unavailable").await;
+    let task = save_and_start(&fake, FIRST).await;
+    settled().await;
+    assert_eq!(reviewer.calls(), 0);
+    assert_eq!(
+        run(task, 1).await,
+        Some(("unsupported".into(), Some("unsupported_selection".into())))
+    );
+    wake_tests::catalog("pin").await;
+    reviewer.answer(Ok(CHANGES));
+    recover().await.unwrap();
+    settled().await;
+    assert_eq!(reviewer.calls(), 1);
+    let request = reviewer.requests.lock().unwrap()[0].clone();
+    assert_eq!(request.provider, "codex");
+    assert_eq!(request.model, "gpt-6.3-astra");
+    assert_eq!(request.effort.as_deref(), Some("high"));
+    let stored = sql("SELECT model FROM task_brief_review_runs WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, request.model);
+    assert_eq!(
+        roles::hub_view().await.unwrap()["reviewer"]["model"],
+        "astra"
     );
 }

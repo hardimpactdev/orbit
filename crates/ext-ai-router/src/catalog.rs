@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{
     aliases, api,
-    snapshot::{self, Model, Snapshot},
+    snapshot::{self, Model, Provider, Snapshot},
 };
 
 const FAMILIES: &[(&str, &[&str])] = &[
@@ -84,6 +84,34 @@ fn curated(provider: &str, family: &str) -> bool {
     FAMILIES
         .iter()
         .any(|&(p, keys)| p == provider && keys.contains(&family))
+}
+
+/// Classify a task role without reading a live snapshot. Native providers reserve
+/// bare words for family keys. Custom instances keep their opaque model IDs,
+/// but cannot claim a curated key without a known provider mapping.
+///
+/// # Errors
+/// Refuses unknown families and keys paired with the wrong Conn instance.
+pub fn task_model_family(instance: &str, model: &str) -> HostResult<Option<&'static str>> {
+    let provider = Provider::from_instance(instance).map(Provider::as_str);
+    if let Some(&(owner, _)) = FAMILIES.iter().find(|(_, keys)| keys.contains(&model)) {
+        if provider != Some(owner) {
+            return Err(Refusal::new(
+                422,
+                "validation_failed",
+                "The model family does not belong to this provider instance.",
+            ));
+        }
+        return Ok(Some(owner));
+    }
+    if provider.is_some() && model.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(Refusal::new(
+            422,
+            "validation_failed",
+            "Unknown model family. Choose a catalog family or an explicit model ID.",
+        ));
+    }
+    Ok(None)
 }
 
 // A native ID remains public even when an account label happens to match

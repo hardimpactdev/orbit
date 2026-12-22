@@ -1852,19 +1852,24 @@ fn dispatch_inner<'a>(
             let agent = store::agent(agent_id).await?;
             let work = tasks::find(workflow.work).await?;
             let project = tasks::find(task).await?.project_id;
-            let (target, frozen) = tasks::transaction(crate::roles::freeze(
-                task,
-                project,
-                &agent,
-                work.title.clone(),
-                request_id,
-            ))
-            .await?;
-            // Every prompt names the handoff ID its receipt is written under: this dispatch's Conn request ID.
-            let text = format!("{text}\n\n{}", receipt::handoff(request_id));
-            let accepted = match crate::lifecycle::allow_dispatch(host, task, &frozen.model).await {
-                Ok(()) => relay::turn(host, task, request_id, target, text).await,
-                Err(refusal) => Err(refusal),
+            let frozen =
+                crate::roles::freeze(host, task, project, &agent, work.title.clone(), request_id)
+                    .await;
+            let replay = frozen.as_ref().is_ok_and(|turn| turn.replay);
+            let accepted = match frozen {
+                Ok(turn) => {
+                    // The handoff, guard and relay all belong to this frozen request.
+                    let text = format!("{text}\n\n{}", receipt::handoff(request_id));
+                    match crate::lifecycle::allow_dispatch(host, task, &turn.selection.model).await
+                    {
+                        Ok(()) => relay::turn(host, task, request_id, turn.target, text).await,
+                        Err(refusal) => Err(refusal),
+                    }
+                }
+                Err(error) if error.code == "validation_failed" => {
+                    Err(Refusal::new(422, rpc::TASK_MODEL_REFUSED, error.message))
+                }
+                Err(error) => return Err(error),
             };
             match accepted {
                 Err(error) => {
@@ -1896,7 +1901,10 @@ fn dispatch_inner<'a>(
                         // Only a positive refusal of the selection may be corrected by a new choice; any other
                         // failure leaves the request pending, frozen for its replay, which an automatic retry sends
                         // for a saved prompt outside a conflict round.
-                        if refused.is_some() {
+                        // A guard denial on replay says nothing about whether Conn
+                        // admitted the original send before its acknowledgement was lost.
+                        if refused.is_some() && !(replay && error.code == "tasks.model_not_allowed")
+                        {
                             crate::roles::settle(
                                 agent_id,
                                 request_id,
@@ -3233,6 +3241,21 @@ pub(crate) async fn record_publish(task: i64, operation: Option<Uuid>) -> HostRe
 
 /// The `publish_failed` message of a conflict round: only `task:resolve-conflicts` retries its publication.
 pub(crate) const PUBLISH_CONFLICT_RETRY: &str = "The conflict round's approved commit was not published. Use task:resolve-conflicts to retry the publication.";
+
+/// A policy supplied on resume must cover the request being replayed.
+pub(crate) async fn pending_request(task: i64) -> HostResult<Option<(Role, i64, Uuid)>> {
+    let Some(Step::Agent(active)) = store::workflow(task).await?.map(|w| w.step) else {
+        return Ok(None);
+    };
+    let Turn::Pending { request_id, .. } = active.turn else {
+        return Ok(None);
+    };
+    Ok(Some((
+        store::agent(active.id).await?.role(),
+        active.id,
+        request_id,
+    )))
+}
 
 /// Whether task `task`'s saved agent prompt waits to be sent: a pending turn with its prompt, outside a conflict round
 /// and not held by the review round guard. A retry of an unacknowledged dispatch sends it.

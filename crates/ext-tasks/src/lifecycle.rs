@@ -92,6 +92,7 @@ impl Start {
             .unwrap_or_else(|| required.to_vec());
         for required in required {
             if !models.iter().any(|model| model == required) {
+                let required = orbit_redact::redact_credentials(required);
                 return Err(crate::validation(format!(
                     "allowed_models must include the task role model {required}."
                 )));
@@ -127,6 +128,37 @@ enum Origin {
 const DEFAULT_ORIGIN: &str = "default";
 
 impl Start {
+    /// On a bound Instance, changing just the quota must not convert a fixed
+    /// guard to a default one. A replacement list can only narrow a fixed guard.
+    async fn keep_fixed_guard(
+        &mut self,
+        host: &dyn Host,
+        task: i64,
+        instance: i64,
+    ) -> HostResult<()> {
+        let fixed = match origin(task).await? {
+            Origin::Default => return Ok(()),
+            Origin::Requested(mut models) => {
+                if let Some(live) = TaskPolicy::allowed(host, instance).await? {
+                    models.retain(|model| live.contains(model));
+                }
+                models
+            }
+            Origin::Unknown => match TaskPolicy::allowed(host, instance).await? {
+                Some(models) => models.into_iter().collect(),
+                None => return Ok(()),
+            },
+        };
+        if let Some(models) = &self.allowed_models {
+            if let Some(model) = models.iter().find(|model| !fixed.contains(model)) {
+                return Err(not_allowed(model));
+            }
+        } else {
+            self.allowed_models = Some(fixed);
+        }
+        Ok(())
+    }
+
     /// The recorded origin of the guard this start writes.
     fn origin_text(&self) -> String {
         match &self.allowed_models {
@@ -148,6 +180,7 @@ async fn origin(task: i64) -> HostResult<Origin> {
 }
 
 fn not_allowed(model: &str) -> Refusal {
+    let model = orbit_redact::redact_credentials(model);
     Refusal::new(
         422,
         "tasks.model_not_allowed",
@@ -189,13 +222,22 @@ async fn instance_of(task: i64) -> HostResult<Option<i64>> {
 
 /// `task:model-set`'s check: a model outside a fixed allowlist is refused (`tasks.model_not_allowed`). It never writes
 /// the guard; the next relay request reconciles it ([`allow_dispatch`]).
-pub(crate) async fn policy_allows(host: &dyn Host, task: i64, model: &str) -> HostResult<()> {
+pub(crate) async fn policy_allows(
+    host: &dyn Host,
+    task: i64,
+    selection: &crate::roles::Selection,
+) -> HostResult<()> {
     let Some(instance) = instance_of(task).await? else {
         return Ok(());
     };
+    let origin = origin(task).await?;
+    if matches!(origin, Origin::Default) {
+        return Ok(());
+    }
+    let model = crate::roles::concrete_model(host, &selection.provider, &selection.model).await?;
     reconcile_model(
-        origin(task).await?,
-        model,
+        origin,
+        &model,
         || TaskPolicy::allowed(host, instance),
         async || Ok(()),
     )
@@ -514,7 +556,7 @@ async fn project_target(
 pub(crate) async fn start(
     host: Arc<dyn Host>,
     id: i64,
-    start: Start,
+    mut start: Start,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
@@ -530,7 +572,10 @@ pub(crate) async fn start(
     check_start(&task, instance).await?;
     // A requested policy must allow the role models the task runs now, before any Operation starts.
     if start.requested() {
-        start.policy(&crate::roles::required_models(id, task.project_id).await?)?;
+        if let Some(instance) = instance {
+            start.keep_fixed_guard(&*host, id, instance).await?;
+        }
+        start.policy(&crate::roles::required_models(&*host, id, task.project_id).await?)?;
     }
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none() {
@@ -1270,18 +1315,16 @@ async fn provision(
         (_, Some(stored)) => Start::stored(stored)?,
         (start, None) => start.unwrap_or_default(),
     };
-    let required = crate::roles::required_models(id, project).await?;
-    let policy = start
-        .requested()
-        .then(|| start.policy(&required))
-        .transpose()?;
     if let Some(instance) = binding.instance_id {
         if host
             .instance(instance)
             .await?
             .is_some_and(|i| i.status == "active")
         {
-            if let Some(policy) = policy {
+            // A plain resume may be replaying a frozen request during a catalog outage.
+            if start.requested() {
+                let policy =
+                    start.policy(&crate::roles::required_models(&**host, id, project).await?)?;
                 still_owns(id, &attempt).await?;
                 policy.apply(&**host, instance).await?;
                 let applied = start.origin_text();
@@ -1297,6 +1340,7 @@ async fn provision(
             "The provisioned task Instance is no longer active.",
         ));
     }
+    let policy = start.policy(&crate::roles::required_models(&**host, id, project).await?)?;
     // A copy an interrupted or superseded attempt already made under the reserved name is recovered, not cloned again.
     let reserved = probe(&**host, &task, &binding, &target).await?;
     if let Reserved::Active(instance) = reserved {
@@ -1317,7 +1361,6 @@ async fn provision(
             },
             &start,
             policy,
-            &required,
             attempt,
             owner,
         )
@@ -1546,7 +1589,6 @@ async fn provision(
         },
         &start,
         policy,
-        &required,
         attempt,
         owner,
     )
@@ -1562,24 +1604,15 @@ struct ActiveCopy<'a> {
 
 /// Rechecks the base of the task's active copy ([`recheck`]), applies the start's policy to it and binds it ([`bind_base`]),
 /// while `attempt` still owns the start. A fresh clone, a recovered Linux copy and a replayed clone all end here.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the copy, its start policy and the owning attempt are each needed to bind it"
-)]
 async fn ready(
     host: &Arc<dyn Host>,
     id: i64,
     copy: ActiveCopy<'_>,
     start: &Start,
-    policy: Option<TaskPolicy>,
-    required: &[String],
+    policy: TaskPolicy,
     attempt: store::Attempt,
     owner: &mut Owner,
 ) -> HostResult<Provisioned> {
-    let policy = match policy {
-        Some(policy) => policy,
-        None => start.policy(required)?,
-    };
     let base = recheck(host, id, copy, &attempt, owner).await?;
     if let Some(waiting) = check_blockers(host, id, copy, &base, &attempt, owner).await? {
         return Ok(Provisioned::Waiting(waiting));
@@ -2749,6 +2782,19 @@ mod tests {
                 assert_eq!(result.unwrap_err().code, "tasks.model_not_allowed");
                 assert_eq!(live, BTreeSet::from(["old".to_owned()]));
             }
+        }
+    }
+
+    #[test]
+    fn task_family_policy_errors_redact_synthetic_credentials() {
+        let synthetic = "a1".repeat(32);
+        let start = Start::parse(br#"{"allowed_models":[]}"#).unwrap();
+        for refusal in [
+            start.policy(std::slice::from_ref(&synthetic)).unwrap_err(),
+            super::not_allowed(&synthetic),
+        ] {
+            assert!(refusal.message.contains(orbit_redact::REDACTED));
+            assert!(!refusal.message.contains(&synthetic));
         }
     }
 
