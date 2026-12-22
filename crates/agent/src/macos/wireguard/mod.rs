@@ -227,7 +227,7 @@ struct Store {
     generation: AtomicU64,
     /// Serializes LAN peer order apply, probe, and settle passes. Always acquired before `tunnel`.
     lan_op_lock: Mutex<()>,
-    /// Notified whenever a tunnel finishes connecting so the LAN peer controller can probe it.
+    /// Wakes the LAN controller on tunnel connect, order changes and LAN session expiry.
     tunnel_up: Arc<Notify>,
 }
 
@@ -366,8 +366,7 @@ impl WireGuardManager {
         self.lock().as_ref().map(|t| Arc::clone(&t.handle))
     }
 
-    /// Notifier signaled whenever a tunnel comes up so the LAN peer controller can probe persisted
-    /// Cluster LAN peers on the new tunnel.
+    /// Shared trigger for the LAN peer controller, including tunnel connect and session expiry.
     pub fn tunnel_up_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.active.tunnel_up)
     }
@@ -928,6 +927,7 @@ impl WireGuardManager {
                 let id = id.to_owned();
                 let resolve = Arc::clone(&self.backend.resolve);
                 let bind_socket = Arc::clone(&self.backend.bind_socket);
+                let lan_trigger = self.tunnel_up_notify();
                 move || {
                     let engine = EngineParts {
                         endpoints,
@@ -936,6 +936,7 @@ impl WireGuardManager {
                         resolve,
                         bind_socket,
                         control: cmd_rx,
+                        lan_trigger,
                         bound_fixed_port,
                     };
                     run_engine(&id, &cfg, engine, cancel, &teardown);
@@ -1040,6 +1041,7 @@ struct EngineParts {
     resolve: Arc<Resolver>,
     bind_socket: Arc<SocketBinder>,
     control: tokio_mpsc::UnboundedReceiver<EngineCommand>,
+    lan_trigger: Arc<Notify>,
     bound_fixed_port: Option<u16>,
 }
 
@@ -1060,6 +1062,7 @@ fn run_engine(
         resolve,
         bind_socket,
         control,
+        lan_trigger,
         bound_fixed_port,
     } = parts;
     let result = tokio::runtime::Builder::new_current_thread()
@@ -1071,7 +1074,7 @@ fn run_engine(
                 let udp = tokio::net::UdpSocket::from_std(udp)?;
                 Engine::new(cfg, &endpoints, tun, udp)
                     .resolving_with(resolve)
-                    .with_control(control, bound_fixed_port, bind_socket)
+                    .with_control(control, bound_fixed_port, bind_socket, lan_trigger)
                     .run(cancel)
                     .await
             });

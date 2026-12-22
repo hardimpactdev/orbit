@@ -15,10 +15,10 @@ use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use chrono::{DateTime, Utc};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::super::lan_peers::{DesiredDynamicPeer, LiveLanPeer, LivePeerStats};
+use super::super::lan_peers::{DesiredDynamicPeer, LiveLanPeer, LivePeerStats, handshake_fresh};
 use super::config::{Endpoint, WgConfig};
 use super::routes::{Cidr, RouteTable};
 use super::utun::TunDevice;
@@ -107,6 +107,7 @@ pub struct Engine {
     config_listen_port: Option<u16>,
     bound_fixed_port: Option<u16>,
     control: Option<mpsc::UnboundedReceiver<EngineCommand>>,
+    lan_trigger: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -183,6 +184,7 @@ impl Engine {
             config_listen_port: cfg.interface.listen_port,
             bound_fixed_port: cfg.interface.listen_port,
             control: None,
+            lan_trigger: Arc::default(),
         }
     }
 
@@ -197,9 +199,11 @@ impl Engine {
         control: mpsc::UnboundedReceiver<EngineCommand>,
         bound_fixed_port: Option<u16>,
         bind_socket: Arc<SocketBinder>,
+        lan_trigger: Arc<Notify>,
     ) -> Self {
         Self {
             control: Some(control),
+            lan_trigger,
             bound_fixed_port,
             bind_socket,
             ..self
@@ -439,6 +443,10 @@ impl Engine {
                 .iter_mut()
                 .find(|p| p.is_dynamic && p.public_key == d.public_key)
             {
+                // A plan based on a snapshot taken before expiry must not restore the /32.
+                if d.allowed_ip.is_some() && existing.last_handshake_monotonic.is_none() {
+                    continue;
+                }
                 let was_promoted = !existing.allowed_ips.is_empty();
                 existing.endpoint = Some(d.endpoint);
                 existing.allowed_ips = new_allowed;
@@ -534,6 +542,11 @@ impl Engine {
             return;
         };
         let peer = &mut self.peers[index];
+        // Reject before decapsulation so an off-endpoint handshake cannot refresh the
+        // session, count towards promotion or flush queued packets to the wrong address.
+        if peer.is_dynamic && peer.endpoint != Some(from) {
+            return;
+        }
         let prev_handshake = peer.tunn.time_since_last_handshake();
         let mut authenticated = false;
         match peer.tunn.decapsulate(Some(from.ip()), datagram, out) {
@@ -580,7 +593,7 @@ impl Engine {
             peer.last_handshake_monotonic = Some(self.started_at.elapsed());
         }
         // Roaming: an authenticated packet moves the peer's endpoint to where it came from.
-        if authenticated && peer.endpoint != Some(from) {
+        if authenticated && !peer.is_dynamic && peer.endpoint != Some(from) {
             peer.endpoint = Some(from);
         }
     }
@@ -608,10 +621,14 @@ impl Engine {
     }
 
     async fn tick_timers(&mut self, out: &mut [u8]) {
-        for peer in &mut self.peers {
-            match peer.tunn.update_timers(out) {
+        for index in 0..self.peers.len() {
+            let peer = &mut self.peers[index];
+            let result = peer.tunn.update_timers(out);
+            let age = peer.tunn.time_since_last_handshake();
+            self.check_lan_session(index, &result, age);
+            match result {
                 TunnResult::WriteToNetwork(datagram) => {
-                    if let Some(endpoint) = peer.endpoint {
+                    if let Some(endpoint) = self.peers[index].endpoint {
                         self.udp.send(datagram, endpoint).await;
                     }
                 }
@@ -620,6 +637,22 @@ impl Engine {
                 _ => {}
             }
         }
+    }
+
+    fn check_lan_session(&mut self, index: usize, result: &TunnResult<'_>, age: Option<Duration>) {
+        let peer = &mut self.peers[index];
+        if !peer.is_dynamic || peer.allowed_ips.is_empty() {
+            return;
+        }
+        if !matches!(result, TunnResult::Err(WireGuardError::ConnectionExpired))
+            && handshake_fresh(age)
+        {
+            return;
+        }
+        peer.allowed_ips.clear();
+        peer.last_handshake_monotonic = None;
+        self.routes = RouteTable::new(self.peers.iter().map(|p| p.allowed_ips.as_slice()));
+        self.lan_trigger.notify_one();
     }
 
     /// Resolves a DNS endpoint again when the peer has no address or its handshakes went stale, off the packet
@@ -755,6 +788,254 @@ mod tests {
             outbound: out_tx,
         });
         (tun, in_tx, out_rx)
+    }
+
+    const LAN_DEST: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 44, 0, 10));
+
+    struct LanHarness {
+        engine: Engine,
+        hub: UdpSocket,
+        lan: UdpSocket,
+        desired: DesiredDynamicPeer,
+        out: Vec<u8>,
+    }
+
+    async fn receive(socket: &UdpSocket) -> Vec<u8> {
+        let mut buf = vec![0; BUF_SIZE];
+        let n = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buf))
+            .await
+            .expect("loopback datagram")
+            .unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    fn remote(key: &str) -> Tunn {
+        Tunn::new(
+            StaticSecret::from(decode_key(key)),
+            PublicKey::from(decode_key(&public_b64(KEY_A))),
+            None,
+            None,
+            0,
+            None,
+        )
+    }
+
+    impl LanHarness {
+        async fn probing() -> Self {
+            let hub = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let lan = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = hub.local_addr().unwrap();
+            let cfg = parse_config(&format!(
+                "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/32\n\
+                 [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.0/24\nEndpoint = {addr}\n",
+                public_b64(KEY_B)
+            ))
+            .unwrap();
+            let mut engine = Engine::new(&cfg, &[Some(addr)], channel_tun().0, udp);
+            let desired = DesiredDynamicPeer {
+                public_key: decode_key(&public_b64(KEY_C)),
+                endpoint: lan.local_addr().unwrap(),
+                keepalive: 25,
+                allowed_ip: None,
+            };
+            let mut out = vec![0; BUF_SIZE];
+            engine
+                .apply_lan_peers(std::slice::from_ref(&desired), &BTreeSet::new(), &mut out)
+                .await;
+            Self {
+                engine,
+                hub,
+                lan,
+                desired,
+                out,
+            }
+        }
+
+        async fn promote(&mut self) {
+            let init = receive(&self.lan).await;
+            let mut buf = vec![0; BUF_SIZE];
+            let mut peer = remote(KEY_C);
+            let TunnResult::WriteToNetwork(response) = peer.decapsulate(None, &init, &mut buf)
+            else {
+                panic!("expected response to LAN probe");
+            };
+            self.engine
+                .inbound(response, self.desired.endpoint, &mut self.out)
+                .await;
+            assert!(self.engine.snapshot().live_lan_peers[0].handshook_after_probe());
+            // Drain the handshake confirmation and the queued probe keepalive.
+            receive(&self.lan).await;
+            receive(&self.lan).await;
+            self.desired.allowed_ip = Some("10.44.0.10".parse().unwrap());
+            self.engine
+                .apply_lan_peers(
+                    std::slice::from_ref(&self.desired),
+                    &BTreeSet::new(),
+                    &mut self.out,
+                )
+                .await;
+            assert_eq!(self.engine.routes.lookup(LAN_DEST), Some(1));
+        }
+
+        fn expire(&mut self, index: usize) {
+            self.engine.check_lan_session(
+                index,
+                &TunnResult::Err(WireGuardError::ConnectionExpired),
+                Some(Duration::ZERO),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_expiry_demotes_promoted_peer_on_connection_expired() {
+        let mut h = LanHarness::probing().await;
+        h.promote().await;
+        h.expire(1);
+        assert_eq!(h.engine.snapshot().live_lan_peers[0].promoted_ip, None);
+        let packet = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"via hub");
+        h.engine.outbound(&packet, &mut h.out).await;
+        let mut hub = remote(KEY_B);
+        let mut buf = vec![0; BUF_SIZE];
+        let init = receive(&h.hub).await;
+        let TunnResult::WriteToNetwork(response) = hub.decapsulate(None, &init, &mut buf) else {
+            panic!("expected hub handshake");
+        };
+        h.engine
+            .inbound(response, h.hub.local_addr().unwrap(), &mut h.out)
+            .await;
+        let confirmation = receive(&h.hub).await;
+        assert!(matches!(
+            hub.decapsulate(None, &confirmation, &mut buf),
+            TunnResult::Done
+        ));
+        let encrypted = receive(&h.hub).await;
+        let TunnResult::WriteToTunnelV4(received, _) = hub.decapsulate(None, &encrypted, &mut buf)
+        else {
+            panic!("hub did not decrypt the packet");
+        };
+        assert_eq!(received, packet);
+    }
+
+    #[tokio::test]
+    async fn lan_expiry_demotes_on_stale_handshake() {
+        let mut h = LanHarness::probing().await;
+        h.promote().await;
+        h.engine
+            .check_lan_session(1, &TunnResult::Done, Some(Duration::from_secs(180)));
+        assert_eq!(h.engine.routes.lookup(LAN_DEST), Some(1));
+        h.engine
+            .check_lan_session(1, &TunnResult::Done, Some(Duration::from_secs(181)));
+        assert_eq!(h.engine.routes.lookup(LAN_DEST), Some(0));
+    }
+
+    #[tokio::test]
+    async fn lan_expiry_wakes_controller_once_and_reprobe_recovers() {
+        use futures::FutureExt as _;
+        let mut h = LanHarness::probing().await;
+        h.promote().await;
+        h.expire(1);
+        assert_eq!(h.engine.lan_trigger.notified().now_or_never(), Some(()));
+        // A settle pass already in flight cannot undo the demotion.
+        h.engine
+            .apply_lan_peers(
+                std::slice::from_ref(&h.desired),
+                &BTreeSet::new(),
+                &mut h.out,
+            )
+            .await;
+        assert_eq!(h.engine.routes.lookup(LAN_DEST), Some(0));
+        h.expire(1);
+        assert_eq!(h.engine.lan_trigger.notified().now_or_never(), None);
+        h.desired.allowed_ip = None;
+        h.engine
+            .apply_lan_peers(
+                std::slice::from_ref(&h.desired),
+                &BTreeSet::from([h.desired.public_key]),
+                &mut h.out,
+            )
+            .await;
+        h.promote().await;
+    }
+
+    #[tokio::test]
+    async fn lan_expiry_never_touches_hub_peer() {
+        use futures::FutureExt as _;
+        let mut h = LanHarness::probing().await;
+        h.promote().await;
+        let mut hub = remote(KEY_B);
+        let mut buf = vec![0; BUF_SIZE];
+        let TunnResult::WriteToNetwork(init) = hub.format_handshake_initiation(&mut buf, false)
+        else {
+            panic!("expected hub initiation");
+        };
+        let roamed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        h.engine
+            .inbound(init, roamed.local_addr().unwrap(), &mut h.out)
+            .await;
+        let response = receive(&roamed).await;
+        let TunnResult::WriteToNetwork(confirmation) = hub.decapsulate(None, &response, &mut buf)
+        else {
+            panic!("expected hub confirmation");
+        };
+        h.engine
+            .inbound(confirmation, roamed.local_addr().unwrap(), &mut h.out)
+            .await;
+        let before = h.engine.snapshot().all_peers[0].clone();
+        assert!(before.last_handshake_at.is_some());
+        h.expire(0);
+        h.engine
+            .check_lan_session(0, &TunnResult::Done, Some(Duration::from_secs(181)));
+        assert_eq!(h.engine.snapshot().all_peers[0], before);
+        assert_eq!(
+            h.engine.peers[0].endpoint,
+            Some(roamed.local_addr().unwrap())
+        );
+        assert_eq!(
+            h.engine.routes.lookup("10.44.0.1".parse().unwrap()),
+            Some(0)
+        );
+        assert_eq!(h.engine.routes.lookup(LAN_DEST), Some(1));
+        assert_eq!(h.engine.lan_trigger.notified().now_or_never(), None);
+    }
+
+    #[tokio::test]
+    async fn lan_source_dynamic_peer_endpoint_does_not_roam() {
+        let mut h = LanHarness::probing().await;
+        h.promote().await;
+        let mut peer = remote(KEY_C);
+        let mut buf = vec![0; BUF_SIZE];
+        let TunnResult::WriteToNetwork(init) = peer.format_handshake_initiation(&mut buf, false)
+        else {
+            panic!("expected LAN initiation");
+        };
+        h.engine
+            .inbound(init, h.hub.local_addr().unwrap(), &mut h.out)
+            .await;
+        assert_eq!(h.engine.peers[1].endpoint, Some(h.desired.endpoint));
+    }
+
+    #[tokio::test]
+    async fn lan_source_other_endpoint_never_promotes() {
+        let mut h = LanHarness::probing().await;
+        let init = receive(&h.lan).await;
+        let mut buf = vec![0; BUF_SIZE];
+        let mut peer = remote(KEY_C);
+        let TunnResult::WriteToNetwork(response) = peer.decapsulate(None, &init, &mut buf) else {
+            panic!("expected valid LAN response");
+        };
+        h.engine
+            .inbound(response, h.hub.local_addr().unwrap(), &mut h.out)
+            .await;
+        let live = &h.engine.snapshot().live_lan_peers[0];
+        assert!(!live.handshook_after_probe());
+        assert_eq!(live.time_since_last_handshake, None);
+        assert_eq!(h.engine.routes.lookup(LAN_DEST), Some(0));
+        h.engine
+            .inbound(response, h.desired.endpoint, &mut h.out)
+            .await;
+        assert!(h.engine.snapshot().live_lan_peers[0].handshook_after_probe());
     }
 
     #[tokio::test]
