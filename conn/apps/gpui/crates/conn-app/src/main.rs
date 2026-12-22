@@ -232,6 +232,12 @@ fn main() {
     if badge_bench::requested().is_some() {
         application = application.with_windowing(gpui_kit::WindowingRequest::Headless);
     }
+    // A pre-warmed new copy starts as an accessory app: its policy is set before the run loop
+    // (GPUI applies an accessory policy ahead of `did_finish_launching`), so no Dock icon ever
+    // shows and it never becomes active. GO promotes it to a regular app (`handover_flow.rs`).
+    if guest.is_some_and(|incoming| incoming.prewarm) {
+        application = application.with_windowing(gpui_kit::WindowingRequest::Headless);
+    }
     application.on_open_urls(move |urls| {
         for url in urls {
             let _ = url_tx.send(url);

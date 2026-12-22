@@ -39,9 +39,10 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection};
+use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection, SessionState};
 
 pub(crate) mod cutover;
+pub(crate) mod prewarm;
 mod trace;
 pub(crate) use trace::note;
 
@@ -72,6 +73,9 @@ const NONCE_FLAG: &str = "--handover-nonce";
 const BELOW_FLAG: &str = "--handover-below";
 /// The outgoing window's AppKit frame: `x,y,width,height` in points, bottom-left origin.
 const FRAME_FLAG: &str = "--handover-frame";
+/// A background pre-warm: the new copy runs as an accessory app (no Dock icon, never active)
+/// and waits, concealed, for GO. It takes no value.
+const PREWARM_FLAG: &str = "--handover-prewarm";
 const FLAG_PREFIX: &str = "--handover-";
 
 /// The new copy started: [`Started`].
@@ -170,6 +174,15 @@ pub(crate) struct Go {
     /// outgoing app older than this field leaves it out.
     #[serde(default)]
     pub(crate) preview_tabs: Vec<conn_panel_browser::preview_host::HandoverPreviewTab>,
+    /// The outgoing app's complete session state as it wrote it last, which the new copy
+    /// applies authoritatively (sidebar, project, thread, panel layout): a pre-warmed copy read
+    /// the saved state minutes earlier. An outgoing app older than this field leaves it out,
+    /// and the new copy reads the file instead.
+    #[serde(default)]
+    pub(crate) session: Option<SessionState>,
+    /// The new-thread draft on screen, when no thread is: the new copy switches to it.
+    #[serde(default)]
+    pub(crate) open_draft_id: Option<String>,
 }
 
 impl Go {
@@ -186,6 +199,8 @@ pub(crate) struct Launch {
     pub(crate) nonce: String,
     pub(crate) below: i64,
     pub(crate) frame: Frame,
+    /// A background pre-warm ([`PREWARM_FLAG`]) rather than a launch for a click.
+    pub(crate) prewarm: bool,
 }
 
 /// This process is the new copy of a handover.
@@ -199,6 +214,8 @@ pub(crate) struct Incoming {
     pub(crate) frame: Frame,
     /// The channel folder.
     pub(crate) dir: PathBuf,
+    /// Launched as a background pre-warm: an accessory app until GO promotes it.
+    pub(crate) prewarm: bool,
 }
 
 impl Incoming {
@@ -209,6 +226,7 @@ impl Incoming {
         let mut nonce = None;
         let mut below = None;
         let mut frame = None;
+        let mut prewarm = false;
         let mut seen = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -216,6 +234,12 @@ impl Incoming {
                 continue;
             };
             seen = true;
+            if arg == PREWARM_FLAG {
+                if std::mem::replace(&mut prewarm, true) {
+                    return Err(format!("{PREWARM_FLAG} is repeated"));
+                }
+                continue;
+            }
             let (name, value) = match rest.split_once('=') {
                 Some((name, value)) => (name, Some(value.to_owned())),
                 None => (rest, args.next().cloned()),
@@ -226,6 +250,7 @@ impl Incoming {
                 "nonce" => &mut nonce,
                 "below" => &mut below,
                 "frame" => &mut frame,
+                "prewarm" => return Err(format!("{PREWARM_FLAG} takes no value")),
                 _ => return Err(format!("unknown flag {FLAG_PREFIX}{name}")),
             };
             if slot.replace(value).is_some() {
@@ -255,6 +280,7 @@ impl Incoming {
             below,
             frame,
             dir: channel_dir(temp_dir, from, &nonce),
+            prewarm,
         }))
     }
 }
@@ -265,7 +291,7 @@ pub(crate) fn arguments(prior: impl IntoIterator<Item = String>, launch: &Launch
     let mut prior = prior.into_iter();
     while let Some(arg) = prior.next() {
         if arg.starts_with(FLAG_PREFIX) {
-            if !arg.contains('=') {
+            if arg != PREWARM_FLAG && !arg.contains('=') {
                 prior.next();
             }
             continue;
@@ -282,6 +308,9 @@ pub(crate) fn arguments(prior: impl IntoIterator<Item = String>, launch: &Launch
         FRAME_FLAG.to_owned(),
         launch.frame.to_arg(),
     ]);
+    if launch.prewarm {
+        args.push(PREWARM_FLAG.to_owned());
+    }
     args
 }
 
@@ -471,6 +500,8 @@ struct Flags {
     handed_over: AtomicBool,
     /// The old process exited: the new copy may start what one process at a time may hold.
     outgoing_gone: AtomicBool,
+    /// A pre-warmed new copy became a regular app (Dock icon, may be active).
+    promoted: AtomicBool,
 }
 
 impl Flags {
@@ -479,6 +510,7 @@ impl Flags {
             taken_over: AtomicBool::new(false),
             handed_over: AtomicBool::new(false),
             outgoing_gone: AtomicBool::new(false),
+            promoted: AtomicBool::new(false),
         }
     }
 }
@@ -493,6 +525,7 @@ static INCOMING_HELD: OnceLock<std::fs::File> = OnceLock::new();
 thread_local! {
     static TEST_FLAGS: &'static Flags = Box::leak(Box::new(Flags::new()));
     static TEST_INCOMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_PREWARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_PANEL_SUBSCRIPTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -527,6 +560,18 @@ fn is_incoming() -> bool {
     #[cfg(not(test))]
     {
         incoming().is_some()
+    }
+}
+
+/// Whether this process was launched as a background pre-warm ([`PREWARM_FLAG`]).
+pub(crate) fn is_prewarm() -> bool {
+    #[cfg(test)]
+    {
+        TEST_PREWARM.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        incoming().is_some_and(|incoming| incoming.prewarm)
     }
 }
 
@@ -586,6 +631,43 @@ pub(crate) fn outgoing_alive() -> bool {
     is_incoming() && !flags().outgoing_gone.load(Ordering::Acquire)
 }
 
+/// A pre-warmed new copy that has not taken over: an accessory app that never activates, never
+/// raises its window and defers deep links.
+pub(crate) fn prewarmed() -> bool {
+    is_prewarm() && waiting()
+}
+
+/// Whether this process alone owns the app: it is no guest, or a guest that took over once the
+/// old process exited, and it has not handed over. Only such a process launches (or pre-warms)
+/// a new copy, so a guest never starts a nested one.
+pub(crate) fn exclusive() -> bool {
+    !waiting() && !outgoing_alive() && !handed_over()
+}
+
+/// Marks a pre-warmed new copy promoted to a regular app. Returns whether it was not yet.
+pub(crate) fn mark_promoted() -> bool {
+    !flags().promoted.swap(true, Ordering::AcqRel)
+}
+
+/// Whether a pre-warmed new copy was promoted to a regular app.
+#[cfg(test)]
+pub(crate) fn promoted() -> bool {
+    flags().promoted.load(Ordering::Acquire)
+}
+
+/// The outgoing app hands activation to the new copy `incoming` only when GO says it was the
+/// active app and it still is now (`live_active`, read right before GO): behind another app
+/// (or on another Space) nothing is activated and the windows only swap in place. Returns
+/// whether `activate` was asked.
+pub(crate) fn hand_activation_to(
+    incoming: u32,
+    go_active: bool,
+    live_active: bool,
+    activate: &mut dyn FnMut(u32) -> bool,
+) -> Option<bool> {
+    (go_active && live_active).then(|| activate(incoming))
+}
+
 /// Whether this process may write its state files (session, drafts, sidebar, panels, shells).
 pub(crate) fn saves_allowed() -> bool {
     !waiting() && !handed_over()
@@ -623,6 +705,13 @@ impl TestHandover {
         Self(())
     }
 
+    /// This thread plays a pre-warmed new copy, waiting for GO.
+    pub(crate) fn prewarmed() -> Self {
+        let state = Self::incoming();
+        TEST_PREWARM.with(|prewarm| prewarm.set(true));
+        state
+    }
+
     /// This thread plays a normal app (or the outgoing one).
     pub(crate) fn outgoing() -> Self {
         Self::reset();
@@ -631,11 +720,13 @@ impl TestHandover {
 
     fn reset() {
         TEST_INCOMING.with(|incoming| incoming.set(false));
+        TEST_PREWARM.with(|prewarm| prewarm.set(false));
         TEST_PANEL_SUBSCRIPTIONS.with(|count| count.set(0));
         let flags = flags();
         flags.taken_over.store(false, Ordering::Release);
         flags.handed_over.store(false, Ordering::Release);
         flags.outgoing_gone.store(false, Ordering::Release);
+        flags.promoted.store(false, Ordering::Release);
         conn_panel_browser::agent_calls::reset_for_test();
     }
 }
@@ -1212,6 +1303,7 @@ mod tests {
                 width: 1440.0,
                 height: 900.25,
             },
+            prewarm: false,
         }
     }
 
@@ -1255,8 +1347,88 @@ mod tests {
                 below: 77,
                 frame: launch().frame,
                 dir: temp.join("conn-handover-4242-0123456789abcdef"),
+                prewarm: false,
             })
         );
+    }
+
+    #[test]
+    fn a_prewarm_launch_carries_its_flag_without_a_value() {
+        let prewarm = Launch {
+            prewarm: true,
+            ..launch()
+        };
+        let prior = strings(&["--keep", "--handover-prewarm", "conn://x"]);
+        let args = arguments(prior, &prewarm);
+        assert_eq!(
+            args.iter().filter(|arg| *arg == PREWARM_FLAG).count(),
+            1,
+            "an earlier prewarm flag is dropped, without eating the next argument"
+        );
+        assert!(args.contains(&"conn://x".to_owned()));
+        assert_eq!(args.last().map(String::as_str), Some(PREWARM_FLAG));
+        let parsed = Incoming::parse(&args, Path::new("/tmp"))
+            .expect("valid flags")
+            .expect("a handover");
+        assert!(parsed.prewarm);
+        let click = Incoming::parse(&arguments(Vec::new(), &launch()), Path::new("/tmp"))
+            .expect("valid flags")
+            .expect("a handover");
+        assert!(!click.prewarm, "a click's launch is no pre-warm");
+
+        let mut repeated = args;
+        repeated.push(PREWARM_FLAG.to_owned());
+        assert!(Incoming::parse(&repeated, Path::new("/tmp")).is_err());
+        let mut valued = arguments(Vec::new(), &launch());
+        valued.push("--handover-prewarm=1".to_owned());
+        assert!(Incoming::parse(&valued, Path::new("/tmp")).is_err());
+        assert!(
+            Incoming::parse(&strings(&[PREWARM_FLAG]), Path::new("/tmp")).is_err(),
+            "the prewarm flag alone names no outgoing app"
+        );
+    }
+
+    #[test]
+    fn activation_is_handed_over_only_when_go_and_the_live_app_are_active() {
+        let mut asked = Vec::new();
+        let mut activate = |pid: u32| {
+            asked.push(pid);
+            true
+        };
+        assert_eq!(hand_activation_to(9, false, true, &mut activate), None);
+        assert_eq!(
+            hand_activation_to(9, true, false, &mut activate),
+            None,
+            "the outgoing app lost the foreground since: nothing is activated"
+        );
+        assert_eq!(hand_activation_to(9, true, true, &mut activate), Some(true));
+        assert_eq!(asked, vec![9]);
+    }
+
+    #[test]
+    fn only_an_exclusive_app_may_start_a_new_copy() {
+        let state = TestHandover::outgoing();
+        assert!(exclusive(), "a normal app owns itself");
+        set_handed_over(true);
+        assert!(!exclusive(), "an app that handed over starts nothing");
+        drop(state);
+
+        let state = TestHandover::prewarmed();
+        assert!(prewarmed() && is_prewarm());
+        assert!(
+            !exclusive(),
+            "a pre-warmed guest never starts a nested guest"
+        );
+        mark_taken_over();
+        assert!(!prewarmed());
+        assert!(!exclusive(), "the old process still runs");
+        mark_outgoing_gone();
+        assert!(exclusive(), "alone, the new copy owns the app");
+        assert!(mark_promoted() && !mark_promoted() && promoted());
+        drop(state);
+
+        let _state = TestHandover::incoming();
+        assert!(!exclusive() && !prewarmed(), "a click's guest is quiet too");
     }
 
     #[test]
@@ -1426,6 +1598,12 @@ mod tests {
                 server_tab_id: "server-tab-9".to_owned(),
                 environment_id: "env".to_owned(),
             }],
+            session: Some(SessionState {
+                sidebar_open: Some(false),
+                selected_project_id: Some("project-1".to_owned()),
+                ..SessionState::default()
+            }),
+            open_draft_id: Some("draft-1".to_owned()),
         };
         let json = serde_json::to_string(&go).expect("serialize");
         assert_eq!(serde_json::from_str::<Go>(&json).expect("parse"), go);

@@ -1317,6 +1317,7 @@ impl ConnApp {
         });
         cx.on_app_quit(|app, cx| {
             app.cancel_handover_on_quit();
+            app.retire_prewarm_on_quit();
             let mode = app.host_quit_mode;
             app.leave_preview_tabs_on_quit(mode);
             crate::panels::annotator_surfaces::shutdown();
@@ -1329,7 +1330,7 @@ impl ConnApp {
         .detach();
         app.sync_chat(cx);
         app.start_sidebar_clock(cx);
-        app.start_update_check_poll(cx);
+        app.start_update_check_poll(window, cx);
         // The catalogue depends on the cached profile, or its absence.
         app.reload_panel_addons(cx);
         if crate::orbit_sync::orbit_sync_enabled_by_env() {

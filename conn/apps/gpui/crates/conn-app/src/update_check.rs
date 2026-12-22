@@ -98,6 +98,27 @@ impl AvailableUpdate {
     }
 }
 
+/// Whether a pre-warmed guest still matches what is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmCheck {
+    /// The installed update is the guest's commit.
+    Current,
+    /// The installed bundle is the running commit again (or unreadable): no update.
+    RolledBack,
+    /// Another commit is installed than the guest runs.
+    Superseded,
+}
+
+/// [`WarmCheck`] of a guest running `warm_commit` against what `check_for_update` returned.
+#[must_use]
+pub(crate) fn warm_check(installed: Option<&AvailableUpdate>, warm_commit: &str) -> WarmCheck {
+    match installed {
+        None => WarmCheck::RolledBack,
+        Some(update) if update.new_commit == warm_commit => WarmCheck::Current,
+        Some(_) => WarmCheck::Superseded,
+    }
+}
+
 /// Returns `true` iff `raw` is an exact 40-character lowercase hexadecimal Git commit SHA.
 #[must_use]
 pub(crate) fn is_valid_commit_sha(raw: &str) -> bool {
@@ -245,6 +266,21 @@ impl RunningBundle {
         let name = self.install_path.file_name()?.to_str()?;
         (name == LEGACY_CONN_GPUI_BUNDLE_NAME)
             .then(|| self.install_path.with_file_name(COMMANDER_BUNDLE_NAME))
+    }
+
+    /// Re-reads the installed bundle now, never trusting the last poll, and tells whether a
+    /// pre-warmed guest running `warm_commit` is still the update to hand over to.
+    #[must_use]
+    pub(crate) fn revalidate_warm(&self, warm_commit: &str) -> WarmCheck {
+        warm_check(self.check_for_update().as_ref(), warm_commit)
+    }
+
+    /// Whether the bundle installed at this process's launch path still carries this process's
+    /// own commit (a pre-warmed guest checks it before it takes over alone): `false` once it
+    /// rolled back or a newer one was installed, and when it cannot be read.
+    #[must_use]
+    pub(crate) fn still_installed(&self) -> bool {
+        read_bundle_info(&self.install_path).is_some_and(|info| info.commit == self.running_commit)
     }
 
     fn update_at(&self, bundle_dir: &Path) -> Option<AvailableUpdate> {
@@ -420,6 +456,53 @@ mod tests {
             running.check_for_update(),
             None,
             "rollback to running commit must clear update state"
+        );
+    }
+
+    #[test]
+    fn a_warm_guest_is_revalidated_against_the_disk_not_the_poll_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_dir = dir.path().join("Commander.app");
+        let plist = app_dir.join("Contents").join("Info.plist");
+        let exe = write_test_bundle(
+            &app_dir,
+            &plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0"),
+        );
+        let running = RunningBundle::detect_from_exe_path(&exe).expect("running bundle");
+        assert!(running.still_installed());
+        assert_eq!(running.revalidate_warm(COMMIT_B), WarmCheck::RolledBack);
+
+        std::fs::write(
+            &plist,
+            plist_with_key("OrbitSourceCommit", COMMIT_B, "0.2.1"),
+        )
+        .expect("install B");
+        // What the 30 s poll cached.
+        let cached = running.check_for_update();
+        assert_eq!(running.revalidate_warm(COMMIT_B), WarmCheck::Current);
+        assert!(!running.still_installed(), "a newer bundle replaced it");
+
+        // Within the poll's cache window the disk changes again: the cache still says B.
+        const COMMIT_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+        std::fs::write(
+            &plist,
+            plist_with_key("OrbitSourceCommit", COMMIT_C, "0.2.2"),
+        )
+        .expect("install C");
+        assert_eq!(warm_check(cached.as_ref(), COMMIT_B), WarmCheck::Current);
+        assert_eq!(running.revalidate_warm(COMMIT_B), WarmCheck::Superseded);
+
+        std::fs::write(
+            &plist,
+            plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0"),
+        )
+        .expect("roll back");
+        assert_eq!(running.revalidate_warm(COMMIT_B), WarmCheck::RolledBack);
+        assert!(running.still_installed(), "the running commit is back");
+        std::fs::remove_file(&plist).expect("remove");
+        assert!(
+            !running.still_installed(),
+            "an unreadable bundle never matches"
         );
     }
 

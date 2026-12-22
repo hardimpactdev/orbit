@@ -10,14 +10,20 @@ use conn_panel_browser::handover_observer::{
     self as observer, OBSERVER_FRAME_WAIT, ObserverSession, PageId, RuntimeHost,
 };
 use conn_panel_browser::handover_queue;
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{AsyncWindowContext, Context, Task, WeakEntity, Window};
 
 use super::ConnApp;
 use crate::handover::cutover::{
     self, ClientPages, CommitStep, CutoverResult, HostIncarnation, Offer, OutgoingEnd,
     SharedSession,
 };
+use crate::handover::prewarm::{self, RetireReason};
 use crate::handover::{self, Go, Pid, Started};
+use crate::session_state::SessionState;
+use crate::update_check::WarmCheck;
+
+/// How often a pre-warm launch looks for STARTED and READY (it is off the click's path).
+const PREWARM_POLL: Duration = Duration::from_millis(100);
 
 /// How often the new copy reads the visible page's Observer frame.
 const OBSERVER_PAINT_POLL: Duration = Duration::from_millis(33);
@@ -46,7 +52,7 @@ pub(crate) type DeferredControl =
 pub(super) struct HandoverSlot {
     pub(super) state: HandoverUiState,
     /// The agent wait, the outgoing handover, or the guest's readiness and commit.
-    task: Option<Task<()>>,
+    pub(super) task: Option<Task<()>>,
     /// The new copy's wait for the old process to exit, then its placeholder's.
     exclusive_task: Option<Task<()>>,
     /// The new copy's control socket, started once the old process has exited.
@@ -63,7 +69,7 @@ pub(super) struct HandoverSlot {
     /// When that connection's first shell item came (`handover.log`).
     first_shell_item: Option<Duration>,
     /// The handover's nonce (the input queue's replay ids name it).
-    handover_nonce: u64,
+    pub(super) handover_nonce: u64,
     /// The new copy's `offer.json`, when it matches the outgoing app.
     offer: Option<Offer>,
     /// The new copy's read-only observer of the outgoing app's pages, then its promoted pages.
@@ -79,6 +85,24 @@ pub(super) struct HandoverSlot {
     observer_task: Option<Task<()>>,
     /// The new copy won `outcome.json`.
     won: bool,
+    /// The background pre-warmed guest of an installed update (at most one), outgoing side.
+    pub(super) prewarm: Option<WarmGuest>,
+    /// When to pre-warm, keep or retire it, and how failures back off.
+    pub(super) planner: prewarm::Planner,
+    /// Deep links that came while this copy was a guest: handled once it alone owns the app.
+    pub(super) deferred_deep_links: Vec<String>,
+    /// Why warm guests were retired, in order (tests).
+    #[cfg(test)]
+    pub(super) retired: Vec<RetireReason>,
+    /// How many pre-warms launched (tests).
+    #[cfg(test)]
+    pub(super) prewarm_launches: usize,
+    /// How many clicks handed over to a warm guest (tests).
+    #[cfg(test)]
+    pub(super) prewarm_consumed: usize,
+    /// What `handover.log` said at the last cutover (tests).
+    #[cfg(test)]
+    pub(super) last_timings: Option<String>,
     /// The steps of the exclusive start, in order (tests).
     #[cfg(test)]
     pub(super) exclusive_steps: Vec<&'static str>,
@@ -87,10 +111,82 @@ pub(super) struct HandoverSlot {
     pub(super) starts: usize,
 }
 
+/// A pre-warmed guest of the installed update, as the outgoing app tracks it.
+pub(super) struct WarmGuest {
+    /// Its channel.
+    pub(super) dir: PathBuf,
+    /// The commit it runs (`warm_bundle_commit`).
+    pub(super) commit: String,
+    pub(super) warmed_at: Instant,
+    /// Its OS-verified identity, once it said STARTED and READY.
+    pub(super) started: Option<Started>,
+    /// It said READY and verified.
+    pub(super) ready: bool,
+    /// The nonce `offer.json` names (its input queue's replay ids).
+    pub(super) handover_nonce: u64,
+    /// [`handover::OUTGOING_LOCK`], held while it waits.
+    pub(super) outgoing_lock: Option<std::fs::File>,
+    /// Its launch and its wait for READY.
+    pub(super) task: Option<Task<()>>,
+}
+
+/// What a click does with the warm guest, once revalidated.
+pub(super) enum WarmUse {
+    /// Hand over to it: only GO is left.
+    Use(WarmGuest),
+    /// None runs, or it was unusable and is retired: a cold handover.
+    Cold,
+    /// The installed bundle is the running commit again: nothing to hand over to.
+    RolledBack,
+}
+
+/// The `handover.log` fields of a finished cutover: the click to DONE and GO to DONE apart, and
+/// whether a pre-warmed guest took the click.
+pub(crate) fn done_timings(
+    prewarm_used: bool,
+    click_to_done: Duration,
+    go_to_done: Option<Duration>,
+) -> String {
+    format!(
+        "prewarm_used={prewarm_used} click_to_done_ms={} go_to_done_ms={}",
+        click_to_done.as_millis(),
+        go_to_done.map_or_else(|| "none".to_owned(), |took| took.as_millis().to_string()),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The window can hand over in this test, at a stand-in spot (tests have no bundle).
+    pub(crate) static PREWARM_SPOT_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Whether a test's pre-warm launch succeeds (tests never run `open`).
+    pub(crate) static PREWARM_LAUNCH_SUCCEEDS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(true) };
+}
+
+/// Launches the pre-warmed copy.
+#[cfg(not(test))]
+fn launch_prewarm(bundle: &Path, args: &[String]) -> std::io::Result<()> {
+    handover::launch(bundle, args)
+}
+
+#[cfg(test)]
+fn launch_prewarm(_bundle: &Path, _args: &[String]) -> std::io::Result<()> {
+    if PREWARM_LAUNCH_SUCCEEDS.with(std::cell::Cell::get) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("no launch in this test"))
+    }
+}
+
 impl ConnApp {
     /// The sidebar update button: hands over to the new version, after an agent request ends
-    /// unless the user clicks again.
+    /// unless the user clicks again. Only an exclusive app hands over: a guest (pre-warmed or
+    /// not) never starts a nested one.
     pub(crate) fn click_update(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if !handover::exclusive() {
+            return;
+        }
         match self.handover.state {
             HandoverUiState::Preparing => {}
             HandoverUiState::WaitingForAgent => {
@@ -123,14 +219,30 @@ impl ConnApp {
 
     /// Hands over to the new version when this window can, else restarts as before.
     fn start_handover(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.session_saves.quitting {
+        if self.session_saves.quitting || !handover::exclusive() {
             return;
         }
+        let clicked = Instant::now();
         #[cfg(test)]
         {
             self.handover.starts += 1;
         }
         self.handover.state = HandoverUiState::Idle;
+        match self.take_usable_prewarm(cx) {
+            WarmUse::Use(warm) => {
+                self.consume_prewarm(warm, clicked, window, cx);
+                return;
+            }
+            WarmUse::Cold => {}
+            WarmUse::RolledBack => {
+                // The installed bundle is the running commit again: there is nothing to hand
+                // over to, and the update button goes.
+                self.available_update = None;
+                self.handover.task = None;
+                cx.notify();
+                return;
+            }
+        }
         let Some((bundle, below, frame, nonce)) = self.handover_spot(window) else {
             self.handover.task = None;
             cx.notify();
@@ -181,8 +293,10 @@ impl ConnApp {
             nonce,
             below,
             frame,
+            prewarm: false,
         };
         let args = handover::arguments(prior, &launch);
+        handover::note("click prewarm_used=false");
         self.handover.task = Some(cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
             let launch = executor.spawn(async move {
@@ -234,118 +348,17 @@ impl ConnApp {
                         break false;
                     }
                 };
-            let mut go_active = false;
-            // The new copy may be signalled only once its identity verified before sealing.
-            let mut may_signal = true;
-            let mut sealed: Option<Arc<ClientPages>> = None;
-            let mut end: Option<OutgoingEnd> = None;
-            match (ready, started) {
-                (true, Some(started)) if !cutover::verified_alive(started) => {
-                    // Its pid and start time do not name a live process: nothing is sealed and
-                    // nothing is ever signalled.
-                    handover::note("abort reason=guest_unverified sealed=false");
-                    may_signal = false;
-                }
-                (true, Some(started)) => {
-                    let prepared =
-                        this.update_in(cx, |app, window, cx| app.prepare_go(&dir, window, cx));
-                    // The final admission gate: new agent calls are refused from here, and GO
-                    // waits for every admitted one to reply (its server reply included).
-                    let drained = match prepared {
-                        Ok(Some(_)) => drain_agent_calls(&executor).await,
-                        _ => false,
-                    };
-                    if let (Ok(Some((go, pages))), true) = (prepared, drained) {
-                        let pages = Arc::new(pages);
-                        let sealing = Arc::clone(&pages);
-                        let count = executor
-                            .spawn(async move { sealing.freeze_and_seal() })
-                            .await;
-                        handover::note(format_args!("sealed pages={count}/{}", pages.0.len()));
-                        sealed = Some(pages);
-                        let sent = this.update_in(cx, |app, window, cx| {
-                            app.send_go(started.pid, &dir, go, window, cx)
-                        });
-                        if let Ok(Some(active)) = sent {
-                            go_active = active;
-                            let after_dir = dir.clone();
-                            end = Some(
-                                executor
-                                    .spawn(async move {
-                                        cutover::outgoing_after_go(
-                                            &after_dir,
-                                            started,
-                                            &cutover::verified_alive,
-                                            &mut || quiesce(&after_dir),
-                                            handover::DONE_TIMEOUT,
-                                            handover::POLL,
-                                        )
-                                    })
-                                    .await,
-                            );
-                        }
-                    }
-                }
-                _ => log::warn!("handover: the new version did not become ready"),
-            }
-            let end = match end {
-                Some(end) => end,
-                None => {
-                    let cancel_dir = dir.clone();
-                    executor
-                        .spawn(async move {
-                            cutover::resolve_cancel(&cancel_dir, started, &cutover::verified_alive)
-                        })
-                        .await
-                }
-            };
-            match end {
-                OutgoingEnd::QuitDetach => {
-                    // The new copy won `cutover_complete`: it is never signalled; this app
-                    // detaches and quits, which lets go of [`handover::OUTGOING_LOCK`].
-                    handover::note("outcome cutover_complete");
-                    let _ = this.update(cx, |app, cx| {
-                        // Still active: the system refused the new copy's own request, so hand
-                        // it over once more from here. Behind another app nothing is asked.
-                        let still_active = go_active && handover::app_active();
-                        if let (true, Some(started)) = (still_active, started) {
-                            handover::activate_app(started.pid);
-                        }
-                        handover::note(format_args!(
-                            "hide_all go_active={go_active} outgoing_still_active={still_active}"
-                        ));
-                        handover::hide_all();
-                        app.quit_with_host(crate::runtime_warmup::HostQuitMode::Detach, cx);
-                    });
-                }
-                OutgoingEnd::Rollback { retire_guest } => {
-                    handover::note(format_args!("outcome cancel retire_guest={retire_guest}"));
-                    let nonce = handover_nonce;
-                    let rollback_dir = dir.clone();
-                    executor
-                        .spawn(async move {
-                            handover_queue::stop_capture();
-                            let gone = if retire_guest {
-                                cutover::retire_guest(
-                                    &rollback_dir,
-                                    started,
-                                    may_signal,
-                                    handover::POLL,
-                                )
-                            } else {
-                                handover::lock_free(&rollback_dir, handover::INCOMING_LOCK)
-                            };
-                            let pages = sealed.unwrap_or_else(|| Arc::new(ClientPages(Vec::new())));
-                            // Deleted only once the new copy is gone, its pages reclaimed and
-                            // the queue replayed and finalized.
-                            if cutover::rollback(&rollback_dir, pages.as_ref(), nonce, gone) {
-                                let _ = std::fs::remove_dir_all(&rollback_dir);
-                            }
-                        })
-                        .await;
-                    let _ = this.update(cx, |app, cx| app.fail_handover(cx));
-                }
-            }
+            hand_over_ready(
+                this,
+                cx,
+                dir,
+                started,
+                ready,
+                handover_nonce,
+                clicked,
+                false,
+            )
+            .await;
         }));
     }
 
@@ -407,6 +420,12 @@ impl ConnApp {
         let active = handover::app_active();
         let frame = handover::outgoing_spot(window).map(|(_, frame)| frame);
         let state = self.current_session_state(cx);
+        let session = state.clone();
+        let open_draft_id = self
+            .draft
+            .as_ref()
+            .filter(|_| self.layout.selected_thread_id.is_none())
+            .map(|draft| draft.draft_id.clone());
         // Named as the history and reading positions name it.
         let selected_environment = state
             .selected_thread_id
@@ -435,6 +454,8 @@ impl ConnApp {
             pages: offer.pages,
             // Filled in by [`Self::send_go`], once the tabs are detached.
             preview_tabs: Vec::new(),
+            session: Some(session),
+            open_draft_id,
         };
         Some((go, pages))
     }
@@ -450,14 +471,20 @@ impl ConnApp {
         _window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<bool> {
-        let active = go.active;
+        // Revalidated now: GO's `active` holds only while this app still is the active one (its
+        // window on the Space in front); otherwise the windows swap in place, unactivated.
+        let live_active = handover::app_active();
+        let active = go.active && live_active;
+        go.active = active;
         go.preview_tabs = self.detach_preview_for_handover();
         handover::stop_taking_clicks();
-        if active {
-            // While this app is still the active one: the new copy may activate itself, and this
-            // app activates it too, as the system may refuse the new copy's own request.
-            handover::yield_to(incoming);
-            let activated = handover::activate_app(incoming);
+        // While this app is still the active one: the new copy may activate itself, and this app
+        // activates it too, as the system may refuse the new copy's own request.
+        let activated = handover::hand_activation_to(incoming, active, live_active, &mut |pid| {
+            handover::yield_to(pid);
+            handover::activate_app(pid)
+        });
+        if let Some(activated) = activated {
             handover::note(format_args!(
                 "yield_to pid={incoming} activate_from_outgoing={activated}"
             ));
@@ -501,6 +528,36 @@ impl ConnApp {
         cx.notify();
     }
 
+    /// Runs this app as the bundle `bundle` (tests have none).
+    #[cfg(test)]
+    pub(crate) fn set_running_bundle_for_test(
+        &mut self,
+        bundle: Option<crate::update_check::RunningBundle>,
+    ) {
+        self.running_bundle = bundle;
+    }
+
+    /// Gives this app a warm guest in `dir` (tests).
+    #[cfg(test)]
+    pub(crate) fn set_prewarm_for_test(
+        &mut self,
+        dir: PathBuf,
+        commit: &str,
+        started: Option<Started>,
+        ready: bool,
+    ) {
+        self.handover.prewarm = Some(WarmGuest {
+            dir,
+            commit: commit.to_owned(),
+            warmed_at: Instant::now(),
+            started,
+            ready,
+            handover_nonce: 7,
+            outgoing_lock: None,
+            task: None,
+        });
+    }
+
     /// A quit while the new version still starts calls the handover off, so the new copy quits
     /// instead of taking over. After GO the new copy goes on. Should the new copy already have
     /// won (`outcome.json` says `cutover_complete`), this app detaches instead of shutting the
@@ -523,6 +580,335 @@ impl ConnApp {
         if handover::lock_free(&dir, handover::INCOMING_LOCK) {
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    // ---- Pre-warm (outgoing side) ------------------------------------------------------
+
+    /// The warm guest, when a click may hand over to it: revalidated right now, never from the
+    /// update poll's cache. The installed bundle is re-read synchronously and must still be the
+    /// guest's commit, and the guest must be READY and still the process it was (pid and start
+    /// time, its [`handover::INCOMING_LOCK`] held, no outcome yet). A guest that fails is
+    /// retired.
+    pub(super) fn take_usable_prewarm(&mut self, cx: &mut Context<'_, Self>) -> WarmUse {
+        let Some(warm) = self.handover.prewarm.as_ref() else {
+            return WarmUse::Cold;
+        };
+        let check = self
+            .running_bundle
+            .as_ref()
+            .map_or(WarmCheck::RolledBack, |bundle| {
+                bundle.revalidate_warm(&warm.commit)
+            });
+        let alive = warm.ready
+            && warm.started.is_some_and(cutover::verified_alive)
+            && !handover::lock_free(&warm.dir, handover::INCOMING_LOCK)
+            && !cutover::outcome_exists(&warm.dir);
+        let rejected = match check {
+            WarmCheck::Current if alive => None,
+            WarmCheck::Current => Some(RetireReason::Stale),
+            WarmCheck::Superseded => Some(RetireReason::NewerCommit),
+            WarmCheck::RolledBack => Some(RetireReason::RolledBack),
+        };
+        handover::note(format_args!(
+            "click_revalidate check={check:?} ready={} alive={alive}",
+            warm.ready
+        ));
+        let Some(reason) = rejected else {
+            return self
+                .handover
+                .prewarm
+                .take()
+                .map_or(WarmUse::Cold, WarmUse::Use);
+        };
+        self.retire_prewarm(reason, cx);
+        if reason == RetireReason::RolledBack {
+            WarmUse::RolledBack
+        } else {
+            WarmUse::Cold
+        }
+    }
+
+    /// Hands over to the revalidated warm guest: it is READY already, so only GO is left
+    /// (refresh `offer.json`, freeze and seal, drain, detach the previews, GO, cut over).
+    fn consume_prewarm(
+        &mut self,
+        mut warm: WarmGuest,
+        clicked: Instant,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        #[cfg(test)]
+        {
+            self.handover.prewarm_consumed += 1;
+        }
+        if let Some(task) = warm.task.take() {
+            task.detach();
+        }
+        let WarmGuest {
+            dir,
+            started,
+            handover_nonce,
+            outgoing_lock,
+            warmed_at,
+            ..
+        } = warm;
+        handover::note(format_args!(
+            "click prewarm_used=true pid={} warm_ms={}",
+            started.map_or(0, |started| started.pid),
+            warmed_at.elapsed().as_millis()
+        ));
+        self.handover.outgoing_lock = outgoing_lock;
+        self.handover.channel = Some(dir.clone());
+        self.handover.handover_nonce = handover_nonce;
+        self.handover.state = HandoverUiState::Preparing;
+        cx.notify();
+        self.handover.task = Some(cx.spawn_in(window, async move |this, cx| {
+            hand_over_ready(this, cx, dir, started, true, handover_nonce, clicked, true).await;
+        }));
+    }
+
+    /// The window's spot for a pre-warm (as a click's).
+    fn prewarm_spot(&self, window: &Window) -> Option<(PathBuf, i64, handover::Frame, String)> {
+        #[cfg(test)]
+        if PREWARM_SPOT_FOR_TEST.with(std::cell::Cell::get) {
+            let frame = handover::Frame::new(0.0, 0.0, 1280.0, 800.0)?;
+            let bundle = PathBuf::from("/nonexistent/Commander.app");
+            return Some((bundle, 1, frame, handover::new_nonce()?));
+        }
+        self.handover_spot(window)
+    }
+
+    /// After an update poll: pre-warms the installed update, keeps the warm guest, or retires
+    /// it ([`prewarm::Planner::decide`]).
+    pub(super) fn reconcile_prewarm(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let eligible = self.prewarm_spot(window).is_some();
+        self.reconcile_prewarm_at(eligible, Instant::now(), window, cx);
+    }
+
+    /// [`Self::reconcile_prewarm`] with the window's eligibility and the time given.
+    pub(super) fn reconcile_prewarm_at(
+        &mut self,
+        eligible: bool,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let installed = self
+            .available_update
+            .as_ref()
+            .map(|update| update.new_commit.clone());
+        let committing = !matches!(
+            self.handover.state,
+            HandoverUiState::Idle | HandoverUiState::Failed
+        ) || self.handover.channel.is_some();
+        let poll = prewarm::Poll {
+            exclusive: handover::exclusive() && !self.session_saves.quitting,
+            installed: installed.as_deref(),
+            eligible,
+            committing,
+        };
+        let warm = self.handover.prewarm.as_ref().map(|warm| prewarm::Warm {
+            commit: &warm.commit,
+            warmed_at: warm.warmed_at,
+        });
+        match self.handover.planner.decide(warm, poll, now) {
+            prewarm::Action::Idle | prewarm::Action::Keep => {}
+            prewarm::Action::Start(commit) => self.start_prewarm(commit, window, cx),
+            prewarm::Action::Retire { reason, then } => {
+                self.retire_prewarm(reason, cx);
+                if let Some(commit) = then {
+                    self.start_prewarm(commit, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Launches the installed update `commit` as a pre-warmed guest behind this window: it
+    /// reads the state written now, observes the visible pages and says READY, and waits.
+    fn start_prewarm(&mut self, commit: String, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.handover.prewarm.is_some() || !handover::exclusive() {
+            return;
+        }
+        let Some((bundle, below, frame, nonce)) = self.prewarm_spot(window) else {
+            return;
+        };
+        let pid = std::process::id();
+        let dir = handover::channel_dir(&std::env::temp_dir(), pid, &nonce);
+        let locked = handover::create_channel(&dir)
+            .and_then(|()| handover::hold_lock(&dir, handover::OUTGOING_LOCK));
+        let lock = match locked {
+            Ok(lock) => lock,
+            Err(err) => {
+                log::warn!("handover: could not prepare a pre-warm: {err}");
+                let _ = std::fs::remove_dir_all(&dir);
+                self.handover.planner.note_failure(Instant::now());
+                return;
+            }
+        };
+        #[cfg(test)]
+        {
+            self.handover.prewarm_launches += 1;
+        }
+        // The guest loads what is on disk now; GO carries what changes before the click.
+        self.flush_all_state_now(Some(window), cx);
+        let handover_nonce = cutover::new_handover_nonce();
+        let (offer, _) = self.current_offer(handover_nonce, cx);
+        if let Err(err) = handover::write_message(&dir, cutover::OFFER, &offer) {
+            log::warn!("handover: could not write the pre-warm offer: {err}");
+        }
+        let prior = std::env::args()
+            .skip(1)
+            .filter(|arg| conn_desktop::control::parse_deep_link(arg).is_none());
+        let launch = handover::Launch {
+            pid,
+            nonce,
+            below,
+            frame,
+            prewarm: true,
+        };
+        let args = handover::arguments(prior, &launch);
+        handover::note(format_args!(
+            "prewarm_start commit={} pages={}",
+            commit.get(..7).unwrap_or(&commit),
+            offer.pages.len()
+        ));
+        let warmed_at = Instant::now();
+        let wait_dir = dir.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let launched = executor
+                .spawn(async move { launch_prewarm(&bundle, &args) })
+                .await;
+            if let Err(err) = &launched {
+                handover::note(format_args!("prewarm_launch_failed error={err}"));
+            }
+            // Counted in polls, so the deadline holds under a test clock too.
+            let polls = prewarm::PREWARM_READY_TIMEOUT.as_millis() / PREWARM_POLL.as_millis();
+            let mut started: Option<Started> = None;
+            let mut waited = 0;
+            let ready = launched.is_ok()
+                && loop {
+                    executor.timer(PREWARM_POLL).await;
+                    waited += 1;
+                    if started.is_none() {
+                        started = handover::read_message(&wait_dir, handover::STARTED);
+                    }
+                    if let Some(started) = started {
+                        let ready = handover::read_message::<Pid>(&wait_dir, handover::READY);
+                        if ready.is_some_and(|ready| ready.pid == started.pid) {
+                            break true;
+                        }
+                        if handover::lock_free(&wait_dir, handover::INCOMING_LOCK) {
+                            break false;
+                        }
+                    }
+                    if waited >= polls {
+                        break false;
+                    }
+                };
+            let verified = ready && started.is_some_and(cutover::verified_alive);
+            let _ = this.update(cx, |app, cx| {
+                app.prewarm_settled(&wait_dir, started, verified, warmed_at, cx);
+            });
+        });
+        self.handover.prewarm = Some(WarmGuest {
+            dir,
+            commit,
+            warmed_at,
+            started: None,
+            ready: false,
+            handover_nonce,
+            outgoing_lock: Some(lock),
+            task: Some(task),
+        });
+    }
+
+    /// The pre-warm in `dir` said READY (and verified), or failed.
+    pub(super) fn prewarm_settled(
+        &mut self,
+        dir: &Path,
+        started: Option<Started>,
+        ready: bool,
+        warmed_at: Instant,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(warm) = self
+            .handover
+            .prewarm
+            .as_mut()
+            .filter(|warm| warm.dir == dir)
+        else {
+            // Retired (or replaced) meanwhile.
+            return;
+        };
+        if ready {
+            warm.started = started;
+            warm.ready = true;
+            self.handover.planner.note_ready();
+            handover::note(format_args!(
+                "prewarm_ready pid={} ms={}",
+                started.map_or(0, |started| started.pid),
+                warmed_at.elapsed().as_millis()
+            ));
+        } else {
+            warm.started = started.or(warm.started);
+            self.retire_prewarm(RetireReason::Failed, cx);
+            self.handover.planner.note_failure(Instant::now());
+            handover::note(format_args!(
+                "prewarm_backoff failures={}",
+                self.handover.planner.failures()
+            ));
+        }
+    }
+
+    /// Retires the warm guest: publishes the cancel (it quits on its own, detached, leaving the
+    /// browser host and the preview tabs alone), then off the main thread waits for it to exit,
+    /// ending it only while its verified pid and start time still match, and deletes its
+    /// channel. This app is never disturbed.
+    pub(super) fn retire_prewarm(&mut self, reason: RetireReason, cx: &mut Context<'_, Self>) {
+        let Some(retiring) = self.cancel_prewarm(reason) else {
+            return;
+        };
+        if cfg!(test) || !retiring.signal {
+            retiring.finish_without_waiting();
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move { retiring.finish() })
+            .detach();
+    }
+
+    /// Cmd+Q: retires the warm guest without waiting for it (it quits on its own).
+    pub(super) fn retire_prewarm_on_quit(&mut self) {
+        if let Some(retiring) = self.cancel_prewarm(RetireReason::Shutdown) {
+            retiring.finish_without_waiting();
+        }
+    }
+
+    /// Takes the warm guest and publishes its cancel.
+    fn cancel_prewarm(&mut self, reason: RetireReason) -> Option<Retiring> {
+        let mut warm = self.handover.prewarm.take()?;
+        #[cfg(test)]
+        self.handover.retired.push(reason);
+        if let Some(task) = warm.task.take() {
+            task.detach();
+        }
+        let started = warm
+            .started
+            .or_else(|| handover::read_message(&warm.dir, handover::STARTED));
+        let end = cutover::resolve_cancel(&warm.dir, started, &cutover::verified_alive);
+        handover::note(format_args!(
+            "prewarm_retire reason={} commit={} ready={} end={end:?}",
+            reason.as_str(),
+            warm.commit.get(..7).unwrap_or(&warm.commit),
+            warm.ready
+        ));
+        Some(Retiring {
+            dir: warm.dir,
+            started,
+            signal: matches!(end, OutgoingEnd::Rollback { retire_guest: true }),
+            outgoing_lock: warm.outgoing_lock,
+        })
     }
 
     /// Starts the new copy's quiet guest: the window shows under the old one once the restored
@@ -625,9 +1011,12 @@ impl ConnApp {
                 cx.background_executor().timer(handover::POLL).await;
             }
             // No pause before showing: under the old window GPUI does not draw, and the reveal
-            // draws a fresh frame ([`Self::reveal`]).
+            // draws a fresh frame ([`Self::reveal`]). A pre-warmed copy may wait many minutes,
+            // while the old window moves: it stays invisible until GO places it.
             let shown = this.update_in(cx, |_, window, _| {
-                handover::show_under(window, incoming.below);
+                if !handover::prewarmed() {
+                    handover::show_under(window, incoming.below);
+                }
             });
             if shown.is_err() {
                 return;
@@ -932,8 +1321,23 @@ impl ConnApp {
             "left_alone reason=outgoing_gone go={}",
             go.is_some()
         ));
+        // A pre-warmed copy may be minutes old: before GO, it takes over alone only while the
+        // installed bundle is still its own build (read from disk now). Otherwise it quits,
+        // detached, and writes nothing.
+        if go.is_none() && handover::is_prewarm() && !self.prewarm_build_still_installed() {
+            handover::note("left_alone refused=build_not_installed");
+            self.quit_cancelled_guest(cx);
+            return true;
+        }
         self.take_over_crashed_outgoing(dir, go, window, cx);
         true
+    }
+
+    /// Whether the bundle installed at this copy's launch path is still the build it runs.
+    fn prewarm_build_still_installed(&self) -> bool {
+        self.running_bundle
+            .as_ref()
+            .is_some_and(crate::update_check::RunningBundle::still_installed)
     }
 
     /// Takes over with `go`, then runs the exclusive start as once the old process exited
@@ -1006,6 +1410,11 @@ impl ConnApp {
                     app.handover.observer = session;
                     app.handover.won = true;
                     handover_queue::stop_capture();
+                    if go.is_none() {
+                        // No GO: what the old process wrote last is the truth, read before this
+                        // copy writes anything.
+                        app.reload_persisted_state(window, cx);
+                    }
                     app.take_over(go.as_ref(), window, cx);
                     app.start_exclusive(cx);
                 }
@@ -1148,30 +1557,151 @@ impl ConnApp {
     /// window covered it.
     fn reveal(&mut self, go: Option<&Go>, window: &mut Window, cx: &mut Context<'_, Self>) {
         let (frame, active) = go.map_or((None, false), |go| (go.frame, go.active));
+        self.promote_prewarmed(frame, active, window, cx);
         handover::take_over(window, frame, active);
         window.refresh();
         cx.notify();
     }
 
-    /// Reads the state files the outgoing app wrote last, then applies GO's delta.
-    fn apply_handed_over(&mut self, go: &Go, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if let Some(path) = self.session_saves.path.clone() {
-            let saved = crate::session_state::SessionState::load_from(&path);
-            self.session_saves.adopt_written(saved);
+    /// A pre-warmed copy becomes a regular app (Dock icon) as GO (or a takeover alone)
+    /// arrives: placed right under the old window at `frame` first, so it never shows on top of
+    /// another app. It activates only through `active` (GO's), in [`handover::take_over`].
+    fn promote_prewarmed(
+        &mut self,
+        frame: Option<handover::Frame>,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !handover::is_prewarm() || !handover::mark_promoted() {
+            return;
         }
+        if let Some(incoming) = handover::incoming() {
+            handover::conceal(window, frame.unwrap_or(incoming.frame), incoming.below);
+        }
+        cx.set_activation_policy(gpui_kit::ActivationPolicy::Regular);
+        handover::note(format_args!(
+            "prewarm_promoted policy=regular active={active}"
+        ));
+    }
+
+    /// Reads every state file the old process wrote last and applies it as the truth: session
+    /// (sidebar, project, thread), panel layout and widths, and the drafts, which replace the
+    /// ones held here (deleted ones go). A pre-warmed copy's takeover without GO runs it before
+    /// it writes anything.
+    pub(super) fn reload_persisted_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let session = self.adopt_saved_session();
         let drafts = self.restore_saved_drafts(cx);
+        self.reload_layout_files(cx);
+        if let Some(session) = &session {
+            self.apply_session_layout(session);
+            match session.selected_thread_id.as_deref() {
+                Some(id) if self.shell.find_thread(id).is_none() => {
+                    self.pending_restore_thread_id = None;
+                    self.pending_open_thread = Some(id.to_owned());
+                }
+                Some(id) if self.layout.selected_thread_id.as_deref() != Some(id) => {
+                    self.select_thread(id.to_owned(), cx);
+                }
+                _ => {}
+            }
+        }
+        if let Some(drafts) = &drafts {
+            self.chat
+                .update(cx, |chat, cx| chat.replace_live_draft(drafts, window, cx));
+            self.prune_drafts_to(drafts, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reads `session_state.json` and takes it as written. `None` without a session file path.
+    fn adopt_saved_session(&mut self) -> Option<SessionState> {
+        let path = self.session_saves.path.clone()?;
+        let saved = SessionState::load_from(&path);
+        self.session_saves.adopt_written(saved.clone());
+        Some(saved)
+    }
+
+    /// Re-reads the sidebar's prefs (widths) and every thread's panel layout.
+    fn reload_layout_files(&mut self, cx: &mut Context<'_, Self>) {
         self.sidebar.reload_prefs();
+        let (sidebar_width, panel_width) = self.sidebar.saved_widths();
+        if let Some(width) = sidebar_width {
+            self.layout.set_sidebar_width(width);
+        }
+        if let Some(width) = panel_width {
+            self.layout.set_right_panel_width(width);
+        }
         self.reload_thread_panels(cx);
+    }
+
+    /// The session's sidebar and selected project, exactly.
+    fn apply_session_layout(&mut self, session: &SessionState) {
+        if let Some(open) = session.sidebar_open {
+            self.layout.sidebar_open = open;
+        }
+        self.layout.selected_project_id = session.selected_project_id.clone();
+    }
+
+    /// Switches to the new-thread draft `draft_id` the outgoing app showed. Returns whether it
+    /// is open now.
+    fn open_handed_over_draft(&mut self, draft_id: &str, cx: &mut Context<'_, Self>) -> bool {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.draft_id == draft_id)
+        {
+            return true;
+        }
+        let Some(session) = self.drafts.take(draft_id) else {
+            return false;
+        };
+        self.park_active_draft();
+        self.pending_restore_thread_id = None;
+        // The keyboard follows GO's focus ([`Self::apply_go_view`]), not the switch.
+        self.activate_draft(session, None, cx);
+        true
+    }
+
+    /// Reads the state files the outgoing app wrote last, then applies GO: its session state
+    /// authoritatively (sidebar, project, thread or new-thread draft, panel layout) and the
+    /// drafts file as the exact set of drafts (sent or discarded ones go), then its view.
+    fn apply_handed_over(&mut self, go: &Go, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let saved = self.adopt_saved_session();
+        // GO's own session wins; an older outgoing app sends none, and its file is as fresh.
+        let session = go.session.clone().or(saved);
+        let drafts = self.restore_saved_drafts(cx);
+        self.reload_layout_files(cx);
         // Each preview tab the outgoing app detached registers under exactly its record once
         // hosting starts ([`Self::finish_exclusive`]).
         self.preview_host.expect_transferred(&go.preview_tabs);
         self.session_saves.drop_pending_view();
         self.replace_reading_positions(&go.reading_positions);
+        if let Some(session) = &session {
+            self.apply_session_layout(session);
+        }
         // Before anything returns: the live draft the reload left alone is the outgoing app's.
         if let Some(drafts) = &drafts {
             self.chat
                 .update(cx, |chat, cx| chat.replace_live_draft(drafts, window, cx));
         }
+        let waiting = self.apply_go_selection(go, cx);
+        // After the switch, which parks the draft it leaves: only the file's drafts stay.
+        if let Some(drafts) = &drafts {
+            self.prune_drafts_to(drafts, cx);
+        }
+        if !waiting {
+            self.apply_go_view(go, window, cx);
+        }
+    }
+
+    /// Opens GO's thread or new-thread draft. Returns whether its view waits for a thread not
+    /// listed yet.
+    fn apply_go_selection(&mut self, go: &Go, cx: &mut Context<'_, Self>) -> bool {
         match go.selected_thread_id.as_deref() {
             Some(id) if !self.lists_thread_in(id, go.selected_environment.as_deref()) => {
                 // Not listed here yet, or listed only as another environment's thread of that id:
@@ -1179,7 +1709,12 @@ impl ConnApp {
                 self.pending_restore_thread_id = None;
                 self.pending_open_thread = Some(id.to_owned());
                 self.handover.pending_go = Some(go.clone());
-                return;
+                return true;
+            }
+            None if go.open_draft_id.is_some() => {
+                let draft_id = go.open_draft_id.as_deref().unwrap_or_default();
+                let opened = self.open_handed_over_draft(draft_id, cx);
+                handover::note(format_args!("go_draft opened={opened}"));
             }
             Some(id) if self.layout.selected_thread_id.as_deref() != Some(id) => {
                 self.select_thread(id.to_owned(), cx);
@@ -1197,7 +1732,7 @@ impl ConnApp {
                 handover::note(format_args!("go_thread returned={returned}"));
             }
         }
-        self.apply_go_view(go, window, cx);
+        false
     }
 
     /// Whether the list has thread `id` as `environment`'s (as history names environments). The
@@ -1246,6 +1781,26 @@ impl ConnApp {
         } else if self.pending_open_thread.as_deref() != target {
             self.handover.pending_go = None;
         }
+    }
+
+    /// A deep link arrived. Until this copy alone owns the app (a guest, pre-warmed or not, or
+    /// one whose old process still runs) it is kept for later and nothing activates: a hidden
+    /// guest never comes forward. Returns whether it was handled now (then the window
+    /// activates).
+    pub(crate) fn open_deep_link(&mut self, url: String, cx: &mut Context<'_, Self>) -> bool {
+        if handover::waiting() || handover::outgoing_alive() {
+            handover::note("deep_link deferred=true");
+            self.handover.deferred_deep_links.push(url);
+            return false;
+        }
+        self.handle_deep_link(&url, cx);
+        true
+    }
+
+    /// Deep links kept while this copy was a guest (tests).
+    #[cfg(test)]
+    pub(crate) fn deferred_deep_links_for_test(&self) -> &[String] {
+        &self.handover.deferred_deep_links
     }
 
     /// The old process has exited (its [`handover::OUTGOING_LOCK`] is held here): finalizes
@@ -1318,6 +1873,14 @@ impl ConnApp {
             }
         }
         self.sync_preview_host(cx);
+        // Deep links that came while this copy was a guest: this copy owns the app now.
+        let links = std::mem::take(&mut self.handover.deferred_deep_links);
+        for url in &links {
+            self.handle_deep_link(url, cx);
+        }
+        if !links.is_empty() {
+            cx.activate(true);
+        }
         // The browser host runs already when this copy promoted pages in it: releasing the hold
         // starts nothing twice, and surfaces reuse the promoted views.
         crate::runtime_warmup::release_hold(cx);
@@ -1338,6 +1901,173 @@ impl ConnApp {
                 .await;
             observer::release_unclaimed_views();
         }));
+    }
+}
+
+/// The outgoing app once the new copy `started` said READY (or did not, `ready` false): seals,
+/// drains, sends GO and cuts over, or calls the handover off. `clicked` is when the user
+/// clicked; `prewarm_used` says a pre-warmed guest took the click (`handover.log`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the click's whole state, moved into its task"
+)]
+async fn hand_over_ready(
+    this: WeakEntity<ConnApp>,
+    cx: &mut AsyncWindowContext,
+    dir: PathBuf,
+    started: Option<Started>,
+    ready: bool,
+    handover_nonce: u64,
+    clicked: Instant,
+    prewarm_used: bool,
+) {
+    let executor = cx.background_executor().clone();
+    let mut go_active = false;
+    let mut go_sent: Option<Instant> = None;
+    // The new copy may be signalled only once its identity verified before sealing.
+    let mut may_signal = true;
+    let mut sealed: Option<Arc<ClientPages>> = None;
+    let mut end: Option<OutgoingEnd> = None;
+    match (ready, started) {
+        (true, Some(started)) if !cutover::verified_alive(started) => {
+            // Its pid and start time do not name a live process: nothing is sealed and
+            // nothing is ever signalled.
+            handover::note("abort reason=guest_unverified sealed=false");
+            may_signal = false;
+        }
+        (true, Some(started)) => {
+            let prepared = this.update_in(cx, |app, window, cx| app.prepare_go(&dir, window, cx));
+            // The final admission gate: new agent calls are refused from here, and GO
+            // waits for every admitted one to reply (its server reply included).
+            let drained = match prepared {
+                Ok(Some(_)) => drain_agent_calls(&executor).await,
+                _ => false,
+            };
+            if let (Ok(Some((go, pages))), true) = (prepared, drained) {
+                let pages = Arc::new(pages);
+                let sealing = Arc::clone(&pages);
+                let count = executor
+                    .spawn(async move { sealing.freeze_and_seal() })
+                    .await;
+                handover::note(format_args!("sealed pages={count}/{}", pages.0.len()));
+                sealed = Some(pages);
+                let sent = this.update_in(cx, |app, window, cx| {
+                    app.send_go(started.pid, &dir, go, window, cx)
+                });
+                if let Ok(Some(active)) = sent {
+                    go_active = active;
+                    go_sent = Some(Instant::now());
+                    let after_dir = dir.clone();
+                    end = Some(
+                        executor
+                            .spawn(async move {
+                                cutover::outgoing_after_go(
+                                    &after_dir,
+                                    started,
+                                    &cutover::verified_alive,
+                                    &mut || quiesce(&after_dir),
+                                    handover::DONE_TIMEOUT,
+                                    handover::POLL,
+                                )
+                            })
+                            .await,
+                    );
+                }
+            }
+        }
+        _ => log::warn!("handover: the new version did not become ready"),
+    }
+    let end = match end {
+        Some(end) => end,
+        None => {
+            let cancel_dir = dir.clone();
+            executor
+                .spawn(async move {
+                    cutover::resolve_cancel(&cancel_dir, started, &cutover::verified_alive)
+                })
+                .await
+        }
+    };
+    match end {
+        OutgoingEnd::QuitDetach => {
+            // The new copy won `cutover_complete`: it is never signalled; this app
+            // detaches and quits, which lets go of [`handover::OUTGOING_LOCK`].
+            let timings = done_timings(
+                prewarm_used,
+                clicked.elapsed(),
+                go_sent.map(|sent| sent.elapsed()),
+            );
+            handover::note(format_args!("outcome cutover_complete {timings}"));
+            let _ = this.update(cx, |app, cx| {
+                #[cfg(test)]
+                {
+                    app.handover.last_timings = Some(timings.clone());
+                }
+                // Still active: the system refused the new copy's own request, so hand
+                // it over once more from here. Behind another app nothing is asked.
+                let still_active = go_active && handover::app_active();
+                if let (true, Some(started)) = (still_active, started) {
+                    handover::activate_app(started.pid);
+                }
+                handover::note(format_args!(
+                    "hide_all go_active={go_active} outgoing_still_active={still_active}"
+                ));
+                handover::hide_all();
+                app.quit_with_host(crate::runtime_warmup::HostQuitMode::Detach, cx);
+            });
+        }
+        OutgoingEnd::Rollback { retire_guest } => {
+            handover::note(format_args!("outcome cancel retire_guest={retire_guest}"));
+            let nonce = handover_nonce;
+            let rollback_dir = dir.clone();
+            executor
+                .spawn(async move {
+                    handover_queue::stop_capture();
+                    let gone = if retire_guest {
+                        cutover::retire_guest(&rollback_dir, started, may_signal, handover::POLL)
+                    } else {
+                        handover::lock_free(&rollback_dir, handover::INCOMING_LOCK)
+                    };
+                    let pages = sealed.unwrap_or_else(|| Arc::new(ClientPages(Vec::new())));
+                    // Deleted only once the new copy is gone, its pages reclaimed and
+                    // the queue replayed and finalized.
+                    if cutover::rollback(&rollback_dir, pages.as_ref(), nonce, gone) {
+                        let _ = std::fs::remove_dir_all(&rollback_dir);
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| app.fail_handover(cx));
+        }
+    }
+}
+
+/// A cancelled warm guest on its way out.
+struct Retiring {
+    dir: PathBuf,
+    started: Option<Started>,
+    /// It may still run: wait for it, and end it while it is the verified process.
+    signal: bool,
+    /// Held until it is gone, so it never mistakes this app for a crashed one.
+    outgoing_lock: Option<std::fs::File>,
+}
+
+impl Retiring {
+    /// Waits for the guest to exit (bounded), then deletes the channel.
+    fn finish(self) {
+        let gone = cutover::retire_guest(&self.dir, self.started, true, handover::POLL);
+        if gone {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+        drop(self.outgoing_lock);
+    }
+
+    /// Deletes the channel when no guest holds it; a guest still running deletes nothing and
+    /// quits on the cancel.
+    fn finish_without_waiting(self) {
+        if handover::lock_free(&self.dir, handover::INCOMING_LOCK) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+        drop(self.outgoing_lock);
     }
 }
 

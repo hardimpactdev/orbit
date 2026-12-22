@@ -479,6 +479,66 @@ impl ConnApp {
         Some(read)
     }
 
+    /// Makes the drafts held here exactly `read`, the saved file's (by composer key, as
+    /// [`Self::restore_saved_drafts`] returns them): every started thread's and new-thread
+    /// draft the file lacks goes (it was sent or discarded where the file was written), never
+    /// merged back. The draft on screen follows `replace_live_draft`; an open new-thread draft
+    /// the file lacks closes.
+    pub(super) fn prune_drafts_to(
+        &mut self,
+        read: &HashMap<String, DraftContent>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut stale_threads = Vec::new();
+        let mut stale_drafts = Vec::new();
+        {
+            let chat = self.chat.read(cx);
+            chat.visit_thread_drafts(cx, |thread_id, _, _| {
+                if !read.contains_key(&crate::chat::thread_draft_key(thread_id)) {
+                    stale_threads.push(thread_id.to_owned());
+                }
+            });
+            chat.visit_drafts(cx, |draft_id, _, _| {
+                if !read.contains_key(&crate::chat::new_thread_draft_key(draft_id)) {
+                    stale_drafts.push(draft_id.to_owned());
+                }
+            });
+        }
+        for draft_id in self.drafts.parked_ids() {
+            if !read.contains_key(&crate::chat::new_thread_draft_key(&draft_id))
+                && !stale_drafts.contains(&draft_id)
+            {
+                stale_drafts.push(draft_id);
+            }
+        }
+        self.chat.update(cx, |chat, cx| {
+            for thread_id in &stale_threads {
+                chat.forget_thread_draft(thread_id, cx);
+            }
+            for draft_id in &stale_drafts {
+                let _ = chat.discard_draft(draft_id, cx);
+            }
+        });
+        for draft_id in &stale_drafts {
+            self.drafts.forget(draft_id);
+        }
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|open| stale_drafts.contains(&open.draft_id))
+        {
+            self.draft = None;
+            self.drafts.set_frozen_active(None);
+        }
+        crate::handover::note(format_args!(
+            "drafts_replaced kept={} dropped_threads={} dropped_drafts={}",
+            read.len(),
+            stale_threads.len(),
+            stale_drafts.len()
+        ));
+        self.sync_chat(cx);
+    }
+
     /// Drops parked drafts nothing opens and that hold nothing, then saves the drafts file when
     /// it changed. Runs after every change to the drafts and once a second.
     pub(super) fn settle_drafts(&mut self, cx: &mut Context<'_, Self>) {
