@@ -595,9 +595,9 @@ fn a_shutdown_during_a_start_cancels_it() {
     let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
     let (entered_tx, entered) = mpsc::channel();
     let start = std::thread::spawn(move || {
-        runtime.start(Box::new(move |_progress, cancel: Arc<AtomicBool>| {
+        runtime.start(Box::new(move |_progress, start| {
             let _ = entered_tx.send(());
-            while !cancel.load(Ordering::Acquire) {
+            while !start.cancel.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(LaunchError::cancelled_for_test())
@@ -691,9 +691,9 @@ fn record_until_eof(conn: &mut Connection) -> Vec<ClientToHost> {
 fn race_quit(runtime: &'static HostRuntime, session: HostSession, mode: QuitMode) {
     let (entered_tx, entered) = mpsc::channel();
     let start = std::thread::spawn(move || {
-        runtime.start(Box::new(move |_progress, cancel: Arc<AtomicBool>| {
+        runtime.start(Box::new(move |_progress, start| {
             let _ = entered_tx.send(());
-            while !cancel.load(Ordering::Acquire) {
+            while !start.cancel.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(session)

@@ -45,7 +45,7 @@
 //!   called after the runtime's lock is released.
 
 use crate::cdp::{CdpEventSink, CdpHandle, CdpReply};
-use crate::host_client::{HostCommand, HostOptions, HostSession, LaunchError};
+use crate::host_client::{DepartingHost, HostCommand, HostOptions, HostSession, LaunchError};
 use crate::ipc::{ProcessIncarnation, process_incarnation};
 use crate::proxy::{PageClient, PageHandle, PageRequest, ProxyError};
 use crate::{
@@ -215,9 +215,24 @@ pub fn commander_read_only_connector(exe: PathBuf) -> Box<ReadOnlyConnector> {
     })
 }
 
+/// Runtime state captured atomically when a launch starts.
+#[derive(Debug)]
+pub struct StartContext {
+    cancel: Arc<AtomicBool>,
+    departing: Option<DepartingHost>,
+}
+
+impl StartContext {
+    /// Make the launch cancellable and exclude any host that already said goodbye.
+    pub fn apply_to(self, options: &mut HostOptions) {
+        options.cancel = Some(self.cancel);
+        options.departing = self.departing;
+    }
+}
+
 /// How [`HostRuntime::start`] launches a host: the command and options for Commander's executable
 /// (see [`commander_launch`]), or a test's own.
-pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), Arc<AtomicBool>) -> Result<HostSession, LaunchError>
+pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), StartContext) -> Result<HostSession, LaunchError>
     + Send;
 
 /// Commander's host for its executable at `exe`: [`HostCommand::for_commander`] (an official
@@ -249,12 +264,12 @@ pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebErr
 }
 
 /// The launcher Commander's [`HostRuntime::start`] uses for its executable at `exe`:
-/// [`commander_launch`], then [`HostSession::connect_or_start`] with the start's cancel flag,
-/// so a quit during the start ends it at any step.
+/// [`commander_launch`], then [`HostSession::connect_or_start`] with the runtime's
+/// cancellation flag and any departing host excluded.
 pub fn commander_launcher(exe: PathBuf) -> Box<Launcher> {
-    Box::new(move |progress, cancel| {
+    Box::new(move |progress, start| {
         let (command, mut options) = commander_launch(&exe)?;
-        options.cancel = Some(cancel);
+        start.apply_to(&mut options);
         HostSession::connect_or_start(&command, &options, progress)
     })
 }
@@ -284,6 +299,8 @@ struct RuntimeState {
     quitting: Option<QuitMode>,
     /// Installed once this process owns the profile. No Observer can be adopted after that.
     exclusive_on_idle: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Survives failed retries. A surface can race the idle wakeup to start first.
+    departing: Option<DepartingHost>,
 }
 
 /// How a session ended, for [`HostRuntime::set_session_ended_hook`]. Nothing in it comes from a
@@ -342,6 +359,7 @@ impl HostRuntime {
                 progress: WebRuntimeState::NotInstalled,
                 quitting: None,
                 exclusive_on_idle: None,
+                departing: None,
             }),
             changed: Condvar::new(),
             generation: AtomicU64::new(0),
@@ -461,7 +479,7 @@ impl HostRuntime {
     ///
     /// The launch's error, or [`WebError::NotRunning`] during observation or after quit.
     pub fn start(&'static self, launch: Box<Launcher>) -> Result<u64, WebError> {
-        let cancel = {
+        let (cancel, departing) = {
             let mut state = lock(&self.state);
             loop {
                 if state.quitting.is_some() {
@@ -486,12 +504,18 @@ impl HostRuntime {
                 cancel: Arc::clone(&cancel),
             };
             state.progress = WebRuntimeState::Starting;
-            cancel
+            (cancel, state.departing)
         };
         let mut progress = |update: WebRuntimeState| {
             lock(&self.state).progress = update;
         };
-        let launched = launch(&mut progress, Arc::clone(&cancel));
+        let launched = launch(
+            &mut progress,
+            StartContext {
+                cancel: Arc::clone(&cancel),
+                departing,
+            },
+        );
         let mut state = lock(&self.state);
         let result = match launched {
             Ok(session) if state.quitting.is_some() || cancel.load(Ordering::Acquire) => {
@@ -514,6 +538,7 @@ impl HostRuntime {
             Ok(session) => {
                 let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 let live = Live::start(session, generation);
+                state.departing = None;
                 state.phase = Phase::Running(Arc::clone(&live));
                 Ok(generation)
             }
@@ -556,6 +581,10 @@ impl HostRuntime {
                             "quitting",
                         )
                     } else if idle {
+                        state.departing = live.session.as_ref().map(|session| DepartingHost {
+                            pid: session.pid(),
+                            start_time_us: live.incarnation.map(|host| host.start_time_us),
+                        });
                         (Phase::Idle, "idle")
                     } else {
                         (
