@@ -803,9 +803,8 @@ impl WebRuntime {
         mac::host::pump();
     }
 
-    /// Shuts down CEF started with [`WebRuntime::start_pumped`]. Close every view first. This
-    /// pumps the native and Chromium event loops on the main thread while the views close.
-    /// CEF cannot start again in this process. Right after `cef::shutdown()`
+    /// Shuts down CEF started with [`WebRuntime::start_pumped`]. Close every view and pump until
+    /// they are gone first. CEF cannot start again in this process. Right after `cef::shutdown()`
     /// (and also when a start failed once it had taken the profile) this releases the browser
     /// profile's lock, so the profile is free for another process when this returns. Idempotent.
     pub fn shutdown_pumped(&self) {

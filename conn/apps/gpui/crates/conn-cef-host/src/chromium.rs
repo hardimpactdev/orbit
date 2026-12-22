@@ -121,6 +121,8 @@ mod favicon;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long creating a page waits for a persistent profile to open.
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long [`CefBackend::shutdown`] pumps while views close.
+const CLOSE_GRACE: Duration = Duration::from_millis(1500);
 /// The private CDP domain of the test hooks.
 const HOOK_DOMAIN: &str = "ConnHost.";
 /// How long an Inspect waits for the frontend to become ready.
@@ -790,6 +792,11 @@ impl CefBackend {
             host_page::disarm(&page.arm);
             host_page::clear_inert_csp(&page.arm);
             page.view.close();
+        }
+        let deadline = Instant::now() + CLOSE_GRACE;
+        while Instant::now() < deadline {
+            pump();
+            std::thread::sleep(Duration::from_millis(5));
         }
         let runtime = WebRuntime::global();
         runtime.shutdown_pumped();
