@@ -81,6 +81,8 @@ async fn proxy_job_child() {
         let task = checks(listener, hub);
         println!("READY agent");
         task.await.unwrap().unwrap();
+    } else if role == "bridge" {
+        check_bridge_rebind().await;
     } else {
         let listener = bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         let door = services(dir)
@@ -101,21 +103,22 @@ impl Drop for Process {
     }
 }
 
+fn child_command(role: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .env_clear()
+        .env("ORBIT_TEST_PROXY_CHILD", role)
+        .args([
+            "--exact",
+            "macos::proxy_job::tests::proxy_job_child",
+            "--nocapture",
+        ])
+        .stdout(Stdio::piped());
+    command
+}
+
 fn start(dir: &Path, role: &str) -> (Process, String) {
-    let mut child = Process(
-        Command::new(std::env::current_exe().unwrap())
-            .current_dir(dir)
-            .env_clear()
-            .env("ORBIT_TEST_PROXY_CHILD", role)
-            .args([
-                "--exact",
-                "macos::proxy_job::tests::proxy_job_child",
-                "--nocapture",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let mut child = Process(child_command(role).current_dir(dir).spawn().unwrap());
     let stdout = BufReader::new(child.0.stdout.take().unwrap());
     let ready = stdout
         .lines()
@@ -263,8 +266,20 @@ async fn proxy_job_stream_survives_agent_restart() {
     .expect("proxy transfer stalled");
 }
 
-#[tokio::test]
-async fn proxy_job_waits_for_bridge_and_rebinds() {
+#[test]
+fn proxy_job_waits_for_bridge_and_rebinds() {
+    // A concurrent fork in another test can keep the listening socket open
+    // until exec. Give the bridge sole ownership of its descriptors.
+    let output = child_command("bridge").output().unwrap();
+    assert!(
+        output.status.success(),
+        "bridge child exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn check_bridge_rebind() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().to_owned();
