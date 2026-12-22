@@ -298,6 +298,7 @@ pub(crate) struct Composer {
     selected_instance_id: Option<String>,
     selected_driver: Option<String>,
     selected_model: String,
+    executed_model: Option<String>,
     selected_options: Option<serde_json::Map<String, serde_json::Value>>,
     model_picker_open: bool,
     /// Menu, cursor and focus of the picker's settings column.
@@ -531,6 +532,7 @@ impl Composer {
             selected_instance_id: None,
             selected_driver: None,
             selected_model: "Default model".to_owned(),
+            executed_model: None,
             selected_options: None,
             model_picker_open: false,
             picker_settings: picker_settings::SettingsState::new(cx),

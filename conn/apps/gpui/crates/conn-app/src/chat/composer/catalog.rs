@@ -27,16 +27,6 @@ impl Composer {
         String,
         Option<serde_json::Map<String, serde_json::Value>>,
     )> {
-        if let Some(opt) = self
-            .catalog
-            .find_model(self.selected_instance_id.as_deref(), &self.selected_model)
-        {
-            return Some((
-                opt.instance_id.clone(),
-                opt.slug.clone(),
-                self.selected_options.clone(),
-            ));
-        }
         if let Some(instance_id) = self.selected_instance_id.as_deref()
             && !instance_id.trim().is_empty()
             && !self.selected_model.trim().is_empty()
@@ -48,9 +38,28 @@ impl Composer {
                 self.selected_options.clone(),
             ));
         }
-        self.catalog
-            .default_model()
-            .map(|opt| (opt.instance_id.clone(), opt.slug.clone(), None))
+        if let Some(opt) = self.selected_model_option() {
+            return Some((
+                opt.instance_id.clone(),
+                opt.slug.clone(),
+                self.selected_options.clone(),
+            ));
+        }
+        self.catalog.default_model().map(|opt| {
+            (
+                opt.instance_id.clone(),
+                opt.picker_selection("").to_owned(),
+                None,
+            )
+        })
+    }
+
+    /// The active provider report belongs to the thread, independent of picker refreshes.
+    pub(crate) fn set_executed_model(&mut self, model: Option<&str>, cx: &mut Context<'_, Self>) {
+        if self.executed_model.as_deref() != model {
+            self.executed_model = model.map(str::to_owned);
+            cx.notify();
+        }
     }
 
     /// Updates the active provider/model and options displayed in the composer footer.
@@ -126,11 +135,11 @@ impl Composer {
             self.catalog = self.config.catalog().clone();
         }
         if (self.selected_instance_id.is_none() || self.selected_model == "Default model")
-            && let Some(default_opt) = self.catalog.default_model().cloned()
+            && let Some(default_opt) = self.catalog.default_model()
         {
-            self.selected_instance_id = Some(default_opt.instance_id);
-            self.selected_driver = Some(default_opt.driver);
-            self.selected_model = default_opt.slug;
+            self.selected_instance_id = Some(default_opt.instance_id.clone());
+            self.selected_driver = Some(default_opt.driver.clone());
+            self.selected_model = default_opt.picker_selection("").to_owned();
         }
         cx.notify();
     }
@@ -264,8 +273,10 @@ impl Composer {
 
     /// The selected model from the catalog, when known.
     pub(super) fn selected_model_option(&self) -> Option<&ModelOption> {
-        self.catalog
-            .find_model(self.selected_instance_id.as_deref(), &self.selected_model)
+        match self.selected_instance_id.as_deref() {
+            Some(id) => self.catalog.selection_model(id, &self.selected_model),
+            None => self.catalog.find_model(None, &self.selected_model),
+        }
     }
 
     /// The provider instance the composer sends with (`selectedProviderEntry`).
@@ -313,7 +324,7 @@ impl Composer {
             return;
         };
         let instance_id = opt.instance_id.clone();
-        let model = opt.slug.clone();
+        let model = self.selected_model.clone();
         let mut opts = self.selected_options.clone().unwrap_or_default();
         opts.insert(option_id, value);
         self.selected_options = Some(opts.clone());
@@ -341,7 +352,7 @@ impl Composer {
         model: String,
         cx: &mut Context<'_, Self>,
     ) {
-        let picked = self.catalog.find_model(Some(&instance_id), &model);
+        let picked = self.catalog.selection_model(&instance_id, &model);
         if let Some(opt) = picked {
             self.selected_driver = Some(opt.driver.clone());
         }
@@ -563,7 +574,7 @@ impl Composer {
             .catalog
             .filtered_models(effective, &query)
             .get(self.picker_highlighted_index)
-            .map(|m| (m.instance_id.clone(), m.slug.clone()));
+            .map(|m| (m.instance_id.clone(), m.picker_selection(&query).to_owned()));
         if let Some((instance_id, slug)) = picked {
             self.pick_model(instance_id, slug, cx);
         }
@@ -595,13 +606,6 @@ impl Composer {
                 }
             }
         }
-    }
-
-    pub(super) fn display_model_and_driver(&self) -> (String, Option<&str>) {
-        if let Some(opt) = self.selected_model_option() {
-            return (opt.trigger_label(), Some(opt.driver.as_str()));
-        }
-        (self.selected_model.clone(), self.selected_driver.as_deref())
     }
 
     /// Permission modes the selected provider supports.

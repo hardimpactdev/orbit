@@ -611,6 +611,15 @@ impl ConnApp {
             .filter(|_| !self.thread_hover_suppressed());
         let hover_environment_label = self.hover_environment_label(hover_open_for);
         let hover_server_config = self.active_server_config();
+        // A prefetched timeline can lag the shell. Only show a report for the same live run.
+        let hover_executed_model = hover_open_for.and_then(|id| {
+            let active = self.shell.find_thread(id)?.active_run_id.as_deref()?;
+            let thread = self.thread(id)?;
+            if thread.active_run_id()? != active {
+                return None;
+            }
+            thread.active_executed_model().map(str::to_owned)
+        });
         let machine_icons = self.linked.machine_icons();
         let turning = self.regions.sidebar_badges.clone();
         div()
@@ -680,6 +689,7 @@ impl ConnApp {
                 self.project_icon_editor.as_ref(),
                 &ThreadHoverView {
                     open_for: hover_open_for,
+                    executed_model: hover_executed_model.as_deref(),
                     environment_label: hover_environment_label.as_deref(),
                     catalog: hover_server_config.catalog(),
                     origins: Some(self.linked.origins()),

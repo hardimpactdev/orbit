@@ -413,6 +413,7 @@ pub struct TurnCheckpointSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrackedRun {
     id: String,
+    active_attempt_id: Option<String>,
     ordinal: i64,
     user_message_id: String,
     status: RunStatus,
@@ -445,6 +446,9 @@ struct TrackedProviderThread {
 #[derive(Clone, Debug, PartialEq)]
 struct TrackedProviderTurn {
     id: String,
+    run_attempt_id: Option<String>,
+    ordinal: i64,
+    model: Option<String>,
     provider_thread_id: String,
     token_usage: Option<ProviderTurnTokenUsage>,
 }
@@ -1663,6 +1667,21 @@ impl ThreadState {
             .map(|run| run.id.as_str())
     }
 
+    /// The provider's report for the active run, using the same latest turn of
+    /// its active attempt as Conn Server's `executedModel`. Never substitute the request.
+    #[must_use]
+    pub fn active_executed_model(&self) -> Option<&str> {
+        let run = self.runs.get(self.active_run_id()?)?;
+        let attempt = run.active_attempt_id.as_deref()?;
+        self.provider_turns
+            .iter()
+            .filter(|turn| turn.run_attempt_id.as_deref() == Some(attempt))
+            .min_by_key(|turn| std::cmp::Reverse(turn.ordinal))?
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+    }
+
     /// When the running turn's work started (Unix ms, server clock): the active run's work start,
     /// else its request; while only a queued run waits to start, that run's. One value for the
     /// whole run, so a "Working for" clock never restarts between its tool batches.
@@ -1864,6 +1883,9 @@ impl ThreadState {
             .or_else(|| existing_idx.and_then(|idx| self.provider_turns[idx].token_usage.clone()));
         let next = TrackedProviderTurn {
             id: turn.id.clone(),
+            run_attempt_id: turn.run_attempt_id.clone(),
+            ordinal: turn.ordinal,
+            model: turn.model.clone(),
             provider_thread_id: turn.provider_thread_id.clone(),
             token_usage: preserved_usage,
         };
@@ -2366,6 +2388,7 @@ impl ThreadState {
     fn record_run(&mut self, run: &Run) -> bool {
         let tracked = TrackedRun {
             id: run.id.clone(),
+            active_attempt_id: run.active_attempt_id.clone(),
             ordinal: run.ordinal,
             user_message_id: run.user_message_id.clone(),
             status: run.status,
@@ -5228,6 +5251,9 @@ mod timing_tests {
         );
         // Retired provider thread's turn usage must be ignored.
         state.provider_turns.push(TrackedProviderTurn {
+            run_attempt_id: None,
+            ordinal: 1,
+            model: None,
             id: "turn-retired".to_owned(),
             provider_thread_id: "pt-retired".to_owned(),
             token_usage: Some(ProviderTurnTokenUsage {
@@ -5252,6 +5278,9 @@ mod timing_tests {
 
         // Live turn usage on active provider thread takes precedence.
         state.provider_turns.push(TrackedProviderTurn {
+            run_attempt_id: None,
+            ordinal: 1,
+            model: None,
             id: "turn-live".to_owned(),
             provider_thread_id: "pt-active".to_owned(),
             token_usage: Some(ProviderTurnTokenUsage {
