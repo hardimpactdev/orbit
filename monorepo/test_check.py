@@ -1407,6 +1407,25 @@ class SelectorOnRealGraphs(unittest.TestCase):
             missing = check.Step(suite.group, suite.label, suite.cwd, ["node-missing-for-check-py", "--test", str(failing)])
             self.assertEqual(StrictRun.run_steps(self, [missing])[2], [("release tools", "failed")])
 
+    def test_provider_reporter_inputs_select_offline_checks_without_changing_releases(self):
+        sdk = "conn/apps/server/helpers/sdk-host/package-lock.json"
+        for path, releases in ((sdk, []), ("crates/http/src/lib.rs", ["orbit-gateway", "orbit-agent"])):
+            with self.subTest(path=path):
+                orbit, selection = check.ci_plan.plan_paths(ROOT, {path})
+                out = check.ci_plan.outputs(orbit, selection)
+                self.assertFalse(out["full"])
+                self.assertTrue(out["core_yaml_nightly"])
+                self.assertTrue({"rust", "rust-clippy"} <= set(json.loads(out["selected"])))
+                self.assertEqual([s["id"] for s in json.loads(out["rust_shards"]) if s["nightly"]], ["crates"])
+                self.assertEqual(json.loads(out["releases"]), releases)
+                self.assertEqual(check.ci_plan.releases_only(ROOT, {path}), releases)
+                if path == sdk:
+                    self.assertEqual(orbit.packages, [])
+                    self.assertTrue({"conn-server-checks", "conn-server-ci"} <= set(json.loads(out["selected"])))
+                    self.assertTrue(out["conn_server_release"])
+                steps, _ = check.plan([path], graphs=GRAPHS, workspace=WORKSPACE)
+                self.assertEqual([s.label for s in steps if "provider-releases" in s.argv], ["clippy", "test"])
+
     def test_swift_ipc_static_php_and_the_nightly_updater_plan_their_checks(self):
         """Real graphs: each path plans its own check, locally as in CI, and nothing unrelated."""
         def labels(*paths):

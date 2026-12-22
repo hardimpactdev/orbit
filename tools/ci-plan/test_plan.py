@@ -137,7 +137,8 @@ class PlannerTests(unittest.TestCase):
                              ['releases=["orbit-agent"]'])
 
     def test_release_paths_follow_the_selector_even_at_the_large_diff_boundary(self):
-        paths = {"conn/docs/flow.js", "tools/ci-plan/test_plan.py", "docs/index.mdx"}
+        paths = {"conn/docs/flow.js", "tools/ci-plan/test_plan.py", "docs/index.mdx",
+                 "conn/apps/server/helpers/sdk-host/package-lock.json"}
         for limit in (len(paths), len(paths) - 1):
             with patch.object(surfaces, "LARGE_DIFF", limit):
                 self.assertEqual(planner.release_paths(self.workspace.root, paths),
