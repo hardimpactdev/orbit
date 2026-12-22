@@ -19,6 +19,7 @@ pub mod store;
 mod send_tests;
 
 use std::collections::BTreeMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -173,6 +174,8 @@ impl reqwest::dns::Resolve for GuardedResolver {
 pub struct ApiClient {
     http: reqwest::Client,
     max_body_bytes: usize,
+    #[cfg(test)]
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ApiClient {
@@ -204,10 +207,16 @@ impl ApiClient {
     }
 
     fn build(builder: reqwest::ClientBuilder) -> Result<Self, ApiClientError> {
-        let http = builder.build().map_err(ApiClientError::Build)?;
+        // Retire idle sockets before common 60s upstream limits. Keep reqwest's TCP defaults.
+        let http = builder
+            .pool_idle_timeout(Duration::from_secs(20))
+            .build()
+            .map_err(ApiClientError::Build)?;
         Ok(Self {
             http,
             max_body_bytes: MAX_BODY_BYTES,
+            #[cfg(test)]
+            attempts: Arc::default(),
         })
     }
 
@@ -254,8 +263,35 @@ impl ApiClient {
             builder = builder.body(body.clone());
         }
 
+        // A peer can close after receiving the request, even on a fresh socket.
+        // Only replay safe reads, and only before we have a response.
+        let retry = if matches!(method_name.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            builder.try_clone()
+        } else {
+            None
+        };
+        let attempt = async |builder: reqwest::RequestBuilder| {
+            #[cfg(test)]
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            builder.send().await
+        };
+        let mut sent = attempt(builder).await;
+        if let Err(error) = &sent
+            && let Some(retry) = retry
+            && is_connection_drop(error)
+        {
+            let Some(remaining) = timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+            else {
+                return ApiResponse::failure(url.as_str(), TIMEOUT_ERROR, elapsed());
+            };
+            sent = attempt(retry.timeout(remaining)).await;
+        }
+
         let result = async {
-            let mut response = builder.send().await?;
+            let mut response = sent?;
             let (bytes, size) = read_body(&mut response, self.max_body_bytes).await?;
             Ok::<_, reqwest::Error>((response, bytes, size))
         }
@@ -293,14 +329,7 @@ impl ApiClient {
                     duration_ms: elapsed(),
                 }
             }
-            Err(error) => {
-                let message = if error.is_timeout() {
-                    TIMEOUT_ERROR.to_owned()
-                } else {
-                    error_message(&error)
-                };
-                ApiResponse::failure(url.as_str(), message, elapsed())
-            }
+            Err(error) => ApiResponse::failure(url.as_str(), error_message(error), elapsed()),
         }
     }
 }
@@ -458,10 +487,52 @@ pub fn is_text_content_type(content_type: &str) -> bool {
     false
 }
 
-/// The error and its causes, as one line.
-fn error_message(error: &reqwest::Error) -> String {
-    let mut message = error.to_string();
+fn is_connection_drop(error: &reqwest::Error) -> bool {
+    if !error.is_request()
+        || error.is_connect()
+        || error.is_timeout()
+        || error.is_builder()
+        || error.is_redirect()
+        || error.is_body()
+        || error.is_decode()
+    {
+        return false;
+    }
+
     let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(http) = cause.downcast_ref::<hyper::Error>() {
+            if http.is_parse() {
+                return false;
+            }
+            if http.is_incomplete_message() || http.is_closed() {
+                return true;
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<io::Error>()
+            && matches!(
+                io.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionAborted
+            )
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// Keep credentials and query parameters out of transport diagnostics.
+fn error_message(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        return TIMEOUT_ERROR.to_owned();
+    }
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
         let text = cause.to_string();
         if !message.contains(&text) {
