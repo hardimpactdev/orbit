@@ -1002,6 +1002,14 @@ impl BrowserPanel {
         self.current_url()
     }
 
+    /// The page this tab controls and a handle on its commands, for an update handover.
+    #[must_use]
+    pub fn handover_page(&self) -> Option<(conn_web_proto::PageId, conn_web::proxy::PageClient)> {
+        let view = self.view.borrow();
+        let view = view.as_ref()?;
+        Some((view.page_id(), view.client()))
+    }
+
     /// The frame on screen now, so a placeholder can stand in for this page elsewhere.
     #[must_use]
     pub fn drawn_frame(&self) -> Option<Arc<RenderImage>> {
@@ -2957,7 +2965,7 @@ impl BrowserPanel {
 
         // Dispatch standard macOS Cmd+edit shortcuts directly to the focused frame.
         if let Some(edit_cmd) = crate::web_keyboard::standard_edit_command(ks) {
-            view.execute_edit_command(edit_cmd);
+            crate::web_keyboard::execute_edit_command(view, edit_cmd);
             cx.stop_propagation();
             return;
         }

@@ -1,0 +1,646 @@
+//! Who controls the handed-over pages: the outgoing app's `offer.json`, the one immutable
+//! `outcome.json`, the commit, the cutover and the rollback.
+//!
+//! Both processes race to publish `outcome.json` with `hard_link(tmp, outcome.json)`: the kernel
+//! lets exactly one link succeed (`EEXIST` for the other), even when a peer is stopped while it
+//! holds [`COMMIT_LOCK`]. The winner decides: `cutover_complete` (the new copy keeps the pages)
+//! or `cancel` (the outgoing app takes them back and retires the new copy).
+//!
+//! Lock order is strict: [`COMMIT_LOCK`] before [`INPUT_QUEUE_LOCK`]. A drain that takes the
+//! queue over goes through [`CommitLock::lock_queue`], so the order holds by construction. Every
+//! lock wait is bounded.
+//!
+//! [`INPUT_QUEUE_LOCK`]: conn_panel_browser::handover_queue::INPUT_QUEUE_LOCK
+
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use conn_panel_browser::handover_queue::{LockedQueue, QUEUE_LOCK_WAIT, QueuedRecord};
+use serde::{Deserialize, Serialize};
+
+use super::{DONE, GO, Go, Pid, Started, read_file, read_message, write_message};
+
+/// The outgoing app's offer, written before `open -n -g` and refreshed right before sealing.
+pub(crate) const OFFER: &str = "offer.json";
+/// The one immutable decision: [`Outcome`].
+pub(crate) const OUTCOME: &str = "outcome.json";
+/// The outgoing app stopped capturing input after DONE.
+pub(crate) const OUTGOING_QUIESCED: &str = "outgoing-quiesced.json";
+/// Taken for the commit and the cutover.
+pub(crate) const COMMIT_LOCK: &str = "commit.lock";
+
+/// The outgoing app's one absolute wait for `outcome.json` after DONE.
+pub(crate) const CUTOVER_TIMEOUT: Duration = Duration::from_secs(1);
+/// The outgoing app's one bounded look at DONE under [`COMMIT_LOCK`].
+pub(crate) const DONE_CHECK_WAIT: Duration = Duration::from_millis(500);
+/// How long the new copy waits for [`COMMIT_LOCK`].
+pub(crate) const COMMIT_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// How long the new copy waits for [`OUTGOING_QUIESCED`] (or the old process to exit, or an
+/// outcome): past the outgoing app's own deadline, so it never outlives it.
+pub(crate) const QUIESCED_WAIT: Duration = Duration::from_secs(3);
+/// How long the outgoing app's pages may take to seal their input.
+pub(crate) const SEAL_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long the outgoing app waits for a cancelled new copy to exit before it rolls back
+/// regardless (keeping the channel for it).
+pub(crate) const RETIRE_LIMIT: Duration = Duration::from_secs(5);
+
+/// The CEF host process: pid and start time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct HostIncarnation {
+    pub(crate) pid: u32,
+    pub(crate) start_time_us: u64,
+}
+
+impl HostIncarnation {
+    pub(crate) fn from_web(incarnation: conn_web::ipc::ProcessIncarnation) -> Self {
+        Self {
+            pid: incarnation.pid,
+            start_time_us: incarnation.start_time_us,
+        }
+    }
+
+    pub(crate) fn to_web(self) -> conn_web::ipc::ProcessIncarnation {
+        conn_web::ipc::ProcessIncarnation {
+            pid: self.pid,
+            start_time_us: self.start_time_us,
+        }
+    }
+}
+
+/// Whose page it is in the app.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PageOwner {
+    /// A Browser tab.
+    BrowserTab { tab: u64 },
+    /// A web panel, by its ledger key.
+    Panel { owner_panel_key: String },
+}
+
+/// One handed-over page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HandoverPageBinding {
+    pub(crate) owner: PageOwner,
+    pub(crate) page: u64,
+    /// The page has keyboard focus.
+    #[serde(default)]
+    pub(crate) focused: bool,
+    /// The page shows in the right panel (observed before READY).
+    #[serde(default)]
+    pub(crate) visible: bool,
+}
+
+/// `offer.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Offer {
+    /// The outgoing app, OS-verified.
+    pub(crate) outgoing: Started,
+    pub(crate) cef_host_incarnation: Option<HostIncarnation>,
+    pub(crate) handover_nonce: u64,
+    pub(crate) pages: Vec<HandoverPageBinding>,
+}
+
+impl Offer {
+    /// The pages, in order.
+    pub(crate) fn page_ids(&self) -> Vec<u64> {
+        self.pages.iter().map(|binding| binding.page).collect()
+    }
+}
+
+/// What `outcome.json` decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OutcomeKind {
+    CutoverComplete,
+    Cancel,
+}
+
+/// `outcome.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Outcome {
+    pub(crate) kind: OutcomeKind,
+    /// Who published it.
+    pub(crate) pid: u32,
+}
+
+/// What [`publish_outcome`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Published {
+    /// This process's outcome is the one.
+    Won,
+    /// Another was published first (`None`: it could not be read).
+    Lost(Option<Outcome>),
+}
+
+/// The published outcome, if any.
+pub(crate) fn read_outcome(dir: &Path) -> Option<Outcome> {
+    read_message(dir, OUTCOME)
+}
+
+/// Whether an outcome was published (readable or not).
+pub(crate) fn outcome_exists(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(OUTCOME)).is_ok()
+}
+
+/// Publishes `kind` as the one outcome: a whole private temporary file, then
+/// `hard_link(tmp, outcome.json)`, which fails with `EEXIST` for every publisher but the first.
+///
+/// # Errors
+///
+/// The channel's or the temporary file's error (then nothing was published).
+pub(crate) fn publish_outcome(dir: &Path, kind: OutcomeKind) -> io::Result<Published> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    super::verify_channel(dir)?;
+    let pid = std::process::id();
+    let tmp = dir.join(format!(
+        ".outcome.{pid}.{}.tmp",
+        super::new_nonce().unwrap_or_default()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let json = serde_json::to_vec(&Outcome { kind, pid }).map_err(io::Error::other)?;
+    let written = file.write_all(&json).and_then(|()| file.sync_all());
+    drop(file);
+    let linked = written.and_then(|()| std::fs::hard_link(&tmp, dir.join(OUTCOME)));
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(Published::Won),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(Published::Lost(read_outcome(dir)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// [`COMMIT_LOCK`], held until dropped.
+pub(crate) struct CommitLock {
+    dir: std::path::PathBuf,
+    _file: std::fs::File,
+}
+
+impl CommitLock {
+    /// Takes [`COMMIT_LOCK`], waiting at most `wait`.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::TimedOut`] when another process held it all along.
+    pub(crate) fn take(dir: &Path, wait: Duration) -> io::Result<Self> {
+        super::verify_channel(dir)?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            _file: conn_panel_browser::handover_queue::lock_within(dir, COMMIT_LOCK, wait)?,
+        })
+    }
+
+    /// Takes the input queue's lock while this one is held: the only way a take-over drain
+    /// locks the queue, so [`COMMIT_LOCK`] always comes first.
+    ///
+    /// # Errors
+    ///
+    /// As [`LockedQueue::lock`].
+    pub(crate) fn lock_queue(&self) -> io::Result<LockedQueue> {
+        LockedQueue::lock(&self.dir, QUEUE_LOCK_WAIT)
+    }
+}
+
+/// The pages the new copy observes and takes over.
+pub(crate) trait GuestPages {
+    /// Lifts read-only mode once and takes control of `pages` (a page the host no longer holds
+    /// is skipped).
+    fn promote(&mut self, pages: &[u64]);
+    /// Replays queued input on the promoted pages.
+    fn replay(&mut self, records: &[QueuedRecord]);
+}
+
+impl GuestPages for conn_panel_browser::handover_observer::ObserverSession {
+    fn promote(&mut self, pages: &[u64]) {
+        let ids: Vec<_> = pages
+            .iter()
+            .map(|page| conn_panel_browser::handover_observer::PageId(*page))
+            .collect();
+        let report = Self::promote(self, &ids);
+        super::note(format_args!(
+            "promote promoted={} unknown={} failed={}",
+            report.promoted.len(),
+            report.unknown.len(),
+            report.failed.len()
+        ));
+    }
+
+    fn replay(&mut self, records: &[QueuedRecord]) {
+        let sent = Self::replay(self, records);
+        super::note(format_args!("replay sent={sent}"));
+    }
+}
+
+/// The new copy's observer session, shared with its paint loop until the exclusive start
+/// takes it.
+pub(crate) type SharedSession = std::sync::Arc<
+    std::sync::Mutex<Option<conn_panel_browser::handover_observer::ObserverSession>>,
+>;
+
+/// The new copy's pages through its shared session; without one (no host, or none observed)
+/// there is nothing to promote or replay.
+pub(crate) struct SessionPages(pub(crate) Option<SharedSession>);
+
+impl GuestPages for SessionPages {
+    fn promote(&mut self, pages: &[u64]) {
+        if let Some(session) = &self.0
+            && let Ok(mut session) = session.lock()
+            && let Some(session) = session.as_mut()
+        {
+            GuestPages::promote(session, pages);
+        }
+    }
+
+    fn replay(&mut self, records: &[QueuedRecord]) {
+        if let Some(session) = &self.0
+            && let Ok(mut session) = session.lock()
+            && let Some(session) = session.as_mut()
+        {
+            GuestPages::replay(session, records);
+        }
+    }
+}
+
+/// How the new copy's commit ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitStep {
+    /// DONE is written; the cutover runs next.
+    Done,
+    /// The outgoing app took GO back, an outcome exists, or the lock stayed held: quit.
+    Refused,
+}
+
+/// The new copy commits: under [`COMMIT_LOCK`] it checks GO and that no outcome exists,
+/// promotes GO's pages, replays what the queue holds so far, writes DONE and lets go of the
+/// lock at once.
+pub(crate) fn guest_commit(dir: &Path, pages: &mut dyn GuestPages) -> CommitStep {
+    let Ok(lock) = CommitLock::take(dir, COMMIT_LOCK_WAIT) else {
+        return CommitStep::Refused;
+    };
+    if outcome_exists(dir) {
+        return CommitStep::Refused;
+    }
+    let Some(go) = read_message::<Go>(dir, GO) else {
+        return CommitStep::Refused;
+    };
+    pages.promote(&go.page_ids());
+    if let Ok(queue) = lock.lock_queue()
+        && let Ok(records) = queue.records()
+    {
+        pages.replay(&records);
+    }
+    let done = Pid {
+        pid: std::process::id(),
+    };
+    if write_message(dir, DONE, &done).is_err() {
+        return CommitStep::Refused;
+    }
+    drop(lock);
+    CommitStep::Done
+}
+
+/// How a take-over ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutoverResult {
+    /// This copy published `cutover_complete`: it keeps the pages.
+    Won,
+    /// The outgoing app's `cancel` (or another outcome) came first: quit, detaching.
+    Lost,
+}
+
+/// Closes the queue under `lock`, then replays everything in it.
+fn close_and_replay(lock: &CommitLock, pages: &mut dyn GuestPages) {
+    match lock.lock_queue() {
+        Ok(queue) => match queue.close_and_drain() {
+            Ok(records) => pages.replay(&records),
+            Err(err) => log::warn!("handover: could not drain the input queue: {err}"),
+        },
+        Err(err) => log::warn!("handover: could not lock the input queue: {err}"),
+    }
+}
+
+/// After DONE: waits (bounded) for the outgoing app to stop capturing (or exit), then under
+/// [`COMMIT_LOCK`] closes the queue, replays what is left, and races for `cutover_complete`.
+pub(crate) fn guest_cutover(
+    dir: &Path,
+    pages: &mut dyn GuestPages,
+    outgoing_gone: &dyn Fn() -> bool,
+    poll: Duration,
+) -> CutoverResult {
+    let started = Instant::now();
+    loop {
+        if outcome_exists(dir) {
+            return CutoverResult::Lost;
+        }
+        if read_file(dir, OUTGOING_QUIESCED).is_some() || outgoing_gone() {
+            break;
+        }
+        if started.elapsed() >= QUIESCED_WAIT {
+            // The outgoing app's own deadline has passed: it cancels (or died).
+            return CutoverResult::Lost;
+        }
+        std::thread::sleep(poll);
+    }
+    let Ok(lock) = CommitLock::take(dir, COMMIT_LOCK_WAIT) else {
+        return CutoverResult::Lost;
+    };
+    if outcome_exists(dir) {
+        return CutoverResult::Lost;
+    }
+    close_and_replay(&lock, pages);
+    let published = publish_outcome(dir, OutcomeKind::CutoverComplete);
+    drop(lock);
+    match published {
+        Ok(Published::Won) => CutoverResult::Won,
+        Ok(Published::Lost(_)) | Err(_) => CutoverResult::Lost,
+    }
+}
+
+/// The old process died without an outcome (before or after GO): under [`COMMIT_LOCK`] this
+/// copy wins `cutover_complete` first, then re-reads the pages (GO's, else the refreshed
+/// offer's), promotes them, and takes the queue over.
+pub(crate) fn guest_takeover(dir: &Path, pages: &mut dyn GuestPages) -> CutoverResult {
+    let Ok(lock) = CommitLock::take(dir, COMMIT_LOCK_WAIT) else {
+        return CutoverResult::Lost;
+    };
+    match publish_outcome(dir, OutcomeKind::CutoverComplete) {
+        Ok(Published::Won) => {}
+        Ok(Published::Lost(_)) | Err(_) => return CutoverResult::Lost,
+    }
+    let ids = read_message::<Go>(dir, GO)
+        .filter(|go| !go.pages.is_empty())
+        .map(|go| go.page_ids())
+        .or_else(|| read_message::<Offer>(dir, OFFER).map(|offer| offer.page_ids()))
+        .unwrap_or_default();
+    pages.promote(&ids);
+    close_and_replay(&lock, pages);
+    drop(lock);
+    CutoverResult::Won
+}
+
+/// How the outgoing app's handover ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutgoingEnd {
+    /// The new copy won `cutover_complete` and runs: quit, detaching.
+    QuitDetach,
+    /// This app keeps its pages: reclaim them and replay the queue. `retire_guest`: the new
+    /// copy may still run and is retired first (signalled only while its identity verifies).
+    Rollback { retire_guest: bool },
+}
+
+/// Resolves a cancel: publishes `cancel` unless an outcome exists. A guest that won
+/// `cutover_complete` is never signalled; if it already died this app reclaims instead.
+pub(crate) fn resolve_cancel(
+    dir: &Path,
+    started: Option<Started>,
+    alive: &dyn Fn(Started) -> bool,
+) -> OutgoingEnd {
+    let guest_alive = started.is_some_and(alive);
+    match publish_outcome(dir, OutcomeKind::Cancel) {
+        Ok(Published::Won) => OutgoingEnd::Rollback { retire_guest: true },
+        Ok(Published::Lost(Some(Outcome {
+            kind: OutcomeKind::CutoverComplete,
+            ..
+        }))) if guest_alive => OutgoingEnd::QuitDetach,
+        Ok(Published::Lost(Some(Outcome {
+            kind: OutcomeKind::CutoverComplete,
+            ..
+        }))) => OutgoingEnd::Rollback {
+            retire_guest: false,
+        },
+        // Our own earlier cancel, or one that cannot be read: this app keeps its pages.
+        Ok(Published::Lost(_)) => OutgoingEnd::Rollback { retire_guest: true },
+        Err(err) => {
+            log::warn!("handover: could not publish the cancel: {err}");
+            OutgoingEnd::Rollback { retire_guest: true }
+        }
+    }
+}
+
+/// The outgoing app after GO: waits for DONE (at most `done_timeout`), looks at it once under a
+/// bounded [`COMMIT_LOCK`], and when the verified new copy said DONE stops capturing
+/// (`quiesce`), writes [`OUTGOING_QUIESCED`] and waits once, up to one absolute
+/// [`CUTOVER_TIMEOUT`] deadline, for the outcome. Anything else cancels.
+pub(crate) fn outgoing_after_go(
+    dir: &Path,
+    started: Started,
+    alive: &dyn Fn(Started) -> bool,
+    quiesce: &mut dyn FnMut(),
+    done_timeout: Duration,
+    poll: Duration,
+) -> OutgoingEnd {
+    let sent = Instant::now();
+    while sent.elapsed() < done_timeout
+        && !super::committed(dir, started)
+        && !outcome_exists(dir)
+        && alive(started)
+    {
+        std::thread::sleep(poll);
+    }
+    let done = match CommitLock::take(dir, DONE_CHECK_WAIT) {
+        Ok(lock) => {
+            let done = super::committed(dir, started);
+            drop(lock);
+            done
+        }
+        Err(err) => {
+            super::note(format_args!("commit_lock timed_out error={err}"));
+            false
+        }
+    };
+    if done && alive(started) {
+        quiesce();
+        if let Err(err) = write_message(
+            dir,
+            OUTGOING_QUIESCED,
+            &Pid {
+                pid: std::process::id(),
+            },
+        ) {
+            log::warn!("handover: could not say quiesced: {err}");
+        }
+        // One absolute deadline, never restarted.
+        let deadline = Instant::now() + CUTOVER_TIMEOUT;
+        while Instant::now() < deadline && !outcome_exists(dir) {
+            std::thread::sleep(poll);
+        }
+    }
+    resolve_cancel(dir, Some(started), alive)
+}
+
+/// Waits for a cancelled new copy to exit: a grace, then `SIGTERM`, then `SIGKILL`, each only
+/// while `started` still names that process (re-verified right before the signal, never a
+/// reused pid) and only when `may_signal`. Gives up after [`RETIRE_LIMIT`]. Returns whether it
+/// is gone.
+pub(crate) fn retire_guest(
+    dir: &Path,
+    started: Option<Started>,
+    may_signal: bool,
+    poll: Duration,
+) -> bool {
+    let gone = || {
+        super::lock_free(dir, super::INCOMING_LOCK) && !started.is_some_and(super::process_matches)
+    };
+    let since = Instant::now();
+    let mut signals = 0_u32;
+    while !gone() {
+        if since.elapsed() >= RETIRE_LIMIT {
+            super::note("guest_retire gave_up=true");
+            return false;
+        }
+        if may_signal && signals < 2 && since.elapsed() >= super::CANCEL_GRACE * (signals + 1) {
+            if let Some(started) = started {
+                super::terminate(started, signals == 1);
+            }
+            signals += 1;
+        }
+        std::thread::sleep(poll);
+    }
+    super::note(format_args!(
+        "guest_gone ms={} signals={signals}",
+        since.elapsed().as_millis()
+    ));
+    true
+}
+
+/// The outgoing app's pages.
+pub(crate) trait OutgoingPages {
+    /// Takes each page back under a new epoch and reopens its input.
+    fn reclaim(&self);
+    /// Replays queued input with its replay ids.
+    fn replay(&self, records: &[QueuedRecord]);
+    /// Lets the host forget the handover's replay ids.
+    fn finalize(&self, handover_nonce: u64);
+}
+
+/// The outgoing app keeps its pages: once the new copy is gone (or given up on), reclaims every
+/// page, closes the queue under [`COMMIT_LOCK`] and replays it with its replay ids (the host
+/// skips any the new copy already applied), then finalizes. Returns whether the channel may be
+/// deleted (the new copy exited).
+pub(crate) fn rollback(
+    dir: &Path,
+    pages: &dyn OutgoingPages,
+    handover_nonce: u64,
+    guest_gone: bool,
+) -> bool {
+    pages.reclaim();
+    let records = match CommitLock::take(dir, COMMIT_LOCK_WAIT) {
+        Ok(lock) => lock
+            .lock_queue()
+            .and_then(|queue| queue.close_and_drain())
+            .unwrap_or_else(|err| {
+                log::warn!("handover: could not take the input queue back: {err}");
+                Vec::new()
+            }),
+        Err(err) => {
+            log::warn!("handover: could not take the commit lock for the rollback: {err}");
+            Vec::new()
+        }
+    };
+    pages.replay(&records);
+    pages.finalize(handover_nonce);
+    super::note(format_args!("rollback replayed={}", records.len()));
+    guest_gone
+}
+
+/// The outgoing app's live pages: each binding's page and a handle on its commands.
+pub(crate) struct ClientPages(pub(crate) Vec<(u64, conn_web::proxy::PageClient)>);
+
+impl ClientPages {
+    /// Freezes and seals every page's input. Returns how many sealed.
+    pub(crate) fn freeze_and_seal(&self) -> usize {
+        self.0
+            .iter()
+            .filter(
+                |(page, client)| match client.freeze_and_seal_input(SEAL_TIMEOUT) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        log::warn!("handover: page {page} did not seal: {err}");
+                        false
+                    }
+                },
+            )
+            .count()
+    }
+}
+
+impl OutgoingPages for ClientPages {
+    fn reclaim(&self) {
+        for (page, client) in &self.0 {
+            if let Err(err) = client.reclaim_controller_and_unfreeze() {
+                log::warn!("handover: page {page} was not reclaimed: {err}");
+                client.unfreeze();
+            }
+        }
+    }
+
+    fn replay(&self, records: &[QueuedRecord]) {
+        use conn_panel_browser::handover_queue::QueuedInput;
+        for record in records {
+            let Some((_, client)) = self.0.iter().find(|(page, _)| *page == record.page) else {
+                continue;
+            };
+            let replayed = match &record.input {
+                QueuedInput::Event { event } => client.replay_input(event.clone(), record.replay),
+                QueuedInput::Edit { command } => {
+                    client.replay_edit_command(*command, record.replay)
+                }
+            };
+            if let Err(err) = replayed {
+                log::warn!("handover: a queued input was not replayed: {err}");
+            }
+        }
+    }
+
+    fn finalize(&self, handover_nonce: u64) {
+        for (page, client) in &self.0 {
+            if let Err(err) = client.finalize_handover_replay(handover_nonce) {
+                log::debug!("handover: page {page} kept its replay ids: {err}");
+            }
+        }
+    }
+}
+
+/// A random handover nonce.
+pub(crate) fn new_handover_nonce() -> u64 {
+    use std::io::Read as _;
+    let mut bytes = [0_u8; 8];
+    let read =
+        std::fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut bytes));
+    if read.is_err() {
+        // Unique enough without the random source: the time and this process.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        return now ^ u64::from(std::process::id()).rotate_left(32);
+    }
+    u64::from_ne_bytes(bytes).max(1)
+}
+
+/// This process's OS-verified identity.
+pub(crate) fn own_identity() -> Started {
+    let pid = std::process::id();
+    Started {
+        pid,
+        start_time: super::process_start_time(pid).unwrap_or(0),
+    }
+}
+
+/// Whether `started` names a running process the OS verifies (a known, matching start time).
+pub(crate) fn verified_alive(started: Started) -> bool {
+    super::process_matches(started)
+}
+
+#[cfg(test)]
+#[cfg(target_os = "macos")]
+#[path = "cutover_tests.rs"]
+mod tests;

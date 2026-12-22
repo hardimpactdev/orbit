@@ -2408,6 +2408,21 @@ impl WebPanelHost {
         self.load_failure.as_ref()
     }
 
+    /// The panel's ledger key (`owner \u{1f} panel id`).
+    #[must_use]
+    pub fn owner_panel_key(&self) -> &str {
+        &self.owner_panel_key
+    }
+
+    /// The page the panel controls and a handle on its commands, for an update handover.
+    #[must_use]
+    pub fn handover_page(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<(conn_web_proto::PageId, conn_web::proxy::PageClient)> {
+        self.surface.read(cx).handover_page()
+    }
+
     /// The frame the page drew last, so a placeholder can stand in for it elsewhere.
     #[must_use]
     pub fn drawn_frame(&self, cx: &gpui_kit::App) -> Option<Arc<gpui_kit::RenderImage>> {

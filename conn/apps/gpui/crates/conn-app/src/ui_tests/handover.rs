@@ -112,3 +112,60 @@ fn the_mask_goes_once_another_tab_shows(cx: &mut TestAppContext) {
     let held = cx.update(|cx| panel.update(cx, |panel, cx| panel.settle_handover_mask(false, cx)));
     assert!(!held, "the Files tab has no page to wait for");
 }
+
+fn observer_frame(width: u32, height: u32) -> conn_web::FrameSnapshot {
+    conn_web::FrameSnapshot {
+        generation: 1,
+        width,
+        height,
+        bgra: [40, 50, 60, 255].repeat((width * height) as usize),
+    }
+}
+
+#[gpui_kit::test]
+fn a_handover_guest_paints_its_observer_frame_before_the_png(cx: &mut TestAppContext) {
+    let _browser_mode = crate::panels::set_test_declarative_browser_enabled(Some(false));
+    let _state = TestHandover::incoming();
+    let (window, app) = mount_two_thread_app(cx);
+    let panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    // A ring at generation 1 with no pixels yet is not a frame: nothing to paint.
+    assert!(
+        crate::panels::observer_image(conn_web::FrameSnapshot {
+            generation: 1,
+            width: 0,
+            height: 0,
+            bgra: Vec::new(),
+        })
+        .is_none()
+    );
+    let image = crate::panels::observer_image(observer_frame(2, 2)).expect("rendered frame");
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_handover_mask(mask(), cx);
+            panel.set_observer_frame(11, image, cx);
+        });
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.open_browser_tab("https://observed.example/".into(), false, cx);
+        });
+    });
+    render_frames(cx, window);
+    assert!(cx.read(|cx| panel.read(cx).observer_painted()));
+    assert!(
+        shows(cx, window, "right-panel-handover-observer"),
+        "the observed page paints live in the surface's place"
+    );
+    assert!(!shows(cx, window, "right-panel-handover-mask"));
+    assert_eq!(
+        cx.read(|cx| panel.read(cx).browser_count_for_test()),
+        0,
+        "no Chromium surface of its own mounts while the old process runs"
+    );
+
+    // No rendered frame in time: the PNG stands in again.
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.clear_observer_frame(cx)));
+    render_frames(cx, window);
+    assert!(!cx.read(|cx| panel.read(cx).observer_painted()));
+    assert!(!shows(cx, window, "right-panel-handover-observer"));
+    assert!(shows(cx, window, "right-panel-handover-mask"));
+}

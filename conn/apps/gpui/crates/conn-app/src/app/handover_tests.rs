@@ -452,3 +452,186 @@ fn a_flush_back_to_the_written_layout_beats_a_write_in_flight(cx: &mut TestAppCo
         "B, superseded, never lands over the flushed A"
     );
 }
+
+/// A CEF host stand-in that counts attaches and finalizations.
+#[derive(Default)]
+struct FakeLog {
+    attaches: std::sync::atomic::AtomicUsize,
+    finalized: std::sync::atomic::AtomicUsize,
+}
+
+struct FakeHost(std::sync::Arc<FakeLog>);
+struct FakePage(std::sync::Arc<FakeLog>);
+
+const FAKE_HOST: conn_web::ipc::ProcessIncarnation = conn_web::ipc::ProcessIncarnation {
+    pid: 4,
+    start_time_us: 44,
+};
+
+impl conn_panel_browser::handover_observer::ObservedPage for FakePage {
+    fn latest_frame(&self) -> Option<conn_web::FrameSnapshot> {
+        None
+    }
+    fn promote(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn replay(
+        &self,
+        _input: &conn_panel_browser::handover_queue::QueuedInput,
+        _replay: conn_panel_browser::handover_observer::ReplayId,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn finalize(&self, _nonce: u64) -> Result<(), String> {
+        self.0
+            .finalized
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+    fn into_host_view(self: Box<Self>) -> Option<conn_web::host_runtime::HostView> {
+        None
+    }
+}
+
+impl conn_panel_browser::handover_observer::ObserverHost for FakeHost {
+    fn connect_read_only(&self) -> Result<Option<conn_web::ipc::ProcessIncarnation>, String> {
+        Ok(Some(FAKE_HOST))
+    }
+    fn observe(
+        &self,
+        _expected: conn_web::ipc::ProcessIncarnation,
+        _page: conn_panel_browser::handover_observer::PageId,
+    ) -> Result<
+        Box<dyn conn_panel_browser::handover_observer::ObservedPage>,
+        conn_panel_browser::handover_observer::ObserveError,
+    > {
+        self.0
+            .attaches
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(Box::new(FakePage(std::sync::Arc::clone(&self.0))))
+    }
+    fn end_read_only_for_commit(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[gpui_kit::test]
+fn a_handover_guest_holds_the_outgoing_lock_before_finalizing_and_releasing(
+    cx: &mut TestAppContext,
+) {
+    use conn_panel_browser::handover_observer::{ObserverSession, PageId};
+    use std::sync::atomic::Ordering;
+    let _state = TestHandover::incoming();
+    let (_window, app) = mount(cx, None);
+    let log = std::sync::Arc::new(FakeLog::default());
+    let mut session = ObserverSession::open(
+        std::sync::Arc::new(FakeHost(std::sync::Arc::clone(&log))),
+        FAKE_HOST,
+        &[PageId(5)],
+    )
+    .expect("observed");
+    session.promote(&[PageId(5)]);
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = handover::channel_dir(temp.path(), 3, "ab");
+    handover::create_channel(&dir).expect("channel");
+    let lock = handover::hold_lock(&dir, handover::OUTGOING_LOCK).expect("lock");
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_handover_observer_for_test(session, Some(lock))
+        });
+    });
+    outgoing_gone(cx, &app);
+    cx.run_until_parked();
+    let steps = cx.read(|cx| app.read(cx).handover.exclusive_steps.clone());
+    assert_eq!(
+        steps,
+        vec![
+            "outgoing_lock",
+            "finalize",
+            "release_hold",
+            "delete_channel"
+        ],
+        "the old process's lock is held before anything exclusive, and the channel goes last"
+    );
+    assert_eq!(log.finalized.load(Ordering::Acquire), 1);
+    assert_eq!(
+        log.attaches.load(Ordering::Acquire),
+        1,
+        "the promoted page is reused, never attached twice"
+    );
+    assert!(!handover::outgoing_alive());
+}
+
+#[gpui_kit::test]
+fn a_cancelled_handover_guest_quits_detached_and_keeps_the_channel(cx: &mut TestAppContext) {
+    use crate::handover::cutover::{self, OutcomeKind, Published};
+    let _state = TestHandover::incoming();
+    let (window, app) = mount(cx, None);
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = handover::channel_dir(temp.path(), 3, "cd");
+    handover::create_channel(&dir).expect("channel");
+    // The outgoing app still runs and holds its lock.
+    let _outgoing = handover::hold_lock(&dir, handover::OUTGOING_LOCK).expect("lock");
+    assert_eq!(
+        cutover::publish_outcome(&dir, OutcomeKind::Cancel).expect("cancel"),
+        Published::Won
+    );
+    let left = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.guest_left_alone(&dir, window, cx))
+        })
+        .expect("window");
+    assert!(left);
+    assert_eq!(
+        cx.read(|cx| app.read(cx).host_quit_mode),
+        crate::runtime_warmup::HostQuitMode::Detach,
+        "a cancelled guest only observed the host: it detaches"
+    );
+    assert!(
+        dir.exists(),
+        "the outgoing app deletes the channel once the guest is gone"
+    );
+    assert!(handover::waiting(), "it never took over");
+}
+
+#[gpui_kit::test]
+fn a_handover_quit_keeps_shutdown_unless_the_guest_won(cx: &mut TestAppContext) {
+    use crate::handover::cutover::{self, OutcomeKind};
+    let _state = TestHandover::outgoing();
+    let (_window, app) = mount(cx, None);
+    let quit = |cx: &mut TestAppContext, channel: Option<PathBuf>| {
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.host_quit_mode = crate::runtime_warmup::HostQuitMode::Shutdown;
+                app.handover.channel = channel;
+                app.cancel_handover_on_quit();
+                app.host_quit_mode
+            })
+        })
+    };
+    // Cmd+Q with no handover: Shutdown.
+    assert_eq!(
+        quit(cx, None),
+        crate::runtime_warmup::HostQuitMode::Shutdown
+    );
+
+    // Cmd+Q while the new copy still starts: the cancel wins, and the host shuts down.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = handover::channel_dir(temp.path(), 3, "ef");
+    handover::create_channel(&dir).expect("channel");
+    assert_eq!(
+        quit(cx, Some(dir.clone())),
+        crate::runtime_warmup::HostQuitMode::Shutdown
+    );
+    assert!(!dir.exists(), "no guest holds it: the channel goes");
+
+    // The new copy already won `cutover_complete` and runs: never shut its host down.
+    let dir = handover::channel_dir(temp.path(), 3, "ab");
+    handover::create_channel(&dir).expect("channel");
+    handover::write_message(&dir, handover::STARTED, &cutover::own_identity()).expect("started");
+    cutover::publish_outcome(&dir, OutcomeKind::CutoverComplete).expect("won");
+    assert_eq!(
+        quit(cx, Some(dir)),
+        crate::runtime_warmup::HostQuitMode::Detach
+    );
+}

@@ -649,6 +649,14 @@ impl IsolatedSurface {
         self.load_state.failure()
     }
 
+    /// The page this surface controls and a handle on its commands, for an update handover.
+    #[must_use]
+    pub fn handover_page(&self) -> Option<(conn_web_proto::PageId, conn_web::proxy::PageClient)> {
+        let view = self.view.borrow();
+        let view = view.as_ref()?;
+        Some((view.page_id(), view.client()))
+    }
+
     /// The frame on screen now, so a placeholder can stand in for this page elsewhere.
     #[must_use]
     pub fn drawn_frame(&self) -> Option<Arc<RenderImage>> {
@@ -1106,6 +1114,12 @@ impl IsolatedSurface {
             let pending = cx.background_executor().spawn(async move {
                 let runtime = HostRuntime::global();
                 if let Some((incarnation, page)) = reattach {
+                    // A page a handover already promoted for this copy is reused as is.
+                    if let Some(view) =
+                        crate::handover_observer::take_promoted_view(incarnation, page)
+                    {
+                        return (Ok(view), Some(true));
+                    }
                     match runtime.attach_view_for_incarnation(incarnation, page, rect, scale) {
                         Ok(view) => return (Ok(view), Some(true)),
                         Err(err) => {
@@ -1377,7 +1391,7 @@ impl IsolatedSurface {
 
         // Standard macOS Cmd+edit shortcuts go straight to the focused frame.
         if let Some(command) = crate::web_keyboard::standard_edit_command(ks) {
-            view.execute_edit_command(command);
+            crate::web_keyboard::execute_edit_command(view, command);
             cx.stop_propagation();
             return;
         }
