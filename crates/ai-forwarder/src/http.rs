@@ -3,15 +3,21 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Context as _, Result};
-use http_body_util::{BodyExt as _, Full, Limited, combinators::UnsyncBoxBody};
+use futures::TryStreamExt as _;
+use http_body_util::{
+    BodyExt as _, Full, LengthLimitError, Limited, StreamBody, combinators::UnsyncBoxBody,
+};
 use hyper::{
     HeaderMap, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Body as _, Bytes, Frame, Incoming},
     header::{self, HeaderValue},
     service::service_fn,
 };
@@ -27,16 +33,20 @@ use tokio::{
 
 use crate::{
     CredentialClient, CredentialDecision, InstanceCredential, NODE_PROOF, PORT, RELAY_PATH, Route,
-    Snapshot, TaskGuardClient, TaskGuardDecision, authenticate, route,
+    Snapshot, TaskGuardClient, TaskGuardDecision, annotation_route, authenticate, route,
     task_guard::{CredentialVerifier, TaskGuards},
 };
 
+// Match Hub's screenshot limit and upload window.
+const MAX_SCREENSHOT: usize = 8 * 1024 * 1024;
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_JSON: usize = 32 * 1024 * 1024;
 /// Maximum time to read a client's JSON request body so a slow body cannot pin a connection slot.
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The bridge's connections: model responses stream for minutes, so only headers and request bodies have deadlines.
 const LIMITS: Limits = Limits::new(512, Duration::from_secs(10));
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+type AnnotationBody = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Conn and task runners pass these values to Claude, Codex, Grok, and Antigravity. The token is only a bridge
 /// credential.
@@ -253,6 +263,7 @@ pub struct Forwarder {
     snapshot: watch::Receiver<Option<Snapshot>>,
     task_guards: Arc<dyn TaskGuards>,
     relay: Client<HttpConnector, Full<Bytes>>,
+    annotations: Client<HttpConnector, AnnotationBody>,
     body_read_timeout: Duration,
     live: Option<IdentityCheck>,
     peers: Option<PeerResolver>,
@@ -349,6 +360,7 @@ impl Forwarder {
         proof.set_sensitive(true);
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(5)));
+        let annotations = Client::builder(TokioExecutor::new()).build(connector.clone());
         let relay = Client::builder(TokioExecutor::new()).build(connector);
         Ok(Self {
             authentication,
@@ -356,6 +368,7 @@ impl Forwarder {
             snapshot,
             task_guards,
             relay,
+            annotations,
             body_read_timeout: BODY_READ_TIMEOUT,
             live: None,
             peers: None,
@@ -460,6 +473,94 @@ impl Forwarder {
         }
     }
 
+    async fn forward_annotation(
+        &self,
+        parts: hyper::http::request::Parts,
+        body: Incoming,
+        container: &str,
+    ) -> Response<Body> {
+        let Some(id) = container
+            .strip_prefix("instance-")
+            .and_then(|id| id.parse::<i64>().ok())
+            .filter(|&id| id > 0)
+        else {
+            return refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
+        };
+        let Some(origin) = self.snapshot.borrow().as_ref().and_then(|s| s.origin) else {
+            return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
+        };
+        let Some(path) = parts.uri.path_and_query() else {
+            return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
+        };
+        let upload = parts.method == hyper::Method::PUT;
+        let (limit, deadline) = if upload {
+            (MAX_SCREENSHOT, UPLOAD_TIMEOUT)
+        } else {
+            (MAX_JSON, self.body_read_timeout)
+        };
+        let too_large = || {
+            refusal(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                if upload {
+                    "annotation_asset.too_large"
+                } else {
+                    "invalid_model_body"
+                },
+            )
+        };
+        // Incoming knows the exact length for fixed-length requests.
+        if usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX) > limit {
+            return too_large();
+        }
+
+        // Hyper drives the body on its connection task. Track a local limit failure
+        // separately from a broken Hub connection, and never relay guest trailers.
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&exceeded);
+        let data = Limited::new(body, limit)
+            .into_data_stream()
+            .inspect_err(move |err| flag.store(err.is::<LengthLimitError>(), Ordering::Relaxed))
+            .map_ok(Frame::data);
+        let mut upstream = Request::new(StreamBody::new(data).boxed_unsync());
+        let Ok(uri) = format!("http://{origin}{path}").parse() else {
+            return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
+        };
+        *upstream.uri_mut() = uri;
+        *upstream.method_mut() = parts.method;
+        let headers = upstream.headers_mut();
+        *headers = pick_headers(
+            &parts.headers,
+            &[
+                "content-type",
+                "content-length",
+                "transfer-encoding",
+                "accept",
+                "idempotency-key",
+            ],
+        );
+        headers.insert(NODE_PROOF, self.proof.clone());
+        headers.insert("x-orbit-instance", HeaderValue::from(id));
+        let response =
+            match tokio::time::timeout(deadline, self.annotations.request(upstream)).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(_)) if exceeded.load(Ordering::Relaxed) => return too_large(),
+                Ok(Err(_)) => return refusal(StatusCode::BAD_GATEWAY, "model_relay_unavailable"),
+                Err(_) => return refusal(StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
+            };
+        let (mut output, body) = response.into_parts();
+        output.headers = pick_headers(
+            &output.headers,
+            &[
+                "content-type",
+                "content-length",
+                "cache-control",
+                "retry-after",
+                "x-request-id",
+            ],
+        );
+        Response::from_parts(output, body.boxed_unsync())
+    }
+
     async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let (container, verified_tag) = match self.authenticate(&parts.headers, peer).await {
@@ -467,6 +568,9 @@ impl Forwarder {
             Err(refused) => return refused,
         };
         let container = container.as_str();
+        if annotation_route(&parts.method, &parts.uri) {
+            return self.forward_annotation(parts, body, container).await;
+        }
         let Some(route) = route(&parts.method, &parts.uri) else {
             return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
         };
