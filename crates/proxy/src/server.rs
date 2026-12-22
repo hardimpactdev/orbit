@@ -21,8 +21,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use crate::policy::{
-    DenyReason, DomainPolicy, Ipv4Cidr, PolicyMap, UpstreamProxy, check_target_host,
-    filter_resolved_addrs, normalize_host,
+    CheckedHost, DenyReason, DomainMode, DomainPolicy, Ipv4Cidr, PolicyMap, UpstreamProxy,
+    check_target_host, filter_resolved_addrs, normalize_host,
 };
 
 /// Default timeout for opening an upstream TCP connection or parent `CONNECT` handshake.
@@ -95,6 +95,8 @@ pub struct Config {
     pub policy_dir: std::path::PathBuf,
     /// Extensible in-memory per-Instance domain policy map.
     pub policies: PolicyMap,
+    /// Domain allow-list mismatches are refused by default.
+    pub domain_mode: DomainMode,
     /// Timeout applied to upstream TCP connections and parent `CONNECT` handshakes.
     pub connect_timeout: Duration,
     /// How many client connections are served at once; further clients wait in the listen backlog.
@@ -116,6 +118,7 @@ impl Config {
             owner_dir: "/run/orbit-proxy".into(),
             policy_dir: "/var/lib/orbit-proxy".into(),
             policies: crate::policy::empty_policy_map(),
+            domain_mode: DomainMode::Enforce,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
         }
@@ -129,15 +132,27 @@ struct SharedState {
     owner_dir: std::path::PathBuf,
     policy_dir: std::path::PathBuf,
     policies: PolicyMap,
+    domain_mode: DomainMode,
     snapshot: std::sync::Mutex<crate::policy::Loaded>,
     connect_timeout: Duration,
     dialer: Arc<dyn Dialer>,
+}
+
+impl SharedState {
+    fn log_target(&self, uri: &Uri) -> String {
+        match self.domain_mode {
+            DomainMode::Enforce => uri.to_string(),
+            // The Mac job records hosts only. URLs can contain signed paths or query strings.
+            DomainMode::LogOnly => uri.host().unwrap_or("-").to_owned(),
+        }
+    }
 }
 
 /// Runs the proxy until `shutdown` resolves, serving connections accepted from `listener`.
 ///
 /// # Errors
 ///
+/// Log-only mode needs direct address validation and cannot use a parent proxy.
 /// Returns the `accept` error once the listener can no longer accept connections. Transient
 /// `accept` errors (file descriptor exhaustion, aborted connections) back off and keep serving.
 pub async fn serve_listener(
@@ -146,6 +161,12 @@ pub async fn serve_listener(
     dialer: Arc<dyn Dialer>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    if config.domain_mode == DomainMode::LogOnly && config.upstream_proxy.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log-only egress requires direct dialing",
+        ));
+    }
     let mut snapshot = crate::policy::Loaded::default();
     snapshot.refresh(&config.policy_dir, &config.policies)?;
     let state = Arc::new(SharedState {
@@ -155,6 +176,7 @@ pub async fn serve_listener(
         owner_dir: config.owner_dir,
         policy_dir: config.policy_dir,
         policies: config.policies,
+        domain_mode: config.domain_mode,
         snapshot: std::sync::Mutex::new(snapshot),
         connect_timeout: config.connect_timeout,
         dialer,
@@ -214,7 +236,7 @@ async fn handle_request(
             Some(AccessLog::new(
                 client_ip,
                 req.method().as_str(),
-                req.uri().to_string(),
+                state.log_target(req.uri()),
                 StatusCode::FORBIDDEN,
                 "-",
             )),
@@ -235,7 +257,7 @@ async fn handle_connect(
     state: Arc<SharedState>,
     slot: Slot,
 ) -> Response<ProxyBody> {
-    let target = req.uri().to_string();
+    let target = state.log_target(req.uri());
     let Some((host, port)) = parse_connect_authority(req.uri()) else {
         return text_response(
             StatusCode::BAD_REQUEST,
@@ -251,8 +273,8 @@ async fn handle_connect(
     };
     let authority = format!("{host}:{port}");
 
-    let literal_v4 = match check_target_host(policy, &host, &state.private_tlds) {
-        Ok(v4) => v4,
+    let checked = match check_target_host(policy, state.domain_mode, &host, &state.private_tlds) {
+        Ok(checked) => checked,
         Err(DenyReason::DomainPolicyDenied) => return domain_denied(identity, &host),
         Err(reason) => {
             log_deny(client_ip, "CONNECT", &authority, reason);
@@ -282,7 +304,7 @@ async fn handle_connect(
         .await;
     }
 
-    let addrs = match resolve_direct(&state, literal_v4, &host, port).await {
+    let addrs = match resolve_direct(&state, identity, checked, &host, port).await {
         Ok(addrs) => addrs,
         Err(DirectError::Denied(reason)) => {
             log_deny(client_ip, "CONNECT", &authority, reason);
@@ -528,7 +550,7 @@ async fn handle_http(
     state: Arc<SharedState>,
 ) -> Response<ProxyBody> {
     let method_str = req.method().as_str().to_owned();
-    let target = req.uri().to_string();
+    let target = state.log_target(req.uri());
 
     let Some(parsed) = parse_http_target(req.uri()) else {
         return text_response(
@@ -544,24 +566,25 @@ async fn handle_http(
         );
     };
 
-    let literal_v4 = match check_target_host(policy, &parsed.host, &state.private_tlds) {
-        Ok(v4) => v4,
-        Err(DenyReason::DomainPolicyDenied) => return domain_denied(identity, &parsed.host),
-        Err(reason) => {
-            log_deny(client_ip, &method_str, &target, reason);
-            return text_response(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                Some(AccessLog::new(
-                    client_ip,
-                    method_str,
-                    target,
+    let checked =
+        match check_target_host(policy, state.domain_mode, &parsed.host, &state.private_tlds) {
+            Ok(checked) => checked,
+            Err(DenyReason::DomainPolicyDenied) => return domain_denied(identity, &parsed.host),
+            Err(reason) => {
+                log_deny(client_ip, &method_str, &target, reason);
+                return text_response(
                     StatusCode::FORBIDDEN,
-                    "-",
-                )),
-            );
-        }
-    };
+                    "forbidden",
+                    Some(AccessLog::new(
+                        client_ip,
+                        method_str,
+                        target,
+                        StatusCode::FORBIDDEN,
+                        "-",
+                    )),
+                );
+            }
+        };
 
     let (upstream_stream, dest, use_absolute_uri) = if let Some(parent) = &state.upstream_proxy {
         match connect_parent(parent, state.connect_timeout).await {
@@ -588,7 +611,8 @@ async fn handle_http(
             }
         }
     } else {
-        let addrs = match resolve_direct(&state, literal_v4, &parsed.host, parsed.port).await {
+        let addrs = match resolve_direct(&state, identity, checked, &parsed.host, parsed.port).await
+        {
             Ok(addrs) => addrs,
             Err(DirectError::Denied(reason)) => {
                 log_deny(client_ip, &method_str, &target, reason);
@@ -737,24 +761,37 @@ enum DirectError {
 
 async fn resolve_direct(
     state: &SharedState,
-    literal_v4: Option<std::net::Ipv4Addr>,
+    identity: crate::identity::Identity,
+    checked: CheckedHost,
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, DirectError> {
-    if let Some(v4) = literal_v4 {
-        return Ok(vec![SocketAddr::from((v4, port))]);
-    }
-    let resolved = state
-        .dialer
-        .resolve(host.to_owned(), port)
-        .await
-        .map_err(DirectError::ResolveFailed)?;
-    let allowed = filter_resolved_addrs(&resolved).map_err(DirectError::Denied)?;
+    let allowed = if let Some(v4) = checked.literal {
+        vec![SocketAddr::from((v4, port))]
+    } else {
+        let resolved = state
+            .dialer
+            .resolve(host.to_owned(), port)
+            .await
+            .map_err(DirectError::ResolveFailed)?;
+        filter_resolved_addrs(&resolved).map_err(DirectError::Denied)?
+    };
     if allowed.is_empty() {
         return Err(DirectError::ResolveFailed(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             "DNS returned no IPv4 addresses",
         )));
+    }
+    if checked.unlisted
+        && let crate::identity::Identity::Instance(instance) = identity
+    {
+        tracing::warn!(
+            event = "proxy.would_deny",
+            instance,
+            host,
+            reason = %format_args!("{} (log-only)", DenyReason::DomainPolicyDenied),
+            "egress request allowed"
+        );
     }
     Ok(allowed)
 }

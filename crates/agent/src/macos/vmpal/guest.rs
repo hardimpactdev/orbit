@@ -12,15 +12,15 @@
 //!
 //! - `/srv/workspace`, writable by the guest account (the template maps `/srv` through `/etc/synthetic.conf`). It may
 //!   be absent or empty; `instance.create` makes it and checks the repository out there.
-//! - Conn Server, the signed released bundle at `~/`[`GUEST_CONN_USER_BINARY`] (or [`GUEST_CONN_SYSTEM_BINARY`]; a
-//!   template from before the bundle may still carry [`GUEST_CONN_LEGACY_BINARY`]), with its state in
-//!   [`GUEST_CONN_STATE`], run by the per-user LaunchAgent
-//!   [`GUEST_CONN_LAUNCH_AGENT`] on `127.0.0.1:3773`. The agent's job reads `~/.config/orbit/model.env` when it
-//!   starts; `instance.create` writes that file and then restarts the job with `launchctl kickstart -k`. The state
+//! - The signed Conn Server bundle in `~/Applications` with executable [`GUEST_CONN_USER_BINARY`]. At create time
+//!   the clone follows the host's released bundle. A missing user bundle fails creation. The per-user LaunchAgent
+//!   [`GUEST_CONN_LAUNCH_AGENT`] runs that executable on `127.0.0.1:3773` with state in [`GUEST_CONN_STATE`].
+//!   The job reads `~/.config/orbit/model.env` when it starts. Creation restarts it on fresh state. The state
 //!   folder's parent, `/opt/conn-server`, is owned by the guest account: the restart removes and recreates the state
 //!   folder (`0700`) without administrator rights, so every clone gets its own environment id and signing keys.
 //! - Node.js 22.3 or later on the job's `PATH`, which Conn Server needs.
-//! - `/usr/bin/git` (the Command Line Tools), `/usr/bin/curl`, `/bin/bash` and `/bin/launchctl`.
+//! - The Command Line Tools provide `/usr/bin/git` and `/usr/bin/python3` (for the listener's `proc_pidpath` check).
+//!   The guest also needs `curl`, `bash`, `launchctl`, `ditto`, `codesign`, `shasum` and `lsof`.
 //! - No Git identity: `instance.create` sets `user.name` and `user.email` in the checkout's own Git configuration,
 //!   so the task agent's commits work. The host's Git calls in the guest use none of it.
 //! - Codex and the other model clients read `~/.codex/config.toml` and `~/.config/orbit/model.env`, which

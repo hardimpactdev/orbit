@@ -1,13 +1,13 @@
 //! Puts a task's task instance to sleep once the task only waits on its open pull request (`task/park-and-wake`), so
 //! a waiting task holds no task slot: core counts only awake task instances against a node's `task_slots`, and the
-//! sleep's power change wakes the start queue.
+//! sleep's power change wakes the start queue. A stopped Mac VM returns its host slot to the shared pool.
 //!
 //! Nothing polls and no timer runs. The extension looks at parking after each step that can leave a task only
 //! waiting: a publication or republication that ends ([`crate::publish::schedule`]), the end of a wake
 //! ([`crate::wake`]), a merge round refused because its base was already tried, and once per open task at Gateway
 //! start. A step that is still running ends at one of these.
 //!
-//! The sleep is core's freeze-only `instance.sleep`: the container is frozen or keeps running, never stopped, so the
+//! Core stops a Mac VM. On Linux, freeze-only `instance.sleep` freezes the container or leaves it running, so the
 //! agents' Conn threads survive for the next round. A sleep that does not happen (the memory does not fit in swap, an
 //! Operation holds the task instance, the node is offline or its agent lacks the freeze-only sleep) leaves the task
 //! awake on its slot and unflagged; the next of those steps tries again.
@@ -182,7 +182,15 @@ async fn finish(
         refused(task, instance, &code);
         return Ok(false);
     }
-    tasks::transaction(async { workflow::changed(task).await }).await?;
+    let released = tasks::transaction(async {
+        let released = store::release_parked_slot(task, instance).await?;
+        workflow::changed(task).await?;
+        Ok(released)
+    })
+    .await?;
+    if released {
+        crate::queue::wake(host).await;
+    }
     tracing::info!(task, instance, "Parked the waiting task's task instance");
     Ok(true)
 }
@@ -196,7 +204,7 @@ fn refused(task: i64, instance: i64, code: &str) {
     );
 }
 
-/// Task `task`'s awake Linux task instance when the task only waits on its open pull request or on
+/// Task `task`'s awake task instance when the task only waits on its open pull request or on
 /// human attention with no active turn/check/publication in flight, read under the task lock;
 /// `None` when anything is pending or running, or the task must stay awake.
 async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
@@ -224,11 +232,9 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     let Some(binding) = store::task_instance(task).await? else {
         return Ok(None);
     };
-    // A macOS task VM cannot sleep and keeps its slot; a requested wake runs or waits for `task:start`.
     // A running wake, also one only `task:wake` asked for, keeps the task instance awake until it ends.
     // A pending automatic stall retry also keeps the task instance awake so we don't freeze and thaw it.
-    if binding.host.is_some()
-        || store::wake_requested(task).await?
+    if store::wake_requested(task).await?
         || crate::wake::running(host, task).await?.is_some()
         || crate::retries::pending_stalled_turn(task).await?
     {

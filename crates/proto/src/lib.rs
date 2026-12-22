@@ -51,6 +51,7 @@ pub mod object;
 pub mod pki;
 pub mod polar_release;
 pub mod production;
+pub mod provider_template;
 pub mod remote_control;
 pub mod replica;
 pub mod role_settings;
@@ -183,17 +184,9 @@ pub const DNS_CONVERGE_CAPABILITY: &str = "dns.converge";
 /// `macos.polar_release` (`phase = "prepare"`).
 pub use polar_release::POLAR_CI_ARTIFACT_CAPABILITY;
 
-/// The agent supports multi-app Polar iOS delivery (`app != commander`, per-app ledgers/config
-/// directories, and nested `.appex` extensions).
-pub use polar_release::POLAR_MULTI_APP_CAPABILITY;
-
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
-pub const CAPABILITIES: &[&str] = &[
-    DNS_CONVERGE_CAPABILITY,
-    POLAR_CI_ARTIFACT_CAPABILITY,
-    POLAR_MULTI_APP_CAPABILITY,
-];
+pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY];
 
 pub const ROLES: &[&str] = &[
     "gateway",
@@ -392,6 +385,10 @@ pub mod action {
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
     pub const NODE_CONVERGE: &str = "node.converge";
+    /// Read-only VMPal inspection, refresh and fenced cleanup. See [`crate::provider_template`].
+    pub const PROVIDER_TEMPLATE_INSPECT: &str = "provider_template.inspect";
+    pub const PROVIDER_TEMPLATE_REFRESH: &str = "provider_template.refresh";
+    pub const PROVIDER_TEMPLATE_RECONCILE: &str = "provider_template.reconcile";
     pub const NODE_APT_UPGRADE: &str = "node.apt_upgrade";
     /// Params `{"pki": {root, intermediate, key}}`. The node's new intermediate CA under the same Fleet Root CA, before
     /// the old one runs out: the agent records it, writes it into Caddy's storage and has Caddy read it again. Nothing

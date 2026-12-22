@@ -774,14 +774,15 @@ fn safety_wake_end(end: &str) -> Result<SafetyWake> {
     }
 }
 
-/// The tasks whose steps wait for a wake, for the Gateway's start.
-pub(crate) async fn requested_wakes() -> Result<Vec<i64>> {
-    sql("SELECT task_id FROM task_instances WHERE wake_requested_at IS NOT NULL ORDER BY task_id")?
-        .select()
-        .await?
-        .iter()
-        .map(|r| r.try_get(0).map_err(Error::from))
-        .collect()
+/// Waiting wakes in request order. Mac VMs belong to the shared VM drain.
+pub(crate) async fn requested_wakes() -> Result<Vec<(i64, bool)>> {
+    sql("SELECT task_id, host IS NOT NULL FROM task_instances
+         WHERE wake_requested_at IS NOT NULL ORDER BY wake_requested_at, task_id")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
 }
 
 /// Records that a requested start waits, keeping the first time it began to wait.
@@ -1154,6 +1155,140 @@ pub(crate) enum Admission {
     Queued { position: i64 },
 }
 
+/// Claim a parked VM's original host in the transaction recording its wake. A wake
+/// waiting behind a sleep can already own this slot.
+pub(crate) async fn claim_vm_slot(task: i64, instance: i64, node: &NodeFacts) -> Result<bool> {
+    if !node.online || node.platform != "macos" || maintenance_held(&node.name).await? {
+        return Ok(false);
+    }
+    let free = slots_held(&node.name).await? < i64::from(node.max_concurrent_vms);
+    Ok(sql(
+        "UPDATE task_instances SET slot_taken_at = COALESCE(slot_taken_at, ?4)
+            WHERE task_id = ?1 AND instance_id = ?2 AND host = ?3
+              AND (slot_taken_at IS NOT NULL OR ?5)",
+    )?
+    .bind(task)
+    .bind(instance)
+    .bind(&node.name)
+    .bind(ts(Utc::now()))
+    .bind(free)
+    .update()
+    .await?
+        > 0)
+}
+
+/// The node refused to start this VM. Keep its placement and any waiting step.
+pub(crate) async fn release_refused_slot(task: i64, instance: i64) -> Result<()> {
+    sql("UPDATE task_instances SET slot_taken_at = NULL
+         WHERE task_id = ?1 AND instance_id = ?2 AND host IS NOT NULL")?
+    .bind(task)
+    .bind(instance)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// A stopped VM keeps its placement. Power alone cannot prove the VM stopped:
+/// a failed or interrupted wake can start it before Gateway records it awake.
+/// Test the binding, active claims and last power order in the release itself.
+pub(crate) async fn release_parked_slot(task: i64, instance: i64) -> Result<bool> {
+    Ok(sql(
+        "UPDATE task_instances SET slot_taken_at = NULL
+        WHERE task_id = ?1 AND instance_id = ?2 AND host IS NOT NULL AND slot_taken_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM instances i WHERE i.id = ?2 AND i.node = task_instances.host
+                        AND i.power = 'asleep')
+          AND (wake_operation_id IS NULL OR EXISTS (
+              SELECT 1 FROM operations WHERE id = task_instances.wake_operation_id
+                AND status IN ('succeeded', 'failed', 'cancelled')))
+          AND (SELECT kind = 'instance.sleep' AND status = 'succeeded' AND finished_at IS NOT NULL
+               FROM operations WHERE kind IN ('instance.sleep', 'instance.wake')
+                 AND json_extract(params, '$.instance_id') = ?2
+               ORDER BY rowid DESC LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM operations WHERE kind = 'instance.wake'
+               AND status IN ('queued', 'running') AND json_extract(params, '$.instance_id') = ?2)",
+    )?
+    .bind(task)
+    .bind(instance)
+    .update()
+    .await?
+        > 0)
+}
+
+/// Recover a sleep that committed without a live park waiter, including one resumed at boot.
+pub(crate) async fn reconcile_parked_slots(node: Option<&str>) -> Result<()> {
+    let rows = sql("SELECT b.task_id, b.instance_id FROM task_instances b
+          JOIN instances i ON i.id = b.instance_id AND i.node = b.host
+          WHERE b.slot_taken_at IS NOT NULL AND i.power = 'asleep'
+            AND (?1 IS NULL OR b.host = ?1)")?
+    .bind(node)
+    .select()
+    .await?;
+    for row in rows {
+        release_parked_slot(row.try_get(0)?, row.try_get(1)?).await?;
+    }
+    Ok(())
+}
+
+/// The open single-node converge is the reservation. An ordinary converge or
+/// provider CLI install never claims task capacity.
+async fn maintenance_held(host: &str) -> Result<bool> {
+    Ok(sql("SELECT EXISTS(SELECT 1 FROM operations WHERE node = ?1
+        AND kind = 'node.converge' AND status IN ('queued','running')
+        AND json_type(params, '$.provider_template') = 'object')")?
+    .bind(host)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
+/// Called inside the Gateway transaction that records the exclusive converge.
+/// A parked VM still owns its placement, even after returning its running slot.
+/// Include start requests before FIFO entry and legacy hints for other templates.
+pub(crate) async fn provider_template_idle(
+    node: &NodeFacts,
+    template: &str,
+) -> orbit_extension::HostResult<bool> {
+    let target = Runner {
+        hint_node: None,
+        vm_template: template.to_owned(),
+    };
+    if !target.accepts(node)
+        || node.max_concurrent_vms > orbit_proto::role_settings::MAX_CONCURRENT_VMS_LIMIT
+        || node.task_vm_count != 0
+        || maintenance_held(&node.name).await?
+    {
+        return Ok(false);
+    }
+    let busy = sql(
+        "SELECT EXISTS(
+        SELECT 1 FROM task_instances b LEFT JOIN instances i ON i.id = b.instance_id
+        WHERE i.node = ?1 OR (b.host = ?1 AND (b.slot_taken_at IS NOT NULL OR b.instance_id IS NOT NULL
+            OR b.start_requested_at IS NOT NULL OR b.wake_requested_at IS NOT NULL OR b.wake_operation_id IS NOT NULL))
+        UNION ALL SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
+        WHERE i.node = ?1
+        UNION ALL SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
+          AND ((o.node = ?1 AND o.kind IN ('instance.create','instance.wake'))
+            OR EXISTS (SELECT 1 FROM capacity_reservations c WHERE c.operation_id = o.id AND c.node = ?1))
+        )",
+    )?
+    .bind(&node.name)
+    .scalar::<bool>()
+    .await
+    .map_err(crate::database_error)?
+    .unwrap_or(false);
+    if busy {
+        return Ok(false);
+    }
+    Ok(!mac_requests(MacRequests::All)
+        .await?
+        .iter()
+        .any(|(_, _, runner)| {
+            runner
+                .as_ref()
+                .is_some_and(|r| r.hint_node.as_ref() == Some(&node.name) || r.accepts(node))
+        }))
+}
+
 /// Counts the slots held on `host`.
 async fn slots_held(host: &str) -> Result<i64> {
     Ok(
@@ -1173,7 +1308,10 @@ pub(crate) async fn select_mac_task_placement<'a>(
 ) -> Result<Option<&'a str>> {
     let mut best = None;
     for node in nodes {
-        if excluded.contains(&node.name) || !runner.accepts(node) {
+        if excluded.contains(&node.name)
+            || !runner.accepts(node)
+            || maintenance_held(&node.name).await?
+        {
             continue;
         }
         let held = slots_held(&node.name).await?;
@@ -1214,19 +1352,29 @@ pub(crate) async fn spillover(
 /// Resolve the current task override or Project default. An override without a hint never inherits
 /// the Project hint. A changed execution policy must go back through lifecycle validation.
 async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
-    sql("SELECT b.task_id, b.queued_at,
+    mac_requests(MacRequests::Fifo).await
+}
+
+enum MacRequests {
+    Fifo,
+    All,
+}
+
+async fn mac_requests(scope: MacRequests) -> Result<Vec<(i64, String, Option<Runner>)>> {
+    sql("SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
             CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
             CASE WHEN e.execution = 'web_lab' OR (e.execution = 'mac_runner' AND r.vm_template IS NULL)
                  THEN NULL ELSE COALESCE(t.runner_template, r.vm_template) END
          FROM task_instances b JOIN tasks t ON t.id = b.task_id
          LEFT JOIN task_project_runners r ON r.project_id = t.project_id
          LEFT JOIN task_project_execution e ON e.project_id = t.project_id
-         WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
-            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL AND b.instance_id IS NULL AND t.status = 'todo'
+         WHERE b.host IS NULL AND b.instance_id IS NULL AND b.start_requested_at IS NOT NULL
+            AND (t.status = 'todo' OR (?2 AND t.status = 'backlog'))
+            AND (?2 OR (b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL AND b.waiting_code = ?1
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
+                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))))
          ORDER BY b.queued_at, b.task_id")?
-        .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
+        .bind(INSTANCE_VM_LIMIT_REACHED).bind(matches!(scope, MacRequests::All)).select().await?.iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?,r.try_get(3)?))))
         .collect()
 }
@@ -1242,6 +1390,7 @@ pub(crate) async fn revalidate_claim(
     if let Some(node) = nodes
         .iter()
         .find(|node| node.name == host && runner.accepts(node))
+        && !maintenance_held(host).await?
         && slots_held(host).await? <= i64::from(node.max_concurrent_vms)
     {
         return Ok(false);
@@ -1262,6 +1411,10 @@ pub(crate) async fn admit(
             .scalar::<String>()
             .await?
     {
+        // Never move or clear an existing binding to resolve conflicting records.
+        if maintenance_held(&host).await? {
+            return Err(laravel::Error::msg("Mac slot conflicts with template maintenance").into());
+        }
         return Ok(Admission::Slot(host));
     }
     let at =

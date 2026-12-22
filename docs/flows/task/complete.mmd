@@ -92,7 +92,7 @@ sequenceDiagram
             G--xC: Operation failed<br/>tasks.unsaved_work
             %%> Errors:
             %%> - uncommitted, untracked, unpushed or stashed work, a checkout that is not a repository or could not be read (`not_a_repository`, `git_failed`), a truncated or unknown answer, a missing task checkout, a read that fails, or a sleeping Instance whose one safety wake already ran
-            %%> - nothing is committed, pushed, uploaded or discarded; the task keeps its status, its Instance and its macOS slot; save or push the work and repeat `task:complete`, or repeat it with `force: true`
+            %%> - nothing is committed, pushed, uploaded or discarded; the task keeps its status, its Instance and any Mac VM slot it holds; save or push the work and repeat `task:complete`, or repeat it with `force: true`
           end
         end
         G->>G: Take a last usage reading and capture the history<br/>every agent of an awake Instance
@@ -108,12 +108,12 @@ sequenceDiagram
         I--xG: Operation failed
         G--xC: Operation failed<br/>tasks.instance_operation_failed
         %%> Errors:
-        %%> - the task keeps `waiting_for_review`, `merged_at`, its merge commit, `needs_attention` `cleanup_failed` and its macOS slot; repeat `task:complete` to retry, or let the automatic retry run it with its backoff and budget; `task:cancel` is refused
+        %%> - the task keeps `waiting_for_review`, `merged_at`, its merge commit, `needs_attention` `cleanup_failed` and any Mac VM slot it holds; repeat `task:complete` to retry, or let the automatic retry run it with its backoff and budget; `task:cancel` is refused
       else Instance gone, or none was left
         G->>D: Mark completed and release the task<br/>ended_at · attention cleared · reservation and slot
         %%> What it does:
         %%> - one transaction: the status becomes `completed`, any subtask still open is cancelled, the reservation, start wait, queue entry and VM slot go, the workflow stops and its agents show `stopped`
-        G-)G: Wake the macOS host's queue<br/>only when a slot was held · see task/slot-release
+        G-)G: Wake the shared Mac FIFO<br/>on Mac VM removal or slot release · see task/slot-release
         G-)C: task.updated live event<br/>task group finished for the merge queue
         G-->>C: Operation succeeded
         %%> Result:

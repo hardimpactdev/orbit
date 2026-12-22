@@ -44,25 +44,13 @@ pub const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 /// Apple Developer ID Application leaf certificate OID.
 pub const DEVELOPER_ID_APPLICATION_OID: &str = "1.2.840.113635.100.6.1.13";
 
-/// The sole approved source repository for Orbit's own signed release artifacts and official CEF
-/// distribution.
+/// The sole approved source repository for signed release artifacts and official CEF distribution.
 pub const APPROVED_SIGNING_REPOSITORY: &str = "hardimpactdev/orbit";
 
-/// Approved external source repository for Annotator (`Annotator.app`) signed release artifacts.
-pub const ANNOTATOR_SIGNING_REPOSITORY: &str = "hardimpactdev/annotator";
-
-/// Approved external source repository for Operator (`Operator.app`) signed release artifacts.
-pub const OPERATOR_SIGNING_REPOSITORY: &str = "hardimpactdev/operator";
-
-/// Hardened-runtime JIT entitlement permitted in the closed signing policy — restricted
-/// exclusively to [`ApprovedHelper::ConnCefRenderer`] and [`ApprovedHelper::ConnCefHostRenderer`]
-/// for arm64 V8 `MAP_JIT`. macOS Library Validation is never disabled.
+/// The sole hardened-runtime entitlement permitted in the closed signing policy — restricted
+/// exclusively to [`ApprovedHelper::ConnCefRenderer`] for arm64 V8 `MAP_JIT`. Every other signed
+/// target gets zero entitlements, and macOS Library Validation is never disabled.
 pub const ALLOW_JIT_ENTITLEMENT: &str = "com.apple.security.cs.allow-jit";
-
-/// Hardened-runtime microphone entitlement permitted in the closed signing policy — restricted
-/// exclusively to [`ApprovedBundle::Operator`] and [`ApprovedHelper::OperatorNative`] for local
-/// voice recording/dictation. macOS Library Validation is never disabled.
-pub const AUDIO_INPUT_ENTITLEMENT: &str = "com.apple.security.device.audio-input";
 
 /// Maximum compressed ZIP size accepted for input or produced for output (512 MiB).
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -493,29 +481,6 @@ pub const LEGACY_CONN_GPUI_BUNDLE_NAME: &str = "Conn GPUI.app";
 /// Bundle-relative path of Commander's sealed nested CEF host bundle.
 pub const COMMANDER_CEF_HOST_BUNDLE_PATH: &str = "Contents/Helpers/Commander CEF Host.app";
 
-/// Bundle-relative path of Annotator's sealed nested native helper app bundle.
-pub const ANNOTATOR_NATIVE_BUNDLE_PATH: &str = "Contents/Helpers/AnnotatorNative.app";
-
-/// Exact approved helper layout for Annotator (`Annotator.app`), listed in inside-out signing
-/// order: flat Mach-O core helper under `Contents/Resources/annotator-core` and nested
-/// `Contents/Helpers/AnnotatorNative.app` bundle (zero entitlements on both).
-pub const ANNOTATOR_HELPERS: &[ApprovedHelper] = &[
-    ApprovedHelper::AnnotatorCore,
-    ApprovedHelper::AnnotatorNative,
-];
-
-/// Bundle-relative path of Operator's sealed nested native helper app bundle.
-pub const OPERATOR_NATIVE_BUNDLE_PATH: &str = "Contents/Helpers/OperatorNative.app";
-
-/// Bundle-relative path of Operator's sealed nested speech-to-text helper app bundle.
-pub const OPERATOR_STT_BUNDLE_PATH: &str = "Contents/Helpers/OperatorSTT.app";
-
-/// Exact approved helper layout for Operator (`Operator.app`), listed in inside-out signing
-/// order: nested `Contents/Helpers/OperatorNative.app` (microphone entitlement) and nested
-/// `Contents/Helpers/OperatorSTT.app` (zero entitlements).
-pub const OPERATOR_HELPERS: &[ApprovedHelper] =
-    &[ApprovedHelper::OperatorNative, ApprovedHelper::OperatorStt];
-
 /// Legacy (rollback-compatible) Commander helper layout: four flat helpers under
 /// `Contents/MacOS/`, no nested CEF host bundle.
 pub const COMMANDER_FLAT_CEF_HELPERS: &[ApprovedHelper] = &[
@@ -585,15 +550,6 @@ pub enum ApprovedBundle {
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
     /// operable `.app` signing target.
     Orbit,
-    /// Annotator macOS app (`Annotator.app`, `com.nckrtl.annotator`, 2 helpers:
-    /// `Contents/Resources/annotator-core` + `Contents/Helpers/AnnotatorNative.app`,
-    /// 0 entitlements) — operable `.app` signing target from `hardimpactdev/annotator`.
-    Annotator,
-    /// Operator macOS app (`Operator.app`, `com.nckrtl.operator`, 2 nested helpers:
-    /// `Contents/Helpers/OperatorNative.app` + `Contents/Helpers/OperatorSTT.app`,
-    /// `com.apple.security.device.audio-input` on outer + `OperatorNative.app`, 0 entitlements on
-    /// `OperatorSTT.app`) — operable `.app` signing target from `hardimpactdev/operator`.
-    Operator,
 }
 
 /// Closed set of approved nested helpers (flat executables or nested `.app` bundles) that may be
@@ -633,21 +589,6 @@ pub enum ApprovedHelper {
     FactoryPortal,
     /// Screen helper sealed inside Orbit Remote Control.app.
     RemoteControlHelper,
-    /// Annotator flat Rust core helper (`Contents/Resources/annotator-core`,
-    /// `com.nckrtl.annotator.core`, 0 entitlements).
-    AnnotatorCore,
-    /// Annotator native Swift helper nested `.app` bundle
-    /// (`Contents/Helpers/AnnotatorNative.app`, executable `annotator-native`,
-    /// `com.nckrtl.annotator.native`, 0 entitlements).
-    AnnotatorNative,
-    /// Operator native Swift helper nested `.app` bundle
-    /// (`Contents/Helpers/OperatorNative.app`, executable `operator-native`,
-    /// `com.nckrtl.operator.native`, `com.apple.security.device.audio-input`).
-    OperatorNative,
-    /// Operator speech-to-text helper nested `.app` bundle
-    /// (`Contents/Helpers/OperatorSTT.app`, executable `operator-stt`,
-    /// `com.nckrtl.operator.whisper`, 0 entitlements).
-    OperatorStt,
 }
 
 impl ApprovedHelper {
@@ -673,19 +614,11 @@ impl ApprovedHelper {
             Self::RemoteControlHelper => {
                 "Contents/Helpers/Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper"
             }
-            Self::AnnotatorCore => "Contents/Resources/annotator-core",
-            Self::AnnotatorNative => {
-                "Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native"
-            }
-            Self::OperatorNative => {
-                "Contents/Helpers/OperatorNative.app/Contents/MacOS/operator-native"
-            }
-            Self::OperatorStt => "Contents/Helpers/OperatorSTT.app/Contents/MacOS/operator-stt",
         }
     }
 
     /// Bundle-relative path of the nested `.app` directory when this helper is a nested app bundle,
-    /// or `None` for flat helper executables under `Contents/MacOS/` or `Contents/Resources/`.
+    /// or `None` for flat helper executables under `Contents/MacOS/`.
     #[must_use]
     pub const fn nested_bundle_path(self) -> Option<&'static str> {
         match self {
@@ -695,20 +628,16 @@ impl ApprovedHelper {
             | Self::ConnCefRenderer
             | Self::ConnPanelService
             | Self::ConnCefHostHelper
-            | Self::ConnCefHostRenderer
-            | Self::AnnotatorCore => None,
+            | Self::ConnCefHostRenderer => None,
             Self::ConnCefHost => Some(COMMANDER_CEF_HOST_BUNDLE_PATH),
             Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app"),
             Self::RemoteControlHelper => Some("Contents/Helpers/Orbit Remote Control Helper.app"),
-            Self::AnnotatorNative => Some(ANNOTATOR_NATIVE_BUNDLE_PATH),
-            Self::OperatorNative => Some(OPERATOR_NATIVE_BUNDLE_PATH),
-            Self::OperatorStt => Some(OPERATOR_STT_BUNDLE_PATH),
         }
     }
 
     /// Bundle-relative path of the nested `.app` directory that contains this flat helper
-    /// executable, or `None` when the helper lives directly in the outer bundle or is itself a
-    /// nested bundle.
+    /// executable, or `None` when the helper lives directly in the outer `Contents/MacOS/` or is
+    /// itself a nested bundle.
     #[must_use]
     pub const fn containing_bundle_path(self) -> Option<&'static str> {
         match self {
@@ -722,11 +651,7 @@ impl ApprovedHelper {
             | Self::ConnPanelService
             | Self::ConnCefHost
             | Self::FactoryPortal
-            | Self::RemoteControlHelper
-            | Self::AnnotatorCore
-            | Self::AnnotatorNative
-            | Self::OperatorNative
-            | Self::OperatorStt => None,
+            | Self::RemoteControlHelper => None,
         }
     }
 
@@ -750,20 +675,14 @@ impl ApprovedHelper {
             Self::ConnCefHost => "com.nckrtl.conn.cef-host",
             Self::FactoryPortal => "com.nckrtl.conn-screen",
             Self::RemoteControlHelper => "dev.hardimpact.orbit.remote-control.helper",
-            Self::AnnotatorCore => "com.nckrtl.annotator.core",
-            Self::AnnotatorNative => "com.nckrtl.annotator.native",
-            Self::OperatorNative => "com.nckrtl.operator.native",
-            Self::OperatorStt => "com.nckrtl.operator.whisper",
         }
     }
 
     /// Exact hardened-runtime entitlement keys permitted for this helper.
     ///
     /// Only the CEF renderers ([`Self::ConnCefRenderer`], [`Self::ConnCefHostRenderer`]) receive
-    /// [`ALLOW_JIT_ENTITLEMENT`], and only [`Self::OperatorNative`] receives
-    /// [`AUDIO_INPUT_ENTITLEMENT`]. Every other helper, including [`Self::ConnCefHost`] and
-    /// [`Self::OperatorStt`], gets zero entitlements, and macOS Library Validation stays enabled
-    /// everywhere.
+    /// [`ALLOW_JIT_ENTITLEMENT`]; every other helper, including [`Self::ConnCefHost`], gets zero
+    /// entitlements, and macOS Library Validation stays enabled everywhere.
     #[must_use]
     pub const fn allowed_entitlements(self) -> &'static [&'static str] {
         match self {
@@ -774,12 +693,8 @@ impl ApprovedHelper {
             | Self::ConnCefHostHelper
             | Self::ConnCefHost
             | Self::FactoryPortal
-            | Self::RemoteControlHelper
-            | Self::AnnotatorCore
-            | Self::AnnotatorNative
-            | Self::OperatorStt => &[],
+            | Self::RemoteControlHelper => &[],
             Self::ConnCefRenderer | Self::ConnCefHostRenderer => &[ALLOW_JIT_ENTITLEMENT],
-            Self::OperatorNative => &[AUDIO_INPUT_ENTITLEMENT],
         }
     }
 
@@ -1057,20 +972,6 @@ impl ApprovedBundle {
                 executable: "orbit-remote-control",
                 executable_path: "Contents/MacOS/orbit-remote-control",
             }],
-            Self::Annotator => &[BundleIdentity {
-                bundle: Self::Annotator,
-                names: &["Annotator.app"],
-                identifier: "com.nckrtl.annotator",
-                executable: "Annotator",
-                executable_path: "Contents/MacOS/Annotator",
-            }],
-            Self::Operator => &[BundleIdentity {
-                bundle: Self::Operator,
-                names: &["Operator.app"],
-                identifier: "com.nckrtl.operator",
-                executable: "operator",
-                executable_path: "Contents/MacOS/operator",
-            }],
         }
     }
 
@@ -1148,8 +1049,6 @@ impl ApprovedBundle {
             Self::Station => "AppIcon",
             Self::ConnGpui => "Conn",
             Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Orbit",
-            Self::Annotator => "Annotator",
-            Self::Operator => "icon",
         }
     }
 
@@ -1160,8 +1059,6 @@ impl ApprovedBundle {
             Self::Station => "Contents/Resources/AppIcon.icns",
             Self::ConnGpui => "Contents/Resources/Conn.icns",
             Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Contents/Resources/Orbit.icns",
-            Self::Annotator => "Contents/Resources/Annotator.icns",
-            Self::Operator => "Contents/Resources/icon.icns",
         }
     }
 
@@ -1182,8 +1079,6 @@ impl ApprovedBundle {
             Self::RemoteControl | Self::ConnGpui => "OrbitSourceCommit",
             Self::OrbitAgent => "OrbitAgentCommit",
             Self::Orbit => "OrbitAppCommit",
-            Self::Annotator => "AnnotatorCommit",
-            Self::Operator => "OperatorCommit",
         }
     }
 
@@ -1194,8 +1089,6 @@ impl ApprovedBundle {
             Self::Station => &[ApprovedHelper::FactoryPortal],
             Self::RemoteControl => &[ApprovedHelper::RemoteControlHelper],
             Self::OrbitAgent | Self::Orbit => &[],
-            Self::Annotator => ANNOTATOR_HELPERS,
-            Self::Operator => OPERATOR_HELPERS,
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
@@ -1215,12 +1108,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn optional_helpers(self) -> &'static [ApprovedHelper] {
         match self {
-            Self::Station
-            | Self::RemoteControl
-            | Self::OrbitAgent
-            | Self::Orbit
-            | Self::Annotator
-            | Self::Operator => &[],
+            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[ApprovedHelper::ConnPanelService],
         }
     }
@@ -1233,8 +1121,6 @@ impl ApprovedBundle {
             Self::Station => &[&[ApprovedHelper::FactoryPortal], &[]],
             Self::RemoteControl => &[&[ApprovedHelper::RemoteControlHelper]],
             Self::OrbitAgent | Self::Orbit => &[&[]],
-            Self::Annotator => &[ANNOTATOR_HELPERS],
-            Self::Operator => &[OPERATOR_HELPERS],
             Self::ConnGpui => &[
                 COMMANDER_FLAT_CEF_HELPERS,
                 COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
@@ -1286,12 +1172,7 @@ impl ApprovedBundle {
         self,
     ) -> &'static [(ApprovedHelper, ApprovedHelper)] {
         match self {
-            Self::Station
-            | Self::RemoteControl
-            | Self::OrbitAgent
-            | Self::Orbit
-            | Self::Annotator
-            | Self::Operator => &[],
+            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[
                 (
                     ApprovedHelper::ConnCefHelper,
@@ -1316,21 +1197,11 @@ impl ApprovedBundle {
             .filter(|(first, second)| helpers.contains(first) && helpers.contains(second))
     }
 
-    /// Exact hardened-runtime entitlements permitted on the outer `.app` bundle.
-    ///
-    /// Only [`Self::Operator`] receives [`AUDIO_INPUT_ENTITLEMENT`]; every other outer bundle gets
-    /// zero entitlements, and macOS Library Validation stays enabled everywhere.
+    /// Exact hardened-runtime entitlements permitted on the outer `.app` bundle (always zero;
+    /// library validation stays enabled).
     #[must_use]
     pub const fn allowed_entitlements(self) -> &'static [&'static str] {
-        match self {
-            Self::Operator => &[AUDIO_INPUT_ENTITLEMENT],
-            Self::Station
-            | Self::RemoteControl
-            | Self::ConnGpui
-            | Self::OrbitAgent
-            | Self::Orbit
-            | Self::Annotator => &[],
-        }
+        &[]
     }
 
     /// `Contents/Info.plist` keys pinning official signed CEF runtime distribution, if applicable
@@ -1338,12 +1209,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn cef_distribution_plist_keys(self) -> Option<CefDistributionPlistKeys> {
         match self {
-            Self::Station
-            | Self::RemoteControl
-            | Self::OrbitAgent
-            | Self::Orbit
-            | Self::Annotator
-            | Self::Operator => None,
+            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => None,
             Self::ConnGpui => Some(COMMANDER_CEF_PLIST_KEYS),
         }
     }
@@ -1358,20 +1224,14 @@ impl ApprovedBundle {
     /// Whether `.app` release signing execution is currently enabled for this bundle.
     ///
     /// Agent Station ([`Self::Station`]), Commander ([`Self::ConnGpui`], gated on a Hub-verified
-    /// [`SignedCefRuntimeBinding`]), Orbit Agent ([`Self::OrbitAgent`]), Orbit ([`Self::Orbit`]),
-    /// Annotator ([`Self::Annotator`]), and Operator ([`Self::Operator`]) are enabled. Standalone
-    /// Chromium runtime signing remains gated separately via [`ApprovedChromium`].
+    /// [`SignedCefRuntimeBinding`]), Orbit Agent ([`Self::OrbitAgent`]), and Orbit ([`Self::Orbit`])
+    /// are enabled. Standalone Chromium runtime signing remains gated separately via
+    /// [`ApprovedChromium`].
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
         matches!(
             self,
-            Self::Station
-                | Self::RemoteControl
-                | Self::ConnGpui
-                | Self::OrbitAgent
-                | Self::Orbit
-                | Self::Annotator
-                | Self::Operator
+            Self::Station | Self::RemoteControl | Self::ConnGpui | Self::OrbitAgent | Self::Orbit
         )
     }
 
@@ -4166,257 +4026,5 @@ mod tests {
                 .validate_against(&order, "orbit-out-mini")
                 .is_err()
         );
-    }
-
-    #[test]
-    fn annotator_bundle_policy_helpers_and_order_receipt_round_trip() {
-        let bundle = ApprovedBundle::Annotator;
-        assert_eq!(bundle.bundle_name(), "Annotator.app");
-        assert!(bundle.transition_legacy_bundle_names().is_empty());
-        assert_eq!(bundle.bundle_id(), "com.nckrtl.annotator");
-        assert_eq!(bundle.executable_name(), "Annotator");
-        assert_eq!(bundle.main_executable_path(), "Contents/MacOS/Annotator");
-        assert_eq!(bundle.icon_name(), "Annotator");
-        assert_eq!(
-            bundle.icon_relative_path(),
-            "Contents/Resources/Annotator.icns"
-        );
-        assert!(bundle.matches_icon_plist_value("Annotator"));
-        assert!(bundle.matches_icon_plist_value("Annotator.icns"));
-        assert!(!bundle.matches_icon_plist_value("Orbit"));
-        assert_eq!(bundle.source_commit_plist_key(), "AnnotatorCommit");
-        assert_eq!(bundle.permitted_helpers(), ANNOTATOR_HELPERS);
-        assert_eq!(bundle.helper_layouts(), &[ANNOTATOR_HELPERS]);
-        assert!(bundle.optional_helpers().is_empty());
-        assert!(bundle.identical_presign_helper_pairs().is_empty());
-        assert!(bundle.allowed_entitlements().is_empty());
-        assert!(bundle.cef_distribution_plist_keys().is_none());
-        assert!(!bundle.requires_signed_cef_runtime());
-        assert!(bundle.is_release_signing_enabled());
-
-        assert_eq!(
-            ApprovedHelper::AnnotatorCore.relative_path(),
-            "Contents/Resources/annotator-core"
-        );
-        assert_eq!(ApprovedHelper::AnnotatorCore.nested_bundle_path(), None);
-        assert_eq!(
-            ApprovedHelper::AnnotatorCore.identifier(),
-            "com.nckrtl.annotator.core"
-        );
-        assert!(
-            ApprovedHelper::AnnotatorCore
-                .allowed_entitlements()
-                .is_empty()
-        );
-        assert!(!ApprovedHelper::AnnotatorCore.is_launchd_helper_bundle());
-
-        assert_eq!(
-            ApprovedHelper::AnnotatorNative.relative_path(),
-            "Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native"
-        );
-        assert_eq!(
-            ApprovedHelper::AnnotatorNative.nested_bundle_path(),
-            Some("Contents/Helpers/AnnotatorNative.app")
-        );
-        assert_eq!(
-            ApprovedHelper::AnnotatorNative.identifier(),
-            "com.nckrtl.annotator.native"
-        );
-        assert!(
-            ApprovedHelper::AnnotatorNative
-                .allowed_entitlements()
-                .is_empty()
-        );
-        assert!(!ApprovedHelper::AnnotatorNative.is_launchd_helper_bundle());
-
-        let order = AppSignOrder {
-            bundle: ApprovedBundle::Annotator,
-            helpers: ANNOTATOR_HELPERS.to_vec(),
-            expected_bundle_id: "com.nckrtl.annotator".into(),
-            release_version: "0.1.0".into(),
-            source_commit: SAMPLE_COMMIT.into(),
-            signed_cef_runtime: None,
-            input: InputArchive {
-                object: ObjectKey::parse("in-annotator-01").expect("key"),
-                sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
-                bytes: 12_345_678,
-            },
-            output_object: ObjectKey::parse("out-annotator-01").expect("key"),
-        };
-        order.validate().expect("annotator order valid");
-
-        let wire = serde_json::to_value(&order).expect("serialize");
-        assert_eq!(wire["bundle"], json!("annotator"));
-        assert_eq!(
-            wire["helpers"],
-            json!(["annotator_core", "annotator_native"])
-        );
-        assert!(wire.get("signed_cef_runtime").is_none());
-        let back: AppSignOrder = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(back, order);
-
-        // Missing helper or extra helper or CEF binding fails closed.
-        let mut missing_helper = order.clone();
-        missing_helper.helpers = vec![ApprovedHelper::AnnotatorNative];
-        assert!(missing_helper.validate().is_err());
-
-        let mut extra_helper = order.clone();
-        extra_helper.helpers.push(ApprovedHelper::FactoryPortal);
-        assert!(extra_helper.validate().is_err());
-
-        let mut with_cef = order.clone();
-        with_cef.signed_cef_runtime = Some(sample_signed_cef_binding());
-        assert!(with_cef.validate().is_err());
-
-        let receipt = AppSignReceipt {
-            bundle: ApprovedBundle::Annotator,
-            bundle_id: "com.nckrtl.annotator".into(),
-            team_id: TRUSTED_TEAM_ID.into(),
-            signed_helpers: ANNOTATOR_HELPERS.to_vec(),
-            signed_cef_runtime: None,
-            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
-            bytes: 12_400_000,
-            output: OutputObjectRef {
-                bucket: "orbit-out-mini".into(),
-                object: order.output_object.clone(),
-            },
-        };
-        receipt
-            .validate_against(&order, "orbit-out-mini")
-            .expect("annotator receipt valid");
-    }
-
-    #[test]
-    fn operator_bundle_policy_helpers_entitlements_and_order_receipt_round_trip() {
-        assert_eq!(OPERATOR_SIGNING_REPOSITORY, "hardimpactdev/operator");
-        assert_eq!(
-            AUDIO_INPUT_ENTITLEMENT,
-            "com.apple.security.device.audio-input"
-        );
-        let bundle = ApprovedBundle::Operator;
-        assert_eq!(bundle.bundle_name(), "Operator.app");
-        assert!(bundle.transition_legacy_bundle_names().is_empty());
-        assert_eq!(bundle.bundle_id(), "com.nckrtl.operator");
-        assert_eq!(bundle.executable_name(), "operator");
-        assert_eq!(bundle.main_executable_path(), "Contents/MacOS/operator");
-        assert_eq!(bundle.icon_name(), "icon");
-        assert_eq!(bundle.icon_relative_path(), "Contents/Resources/icon.icns");
-        assert!(bundle.matches_icon_plist_value("icon"));
-        assert!(bundle.matches_icon_plist_value("icon.icns"));
-        assert!(!bundle.matches_icon_plist_value("Orbit"));
-        assert_eq!(bundle.source_commit_plist_key(), "OperatorCommit");
-        assert_eq!(bundle.permitted_helpers(), OPERATOR_HELPERS);
-        assert_eq!(bundle.helper_layouts(), &[OPERATOR_HELPERS]);
-        assert!(bundle.optional_helpers().is_empty());
-        assert!(bundle.identical_presign_helper_pairs().is_empty());
-        assert_eq!(bundle.allowed_entitlements(), &[AUDIO_INPUT_ENTITLEMENT]);
-        assert!(bundle.cef_distribution_plist_keys().is_none());
-        assert!(!bundle.requires_signed_cef_runtime());
-        assert!(bundle.is_release_signing_enabled());
-
-        // Every other outer bundle keeps zero entitlements.
-        for other in [
-            ApprovedBundle::Station,
-            ApprovedBundle::RemoteControl,
-            ApprovedBundle::ConnGpui,
-            ApprovedBundle::OrbitAgent,
-            ApprovedBundle::Orbit,
-            ApprovedBundle::Annotator,
-        ] {
-            assert!(
-                other.allowed_entitlements().is_empty(),
-                "{other:?} must keep zero outer entitlements"
-            );
-        }
-
-        assert_eq!(
-            ApprovedHelper::OperatorNative.relative_path(),
-            "Contents/Helpers/OperatorNative.app/Contents/MacOS/operator-native"
-        );
-        assert_eq!(
-            ApprovedHelper::OperatorNative.nested_bundle_path(),
-            Some(OPERATOR_NATIVE_BUNDLE_PATH)
-        );
-        assert_eq!(
-            ApprovedHelper::OperatorNative.identifier(),
-            "com.nckrtl.operator.native"
-        );
-        assert_eq!(
-            ApprovedHelper::OperatorNative.allowed_entitlements(),
-            &[AUDIO_INPUT_ENTITLEMENT]
-        );
-        assert!(!ApprovedHelper::OperatorNative.is_launchd_helper_bundle());
-
-        assert_eq!(
-            ApprovedHelper::OperatorStt.relative_path(),
-            "Contents/Helpers/OperatorSTT.app/Contents/MacOS/operator-stt"
-        );
-        assert_eq!(
-            ApprovedHelper::OperatorStt.nested_bundle_path(),
-            Some(OPERATOR_STT_BUNDLE_PATH)
-        );
-        assert_eq!(
-            ApprovedHelper::OperatorStt.identifier(),
-            "com.nckrtl.operator.whisper"
-        );
-        assert!(
-            ApprovedHelper::OperatorStt
-                .allowed_entitlements()
-                .is_empty()
-        );
-        assert!(!ApprovedHelper::OperatorStt.is_launchd_helper_bundle());
-
-        let order = AppSignOrder {
-            bundle: ApprovedBundle::Operator,
-            helpers: OPERATOR_HELPERS.to_vec(),
-            expected_bundle_id: "com.nckrtl.operator".into(),
-            release_version: "0.1.0".into(),
-            source_commit: SAMPLE_COMMIT.into(),
-            signed_cef_runtime: None,
-            input: InputArchive {
-                object: ObjectKey::parse("in-operator-01").expect("key"),
-                sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
-                bytes: 12_345_678,
-            },
-            output_object: ObjectKey::parse("out-operator-01").expect("key"),
-        };
-        order.validate().expect("operator order valid");
-
-        let wire = serde_json::to_value(&order).expect("serialize");
-        assert_eq!(wire["bundle"], json!("operator"));
-        assert_eq!(wire["helpers"], json!(["operator_native", "operator_stt"]));
-        assert!(wire.get("signed_cef_runtime").is_none());
-        let back: AppSignOrder = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(back, order);
-
-        // Missing helper, extra helper, or CEF binding fails closed.
-        let mut missing_helper = order.clone();
-        missing_helper.helpers = vec![ApprovedHelper::OperatorNative];
-        assert!(missing_helper.validate().is_err());
-
-        let mut extra_helper = order.clone();
-        extra_helper.helpers.push(ApprovedHelper::AnnotatorNative);
-        assert!(extra_helper.validate().is_err());
-
-        let mut with_cef = order.clone();
-        with_cef.signed_cef_runtime = Some(sample_signed_cef_binding());
-        assert!(with_cef.validate().is_err());
-
-        let receipt = AppSignReceipt {
-            bundle: ApprovedBundle::Operator,
-            bundle_id: "com.nckrtl.operator".into(),
-            team_id: TRUSTED_TEAM_ID.into(),
-            signed_helpers: OPERATOR_HELPERS.to_vec(),
-            signed_cef_runtime: None,
-            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
-            bytes: 12_400_000,
-            output: OutputObjectRef {
-                bucket: "orbit-out-mini".into(),
-                object: order.output_object.clone(),
-            },
-        };
-        receipt
-            .validate_against(&order, "orbit-out-mini")
-            .expect("operator receipt valid");
     }
 }

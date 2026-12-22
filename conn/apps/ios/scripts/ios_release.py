@@ -66,12 +66,6 @@ RELEASE_XCENT_FILENAME = "Conn-Release.xcent"
 # permitted in the profile only (never in the signed app's own entitlements).
 PROFILE_ONLY_KEYCHAIN_GROUPS = frozenset({"com.apple.token"})
 
-TEAM_ID = "9SVJ4SYB9B"
-ALLOWED_HOST = "nick"
-ALLOWED_DEVICE_NAME = "Polar"
-ALLOWED_IDENTITY_PREFIX = "Apple Development:"
-
-# Conn / Commander defaults (preserved as module-level constants for existing callers/tests)
 BUNDLE_NAME = "Conn.app"
 BUNDLE_ID = "com.nckrtl.conn.ios"
 EXECUTABLE_NAME = "Conn"
@@ -83,21 +77,19 @@ EMBEDDED_PROFILE_PATH = f"{BUNDLE_NAME}/embedded.mobileprovision"
 CODE_SIGNATURE_DIR = f"{BUNDLE_NAME}/_CodeSignature"
 CODE_RESOURCES_PATH = f"{CODE_SIGNATURE_DIR}/CodeResources"
 
+TEAM_ID = "9SVJ4SYB9B"
 APP_IDENTIFIER = f"{TEAM_ID}.{BUNDLE_ID}"
-
-
-def designated_requirement_for(bundle_id: str) -> str:
-    """Apple Code Signing Requirement Language: Apple Root CA -> WWDR CA (6.2.1) ->
-    Apple Development leaf (6.1.2) -> team 9SVJ4SYB9B -> exact bundle identifier."""
-    return (
-        f'anchor apple generic and identifier "{bundle_id}" '
-        "and certificate 1[field.1.2.840.113635.100.6.2.1] exists "
-        "and certificate leaf[field.1.2.840.113635.100.6.1.2] exists "
-        f'and certificate leaf[subject.OU] = "{TEAM_ID}"'
-    )
-
-
-APPLE_DEVELOPMENT_REQUIREMENT = designated_requirement_for(BUNDLE_ID)
+ALLOWED_HOST = "nick"
+ALLOWED_DEVICE_NAME = "Polar"
+ALLOWED_IDENTITY_PREFIX = "Apple Development:"
+# Apple Code Signing Requirement Language: Apple Root CA -> WWDR CA (6.2.1) ->
+# Apple Development leaf (6.1.2) -> team 9SVJ4SYB9B -> bundle id com.nckrtl.conn.ios.
+APPLE_DEVELOPMENT_REQUIREMENT = (
+    f'anchor apple generic and identifier "{BUNDLE_ID}" '
+    "and certificate 1[field.1.2.840.113635.100.6.2.1] exists "
+    "and certificate leaf[field.1.2.840.113635.100.6.1.2] exists "
+    f'and certificate leaf[subject.OU] = "{TEAM_ID}"'
+)
 
 REQUIRED_APP_ENTITLEMENTS: dict[str, Any] = {
     "application-identifier": APP_IDENTIFIER,
@@ -113,177 +105,6 @@ ALLOWED_PROFILE_ENTITLEMENT_KEYS = frozenset({
     "keychain-access-groups",
     "get-task-allow",
 })
-
-
-@dataclass(frozen=True)
-class ExtensionProfile:
-    """Closed static policy for one declared nested `.appex` extension."""
-
-    bundle_name: str
-    bundle_rel_path: str
-    bundle_id: str
-    executable_name: str
-    extension_point_id: str
-    profile_filename: str
-    xcent_filename: str
-    required_app_groups: tuple[str, ...] = ()
-
-    @property
-    def app_identifier(self) -> str:
-        return f"{TEAM_ID}.{self.bundle_id}"
-
-    @property
-    def designated_requirement(self) -> str:
-        return designated_requirement_for(self.bundle_id)
-
-    def required_entitlements(self) -> dict[str, Any]:
-        ent: dict[str, Any] = {
-            "application-identifier": self.app_identifier,
-            "com.apple.developer.team-identifier": TEAM_ID,
-            "keychain-access-groups": [self.app_identifier],
-        }
-        if self.required_app_groups:
-            ent["com.apple.security.application-groups"] = list(self.required_app_groups)
-        return ent
-
-
-@dataclass(frozen=True)
-class AppProfile:
-    """Closed static policy for one approved Polar iOS app."""
-
-    slug: str
-    repository: str
-    scheme: str
-    project_path: str
-    bundle_name: str
-    bundle_id: str
-    executable_name: str
-    display_name: str
-    archive_prefix: str
-    signing_config_dir: str
-    state_dir_name: str
-    outer_profile_filename: str
-    outer_xcent_filename: str
-    required_app_groups: tuple[str, ...] = ()
-    extensions: tuple[ExtensionProfile, ...] = ()
-    allow_false_get_task_allow: bool = False
-
-    @property
-    def app_identifier(self) -> str:
-        return f"{TEAM_ID}.{self.bundle_id}"
-
-    @property
-    def executable_path(self) -> str:
-        return f"{self.bundle_name}/{self.executable_name}"
-
-    @property
-    def info_plist_path(self) -> str:
-        return f"{self.bundle_name}/Info.plist"
-
-    @property
-    def embedded_profile_path(self) -> str:
-        return f"{self.bundle_name}/embedded.mobileprovision"
-
-    @property
-    def code_signature_dir(self) -> str:
-        return f"{self.bundle_name}/_CodeSignature"
-
-    @property
-    def code_resources_path(self) -> str:
-        return f"{self.code_signature_dir}/CodeResources"
-
-    @property
-    def designated_requirement(self) -> str:
-        return designated_requirement_for(self.bundle_id)
-
-    def required_entitlements(self) -> dict[str, Any]:
-        ent: dict[str, Any] = {
-            "application-identifier": self.app_identifier,
-            "com.apple.developer.team-identifier": TEAM_ID,
-            "keychain-access-groups": [self.app_identifier],
-        }
-        if self.required_app_groups:
-            ent["com.apple.security.application-groups"] = list(self.required_app_groups)
-        return ent
-
-    def extension_by_name(self, name: str) -> ExtensionProfile | None:
-        for ext in self.extensions:
-            if ext.bundle_name == name:
-                return ext
-        return None
-
-
-OPERATOR_KEYBOARD_EXT = ExtensionProfile(
-    bundle_name="OperatorKeyboard.appex",
-    bundle_rel_path="PlugIns/OperatorKeyboard.appex",
-    bundle_id="com.nckrtl.operator.ios.keyboard",
-    executable_name="OperatorKeyboard",
-    extension_point_id="com.apple.keyboard-service",
-    profile_filename="operator-keyboard.mobileprovision",
-    xcent_filename="OperatorKeyboard-Release.xcent",
-    required_app_groups=("group.com.nckrtl.operator",),
-)
-
-OPERATOR_RECORDING_EXT = ExtensionProfile(
-    bundle_name="OperatorRecording.appex",
-    bundle_rel_path="PlugIns/OperatorRecording.appex",
-    bundle_id="com.nckrtl.operator.ios.recording",
-    executable_name="OperatorRecording",
-    extension_point_id="com.apple.widgetkit-extension",
-    profile_filename="operator-recording.mobileprovision",
-    xcent_filename="OperatorRecording-Release.xcent",
-    required_app_groups=(),
-)
-
-COMMANDER_PROFILE = AppProfile(
-    slug="commander",
-    repository=REPOSITORY,
-    scheme=ALLOWED_SCHEME,
-    project_path=ALLOWED_PROJECT_PATH,
-    bundle_name=BUNDLE_NAME,
-    bundle_id=BUNDLE_ID,
-    executable_name=EXECUTABLE_NAME,
-    display_name=DISPLAY_NAME,
-    archive_prefix="Conn",
-    signing_config_dir="conn-ios-signing",
-    state_dir_name="conn-ios-signing",
-    outer_profile_filename="conn.mobileprovision",
-    outer_xcent_filename=RELEASE_XCENT_FILENAME,
-    required_app_groups=(),
-    extensions=(),
-    allow_false_get_task_allow=True,
-)
-
-OPERATOR_PROFILE = AppProfile(
-    slug="operator",
-    repository="hardimpactdev/operator",
-    scheme="Operator",
-    project_path="ios/Operator.xcodeproj",
-    bundle_name="Operator.app",
-    bundle_id="com.nckrtl.operator.ios",
-    executable_name="Operator",
-    display_name="Operator",
-    archive_prefix="Operator",
-    signing_config_dir="operator-ios-signing",
-    state_dir_name="operator-ios-signing",
-    outer_profile_filename="operator.mobileprovision",
-    outer_xcent_filename="Operator-Release.xcent",
-    required_app_groups=("group.com.nckrtl.operator",),
-    extensions=(OPERATOR_KEYBOARD_EXT, OPERATOR_RECORDING_EXT),
-    allow_false_get_task_allow=False,
-)
-
-APP_PROFILES: dict[str, AppProfile] = {
-    COMMANDER_PROFILE.slug: COMMANDER_PROFILE,
-    OPERATOR_PROFILE.slug: OPERATOR_PROFILE,
-}
-
-
-def get_app_profile(app_slug: str) -> AppProfile:
-    profile = APP_PROFILES.get(app_slug)
-    if profile is None:
-        raise ReleaseError("invalid_arguments", f"unsupported Polar app profile: {app_slug}")
-    return profile
 
 # Security bounds
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
@@ -482,18 +303,9 @@ class RuntimeConfig:
         ("/etc", "private/etc"),
     })
     extra_subprocess_env: dict[str, str] = field(default_factory=dict)
-    polar_pin_path: Path | None = None
-    lock_path: Path | None = None
-
-    def effective_polar_pin_path(self) -> Path:
-        return self.polar_pin_path if self.polar_pin_path is not None else (self.config_dir / "polar-device.json")
-
-    def effective_lock_path(self) -> Path:
-        return self.lock_path if self.lock_path is not None else (self.state_dir / "lock")
 
     @classmethod
-    def production(cls, app_slug: str = "commander") -> RuntimeConfig:
-        profile = get_app_profile(app_slug)
+    def production(cls) -> RuntimeConfig:
         home_raw = os.environ.get("HOME", "")
         if not home_raw or not home_raw.startswith("/"):
             raise ReleaseError("invalid_environment", "HOME must be an absolute path")
@@ -502,10 +314,8 @@ class RuntimeConfig:
             platform=sys.platform,
             uid=os.getuid(),
             home=home,
-            config_dir=home / ".config" / profile.signing_config_dir,
-            state_dir=home / ".local" / "state" / profile.state_dir_name,
-            polar_pin_path=home / ".config" / "conn-ios-signing" / "polar-device.json",
-            lock_path=home / ".local" / "state" / "conn-ios-signing" / "lock",
+            config_dir=home / ".config" / "conn-ios-signing",
+            state_dir=home / ".local" / "state" / "conn-ios-signing",
             login_keychain=home / "Library" / "Keychains" / "login.keychain-db",
             temp_parent=Path("/private/tmp") if sys.platform == "darwin" else Path(tempfile.gettempdir()),
             codesign_bin=Path("/usr/bin/codesign"),
@@ -1037,18 +847,6 @@ class PolarPin:
 
 
 @dataclass(frozen=True)
-class TargetSigningMaterial:
-    bundle_id: str
-    profile_filename: str
-    xcent_filename: str
-    profile_bytes: bytes
-    profile_plist: dict[str, Any]
-    profile_certs: dict[str, CertInfo]
-    xcent_bytes: bytes
-    xcent_entitlements: dict[str, Any]
-
-
-@dataclass(frozen=True)
 class SigningMaterial:
     profile_bytes: bytes
     profile_plist: dict[str, Any]
@@ -1057,11 +855,10 @@ class SigningMaterial:
     xcent_entitlements: dict[str, Any]
     polar_pin: PolarPin
     identity_sha1: str
-    extensions: dict[str, TargetSigningMaterial] = field(default_factory=dict)
 
 
 def load_polar_pin(ctx: RuntimeConfig, redactor: Redactor) -> PolarPin:
-    pin_path = ctx.effective_polar_pin_path()
+    pin_path = ctx.config_dir / "polar-device.json"
     raw = read_safe_file(
         pin_path,
         ctx,
@@ -1099,32 +896,15 @@ def load_polar_pin(ctx: RuntimeConfig, redactor: Redactor) -> PolarPin:
     return PolarPin(device_name=ALLOWED_DEVICE_NAME, udid=udid, core_device_identifier=core_id)
 
 
-def validate_app_entitlements(
-    entitlements: Any,
-    *,
-    source: str,
-    target_bundle_id: str = BUNDLE_ID,
-    required_app_groups: tuple[str, ...] = (),
-    allow_false_get_task_allow: bool = True,
-) -> dict[str, Any]:
-    """Enforce exact allowed entitlements for an approved iOS app or `.appex` extension."""
+def validate_app_entitlements(entitlements: Any, *, source: str) -> dict[str, Any]:
+    """Enforce exact allowed entitlements for Conn.app (Conn.xcent and post-sign verification)."""
     if not isinstance(entitlements, dict):
         raise ReleaseError("entitlements_invalid", f"{source} entitlements must be a plist dictionary")
-    app_identifier = f"{TEAM_ID}.{target_bundle_id}"
-    required: dict[str, Any] = {
-        "application-identifier": app_identifier,
-        "com.apple.developer.team-identifier": TEAM_ID,
-        "keychain-access-groups": [app_identifier],
-    }
-    if required_app_groups:
-        required["com.apple.security.application-groups"] = list(required_app_groups)
-    allowed_keys = set(required.keys())
-    if allow_false_get_task_allow:
-        allowed_keys.add("get-task-allow")
+    allowed_keys = set(REQUIRED_APP_ENTITLEMENTS.keys()) | {"get-task-allow"}
     extra = sorted(set(entitlements.keys()) - allowed_keys)
     if extra:
         raise ReleaseError("entitlements_refused", f"{source} contains disallowed entitlement key(s): {', '.join(extra)}")
-    for key, expected in required.items():
+    for key, expected in REQUIRED_APP_ENTITLEMENTS.items():
         if key not in entitlements:
             raise ReleaseError("entitlements_refused", f"{source} is missing required entitlement: {key}")
         actual = entitlements[key]
@@ -1147,12 +927,8 @@ def decode_and_validate_profile(
     ctx: RuntimeConfig,
     tmpdir: Path,
     redactor: Redactor,
-    *,
-    target_bundle_id: str = BUNDLE_ID,
-    required_app_groups: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], dict[str, CertInfo]]:
     """Decode CMS provisioning profile via Apple security tool and enforce all constraints."""
-    app_identifier = f"{TEAM_ID}.{target_bundle_id}"
     staged_profile = tmpdir / f"profile-{os.urandom(4).hex()}.mobileprovision"
     atomic_write_private(staged_profile, profile_bytes)
     res = run_tool([str(ctx.security_bin), "cms", "-D", "-i", str(staged_profile)], ctx, tmpdir)
@@ -1213,16 +989,13 @@ def decode_and_validate_profile(
         raise ReleaseError("profile_entitlements_invalid", "provisioning profile has no Entitlements dictionary")
     if p_ent.get("beta-reports-active") is True:
         raise ReleaseError("profile_refused", "TestFlight/App Store beta-reports-active profiles are not allowed")
-    allowed_profile_keys = set(ALLOWED_PROFILE_ENTITLEMENT_KEYS)
-    if required_app_groups:
-        allowed_profile_keys.add("com.apple.security.application-groups")
-    extra_keys = sorted(set(p_ent.keys()) - allowed_profile_keys)
+    extra_keys = sorted(set(p_ent.keys()) - ALLOWED_PROFILE_ENTITLEMENT_KEYS)
     if extra_keys:
         raise ReleaseError(
             "profile_entitlements_refused",
             f"provisioning profile grants unexpected entitlement(s): {', '.join(extra_keys)}",
         )
-    if p_ent.get("application-identifier") != app_identifier:
+    if p_ent.get("application-identifier") != APP_IDENTIFIER:
         raise ReleaseError("profile_entitlements_refused", "provisioning profile application-identifier mismatch")
     if p_ent.get("com.apple.developer.team-identifier") != TEAM_ID:
         raise ReleaseError("profile_entitlements_refused", "provisioning profile team-identifier mismatch")
@@ -1234,21 +1007,9 @@ def decode_and_validate_profile(
             isinstance(g, str) and (g.startswith(f"{TEAM_ID}.") or g in PROFILE_ONLY_KEYCHAIN_GROUPS)
             for g in p_kag
         )
-        or not (app_identifier in p_kag or f"{TEAM_ID}.*" in p_kag)
+        or not (APP_IDENTIFIER in p_kag or f"{TEAM_ID}.*" in p_kag)
     ):
         raise ReleaseError("profile_entitlements_refused", "provisioning profile keychain-access-groups mismatch")
-    if required_app_groups:
-        p_groups = p_ent.get("com.apple.security.application-groups")
-        if (
-            not isinstance(p_groups, list)
-            or not p_groups
-            or not all(isinstance(g, str) and g.startswith("group.") for g in p_groups)
-            or not set(required_app_groups).issubset(set(p_groups))
-        ):
-            raise ReleaseError(
-                "profile_entitlements_refused",
-                "provisioning profile com.apple.security.application-groups does not grant required app group(s)",
-            )
     if "get-task-allow" in p_ent and type(p_ent["get-task-allow"]) is not bool:
         raise ReleaseError("profile_entitlements_refused", "provisioning profile get-task-allow must be boolean")
     if xcent_entitlements.get("get-task-allow") is True and p_ent.get("get-task-allow") is not True:
@@ -1287,10 +1048,8 @@ def match_login_keychain_identity(
     ctx: RuntimeConfig,
     tmpdir: Path,
     redactor: Redactor,
-    *,
-    app: AppProfile = COMMANDER_PROFILE,
 ) -> str:
-    """Find the single valid Apple Development identity in login keychain matching the profile(s)."""
+    """Find the single valid Apple Development identity in login keychain matching the profile."""
     res = run_tool(
         [str(ctx.security_bin), "find-identity", "-v", "-p", "codesigning", str(ctx.login_keychain)],
         ctx,
@@ -1328,157 +1087,52 @@ def match_login_keychain_identity(
     if len(matched) == 0:
         raise ReleaseError(
             "identity_unavailable",
-            f"no valid Apple Development signing identity in existing login keychain matches {app.outer_profile_filename}",
+            "no valid Apple Development signing identity in existing login keychain matches conn.mobileprovision",
         )
     if len(matched) > 1:
         raise ReleaseError(
             "identity_unavailable",
-            f"multiple Apple Development signing identities in login keychain match {app.outer_profile_filename}; refusing ambiguity",
+            "multiple Apple Development signing identities in login keychain match conn.mobileprovision; refusing ambiguity",
         )
     return matched[0]
 
 
-def _load_target_signing_material(
-    *,
-    bundle_id: str,
-    profile_filename: str,
-    xcent_filename: str,
-    required_app_groups: tuple[str, ...],
-    allow_false_get_task_allow: bool,
-    polar_pin: PolarPin,
-    ctx: RuntimeConfig,
-    tmpdir: Path,
-    redactor: Redactor,
-    app: AppProfile,
-) -> TargetSigningMaterial:
-    xcent_path = ctx.config_dir / xcent_filename
-    if not xcent_path.exists() and not xcent_path.is_symlink():
-        raise ReleaseError(
-            "entitlements_missing",
-            f"required release entitlements file {xcent_filename} is missing in ~/.config/{app.signing_config_dir}",
-        )
+def load_signing_material(ctx: RuntimeConfig, tmpdir: Path, redactor: Redactor) -> SigningMaterial:
+    verify_private_dir(ctx.config_dir, ctx, create=False)
+    polar_pin = load_polar_pin(ctx, redactor)
+
     xcent_bytes = read_safe_file(
-        xcent_path,
+        ctx.config_dir / RELEASE_XCENT_FILENAME,
         ctx,
         max_bytes=MAX_CONFIG_BYTES,
         strict_private_mode=True,
-        label=xcent_filename,
+        label=RELEASE_XCENT_FILENAME,
     )
     try:
         xcent_raw = plistlib.loads(xcent_bytes)
     except Exception:
-        raise ReleaseError("entitlements_invalid", f"{xcent_filename} is not a valid plist")
-    xcent_entitlements = validate_app_entitlements(
-        xcent_raw,
-        source=xcent_filename,
-        target_bundle_id=bundle_id,
-        required_app_groups=required_app_groups,
-        allow_false_get_task_allow=allow_false_get_task_allow,
-    )
+        raise ReleaseError("entitlements_invalid", f"{RELEASE_XCENT_FILENAME} is not a valid plist")
+    xcent_entitlements = validate_app_entitlements(xcent_raw, source=RELEASE_XCENT_FILENAME)
 
-    profile_path = ctx.config_dir / profile_filename
-    if not profile_path.exists() and not profile_path.is_symlink():
-        raise ReleaseError(
-            "profile_missing",
-            f"required provisioning profile {profile_filename} is missing in ~/.config/{app.signing_config_dir}; install it before releasing {app.display_name}",
-        )
     profile_bytes = read_safe_file(
-        profile_path,
+        ctx.config_dir / "conn.mobileprovision",
         ctx,
         max_bytes=MAX_CONFIG_BYTES,
         strict_private_mode=True,
-        label=profile_filename,
+        label="conn.mobileprovision",
     )
     profile_plist, profile_certs = decode_and_validate_profile(
-        profile_bytes,
-        polar_pin,
-        xcent_entitlements,
-        ctx,
-        tmpdir,
-        redactor,
-        target_bundle_id=bundle_id,
-        required_app_groups=required_app_groups,
+        profile_bytes, polar_pin, xcent_entitlements, ctx, tmpdir, redactor
     )
-    return TargetSigningMaterial(
-        bundle_id=bundle_id,
-        profile_filename=profile_filename,
-        xcent_filename=xcent_filename,
+    identity_sha1 = match_login_keychain_identity(profile_certs, ctx, tmpdir, redactor)
+    return SigningMaterial(
         profile_bytes=profile_bytes,
         profile_plist=profile_plist,
         profile_certs=profile_certs,
         xcent_bytes=xcent_bytes,
         xcent_entitlements=xcent_entitlements,
-    )
-
-
-def load_signing_material(
-    ctx: RuntimeConfig,
-    tmpdir: Path,
-    redactor: Redactor,
-    *,
-    app: AppProfile = COMMANDER_PROFILE,
-) -> SigningMaterial:
-    if not ctx.config_dir.exists() and not ctx.config_dir.is_symlink():
-        raise ReleaseError(
-            "config_missing",
-            f"required signing config directory ~/.config/{app.signing_config_dir} is missing",
-        )
-    verify_private_dir(ctx.config_dir, ctx, create=False)
-    polar_pin_path = ctx.effective_polar_pin_path()
-    if polar_pin_path.parent != ctx.config_dir:
-        verify_private_dir(polar_pin_path.parent, ctx, create=False)
-    polar_pin = load_polar_pin(ctx, redactor)
-
-    outer = _load_target_signing_material(
-        bundle_id=app.bundle_id,
-        profile_filename=app.outer_profile_filename,
-        xcent_filename=app.outer_xcent_filename,
-        required_app_groups=app.required_app_groups,
-        allow_false_get_task_allow=app.allow_false_get_task_allow,
-        polar_pin=polar_pin,
-        ctx=ctx,
-        tmpdir=tmpdir,
-        redactor=redactor,
-        app=app,
-    )
-
-    ext_materials: dict[str, TargetSigningMaterial] = {}
-    common_certs: dict[str, CertInfo] = dict(outer.profile_certs)
-    for ext in app.extensions:
-        ext_mat = _load_target_signing_material(
-            bundle_id=ext.bundle_id,
-            profile_filename=ext.profile_filename,
-            xcent_filename=ext.xcent_filename,
-            required_app_groups=ext.required_app_groups,
-            allow_false_get_task_allow=app.allow_false_get_task_allow,
-            polar_pin=polar_pin,
-            ctx=ctx,
-            tmpdir=tmpdir,
-            redactor=redactor,
-            app=app,
-        )
-        ext_materials[ext.bundle_rel_path] = ext_mat
-        common_certs = {
-            sha1: cert
-            for sha1, cert in common_certs.items()
-            if sha1 in ext_mat.profile_certs
-        }
-    if not common_certs:
-        raise ReleaseError(
-            "profile_no_valid_certificate",
-            f"provisioning profiles for {app.display_name} and its extensions share no active Apple Development certificate",
-        )
-
-    identity_sha1 = match_login_keychain_identity(common_certs, ctx, tmpdir, redactor, app=app)
-    return SigningMaterial(
-        profile_bytes=outer.profile_bytes,
-        profile_plist=outer.profile_plist,
-        profile_certs=outer.profile_certs,
-        xcent_bytes=outer.xcent_bytes,
-        xcent_entitlements=outer.xcent_entitlements,
         polar_pin=polar_pin,
         identity_sha1=identity_sha1,
-        extensions=ext_materials,
     )
 
 
@@ -1515,8 +1169,6 @@ def load_and_validate_evidence(
     expected_sha256: str,
     expected_evidence_sha256: str | None,
     ctx: RuntimeConfig,
-    *,
-    app: AppProfile = COMMANDER_PROFILE,
 ) -> ReleaseEvidence:
     if not HEX64_RE.match(expected_sha256):
         raise ReleaseError("invalid_arguments", "--expected-sha256 must be a 64-character lowercase hex SHA-256")
@@ -1542,18 +1194,9 @@ def load_and_validate_evidence(
     if not isinstance(data, dict):
         raise ReleaseError("evidence_invalid", "release evidence must be a JSON object")
 
-    base_top_keys = {"schema", "release_id", "created_at", "source", "checks", "artifact"}
-    keys = set(data.keys())
-    if app.slug == "commander":
-        if keys not in (base_top_keys, base_top_keys | {"app"}):
-            raise ReleaseError("evidence_invalid", "release evidence has missing or unexpected top-level fields")
-        if "app" in data and data.get("app") != app.slug:
-            raise ReleaseError("evidence_invalid", f"release evidence app must be {app.slug}")
-    else:
-        if keys != base_top_keys | {"app"}:
-            raise ReleaseError("evidence_invalid", "release evidence has missing or unexpected top-level fields")
-        if data.get("app") != app.slug:
-            raise ReleaseError("evidence_invalid", f"release evidence app must be {app.slug}")
+    expected_top_keys = {"schema", "release_id", "created_at", "source", "checks", "artifact"}
+    if set(data.keys()) != expected_top_keys:
+        raise ReleaseError("evidence_invalid", "release evidence has missing or unexpected top-level fields")
     if data.get("schema") != SCHEMA_EVIDENCE:
         raise ReleaseError("evidence_invalid", "release evidence schema is unsupported")
 
@@ -1572,19 +1215,19 @@ def load_and_validate_evidence(
     source = data.get("source")
     if not isinstance(source, dict):
         raise ReleaseError("evidence_invalid", "release evidence source must be an object")
-    if source.get("repository") != app.repository:
-        raise ReleaseError("source_refused", f"release evidence repository is not {app.repository}")
+    if source.get("repository") != REPOSITORY:
+        raise ReleaseError("source_refused", "release evidence repository is not hardimpactdev/orbit")
     if source.get("ref") != ALLOWED_REF:
         raise ReleaseError("source_refused", "release evidence ref must be refs/heads/main")
     commit = source.get("commit")
     if not isinstance(commit, str) or not HEX40_RE.match(commit):
         raise ReleaseError("source_refused", "release evidence commit must be a full 40-char lowercase hex SHA")
-    if source.get("scheme") != app.scheme:
-        raise ReleaseError("source_refused", f"release evidence scheme must be {app.scheme}")
+    if source.get("scheme") != ALLOWED_SCHEME:
+        raise ReleaseError("source_refused", "release evidence scheme must be Conn")
     if source.get("configuration") != ALLOWED_CONFIGURATION:
         raise ReleaseError("source_refused", "release evidence configuration must be Release")
-    if source.get("project_path") != app.project_path:
-        raise ReleaseError("source_refused", f"release evidence project_path must be {app.project_path}")
+    if source.get("project_path") != ALLOWED_PROJECT_PATH:
+        raise ReleaseError("source_refused", "release evidence project_path must be conn/apps/ios/Conn.xcodeproj")
     ci_artifact_id = source.get("ci_artifact_id")
     if type(ci_artifact_id) is not int or ci_artifact_id <= 0:
         raise ReleaseError("source_refused", "release evidence ci_artifact_id must be a positive integer")
@@ -1622,10 +1265,10 @@ def load_and_validate_evidence(
     artifact = data.get("artifact")
     if not isinstance(artifact, dict):
         raise ReleaseError("evidence_invalid", "release evidence artifact must be an object")
-    if artifact.get("bundle_name") != app.bundle_name:
-        raise ReleaseError("artifact_refused", f"release evidence bundle_name must be {app.bundle_name}")
-    if artifact.get("bundle_id") != app.bundle_id:
-        raise ReleaseError("artifact_refused", f"release evidence bundle_id must be {app.bundle_id}")
+    if artifact.get("bundle_name") != BUNDLE_NAME:
+        raise ReleaseError("artifact_refused", "release evidence bundle_name must be Conn.app")
+    if artifact.get("bundle_id") != BUNDLE_ID:
+        raise ReleaseError("artifact_refused", "release evidence bundle_id must be com.nckrtl.conn.ios")
     if artifact.get("signed") is not False:
         raise ReleaseError("artifact_refused", "release evidence must declare unsigned input (signed=false)")
 
@@ -1702,12 +1345,7 @@ class ZipMember:
     data: bytes | None = None
 
 
-def parse_and_validate_zip(
-    zip_bytes: bytes,
-    *,
-    allow_signed_artifacts: bool,
-    app: AppProfile = COMMANDER_PROFILE,
-) -> list[ZipMember]:
+def parse_and_validate_zip(zip_bytes: bytes, *, allow_signed_artifacts: bool) -> list[ZipMember]:
     """Inspect raw ZIP bytes directly before any extraction; reject unsafe structures."""
     if len(zip_bytes) < 22 or len(zip_bytes) > MAX_ARCHIVE_BYTES:
         raise ReleaseError("archive_unsafe", "ZIP archive size is out of bounds")
@@ -1808,8 +1446,8 @@ def parse_and_validate_zip(
         segments = norm_path.split("/")
         if any(seg in ("", ".", "..") for seg in segments):
             raise ReleaseError("archive_unsafe", f"unsafe path segment refused: {raw_path}")
-        if segments[0] != app.bundle_name:
-            raise ReleaseError("archive_unsafe", f"archive entry outside {app.bundle_name}: {norm_path}")
+        if segments[0] != BUNDLE_NAME:
+            raise ReleaseError("archive_unsafe", f"archive entry outside {BUNDLE_NAME}: {norm_path}")
         for seg in segments:
             if seg.startswith("._") or seg in ("__MACOSX", ".DS_Store", ".git", ".svn"):
                 raise ReleaseError("archive_unsafe", f"forbidden metadata entry in archive: {norm_path}")
@@ -1883,14 +1521,7 @@ def parse_and_validate_zip(
             if uncomp_size != 0 or comp_size != 0:
                 raise ReleaseError("archive_unsafe", f"directory entry carries unexpected data: {norm_path}")
 
-        _validate_bundle_member_policy(
-            norm_path,
-            kind,
-            perm_mode,
-            data,
-            allow_signed_artifacts=allow_signed_artifacts,
-            app=app,
-        )
+        _validate_bundle_member_policy(norm_path, kind, perm_mode, data, allow_signed_artifacts=allow_signed_artifacts)
         members.append(ZipMember(path=norm_path, kind=kind, mode=perm_mode, size=uncomp_size, data=data))
 
     if at != eocd:
@@ -1905,106 +1536,33 @@ def _validate_bundle_member_policy(
     data: bytes | None,
     *,
     allow_signed_artifacts: bool,
-    app: AppProfile = COMMANDER_PROFILE,
 ) -> None:
-    """Enforce approved iOS bundle layout: optional declared `PlugIns/*.appex` and pure top-level `.bundle`."""
+    """Enforce Conn.app iOS bundle layout: no extensions, no frameworks, no nested code."""
     parts = PurePosixPath(path).parts
     if len(parts) == 1:
-        if path != app.bundle_name or kind != "dir":
-            raise ReleaseError("archive_unsafe", f"archive root must be {app.bundle_name} directory")
+        if path != BUNDLE_NAME or kind != "dir":
+            raise ReleaseError("archive_unsafe", "archive root must be Conn.app directory")
         return
 
     top = parts[1].lower()
     if top == "_codesignature":
         if not allow_signed_artifacts:
             raise ReleaseError("archive_unsafe", "unsigned input must not contain _CodeSignature")
-        if path not in (app.code_signature_dir, app.code_resources_path):
+        if path not in (CODE_SIGNATURE_DIR, CODE_RESOURCES_PATH):
             raise ReleaseError("archive_unsafe", f"unexpected file inside _CodeSignature: {path}")
-        if kind == "file" and (mode & 0o111) != 0:
-            raise ReleaseError("archive_unsafe", "_CodeSignature/CodeResources must not be executable")
-        return
+    elif top in FORBIDDEN_TOP_DIRS:
+        raise ReleaseError("nested_code_refused", f"disallowed bundle directory inside Conn.app: {parts[1]}")
 
-    if top == "plugins":
-        if not app.extensions:
-            raise ReleaseError("nested_code_refused", f"disallowed bundle directory inside {app.bundle_name}: {parts[1]}")
-        if parts[1] != "PlugIns":
-            raise ReleaseError("nested_code_refused", f"unexpected PlugIns casing in {app.bundle_name}: {parts[1]}")
-        if len(parts) == 2:
-            if kind != "dir":
-                raise ReleaseError("nested_code_refused", "PlugIns must be a directory")
-            return
-        ext = app.extension_by_name(parts[2])
-        if ext is None:
-            raise ReleaseError("nested_code_refused", f"undeclared extension inside PlugIns: {path}")
-        if len(parts) == 3:
-            if kind != "dir":
-                raise ReleaseError("nested_code_refused", f"declared extension must be a directory: {path}")
-            return
-        ext_prefix = f"{app.bundle_name}/{ext.bundle_rel_path}"
-        ext_top = parts[3].lower()
-        if ext_top == "_codesignature":
-            if not allow_signed_artifacts:
-                raise ReleaseError("archive_unsafe", f"unsigned input must not contain {ext.bundle_name}/_CodeSignature")
-            if path not in (f"{ext_prefix}/_CodeSignature", f"{ext_prefix}/_CodeSignature/CodeResources"):
-                raise ReleaseError("archive_unsafe", f"unexpected file inside {ext.bundle_name}/_CodeSignature: {path}")
-            if kind == "file" and (mode & 0o111) != 0:
-                raise ReleaseError("archive_unsafe", f"{ext.bundle_name}/_CodeSignature/CodeResources must not be executable")
-            return
-        if ext_top in FORBIDDEN_TOP_DIRS:
-            raise ReleaseError("nested_code_refused", f"disallowed directory inside {ext.bundle_name}: {parts[3]}")
-        for seg in parts[3:]:
-            low = seg.lower()
-            if low == "_codesignature":
-                raise ReleaseError(
-                    "archive_unsafe",
-                    f"disallowed nested _CodeSignature inside {ext.bundle_name}: {path}",
-                )
-            if low.endswith(".bundle"):
-                raise ReleaseError("nested_code_refused", f"disallowed .bundle inside {ext.bundle_name}: {path}")
-            for suffix in FORBIDDEN_CODE_BUNDLE_SUFFIXES:
-                if low.endswith(suffix):
-                    raise ReleaseError("nested_code_refused", f"unexpected nested code bundle in {ext.bundle_name}: {path}")
-        if kind == "file":
-            low_name = parts[-1].lower()
-            if path == f"{ext_prefix}/embedded.mobileprovision":
-                if not allow_signed_artifacts:
-                    raise ReleaseError("archive_unsafe", f"unsigned input must not contain {ext.bundle_name}/embedded.mobileprovision")
-                if (mode & 0o111) != 0:
-                    raise ReleaseError("archive_unsafe", "embedded.mobileprovision must not be executable")
-                return
-            for suffix in FORBIDDEN_FILE_SUFFIXES:
-                if low_name.endswith(suffix):
-                    raise ReleaseError("nested_code_refused", f"forbidden file type inside {ext.bundle_name}: {path}")
-            if path == f"{ext_prefix}/{ext.executable_name}":
-                if (mode & 0o111) == 0:
-                    raise ReleaseError("archive_unsafe", f"{ext_prefix}/{ext.executable_name} executable lacks execute permission")
-                return
-            if (mode & 0o111) != 0:
-                raise ReleaseError("nested_code_refused", f"unexpected executable file inside {ext.bundle_name}: {path}")
-            if data is not None:
-                for magic in FORBIDDEN_MAGIC_PREFIXES:
-                    if data.startswith(magic):
-                        raise ReleaseError("nested_code_refused", f"unexpected executable/binary content at {path}")
-        return
-
-    if top in FORBIDDEN_TOP_DIRS:
-        raise ReleaseError("nested_code_refused", f"disallowed bundle directory inside {app.bundle_name}: {parts[1]}")
-
-    # Check every component below <App>.app/ for nested code bundle suffixes and .bundle placement.
-    dir_depth = len(parts) if kind == "dir" else len(parts) - 1
-    for idx, seg in enumerate(parts[1:], start=2):
+    # Check every component below Conn.app/ for nested code bundle suffixes
+    for seg in parts[1:]:
         low = seg.lower()
-        if low.endswith(".bundle") and not (idx == 2 and idx <= dir_depth):
-            raise ReleaseError("nested_code_refused", f"disallowed .bundle location inside {app.bundle_name}: {path}")
-        if low == "_codesignature":
-            raise ReleaseError("archive_unsafe", f"disallowed nested _CodeSignature inside {app.bundle_name}: {path}")
         for suffix in FORBIDDEN_CODE_BUNDLE_SUFFIXES:
             if low.endswith(suffix):
-                raise ReleaseError("nested_code_refused", f"unexpected nested code bundle in {app.bundle_name}: {path}")
+                raise ReleaseError("nested_code_refused", f"unexpected nested code bundle in Conn.app: {path}")
 
     if kind == "file":
         low_name = parts[-1].lower()
-        if path == app.embedded_profile_path:
+        if path == EMBEDDED_PROFILE_PATH:
             if not allow_signed_artifacts:
                 raise ReleaseError("archive_unsafe", "unsigned input must not contain embedded.mobileprovision")
             if (mode & 0o111) != 0:
@@ -2013,16 +1571,16 @@ def _validate_bundle_member_policy(
 
         for suffix in FORBIDDEN_FILE_SUFFIXES:
             if low_name.endswith(suffix):
-                raise ReleaseError("nested_code_refused", f"forbidden file type inside {app.bundle_name}: {path}")
+                raise ReleaseError("nested_code_refused", f"forbidden file type inside Conn.app: {path}")
 
-        if path == app.executable_path:
+        if path == EXECUTABLE_PATH:
             if (mode & 0o111) == 0:
-                raise ReleaseError("archive_unsafe", f"{app.executable_path} executable lacks execute permission")
+                raise ReleaseError("archive_unsafe", "Conn.app/Conn executable lacks execute permission")
             return
 
         # Every non-main file must be non-executable pure data (no nested binaries or scripts)
         if (mode & 0o111) != 0:
-            raise ReleaseError("nested_code_refused", f"unexpected executable file inside {app.bundle_name}: {path}")
+            raise ReleaseError("nested_code_refused", f"unexpected executable file inside Conn.app: {path}")
         if data is not None:
             for magic in FORBIDDEN_MAGIC_PREFIXES:
                 if data.startswith(magic):
@@ -2215,25 +1773,23 @@ def validate_info_plist(
     plist_bytes: bytes,
     expected_version: str,
     expected_build: str,
-    *,
-    app: AppProfile = COMMANDER_PROFILE,
 ) -> dict[str, Any]:
     try:
         info = plistlib.loads(plist_bytes)
     except Exception:
-        raise ReleaseError("info_plist_invalid", f"{app.info_plist_path} is not a valid plist")
+        raise ReleaseError("info_plist_invalid", "Conn.app/Info.plist is not a valid plist")
     if not isinstance(info, dict):
-        raise ReleaseError("info_plist_invalid", f"{app.info_plist_path} must be a dictionary")
+        raise ReleaseError("info_plist_invalid", "Conn.app/Info.plist must be a dictionary")
     if "NSExtension" in info:
-        raise ReleaseError("nested_code_refused", f"{app.info_plist_path} must not declare NSExtension")
-    if info.get("CFBundleIdentifier") != app.bundle_id:
-        raise ReleaseError("info_plist_mismatch", f"Info.plist CFBundleIdentifier does not match {app.bundle_id}")
-    if info.get("CFBundleExecutable") != app.executable_name:
-        raise ReleaseError("info_plist_mismatch", f"Info.plist CFBundleExecutable must be {app.executable_name}")
+        raise ReleaseError("nested_code_refused", "Conn.app/Info.plist must not declare NSExtension")
+    if info.get("CFBundleIdentifier") != BUNDLE_ID:
+        raise ReleaseError("info_plist_mismatch", "Info.plist CFBundleIdentifier does not match com.nckrtl.conn.ios")
+    if info.get("CFBundleExecutable") != EXECUTABLE_NAME:
+        raise ReleaseError("info_plist_mismatch", "Info.plist CFBundleExecutable must be Conn")
     if info.get("CFBundlePackageType") != "APPL":
         raise ReleaseError("info_plist_mismatch", "Info.plist CFBundlePackageType must be APPL")
-    if info.get("CFBundleDisplayName") != app.display_name:
-        raise ReleaseError("info_plist_mismatch", f"Info.plist CFBundleDisplayName must be {app.display_name}")
+    if info.get("CFBundleDisplayName") != DISPLAY_NAME:
+        raise ReleaseError("info_plist_mismatch", f"Info.plist CFBundleDisplayName must be {DISPLAY_NAME}")
     if info.get("CFBundleShortVersionString") != expected_version:
         raise ReleaseError("info_plist_mismatch", "Info.plist CFBundleShortVersionString does not match release evidence")
     if info.get("CFBundleVersion") != expected_build:
@@ -2249,37 +1805,6 @@ def validate_info_plist(
     if device_family is not None:
         if not isinstance(device_family, list) or 1 not in device_family:
             raise ReleaseError("info_plist_wrong_platform", "Info.plist UIDeviceFamily must include iPhone (1)")
-    return info
-
-
-def validate_extension_info_plist(
-    plist_bytes: bytes,
-    ext: ExtensionProfile,
-    expected_version: str,
-    expected_build: str,
-) -> dict[str, Any]:
-    try:
-        info = plistlib.loads(plist_bytes)
-    except Exception:
-        raise ReleaseError("info_plist_invalid", f"{ext.bundle_rel_path}/Info.plist is not a valid plist")
-    if not isinstance(info, dict):
-        raise ReleaseError("info_plist_invalid", f"{ext.bundle_rel_path}/Info.plist must be a dictionary")
-    if info.get("CFBundleIdentifier") != ext.bundle_id:
-        raise ReleaseError("info_plist_mismatch", f"{ext.bundle_name} CFBundleIdentifier does not match {ext.bundle_id}")
-    if info.get("CFBundleExecutable") != ext.executable_name:
-        raise ReleaseError("info_plist_mismatch", f"{ext.bundle_name} CFBundleExecutable must be {ext.executable_name}")
-    if info.get("CFBundlePackageType") != "XPC!":
-        raise ReleaseError("info_plist_mismatch", f"{ext.bundle_name} CFBundlePackageType must be XPC!")
-    if info.get("CFBundleShortVersionString") != expected_version:
-        raise ReleaseError("info_plist_mismatch", f"{ext.bundle_name} CFBundleShortVersionString must match host app")
-    if info.get("CFBundleVersion") != expected_build:
-        raise ReleaseError("info_plist_mismatch", f"{ext.bundle_name} CFBundleVersion must match host app")
-    ns_ext = info.get("NSExtension")
-    if not isinstance(ns_ext, dict) or ns_ext.get("NSExtensionPointIdentifier") != ext.extension_point_id:
-        raise ReleaseError(
-            "info_plist_mismatch",
-            f"{ext.bundle_name} NSExtensionPointIdentifier must be {ext.extension_point_id}",
-        )
     return info
 
 
@@ -2474,7 +1999,6 @@ def read_installed_app_on_polar(
     *,
     phase: str,
     redactor: Redactor | None = None,
-    app: AppProfile = COMMANDER_PROFILE,
 ) -> InstalledAppInfo:
     is_post = phase == "after"
     out_json = tmpdir / f"apps-{phase}-{os.urandom(4).hex()}.json"
@@ -2489,7 +2013,7 @@ def read_installed_app_on_polar(
                 "--device",
                 polar.target_id,
                 "--bundle-id",
-                app.bundle_id,
+                BUNDLE_ID,
                 "--json-output",
                 str(out_json),
                 "--omit-deprecated-fields-in-json",
@@ -2528,7 +2052,7 @@ def read_installed_app_on_polar(
             f"devicectl apps response deviceIdentifier does not match pinned Polar ({phase})",
         )
     matching_bid = result.get("matchingBundleIdentifier")
-    if matching_bid is not None and matching_bid != app.bundle_id:
+    if matching_bid is not None and matching_bid != BUNDLE_ID:
         raise ReleaseError(
             "post_install_verification_failed" if is_post else "installed_app_ambiguous",
             f"devicectl apps response matchingBundleIdentifier mismatch ({phase})",
@@ -2541,8 +2065,8 @@ def read_installed_app_on_polar(
             f"devicectl returned invalid apps list ({phase})",
         )
 
-    matches = [a for a in apps if isinstance(a, dict) and a.get("bundleIdentifier") == app.bundle_id]
-    unexpected = [a for a in apps if not isinstance(a, dict) or a.get("bundleIdentifier") != app.bundle_id]
+    matches = [a for a in apps if isinstance(a, dict) and a.get("bundleIdentifier") == BUNDLE_ID]
+    unexpected = [a for a in apps if not isinstance(a, dict) or a.get("bundleIdentifier") != BUNDLE_ID]
     if unexpected:
         raise ReleaseError(
             "post_install_verification_failed" if is_post else "installed_app_ambiguous",
@@ -2551,25 +2075,25 @@ def read_installed_app_on_polar(
     if len(matches) == 0:
         raise ReleaseError(
             "post_install_verification_failed" if is_post else "polar_app_not_installed",
-            f"{app.bundle_id} is not installed on Polar ({phase})",
+            f"com.nckrtl.conn.ios is not installed on Polar ({phase})",
         )
     if len(matches) > 1:
         raise ReleaseError(
             "post_install_verification_failed" if is_post else "installed_app_ambiguous",
-            f"multiple entries for {app.bundle_id} on Polar ({phase})",
+            f"multiple entries for com.nckrtl.conn.ios on Polar ({phase})",
         )
 
     entry = matches[0]
     if entry.get("builtByDeveloper") is not True:
         raise ReleaseError(
             "post_install_verification_failed" if is_post else "installed_app_invalid",
-            f"installed {app.bundle_id} on Polar does not report builtByDeveloper=true ({phase})",
+            f"installed com.nckrtl.conn.ios on Polar does not report builtByDeveloper=true ({phase})",
         )
     ver = entry.get("version")
     build = entry.get("bundleVersion")
     parse_marketing_version(ver)
     parse_build_number(build)
-    return InstalledAppInfo(bundle_id=app.bundle_id, version=ver, build_number=build)
+    return InstalledAppInfo(bundle_id=BUNDLE_ID, version=ver, build_number=build)
 
 
 def install_app_in_place_on_polar(
@@ -2606,180 +2130,6 @@ def install_app_in_place_on_polar(
 
 # ---- Signing & strict post-signing verification -----------------------------
 
-def _codesign_bundle(
-    *,
-    target_dir: Path,
-    profile_bytes: bytes,
-    xcent_bytes: bytes,
-    xcent_stage_name: str,
-    designated_requirement: str,
-    identity_sha1: str,
-    label: str,
-    ctx: RuntimeConfig,
-    stage: Path,
-) -> None:
-    """Embed verified provisioning profile and sign one `.app` or `.appex` bundle."""
-    atomic_write_private(target_dir / "embedded.mobileprovision", profile_bytes)
-    os.chmod(target_dir / "embedded.mobileprovision", 0o644)
-    staged_xcent = stage / xcent_stage_name
-    atomic_write_private(staged_xcent, xcent_bytes)
-
-    sign_res = run_tool(
-        [
-            str(ctx.codesign_bin),
-            "--force",
-            "--sign",
-            identity_sha1,
-            "--keychain",
-            str(ctx.login_keychain),
-            "--entitlements",
-            str(staged_xcent),
-            "--timestamp=none",
-            "--generate-entitlement-der",
-            "--requirements",
-            f"=designated => {designated_requirement}",
-            str(target_dir),
-        ],
-        ctx,
-        stage,
-        timeout=TOOL_TIMEOUT_SIGN,
-    )
-    if sign_res.returncode != 0:
-        if _is_keychain_interaction_refused(sign_res.stdout, sign_res.stderr):
-            raise ReleaseError(
-                "keychain_locked",
-                "non-interactive login keychain access refused during codesign",
-            )
-        raise ReleaseError("codesign_failed", f"codesign failed to sign {label} with Apple Development identity")
-
-
-def _verify_signed_target(
-    *,
-    unsigned_target: Path,
-    verified_target: Path,
-    bundle_id: str,
-    executable_name: str,
-    designated_requirement: str,
-    profile_bytes: bytes,
-    xcent_filename: str,
-    xcent_entitlements: dict[str, Any],
-    required_app_groups: tuple[str, ...],
-    allow_false_get_task_allow: bool,
-    polar_pin: PolarPin,
-    deep: bool,
-    label: str,
-    strip_prefix: str,
-    ctx: RuntimeConfig,
-    stage: Path,
-    redactor: Redactor,
-) -> None:
-    """Verify codesign requirement, certificate chain, entitlements, embedded profile, and Mach-O."""
-    verify_cmd = [str(ctx.codesign_bin), "--verify", "--strict"]
-    if deep:
-        verify_cmd.append("--deep")
-    verify_cmd.extend([
-        "--verbose=2",
-        "--test-requirement",
-        f"={designated_requirement}",
-        str(verified_target),
-    ])
-    v_res = run_tool(verify_cmd, ctx, stage)
-    if v_res.returncode != 0:
-        raise ReleaseError("signature_verify_failed", f"codesign strict verification failed on signed {label}")
-
-    d_res = run_tool([str(ctx.codesign_bin), "-dvv", str(verified_target)], ctx, stage)
-    if d_res.returncode != 0:
-        raise ReleaseError("signature_inspect_failed", f"codesign -dvv inspection failed for {label}")
-    details = (d_res.stderr + d_res.stdout).decode("utf-8", "replace")
-    authorities: list[str] = []
-    identifier = ""
-    team = ""
-    sig_kind = ""
-    for line in details.splitlines():
-        if line.startswith("Authority="):
-            auth = line[len("Authority=") :].strip()
-            redactor.register(auth)
-            authorities.append(auth)
-        elif line.startswith("Identifier="):
-            identifier = line[len("Identifier=") :].strip()
-        elif line.startswith("TeamIdentifier="):
-            team = line[len("TeamIdentifier=") :].strip()
-        elif line.startswith("Signature="):
-            sig_kind = line[len("Signature=") :].strip()
-    if sig_kind.lower() == "adhoc":
-        raise ReleaseError("signature_refused", f"ad-hoc signatures are forbidden ({label})")
-    if identifier != bundle_id:
-        raise ReleaseError("signature_refused", f"signed bundle identifier does not match {bundle_id}")
-    if team != TEAM_ID:
-        raise ReleaseError("signature_refused", f"signed bundle TeamIdentifier does not match {TEAM_ID}")
-    if (
-        len(authorities) < 3
-        or not authorities[0].startswith(ALLOWED_IDENTITY_PREFIX)
-        or "Apple Worldwide Developer Relations" not in authorities[1]
-        or authorities[-1] != "Apple Root CA"
-    ):
-        raise ReleaseError(
-            "signature_refused",
-            f"signed {label} does not chain to Apple Development / WWDR / Apple Root CA",
-        )
-
-    e_res = run_tool([str(ctx.codesign_bin), "-d", "--entitlements", "-", "--xml", str(verified_target)], ctx, stage)
-    if e_res.returncode != 0 or not e_res.stdout:
-        raise ReleaseError("entitlements_verify_failed", f"failed to extract entitlements from signed {label}")
-    xml_start = e_res.stdout.find(b"<?xml")
-    if xml_start == -1:
-        raise ReleaseError("entitlements_verify_failed", f"signed {label} produced no XML entitlements plist")
-    try:
-        signed_ent_raw = plistlib.loads(e_res.stdout[xml_start:])
-    except Exception:
-        raise ReleaseError("entitlements_verify_failed", f"signed {label} entitlements are not valid XML plist")
-    signed_ent = validate_app_entitlements(
-        signed_ent_raw,
-        source=f"signed {label}",
-        target_bundle_id=bundle_id,
-        required_app_groups=required_app_groups,
-        allow_false_get_task_allow=allow_false_get_task_allow,
-    )
-    if signed_ent != xcent_entitlements:
-        raise ReleaseError(
-            "entitlements_mismatch",
-            f"signed {label} entitlements differ from verified {xcent_filename}",
-        )
-
-    embedded_path = verified_target / "embedded.mobileprovision"
-    if not embedded_path.is_file() or os.path.islink(embedded_path):
-        raise ReleaseError("profile_missing_post_sign", f"signed {label} lacks embedded.mobileprovision")
-    embedded_bytes = embedded_path.read_bytes()
-    if embedded_bytes != profile_bytes:
-        raise ReleaseError("profile_mismatch_post_sign", f"{label} embedded.mobileprovision differs from verified local profile")
-    decode_and_validate_profile(
-        embedded_bytes,
-        polar_pin,
-        signed_ent,
-        ctx,
-        stage,
-        redactor,
-        target_bundle_id=bundle_id,
-        required_app_groups=required_app_groups,
-    )
-
-    u_exe = unsigned_target / executable_name
-    s_exe = verified_target / executable_name
-    u_orig = u_exe.read_bytes()
-    s_orig = s_exe.read_bytes()
-    inspect_ios_arm64_macho(s_orig, require_ios_platform=True)
-
-    u_strip_path = stage / f"{strip_prefix}-unsigned-exe-strip"
-    s_strip_path = stage / f"{strip_prefix}-signed-exe-strip"
-    atomic_write_private(u_strip_path, u_orig)
-    atomic_write_private(s_strip_path, s_orig)
-    for kind_label, p in (("unsigned", u_strip_path), ("signed", s_strip_path)):
-        r = run_tool([str(ctx.codesign_bin), "--remove-signature", str(p)], ctx, stage)
-        if r.returncode != 0:
-            raise ReleaseError("signature_strip_failed", f"codesign --remove-signature failed on {kind_label} {label} executable")
-    verify_signed_executable_matches_unsigned(u_orig, s_orig, u_strip_path.read_bytes(), s_strip_path.read_bytes())
-
-
 def sign_and_verify_bundle(
     unsigned_zip: Path,
     evidence: ReleaseEvidence,
@@ -2787,10 +2137,8 @@ def sign_and_verify_bundle(
     ctx: RuntimeConfig,
     stage: Path,
     redactor: Redactor,
-    *,
-    app: AppProfile = COMMANDER_PROFILE,
 ) -> tuple[Path, Path, str]:
-    """Extract, inside-out sign, package, re-extract, and strictly verify `<App>.app` (+ `.appex`).
+    """Extract, sign, package, re-extract, and strictly verify Conn.app.
 
     Returns `(verified_app_dir, signed_zip_path, signed_zip_sha256)`.
     """
@@ -2807,10 +2155,10 @@ def sign_and_verify_bundle(
         stage,
     )
     if ex_res.returncode != 0:
-        raise ReleaseError("extract_failed", f"failed to extract unsigned {app.bundle_name} archive")
-    unsigned_app = unsigned_dir / app.bundle_name
+        raise ReleaseError("extract_failed", "failed to extract unsigned Conn.app archive")
+    unsigned_app = unsigned_dir / BUNDLE_NAME
     if not unsigned_app.is_dir() or os.path.islink(unsigned_app):
-        raise ReleaseError("extract_failed", f"extracted unsigned archive lacks {app.bundle_name} directory")
+        raise ReleaseError("extract_failed", "extracted unsigned archive lacks Conn.app directory")
 
     # Confirm extracted unsigned tree matches evidence file-for-file
     extracted_unsigned = walk_extracted_tree(unsigned_app)
@@ -2822,50 +2170,53 @@ def sign_and_verify_bundle(
             raise ReleaseError("extract_mismatch", f"extracted unsigned file differs from evidence: {rel}")
 
     # Copy clean unsigned bundle to signing workspace
-    signing_app = signing_dir / app.bundle_name
+    signing_app = signing_dir / BUNDLE_NAME
     cp_res = run_tool(
         [str(ctx.ditto_bin), "--norsrc", "--noextattr", "--noacl", str(unsigned_app), str(signing_app)],
         ctx,
         stage,
     )
     if cp_res.returncode != 0:
-        raise ReleaseError("stage_failed", f"failed to copy {app.bundle_name} into signing staging")
+        raise ReleaseError("stage_failed", "failed to copy Conn.app into signing staging")
 
-    # Inside-out signing: sign each declared `.appex` extension first in deterministic order.
-    for ext in app.extensions:
-        ext_mat = material.extensions.get(ext.bundle_rel_path)
-        if ext_mat is None:
-            raise ReleaseError("profile_missing", f"missing signing material for {ext.bundle_name}")
-        ext_dir = signing_app / ext.bundle_rel_path
-        if not ext_dir.is_dir() or os.path.islink(ext_dir):
-            raise ReleaseError("archive_incomplete", f"signing workspace lacks declared extension {ext.bundle_rel_path}")
-        _codesign_bundle(
-            target_dir=ext_dir,
-            profile_bytes=ext_mat.profile_bytes,
-            xcent_bytes=ext_mat.xcent_bytes,
-            xcent_stage_name=ext.xcent_filename,
-            designated_requirement=ext.designated_requirement,
-            identity_sha1=material.identity_sha1,
-            label=ext.bundle_name,
-            ctx=ctx,
-            stage=stage,
-        )
+    # Embed verified provisioning profile and stage verified release entitlements
+    atomic_write_private(signing_app / "embedded.mobileprovision", material.profile_bytes)
+    os.chmod(signing_app / "embedded.mobileprovision", 0o644)
+    staged_xcent = stage / RELEASE_XCENT_FILENAME
+    atomic_write_private(staged_xcent, material.xcent_bytes)
 
-    # Sign outer host `.app` last so its sealed CodeResources binds the signed `.appex` trees.
-    _codesign_bundle(
-        target_dir=signing_app,
-        profile_bytes=material.profile_bytes,
-        xcent_bytes=material.xcent_bytes,
-        xcent_stage_name=app.outer_xcent_filename,
-        designated_requirement=app.designated_requirement,
-        identity_sha1=material.identity_sha1,
-        label=app.bundle_name,
-        ctx=ctx,
-        stage=stage,
+    # Sign with Apple Development identity from existing login keychain
+    sign_res = run_tool(
+        [
+            str(ctx.codesign_bin),
+            "--force",
+            "--sign",
+            material.identity_sha1,
+            "--keychain",
+            str(ctx.login_keychain),
+            "--entitlements",
+            str(staged_xcent),
+            "--timestamp=none",
+            "--generate-entitlement-der",
+            str(signing_app),
+        ],
+        ctx,
+        stage,
+        timeout=TOOL_TIMEOUT_SIGN,
     )
+    if sign_res.returncode != 0:
+        # Classify explicit Apple non-interactive keychain refusal into retryable `keychain_locked`
+        # (staging only; no archive retained and no install attempted). Never echo raw stderr/stdout
+        # and never reclassify unknown codesign failures as retryable.
+        if _is_keychain_interaction_refused(sign_res.stdout, sign_res.stderr):
+            raise ReleaseError(
+                "keychain_locked",
+                "non-interactive login keychain access refused during codesign",
+            )
+        raise ReleaseError("codesign_failed", "codesign failed to sign Conn.app with Apple Development identity")
 
-    # Package signed `<App>.app` into a deterministic zip archive
-    signed_zip = stage / f"{app.archive_prefix}-{evidence.marketing_version}-b{evidence.build_number}-{evidence.commit[:8]}-signed.zip"
+    # Package signed Conn.app into a deterministic zip archive
+    signed_zip = stage / f"Conn-{evidence.marketing_version}-b{evidence.build_number}-{evidence.commit[:8]}-signed.zip"
     zip_res = run_tool(
         [
             str(ctx.ditto_bin),
@@ -2883,12 +2234,12 @@ def sign_and_verify_bundle(
         timeout=TOOL_TIMEOUT_SIGN,
     )
     if zip_res.returncode != 0 or not signed_zip.is_file():
-        raise ReleaseError("package_failed", f"failed to package signed {app.bundle_name} archive")
+        raise ReleaseError("package_failed", "failed to package signed Conn.app archive")
     signed_zip_bytes = signed_zip.read_bytes()
     signed_zip_sha256 = hashlib.sha256(signed_zip_bytes).hexdigest()
 
     # Inspect signed zip bytes BEFORE re-extraction
-    parse_and_validate_zip(signed_zip_bytes, allow_signed_artifacts=True, app=app)
+    parse_and_validate_zip(signed_zip_bytes, allow_signed_artifacts=True)
 
     # Re-extract signed zip into fresh verification directory and strict-verify extracted result
     reex_res = run_tool(
@@ -2897,10 +2248,10 @@ def sign_and_verify_bundle(
         stage,
     )
     if reex_res.returncode != 0:
-        raise ReleaseError("verify_extract_failed", f"failed to re-extract signed {app.bundle_name} archive for verification")
-    verified_app = verified_dir / app.bundle_name
+        raise ReleaseError("verify_extract_failed", "failed to re-extract signed Conn.app archive for verification")
+    verified_app = verified_dir / BUNDLE_NAME
     if not verified_app.is_dir() or os.path.islink(verified_app):
-        raise ReleaseError("verify_extract_failed", f"re-extracted signed archive lacks {app.bundle_name}")
+        raise ReleaseError("verify_extract_failed", "re-extracted signed archive lacks Conn.app")
 
     verify_extracted_signed_app(
         unsigned_app=unsigned_app,
@@ -2911,7 +2262,6 @@ def sign_and_verify_bundle(
         ctx=ctx,
         stage=stage,
         redactor=redactor,
-        app=app,
     )
     return verified_app, signed_zip, signed_zip_sha256
 
@@ -2926,82 +2276,98 @@ def verify_extracted_signed_app(
     ctx: RuntimeConfig,
     stage: Path,
     redactor: Redactor,
-    app: AppProfile = COMMANDER_PROFILE,
 ) -> None:
-    """Strictly verify re-extracted signed `<App>.app` and every declared `.appex`."""
-    # 1. Verify each declared `.appex` individually.
-    for idx, ext in enumerate(app.extensions):
-        ext_mat = material.extensions.get(ext.bundle_rel_path)
-        if ext_mat is None:
-            raise ReleaseError("profile_missing", f"missing signing material for {ext.bundle_name}")
-        unsigned_ext = unsigned_app / ext.bundle_rel_path
-        verified_ext = verified_app / ext.bundle_rel_path
-        if not verified_ext.is_dir() or os.path.islink(verified_ext):
-            raise ReleaseError("verify_extract_failed", f"re-extracted signed archive lacks {ext.bundle_rel_path}")
-        _verify_signed_target(
-            unsigned_target=unsigned_ext,
-            verified_target=verified_ext,
-            bundle_id=ext.bundle_id,
-            executable_name=ext.executable_name,
-            designated_requirement=ext.designated_requirement,
-            profile_bytes=ext_mat.profile_bytes,
-            xcent_filename=ext.xcent_filename,
-            xcent_entitlements=ext_mat.xcent_entitlements,
-            required_app_groups=ext.required_app_groups,
-            allow_false_get_task_allow=app.allow_false_get_task_allow,
-            polar_pin=material.polar_pin,
-            deep=False,
-            label=ext.bundle_name,
-            strip_prefix=f"ext{idx}",
-            ctx=ctx,
-            stage=stage,
-            redactor=redactor,
-        )
-        validate_extension_info_plist(
-            (verified_ext / "Info.plist").read_bytes(),
-            ext,
-            evidence.marketing_version,
-            evidence.build_number,
-        )
-
-    # 2. Verify outer `<App>.app` strictly with `--deep`.
-    _verify_signed_target(
-        unsigned_target=unsigned_app,
-        verified_target=verified_app,
-        bundle_id=app.bundle_id,
-        executable_name=app.executable_name,
-        designated_requirement=app.designated_requirement,
-        profile_bytes=material.profile_bytes,
-        xcent_filename=app.outer_xcent_filename,
-        xcent_entitlements=material.xcent_entitlements,
-        required_app_groups=app.required_app_groups,
-        allow_false_get_task_allow=app.allow_false_get_task_allow,
-        polar_pin=material.polar_pin,
-        deep=True,
-        label=app.bundle_name,
-        strip_prefix="outer",
-        ctx=ctx,
-        stage=stage,
-        redactor=redactor,
+    """Strictly verify the re-extracted signed Conn.app against every trust invariant."""
+    # 1. codesign --verify --strict --deep with explicit Apple Development designated requirement
+    v_res = run_tool(
+        [
+            str(ctx.codesign_bin),
+            "--verify",
+            "--strict",
+            "--deep",
+            "--verbose=2",
+            "--test-requirement",
+            f"={APPLE_DEVELOPMENT_REQUIREMENT}",
+            str(verified_app),
+        ],
+        ctx,
+        stage,
     )
+    if v_res.returncode != 0:
+        raise ReleaseError("signature_verify_failed", "codesign strict verification failed on extracted signed bundle")
 
-    # 3. Post-signing outer Info.plist re-validation
+    # 2. codesign -dvv metadata & Apple Development certificate chain
+    d_res = run_tool([str(ctx.codesign_bin), "-dvv", str(verified_app)], ctx, stage)
+    if d_res.returncode != 0:
+        raise ReleaseError("signature_inspect_failed", "codesign -dvv inspection failed")
+    details = (d_res.stderr + d_res.stdout).decode("utf-8", "replace")
+    authorities: list[str] = []
+    identifier = ""
+    team = ""
+    sig_kind = ""
+    for line in details.splitlines():
+        if line.startswith("Authority="):
+            auth = line[len("Authority=") :].strip()
+            redactor.register(auth)
+            authorities.append(auth)
+        elif line.startswith("Identifier="):
+            identifier = line[len("Identifier=") :].strip()
+        elif line.startswith("TeamIdentifier="):
+            team = line[len("TeamIdentifier=") :].strip()
+        elif line.startswith("Signature="):
+            sig_kind = line[len("Signature=") :].strip()
+    if sig_kind.lower() == "adhoc":
+        raise ReleaseError("signature_refused", "ad-hoc signatures are forbidden")
+    if identifier != BUNDLE_ID:
+        raise ReleaseError("signature_refused", "signed bundle identifier does not match com.nckrtl.conn.ios")
+    if team != TEAM_ID:
+        raise ReleaseError("signature_refused", "signed bundle TeamIdentifier does not match 9SVJ4SYB9B")
+    if (
+        len(authorities) < 3
+        or not authorities[0].startswith(ALLOWED_IDENTITY_PREFIX)
+        or "Apple Worldwide Developer Relations" not in authorities[1]
+        or authorities[-1] != "Apple Root CA"
+    ):
+        raise ReleaseError("signature_refused", "signed bundle does not chain to Apple Development / WWDR / Apple Root CA")
+
+    # 3. Post-signing entitlements exact match
+    e_res = run_tool([str(ctx.codesign_bin), "-d", "--entitlements", "-", "--xml", str(verified_app)], ctx, stage)
+    if e_res.returncode != 0 or not e_res.stdout:
+        raise ReleaseError("entitlements_verify_failed", "failed to extract entitlements from signed Conn.app")
+    # codesign may emit XML directly on stdout (or prefix header on older macOS); locate <?xml
+    xml_start = e_res.stdout.find(b"<?xml")
+    if xml_start == -1:
+        raise ReleaseError("entitlements_verify_failed", "signed Conn.app produced no XML entitlements plist")
+    try:
+        signed_ent_raw = plistlib.loads(e_res.stdout[xml_start:])
+    except Exception:
+        raise ReleaseError("entitlements_verify_failed", "signed Conn.app entitlements are not valid XML plist")
+    signed_ent = validate_app_entitlements(signed_ent_raw, source="signed Conn.app")
+    if signed_ent != material.xcent_entitlements:
+        raise ReleaseError(
+            "entitlements_mismatch",
+            f"signed Conn.app entitlements differ from verified {RELEASE_XCENT_FILENAME}",
+        )
+
+    # 4. Embedded provisioning profile byte equality + re-validation
+    embedded_path = verified_app / "embedded.mobileprovision"
+    if not embedded_path.is_file() or os.path.islink(embedded_path):
+        raise ReleaseError("profile_missing_post_sign", "signed Conn.app lacks embedded.mobileprovision")
+    embedded_bytes = embedded_path.read_bytes()
+    if embedded_bytes != material.profile_bytes:
+        raise ReleaseError("profile_mismatch_post_sign", "embedded.mobileprovision differs from verified local profile")
+    decode_and_validate_profile(embedded_bytes, material.polar_pin, signed_ent, ctx, stage, redactor)
+
+    # 5. Post-signing Info.plist re-validation
     validate_info_plist(
         (verified_app / "Info.plist").read_bytes(),
         evidence.marketing_version,
         evidence.build_number,
-        app=app,
     )
 
-    # 4. Exact tree diff between unsigned and signed bundles
+    # 6. Exact tree diff between unsigned and signed bundles
     signed_tree = walk_extracted_tree(verified_app)
-    expected_added = {app.embedded_profile_path, app.code_resources_path}
-    executable_paths = {app.executable_path}
-    for ext in app.extensions:
-        ext_prefix = f"{app.bundle_name}/{ext.bundle_rel_path}"
-        expected_added.add(f"{ext_prefix}/embedded.mobileprovision")
-        expected_added.add(f"{ext_prefix}/_CodeSignature/CodeResources")
-        executable_paths.add(f"{ext_prefix}/{ext.executable_name}")
+    expected_added = {EMBEDDED_PROFILE_PATH, CODE_RESOURCES_PATH}
     unsigned_keys = set(unsigned_tree.keys())
     signed_keys = set(signed_tree.keys())
     added = signed_keys - unsigned_keys
@@ -3011,10 +2377,27 @@ def verify_extracted_signed_app(
     if added != expected_added:
         raise ReleaseError("signed_diff_refused", "signed bundle contains unexpected added files")
     for rel in unsigned_keys:
-        if rel in executable_paths:
+        if rel == EXECUTABLE_PATH:
             continue
         if signed_tree[rel] != unsigned_tree[rel]:
             raise ReleaseError("signed_diff_refused", f"signed bundle modified non-executable file: {rel}")
+
+    # 7. Strip signature from copies of unsigned and signed executables and verify binary equivalence
+    u_exe = unsigned_app / EXECUTABLE_NAME
+    s_exe = verified_app / EXECUTABLE_NAME
+    u_orig = u_exe.read_bytes()
+    s_orig = s_exe.read_bytes()
+    inspect_ios_arm64_macho(s_orig, require_ios_platform=True)
+
+    u_strip_path = stage / "unsigned-exe-strip"
+    s_strip_path = stage / "signed-exe-strip"
+    atomic_write_private(u_strip_path, u_orig)
+    atomic_write_private(s_strip_path, s_orig)
+    for label, p in (("unsigned", u_strip_path), ("signed", s_strip_path)):
+        r = run_tool([str(ctx.codesign_bin), "--remove-signature", str(p)], ctx, stage)
+        if r.returncode != 0:
+            raise ReleaseError("signature_strip_failed", f"codesign --remove-signature failed on {label} executable")
+    verify_signed_executable_matches_unsigned(u_orig, s_orig, u_strip_path.read_bytes(), s_strip_path.read_bytes())
 
 
 # ---- Private state ledger & archive retention -------------------------------
@@ -3066,13 +2449,11 @@ def retain_signed_archive(
     signed_zip_sha256: str,
     evidence: ReleaseEvidence,
     ctx: RuntimeConfig,
-    *,
-    app: AppProfile = COMMANDER_PROFILE,
 ) -> Path:
     """Retain the verified signed device app archive + .sha256 privately (mode 0600)."""
     archives_dir = ctx.state_dir / "archives"
     verify_private_dir(archives_dir, ctx, create=True)
-    archive_name = f"{app.archive_prefix}-{evidence.marketing_version}-b{evidence.build_number}-{evidence.commit[:8]}-{signed_zip_sha256[:12]}-signed.zip"
+    archive_name = f"Conn-{evidence.marketing_version}-b{evidence.build_number}-{evidence.commit[:8]}-{signed_zip_sha256[:12]}-signed.zip"
     dst_zip = archives_dir / archive_name
     dst_sha = archives_dir / f"{archive_name}.sha256"
     zip_bytes = signed_zip_stage.read_bytes()
@@ -3107,14 +2488,12 @@ def execute_release(
     expected_sha256: str,
     expected_evidence_sha256: str | None = None,
     ctx: RuntimeConfig | None = None,
-    app_slug: str = "commander",
 ) -> tuple[int, dict[str, Any]]:
-    """Run the full fail-closed iOS signing and Polar in-place install pipeline for `app_slug`."""
+    """Run the full fail-closed Conn iOS signing and Polar in-place install pipeline."""
     redactor = Redactor()
     old_umask = os.umask(0o077)
     try:
-        app = get_app_profile(app_slug)
-        runtime = ctx if ctx is not None else RuntimeConfig.production(app_slug)
+        runtime = ctx if ctx is not None else RuntimeConfig.production()
         return _execute_release_locked(
             artifact_path=artifact_path,
             evidence_path=evidence_path,
@@ -3122,7 +2501,6 @@ def execute_release(
             expected_evidence_sha256=expected_evidence_sha256,
             ctx=runtime,
             redactor=redactor,
-            app=app,
         )
     except ReleaseError as err:
         return err.exit_code, redactor.scrub_obj({
@@ -3148,12 +2526,10 @@ def _execute_release_locked(
     expected_evidence_sha256: str | None,
     ctx: RuntimeConfig,
     redactor: Redactor,
-    app: AppProfile,
 ) -> tuple[int, dict[str, Any]]:
-    # 1. Prepare private state dir and acquire shared exclusive Polar lock (no concurrent installs/races)
+    # 1. Prepare private state dir and acquire exclusive lock (no concurrent installs/races)
     verify_private_dir(ctx.state_dir, ctx, create=True)
-    lock_path = ctx.effective_lock_path()
-    verify_private_dir(lock_path.parent, ctx, create=True)
+    lock_path = ctx.state_dir / "lock"
     verify_no_symlink_components(lock_path, ctx, allow_missing_leaf=True)
     lock_fd = os.open(
         lock_path,
@@ -3166,13 +2542,13 @@ def _execute_release_locked(
         except BlockingIOError:
             raise ReleaseError(
                 "lock_busy",
-                "another Polar iOS release invocation is currently in progress",
+                "another Conn iOS release invocation is currently in progress",
                 exit_code=EXIT_LOCK_BUSY,
             )
 
         # Create isolated 0700 staging directory, guaranteed cleaned up on every exit path
         verify_no_symlink_components(ctx.temp_parent, ctx)
-        stage = Path(tempfile.mkdtemp(prefix=f"{app.slug}-ios-release.", dir=str(ctx.temp_parent)))
+        stage = Path(tempfile.mkdtemp(prefix="conn-ios-release.", dir=str(ctx.temp_parent)))
         os.chmod(stage, 0o700)
         try:
             return _execute_release_staged(
@@ -3183,7 +2559,6 @@ def _execute_release_locked(
                 ctx=ctx,
                 stage=stage,
                 redactor=redactor,
-                app=app,
             )
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -3204,13 +2579,12 @@ def _execute_release_staged(
     ctx: RuntimeConfig,
     stage: Path,
     redactor: Redactor,
-    app: AppProfile,
 ) -> tuple[int, dict[str, Any]]:
     # 2. Enforce physical nick signing host
     verify_nick_host(ctx, stage)
 
-    # 3. Load and validate local signing material (profiles, *-Release.xcent, Polar pin, keychain identity)
-    material = load_signing_material(ctx, stage, redactor, app=app)
+    # 3. Load and validate local signing material (profile, Conn.xcent, Polar pin, login keychain identity)
+    material = load_signing_material(ctx, stage, redactor)
 
     # 4. Load and validate immutable release evidence
     evidence = load_and_validate_evidence(
@@ -3218,7 +2592,6 @@ def _execute_release_staged(
         expected_sha256=expected_sha256,
         expected_evidence_sha256=expected_evidence_sha256,
         ctx=ctx,
-        app=app,
     )
 
     # 5. Copy pinned unsigned archive into isolated staging and verify exact digest & size (no TOCTOU)
@@ -3235,40 +2608,16 @@ def _execute_release_staged(
     if actual_size != evidence.artifact_size_bytes:
         raise ReleaseError("size_mismatch", "staged unsigned artifact size does not match release evidence")
 
-    # 6. Pre-extraction raw ZIP inspection, nested-code rejection, Info.plist(s), Mach-O(s), and evidence match
-    zip_members = parse_and_validate_zip(
-        staged_unsigned_zip.read_bytes(),
-        allow_signed_artifacts=False,
-        app=app,
-    )
+    # 6. Pre-extraction raw ZIP inspection, nested-code rejection, Info.plist, Mach-O, and evidence file match
+    zip_members = parse_and_validate_zip(staged_unsigned_zip.read_bytes(), allow_signed_artifacts=False)
     zip_files: dict[str, ZipMember] = {m.path: m for m in zip_members if m.kind == "file"}
-    if app.info_plist_path not in zip_files:
-        raise ReleaseError("archive_incomplete", f"unsigned archive lacks {app.info_plist_path}")
-    if app.executable_path not in zip_files:
-        raise ReleaseError("archive_incomplete", f"unsigned archive lacks {app.executable_path} executable")
+    if INFO_PLIST_PATH not in zip_files:
+        raise ReleaseError("archive_incomplete", "unsigned archive lacks Conn.app/Info.plist")
+    if EXECUTABLE_PATH not in zip_files:
+        raise ReleaseError("archive_incomplete", "unsigned archive lacks Conn.app/Conn executable")
 
-    validate_info_plist(
-        zip_files[app.info_plist_path].data or b"",
-        evidence.marketing_version,
-        evidence.build_number,
-        app=app,
-    )
-    inspect_ios_arm64_macho(zip_files[app.executable_path].data or b"", require_ios_platform=True)
-
-    for ext in app.extensions:
-        ext_plist_path = f"{app.bundle_name}/{ext.bundle_rel_path}/Info.plist"
-        ext_exec_path = f"{app.bundle_name}/{ext.bundle_rel_path}/{ext.executable_name}"
-        if ext_plist_path not in zip_files:
-            raise ReleaseError("archive_incomplete", f"unsigned archive lacks {ext_plist_path}")
-        if ext_exec_path not in zip_files:
-            raise ReleaseError("archive_incomplete", f"unsigned archive lacks {ext_exec_path} executable")
-        validate_extension_info_plist(
-            zip_files[ext_plist_path].data or b"",
-            ext,
-            evidence.marketing_version,
-            evidence.build_number,
-        )
-        inspect_ios_arm64_macho(zip_files[ext_exec_path].data or b"", require_ios_platform=True)
+    validate_info_plist(zip_files[INFO_PLIST_PATH].data or b"", evidence.marketing_version, evidence.build_number)
+    inspect_ios_arm64_macho(zip_files[EXECUTABLE_PATH].data or b"", require_ios_platform=True)
 
     if set(zip_files.keys()) != set(evidence.files.keys()):
         raise ReleaseError("evidence_file_mismatch", "unsigned archive file list differs from release evidence")
@@ -3282,10 +2631,10 @@ def _execute_release_staged(
         if hashlib.sha256(file_bytes).hexdigest() != ev_entry.sha256:
             raise ReleaseError("evidence_file_mismatch", f"archive file digest mismatch for {fpath}")
 
-    # 7. Load private state ledger & inspect live Polar device + currently installed app build
+    # 7. Load private state ledger & inspect live Polar device + currently installed Conn build
     state = load_state(ctx)
     polar = discover_polar_device(material.polar_pin, ctx, stage, redactor)
-    installed_before = read_installed_app_on_polar(polar, ctx, stage, phase="before", redactor=redactor, app=app)
+    installed_before = read_installed_app_on_polar(polar, ctx, stage, phase="before", redactor=redactor)
 
     # 8. Enforce monotonicity, skip-equal, refuse-downgrade, and lost-reply idempotency
     last_install = state.get("last_verified_install")
@@ -3325,7 +2674,7 @@ def _execute_release_staged(
                 "idempotent_replay": True,
                 "recovered_from_prior_install": False,
                 "app_launched": False,
-                "bundle_id": app.bundle_id,
+                "bundle_id": BUNDLE_ID,
                 "device_name": ALLOWED_DEVICE_NAME,
                 "version": evidence.marketing_version,
                 "build_number": evidence.build_number,
@@ -3388,7 +2737,7 @@ def _execute_release_staged(
                 "idempotent_replay": True,
                 "recovered_from_prior_install": True,
                 "app_launched": False,
-                "bundle_id": app.bundle_id,
+                "bundle_id": BUNDLE_ID,
                 "device_name": ALLOWED_DEVICE_NAME,
                 "version": evidence.marketing_version,
                 "build_number": evidence.build_number,
@@ -3412,7 +2761,7 @@ def _execute_release_staged(
             "skipped": True,
             "idempotent_replay": False,
             "app_launched": False,
-            "bundle_id": app.bundle_id,
+            "bundle_id": BUNDLE_ID,
             "device_name": ALLOWED_DEVICE_NAME,
             "version": evidence.marketing_version,
             "build_number": evidence.build_number,
@@ -3441,7 +2790,7 @@ def _execute_release_staged(
                 exit_code=EXIT_DOWNGRADE,
             )
 
-    # 9. Sign, package, re-extract, and strictly verify `<App>.app` (+ declared `.appex`)
+    # 9. Sign, package, re-extract, and strictly verify Conn.app
     verified_app, signed_zip_stage, signed_zip_sha256 = sign_and_verify_bundle(
         unsigned_zip=staged_unsigned_zip,
         evidence=evidence,
@@ -3449,13 +2798,12 @@ def _execute_release_staged(
         ctx=ctx,
         stage=stage,
         redactor=redactor,
-        app=app,
     )
 
     # 10. Retain verified signed device app archive + .sha256 privately BEFORE installing.
     #     Record as `pending_install` so `last_verified_install` stays untouched on install error,
     #     while crash-after-install recovery can still verify this exact retained artifact.
-    retained_archive_path = retain_signed_archive(signed_zip_stage, signed_zip_sha256, evidence, ctx, app=app)
+    retained_archive_path = retain_signed_archive(signed_zip_stage, signed_zip_sha256, evidence, ctx)
     signed_record = {
         "version": evidence.marketing_version,
         "build_number": evidence.build_number,
@@ -3476,9 +2824,9 @@ def _execute_release_staged(
     install_app_in_place_on_polar(polar, verified_app, ctx, stage)
 
     # 12. Independently re-read installed bundle & build from Polar afterwards
-    installed_after = read_installed_app_on_polar(polar, ctx, stage, phase="after", redactor=redactor, app=app)
+    installed_after = read_installed_app_on_polar(polar, ctx, stage, phase="after", redactor=redactor)
     if (
-        installed_after.bundle_id != app.bundle_id
+        installed_after.bundle_id != BUNDLE_ID
         or installed_after.version != evidence.marketing_version
         or installed_after.build_number != evidence.build_number
     ):
@@ -3519,7 +2867,7 @@ def _execute_release_staged(
         "skipped": False,
         "idempotent_replay": False,
         "app_launched": False,
-        "bundle_id": app.bundle_id,
+        "bundle_id": BUNDLE_ID,
         "device_name": ALLOWED_DEVICE_NAME,
         "version": evidence.marketing_version,
         "build_number": evidence.build_number,
@@ -3574,28 +2922,26 @@ def _redact_state_record_for_status(record: Any) -> dict[str, Any] | None:
     return out
 
 
-def execute_status(*, ctx: RuntimeConfig | None = None, app_slug: str = "commander") -> tuple[int, dict[str, Any]]:
+def execute_status(*, ctx: RuntimeConfig | None = None) -> tuple[int, dict[str, Any]]:
     """Read-only redacted status check of nick host, signing material, Polar, and ledger high-water."""
     redactor = Redactor()
     old_umask = os.umask(0o077)
     try:
-        app = get_app_profile(app_slug)
-        runtime = ctx if ctx is not None else RuntimeConfig.production(app_slug)
+        runtime = ctx if ctx is not None else RuntimeConfig.production()
         verify_no_symlink_components(runtime.temp_parent, runtime)
-        stage = Path(tempfile.mkdtemp(prefix=f"{app.slug}-ios-status.", dir=str(runtime.temp_parent)))
+        stage = Path(tempfile.mkdtemp(prefix="conn-ios-status.", dir=str(runtime.temp_parent)))
         os.chmod(stage, 0o700)
         try:
             verify_nick_host(runtime, stage)
-            material = load_signing_material(runtime, stage, redactor, app=app)
+            material = load_signing_material(runtime, stage, redactor)
             polar = discover_polar_device(material.polar_pin, runtime, stage, redactor)
-            installed = read_installed_app_on_polar(polar, runtime, stage, phase="status", redactor=redactor, app=app)
+            installed = read_installed_app_on_polar(polar, runtime, stage, phase="status", redactor=redactor)
             state = load_state(runtime) if (runtime.state_dir / "state.json").exists() else {}
             return EXIT_OK, redactor.scrub_obj({
                 "schema": SCHEMA_RESULT,
                 "status": "ok",
-                "app": app.slug,
                 "host": ALLOWED_HOST,
-                "bundle_id": app.bundle_id,
+                "bundle_id": BUNDLE_ID,
                 "device_name": ALLOWED_DEVICE_NAME,
                 "polar_installed_version": installed.version,
                 "polar_installed_build": installed.build_number,
@@ -3622,14 +2968,12 @@ def execute_status(*, ctx: RuntimeConfig | None = None, app_slug: str = "command
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ios_release.py",
-        description="Production iOS signer and Polar in-place updater (nick physical host only).",
+        description="Production Conn iOS signer and Polar in-place updater (nick physical host only).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    app_choices = sorted(APP_PROFILES.keys())
 
-    rel = sub.add_parser("release", help="Verify, sign, retain, and in-place install a newer iOS app build on Polar.")
-    rel.add_argument("--app", default="commander", choices=app_choices, help="Approved Polar app profile (default: commander)")
-    rel.add_argument("--artifact", required=True, help="Absolute path to privately staged unsigned .app.zip")
+    rel = sub.add_parser("release", help="Verify, sign, retain, and in-place install a newer Conn.app build on Polar.")
+    rel.add_argument("--artifact", required=True, help="Absolute path to privately staged unsigned Conn.app.zip")
     rel.add_argument("--evidence", required=True, help="Absolute path to immutable release evidence JSON")
     rel.add_argument("--expected-sha256", required=True, help="Exact pinned 64-char lowercase hex SHA-256 of artifact")
     rel.add_argument(
@@ -3638,8 +2982,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional pinned 64-char lowercase hex SHA-256 of evidence JSON",
     )
 
-    st = sub.add_parser("status", help="Read-only redacted check of host, signing config, Polar installed build, and ledger.")
-    st.add_argument("--app", default="commander", choices=app_choices, help="Approved Polar app profile (default: commander)")
+    sub.add_parser("status", help="Read-only redacted check of host, signing config, Polar installed build, and ledger.")
     return parser
 
 
@@ -3657,10 +3000,9 @@ def main(argv: list[str] | None = None) -> int:
             evidence_path=Path(args.evidence),
             expected_sha256=args.expected_sha256,
             expected_evidence_sha256=args.expected_evidence_sha256,
-            app_slug=args.app,
         )
     elif args.command == "status":
-        exit_code, result = execute_status(app_slug=args.app)
+        exit_code, result = execute_status()
     else:
         return EXIT_ERROR
 

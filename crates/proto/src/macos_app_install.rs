@@ -111,12 +111,6 @@ pub enum ApprovedMacApp {
     Station,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, team `9SVJ4SYB9B`).
     Orbit,
-    /// Annotator macOS app (`Annotator.app`, `com.nckrtl.annotator`, team `9SVJ4SYB9B`, delivered
-    /// strictly to `nick`).
-    Annotator,
-    /// Operator macOS app (`Operator.app`, `com.nckrtl.operator`, team `9SVJ4SYB9B`, delivered
-    /// strictly to `nick` under `~/Applications/Operator.app`).
-    Operator,
 }
 
 impl ApprovedMacApp {
@@ -127,8 +121,6 @@ impl ApprovedMacApp {
             Self::Commander => "commander",
             Self::Station => "station",
             Self::Orbit => "orbit",
-            Self::Annotator => "annotator",
-            Self::Operator => "operator",
         }
     }
 
@@ -145,8 +137,6 @@ impl ApprovedMacApp {
             Self::Commander => ApprovedBundle::ConnGpui,
             Self::Station => ApprovedBundle::Station,
             Self::Orbit => ApprovedBundle::Orbit,
-            Self::Annotator => ApprovedBundle::Annotator,
-            Self::Operator => ApprovedBundle::Operator,
         }
     }
 
@@ -176,9 +166,7 @@ impl ApprovedMacApp {
     #[must_use]
     pub const fn team_id(self) -> &'static str {
         match self {
-            Self::Commander | Self::Station | Self::Orbit | Self::Annotator | Self::Operator => {
-                TRUSTED_TEAM_ID
-            }
+            Self::Commander | Self::Station | Self::Orbit => TRUSTED_TEAM_ID,
         }
     }
 
@@ -288,35 +276,14 @@ impl ApprovedMacApp {
     /// Whether `restart_if_running = true` is permitted for this app.
     ///
     /// Allowed for [`Self::Station`] so a launchd-managed `conn-server` swaps onto the new bundle
-    /// before older rollback copies are pruned. Always `false` for [`Self::Commander`],
-    /// [`Self::Orbit`], [`Self::Annotator`], and [`Self::Operator`] so active desktop/menu-bar
-    /// processes are never force-killed during atomic `.app` swaps.
+    /// before older rollback copies are pruned. Always `false` for [`Self::Commander`] and
+    /// [`Self::Orbit`] so active desktop sessions and menu-bar `OrbitApp` processes are never
+    /// force-killed during atomic `.app` swaps.
     #[must_use]
     pub const fn allows_restart_if_running(self) -> bool {
         match self {
             Self::Station => true,
-            Self::Commander | Self::Orbit | Self::Annotator | Self::Operator => false,
-        }
-    }
-
-    /// Default destination Applications folder scope used by Hub automatic app delivery.
-    #[must_use]
-    pub const fn default_install_scope(self) -> MacAppInstallScope {
-        match self {
-            Self::Commander | Self::Station | Self::Orbit | Self::Annotator => {
-                MacAppInstallScope::Applications
-            }
-            Self::Operator => MacAppInstallScope::UserApplications,
-        }
-    }
-
-    /// Optional closed allowlist of Orbit node names that should receive automatic delivery of
-    /// this app, or `None` to deliver to all eligible enrolled macOS nodes.
-    #[must_use]
-    pub const fn target_nodes(self) -> Option<&'static [&'static str]> {
-        match self {
-            Self::Commander | Self::Station | Self::Orbit => None,
-            Self::Annotator | Self::Operator => Some(&["nick"]),
+            Self::Commander | Self::Orbit => false,
         }
     }
 
@@ -1308,162 +1275,5 @@ mod tests {
         user_receipt
             .validate_against(&user_scope_order)
             .expect("valid user_applications station receipt");
-    }
-
-    #[test]
-    fn approved_annotator_metadata_node_targeting_and_order_validation() {
-        let app = ApprovedMacApp::Annotator;
-        assert_eq!(app.slug(), "annotator");
-        assert_eq!(app.id(), "annotator");
-        assert_eq!(app.bundle(), ApprovedBundle::Annotator);
-        assert_eq!(app.bundle_id(), "com.nckrtl.annotator");
-        assert_eq!(app.app_name(), "Annotator.app");
-        assert_eq!(app.team_id(), "9SVJ4SYB9B");
-        assert_eq!(app.executable_name(), "Annotator");
-        assert_eq!(app.main_executable_path(), "Contents/MacOS/Annotator");
-        assert_eq!(app.icon_name(), "Annotator");
-        assert_eq!(
-            app.icon_relative_path(),
-            "Contents/Resources/Annotator.icns"
-        );
-        assert!(app.matches_icon_plist_value("Annotator"));
-        assert!(app.matches_icon_plist_value("Annotator.icns"));
-        assert!(!app.matches_icon_plist_value("Orbit"));
-        assert_eq!(app.source_commit_plist_key(), "AnnotatorCommit");
-        assert_eq!(
-            app.select_helper_layout(|_| false),
-            &[
-                ApprovedHelper::AnnotatorCore,
-                ApprovedHelper::AnnotatorNative
-            ]
-        );
-        assert!(!app.allows_cef_runtime());
-        assert!(!app.allows_restart_if_running());
-        assert_eq!(
-            app.default_install_scope(),
-            MacAppInstallScope::Applications
-        );
-        assert_eq!(app.target_nodes(), Some(&["nick"][..]));
-        assert_eq!(ApprovedMacApp::Commander.target_nodes(), None);
-        assert_eq!(ApprovedMacApp::Station.target_nodes(), None);
-        assert_eq!(ApprovedMacApp::Orbit.target_nodes(), None);
-
-        let order = AppInstallOrder {
-            app: ApprovedMacApp::Annotator,
-            source_commit: SAMPLE_COMMIT.into(),
-            release_version: "0.1.0".into(),
-            download_url: format!(
-                "https://orbit-releases.eu-central.upcloudobjects.com/macos/annotator/{SAMPLE_COMMIT}/annotator-macos-arm64.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
-            ),
-            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
-            expected_archive_sha256: SAMPLE_SHA.into(),
-            expected_archive_bytes: 12_500_000,
-            expected_bundle_id: "com.nckrtl.annotator".into(),
-            expected_team_id: TRUSTED_TEAM_ID.into(),
-            expected_cef_runtime: None,
-            install_scope: app.default_install_scope(),
-            restart_if_running: false,
-        };
-        order.validate().expect("valid annotator install order");
-        assert_eq!(
-            serde_json::to_value(ApprovedMacApp::Annotator).unwrap(),
-            json!("annotator")
-        );
-
-        let mut with_restart = order.clone();
-        with_restart.restart_if_running = true;
-        assert!(with_restart.validate().is_err());
-
-        let mut with_cef = order.clone();
-        with_cef.expected_cef_runtime = sample_order().expected_cef_runtime;
-        assert!(with_cef.validate().is_err());
-
-        let receipt = AppInstallReceipt {
-            app: ApprovedMacApp::Annotator,
-            outcome: AppInstallOutcome::Installed,
-            source_commit: SAMPLE_COMMIT.into(),
-            release_version: "0.1.0".into(),
-            archive_sha256: SAMPLE_SHA.into(),
-            install_path: "/Applications/Annotator.app".into(),
-            previous_commit: Some(PREV_COMMIT.into()),
-            running_relaunch_needed: false,
-        };
-        receipt
-            .validate_against(&order)
-            .expect("valid annotator receipt");
-    }
-
-    #[test]
-    fn approved_operator_metadata_user_applications_scope_and_order_validation() {
-        let app = ApprovedMacApp::Operator;
-        assert_eq!(app.slug(), "operator");
-        assert_eq!(app.id(), "operator");
-        assert_eq!(app.bundle(), ApprovedBundle::Operator);
-        assert_eq!(app.bundle_id(), "com.nckrtl.operator");
-        assert_eq!(app.app_name(), "Operator.app");
-        assert_eq!(app.team_id(), "9SVJ4SYB9B");
-        assert_eq!(app.executable_name(), "operator");
-        assert_eq!(app.main_executable_path(), "Contents/MacOS/operator");
-        assert_eq!(app.icon_name(), "icon");
-        assert_eq!(app.icon_relative_path(), "Contents/Resources/icon.icns");
-        assert!(app.matches_icon_plist_value("icon"));
-        assert!(app.matches_icon_plist_value("icon.icns"));
-        assert!(!app.matches_icon_plist_value("Orbit"));
-        assert_eq!(app.source_commit_plist_key(), "OperatorCommit");
-        assert_eq!(
-            app.select_helper_layout(|_| false),
-            &[ApprovedHelper::OperatorNative, ApprovedHelper::OperatorStt]
-        );
-        assert!(!app.allows_cef_runtime());
-        assert!(!app.allows_restart_if_running());
-        assert_eq!(
-            app.default_install_scope(),
-            MacAppInstallScope::UserApplications
-        );
-        assert_eq!(app.target_nodes(), Some(&["nick"][..]));
-
-        let order = AppInstallOrder {
-            app: ApprovedMacApp::Operator,
-            source_commit: SAMPLE_COMMIT.into(),
-            release_version: "0.1.0".into(),
-            download_url: format!(
-                "https://orbit-releases.eu-central.upcloudobjects.com/macos/operator/{SAMPLE_COMMIT}/operator-macos-arm64.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
-            ),
-            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
-            expected_archive_sha256: SAMPLE_SHA.into(),
-            expected_archive_bytes: 12_500_000,
-            expected_bundle_id: "com.nckrtl.operator".into(),
-            expected_team_id: TRUSTED_TEAM_ID.into(),
-            expected_cef_runtime: None,
-            install_scope: app.default_install_scope(),
-            restart_if_running: false,
-        };
-        order.validate().expect("valid operator install order");
-        assert_eq!(
-            serde_json::to_value(ApprovedMacApp::Operator).unwrap(),
-            json!("operator")
-        );
-
-        let mut with_restart = order.clone();
-        with_restart.restart_if_running = true;
-        assert!(with_restart.validate().is_err());
-
-        let mut with_cef = order.clone();
-        with_cef.expected_cef_runtime = sample_order().expected_cef_runtime;
-        assert!(with_cef.validate().is_err());
-
-        let receipt = AppInstallReceipt {
-            app: ApprovedMacApp::Operator,
-            outcome: AppInstallOutcome::Installed,
-            source_commit: SAMPLE_COMMIT.into(),
-            release_version: "0.1.0".into(),
-            archive_sha256: SAMPLE_SHA.into(),
-            install_path: "/Users/nick/Applications/Operator.app".into(),
-            previous_commit: Some(PREV_COMMIT.into()),
-            running_relaunch_needed: false,
-        };
-        receipt
-            .validate_against(&order)
-            .expect("valid user_applications operator receipt");
     }
 }

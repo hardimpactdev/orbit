@@ -6,10 +6,11 @@ use std::{
 };
 
 use futures::StreamExt as _;
-use orbit_proto::egress::{self, Request, Snapshot};
+use orbit_proto::egress::{self, Snapshot};
 use tokio::sync::watch;
 
 /// Keep the policy in a root-owned directory separate from the volatile owner list.
+#[cfg(target_os = "linux")]
 pub(crate) fn directory(user: &str) -> PathBuf {
     Path::new("/var/lib").join(user)
 }
@@ -68,6 +69,7 @@ async fn sessions<F: Future<Output = anyhow::Result<()>>>(
 
 /// Import is a blocking executor action. Do not start a transferred guest until
 /// the Hub has reconciled incoming placement and its policy is on disk.
+#[cfg(target_os = "linux")]
 pub(crate) fn before_import(
     ctx: &crate::executor::Context,
     nats: &crate::executor::Nats,
@@ -80,7 +82,7 @@ pub(crate) fn before_import(
             .client
             .request(
                 subject.clone(),
-                serde_json::to_vec(&Request::Import)?.into(),
+                serde_json::to_vec(&egress::Request::Import)?.into(),
             )
             .await?;
         let body = egress::assemble(&nats.client, &subject, reply.payload).await?;
@@ -89,6 +91,7 @@ pub(crate) fn before_import(
     result.map_err(|error| format!("instance.host_unavailable: incoming egress policy: {error}"))
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn require_member(path: &Path, body: &[u8], id: u64) -> anyhow::Result<()> {
     let current = install(path, body)?;
     anyhow::ensure!(current.instances.contains_key(&id), "missing Instance {id}");

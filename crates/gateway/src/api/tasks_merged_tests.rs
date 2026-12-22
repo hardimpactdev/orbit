@@ -894,7 +894,8 @@ fn mac_app() -> Application {
     crate::app::testing_with(|state| {
         let agent = Agent::new(|kind, params| match kind {
             action::INSTANCE_CREATE => Ok(vm_made(params)),
-            _ => Ok(json!({})),
+            rpc::kind::TASK_WORK => Ok(published_work()),
+            _ => order(&AtomicBool::new(false), kind),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
     })
@@ -918,25 +919,9 @@ async fn a_merged_macos_task_frees_its_vm_slot_for_the_queued_start(app: Applica
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // The merging task's VM holds the host's only slot; its record is all the end needs.
-    let first = todo(&s, project, json!({})).await;
-    let id = first["id"].as_i64().unwrap();
-    db::sql(
-        "INSERT INTO task_instances (task_id, name, instance_id, host, queued_at, slot_taken_at)
-         VALUES (?1, 'task-seeded-' || ?1, 9001, ?2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-    )
-    .unwrap()
-    .bind(id)
-    .bind(MAC)
-    .statement()
-    .await
-    .unwrap();
-    db::sql("UPDATE tasks SET status = 'waiting_for_review', started_at = '2026-01-01T00:00:00Z' WHERE id = ?1")
-        .unwrap()
-        .bind(id)
-        .statement()
-        .await
-        .unwrap();
+    let (first, instance) = super::mac_binding(&s, project, MAC, "awake").await;
+    let id = first.as_i64().unwrap();
+    assert!(super::mac_slot(&first).await);
     db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)")
         .unwrap()
         .bind(id)
@@ -957,6 +942,8 @@ async fn a_merged_macos_task_frees_its_vm_slot_for_the_queued_start(app: Applica
 
     merged(&s, MERGED).await;
     completed(&s, id).await;
+    assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(node_runs(&s, action::INSTANCE_DESTROY), 1);
     // The end released the slot and woke the host's queue: the queued start was admitted and asked for its VM. The
     // fixture's GitHub App has no token endpoint, so that clone itself fails.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

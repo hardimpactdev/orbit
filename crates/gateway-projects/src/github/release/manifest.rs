@@ -17,7 +17,7 @@
 //! - every artifact of every platform is present with an immutable reference to its digest. A
 //!   rebuilt artifact was built at the source commit with the candidate's version by the candidate's
 //!   run attempt (or its external producer's verified run); every other artifact is the promoted entry,
-//!   value for value;
+//!   value for value except for the verified component rename;
 //! - `pending` satisfies the deferral policy: a pending artifact is always the carried promoted entry
 //!   and never a build of the candidate, an earlier pending artifact stays pending (from the same
 //!   commit) until a candidate rebuilds it, and the first release defers nothing;
@@ -33,6 +33,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use laravel::http::client::reqwest::Method;
+use orbit_gateway_core::release_storage::promotion::{RENAMED_ARTIFACTS, logical_artifact};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -52,7 +53,7 @@ pub const NODE_PLATFORM: &str = "linux-x86_64";
 /// Reference namespaces only previews and fixtures use.
 const SIMULATED_REFS: [&str; 2] = ["preview:", "fixture:"];
 
-/// Every artifact a release lists (`release_selection.COMPONENTS`): ID, component, platform.
+/// The legacy spelling of every artifact a release lists (`release_selection.COMPONENTS`): ID, component, platform.
 pub const COMPONENTS: [(&str, &str, &str); 10] = [
     ("commander-darwin-arm64", "commander", "darwin-arm64"),
     ("commander-ios-arm64", "commander", "ios-arm64"),
@@ -398,17 +399,28 @@ fn production_ref(reference: &str, digest: &str) -> Option<&'static str> {
     None
 }
 
+/// The other spelling of a known logical artifact, for lookups between verified naming sets.
+fn alternate_id(name: &str) -> Option<&'static str> {
+    RENAMED_ARTIFACTS
+        .iter()
+        .find_map(|&(legacy, new, _)| match name {
+            id if id == legacy => Some(new),
+            id if id == new => Some(legacy),
+            _ => None,
+        })
+}
+
 fn external_producer(name: &str) -> Option<&'static str> {
     EXTERNAL_PRODUCERS
         .iter()
-        .find(|(artifact, _)| *artifact == name)
+        .find(|(artifact, _)| *artifact == logical_artifact(name))
         .map(|(_, workflow)| *workflow)
 }
 
 fn pending_reasons(name: &str) -> Option<&'static [&'static str]> {
     PENDING_POLICY
         .iter()
-        .find(|(artifact, _)| *artifact == name)
+        .find(|(artifact, _)| *artifact == logical_artifact(name))
         .map(|(_, reasons)| *reasons)
 }
 
@@ -420,13 +432,13 @@ fn object<'a>(value: &'a Value, refusal: Refusal, what: &str) -> Verdict<&'a Map
 }
 
 /// `release_manifest.verify_entries` and `verify_build` for one entry.
-fn verify_entry(name: &str, entry: &Value, what: &str) -> Verdict<()> {
-    let Some(&(_, component, platform)) = COMPONENTS.iter().find(|(id, ..)| *id == name) else {
-        return refuse(
-            Refusal::Artifacts,
-            format!("{what}: unknown artifact {name:?}"),
-        );
-    };
+fn verify_entry(
+    name: &str,
+    entry: &Value,
+    component: &str,
+    platform: &str,
+    what: &str,
+) -> Verdict<()> {
     let entry = object(entry, Refusal::Artifacts, &format!("{what}: {name}"))?;
     if !exactly(entry, &ENTRY_KEYS) {
         return refuse(
@@ -490,32 +502,56 @@ fn verify_entry(name: &str, entry: &Value, what: &str) -> Verdict<()> {
 /// Every artifact of every platform, each a valid entry.
 fn verify_artifacts(artifacts: &Value, what: &str, promoted: bool) -> Verdict<Map<String, Value>> {
     let artifacts = object(artifacts, Refusal::Artifacts, &format!("{what}: artifacts"))?;
+    // Choose one complete vocabulary before matching any entry. An alias must never
+    // shadow another entry or make a partially renamed manifest valid.
+    let harmonized = RENAMED_ARTIFACTS
+        .iter()
+        .any(|(_, id, _)| artifacts.contains_key(*id));
+    let expected = COMPONENTS.map(|(id, component, platform)| {
+        if harmonized
+            && let Some(&(_, new, renamed)) = RENAMED_ARTIFACTS.iter().find(|(old, ..)| *old == id)
+        {
+            return (new, renamed, platform);
+        }
+        (id, component, platform)
+    });
+    let mut ids: BTreeSet<_> = expected.iter().map(|(id, ..)| *id).collect();
     // An immutable predecessor can predate the first Remote Control build.
-    let mut expected: BTreeSet<&str> = COMPONENTS.iter().map(|(id, ..)| *id).collect();
     if promoted && !artifacts.contains_key("remote-control-darwin-arm64") {
-        expected.remove("remote-control-darwin-arm64");
+        ids.remove("remote-control-darwin-arm64");
     }
     let present = keys(artifacts);
-    if present != expected {
-        let missing: Vec<_> = expected.difference(&present).collect();
-        let extra: Vec<_> = present.difference(&expected).collect();
+    if present != ids {
+        let missing: Vec<_> = ids.difference(&present).collect();
+        let extra: Vec<_> = present.difference(&ids).collect();
         return refuse(
             Refusal::Artifacts,
             format!("{what}: incomplete artifacts (missing {missing:?}, unknown {extra:?})"),
         );
     }
-    for (name, entry) in artifacts {
-        verify_entry(name, entry, what)?;
+    for (name, component, platform) in expected {
+        if let Some(entry) = artifacts.get(name) {
+            verify_entry(name, entry, component, platform, what)?;
+        }
     }
     Ok(artifacts.clone())
 }
 
 /// `release_manifest.verify_pending`: artifact -> {reason, since_commit}, each allowed by the policy.
-fn verify_pending(pending: &Value, what: &str) -> Verdict<BTreeMap<String, (String, String)>> {
-    let pending = object(pending, Refusal::Pending, &format!("{what}: pending"))?;
+fn verify_pending(
+    manifest: &Map<String, Value>,
+    what: &str,
+) -> Verdict<BTreeMap<String, (String, String)>> {
+    let pending = object(
+        &manifest["pending"],
+        Refusal::Pending,
+        &format!("{what}: pending"),
+    )?;
     let mut out = BTreeMap::new();
     for (name, item) in pending {
-        let Some(reasons) = pending_reasons(name) else {
+        let Some(reasons) =
+            pending_reasons(name).filter(|_| manifest["artifacts"].get(name).is_some())
+        else {
             return refuse(
                 Refusal::Pending,
                 format!("{what}: {name:?} may not be pending (it has a CI producer)"),
@@ -562,7 +598,7 @@ fn read_promoted(bytes: &[u8]) -> Verdict<Map<String, Value>> {
         );
     }
     verify_artifacts(&manifest["artifacts"], "promoted manifest", true)?;
-    verify_pending(&manifest["pending"], "promoted manifest")?;
+    verify_pending(&manifest, "promoted manifest")?;
     Ok(manifest)
 }
 
@@ -607,7 +643,7 @@ impl PromotedRelease {
             );
         };
         let recipe = read_recipe(&manifest["recipe"], "promoted manifest")?;
-        let pending = verify_pending(&manifest["pending"], "promoted manifest")?;
+        let pending = verify_pending(&manifest, "promoted manifest")?;
         let entries = verify_artifacts(&manifest["artifacts"], "promoted manifest", true)?;
         let artifacts = entries
             .iter()
@@ -646,10 +682,12 @@ impl PromotedRelease {
         })
     }
 
-    /// The approved entry of `artifact` (an ID of [`COMPONENTS`]).
+    /// The approved entry in its original spelling, looked up by either schema-1 ID.
     #[must_use]
     pub fn artifact(&self, artifact: &str) -> Option<&Artifact> {
-        self.artifacts.get(artifact)
+        self.artifacts
+            .get(artifact)
+            .or_else(|| self.artifacts.get(alternate_id(artifact)?))
     }
 
     /// The commit the approved build of `artifact` was built at: the candidate's source only when this
@@ -743,7 +781,7 @@ pub fn verify(inputs: Inputs<'_>) -> Verdict<VerifiedCandidate> {
     )?;
 
     let artifacts = verify_artifacts(&manifest["artifacts"], "candidate", false)?;
-    let pending = verify_pending(&manifest["pending"], "candidate")?;
+    let pending = verify_pending(&manifest, "candidate")?;
     let context = Context {
         source: &source,
         version: &version,
@@ -1051,7 +1089,7 @@ struct Context<'a> {
 }
 
 /// Each artifact's origin: a rebuilt entry must be this candidate's build, every other the promoted
-/// entry value for value, and `pending` must follow the deferral policy across promotions.
+/// entry except for its verified component spelling, and `pending` must follow the deferral policy across promotions.
 fn classify<'a>(
     artifacts: &'a Map<String, Value>,
     pending: &BTreeMap<String, (String, String)>,
@@ -1066,16 +1104,27 @@ fn classify<'a>(
     let prior_pending = prior
         .and_then(|p| p["pending"].as_object())
         .unwrap_or(&empty);
+    if prior.is_none() && !pending.is_empty() {
+        return refuse(
+            Refusal::Pending,
+            "candidate: the first release cannot defer an artifact: there is no promoted entry to carry forward",
+        );
+    }
     let mut origins = BTreeMap::new();
     for (name, entry) in artifacts {
-        let carried = prior_artifacts.get(name).is_some_and(|old| old == entry);
-        let origin = if carried {
-            if pending.contains_key(name) {
-                Origin::Pending
-            } else {
-                Origin::Carried
-            }
+        // Both manifests have already bound their components and platforms to exact IDs.
+        // Look up the build and its pending history under the same predecessor ID.
+        let previous = if prior_artifacts.contains_key(name) {
+            name.as_str()
         } else {
+            alternate_id(name).unwrap_or(name)
+        };
+        let carried = prior_artifacts.get(previous).is_some_and(|old| {
+            ENTRY_KEYS
+                .iter()
+                .all(|&key| key == "component" || old[key] == entry[key])
+        });
+        let origin = if !carried {
             if pending.contains_key(name) {
                 return refuse(
                     Refusal::Pending,
@@ -1086,47 +1135,37 @@ fn classify<'a>(
             }
             verify_built(name, entry, context, prior.is_some())?;
             Origin::Built
-        };
-        origins.insert(name.as_str(), origin);
-    }
-    if prior.is_none() && !pending.is_empty() {
-        return refuse(
-            Refusal::Pending,
-            "candidate: the first release cannot defer an artifact: there is no promoted entry to carry forward",
-        );
-    }
-    for (name, item) in prior_pending {
-        let since = &item["since_commit"];
-        match (origins.get(name.as_str()), pending.get(name)) {
-            (Some(Origin::Built), _) => {}
-            (_, Some((_, still))) if since == still.as_str() => {}
-            (_, Some(_)) => {
+        } else if let Some((_, since)) = pending.get(name) {
+            if let Some(item) = prior_pending.get(previous) {
+                if item["since_commit"] != since.as_str() {
+                    return refuse(
+                        Refusal::Pending,
+                        format!(
+                            "candidate: pending {name} must keep the commit it first became pending at ({})",
+                            item["since_commit"]
+                        ),
+                    );
+                }
+            } else if since != source {
                 return refuse(
                     Refusal::Pending,
                     format!(
-                        "candidate: pending {name} must keep the commit it first became pending at ({since})"
+                        "candidate: newly pending {name} must be pending since the candidate's source commit"
                     ),
                 );
             }
-            _ => {
-                return refuse(
-                    Refusal::Pending,
-                    format!(
-                        "candidate: {name} was pending and was not rebuilt, so it must stay pending (its change would be dropped)"
-                    ),
-                );
-            }
-        }
-    }
-    for (name, (_, since)) in pending {
-        if !prior_pending.contains_key(name) && since != source {
+            Origin::Pending
+        } else if prior_pending.contains_key(previous) {
             return refuse(
                 Refusal::Pending,
                 format!(
-                    "candidate: newly pending {name} must be pending since the candidate's source commit"
+                    "candidate: {name} was pending and was not rebuilt, so it must stay pending (its change would be dropped)"
                 ),
             );
-        }
+        } else {
+            Origin::Carried
+        };
+        origins.insert(name.as_str(), origin);
     }
     Ok(origins)
 }
@@ -1152,7 +1191,7 @@ fn verify_built(name: &str, entry: &Value, context: &Context<'_>, has_prior: boo
         return refuse(
             Refusal::CarriedForward,
             format!(
-                "candidate: {name} {what}, but it was built at {} as {} (carry-forward is the promoted entry, byte for byte)",
+                "candidate: {name} {what}, but it was built at {} as {} (carry-forward must preserve the promoted build)",
                 build["source_commit"], entry["version"]
             ),
         );
@@ -1179,7 +1218,11 @@ fn verify_built(name: &str, entry: &Value, context: &Context<'_>, has_prior: boo
                     ),
                 );
             }
-            let Some(run) = facts.external_runs.get(name) else {
+            let Some(run) = facts
+                .external_runs
+                .get(name)
+                .or_else(|| facts.external_runs.get(alternate_id(name)?))
+            else {
                 return refuse(
                     Refusal::Provenance,
                     format!("candidate: GitHub reported no run for {name}'s external producer"),

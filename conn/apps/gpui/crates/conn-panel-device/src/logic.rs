@@ -118,6 +118,7 @@ pub(super) const USED_SUPERHERO_ICONS: &[&str] = &[
     "superhero/theme-dark.svg",
     "superhero/theme-light.svg",
     "superhero/type.svg",
+    "superhero/unplug.svg",
 ];
 
 /// Unique identifier for a device on a specific host.

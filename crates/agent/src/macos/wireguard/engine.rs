@@ -96,6 +96,7 @@ struct Peer {
 /// The data plane of one tunnel.
 pub struct Engine {
     tun: TunDevice,
+    own_addresses: Vec<IpAddr>,
     udp: Udp,
     peers: Vec<Peer>,
     next_peer_idx: u32,
@@ -170,6 +171,7 @@ impl Engine {
         let routes = RouteTable::new(peers.iter().map(|p| p.allowed_ips.as_slice()));
         Self {
             tun,
+            own_addresses: cfg.interface.addresses.iter().map(|(ip, _)| *ip).collect(),
             udp: Udp {
                 dual_stack: udp.local_addr().is_ok_and(|a| a.is_ipv6()),
                 socket: udp,
@@ -515,11 +517,16 @@ impl Engine {
         !reset_keys.is_empty() || before != after
     }
 
-    /// A packet from the device: pick the peer by destination, encrypt and send.
+    /// Return local traffic to the device or encrypt it for the destination's peer.
     async fn outbound(&mut self, packet: &[u8], out: &mut [u8]) {
         let Some(dst) = Tunn::dst_address(packet) else {
             return;
         };
+        // macOS can send the interface's own addresses through utun under a wider hub route.
+        if self.own_addresses.contains(&dst) {
+            write_to_device(&self.tun, packet).await;
+            return;
+        }
         let Some(index) = self.routes.lookup(dst) else {
             return;
         };
@@ -712,6 +719,10 @@ async fn deliver(
         );
         return;
     }
+    write_to_device(tun, packet).await;
+}
+
+async fn write_to_device(tun: &TunDevice, packet: &[u8]) {
     if let Err(err) = tun.send(packet).await {
         tracing::debug!(%err, "tunnel device write failed");
     }
@@ -757,7 +768,8 @@ pub fn pick_address(addrs: impl IntoIterator<Item = SocketAddr>, ipv6: bool) -> 
 pub(super) mod tests {
     use super::super::config::parse_config;
     use super::super::config::tests::{KEY_A, KEY_B, KEY_C};
-    use super::super::utun::ChannelTun;
+    use super::super::sysnet;
+    use super::super::utun::{ChannelTun, UTUN_HEADER};
     use super::*;
 
     fn handshook_after_probe(peer: &LiveLanPeer) -> bool {
@@ -917,6 +929,116 @@ pub(super) mod tests {
         }
     }
 
+    fn dual_stack_config(endpoint: SocketAddr) -> WgConfig {
+        parse_config(&format!(
+            "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/24, fd44::6/64\n\
+             [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.0/16, fd44::/64\nEndpoint = {endpoint}\n",
+            public_b64(KEY_B)
+        ))
+        .unwrap()
+    }
+
+    async fn engine_with_hub() -> (Engine, UdpSocket, mpsc::Receiver<Vec<u8>>) {
+        let hub = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = hub.local_addr().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _, device) = channel_tun();
+        let engine = Engine::new(&dual_stack_config(addr), &[Some(addr)], tun, udp);
+        (engine, hub, device)
+    }
+
+    async fn assert_local_delivery(packet: &[u8]) {
+        let (mut engine, hub, mut device) = engine_with_hub().await;
+        let mut out = vec![0; BUF_SIZE];
+        engine.outbound(packet, &mut out).await;
+        let frame = device.try_recv().expect("packet returned to the device");
+        assert_eq!(&frame[UTUN_HEADER..], packet);
+        // Check the nonblocking socket directly, independent of Tokio readiness notifications.
+        let hub = hub.into_std().unwrap();
+        assert_eq!(
+            hub.recv_from(&mut out).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn own_address_ipv4_packet_returns_to_device_and_never_reaches_a_peer() {
+        let packet = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 6], b"local");
+        assert_local_delivery(&packet).await;
+    }
+
+    #[tokio::test]
+    async fn own_address_ipv6_packet_returns_to_device() {
+        let mut packet = vec![0x60, 0, 0, 0, 0, 0, 59, 64]; // IPv6, no next header
+        let own = "fd44::6".parse::<std::net::Ipv6Addr>().unwrap();
+        packet.extend_from_slice(&own.octets());
+        packet.extend_from_slice(&own.octets());
+        assert_local_delivery(&packet).await;
+    }
+
+    #[tokio::test]
+    async fn own_address_other_destinations_still_reach_their_peer() {
+        let (mut engine, hub, mut device) = engine_with_hub().await;
+        let packet = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 9], b"via hub");
+        let mut out = vec![0; BUF_SIZE];
+        engine.outbound(&packet, &mut out).await;
+        assert_hub_receives(&mut engine, &hub, &mut out, &packet).await;
+        assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn own_address_up_plan_adds_no_route_for_own_address() {
+        let cfg = dual_stack_config("203.0.113.7:51820".parse().unwrap());
+        let plan = sysnet::up_plan(&cfg, "utun7", &[]);
+        let routes: Vec<_> = plan
+            .iter()
+            .filter(|step| step.up.program == sysnet::ROUTE)
+            .map(|step| step.up.to_string())
+            .collect();
+        let undo: Vec<_> = plan
+            .iter()
+            .filter_map(|step| step.undo.as_ref())
+            .map(ToString::to_string)
+            .collect();
+        // ifconfig already installs the connected IPv6 prefix.
+        assert_eq!(
+            routes,
+            ["/sbin/route -q -n add -inet 10.44.0.0/16 -interface utun7"]
+        );
+        assert_eq!(
+            undo,
+            ["/sbin/route -q -n delete -inet 10.44.0.0/16 -interface utun7"]
+        );
+    }
+
+    async fn assert_hub_receives(
+        engine: &mut Engine,
+        socket: &UdpSocket,
+        out: &mut [u8],
+        packet: &[u8],
+    ) {
+        let mut hub = remote(KEY_B);
+        let mut buf = vec![0; BUF_SIZE];
+        let init = receive(socket).await;
+        let TunnResult::WriteToNetwork(response) = hub.decapsulate(None, &init, &mut buf) else {
+            panic!("expected hub handshake");
+        };
+        engine
+            .inbound(response, socket.local_addr().unwrap(), out)
+            .await;
+        let confirmation = receive(socket).await;
+        assert!(matches!(
+            hub.decapsulate(None, &confirmation, &mut buf),
+            TunnResult::Done
+        ));
+        let encrypted = receive(socket).await;
+        let TunnResult::WriteToTunnelV4(received, _) = hub.decapsulate(None, &encrypted, &mut buf)
+        else {
+            panic!("hub did not decrypt the packet");
+        };
+        assert_eq!(received, packet);
+    }
+
     #[tokio::test]
     async fn lan_expiry_demotes_promoted_peer_on_connection_expired() {
         let mut h = LanHarness::probing().await;
@@ -925,26 +1047,7 @@ pub(super) mod tests {
         assert_eq!(h.engine.snapshot().live_lan_peers[0].promoted_ip, None);
         let packet = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"via hub");
         h.engine.outbound(&packet, &mut h.out).await;
-        let mut hub = remote(KEY_B);
-        let mut buf = vec![0; BUF_SIZE];
-        let init = receive(&h.hub).await;
-        let TunnResult::WriteToNetwork(response) = hub.decapsulate(None, &init, &mut buf) else {
-            panic!("expected hub handshake");
-        };
-        h.engine
-            .inbound(response, h.hub.local_addr().unwrap(), &mut h.out)
-            .await;
-        let confirmation = receive(&h.hub).await;
-        assert!(matches!(
-            hub.decapsulate(None, &confirmation, &mut buf),
-            TunnResult::Done
-        ));
-        let encrypted = receive(&h.hub).await;
-        let TunnResult::WriteToTunnelV4(received, _) = hub.decapsulate(None, &encrypted, &mut buf)
-        else {
-            panic!("hub did not decrypt the packet");
-        };
-        assert_eq!(received, packet);
+        assert_hub_receives(&mut h.engine, &h.hub, &mut h.out, &packet).await;
     }
 
     #[tokio::test]

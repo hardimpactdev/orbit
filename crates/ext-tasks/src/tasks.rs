@@ -362,7 +362,7 @@ async fn hub_state(
         // Deprecated: kept for the hosted Tasks panel until it sends `head_sha`.
         hub.review_approval_id = offer.approval_id;
     }
-    if crate::wake::offered(&observed, binding) {
+    if crate::wake::offered(&observed) {
         hub.available_actions.push(TaskAction::Wake);
     }
     hub

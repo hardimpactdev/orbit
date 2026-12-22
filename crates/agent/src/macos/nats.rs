@@ -825,7 +825,16 @@ fn dispatch_order_with(
                         }
                     }
                 }
-                ActionResult::success(run_id, json!({"repositories": [], "tools": results}))
+                let output = converge_receipt(results, || {
+                    if ctx.awaiting_fixed_path {
+                        return Err("tool.agent_migration_pending");
+                    }
+                    super::providers::converge(
+                        ctx.primary_user.as_deref(),
+                        Path::new(&ctx.state_dir),
+                    )
+                });
+                ActionResult::success(run_id, output)
             }
             Err(err) => ActionResult::failure(
                 run_id,
@@ -1069,6 +1078,23 @@ fn dispatch_order_with(
             ),
         ),
     }
+}
+
+/// An explicit tool.converge can also confirm the running agent. Leave
+/// swaps to the new agent's regular state cycle. Package-only orders
+/// never own provider maintenance or report its outcome.
+fn converge_receipt(
+    results: Vec<Value>,
+    providers: impl FnOnce() -> Result<(), &'static str>,
+) -> Value {
+    let current = results
+        .last()
+        .is_some_and(|r| r["manager"] == agent_install::MANAGER && r["status"] == "installed");
+    let mut output = json!({"repositories": [], "tools": results});
+    if current && let Err(problem) = providers() {
+        output["provider_cli_problem"] = json!(problem);
+    }
+    output
 }
 
 /// One Tool write: the agent Tool through the shared agent install, every other manager through the user's package
@@ -2066,6 +2092,24 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), "tool.package_invalid");
+    }
+
+    #[test]
+    fn mac_provider_host_dispatch_keeps_provider_outcomes_separate_from_tools() {
+        for (manager, status) in [
+            ("brew", "installed"),
+            ("agent", "swapping"),
+            ("agent", "failed"),
+        ] {
+            let item = json!({"manager":manager,"status":status});
+            let out = converge_receipt(vec![item.clone()], || panic!("unexpected provider write"));
+            assert_eq!(out["tools"], json!([item]));
+            assert!(out.get("provider_cli_problem").is_none());
+        }
+        let agent = json!({"manager":"agent","package":"orbit-agent","status":"installed"});
+        let out = converge_receipt(vec![agent.clone()], || Err("conn.host_station_busy"));
+        assert_eq!(out["tools"], json!([agent]));
+        assert_eq!(out["provider_cli_problem"], "conn.host_station_busy");
     }
 
     /// The agent Tool comes last in a converge, and a second agent Tool is refused.

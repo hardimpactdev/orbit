@@ -313,7 +313,11 @@ impl Technicians {
                 format!("the promoted release {} does not list {id}", release.sha256)
             })?;
             exact(artifact, id, TECHNICIAN, platform)?;
-            Ok(artifact.clone())
+            // The fleet pin and the agent installer still use the technician component.
+            // Keep the promoted manifest itself in its original spelling.
+            let mut pin = artifact.clone();
+            pin.component = TECHNICIAN.into();
+            Ok(pin)
         };
         Ok(Self {
             release: release.sha256.clone(),
@@ -338,7 +342,10 @@ fn exact(artifact: &Artifact, id: &str, component: &str, platform: &str) -> Resu
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
-    if artifact.component != component || artifact.platform != platform {
+    let renamed = promotion::RENAMED_ARTIFACTS
+        .iter()
+        .any(|&(legacy, _, new)| legacy == id && artifact.component == new);
+    if (artifact.component != component && !renamed) || artifact.platform != platform {
         return Err(format!(
             "the promoted {id} entry is {} {}, not {component} {platform}",
             artifact.component, artifact.platform

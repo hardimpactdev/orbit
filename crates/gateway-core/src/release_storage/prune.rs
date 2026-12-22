@@ -487,8 +487,6 @@ async fn resolve_artifact_keys(options: &PruneOptions<'_>) -> Result<Vec<Artifac
         ArtifactKey::MacosStation,
         ArtifactKey::MacosOrbit,
         ArtifactKey::MacosRemoteControl,
-        ArtifactKey::MacosAnnotator,
-        ArtifactKey::MacosOperator,
         ArtifactKey::MacosTechnician,
         ArtifactKey::MacosChromium,
         ArtifactKey::LinuxStation,
@@ -772,16 +770,21 @@ async fn promoted_manifests() -> Result<Vec<promotion::StoredManifest>, promotio
 }
 
 /// The release storage key of a promoted manifest's artifact, where the Hub keeps its distributable.
-fn manifest_artifact_key(artifact: &str) -> Option<ArtifactKey> {
-    match artifact {
+fn manifest_artifact_key(artifact: &str) -> Result<Option<ArtifactKey>, &'static str> {
+    Ok(match promotion::logical_artifact(artifact) {
         "commander-darwin-arm64" => Some(ArtifactKey::MacosCommander),
         "station-darwin-arm64" => Some(ArtifactKey::MacosStation),
         "orbit-darwin-arm64" => Some(ArtifactKey::MacosOrbit),
         "remote-control-darwin-arm64" => Some(ArtifactKey::MacosRemoteControl),
         "technician-darwin-arm64" => Some(ArtifactKey::MacosTechnician),
         "station-linux-x86_64" => Some(ArtifactKey::LinuxStation),
-        _ => None,
-    }
+        // Only these builds have no release bucket family and need digest protection alone.
+        "hub-linux-x86_64"
+        | "dns-linux-x86_64"
+        | "technician-linux-x86_64"
+        | "commander-ios-arm64" => None,
+        _ => return Err("unknown artifact storage mapping"),
+    })
 }
 
 /// Pins each artifact a promoted manifest approves: its build commit under its storage key (the
@@ -807,7 +810,7 @@ fn protect_manifest_artifacts(
             .filter(|d| is_sha256_hex(d))
             .ok_or_else(|| refused(&format!("{name} has no SHA-256")))?;
         pins.archive_sha256s.insert(sha256.to_owned());
-        if let Some(key) = manifest_artifact_key(name) {
+        if let Some(key) = manifest_artifact_key(name).map_err(refused)? {
             pins.insert_scoped(&key.as_str(), commit);
         }
     }
@@ -816,13 +819,11 @@ fn protect_manifest_artifacts(
 
 fn delivery_app_id_artifact_key(app_id: &str) -> Option<ArtifactKey> {
     match app_id {
-        "commander" => Some(ArtifactKey::MacosCommander),
-        "station" => Some(ArtifactKey::MacosStation),
+        "commander" | "conn" => Some(ArtifactKey::MacosCommander),
+        "station" | "conn-server" => Some(ArtifactKey::MacosStation),
         "orbit" => Some(ArtifactKey::MacosOrbit),
         "remote-control" => Some(ArtifactKey::MacosRemoteControl),
-        "annotator" => Some(ArtifactKey::MacosAnnotator),
-        "operator" => Some(ArtifactKey::MacosOperator),
-        "technician" => Some(ArtifactKey::MacosTechnician),
+        "technician" | "agent" => Some(ArtifactKey::MacosTechnician),
         _ => None,
     }
 }

@@ -8,7 +8,7 @@ sequenceDiagram
   participant C as API caller
   participant G as Gateway
   participant D as Database
-  participant N as Linux node
+  participant N as Instance host
   C->>G: PATCH /api/v1/egress
   Note over G: Authenticate and require Project update authority
   alt admitted
@@ -42,9 +42,19 @@ sequenceDiagram
     Note over N: Check digest and revision, retry incomplete snapshots
   end
   Note over N: Persist only complete higher revisions and load before serving after reboot<br/>Allow public IPv4 before first snapshot
-  alt Host outside nonempty union
+  alt Identity unavailable under a restriction or Instance missing from a received snapshot
+    N--xC: 403 egress.identity_unavailable
+  else Linux host outside nonempty union
     Note over N: Log Instance, host and reason
     N--xC: 403 egress.domain_not_allowed
-  else Exact host or wildcard subdomain, or empty union
-    Note over N: Enforce public IPv4 and private name checks including for Hub
+  else Mac log-only mode or allowed host
+    Note over N: Check private names and addresses for CONNECT and absolute HTTP requests<br/>Never exempt Hub or forward Orbit identity headers
+    alt Private name, any private IPv4 answer or IPv6 only
+      N--xC: 403 forbidden
+    else Public IPv4
+      opt Mac host outside nonempty union
+        Note over N: Log Instance, host and egress.domain_not_allowed (log-only) once in the proxy job log
+      end
+      Note over N: Dial a validated address
+    end
   end

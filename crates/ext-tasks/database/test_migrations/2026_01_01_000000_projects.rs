@@ -25,6 +25,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         node            TEXT NOT NULL DEFAULT 'linux-1',
         branch          TEXT,
         root            TEXT,
+        power           TEXT NOT NULL DEFAULT 'awake',
         starting_commit TEXT
     )",
     )
@@ -38,6 +39,9 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     )
     .statement()
     .await?;
+    tx.query("CREATE TABLE operations (id TEXT PRIMARY KEY, node TEXT, kind TEXT, status TEXT, params TEXT, finished_at TEXT)")
+        .statement().await?;
+    tx.query("CREATE TABLE capacity_reservations (operation_id TEXT, node TEXT)").statement().await?;
     // Empty: the AI Router is not set up, so no task Instance needs a Hub-issued credential unless a test sets it up.
     tx.query("CREATE TABLE ai_router_setups (id INTEGER PRIMARY KEY, client_key TEXT)")
         .statement()

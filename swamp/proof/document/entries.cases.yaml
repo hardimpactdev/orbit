@@ -181,3 +181,28 @@ cases:
                 status: 404
                 code: project_documents.not_found
                 request: none
+
+  - id: create-over-two-mib-reaches-storage-check
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/projects/{project}/documents accepts a base64 request body over 2 MiB"
+    summary: A 1600 KiB file reaches the storage check after base64 expands the request past 2 MiB.
+    setup:
+      - api: {method: POST, path: extensions/documents/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-docs-large}
+      - node_sh:
+          on: gateway
+          cmd: head -c 1600K /dev/zero | base64 -w0
+          save_stdout: content
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/documents"
+              body: {kind: file, name: large.bin, content_base64: "${content}"}
+              expect:
+                status: 409
+                code: project_documents.storage_not_configured
+                request: none
+        expect: []

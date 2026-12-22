@@ -3031,6 +3031,7 @@ const WAKE_NODE: &str = "wake-node";
 /// `instance.create` fails.
 #[derive(Default)]
 struct WakeNode {
+    limit: std::sync::atomic::AtomicBool,
     fails: std::sync::atomic::AtomicBool,
     create_fails: std::sync::atomic::AtomicBool,
     orders: std::sync::Mutex<Vec<String>>,
@@ -3043,6 +3044,14 @@ fn wake_app(node: std::sync::Arc<WakeNode>) -> Application {
         let node = std::sync::Arc::clone(&node);
         let agent = crate::bus::fake::Agent::new(move |kind, params| {
             node.orders.lock().unwrap().push(kind.to_owned());
+            if kind == orbit_proto::action::INSTANCE_WAKE
+                && node.limit.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(orbit_proto::ActionError::coded(
+                    "instance.vm_limit_reached",
+                    "full",
+                ));
+            }
             if kind == orbit_proto::action::INSTANCE_WAKE
                 && node.fails.load(std::sync::atomic::Ordering::SeqCst)
             {
@@ -4364,102 +4373,313 @@ async fn task_wake_reads_contradictory_task_instance_facts_as_unknown_and_refuse
     .await;
 }
 
-/// A macOS task VM (its task instance names a host) never sleeps: reads never offer `wake`, and `task:wake` answers a
-/// `tasks.wake` Operation that succeeded with `never_sleeps` over HTTP and MCP, replays it by request_id, sends no wake
-/// to the node, starts no `instance.wake` and changes no record. A host that is not the Instance's node is `unknown`.
+/// A real restricted VMPal binding. An awake VM holds one pooled slot.
+async fn mac_binding(s: &TestState, project: i64, node: &str, power: &str) -> (Value, i64) {
+    let task = runner::todo(s, project, json!({})).await["id"].clone();
+    let instance = wake_bind_on(node, project, &task, "waiting_for_review", "active", power).await;
+    db::instances::set_vm_template(instance, "base")
+        .await
+        .unwrap();
+    db::sql("UPDATE task_instances SET host = ?2, slot_taken_at = ?3 WHERE task_id = ?1")
+        .unwrap()
+        .bind(task.as_i64().unwrap())
+        .bind(node)
+        .bind((power == "awake").then_some("2026-01-01T00:00:00Z"))
+        .statement()
+        .await
+        .unwrap();
+    (task, instance)
+}
+
+async fn mac_slot(task: &Value) -> bool {
+    db::sql("SELECT slot_taken_at IS NOT NULL FROM task_instances WHERE task_id = ?1")
+        .unwrap()
+        .bind(task.as_i64().unwrap())
+        .scalar::<bool>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn task_wake_answers_a_task_vm_that_never_sleeps_without_a_node_wake() {
+async fn task_wake_parks_and_reclaims_the_original_mac_slot() {
     let node = std::sync::Arc::new(WakeNode::default());
-    let app = wake_app(std::sync::Arc::clone(&node));
+    let app = wake_app(node.clone());
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
-        let (awake, awake_instance) =
-            wake_fixture(&s, project, "waiting_for_review", "active", "awake").await;
-        let (asleep, asleep_instance) =
-            wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
-        for task in [&awake, &asleep] {
-            wake_sql(
-                "UPDATE task_instances SET host = ?2 WHERE task_id = ?1",
-                task.as_i64().unwrap(),
-                WAKE_NODE,
-            )
-            .await;
-        }
-        let records = task_records().await;
+        let (s, project) = ready(&app).await;
+        runner::node(&s, WAKE_NODE, "macos", true).await;
+        let (task, instance) = mac_binding(&s, project, WAKE_NODE, "awake").await;
+        let host = app.resolve::<dyn orbit_extension::Host>().await;
+        let sleep = host.instance_sleep_frozen(instance).await.unwrap().unwrap();
+        let done = settle_check(&app, sleep.id).await;
+        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        admission_signals_settled(&app).await;
+        assert!(!mac_slot(&task).await);
         assert_eq!(
-            wake_offer(&wake_read(&s, &awake).await),
-            ("awake".to_owned(), false)
-        );
-        assert_eq!(
-            wake_offer(&wake_read(&s, &asleep).await),
-            ("asleep".to_owned(), false),
-            "a task VM never offers wake"
+            wake_offer(&wake_read(&s, &task).await),
+            ("asleep".into(), true)
         );
 
-        for (task, instance) in [(&awake, awake_instance), (&asleep, asleep_instance)] {
-            let request = uuid::Uuid::new_v4();
-            let (status, body) = wake_http(&s, task, request).await;
-            assert_eq!(status, StatusCode::ACCEPTED, "task {task}: {body}");
-            let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
-            assert_eq!(
-                op.status,
-                orbit_extension::OperationStatus::Succeeded,
-                "{op:?}"
-            );
-            let stored = db::get_operation(op.id).await.unwrap().unwrap();
-            assert_eq!(
-                wake_result(&stored),
-                json!({"task_id": task, "instance_id": instance, "outcome": "never_sleeps"})
-            );
-            // The same request_id over MCP replays it; a fresh one over MCP answers a succeeded Operation too.
-            let (replayed, error) = wake_tool(&s, task, request).await;
-            assert!(!error, "{replayed}");
-            assert_eq!(replayed["operation"]["id"], json!(op.id));
-            let (fresh, error) = wake_tool(&s, task, uuid::Uuid::new_v4()).await;
-            assert!(!error, "{fresh}");
-            assert_eq!(fresh["operation"]["status"], "succeeded", "{fresh}");
-            let fresh =
-                db::get_operation(fresh["operation"]["id"].as_str().unwrap().parse().unwrap())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(wake_result(&fresh)["outcome"], "never_sleeps");
-        }
+        let request = uuid::Uuid::new_v4();
+        let (status, body) = wake_http(&s, &task, request).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        assert!(mac_slot(&task).await);
+        let (replayed, error) = wake_tool(&s, &task, request).await;
+        assert!(!error, "{replayed}");
+        assert_eq!(replayed["operation"]["id"], json!(op.id));
+        let (_, fresh) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        let fresh = lifecycle_done(&app, &fresh["data"], "tasks.wake").await;
+        assert_eq!(
+            wake_result(&db::get_operation(fresh.id).await.unwrap().unwrap())["outcome"],
+            "already_awake"
+        );
         assert_eq!(
             agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
-            0
-        );
-        assert_eq!(operations_of("instance.wake").await, 0);
-        assert_eq!(
-            task_records().await,
-            records,
-            "a task VM's wake changes no record"
-        );
-        assert_eq!(
-            agent_orders(&node, Some(orbit_proto::rpc::kind::TASK_TURN)),
-            0
+            1
         );
 
-        // A host other than the Instance's node contradicts the binding.
         wake_sql(
             "UPDATE task_instances SET host = ?2 WHERE task_id = ?1",
-            awake.as_i64().unwrap(),
+            task.as_i64().unwrap(),
             "elsewhere",
         )
         .await;
         assert_eq!(
-            wake_offer(&wake_read(&s, &awake).await),
-            ("unknown".to_owned(), false)
+            wake_offer(&wake_read(&s, &task).await),
+            ("unknown".into(), false)
         );
         wake_refused(
             &s,
-            &awake,
+            &task,
             StatusCode::CONFLICT,
             "tasks.instance_unavailable",
         )
         .await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn restricted_mac_wakes_cannot_bypass_tasks_but_direct_destroy_needs_no_slot() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(node.clone());
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        runner::node(&s, WAKE_NODE, "macos", true).await;
+        let (_, instance) = mac_binding(&s, project, WAKE_NODE, "asleep").await;
+        let path = format!("/api/v1/instances/{instance}");
+        db::steps::save_teardown_steps(
+            project,
+            &[db::steps::TeardownStep {
+                name: "cleanup".into(),
+                command: "true".into(),
+                timeout_seconds: 10,
+            }],
+        )
+        .await
+        .unwrap();
+        for (method, url, params) in [
+            (Method::POST, format!("{path}/wake"), None),
+            (Method::POST, format!("{path}/setup"), None),
+            (
+                Method::POST,
+                format!("{path}/rename"),
+                Some(json!({"branch":"fix"})),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/nodes/{WAKE_NODE}/actions"),
+                Some(json!({"kind":"instance.wake","params":{"instance_id":instance}})),
+            ),
+            (Method::DELETE, path.clone(), None),
+        ] {
+            let (status, body) = call(&s, method, &url, params).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{url} {body}");
+            assert_eq!(code(&body), "instance.lifecycle_conflict", "{url} {body}");
+        }
+        assert_eq!(operations_of("instance.wake").await, 0);
+        db::steps::save_teardown_steps(project, &[]).await.unwrap();
+        let (status, body) = call(&s, Method::DELETE, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "instance.destroy").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        assert!(db::instances::get(instance).await.unwrap().is_none());
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            0
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mac_wake_capacity_refusal_preserves_retries_and_accepted_limit_failure_is_replayed() {
+    use std::sync::atomic::Ordering;
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(node.clone());
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        runner::node(&s, WAKE_NODE, "macos", true).await;
+        let (task, instance) = mac_binding(&s, project, WAKE_NODE, "asleep").await;
+        let (_, other) = mac_binding(&s, project, WAKE_NODE, "awake").await;
+        let (status, body) = call(&s, Method::PATCH, &format!("/api/v1/nodes/{WAKE_NODE}/settings"),
+            Some(json!({"max_concurrent_vms":1}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        db::sql("INSERT INTO task_retries (task_id, kind, attempts, next_at) VALUES (?1, 'wake', 3, '2030-01-01T00:00:00Z')")
+            .unwrap().bind(task.as_i64().unwrap()).statement().await.unwrap();
+        let request = uuid::Uuid::new_v4();
+        let (status, body) = wake_http(&s, &task, request).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "instance.task_capacity_reached");
+        assert_eq!(runner::count("SELECT attempts FROM task_retries").await, 3);
+        assert_eq!(runner::count("SELECT COUNT(*) FROM task_wake_requests").await, 0);
+        assert_eq!(operations_of("tasks.wake").await, 0);
+        assert_eq!(runner::count("SELECT COUNT(*) FROM task_instances WHERE wake_requested_at IS NOT NULL OR wake_operation_id IS NOT NULL").await, 0);
+
+        let (_, body) = call(&s, Method::POST, &format!("/api/v1/instances/{other}/sleep"), None).await;
+        lifecycle_done(&app, &body["data"], "instance.sleep").await;
+        admission_signals_settled(&app).await;
+        crate::extensions::settle_background().await;
+        node.limit.store(true, Ordering::SeqCst);
+        let (status, body) = wake_http(&s, &task, request).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(op.error_code.as_deref(), Some("instance.vm_limit_reached"), "{op:?}");
+        assert!(!mac_slot(&task).await);
+        assert_eq!(runner::count("SELECT COUNT(*) FROM task_retries").await, 0);
+        let (_, replay) = wake_http(&s, &task, request).await;
+        assert_eq!(replay["data"]["id"], json!(op.id));
+        assert_eq!(runner::count("SELECT COUNT(*) FROM task_instances WHERE wake_requested_at IS NOT NULL").await, 0);
+
+        node.limit.store(false, Ordering::SeqCst);
+        node.fails.store(true, Ordering::SeqCst);
+        let (_, body) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        let op = lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert_eq!(op.error_code.as_deref(), Some("instance.wake_failed"));
+        assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
+        assert!(mac_slot(&task).await);
+        crate::extensions::reconcile_runtime("tasks").await;
+        assert!(mac_slot(&task).await, "a failed wake may have started the VM");
+        assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)), 2);
+    }).await;
+}
+
+/// Complete a second sleep while the task wake still owns the binding. Its
+/// completion must keep the claim until the wake clears its marker.
+#[tokio::test]
+async fn mac_wake_rechecks_a_superseding_sleep_when_it_clears_its_claim() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(node);
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        runner::node(&s, WAKE_NODE, "macos", true).await;
+        let (task, instance) = mac_binding(&s, project, WAKE_NODE, "asleep").await;
+        let agent = s.bus.agent().unwrap();
+        agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
+        let (status, body) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        agent.wait_for_held_receipt().await;
+        let host = app.resolve::<dyn orbit_extension::Host>().await;
+        let lock = host.try_lock("tasks", &task.to_string()).unwrap();
+        let wake = db::latest_instance_operation(instance, "instance.wake")
+            .await
+            .unwrap()
+            .unwrap();
+        s.bus.release_held();
+        assert_eq!(
+            settle_check(&app, wake.id).await.status,
+            db::Status::Succeeded
+        );
+        let sleep = host.instance_sleep_frozen(instance).await.unwrap().unwrap();
+        assert_eq!(
+            settle_check(&app, sleep.id).await.status,
+            db::Status::Succeeded
+        );
+        admission_signals_settled(&app).await;
+        assert!(mac_slot(&task).await);
+        drop(lock);
+        lifecycle_done(&app, &body["data"], "tasks.wake").await;
+        assert!(!mac_slot(&task).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mac_restart_releases_only_confirmed_parks_and_observes_a_resumed_sleep() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(node.clone());
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        runner::node(&s, WAKE_NODE, "macos", true).await;
+        let (parked, instance) = mac_binding(&s, project, WAKE_NODE, "awake").await;
+        let (unknown, other) = mac_binding(&s, project, WAKE_NODE, "awake").await;
+        wake_sql("UPDATE instances SET power = ?2 WHERE id = ?1", other, "asleep").await;
+        let sleep = crate::operations::record(WAKE_NODE, "instance.sleep", crate::operations::power::frozen_input(instance)).await.unwrap();
+        crate::extensions::reconcile_runtime("tasks").await;
+        assert!(mac_slot(&parked).await && mac_slot(&unknown).await);
+        crate::operations::resume(&s).await.unwrap();
+        assert_eq!(settle_check(&app, sleep.id).await.status, db::Status::Succeeded);
+        admission_signals_settled(&app).await;
+        assert!(!mac_slot(&parked).await);
+        assert!(mac_slot(&unknown).await);
+        assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_SLEEP_FROZEN)), 1);
+
+        // Simulate losing the post-commit signal. An in-flight claim owns the slot
+        // before instance.wake is recorded, even though the last power order is a sleep.
+        let id = parked.as_i64().unwrap();
+        let mut claim = crate::operations::record(WAKE_NODE, "tasks.wake", json!({"task_id":id})).await.unwrap();
+        wake_sql("UPDATE task_instances SET slot_taken_at = '2026-01-01T00:00:00Z', wake_operation_id = ?2 WHERE task_id = ?1", id, &claim.id.to_string()).await;
+        crate::extensions::reconcile_runtime("tasks").await;
+        assert!(mac_slot(&parked).await);
+        claim.status = db::Status::Failed;
+        claim.finished_at = Some(chrono::Utc::now());
+        db::finish_operation(&claim).await.unwrap();
+        crate::extensions::reconcile_runtime("tasks").await;
+        assert!(!mac_slot(&parked).await);
+        assert!(mac_slot(&unknown).await);
+    }).await;
+}
+
+#[tokio::test]
+async fn mac_automatic_wake_defers_on_apple_limit_until_capacity_changes() {
+    use std::sync::atomic::Ordering;
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(node.clone());
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        runner::node(&s, WAKE_NODE, "macos", true).await;
+        let (task, _) = mac_binding(&s, project, WAKE_NODE, "asleep").await;
+        node.limit.store(true, Ordering::SeqCst);
+        wake_sql("UPDATE task_instances SET wake_requested_at = ?2 WHERE task_id = ?1", task.as_i64().unwrap(), "2026-01-01T00:00:00Z").await;
+        for attempt in 1..=2 {
+            orbit_gateway_core::extensions::vm_capacity_raised(WAKE_NODE).await.unwrap();
+            admission_signals_settled(&app).await;
+            crate::extensions::settle_background().await;
+            let id = db::sql("SELECT id FROM operations WHERE kind = 'tasks.wake' ORDER BY rowid DESC LIMIT 1")
+                .unwrap().scalar::<String>().await.unwrap().unwrap();
+            let op = settle_check(&app, id.parse().unwrap()).await;
+            crate::extensions::settle_background().await;
+            assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)), attempt);
+            assert_eq!(mac_slot(&task).await, attempt == 2);
+            if attempt == 1 {
+                assert_eq!(op.error_code.as_deref(), Some("instance.vm_limit_reached"));
+                assert_eq!(runner::count("SELECT COUNT(*) FROM task_instances WHERE wake_requested_at IS NOT NULL AND wake_operation_id IS NULL").await, 1);
+                assert_eq!(runner::count("SELECT COUNT(*) FROM task_retries").await, 0);
+                assert_eq!(show(&s, &task).await["needs_attention"], false);
+                node.limit.store(false, Ordering::SeqCst);
+            }
+        }
+    }).await;
 }
 
 /// Requests that run at the same time, with the same request_id and with different ones, over HTTP and MCP, share one

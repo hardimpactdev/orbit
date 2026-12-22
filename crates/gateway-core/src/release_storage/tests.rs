@@ -744,36 +744,6 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         ArtifactKey::MacosOrbit.revision_from_object_key(&orb.archive_key),
         Some(sha.clone())
     );
-    assert_eq!(
-        ArtifactKey::parse("macos/annotator").unwrap(),
-        ArtifactKey::MacosAnnotator
-    );
-    let ann = ArtifactKey::MacosAnnotator
-        .object_paths(&sha, "annotator-macos-arm64.zip")
-        .expect("annotator paths");
-    assert_eq!(
-        ann.archive_key,
-        format!("macos/annotator/{sha}/annotator-macos-arm64.zip")
-    );
-    assert_eq!(
-        ArtifactKey::MacosAnnotator.revision_from_object_key(&ann.archive_key),
-        Some(sha.clone())
-    );
-    assert_eq!(
-        ArtifactKey::parse("macos/operator").unwrap(),
-        ArtifactKey::MacosOperator
-    );
-    let op = ArtifactKey::MacosOperator
-        .object_paths(&sha, "operator-macos-arm64.zip")
-        .expect("operator paths");
-    assert_eq!(
-        op.archive_key,
-        format!("macos/operator/{sha}/operator-macos-arm64.zip")
-    );
-    assert_eq!(
-        ArtifactKey::MacosOperator.revision_from_object_key(&op.archive_key),
-        Some(sha.clone())
-    );
     assert!(
         ArtifactKey::Static("../evil".into())
             .object_paths("v1", "a.bin")
@@ -3057,6 +3027,73 @@ async fn max5_pruner_protects_active_rollback_and_in_flight_promoted_manifest_re
             }
         })
         .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pruner_scopes_harmonized_manifest_and_delivery_pins_to_the_same_storage_keys() {
+    use super::promotion::{NewPromotion, promote};
+    let app = test_app_in_memory();
+    app.scope(async || {
+        let now = Utc::now();
+        db::insert_node("nick", "10.44.0.12", &[], now).await.unwrap();
+        let built = commit_sha(0x11);
+        let installed = commit_sha(0x22);
+        let digest = "cc".repeat(32);
+        let apps = [
+            ("conn", "macos/commander"),
+            ("agent", "macos/technician"),
+            ("conn-server", "macos/station"),
+        ];
+        for (app, _) in apps {
+            db::sql(
+                "INSERT INTO macos_app_deliveries
+                    (node_id, app_id, desired_revision, installed_revision, status, attempts, updated_at)
+                 VALUES ('nick', ?1, ?2, ?2, 'deferred_busy', 0, ?3)",
+            )
+            .unwrap()
+            .bind(app)
+            .bind(&installed)
+            .bind(db::ts(now))
+            .update()
+            .await
+            .unwrap();
+        }
+        let mut artifacts = serde_json::Map::new();
+        for id in [
+            "conn-darwin-arm64",
+            "agent-darwin-arm64",
+            "conn-server-darwin-arm64",
+            "conn-server-linux-x86_64",
+            "agent-linux-x86_64",
+            "conn-ios-arm64",
+        ] {
+            artifacts.insert(id.into(), json!({"build": {"source_commit": built}, "sha256": digest}));
+        }
+        let manifest = serde_json::to_vec(&json!({"artifacts": artifacts})).unwrap();
+        promote(
+            &NewPromotion {
+                manifest: &manifest,
+                sha256: &sha256_hex(&manifest),
+                evidence: b"{}",
+                evidence_sha256: &sha256_hex(b"{}"),
+                version: "1.0.0",
+                source_commit: &built,
+                previous_sha256: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let pins = super::prune::collect_protected_pins(&PruneOptions::default())
+            .await
+            .unwrap();
+        for (_, key) in apps {
+            assert_eq!(pins.scoped_revisions[key], BTreeSet::from([built.clone(), installed.clone()]));
+        }
+        assert_eq!(pins.scoped_revisions["linux/station"], BTreeSet::from([built]));
+        assert!(pins.archive_sha256s.contains(&digest));
     })
     .await;
 }

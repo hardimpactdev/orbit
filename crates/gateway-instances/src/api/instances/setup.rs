@@ -33,6 +33,9 @@ pub(super) async fn start(state: Inject<AppState>, Path(id): Path<String>) -> Ap
                 format!("another Operation holds instance {}", i.id),
             ));
         }
+        if i.power == idb::power::ASLEEP {
+            operations::power::guard_external_wake(i.id).await?;
+        }
         let op = operations::record(&i.node, SETUP, json!({"instance_id": i.id})).await?;
         Ok((op, i.id))
     })
