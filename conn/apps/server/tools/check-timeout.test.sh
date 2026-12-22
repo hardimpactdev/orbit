@@ -18,13 +18,6 @@ check_timeout 1 bash -c '
 [ "$status" -eq 124 ]
 for file in "$scratch/root" "$scratch/child"; do
   pid="$(cat "$file")"
-  # The group dies together, but the orphan's reaper can lag behind wait.
-  # kill -0 also sees zombies. Only give an already dead process time to disappear.
-  for ((i = 0; i < 20; i++)); do
-    kill -0 "$pid" 2>/dev/null || break
-    [[ "$(ps -p "$pid" -o stat= 2>/dev/null)" == Z* ]] || break
-    sleep 0.05
-  done
   if kill -0 "$pid" 2>/dev/null; then
     echo "Timeout left process $pid running" >&2
     exit 1

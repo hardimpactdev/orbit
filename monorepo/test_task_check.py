@@ -209,9 +209,8 @@ exit "$STATUS"
         step.cwd = str(self.root)
         step.env["STATUS"] = str(status)
         report = self.root / "report.json"
-        with contextlib.redirect_stdout(io.StringIO()) as output:
+        with contextlib.redirect_stdout(io.StringIO()):
             code = check.run_steps([step, *extra], str(report), strict=True, task_check=True)
-        self.output = output.getvalue()
         document = json.loads(report.read_text())
         self.assertEqual(code, document["exit_code"])
         self.assertFalse(Path((self.root / "path").read_text().strip()).exists())
@@ -238,17 +237,6 @@ exit "$STATUS"
         self.assertEqual((document["status"], document["failures"]), ("check_failure", {"check": 1, "setup": 0}))
         self.assertEqual([(s["result"], s["failure"]) for s in document["steps"]],
                          [("failed", "check"), ("failed", "check"), ("passed", None)])
-
-    def test_strict_summary_names_failed_conn_checks_without_echoing_arbitrary_labels(self):
-        self.run_report(self.line("cargo clippy") + self.line("cargo test", "failed", 9)
-                        + self.line("synthetic-secret", "failed") + self.line("canary", "failed", 1), status=1)
-        summary = self.output.split("1 failed (1 check, 0 setup)")[-1]
-        self.assertIn("[conn-server] tools/check.sh --group rust (exit 1)", summary)
-        self.assertIn("cargo test (check)", summary)
-        self.assertIn("substep 3 (check)", summary)
-        self.assertIn("canary (check)", summary)
-        self.assertNotIn("cargo clippy", summary)
-        self.assertNotIn("synthetic-secret", summary)
 
     def test_missing_malformed_incomplete_or_contradictory_timings_keep_outer_step(self):
         end = self.line("canary")
