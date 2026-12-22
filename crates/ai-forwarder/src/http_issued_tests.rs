@@ -426,14 +426,19 @@ mod annotation_door;
 
 #[tokio::test]
 async fn proxy_identity_refusal_logs_peer_claim_and_reason_without_credential() {
-    use std::io::Read as _;
+    use tracing_subscriber::fmt::writer::{MakeWriter as _, MakeWriterExt as _};
 
-    let (mut reader, writer) = std::io::pipe().unwrap();
+    // Callsite interest is cached process-wide. Only collect this runtime's events.
+    static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let thread = std::thread::current().id();
+    let writer = (|| LOG.make_writer()).with_filter(move |_| std::thread::current().id() == thread);
     let subscriber = tracing_subscriber::fmt()
         .without_time()
         .with_ansi(false)
-        .with_writer(Mutex::new(writer))
+        .with_writer(writer)
         .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
     let cases = [
         (PeerIdentity::Unavailable, 503, "model_peer_unavailable"),
         (PeerIdentity::Unknown, 403, "model_peer_unknown"),
@@ -448,23 +453,27 @@ async fn proxy_identity_refusal_logs_peer_claim_and_reason_without_credential() 
         "authorization",
         "Bearer instance-7.synthetic-secret".parse().unwrap(),
     );
-    {
-        let _guard = tracing::subscriber::set_default(subscriber);
-        for (identity, status, _) in &cases {
-            let identity = identity.clone();
-            let forwarder =
-                Forwarder::bridge(Hub::default(), Hub::default(), || Box::pin(async { None }))
-                    .unwrap()
-                    .with_peer_identity(move |_| Box::pin(std::future::ready(identity.clone())));
-            let refused = forwarder
-                .authenticate(&headers, "10.1.0.4".parse().unwrap())
-                .await
-                .unwrap_err();
-            assert_eq!(refused.status(), *status);
-        }
+    // A parallel test can register the refusal callsite first.
+    std::thread::spawn(|| {
+        let peer = "10.1.0.5".parse().unwrap();
+        assert!(super::bind_peer("instance-8", peer, &PeerIdentity::Unknown).is_some());
+    })
+    .join()
+    .unwrap();
+    for (identity, status, _) in &cases {
+        let identity = identity.clone();
+        let forwarder =
+            Forwarder::bridge(Hub::default(), Hub::default(), || Box::pin(async { None }))
+                .unwrap()
+                .with_peer_identity(move |_| Box::pin(std::future::ready(identity.clone())));
+        let refused = forwarder
+            .authenticate(&headers, "10.1.0.4".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), *status);
     }
-    let mut log = String::new();
-    reader.read_to_string(&mut log).unwrap();
+    let bytes = LOG.lock().unwrap();
+    let log = std::str::from_utf8(&bytes).unwrap();
     assert_eq!(log.lines().count(), cases.len());
     for (line, (_, _, reason)) in log.lines().zip(cases) {
         assert!(line.contains("10.1.0.4"));
