@@ -6,7 +6,10 @@
 # forwarding-binds-each-placeholder-to-its-own-container. The Linux proof fleet has no
 # VMPal host. The Mac agent's mac_credential tests cover guest provisioning, rollback,
 # recovery, revocation and the first-start placeholder roster. The mac_internet_door tests
-# check the single transfer, shell and GUI exports and both Mac listeners.
+# check the configuration transfer, shell and GUI exports and both Mac listeners.
+# The VMPal lifecycle tests cover conn_bundle copy decisions, verification, rollback
+# and listener identity. After rollout on a Mac, compare the clone listener's executable
+# and SHA-256 with the host release and confirm review starts on an mcp:review: thread.
 command: instance:create
 commands:
   - instance:list

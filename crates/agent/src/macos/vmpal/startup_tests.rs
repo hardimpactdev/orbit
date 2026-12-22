@@ -318,6 +318,9 @@ fn startup_rechecks_identity_power_and_ownership_without_adding_new_candidates()
 fn startup_excludes_concurrent_create_through_delete() {
     struct Shared(Mutex<FakeHost>);
     impl Host for Shared {
+        fn conn_sha256(&self) -> Result<String, String> {
+            self.0.lock().unwrap().conn_sha256()
+        }
         fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
             assert!(try_exclusive().is_err(), "unguarded {command:?}");
             self.0.lock().unwrap().run(command)

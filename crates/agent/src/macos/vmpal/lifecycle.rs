@@ -9,17 +9,21 @@
 //!    Hub's public key (`~/.orbit/remote-control/hub.pub`) and the Instance's id (`~/.orbit/remote-control/instance.json`).
 //! 3. `model`: `~/.config/orbit/model.env`, `~/.codex/config.toml` and, when the order names the Instance's
 //!    Project, the Instance facts `~/.config/orbit/instance` land in the guest; `model.env` then names that file's
-//!    absolute path in `ORBIT_INSTANCE_FILE`. Conn Server is then restarted on an empty state folder, so it starts
-//!    with the model environment and its own environment id.
-//! 4. `checkout`: join the host bundle preparation started after `network`, then check out the base branch in
+//!    absolute path in `ORBIT_INSTANCE_FILE`.
+//! 4. `conn_bundle`: match the clone's user bundle to the host's released Conn Server, copying only on a hash
+//!    mismatch. Then restart Conn Server on an empty state folder with the model environment and its own id.
+//! 5. `checkout`: join the host bundle preparation started after `network`, then check out the base branch in
 //!    `/srv/workspace` as the task branch. Skipped without a repository.
-//! 5. `conn`: the guest's Conn Server answers on its port inside the guest, which names its environment id, and then
+//! 6. `conn`: the guest's Conn Server answers on its port inside the guest, which names its environment id, and then
 //!    once through the host forward, which must name the same id: the forward reaches this clone and no other service.
+//!    The listener must run the user bundle's executable with the host's SHA-256. Bundle failures use phase `conn`.
 //!
 //! Conn Server needs no project row for the workspace: the Conn relay launches task threads on the folder itself.
 //!
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
 //! name, so the template and the clone are names here, never bundle paths.
+
+mod conn_bundle;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -54,10 +58,19 @@ pub(crate) struct CmdOutput {
     pub(crate) stderr: String,
 }
 
-/// The host side of the lifecycle: the `vmpal` CLI.
+/// The host side of the lifecycle. Only hosts that create clones need access to the release.
 pub(crate) trait Host {
     /// Runs one `vmpal` subcommand. `Err` means it could not run to an exit status (spawn failure, timeout).
     fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String>;
+
+    fn conn_sha256(&self) -> Result<String, String> {
+        Err("host Conn Server unavailable".into())
+    }
+
+    /// The private directory owns the archive until the guest copy finishes.
+    fn conn_archive(&self) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
+        Err("host Conn Server archive unavailable".into())
+    }
 
     /// Bounds the host process as well as any timeout inside the VM.
     fn run_until(&self, command: &VmpalCommand, deadline: Instant) -> Result<CmdOutput, String> {
@@ -477,7 +490,7 @@ pub(crate) fn create(
                 .join()
                 .unwrap_or_else(|_| Err("host Git preparation panicked".into()))
         });
-        let (address, restart) = guest?;
+        let (address, restart, release) = guest?;
         let commit = match prepared {
             Some(bundle) => {
                 let commit = bundle
@@ -491,6 +504,9 @@ pub(crate) fn create(
         let started = Instant::now();
         let environment =
             verify_conn_ready(host, &name, host_port, services).map_err(|e| failed("conn", e))?;
+        release
+            .verify_running(host, &name)
+            .map_err(|e| failed("conn", e))?;
         phases["conn"] = conn_phase(&name, restart, started.elapsed());
         Ok((address, environment, commit))
     })
@@ -588,7 +604,7 @@ fn start_guest(
     params: &CreateParams,
     name: &str,
     phases: &mut Value,
-) -> Result<(Option<String>, Duration), ActionError> {
+) -> Result<(Option<String>, Duration, conn_bundle::Release), ActionError> {
     let started = Instant::now();
     start_vm(host, name, &[])?;
     let status = match checked(
@@ -614,8 +630,12 @@ fn start_guest(
     phases["start"] = done(started.elapsed());
     install_guest_files(host, services, params, address.as_deref(), phases)?;
     let started = Instant::now();
+    let release = conn_bundle::sync(host, params.instance_id).map_err(|e| failed("conn", e))?;
+    phases["conn_bundle"] = done(started.elapsed());
+    phases["conn_bundle"]["copied"] = json!(release.copied);
+    let started = Instant::now();
     restart_conn(host, name).map_err(|e| failed("conn", e))?;
-    Ok((address, started.elapsed()))
+    Ok((address, started.elapsed(), release))
 }
 
 fn conn_phase(name: &str, restart: Duration, ready: Duration) -> Value {
@@ -1285,6 +1305,9 @@ pub(crate) mod fake {
         pub(crate) during_start: Option<Receiver<Sender<()>>>,
         /// When set, exercise real host staging and the guest file installer in a temporary home.
         pub(crate) guest_home: Option<std::path::PathBuf>,
+        /// When set, exercise the bundle scripts against a synthetic guest home.
+        pub(super) conn_home: Option<std::path::PathBuf>,
+        pub(super) missing_release: bool,
         /// The VMs VMPal holds: templates and clones.
         pub(crate) vms: RefCell<BTreeSet<String>>,
         /// Answers by subcommand word; an empty queue falls back to the VM set.
@@ -1477,6 +1500,28 @@ pub(crate) mod fake {
     }
 
     impl Host for FakeHost {
+        fn conn_sha256(&self) -> Result<String, String> {
+            if self.missing_release {
+                return Err("/private/host-secret".into());
+            }
+            use sha2::{Digest, Sha256};
+            Ok(format!("{:x}", Sha256::digest(b"released")))
+        }
+
+        fn conn_archive(&self) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
+            let home = self
+                .conn_home
+                .as_ref()
+                .expect("matching hashes need no archive");
+            if home.join("archive-failure").exists() {
+                return Err("/private/host-secret".into());
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("release.zip");
+            std::fs::write(&path, "released").unwrap();
+            Ok((dir, path))
+        }
+
         fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
             let cloned_before = self.cloned();
             self.runs.borrow_mut().push(command.clone());
@@ -1488,6 +1533,7 @@ pub(crate) mod fake {
             }
             if let VmpalCommand::Copy { from, to, .. } = command
                 && !to.contains(":orbit-install-")
+                && !to.contains(":orbit-conn-")
             {
                 assert_eq!(std::fs::read(from).unwrap(), b"bundle");
             }
@@ -1516,6 +1562,24 @@ pub(crate) mod fake {
                     self.vms.borrow_mut().insert(clone.clone());
                 }
                 return answer;
+            }
+            if let VmpalCommand::Copy { from, to, .. } = command
+                && let Some((_, file)) = to.split_once(':')
+                && file.starts_with("orbit-conn-")
+            {
+                std::fs::copy(from, self.conn_home.as_ref().unwrap().join(file)).unwrap();
+                return ok("");
+            }
+            if let VmpalCommand::Exec { command, .. } = command
+                && matches!(
+                    command.get(2).map(String::as_str),
+                    Some(conn_bundle::HASH | conn_bundle::INSTALL)
+                )
+            {
+                return match &self.conn_home {
+                    Some(home) => Ok(conn_bundle::fixture(home, command)),
+                    None => ok(&self.conn_sha256()?),
+                };
             }
             if let Some(home) = &self.guest_home
                 && let VmpalCommand::Exec {
@@ -1698,10 +1762,11 @@ mod tests {
     }
 
     /// The lifecycle words of a create without a checkout, after `list` and before nothing else.
-    const PLAIN_CREATE: [&str; 10] = [
+    const PLAIN_CREATE: [&str; 12] = [
         "list", "clone", "set", "info", "start", "status", // the VM
         "cp", "exec", // the model files
-        "exec", "exec", // Conn Server restart and readiness
+        "exec", "exec", // bundle hash and restart
+        "exec", "exec", // readiness and running executable
     ];
 
     #[test]
@@ -1751,12 +1816,25 @@ mod tests {
         let origin = FakeOrigin::default();
         let out = create(&host, &services(&origin), &task_order()).unwrap();
         for phase in [
-            "prepare", "clone", "network", "start", "home", "model", "conn", "checkout",
+            "prepare",
+            "clone",
+            "network",
+            "start",
+            "home",
+            "model",
+            "conn_bundle",
+            "conn",
+            "checkout",
         ] {
             let entry = &out["phases"][phase];
             assert_eq!(entry["state"], "done");
             assert!(entry["seconds"].is_number());
         }
+        assert_eq!(out["phases"]["conn_bundle"]["copied"], false);
+        assert_skipped(
+            &host,
+            &[":orbit-conn-", "codesign", "/opt/conn-server/current"],
+        );
         assert_eq!(out["platform"], "macos");
         assert_eq!(out["container"], "orbit-task-7");
         assert_eq!(out["branch"], "orbit/task-7");
@@ -1770,10 +1848,12 @@ mod tests {
             "start orbit-task-7",
             "orbit-task-7:orbit-install-",
             INSTALL_FILES,
+            "/usr/bin/shasum",
             "launchctl kickstart -k",
             "/bin/mkdir -p /srv/workspace",
             "checkout --quiet -B",
             "/usr/bin/curl",
+            "conn-server 3773",
         ];
         let at: Vec<usize> = order.iter().map(|needle| position(&host, needle)).collect();
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{order:?} at {at:?}");
@@ -1808,6 +1888,114 @@ mod tests {
                 orbit_git::DEFAULT_USER_EMAIL,
             ]
         );
+    }
+
+    fn stale_clone() -> (tempfile::TempDir, FakeHost, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let binary = home
+            .path()
+            .join(super::super::guest::GUEST_CONN_USER_BINARY);
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "template").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut host = FakeHost::with_template("mac-base");
+        host.conn_home = Some(home.path().to_owned());
+        (home, host, binary)
+    }
+
+    #[test]
+    fn conn_bundle_verifies_and_swaps_one_archive_before_restart() {
+        let (home, host, binary) = stale_clone();
+        let out = run(&host, &task_order()).unwrap();
+        let phase = &out["phases"]["conn_bundle"];
+        assert_eq!(phase["copied"], true);
+        assert!(phase["seconds"].is_number());
+        assert_eq!(std::fs::read_to_string(binary).unwrap(), "released");
+        assert_eq!(
+            std::fs::read_dir(home.path().join("Applications"))
+                .unwrap()
+                .count(),
+            1
+        );
+        let copy = position(&host, "orbit-task-7:orbit-conn-");
+        let install = position(&host, "codesign --verify --deep --strict");
+        let restart = position(&host, "kickstart");
+        assert!(copy < install && install + 1 < restart);
+        let runs = host.runs.borrow();
+        let VmpalCommand::Copy { from, to, .. } = &runs[copy] else {
+            panic!("missing archive")
+        };
+        assert!(!std::path::Path::new(from).exists());
+        assert!(!home.path().join(to.split_once(':').unwrap().1).exists());
+        assert_eq!(
+            runs.iter()
+                .filter(
+                    |c| matches!(c, VmpalCommand::Copy { to, .. } if to.contains(":orbit-conn-"))
+                )
+                .count(),
+            1
+        );
+        assert!(
+            runs[install + 1]
+                .args()
+                .contains(&conn_bundle::HASH.to_owned())
+        );
+    }
+
+    #[test]
+    fn conn_bundle_failures_remove_only_the_clone_and_report_safe_errors() {
+        for (failure, message) in [
+            ("host", "cannot read the host Conn Server"),
+            ("guest", "cannot read the guest Conn Server"),
+            ("archive-failure", "cannot archive the host Conn Server"),
+            ("copy", "cannot copy Conn Server"),
+            (
+                "verify-failure",
+                "Conn Server signature verification failed",
+            ),
+            ("first-move", "cannot replace Conn Server"),
+            ("second-move", "cannot replace Conn Server"),
+            (
+                "wrong-hash",
+                "installed Conn Server does not match the host",
+            ),
+            (
+                "other-process",
+                "running Conn Server does not match the host",
+            ),
+            (
+                "running-hash",
+                "running Conn Server does not match the host",
+            ),
+        ] {
+            let (home, mut host, binary) = stale_clone();
+            match failure {
+                "host" => host.missing_release = true,
+                "guest" => std::fs::remove_dir_all(home.path().join("Applications")).unwrap(),
+                "copy" => host
+                    .fail_when
+                    .borrow_mut()
+                    .push((":orbit-conn-", exit_error("/private/copy-secret"))),
+                "running-hash" => host
+                    .fail_when
+                    .borrow_mut()
+                    .push(("conn-server 3773", ok(&"b".repeat(64)))),
+                _ => std::fs::write(home.path().join(failure), "").unwrap(),
+            }
+            let error = run(&host, &order(json!({}))).unwrap_err();
+            assert_eq!(error, failed("conn", message), "{failure}");
+            assert!(host.has_vm("mac-base"));
+            assert!(!host.has_vm("orbit-task-7"));
+            if matches!(failure, "first-move" | "second-move" | "verify-failure") {
+                assert_eq!(std::fs::read_to_string(binary).unwrap(), "template");
+            }
+            if matches!(failure, "other-process" | "running-hash") {
+                assert!(position(&host, "/usr/bin/curl") < position(&host, "conn-server 3773"));
+            } else {
+                assert_skipped(&host, &["kickstart"]);
+            }
+        }
     }
 
     #[test]
@@ -1982,8 +2170,11 @@ mod tests {
         let mut params = task_order();
         params["agent_home_files"][1]["content"] = json!(content);
         run(&host, &params).unwrap();
-        assert_eq!(&host.words()[..PLAIN_CREATE.len()], PLAIN_CREATE);
-        assert_eq!(position(&host, "kickstart"), 8);
+        let mut steps = PLAIN_CREATE.to_vec();
+        // This order also prepares the workspace, copies the Git bundle and checks it out before readiness.
+        steps.splice(10..10, ["exec", "cp", "exec"]);
+        assert_eq!(host.words(), steps);
+        assert_eq!(position(&host, "kickstart"), 9);
         assert_eq!(host.copies.borrow().len(), 1);
         assert_clean(&host);
         let mode = |path| home.path().join(path).metadata().unwrap().mode() & 0o7777;
