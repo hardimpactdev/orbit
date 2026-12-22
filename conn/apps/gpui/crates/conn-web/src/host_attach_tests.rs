@@ -557,16 +557,19 @@ fn an_unheld_profile_retries_until_the_peer_holds_it() {
     let command = HostCommand::development(std::env::current_exe().expect("exe"));
     let mut options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
     options.contention_budget = Duration::from_secs(5);
-    let server = listen(&options.socket_dir);
     let lock = ipc::HostLock::acquire(&options.socket_dir).expect("host lock");
+    let first_listener = listen(lock.dir());
     let profile = hold_profile(&options.profile_dir, std::process::id());
     profile.unlock().expect("unheld");
     let hello = command.hello.clone();
     let holder = std::thread::spawn(move || {
-        assert_no_frame(&server);
-        drop(server);
+        assert_no_frame(&first_listener);
+        // Unlink our socket under host.lock, as IpcServer does on drop. Keep the
+        // listener open through the rebind so the test cannot rely on its last fd closing.
+        std::fs::remove_file(lock.dir().join(ipc::SOCKET_FILE)).expect("unlink first listener");
         profile.lock().expect("take profile after the first probe");
         let server = IpcServer::bind_with_lock(&lock, PeerRequirement::SameUser).expect("bind");
+        drop(first_listener);
         let mut conn = server
             .accept_timeout(Duration::from_secs(5))
             .expect("retry");
