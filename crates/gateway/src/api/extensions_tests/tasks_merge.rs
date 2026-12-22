@@ -759,11 +759,12 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
             Ok(json!({"exit_code": 0, "output": ""}))
         }
         rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+        rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
         rpc::kind::TASK_TURN => {
             let prompt = params["prompt"].as_str().unwrap();
             let role = if prompt.starts_with("Independently review") {
                 assert!(prompt.contains(MOVED));
-                "reviewer"
+                "mcp:review:reviewer"
             } else {
                 assert!(prompt.contains(BASE));
                 "implementer"
@@ -1040,7 +1041,7 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert!(github.lock().unwrap().queued.is_empty());
 
         node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
-        observe(&s, instance, "reviewer", json!({
+        observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [],
             "title": "Ready after conflict resolution", "body": "Reviewed"
         })).await;

@@ -11157,17 +11157,9 @@ async fn delegated_task_cancel_cascades_to_children_and_grandchildren() {
     until_provider_turn(&mut thread).await;
     dispatch(&engine, delegate("d1", "hang", Some("always"))).await;
     let child = "thread:delegated-task:d1";
-    let mut child_stream = engine
-        .subscribe_thread(from_json(json!({"threadId": child})).unwrap())
-        .await
-        .unwrap();
-    next(&mut child_stream).await;
-    loop {
-        let item = next(&mut child_stream).await;
-        if item["event"]["type"] == "provider-turn.updated" {
-            break;
-        }
-    }
+    // A delegated turn may already be running in the subscription's first snapshot.
+    let running = |p: &Value| p["providerTurns"][0]["status"] == "running";
+    until_projected(&engine, child, running).await;
     dispatch(
         &engine,
         json!({
@@ -11187,17 +11179,7 @@ async fn delegated_task_cancel_cascades_to_children_and_grandchildren() {
     )
     .await;
     let grandchild = "thread:delegated-task:g1";
-    let mut grandchild_stream = engine
-        .subscribe_thread(from_json(json!({"threadId": grandchild})).unwrap())
-        .await
-        .unwrap();
-    next(&mut grandchild_stream).await;
-    loop {
-        let item = next(&mut grandchild_stream).await;
-        if item["event"]["type"] == "provider-turn.updated" {
-            break;
-        }
-    }
+    until_projected(&engine, grandchild, running).await;
 
     engine
         .cancel_delegated_task(json!({
@@ -19679,4 +19661,21 @@ fn task_history_queries_use_their_indexes() {
         "{children}"
     );
     assert!(!children.contains("TEMP B-TREE"), "{children}");
+}
+
+#[test]
+fn task_review_boundary_restriction_overrides_writable_policy() {
+    let mut policy: conn_provider::RuntimePolicy = serde_json::from_value(json!({
+        "runtimeMode": "full-access",
+        "interactionMode": "plan",
+        "sandboxPolicy": {"type": "dangerFullAccess"}
+    }))
+    .unwrap();
+    policy.bind_task_review("mcp:launch:implementer");
+    assert_eq!(json!(policy)["sandboxPolicy"]["type"], "dangerFullAccess");
+    policy.bind_task_review("mcp:review:round");
+    assert_eq!(json!(policy)["sandboxPolicy"]["type"], "readOnly");
+    assert_eq!(json!(policy)["approvalPolicy"], "never");
+    assert_eq!(json!(policy)["interactionMode"], "default");
+    assert!(!conn_provider::review_driver("unknown"));
 }

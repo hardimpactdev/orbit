@@ -140,12 +140,10 @@ impl Git {
         let id = params["instance_id"].as_i64().unwrap_or_default();
         match kind {
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => {
-                let role = if params["target"]["title"]
-                    .as_str()
-                    .is_some_and(|title| title.starts_with("Reviewer agent"))
-                {
-                    format!("reviewer-{id}")
+                let role = if params["target"]["type"] == "review" {
+                    format!("mcp:review:reviewer-{id}")
                 } else {
                     format!("agent-{id}")
                 };
@@ -591,7 +589,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         observe(
             &s,
             instance,
-            "reviewer",
+            "mcp:review:reviewer",
             "wrong-commit",
             review(&git.base, "Wrong", "Wrong"),
         )
@@ -601,7 +599,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         observe(
             &s,
             instance,
-            "reviewer",
+            "mcp:review:reviewer",
             "approved",
             review(
                 &git.candidate,
@@ -642,7 +640,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         observe(
             &s,
             instance,
-            "reviewer",
+            "mcp:review:reviewer",
             "approved",
             review(&git.candidate, "Edited title", "Edited body"),
         )
@@ -662,7 +660,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         observe(
             &s,
             instance,
-            "reviewer",
+            "mcp:review:reviewer",
             "approved",
             review(&git.candidate, "Do not publish", "HEAD changed"),
         )

@@ -25,8 +25,7 @@ use crate::{
     model::{AttentionReason, TaskStatus},
     publish,
     store::{self, Row},
-    tasks,
-    workflow::{self, CorrectionRound},
+    tasks, workflow,
 };
 
 pub(crate) const KIND: &str = "tasks.request_changes";
@@ -283,24 +282,25 @@ fn context_text(round: u32, prior: &Commit, feedback: &str) -> String {
     )
 }
 
-/// The correction context of a recorded round, for a retried turn and for the round's reviewer.
-pub(crate) async fn context(task: i64, round: &CorrectionRound) -> HostResult<String> {
-    let record = by_round(task, round.round)
+/// Earlier corrections had no fix-up row carrying the feedback.
+pub(crate) async fn with_context(task: i64, source: &str, prompt: String) -> HostResult<String> {
+    let Some(round) = source
+        .strip_prefix("correction:")
+        .and_then(|n| n.parse().ok())
+    else {
+        return Ok(prompt);
+    };
+    let record = by_round(task, round)
         .await?
         .ok_or_else(|| database_error(laravel::Error::msg("missing task correction record")))?;
-    Ok(context_text(
-        round.round,
-        &round.prior_candidate,
-        &record.feedback,
+    Ok(format!(
+        "{prompt}\n\nReview the whole candidate for correction round {round} against {}.\n{}",
+        record.prior_candidate_commit, record.feedback
     ))
 }
 
-/// Records a new approval as the approved candidate of the round that led to it: the correction `round`, or the
-/// fix-up of a round on the published pull request (source `correction:<round>`), either the subtask `work` or, for an
-/// interactive task's round on the task itself, the top-level fix-up `source`. Any other approval records nothing.
 pub(crate) async fn approved(
     task: i64,
-    round: Option<&CorrectionRound>,
     work: i64,
     source: Option<&str>,
     commit: &Commit,
@@ -308,17 +308,14 @@ pub(crate) async fn approved(
 ) -> HostResult<()> {
     store::sql(
         "UPDATE task_corrections SET candidate_commit = ?4, approval_id = ?5, approved_at = ?6
-         WHERE task_id = ?1 AND (round = ?2
-             OR 'correction:' || round = (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3)
-             OR 'correction:' || round = ?7)",
+         WHERE task_id = ?1 AND 'correction:' || round = COALESCE(?2, (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3))",
     )?
     .bind(task)
-    .bind(round.map(|round| i64::from(round.round)))
+    .bind(source)
     .bind(work)
     .bind(commit.as_str())
     .bind(approval)
     .bind(store::ts(Utc::now()))
-    .bind(source)
     .statement()
     .await
     .map_err(database_error)?;
@@ -328,15 +325,17 @@ pub(crate) async fn approved(
 /// Keeps the earlier reviewer's conversation and metrics with the round before its fresh reviewer replaces them.
 pub(crate) async fn record_prior_reviewer(
     task: i64,
-    round: &CorrectionRound,
+    work: i64,
+    source: Option<&str>,
     reviewer: &Value,
 ) -> HostResult<()> {
     store::sql(
-        "UPDATE task_corrections SET prior_reviewer = coalesce(prior_reviewer, ?3)
-         WHERE task_id = ?1 AND round = ?2",
+        "UPDATE task_corrections SET prior_reviewer = coalesce(prior_reviewer, ?4)
+         WHERE task_id = ?1 AND 'correction:' || round = COALESCE(?2, (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3))",
     )?
     .bind(task)
-    .bind(i64::from(round.round))
+    .bind(source)
+    .bind(work)
     .bind(reviewer.to_string())
     .statement()
     .await

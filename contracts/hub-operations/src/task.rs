@@ -142,7 +142,7 @@ pub struct TaskDeliveryRevision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
 pub struct DeliveryStages {
-    /// The latest review receipt for the commit: `passed` (approved), `failed` (changes requested), `blocked`, or
+    /// The latest independent review verdict for this exact commit: `passed` (approved), `failed` (changes requested), `blocked`, or
     /// `not_applicable` when none was recorded.
     pub review: DeliveryStage,
     /// The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check

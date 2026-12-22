@@ -453,6 +453,7 @@ fn client_caller(
             sender_thread: None,
             scopes: None,
             orbit_held: false,
+            task_relay: false,
         })));
     }
     let Some(principal) = auth.authenticate_bearer(token)? else {
@@ -466,6 +467,8 @@ fn client_caller(
                 .then_some("full-access"),
             scopes: Some(principal.scopes.clone()),
             orbit_held: principal.hub_held(),
+            task_relay: principal.subject == "orbit-agent-conn-prompt"
+                && principal.has_scope("orchestration:operate"),
             ..ClientCaller::default()
         })
     }))

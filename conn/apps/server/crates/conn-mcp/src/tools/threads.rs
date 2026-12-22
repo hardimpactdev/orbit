@@ -850,6 +850,12 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     // A retry with the same key replays the first launch: the ids derive from the caller
     // and the key, and the engine replays a command it already accepted.
     let command_id = match str_arg(args, "clientRequestId") {
+        Some(key)
+            if args.get("orbitReview") == Some(&Value::Bool(true))
+                && matches!(cx.caller,Caller::Client(c) if c.task_relay) =>
+        {
+            format!("{}{key}", conn_provider::REVIEW_PREFIX)
+        }
         Some(key) => cx.hashed_id("mcp:launch:", key),
         None => format!("mcp:launch:{}", conn_support::uuid_v4()),
     };
@@ -1410,8 +1416,20 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
         mode => mode,
     };
     let key = Cx::request_key(args);
-    let message_id = cx.stable_id("message", "thread-send", &key);
-    let command_id = cx.stable_id("command", "thread-send", &key);
+    let (message_id, command_id) = if conn_provider::task_review(id) {
+        let commit = str_arg(args, "commit")
+            .filter(|_| matches!(cx.caller,Caller::Client(c) if c.task_relay))
+            .ok_or_else(super::review::denied)?;
+        (
+            format!("review:{key}:{commit}"),
+            format!("review-send:{key}"),
+        )
+    } else {
+        (
+            cx.stable_id("message", "thread-send", &key),
+            cx.stable_id("command", "thread-send", &key),
+        )
+    };
     // `ThreadManagementService.sendToThread`: steer and restart need a running provider turn;
     // auto steers one if there is one, else starts or queues as the engine sees fit; queue
     // waits behind the active run. A run still preparing or starting its turn is not

@@ -839,8 +839,7 @@ pub(crate) async fn create_ready(
 }
 
 /// The interactive Backlog task an annotation batch creates ([`crate::annotator_batch`]), in the caller's transaction
-/// (the annotator reservation's): its provenance, then Save and start, so the automatic brief review takes it on once
-/// that transaction commits. Asks the Host nothing.
+/// with its provenance and requested start.
 pub(crate) async fn create_annotator_task(
     project_id: i64,
     title: String,
@@ -1280,7 +1279,7 @@ pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
 
 /// Moves requested Backlog start `id` to `todo` once its current brief version is approved, in the caller's
 /// transaction, as `task:update` with `status: todo` does: the todo brief contract, then the queued start
-/// ([`lifecycle::enter_todo`]). Used by the automatic brief review ([`brief_review::auto`]).
+/// ([`lifecycle::enter_todo`]).
 pub(crate) async fn promote_requested(id: i64) -> Result<(), Refusal> {
     let task = find(id).await?;
     let changes = Changes {

@@ -164,6 +164,7 @@ fn linked(access: &'static str) -> Caller {
         sender_thread: None,
         scopes: None,
         orbit_held: false,
+        task_relay: false,
     })
 }
 

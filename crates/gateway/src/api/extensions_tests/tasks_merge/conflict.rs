@@ -423,6 +423,7 @@ fn moving_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
                 Err(_) => Ok(Value::Null),
             }
         }
+        rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
         rpc::kind::TASK_TURN => {
             Ok(json!({"thread_id": "implementer", "run_id": params["request_id"]}))
         }
@@ -617,7 +618,7 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         let sleeps = || webhook::runs(&s, action::INSTANCE_SLEEP_FROZEN).len();
         assert_eq!(sleeps(), 0);
         agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
-        observe(&s, instance, "reviewer", json!({
+        observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
         })).await;
         flagged_publication(&app, &s, task).await;

@@ -505,10 +505,11 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
         "    - orbit / cargo test: passed",
         "  - Output (redacted tail, last 2 lines):\n    | cargo test\n    | ok 12 passed\n",
         "instead of re-running passing checks to transcribe their results",
-        "rerun a check only to close a genuine gap in this evidence",
+        "submit a blocked verdict",
     ] {
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
     }
+    assert!(!prompt.contains("commit locally") && !prompt.contains("run them yourself"));
     assert!(!prompt.contains("Classification"), "{prompt}");
     assert!(!prompt.contains('\u{1b}'), "{prompt}");
 }

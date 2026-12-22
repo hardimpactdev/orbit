@@ -5,7 +5,7 @@ description: Leave the delivery or review receipt for the current Orbit task tur
 
 # Orbit task receipts
 
-Every Orbit prompt ends with its receipt handoff ID and the exact command.
+An implementer prompt ends with its receipt handoff ID and the exact command.
 Run it from the task checkout, or any `git worktree` of it, with the receipt's
 one JSON object in a here-document:
 
@@ -41,9 +41,11 @@ deliverables. Do not run the full `task_check` yourself. Report your local
 checks in `check_results`. Orbit shows them as `reported_checks` and records
 its own authoritative handoff result separately in `checks`.
 
-Reviewers include `verdict` (`approved`, `changes_requested`, or `blocked`)
-and `commit`, the full reviewed SHA; leave `commit` out to use the checkout's
-`HEAD`, which must then be the commit you were asked to review.
+Reviewers use only the Conn tool `orbit_review_receipt`. Read the candidate
+diff, relevant files and check evidence. Submit `handoff_id` from the current
+prompt, `commit` with the full checked SHA, and the `verdict` fields below.
+Conn checks the active handoff and checkout `HEAD` and runs the validator.
+Reviewers have no shell, write or delegation access.
 
 - `approved`: you verified the commit and it has no blocking defect. Include
   an empty `blocking_findings` list and the pull request `title` and `body`.
@@ -65,10 +67,8 @@ and `commit`, the full reviewed SHA; leave `commit` out to use the checkout's
   and pauses the task until an operator resumes the review of the same commit,
   possibly with evidence they verified elsewhere.
 
-```sh
-~/.orbit/orbit-receipt <handoff-id> <<'EOF'
-{"verdict": "blocked", "capability": "gateway_api", "reason": "The task instance has no Gateway API token, so the task:start proof cannot run.", "required_evidence": ["swamp proof-verify task/start against a Gateway", "cargo test -p orbit-gateway --bins api::tasks"]}
-EOF
+```json
+{"handoff_id":"<current handoff ID>","commit":"<full reviewed SHA>","verdict":"blocked","capability":"gateway_api","reason":"This task instance has no Gateway token.","required_evidence":["Run the task start proof on a Gateway."]}
 ```
 
 Only a `blocked` receipt has `capability`, `reason`, or `required_evidence`.

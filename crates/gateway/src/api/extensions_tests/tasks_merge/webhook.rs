@@ -707,11 +707,11 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
                 .starts_with("Independently review")
         );
         assert!(
-            review["target"]["thread_id"].is_null(),
+            review["target"]["target"]["thread_id"].is_null(),
             "a fresh reviewer conversation: {review}"
         );
         assert!(
-            review["target"]["title"]
+            review["target"]["target"]["title"]
                 .as_str()
                 .unwrap()
                 .starts_with("Reviewer agent")
@@ -723,7 +723,7 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         observe(
             &s,
             instance,
-            "reviewer",
+            "mcp:review:reviewer",
             json!({
                 "commit": MOVED, "verdict": "approved", "blocking_findings": [],
                 "title": "Resolve the conflict with main", "body": "Reviewed the merge"
@@ -805,11 +805,12 @@ const REQUEST: &str = "Keep the checkout working when the path contains spaces."
 fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
         rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+        rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
         rpc::kind::TASK_TURN => {
             let prompt = params["prompt"].as_str().unwrap();
             let thread = if prompt.starts_with("Independently review") {
                 assert!(prompt.contains(MOVED));
-                "reviewer"
+                "mcp:review:reviewer"
             } else {
                 assert!(prompt.contains(REQUEST));
                 "implementer"
@@ -947,7 +948,7 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
         publication(task, 61, MOVED).await;
         accepted(&s, "check_suite", &moved, "ignored").await;
-        observe(&s, instance, "reviewer", json!({
+        observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
         assert_eq!(subtasks(&s, task).await[0]["status"], "completed");
@@ -1214,7 +1215,7 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         observe(&s, instance, "implementer", receipt).await;
         let check = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
-        observe(&s, instance, "reviewer", json!({
+        observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
         let work = subtasks(&s, task).await;
@@ -1238,6 +1239,7 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
 pub(super) fn red_ci_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
         rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+        rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
         rpc::kind::TASK_TURN => {
             assert!(
                 params["prompt"]
@@ -1657,7 +1659,7 @@ async fn two_feedback_deliveries_during_a_wake_are_both_recorded_and_run_in_orde
         observe(&s, instance, "implementer", receipt).await;
         let check = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
-        observe(&s, instance, "reviewer", json!({
+        observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
         let work = subtasks(&s, task).await;

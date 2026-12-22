@@ -40,6 +40,24 @@ fn rig_linked(
     peers: Option<Arc<dyn crate::Peers>>,
     environment: &str,
 ) -> Rig {
+    rig_provider(
+        name,
+        on,
+        host,
+        peers,
+        environment,
+        FakeProvider::new("claudeAgent"),
+    )
+}
+
+fn rig_provider(
+    name: &str,
+    on: bool,
+    host: Option<Arc<dyn conn_engine::EngineHost>>,
+    peers: Option<Arc<dyn crate::Peers>>,
+    environment: &str,
+    provider: FakeProvider,
+) -> Rig {
     let dir = std::env::temp_dir().join(format!(
         "conn-mcp-folder-launch-{name}-{}",
         std::process::id()
@@ -47,7 +65,7 @@ fn rig_linked(
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
-    let provider = Arc::new(FakeProvider::new("claudeAgent"));
+    let provider = Arc::new(provider);
     let dynamic: Arc<dyn conn_provider::Provider> = provider.clone();
     let files = Arc::new(conn_files::Files::open(&dir).unwrap());
     let mut config = EngineConfig::new(dir.join("engine.sqlite"));
@@ -764,6 +782,7 @@ impl crate::Peers for Bridge {
                 sender_thread: call.sender.clone(),
                 scopes: None,
                 orbit_held: false,
+                task_relay: false,
             });
             // On the destination host the shared path names that host's folder.
             let target = crate::lock(&self.target).clone();
@@ -1208,3 +1227,155 @@ async fn a_remote_task_from_a_bound_parent_needs_a_project_there() {
 }
 
 mod rowless;
+
+#[tokio::test]
+async fn task_review_boundary_launch_replay_and_tool_scope() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let r = rig_provider(
+        "review",
+        true,
+        None,
+        None,
+        "env-test",
+        FakeProvider::new("claudeAgent").with_answer_gate(gate.clone()),
+    );
+    let repo = git_project(&r.f).await;
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("work"), "candidate").unwrap();
+    git(&repo, &["add", "work"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "candidate",
+        ],
+    );
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+    let key = conn_support::uuid_v4();
+    let mut relay = client(true);
+    if let Caller::Client(c) = &mut relay {
+        c.task_relay = true
+    }
+    let mut c = Client::open(&r.f.service, relay).await;
+    let args = launch_args(&text(&repo), &key, None);
+    let thread = c.ok("orbit_review_launch", args.clone()).await["threadId"].clone();
+    assert_eq!(thread, c.ok("orbit_review_launch", args).await["threadId"]);
+    let ready = c
+        .ok(
+            "orbit_review_ready",
+            json!({"threadId":thread,"clientRequestId":key}),
+        )
+        .await;
+    assert_eq!(ready["readOnly"], true);
+    let send = json!({"clientRequestId":key,"threadId":thread,"message":"Review","base":base,"commit":commit,"mode":"queue"});
+    let run = c.ok("orbit_review_send", send.clone()).await;
+    assert_eq!(c.ok("orbit_review_send", send).await["runId"], run["runId"]);
+    let opened = policies(&r.provider, 1).await;
+    assert_eq!(opened[0]["approvalPolicy"], "never");
+    assert_eq!(opened[0]["sandboxPolicy"]["type"], "readOnly");
+    let projection = || async {
+        let p =
+            r.f.service
+                .config
+                .engine
+                .get_thread_projection(thread.as_str().unwrap().into())
+                .await
+                .unwrap();
+        conn_contract::to_json(&p)
+    };
+    let p = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let p = projection().await;
+            if crate::view::active_run(&p).is_some_and(|run| run["status"] == "running") {
+                break p;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../../crates/ext-tasks/src/receipt/orbit-receipt");
+    let args = json!({"handoff_id":key,"commit":commit,"verdict":"approved","blocking_findings":[],"title":"Title","body":"Body"});
+    let submit = |provider| {
+        crate::tools::review::receipt(
+            &p,
+            provider,
+            helper.clone(),
+            args.as_object().unwrap().clone(),
+        )
+    };
+    assert!(submit("different-provider").await.is_err());
+    assert_eq!(submit("claudeAgent").await.unwrap()["commit"], commit);
+    assert!(
+        repo.join(format!(".git/orbit/receipts/{key}.json"))
+            .is_file()
+    );
+    gate.add_permits(1);
+    let mut reviewer = Client::open(&r.f.service, parent_caller(thread.as_str().unwrap())).await;
+    let list = reviewer.request("tools/list", json!({})).await;
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(list["result"]["tools"][0]["name"], "orbit_review_receipt");
+    for name in [
+        "delegate_task",
+        "conn_thread_launch",
+        "conn_thread_send",
+        "create_threads",
+    ] {
+        let result = reviewer
+            .request("tools/call", json!({"name":name,"arguments":{}}))
+            .await;
+        assert!(result["error"].is_object(), "{result}");
+    }
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[tokio::test]
+async fn task_review_boundary_lost_legacy_launch_is_fenced() {
+    let r = rig("legacy-review", true, None);
+    let folder = text(&make_folder(&r.f, "candidate"));
+    let mut relay = client(true);
+    if let Caller::Client(c) = &mut relay {
+        c.task_relay = true
+    }
+    let mut c = Client::open(&r.f.service, relay).await;
+    let key = conn_support::uuid_v4();
+    let old = c
+        .ok("conn_thread_launch", launch_args(&folder, &key, None))
+        .await["threadId"]
+        .clone();
+    c.ok(
+        "conn_thread_send",
+        json!({"threadId":old,"clientRequestId":key,"mode":"queue","message":"hang"}),
+    )
+    .await;
+    policies(&r.provider, 1).await;
+    let next = conn_support::uuid_v4();
+    let id = c
+        .ok("orbit_review_launch", launch_args(&folder, &next, None))
+        .await["threadId"]
+        .clone();
+    assert_ne!(id, old);
+    let probe = json!({"threadId":id,"clientRequestId":next,"supersedes":format!("request:{key}")});
+    let ready = c.ok("orbit_review_ready", probe).await;
+    assert_eq!(ready["readOnly"], true);
+    let old =
+        r.f.service
+            .config
+            .engine
+            .get_thread_projection(old.as_str().unwrap().into())
+            .await
+            .unwrap();
+    assert!(
+        !conn_contract::to_json(&old)["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(crate::view::is_live)
+    );
+}

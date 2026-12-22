@@ -248,10 +248,6 @@ pub(crate) async fn refusal(task: i64, pending: &PendingCheck) -> HostResult<Opt
         Some(
             "The conflict round must deliver a new merge commit of the published head and the base.",
         )
-    } else if pending.correction_base.as_ref() == Some(commit) {
-        Some(
-            "The correction must deliver a new commit. The submitted commit is the prior approved candidate.",
-        )
     } else {
         None
     })

@@ -23,13 +23,9 @@ sequenceDiagram
       else valid
         G->>D: Save or clear changed roles and read both defaults in one transaction
         alt transaction fails
-          D--xG: Roll back · no review scheduled
+          D--xG: Roll back
           G--xC: 500 internal
-        else reviewer changed and committed
-          Note over G: Recheck requested Backlog starts<br/>retry unsupported automatic brief reviews
-          G-->>C: 200 OK · updated selections
-        else unchanged reviewer
-          Note over G: No review scheduled
+        else committed
           G-->>C: 200 OK · current selections
         end
       end

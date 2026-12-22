@@ -119,6 +119,26 @@ pub(crate) async fn annotation_deliver(
 
 pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
     let target = target(call.instance_id).await?;
+    if matches!(call.target, rpc::TaskTurnTarget::Review { .. })
+        && !matches!(
+            state
+                .bus
+                .call(
+                    &target.node,
+                    &target.seal,
+                    &rpc::TaskReviewReady {},
+                    PROMPT_TIMEOUT
+                )
+                .await,
+            Ok(true)
+        )
+    {
+        return Err(Refusal::new(
+            502,
+            rpc::REVIEW_UNAVAILABLE,
+            "Update orbit-agent to support read-only task review, then retry with task:start.",
+        ));
+    }
     let reply = state
         .bus
         .call_retrying(
@@ -143,17 +163,18 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
 /// The longest Conn Server refusal text relayed, in UTF-8 bytes, counted before the code is added.
 const MAX_TASK_REFUSAL: usize = 512;
 
-/// The Conn Server's model or effort refusal, as `orbit-agent` relays it: exactly
-/// [`rpc::TASK_MODEL_REFUSED`] or [`rpc::TASK_EFFORT_REFUSED`], `: ` and the Conn Server's safe text.
-/// The refusal keeps that code and the text unchanged. `None` for any other error, or when the text
-/// is not one nonblank printable line of at most [`MAX_TASK_REFUSAL`] bytes; it is never shortened.
+/// Preserve model, effort and review capability refusals only with short, safe text.
 fn task_refusal(message: &str) -> Option<Refusal> {
-    [rpc::TASK_MODEL_REFUSED, rpc::TASK_EFFORT_REFUSED]
-        .into_iter()
-        .find_map(|code| {
-            let text = message.strip_prefix(code)?.strip_prefix(": ")?;
-            safe_refusal(text).then(|| Refusal::new(502, code, text))
-        })
+    [
+        rpc::TASK_MODEL_REFUSED,
+        rpc::TASK_EFFORT_REFUSED,
+        rpc::REVIEW_UNAVAILABLE,
+    ]
+    .into_iter()
+    .find_map(|code| {
+        let text = message.strip_prefix(code)?.strip_prefix(": ")?;
+        safe_refusal(text).then(|| Refusal::new(502, code, text))
+    })
 }
 
 /// Whether `text` is one nonblank line of printable characters of at most [`MAX_TASK_REFUSAL`]

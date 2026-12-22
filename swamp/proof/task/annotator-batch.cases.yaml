@@ -4,13 +4,12 @@
 # ID are refused, a late batch is held without changing the brief, and a missing Project or a thread on Entry 2 is
 # refused with nothing recorded.
 #
-# The automatic brief review after the commit, Entry 1's environment and Gateway access checks with its private source
+# Manual approval of a pending start after restart, Entry 1's environment and Gateway access checks with its private source
 # link, and the delivery of a held batch as one turn once the task edits are proved by the ext-tasks tests in
 # crates/ext-tasks/src/workflow/annotator_intake_tests.rs
-# (`annotator_entry_one_creates_an_interactive_backlog_task_promoted_after_commit`,
+# (`task_review_boundary_annotator_manual_approval_after_restart`,
 # `annotator_entry_two_reserves_the_project_caps_its_brief_and_replays`,
-# `annotator_late_batch_stays_held_while_pending_then_goes_once_as_a_turn`), against a fake read-only reviewer: a proof
-# fleet has no Conn thread to name and no model to ask.
+# `annotator_late_batch_stays_held_while_pending_then_goes_once_as_a_turn`), using a local task host. The proof fleet has no owning Conn thread.
 command: task:annotator-batch:create
 chart: task/annotator-batch
 target: gateway
@@ -90,6 +89,8 @@ cases:
                 request: none
                 json:
                   - {path: data.mode, equals: interactive}
+                  - {path: data.brief_review.state, equals: pending}
+                  - {path: data.brief_review.version, equals: 1}
                   - {path: data.start_requested_at, not_null: true}
                   - {path: data.title, equals: "Annotations: PROOF-ANNOTATION-A Fix the footer."}
                   - {path: data.deliverables.0.id, equals: annotations-addressed}

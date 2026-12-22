@@ -55,6 +55,12 @@ struct FakeConn {
 
 impl FakeConn {
     fn turn(&self, params: &Value) -> Result<Value, ActionError> {
+        let mut wire = params.clone();
+        if params["target"]["type"] == "review" {
+            assert!(params["target"]["commit"].is_string());
+            wire["target"] = params["target"]["target"].clone();
+        }
+        let params = &wire;
         let request = params["request_id"].as_str().unwrap().to_owned();
         let (thread, run) = {
             let mut turns = self.turns.lock().unwrap();
@@ -68,7 +74,7 @@ impl FakeConn {
                             .unwrap()
                             .starts_with("Reviewer agent")
                         {
-                            "reviewer"
+                            "mcp:review:reviewer"
                         } else {
                             "implementer"
                         };
@@ -134,6 +140,7 @@ fn app(conn: Arc<FakeConn>) -> Application {
         let conn = Arc::clone(&conn);
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => conn.turn(params),
             rpc::kind::TASK_METRICS => {
                 let thread = params["thread_id"].as_str().unwrap();
@@ -242,7 +249,10 @@ async fn deliver_and_approve(app: &Application, conn: &FakeConn, instance: u64, 
     let check = deliver(app, conn, instance, commit).await;
     assert_eq!(check.status, db::Status::Succeeded, "{check:?}");
     let review = conn.last();
-    assert!(conn.thread(&review).starts_with("reviewer"), "{review}");
+    assert!(
+        conn.thread(&review).starts_with("mcp:review:reviewer"),
+        "{review}"
+    );
     conn.finish(instance, &review, approval(commit)).await;
 }
 

@@ -1,17 +1,15 @@
 sequenceDiagram
   %% command: task:annotator-batch:create
   %% scope: one annotation batch for a Project's annotator task, from the owning Conn thread (Entry 1) or an external Annotator (Entry 2)
-  %% internal: the automatic read-only brief review of the created task and the delivery of held batches run after the batch's commit and on the retries tick
+  %% internal: the delivery of held batches runs after the batch's commit and on the retries tick
   %% not built yet: the Annotator Mac client and the Mac Commander view that send and show batches
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
-  %% lane R icon=server pill=review tone=amber
   participant C as HTTP<br/>owning thread · Annotator
   participant G as Gateway<br/>tasks extension
   participant D as Database<br/>tasks · reservations · batches
-  participant R as Brief reviewer<br/>read-only model call
   C->>G: task:annotator-batch:create<br/>POST /api/v1/tasks/annotator-batches
   %%> Request:
   %%> - `POST /api/v1/tasks/annotator-batches` with `project_id`, `batch_id`, `entry`, `annotations` and, optionally, `title`, `brief` and `deliverables`
@@ -46,16 +44,8 @@ sequenceDiagram
     %%> - a concurrent batch that took the Project first rolls this one back (`409 tasks.reservation_taken`; retry the batch)
     D-->>G: Committed
     G-->>C: 201 Created<br/>task_id · route: created · status: backlog
-    G->>R: Review brief version 1<br/>after the commit · no tools
-    %%> What it does:
-    %%> - the automatic read-only brief review, as for a Save and start
-    alt approved
-      R-->>G: approved
-      G->>D: Move the task to todo<br/>todo brief contract · queue its start
-    else changes requested
-      R-->>G: changes_requested · findings
-      G->>D: Hold the task in backlog<br/>ambiguity or scope conflict
-    end
+    Note over G: Wait for task:brief-review<br/>keep the requested start through restart
+    %%> Approval of the current brief queues the start once the todo contract passes. Findings leave it in backlog.
   else the Project's annotator task holds it
     G->>D: Hold the batch under the task<br/>route held
     alt the task is in backlog or todo

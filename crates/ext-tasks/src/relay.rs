@@ -36,6 +36,13 @@ pub(crate) async fn turn(
         .and_then(|binding| binding.instance_id)
         .and_then(|id| u64::try_from(id).ok())
         .ok_or_else(unavailable)?;
+    let prompt = match &target {
+        TaskTurnTarget::Review { commit, .. } => format!(
+            "{prompt}\n\nRead-only review. Inspect the supplied diff, files and check evidence. Submit your structured verdict for {} using orbit_review_receipt only. See ~/.orbit/receipt/SKILL.md for the verdict fields. No shell, edits or delegation.",
+            commit.as_str()
+        ),
+        _ => format!("{prompt}\n\n{}", crate::receipt::handoff(request_id)),
+    };
     host.task_turn(TaskTurn {
         instance_id,
         request_id,

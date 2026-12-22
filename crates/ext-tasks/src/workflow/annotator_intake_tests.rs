@@ -1,10 +1,7 @@
 //! `task:annotator-batch:create` ([`crate::annotator_batch`]) against the wake tests' fake Host: Entry 1 from an
-//! owning thread, Entry 2 from an external Annotator, the automatic brief review after the reservation's commit, and a
+//! owning thread, Entry 2 from an external Annotator, manual approval, and a
 //! late batch held while the task is pending and delivered once as a turn when it edits.
 
-use std::collections::VecDeque;
-
-use orbit_ext_ai_router::{BriefReviewFailure, BriefReviewRequest, BriefReviewer};
 use orbit_extension::Caller;
 use serde_json::{Value, json};
 
@@ -12,52 +9,14 @@ use super::*;
 use crate::annotation;
 use crate::annotator_batch;
 use crate::brief::draft;
-use crate::brief_review::auto;
+use crate::brief_review;
 use crate::reservation;
 
-/// Answers queued per call, in order.
-#[derive(Default)]
-struct FakeReviewer {
-    answers: Mutex<VecDeque<String>>,
-    calls: std::sync::atomic::AtomicUsize,
+async fn verdict(task: i64, verdict: &str) {
+    let submission=brief_review::VerdictSubmission::parse(&json!({"version":1,"reviewer":"operator","verdict":verdict,"findings":"Check the footer."})).unwrap();
+    brief_review::submit(task, submission).await.unwrap();
 }
 
-impl BriefReviewer for FakeReviewer {
-    fn review<'a>(
-        &'a self,
-        _host: &'a dyn Host,
-        _request: &'a BriefReviewRequest,
-    ) -> BoxFuture<'a, Result<String, BriefReviewFailure>> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let answer = self.answers.lock().unwrap().pop_front();
-        Box::pin(async move {
-            answer.ok_or_else(|| BriefReviewFailure::Failed("no answer queued".into()))
-        })
-    }
-}
-
-fn reviewed_app() -> Application {
-    crate::tests::app_with(|services| {
-        register(services);
-        services.instance(auto::Reviews::default());
-        services.singleton(|_| async { Ok(FakeReviewer::default()) });
-        services.singleton_as(|app| async move {
-            let fake: Arc<FakeReviewer> = app.resolve::<FakeReviewer>().await?;
-            let fake: Arc<dyn BriefReviewer> = fake;
-            Ok(fake)
-        });
-    })
-}
-
-async fn reviewer() -> Arc<FakeReviewer> {
-    laravel::container::resolve::<FakeReviewer>()
-        .await
-        .unwrap()
-        .into()
-}
-
-const APPROVED: &str = r#"{"verdict": "approved"}"#;
-const CHANGES: &str = r#"{"verdict": "changes_requested", "findings": "The footer annotation conflicts with the brand guide."}"#;
 const NOTE: &str = "PROOF-ANNOTATION-B: the header overlaps the logo.";
 
 async fn project() {
@@ -107,10 +66,8 @@ fn thread_batch(environment: &str) -> Value {
     })
 }
 
-#[laravel::test(app = reviewed_app)]
-async fn annotator_entry_one_creates_an_interactive_backlog_task_promoted_after_commit(
-    _app: Application,
-) {
+#[laravel::test(app = app)]
+async fn task_review_boundary_annotator_manual_approval_after_restart(_app: Application) {
     project().await;
     let fake = fake("awake").await;
     // A web-serving Project starts an interactive task on a Linux copy.
@@ -120,7 +77,6 @@ async fn annotator_entry_one_creates_an_interactive_backlog_task_promoted_after_
         ("env-ok".to_owned(), ConnEnvironmentAccess::Allowed),
         ("env-denied".to_owned(), ConnEnvironmentAccess::Denied),
     ]);
-    let reviewer = reviewer().await;
 
     // A Conn environment the caller cannot reach, a missing one, and a caller without Gateway access are refused
     // before anything is written.
@@ -146,9 +102,7 @@ async fn annotator_entry_one_creates_an_interactive_backlog_task_promoted_after_
         .unwrap_err();
     assert_eq!(refused.code, "peer.identity_unknown");
     nothing_recorded().await;
-    assert_eq!(reviewer.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    reviewer.answers.lock().unwrap().push_back(APPROVED.into());
     let (created, answer) = send(&fake, &operator(), thread_batch("env-ok"))
         .await
         .unwrap();
@@ -184,22 +138,38 @@ async fn annotator_entry_one_creates_an_interactive_backlog_task_promoted_after_
         Some(task)
     );
 
-    // The review the reservation's commit triggered approves version 1: the default deliverable meets the todo brief
-    // contract and the task moves to todo.
-    auto::settled().await;
-    assert_eq!(reviewer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    brief_review::recover_requested().await.unwrap();
+    assert_eq!(tasks::show(task).await.unwrap()["status"], "backlog");
+    let name = tasks_store::task_instance(task)
+        .await
+        .unwrap()
+        .unwrap()
+        .name;
+    verdict(task, "approved").await;
+    brief_review::recover_requested().await.unwrap();
+    verdict(task, "approved").await;
+    assert_eq!(
+        tasks_store::requested_backlog().await.unwrap(),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        tasks_store::task_instance(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        name
+    );
     let shown = tasks::show(task).await.unwrap();
     assert_eq!(shown["status"], "todo", "{shown}");
     assert_eq!(shown["brief_review"]["state"], "approved");
     crate::lifecycle::starts_settled().await;
 }
 
-#[laravel::test(app = reviewed_app)]
+#[laravel::test(app = app)]
 async fn annotator_entry_two_reserves_the_project_caps_its_brief_and_replays(_app: Application) {
     project().await;
     let fake = fake("awake").await;
-    let reviewer = reviewer().await;
-    reviewer.answers.lock().unwrap().push_back(CHANGES.into());
     let annotations = format!(
         "{}\n{}",
         "Header ".repeat(40),
@@ -251,7 +221,7 @@ async fn annotator_entry_two_reserves_the_project_caps_its_brief_and_replays(_ap
     );
 
     // The review asks about the scope: the task stays in backlog with its findings.
-    auto::settled().await;
+    verdict(task, "changes_requested").await;
     let shown = tasks::show(task).await.unwrap();
     assert_eq!(shown["status"], "backlog");
     assert_eq!(shown["brief_review"]["state"], "changes_requested");
@@ -279,7 +249,6 @@ async fn annotator_entry_two_reserves_the_project_caps_its_brief_and_replays(_ap
         (409, "tasks.idempotency_conflict")
     );
     assert_eq!(count("tasks").await, 1);
-    assert_eq!(reviewer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[laravel::test(app = app)]

@@ -385,7 +385,7 @@ async fn a_conflict_round_resumes_its_blocked_review(_app: Application) {
 
 /// A correction round's blocked review keeps the round and its held approval rules.
 #[laravel::test(app = app)]
-async fn a_correction_round_resumes_its_blocked_review(_app: Application) {
+async fn task_review_boundary_correction_resumes_its_blocked_review(_app: Application) {
     let group = group_task().await;
     let request_id = Uuid::now_v7();
     tasks_store::sql(
@@ -402,13 +402,17 @@ async fn a_correction_round_resumes_its_blocked_review(_app: Application) {
     .await
     .unwrap();
     deliver(group.id, "deliver-1", &sha(1)).await;
-    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
-    workflow.correction = Some(CorrectionRound {
-        round: 1,
-        request_id,
-        prior_candidate: sha(0xe),
-        reviewer_started: false,
-    });
+    let mut saved =
+        serde_json::to_value(store::workflow(group.id).await.unwrap().unwrap()).unwrap();
+    saved["correction"] = json!({"round":1,"prior_candidate":sha(0xe),"reviewer_started":false});
+    let workflow = Workflow::decode(&saved.to_string()).unwrap();
+    assert!(check_waits_to_start(&workflow));
+    assert_eq!(workflow.feedback_base, Some(sha(0xe)));
+    saved["step"]["Checking"]["operation"] = json!(request_id);
+    saved["correction"]["reviewer_started"] = json!(true);
+    let running = Workflow::decode(&saved.to_string()).unwrap();
+    assert!(running.review.reviewer_started);
+    assert!(matches!(running.step,Step::Checking{operation:Some(id),..} if id==request_id));
     store::save(group.id, &workflow).await.unwrap();
     assert!(run_check(group.id).await.is_none());
     let (first_reviewer, ..) = reviewer_turn(group.id).await;
@@ -416,8 +420,8 @@ async fn a_correction_round_resumes_its_blocked_review(_app: Application) {
 
     assert_review_blocked(flagged(group.id).await, &sha(1), "gateway_api");
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
-    let correction = workflow.correction.as_ref().expect("the round stays");
-    assert!(correction.reviewer_started);
+    assert!(workflow.review.reviewer_started);
+    assert_eq!(workflow.feedback_source.as_deref(), Some("correction:1"));
     let (reviewer, _, prompt) = reviewer_turn(group.id).await;
     // The same fresh reviewer of the round, not another new conversation.
     assert_eq!(reviewer, first_reviewer);
@@ -459,4 +463,35 @@ fn the_blocker_is_bounded_and_one_line_per_field() {
     assert_eq!(lines[1], "- Reason: why ");
     assert_eq!(lines[3], "  - check 0 next");
     assert_eq!(*lines.last().unwrap(), "  - (2 more)");
+}
+
+#[laravel::test(app=app)]
+async fn task_review_boundary_recovery_fences_unrestricted_reviewer(_app: Application) {
+    let task = group_task().await.id;
+    checked(task, "1", &sha(1)).await;
+    let (reviewer, _) = accept(task, "unrestricted", Role::Reviewer, "").await;
+    store::accept(
+        reviewer,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "old".into(),
+            run_id: "unrestricted".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(start(task).await);
+    let (_, commit, prompt) = reviewer_turn(task).await;
+    assert_eq!(commit, sha(1));
+    assert_kept_check(task, &prompt, &commit).await;
+    assert!(!start(task).await);
+    let old =
+        super::tests::observation("old", "late", super::tests::settled("unrestricted", &[]).0);
+    assert!(!buffer_pending_observation(task, &old).await.unwrap());
+    assert!(
+        prepare(task, &old, SettleReceipts::Read(&Vec::new()))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

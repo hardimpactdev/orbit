@@ -40,7 +40,7 @@ pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
         .scalar::<String>()
         .await
         .map_err(crate::database_error)?
-        .map(|text| serde_json::from_str(&text).map_err(invalid_record))
+        .map(|text| Workflow::decode(&text).map_err(invalid_record))
         .transpose()
 }
 
@@ -63,7 +63,7 @@ pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>>
     for row in &rows {
         let task: i64 = row.try_get(0).map_err(crate::database_error)?;
         let state: String = row.try_get(1).map_err(crate::database_error)?;
-        match serde_json::from_str(&state) {
+        match Workflow::decode(&state) {
             Ok(workflow) => workflows.push((task, workflow)),
             Err(error) => {
                 tracing::warn!(task_id = task, %error, "Skipping an unreadable task workflow state");

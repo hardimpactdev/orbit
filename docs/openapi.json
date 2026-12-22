@@ -24137,7 +24137,7 @@
                   "start": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Save and start: with `true`, the draft and its requested start (`start_requested_at`) are recorded in one transaction. The task stays in backlog with no `ready_at`; the move to todo after its brief review starts it. Needs a `submission_id`. It is not part of the request a retry must repeat: Save and Save and start of one `submission_id` answer the same task, and a later Save does not withdraw a requested start. A task no longer in backlog records no start."
+                    "description": "Save and start: with `true`, the draft and its requested start (`start_requested_at`) are recorded in one transaction. The task stays in backlog with no `ready_at`; manual approval of its current version with task:brief-review releases the requested start, including after a restart. Needs a `submission_id`. It is not part of the request a retry must repeat: Save and Save and start of one `submission_id` answer the same task, and a later Save does not withdraw a requested start. A task no longer in backlog records no start."
                   },
                   "repo": {
                     "type": "string",
@@ -24313,7 +24313,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Gateway access, and the task records `orbit://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates an interactive task in backlog with its start requested, in the same transaction that reserves the Project; the automatic read-only brief review then moves it to todo on approval, or holds it in backlog with findings. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `deliverables` the task gets one review deliverable, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
+        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Gateway access, and the task records `orbit://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates an interactive task in backlog with its start requested, in the same transaction that reserves the Project. Use task:brief-review to approve the exact current version and release the requested start. Pending or rejected briefs stay in backlog. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `deliverables` the task gets one review deliverable, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -25931,7 +25931,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Records a reviewer's verdict on the exact brief version they read. The verdict is stored only while `version` is still the task's current brief version, in one statement, so a verdict on a brief edited after it was read is refused `409 tasks.brief_review_stale` and stores nothing. An approval of the current version lets the task move to todo, queue its start and run its first turn; any later edit records a new version that needs its own approval. `changes_requested` needs `findings`. Reviewer names starting `system:` and `migrated_legacy_todo` are the Gateway's own. One `task.updated` event follows the commit. The verdict starts nothing: move a backlog task to todo with task:update, and start a todo task whose start failed with task:start.",
+        "description": "Records a reviewer's verdict on the exact brief version they read. The verdict is stored only while `version` is still the task's current brief version, in one statement, so a verdict on a brief edited after it was read is refused `409 tasks.brief_review_stale` and stores nothing. An approval of the current version lets the task move to todo, queue its start and run its first turn; any later edit records a new version that needs its own approval. `changes_requested` needs `findings`. Reviewer names starting `system:` and `migrated_legacy_todo` are the Gateway's own. The verdict emits `task.updated`. Approval releases a requested backlog start once, retaining the reserved Instance name across replay or restart. Otherwise move a backlog task to todo with task:update. Retry a failed todo start with task:start.",
         "requestBody": {
           "required": true,
           "content": {
@@ -25960,7 +25960,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 200,
-                    "description": "Who reviewed it, such as the brief-review agent's role and run."
+                    "description": "Name of the person reviewing this brief version."
                   },
                   "findings": {
                     "type": [
@@ -26043,7 +26043,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Sends an approved task back for one round on its own copy, branch and pull request. Every final approval publishes the task's ready pull request, so only the head of the task's open pull request, with no publication, conflict round or attention holding the task, takes a round: the fixup round trusted GitHub feedback starts. Bind the request to that head with `head_sha`, as `task:show` names it in `hub.head_sha`. The caller's Gateway access is checked before anything else. GitHub must still show the pull request open on that head; a queued pull request leaves the merge queue before anything is recorded, a sleeping task instance wakes, and the round's implementer, the Project check and a fresh independent reviewer run before the approved fixup is pushed to the same branch without force and published to the same pull request. A pull request that closed, was replaced or moved during the round is never replaced by a new one: the publication fails and flags `publish_failed`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, and the Project check requires a changed commit. Repeat a `request_id` with the same `head_sha` and `feedback` to get the original Operation back after a lost response, a restart, later rounds or a pull request that advanced since. `review_approval_id` is deprecated: it is ignored when sent with `head_sha`, and a request that names it without `head_sha` is refused (`tasks.head_sha_required`).",
+        "description": "Sends an approved task back for one round on its own copy, branch and pull request. Every final approval publishes the task's ready pull request, so only the head of the task's open pull request, with no publication, conflict round or attention holding the task, takes a round: the fixup round trusted GitHub feedback starts. Bind the request to that head with `head_sha`, as `task:show` names it in `hub.head_sha`. The caller's Gateway access is checked before anything else. GitHub must still show the pull request open on that head; a queued pull request leaves the merge queue before anything is recorded, a sleeping task instance wakes, and the round's implementer, the Project check and a fresh independent read-only reviewer for this round run before the approved fixup is pushed to the same branch without force and published to the same pull request. A pull request that closed, was replaced or moved during the round is never replaced by a new one: the publication fails and flags `publish_failed`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, and the Project check requires a changed commit. Repeat a `request_id` with the same `head_sha` and `feedback` to get the original Operation back after a lost response, a restart, later rounds or a pull request that advanced since. `review_approval_id` is deprecated: it is ignored when sent with `head_sha`, and a request that names it without `head_sha` is refused (`tasks.head_sha_required`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -37991,7 +37991,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When a start was requested that has not yet gone through or failed for good, or null. A backlog task with one was saved with Save and start: it waits for its brief review and the move to todo, and nothing starts it before."
+            "description": "When a start was requested that has not yet gone through or failed for good, or null. Save and start and annotator intake reserve a name in backlog until manual approval of the current brief releases the start."
           },
           "start_waiting": {
             "oneOf": [
@@ -38398,7 +38398,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The latest review receipt for the commit: `passed` (approved), `failed` (changes requested), `blocked`, or `not_applicable` when none was recorded."
+                      "description": "The latest independent review verdict for this exact commit: `passed` (approved), `failed` (changes requested), `blocked`, or `not_applicable` when none was recorded."
                     },
                     "checks": {
                       "type": "object",

@@ -2120,6 +2120,17 @@ impl<E: Env> Mapper<E> {
             out.push(Out::Write(control_success(&cli_id, deny)));
             return;
         };
+        if conn_provider::task_review(&turn.thread_id) {
+            let response = if launch::READ_ONLY_TOOLS.contains(&req.tool_name.as_str())
+                || req.tool_name == launch::REVIEW_RECEIPT
+            {
+                json!({"behavior":"allow","updatedInput":req.input,"toolUseID":tool_use_id})
+            } else {
+                json!({"behavior":"deny","message":"Task review is read-only.","toolUseID":tool_use_id})
+            };
+            out.push(Out::Write(control_success(&cli_id, response)));
+            return;
+        }
         if req.tool_name != "Agent"
             && req.tool_name != "AskUserQuestion"
             && !self.subagents.owns_tool(&tool_use_id)

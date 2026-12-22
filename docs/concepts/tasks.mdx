@@ -7,7 +7,7 @@ description: "Gateway extension that drives coding tasks from backlog to a merge
 
 ## Task lifecycle
 
-Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task from `backlog` to `todo`, entering `todo` starts it, and from there the Gateway moves it on as the agents and the pull request progress.
+For Save and start and annotator intake, approve the current brief version with [`task:brief-review`](/api/task/brief-review). Orbit keeps the requested start and reserved name through edits, replay and restart. Approval moves the requested task to `todo` once. For a task without a requested start, approve the brief before moving it yourself. [`task:update`](/api/task/update) moves a task from `backlog` to `todo`, entering `todo` starts it, and from there the Gateway moves it on as the agents and the pull request progress.
 
 | Status | Meaning |
 | --- | --- |
@@ -165,7 +165,9 @@ If a gate cannot proceed automatically, the task is flagged `needs_attention` so
 
 ### Receipts
 
-Each prompt the Gateway sends an agent ends with its **handoff ID**, the Conn request ID the Gateway generated for that dispatch before sending it, and the exact command that writes the receipt: `~/.orbit/orbit-receipt <handoff-id>` with the receipt's JSON in a here-document (`<<'EOF'`), so no receipt file is left in the checkout for the check to refuse. The agent never needs to look up its Conn run. Orbit installs the helper and its skill (`~/.orbit/receipt/SKILL.md`) in every task instance, owned by the agent user. The helper needs only `git` and Python 3.9 or later, which Linux and macOS task instances both have.
+Each correction or fixup gets a fresh reviewer conversation. Retries keep the same reviewer, check evidence and candidate until the implementer delivers a new commit. Conn supplies a Git diff and allows file reads. The reviewer cannot run shell commands, write files, change Git state or delegate. Its only Conn tool, `orbit_review_receipt`, takes the verdict, handoff ID and checked commit. Conn verifies the active run and exact checkout `HEAD` before invoking the receipt helper. Incompatible providers or relay versions leave the task at `turn_failed` for an operator.
+
+Each implementer prompt ends with its **handoff ID**, the Conn request ID the Gateway generated for that dispatch before sending it, and the exact command that writes the receipt: `~/.orbit/orbit-receipt <handoff-id>` with the receipt's JSON in a here-document (`<<'EOF'`), so no receipt file is left in the checkout for the check to refuse. The agent never needs to look up its Conn run. Orbit installs the helper and its skill (`~/.orbit/receipt/SKILL.md`) in every task instance, owned by the agent user. The helper needs only `git` and Python 3.9 or later, which Linux and macOS task instances both have.
 
 The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, spaces or control characters); the Gateway, not the helper, matches it against the handoff IDs it dispatched. The helper checks the receipt as the Gateway reads it: valid JSON, one object with no unknown field and every required field, nonblank text, a full commit SHA, an `approved` review with no blocking findings and a `title` and `body`, a `changes_requested` review with at least one finding, and a `blocked` review with a nonblank `capability` and `reason`, at least one nonblank `required_evidence` entry, and no `blocking_findings`, `title` or `body` field. Only a `blocked` review has `capability`, `reason` or `required_evidence`. A missing or blank commit is filled from the checkout's `HEAD`: `candidate_commit` for a delivery, `commit` for a review. A refused receipt prints each field's error and writes nothing. An accepted one is written atomically to `<git-common-dir>/orbit/receipts/<handoff-id>.json`, so a receipt written from a linked `git worktree` lands in the main checkout's `.git`, where the node reads it.
 

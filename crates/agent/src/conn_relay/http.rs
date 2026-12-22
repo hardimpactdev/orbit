@@ -521,13 +521,31 @@ async fn read_activity(mcp: &RequestBuilder, thread: &str) -> Option<ThreadActiv
     })
 }
 
+fn review_unavailable() -> String {
+    refuse(
+        orbit_proto::rpc::REVIEW_UNAVAILABLE,
+        "Check Conn Server read-only review support, the selected provider and checkout HEAD, then use task:start.",
+    )
+}
+
 /// Sends `call`'s prompt, on its thread or on one launched for it.
 async fn prompt(
     mcp: &RequestBuilder,
     workspace: &str,
     call: TaskTurn,
 ) -> Result<TaskTurnReply, String> {
-    let thread_id = match call.target {
+    let (target, review) = match call.target {
+        TaskTurnTarget::Review {
+            target,
+            commit,
+            base,
+            supersedes,
+        } => (*target, Some((commit, base, supersedes))),
+        target => (target, None),
+    };
+    let restricted = review.is_some();
+    let thread_id = match target {
+        TaskTurnTarget::Review { .. } => return Err(MCP_INVALID.into()),
         TaskTurnTarget::Existing { thread_id } => thread_id,
         TaskTurnTarget::New { title, model } => {
             let selection = model_selection(&model);
@@ -535,12 +553,16 @@ async fn prompt(
             // only the project id an MCP client outside a Conn thread must name.
             let launched = tool::<Thread>(
                 mcp,
-                "conn_thread_launch",
+                if restricted {
+                    "orbit_review_launch"
+                } else {
+                    "conn_thread_launch"
+                },
                 json!({
                     "projectId": workspace_project_id(workspace),
                     "workspaceStrategy": {"type": "existing_folder", "folderPath": workspace},
                     "title": title,
-                    "runtimeMode": "full-access",
+                    "runtimeMode": if restricted {"approval-required"} else {"full-access"},
                     "modelSelection": selection,
                     "clientRequestId": call.request_id
                 }),
@@ -562,7 +584,9 @@ async fn prompt(
             thread_id
         }
     };
-    if !super::file_id(&thread_id) {
+    if restricted != thread_id.starts_with(orbit_proto::rpc::REVIEW_THREAD)
+        || !super::file_id(&thread_id)
+    {
         return Err(MCP_INVALID.into());
     }
     #[derive(serde::Deserialize)]
@@ -572,17 +596,29 @@ async fn prompt(
         run_id: String,
     }
 
-    let sent: Sent = tool(
-        mcp,
-        "conn_thread_send",
-        json!({
-            "threadId": thread_id,
-            "message": call.prompt,
-            "mode": "queue",
-            "clientRequestId": call.request_id
-        }),
-    )
-    .await?;
+    let mut args = json!({
+        "threadId": thread_id,
+        "message": call.prompt,
+        "mode": "queue",
+        "clientRequestId": call.request_id
+    });
+    let send = if let Some((commit, base, supersedes)) = review {
+        let ready: serde_json::Value = tool(
+            mcp,
+            "orbit_review_ready",
+            json!({"threadId":thread_id,"supersedes":supersedes,"clientRequestId":call.request_id}),
+        )
+        .await?;
+        if ready["readOnly"] != true || ready["threadId"] != thread_id {
+            return Err(review_unavailable());
+        }
+        args["commit"] = json!(commit);
+        args["base"] = json!(base);
+        "orbit_review_send"
+    } else {
+        "conn_thread_send"
+    };
+    let sent: Sent = tool(mcp, send, args).await?;
     if sent.thread_id != thread_id || sent.run_id.is_empty() {
         return Err(MCP_INVALID.into());
     }
@@ -767,12 +803,23 @@ async fn tool<T: DeserializeOwned>(
     } else {
         serde_json::from_slice(&body).map_err(|_| MCP_INVALID)?
     };
-    let refused = || format!("conn.prompt_refused: Conn refused {name}");
+    // Only a refusal releases the frozen selection. A lost send reply must replay unchanged.
+    let refused = || {
+        if name.starts_with("orbit_review_") {
+            review_unavailable()
+        } else {
+            format!("conn.prompt_refused: Conn refused {name}")
+        }
+    };
     let result = reply.result.ok_or_else(refused)?;
     if result.is_error {
         let marked = matches!(
             name,
-            "conn_thread_launch" | "conn_thread_configure" | "conn_thread_send"
+            "conn_thread_launch"
+                | "conn_thread_configure"
+                | "conn_thread_send"
+                | "orbit_review_launch"
+                | "orbit_review_send"
         )
         .then(|| result.content.as_deref().and_then(task_refusal))
         .flatten();
@@ -894,6 +941,14 @@ mod tests {
                     "modelSelection": {"instanceId": "codex", "model": "gpt", "options": []}
                 })
             }
+            "orbit_review_launch" | "conn_thread_configure" => json!({
+                "threadId":"mcp:review:one","modelSelection":{"instanceId":"codex","model":"gpt","options":[]}
+            }),
+            "orbit_review_ready" => {
+                json!({"readOnly": arguments["threadId"]=="mcp:review:one","threadId":arguments["threadId"],"detail":"synthetic-secret"})
+            }
+            "orbit_review_send" if arguments["message"] == "lost reply" => json!({}),
+            "orbit_review_send" => json!({"threadId":"mcp:review:one","runId":"run-review"}),
             "conn_thread_send" => {
                 json!({"threadId": "task-thread", "runId": "run:task-thread:1", "status": "queued"})
             }
@@ -909,7 +964,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_first_turn_launches_on_the_bound_workspace_without_a_project_row() {
+    async fn task_review_boundary_implementer_launch_on_bound_workspace() {
         let calls = Calls::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -959,8 +1014,114 @@ mod tests {
             launch["workspaceStrategy"],
             json!({"type": "existing_folder", "folderPath": "/Users/Shared/srv/workspace"})
         );
+        assert_eq!(launch["runtimeMode"], "full-access");
         assert_eq!(launch["projectId"], "project:50f7c518676ca542");
         assert_eq!(launch["clientRequestId"], request_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn task_review_boundary_launch_reuse_configure_and_refusal() {
+        use orbit_proto::instance_check::Commit;
+        let calls = Calls::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = Session::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Zeroizing::new("turn-session".into()),
+        );
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(station).delete(|| async { Status::NO_CONTENT }),
+            )
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(45))
+            .build()
+            .unwrap();
+        let request_id = uuid::Uuid::new_v4();
+        let turn = |target| TaskTurn {
+            instance_id: 7,
+            request_id,
+            target: TaskTurnTarget::Review {
+                target: Box::new(target),
+                commit: Commit::parse(&"1".repeat(40)).unwrap(),
+                base: Commit::parse(&"2".repeat(40)),
+                supersedes: Some("old".into()),
+            },
+            prompt: "Review".into(),
+        };
+        let model = || TaskTurnModel {
+            instance_id: "codex".into(),
+            model: "gpt".into(),
+            effort: None,
+        };
+        let launch = || TaskTurnTarget::New {
+            title: "Review".into(),
+            model: model(),
+        };
+        let id = "mcp:review:one";
+        for target in [
+            launch(),
+            launch(),
+            TaskTurnTarget::Existing {
+                thread_id: id.into(),
+            },
+            TaskTurnTarget::Configure {
+                thread_id: id.into(),
+                model: model(),
+            },
+        ] {
+            assert_eq!(
+                session
+                    .turn(&http, "/work", turn(target))
+                    .await
+                    .unwrap()
+                    .thread_id,
+                id
+            );
+        }
+        let mut lost = turn(TaskTurnTarget::Existing {
+            thread_id: id.into(),
+        });
+        lost.prompt = "lost reply".into();
+        assert_eq!(
+            session.turn(&http, "/work", lost).await.unwrap_err(),
+            MCP_INVALID
+        );
+        let err = session
+            .turn(
+                &http,
+                "/work",
+                turn(TaskTurnTarget::Existing {
+                    thread_id: "mcp:review:unsupported".into(),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("tasks.review_unavailable") && !err.contains("synthetic-secret"));
+        server.abort();
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(name, _)| name == "orbit_review_send")
+                .count(),
+            5
+        );
+        for (i, (name, args)) in calls.iter().enumerate() {
+            match name.as_str() {
+                "orbit_review_send" => {
+                    assert_eq!(calls[i - 1].0, "orbit_review_ready");
+                    assert_eq!(args["commit"], "1".repeat(40));
+                    assert_eq!(args["clientRequestId"], request_id.to_string());
+                }
+                "orbit_review_launch" => assert_eq!(args["runtimeMode"], "approval-required"),
+                "orbit_review_ready" => assert_eq!(args["supersedes"], "old"),
+                "conn_thread_configure" => {}
+                _ => panic!("unexpected call {name}"),
+            }
+        }
+        assert_eq!(calls.last().unwrap().0, "orbit_review_ready");
     }
 
     /// The ids `conn-engine` `project_id` gives these roots, the ids `project add` gave their rows.

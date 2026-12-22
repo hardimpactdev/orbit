@@ -677,19 +677,29 @@ impl Host for Fake {
             self.awake("conn.instance_unavailable")?;
             self.prompts.lock().unwrap().push(call.prompt.clone());
             self.request_ids.lock().unwrap().push(call.request_id);
-            self.targets.lock().unwrap().push(call.target.clone());
+            let review = matches!(call.target, rpc::TaskTurnTarget::Review { .. });
+            let target = match call.target {
+                rpc::TaskTurnTarget::Review { target, .. } => *target,
+                target => target,
+            };
+            self.targets.lock().unwrap().push(target.clone());
             let turn = self.called("task_turn");
             if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
             // A turn on an existing thread is answered on that thread, as the relay does.
-            let thread_id = match &call.target {
+            let thread_id = match &target {
+                rpc::TaskTurnTarget::Review { .. } => unreachable!(),
                 orbit_proto::rpc::TaskTurnTarget::Existing { thread_id }
                 | orbit_proto::rpc::TaskTurnTarget::Configure { thread_id, .. } => {
                     thread_id.clone()
                 }
                 orbit_proto::rpc::TaskTurnTarget::New { .. } => {
-                    format!("thread-{}", call.request_id)
+                    if review {
+                        format!("{}{}", rpc::REVIEW_THREAD, call.request_id)
+                    } else {
+                        format!("thread-{}", call.request_id)
+                    }
                 }
             };
             Ok(AcceptedTaskTurn {
@@ -2571,7 +2581,9 @@ async fn refused_idle_thread_reconciles_last_configured_selection_including_swit
             .map(|target| match target {
                 TaskTurnTarget::New { model, .. } => ("new", model.clone()),
                 TaskTurnTarget::Configure { model, .. } => ("configure", model.clone()),
-                TaskTurnTarget::Existing { .. } => panic!("expected a selection in {target:?}"),
+                TaskTurnTarget::Review { .. } | TaskTurnTarget::Existing { .. } => {
+                    panic!("expected a selection in {target:?}")
+                }
             })
             .collect()
     };

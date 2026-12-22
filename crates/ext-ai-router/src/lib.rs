@@ -2,7 +2,6 @@
 
 mod aliases;
 mod api;
-mod brief_reviewer;
 mod catalog;
 mod collector;
 mod command;
@@ -15,9 +14,6 @@ mod quota;
 mod runtime;
 mod snapshot;
 mod task_guard;
-pub use brief_reviewer::{
-    BriefReviewFailure, BriefReviewRequest, BriefReviewer, RouterBriefReviewer,
-};
 pub use catalog::resolve_model_family;
 pub use credentials::InstanceCredentials;
 pub use task_guard::TaskPolicy;
@@ -114,12 +110,6 @@ impl Extension for AiRouter {
                 ))
             },
             reissue: |host, id| Box::pin(InstanceCredentials::reissue(host, id)),
-        });
-        // The tasks extension's read-only brief review of requested Backlog starts.
-        services.singleton_as(|_| async {
-            let reviewer: std::sync::Arc<dyn BriefReviewer> =
-                std::sync::Arc::new(RouterBriefReviewer::default());
-            Ok(reviewer)
         });
     }
 

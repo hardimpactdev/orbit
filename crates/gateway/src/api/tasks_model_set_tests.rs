@@ -77,6 +77,12 @@ impl FakeConn {
     }
 
     fn turn(&self, params: &Value) -> Result<Value, ActionError> {
+        let mut wire = params.clone();
+        if params["target"]["type"] == "review" {
+            assert!(params["target"]["commit"].is_string());
+            wire["target"] = params["target"]["target"].clone();
+        }
+        let params = &wire;
         self.received.lock().unwrap().push(params.clone());
         if let Some((refusal, text)) = self.refuse.lock().unwrap().pop_front() {
             return Err(ActionError::coded(refusal, text));
@@ -94,7 +100,7 @@ impl FakeConn {
                             .unwrap()
                             .starts_with("Reviewer agent")
                         {
-                            "reviewer"
+                            "mcp:review:reviewer"
                         } else {
                             "implementer"
                         };
@@ -192,6 +198,7 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
         }
         let conn = Arc::clone(&conn);
         let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => conn.turn(params),
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_METRICS => {

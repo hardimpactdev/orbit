@@ -101,7 +101,7 @@ async fn conn_mcp_handler(
     }
     let params = &input["params"];
     let result = match params["name"].as_str().unwrap() {
-        "conn_thread_launch" => {
+        "conn_thread_launch" | "orbit_review_launch" => {
             // The relay launches on the task checkout itself, under Conn Server's id for its root and with no
             // Station project row; an MCP client outside a Conn thread must name a project.
             assert_eq!(params["arguments"]["projectId"], "project:697001a97dde0d09");
@@ -121,14 +121,19 @@ async fn conn_mcp_handler(
                 existing.clone()
             } else {
                 let n = state.launches.fetch_add(1, Ordering::SeqCst) + 1;
-                let id = format!("thread-{n}");
+                let id = if params["name"] == "orbit_review_launch" {
+                    format!("mcp:review:thread-{n}")
+                } else {
+                    format!("thread-{n}")
+                };
                 launched.insert(req_id, id.clone());
                 id
             };
             json!({"threadId": thread_id, "runId": null,
                 "modelSelection": station_selection(&params["arguments"]["modelSelection"])})
         }
-        "conn_thread_send" => {
+        "orbit_review_ready" => json!({"readOnly":true,"threadId":params["arguments"]["threadId"]}),
+        "conn_thread_send" | "orbit_review_send" => {
             if let Some(refused) = state.refuse_sends.lock().unwrap().pop_front() {
                 return Json(json!({"jsonrpc": "2.0", "id": 1, "result": refused})).into_response();
             }
@@ -470,6 +475,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -875,7 +881,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         assert_eq!(list[0]["role"], "implementer");
         assert_eq!(list[0]["conn"]["thread_id"], "thread-1");
         assert_eq!(list[1]["role"], "reviewer");
-        assert_eq!(list[1]["conn"]["thread_id"], "thread-2");
+        assert_eq!(list[1]["conn"]["thread_id"], "mcp:review:thread-2");
 
         // Independent reviewer approves COMMIT_2 -> task reaches `waiting_for_review` with guest still intact.
         let reviewer_run = conn_state
@@ -883,14 +889,14 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
             .lock()
             .unwrap()
             .iter()
-            .rfind(|(t, _, _)| t == "thread-2")
+            .rfind(|(t, _, _)| t == "mcp:review:thread-2")
             .unwrap()
             .1
             .clone();
         finish(
             instance_id as u64,
             "ev-rev-ok",
-            "thread-2",
+            "mcp:review:thread-2",
             reviewer_run,
             approval_receipt(COMMIT_2),
         )
@@ -1253,6 +1259,7 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -1663,6 +1670,7 @@ async fn automated_task_lost_ack_with_early_completion_replays_into_checking_aft
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -1749,8 +1757,9 @@ fn check_folder_app() -> Application {
                 Ok(json!({"exit_code": 0, "output": "swift tests green"}))
             }
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => Ok(json!({
-                "thread_id": format!("reviewer-{}", params["instance_id"]),
+                "thread_id": format!("mcp:review:reviewer-{}", params["instance_id"]),
                 "run_id": params["request_id"],
             })),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
@@ -2147,6 +2156,7 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -2261,8 +2271,8 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         let (refused, is_err) = tool(&s, "task-turn", json!({"task": task_id, "prompt": "Too late"})).await;
         assert!(is_err && refused["error"]["code"] == "tasks.already_finishing", "{refused}");
         let reviewer_run = conn_state.sends.lock().unwrap().iter()
-            .rfind(|(t, _, _)| t == "thread-2").unwrap().1.clone();
-        finish_on(DEV, instance_id as u64, "web-review", "thread-2", reviewer_run, approval_receipt(COMMIT_2)).await;
+            .rfind(|(t, _, _)| t == "mcp:review:thread-2").unwrap().1.clone();
+        finish_on(DEV, instance_id as u64, "web-review", "mcp:review:thread-2", reviewer_run, approval_receipt(COMMIT_2)).await;
         // The final approval publishes the task's one ready pull request at once. The fake node exports no task branch,
         // so that publication fails and flags `publish_failed`; nothing merges.
         let mut approved = show(&s, &json!(task_id)).await;
@@ -2584,6 +2594,7 @@ fn relay_app(origin: String) -> Application {
         let rt = runtime.clone();
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);
@@ -2942,6 +2953,7 @@ async fn the_gateway_checks_the_coded_refusal_again() {
     let app = crate::app::testing_mcp_with(move |state| {
         let answers = Arc::clone(&queued);
         let agent = Agent::new(move |kind, _| match kind {
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => answers
                 .lock()
                 .unwrap()
@@ -3161,6 +3173,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         let checks_agent = Arc::clone(&checks_agent);
         let commands_agent = Arc::clone(&commands_agent);
         let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
                 let relay = Arc::clone(&relay);

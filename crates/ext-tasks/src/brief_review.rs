@@ -21,8 +21,6 @@ use serde_json::{Value, json};
 
 use crate::store::{self, sql, ts};
 
-pub(crate) mod auto;
-
 /// The reviewer of the approval `TaskGroups::create_ready` records with the group it creates.
 pub(crate) const CREATE_READY: &str = "system:create_ready";
 /// The reviewer of the approval recorded with a fix-up subtask from trusted GitHub feedback.
@@ -92,8 +90,6 @@ pub(crate) async fn record(task: i64, now: DateTime<Utc>) -> Result<i64, Refusal
     .statement()
     .await
     .map_err(store::Error::from)?;
-    // A requested Backlog start is reviewed again once its brief changes ([`auto`]).
-    auto::trigger_after_commit(task).await?;
     current(task).await?.ok_or_else(|| {
         crate::database_error(laravel::Error::msg(format!(
             "task {task} has no brief version: it is not a top-level task"
@@ -205,7 +201,7 @@ pub struct VerdictSubmission {
     pub version: i64,
     /// The reviewer's verdict on that version.
     pub verdict: BriefVerdict,
-    /// Who reviewed it, such as the brief-review agent's role and run.
+    /// Who reviewed this version.
     pub reviewer: String,
     /// What the reviewer found, required with `changes_requested`.
     pub findings: Option<String>,
@@ -352,11 +348,53 @@ pub async fn submit(task: i64, submission: VerdictSubmission) -> HostResult<Valu
             return Err(stale(task, version, current(task).await?));
         }
         crate::tasks::publish(crate::tasks::UPDATED, task).await?;
-        // A requested Backlog start this approves moves to todo ([`auto`]).
-        auto::trigger_after_commit(task).await?;
+        if verdict == BriefVerdict::Approved {
+            promote_after_commit(task).await?;
+        }
         Ok(view(&state(task).await?))
     })
     .await
+}
+
+/// A refusal of the move must not undo the verdict or the reservation.
+pub(crate) async fn promote_after_commit(task: i64) -> HostResult<()> {
+    laravel::db::after_commit(move || async move {
+        promote(task).await;
+        Ok(())
+    })
+    .await
+    .map_err(crate::database_error)
+}
+
+pub(crate) async fn recover_requested() -> HostResult<()> {
+    for task in store::requested_backlog().await? {
+        promote(task).await;
+    }
+    Ok(())
+}
+
+pub(crate) async fn promote(task: i64) {
+    if let Err(error) = crate::tasks::transaction(async {
+        if store::get(task)
+            .await?
+            .is_some_and(|row| row.parent_id.is_none() && row.status == "backlog")
+            && store::task_instance(task)
+                .await?
+                .is_some_and(|b| b.requested && b.instance_id.is_none())
+            && state(task).await?.approved()
+        {
+            crate::tasks::promote_requested(task).await?;
+        }
+        Ok(())
+    })
+    .await
+    {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Requested start remains in backlog"
+        );
+    }
 }
 
 /// One stored verdict.

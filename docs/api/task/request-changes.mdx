@@ -59,7 +59,7 @@ The round is the one trusted GitHub feedback starts:
 
 1. The Gateway sends the implementer turn with the exact feedback and the prior candidate commit, waking the sleeping task instance first.
 2. The Project check runs on the new delivery and requires a changed commit.
-3. A fresh independent reviewer reviews the new candidate. When the reviewer requests changes, the implementer reworks in the same round.
+3. A fresh independent reviewer inspects the checked commit with read-only access. Rejections and retries within this round keep that conversation and its evidence. The next fixup opens another conversation.
 4. When the reviewer approves, the task returns to `waiting_for_review`, the new commit is pushed to the same branch without force and published to the same pull request, and `hub.head_sha` names the new head.
 
 A pull request that closed, was replaced or moved during the round is never replaced by a new one: the publication fails and flags the task `publish_failed`. The correction history on [`task:show`](/api/task/show) records the round with its new candidate once it is approved.

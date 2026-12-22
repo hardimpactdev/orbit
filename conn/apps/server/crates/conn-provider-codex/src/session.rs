@@ -1343,9 +1343,25 @@ impl Inner {
         model: &launch::ThreadModel,
     ) -> ProviderResult<(Value, Vec<String>)> {
         let config = self.config(cwd).await.map_err(call_failed("config/read"))?;
-        let stdio = stdio_mcp_server_names(&config).unwrap_or_default();
-        let params = self.thread_params_with_stdio(thread, cwd, model, &stdio);
-        Ok((params, stdio))
+        let servers = if thread.is_some_and(conn_provider::task_review) {
+            let config = config["config"]
+                .as_object()
+                .ok_or_else(|| failed("config/read", "Missing review configuration"))?;
+            config
+                .get("mcp_servers")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|m| m.keys())
+                .filter(|n| *n != "conn")
+                .cloned()
+                .collect()
+        } else {
+            stdio_mcp_server_names(&config).unwrap_or_default()
+        };
+        Ok((
+            self.thread_params_with_stdio(thread, cwd, model, &servers),
+            servers,
+        ))
     }
 
     fn thread_params_with_stdio(
@@ -1358,6 +1374,10 @@ impl Inner {
         let mut params = launch::thread_params(thread, cwd, model, &self.lock().mcp_servers);
         if let Some(thread) = thread {
             for name in stdio_servers {
+                if conn_provider::task_review(thread) {
+                    params["config"][format!("mcp_servers.{name}.enabled")] = json!(false);
+                    continue;
+                }
                 params["config"][format!("mcp_servers.{name}.env.{}", launch::AGENT_THREAD_ENV)] =
                     json!(thread);
             }
@@ -1623,13 +1643,14 @@ impl Inner {
             }
             return Ok(json!({ "thread": { "id": native } }));
         }
-        let (mut params, stdio) = match preloaded_stdio {
-            Some(stdio) => (
-                self.thread_params_with_stdio(app_thread, cwd, model, stdio),
-                stdio.to_vec(),
-            ),
-            None => self.thread_params(app_thread, cwd, model).await?,
-        };
+        let (mut params, stdio) =
+            match preloaded_stdio.filter(|_| !app_thread.is_some_and(conn_provider::task_review)) {
+                Some(stdio) => (
+                    self.thread_params_with_stdio(app_thread, cwd, model, stdio),
+                    stdio.to_vec(),
+                ),
+                None => self.thread_params(app_thread, cwd, model).await?,
+            };
         params["threadId"] = json!(native);
         params["excludeTurns"] = json!(true);
         if let Some(perms) = load_permissions

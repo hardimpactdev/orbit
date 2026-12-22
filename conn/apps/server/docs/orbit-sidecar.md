@@ -7,6 +7,12 @@ Server never calls the Gateway for these.** Code: `crates/conn-server/src/routes
 and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`line_diff`),
 `task_history.rs` and `store/task_history.rs`; `crates/conn-vcs/src/work.rs`.
 
+## Task review access
+
+Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Gateway probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. A missing capability stops delivery. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit and base. Conn verifies HEAD and supplies the candidate diff alongside Orbit's check evidence.
+
+The engine applies `readOnly` and `never` after resolving the provider. Claude uses read tools and a strict MCP configuration, Codex disables shell and delegation, and Grok ACP denies non-read permissions. Other drivers fail closed. Only `orbit_review_receipt` is available through the reviewer's Conn credential. It accepts a structured verdict for the active handoff and commit and runs the installed validator. The caller cannot select a path or command. An implementer keeps the ordinary writable task launch.
+
 ## Read access
 
 - Every read route needs `Authorization: Bearer <session token>` with the `orchestration:read`

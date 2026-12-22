@@ -264,8 +264,7 @@ impl Extension for Tasks {
                         );
                     }
                 });
-                // A requested Backlog start a restart cut off is reviewed, or promoted when already approved.
-                brief_review::auto::recover().await?;
+                brief_review::recover_requested().await?;
                 // A blocker that ended while no Gateway listened, or whose release a restart cut off, releases or
                 // flags the tasks that wait for it now; a blocked task holds its start.
                 dependencies::recover(&host).await?;
@@ -437,7 +436,6 @@ impl Extension for Tasks {
     fn services(&self, services: &mut Registrar) {
         services.instance(queue::Queues::default());
         services.instance(lifecycle::Starts::default());
-        services.instance(brief_review::auto::Reviews::default());
         services.instance(wake::WakeState::default());
         services.instance(park::ParkState::default());
         services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(
@@ -891,11 +889,7 @@ async fn task_models_update(body: Result<Json<Value>, JsonRejection>) -> HostRes
 }
 
 async fn update_hub_models(body: &Value) -> HostResult<Value> {
-    if roles::set_hub(body).await? {
-        for task in store::requested_backlog().await? {
-            brief_review::auto::trigger_after_commit(task).await?;
-        }
-    }
+    roles::set_hub(body).await?;
     roles::hub_view().await
 }
 
@@ -1221,7 +1215,7 @@ mod tests {
     }
 
     #[laravel::test(app = app)]
-    async fn an_ended_task_never_keeps_an_open_attention_event(_app: Application) {
+    async fn task_review_boundary_historical_failed_task_closes_attention(_app: Application) {
         laravel::db::default_connection()
             .unwrap()
             .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
@@ -1243,6 +1237,14 @@ mod tests {
             ended,
         )
         .await;
+        assert_eq!(tasks::show(only_ended).await.unwrap()["status"], "failed");
+        let status = tasks::status_of(&tasks::find(only_ended).await.unwrap()).unwrap();
+        assert!(status.ended());
+        assert_eq!(serde_json::to_value(status).unwrap(), "failed");
+        assert_eq!(
+            status.as_str().parse::<model::TaskStatus>().unwrap(),
+            status
+        );
         assert_eq!(
             attention_clears(only_ended).await,
             [reason("turn_failed", Some(ended))]

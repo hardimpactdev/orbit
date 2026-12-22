@@ -1553,11 +1553,11 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
             "composer check" => {
                 assert_eq!(shown["status"], "reviewing");
                 assert_eq!(turns.len(), 2);
-                assert_eq!(turns[1].params["target"]["type"], "new");
+                assert_eq!(turns[1].params["target"]["type"], "review");
                 let (_, agents) = call(s, Method::GET, &format!("{T}/{task}/agents"), None).await;
                 assert!(agents["data"].as_array().unwrap().iter().any(|agent| {
                     agent["role"] == "reviewer"
-                        && agent["conn"]["thread_id"] == format!("reviewer-{instance}")
+                        && agent["conn"]["thread_id"] == format!("mcp:review:reviewer-{instance}")
                 }));
                 let prompt = turns[1].params["prompt"].as_str().unwrap();
                 assert!(
@@ -2353,9 +2353,10 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                         "No conversation.",
                     ));
                 }
+                rpc::kind::TASK_REVIEW_READY => json!(true),
                 rpc::kind::TASK_TURN => json!({
-                    "thread_id": if params["target"]["title"].as_str().is_some_and(|title| title.starts_with("Reviewer agent")) {
-                        format!("reviewer-{id}")
+                    "thread_id": if params["target"]["type"]=="review" {
+                        format!("mcp:review:reviewer-{id}")
                     } else {
                         format!("agent-{id}")
                     },
@@ -2828,11 +2829,11 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             let review = agent.runs().into_iter().find(|r| {
                 r.kind == rpc::kind::TASK_TURN
                     && r.params["instance_id"] == instance
-                    && r.params["target"]["title"].as_str().is_some_and(|title| title.starts_with("Reviewer agent"))
+                    && r.params["target"]["type"]=="review"
             }).unwrap();
             let review_run = review.params["request_id"].as_str().unwrap();
             let mut approval = observation("review", Event::TurnFinished { run_id: review_run.into() });
-            approval.thread_id = format!("reviewer-{instance}");
+            approval.thread_id = format!("mcp:review:reviewer-{instance}");
             let before_review = PULLS.load(Ordering::SeqCst);
             if ending == "complete" {
                 // Every approval publishes; this fixture records the approved commit's pull request first, so the
@@ -6103,6 +6104,7 @@ async fn interrupted_start_replays_after_default_promotion() {
             let id = params["instance_id"].as_i64().unwrap_or_default();
             Ok(match kind {
                 rpc::kind::TASK_RECEIPT => crate::api::tests::receipt_answer(params),
+                rpc::kind::TASK_REVIEW_READY => json!(true),
                 rpc::kind::TASK_TURN => {
                     json!({"thread_id": format!("agent-{id}"), "run_id": params["request_id"]})
                 }

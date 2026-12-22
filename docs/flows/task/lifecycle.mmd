@@ -124,7 +124,9 @@ sequenceDiagram
       G->>I: Run the Project check<br/>tasks.check
       %%> What it does:
       %%> - a failed check sends the output back to the implementer; after three consecutive failed repairs the task needs attention with reason `check_failed`
-      G->>I: Reviewer agent turn<br/>reviewing
+      G->>I: Read-only reviewer turn<br/>checked diff and check evidence
+      %%> Each fix-up starts a fresh conversation. Retries keep the round and its evidence. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
+      %%> The reviewer can read files and submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. If the Agent, Conn Server or provider cannot enforce this, the task needs attention with turn_failed.
       I-->>G: Review receipt<br/>verdict on the checked commit
       alt changes requested, first or second time on this work
         G->>D: Back to running<br/>findings to the implementer · round count +1 · rejected commit kept
@@ -167,7 +169,7 @@ sequenceDiagram
   %%> What it does:
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start` (a first watchdog stall also records one automatic `stalled_turn` retry before parking for `task:start`)
   %%> - the watchdog allows 30 minutes without progress for live runs and unsettled background work. Command output, output file growth, changes to durable work and child thread progress reset the timer when Conn reports them, even if thread counts and the Git diff stay flat
-  %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the `orbit-receipt` command; after the work settles, the Gateway reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Gateway missed the same way (see `task/park-and-wake`)
+  %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the receipt instructions for its role; after the work settles, the Gateway reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Gateway missed the same way (see `task/park-and-wake`)
   %%> - the one nudge and the `missing_receipt` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)
   Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Gateway restart
   %%> What it does:

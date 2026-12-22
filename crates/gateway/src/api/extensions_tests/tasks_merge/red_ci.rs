@@ -511,6 +511,7 @@ async fn a_failure_rerun_green_admits_the_head_and_keeps_the_failure_as_evidence
 /// [`repair_node_order`], for a round on any failing check.
 fn any_round_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
+        rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
         rpc::kind::TASK_TURN => {
             Ok(json!({"thread_id": "implementer", "run_id": params["request_id"]}))
         }

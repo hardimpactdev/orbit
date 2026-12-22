@@ -110,7 +110,7 @@ pub(super) async fn gather(
         Vec::new()
     };
     let rejected = match (candidate, pins.rejected) {
-        (Some(candidate), Some(rejected)) if !pins.round && rejected != candidate => {
+        (Some(candidate), Some(rejected)) if rejected != candidate => {
             let findings = store::review(group.id, work.id, rejected)
                 .await?
                 .findings()
@@ -176,7 +176,7 @@ pub(super) fn render(facts: &Facts) -> String {
     if let Some(directory) = facts.root.as_deref().and_then(application) {
         let _ = writeln!(out, "- App directory: {INSTANCE_WORKSPACE}/{directory}");
     }
-    if !facts.round {
+    if !facts.round || facts.rejected.is_some() {
         pins(&mut out, facts);
     }
     match facts.task_check.as_deref() {
@@ -195,6 +195,7 @@ pub(super) fn render(facts: &Facts) -> String {
                 let _ = writeln!(out, "    {line}");
             }
         }
+        None if facts.candidate.is_some()=>out.push_str("- Automated check: only HEAD and a clean tree are verified. No Project command is configured.\n"),
         None => out.push_str(
             "- Automated check: the Project's task_check is null, so Orbit's check verifies only that HEAD is the delivered commit on a clean tree. It does not run typed `command` deliverables: run them yourself.\n",
         ),
@@ -208,7 +209,11 @@ pub(super) fn render(facts: &Facts) -> String {
              Orbit automatically runs it once on your delivered commit at handoff as the authoritative check.\n",
         );
     }
-    out.push_str("- Boundaries: commit locally on the task branch and never push; Orbit publishes the branch. The task Instance holds no GitHub credentials and no Gateway API token.\n");
+    if facts.candidate.is_none() {
+        out.push_str("- Boundaries: commit locally on the task branch and never push; Orbit publishes the branch. The task Instance holds no GitHub credentials and no Gateway API token.\n");
+    } else {
+        out.push_str("- Read-only review. Inspect files and the supplied diff. Report missing evidence with a blocked verdict.\n");
+    }
     if facts.runner.is_none() {
         out.push_str("- Network: HTTP and HTTPS leave only through the egress proxy in HTTP_PROXY and HTTPS_PROXY. There is no DNS, and sudo drops the proxy environment except for apt.\n");
     }
@@ -220,7 +225,7 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
     let Some(check) = check else {
         let _ = writeln!(
             out,
-            "- Verified check observations: none kept for {}. Run what the review needs yourself.",
+            "- Verified check observations: none kept for {}. Report any missing evidence.",
             candidate.as_str()
         );
         return;
@@ -299,7 +304,7 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
         ),
     }
     out.push_str(
-        "  - Use these observations instead of re-running passing checks to transcribe their results. Judge the change independently: rerun a check only to close a genuine gap in this evidence, such as a deliverable the check does not cover.\n",
+        "  - Use these observations instead of re-running passing checks to transcribe their results. Judge the change independently. If you cannot verify a deliverable from the available evidence, submit a blocked verdict.\n",
     );
 }
 
