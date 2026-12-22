@@ -1954,6 +1954,11 @@ def _validate_bundle_member_policy(
             raise ReleaseError("nested_code_refused", f"disallowed directory inside {ext.bundle_name}: {parts[3]}")
         for seg in parts[3:]:
             low = seg.lower()
+            if low == "_codesignature":
+                raise ReleaseError(
+                    "archive_unsafe",
+                    f"disallowed nested _CodeSignature inside {ext.bundle_name}: {path}",
+                )
             if low.endswith(".bundle"):
                 raise ReleaseError("nested_code_refused", f"disallowed .bundle inside {ext.bundle_name}: {path}")
             for suffix in FORBIDDEN_CODE_BUNDLE_SUFFIXES:

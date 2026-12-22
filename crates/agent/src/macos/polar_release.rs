@@ -1475,6 +1475,15 @@ fn inspect_unsigned_ios_zip(
             }
             for seg in ext_rel_segs {
                 let lower = seg.to_ascii_lowercase();
+                if lower == "_codesignature" {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "unexpected _CodeSignature inside unsigned {}",
+                            ext.bundle_name
+                        ),
+                    ));
+                }
                 if lower.ends_with(".bundle")
                     || FORBIDDEN_BUNDLE_SUFFIXES
                         .iter()
@@ -4244,7 +4253,7 @@ mod tests {
         let obj_key = "polar-in-operator-0123456789ab-neg00001-a0";
 
         let macho = build_arm64_ios_macho(2);
-        let cases: [(&str, Vec<u8>); 4] = [
+        let cases: [(&str, Vec<u8>); 5] = [
             (
                 "missing OperatorRecording.appex",
                 build_unsigned_operator_ios_zip(
@@ -4293,6 +4302,22 @@ mod tests {
                     &[(
                         "Operator.app/DesignKit_DesignKit.bundle/smuggled",
                         &macho,
+                        0o644,
+                    )],
+                ),
+            ),
+            (
+                "nested _CodeSignature inside OperatorKeyboard.appex",
+                build_unsigned_operator_ios_zip(
+                    "0.1.0",
+                    "45",
+                    Some(SAMPLE_COMMIT),
+                    2,
+                    true,
+                    "com.apple.keyboard-service",
+                    &[(
+                        "Operator.app/PlugIns/OperatorKeyboard.appex/Resources/_CodeSignature/CodeResources",
+                        b"<plist/>",
                         0o644,
                     )],
                 ),

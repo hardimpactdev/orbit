@@ -2167,6 +2167,39 @@ class TestOperatorAppexPolarRelease(unittest.TestCase):
         self.assertEqual(rc, R.EXIT_ERROR)
         self.assertEqual(res["error_code"], "nested_code_refused")
 
+        # 6b. Nested _CodeSignature inside .appex subdirectory refused in BOTH unsigned and post-sign modes
+        nested_sig_path = "Operator.app/PlugIns/OperatorKeyboard.appex/Resources/_CodeSignature/CodeResources"
+        art, ev, sha = self._stage_operator_release(h, extra_members=[
+            {"path": "Operator.app/PlugIns/OperatorKeyboard.appex/Resources", "type": "dir", "mode": 0o755},
+            {"path": "Operator.app/PlugIns/OperatorKeyboard.appex/Resources/_CodeSignature", "type": "dir", "mode": 0o755},
+            {"path": nested_sig_path, "type": "file", "mode": 0o644, "data": b"<plist/>"},
+        ])
+        rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=ctx, app_slug="operator")
+        self.assertEqual(rc, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "archive_unsafe")
+
+        # Post-sign member policy still allows top-level .appex/_CodeSignature/CodeResources
+        # while rejecting nested Resources/_CodeSignature/CodeResources.
+        R._validate_bundle_member_policy(
+            "Operator.app/PlugIns/OperatorKeyboard.appex/_CodeSignature/CodeResources",
+            "file",
+            0o644,
+            b"<plist/>",
+            allow_signed_artifacts=True,
+            app=R.OPERATOR_PROFILE,
+        )
+        for allow_signed in (False, True):
+            with self.assertRaises(R.ReleaseError) as cm:
+                R._validate_bundle_member_policy(
+                    nested_sig_path,
+                    "file",
+                    0o644,
+                    b"<plist/>",
+                    allow_signed_artifacts=allow_signed,
+                    app=R.OPERATOR_PROFILE,
+                )
+            self.assertEqual(cm.exception.code, "archive_unsafe")
+
         # 7. Operator-Release.xcent with get-task-allow=False or aps-environment refused
         art, ev, sha = self._stage_operator_release(h)
         self._write_target_material(
