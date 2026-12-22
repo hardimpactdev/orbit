@@ -1473,7 +1473,12 @@ fn inspect_unsigned_ios_zip(
                     format!("forbidden directory inside {}", ext.bundle_name),
                 ));
             }
-            for seg in ext_rel_segs {
+            let ext_dir_depth = if is_dir {
+                ext_rel_segs.len()
+            } else {
+                ext_rel_segs.len().saturating_sub(1)
+            };
+            for (seg_idx, seg) in ext_rel_segs.iter().enumerate() {
                 let lower = seg.to_ascii_lowercase();
                 if lower == "_codesignature" {
                     return Err(ActionError::coded(
@@ -1485,9 +1490,18 @@ fn inspect_unsigned_ios_zip(
                     ));
                 }
                 if lower.ends_with(".bundle")
-                    || FORBIDDEN_BUNDLE_SUFFIXES
-                        .iter()
-                        .any(|suf| lower.ends_with(suf))
+                    && !(seg_idx == 0
+                        && seg_idx < ext_dir_depth
+                        && ext.allowed_resource_bundles.contains(seg))
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!("nested bundle refused inside {}", ext.bundle_name),
+                    ));
+                }
+                if FORBIDDEN_BUNDLE_SUFFIXES
+                    .iter()
+                    .any(|suf| lower.ends_with(suf))
                 {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
@@ -1498,10 +1512,13 @@ fn inspect_unsigned_ios_zip(
             if is_dir {
                 continue;
             }
+            let is_allowed_ext_js =
+                ext_rel_segs.len() == 1 && ext.allowed_top_level_js.contains(&ext_rel_segs[0]);
             let lower_rel = rel.to_ascii_lowercase();
-            if FORBIDDEN_FILE_SUFFIXES
-                .iter()
-                .any(|suf| lower_rel.ends_with(suf))
+            if !is_allowed_ext_js
+                && FORBIDDEN_FILE_SUFFIXES
+                    .iter()
+                    .any(|suf| lower_rel.ends_with(suf))
             {
                 return Err(ActionError::coded(
                     error_code::POLICY_VIOLATION,
@@ -2149,6 +2166,7 @@ fn run_prepare(
         )?;
         plist_validation::validate_extension_ios_info_plist(
             &ext_plist,
+            app,
             ext,
             &ci_marketing_version,
             None,
@@ -2328,6 +2346,7 @@ fn run_prepare(
         )?;
         plist_validation::validate_extension_ios_info_plist(
             &stamped_ext_plist,
+            app,
             ext,
             &marketing_version,
             Some(build_number),
@@ -3409,6 +3428,7 @@ mod tests {
                                 .unwrap_or("commander");
                             let (bundle_id, default_build) = match app_slug {
                                 "operator" => ("com.nckrtl.operator.ios", "45"),
+                                "vault" => ("com.nckrtl.vault", "139"),
                                 _ => (POLAR_BUNDLE_ID, "144"),
                             };
                             let build = self
@@ -4351,5 +4371,612 @@ mod tests {
                 "{label} must fail with POLICY_VIOLATION, got {err:?}"
             );
         }
+    }
+
+    fn vault_outer_info_plist(
+        version: &str,
+        build: &str,
+        commit: Option<&str>,
+        keychain_group: Option<&str>,
+    ) -> String {
+        let commit_entry = commit
+            .map(|sha| format!("  <key>VaultCommit</key><string>{sha}</string>\n"))
+            .unwrap_or_default();
+        let kc_entry = keychain_group
+            .map(|g| format!("  <key>VaultKeychainGroup</key><string>{g}</string>\n"))
+            .unwrap_or_default();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault</string>
+  <key>CFBundleExecutable</key><string>Vault</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleDisplayName</key><string>Vault</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{build}</string>
+  <key>DTPlatformName</key><string>iphoneos</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+{commit_entry}{kc_entry}</dict></plist>"#
+        )
+    }
+
+    fn vault_ext_info_plist(
+        bundle_id: &str,
+        exec_name: &str,
+        ext_point: &str,
+        version: &str,
+        build: &str,
+        keychain_group: Option<&str>,
+    ) -> String {
+        let kc_entry = keychain_group
+            .map(|g| format!("  <key>VaultKeychainGroup</key><string>{g}</string>\n"))
+            .unwrap_or_default();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+  <key>CFBundleExecutable</key><string>{exec_name}</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleDisplayName</key><string>Vault</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{build}</string>
+{kc_entry}  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>{ext_point}</string>
+  </dict>
+</dict></plist>"#
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_unsigned_vault_ios_zip(
+        version: &str,
+        build: &str,
+        commit: Option<&str>,
+        outer_kc_group: Option<&str>,
+        autofill_kc_group: Option<&str>,
+        safari_kc_group: Option<&str>,
+        extra_dirs: &[&str],
+        extra_files: &[(&str, &[u8], u32)],
+    ) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let dir_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+
+            writer.add_directory("Vault.app/", dir_opts).unwrap();
+            writer
+                .start_file("Vault.app/Info.plist", file_opts)
+                .unwrap();
+            writer
+                .write_all(
+                    vault_outer_info_plist(version, build, commit, outer_kc_group).as_bytes(),
+                )
+                .unwrap();
+            writer.start_file("Vault.app/Vault", exec_opts).unwrap();
+            writer.write_all(&build_arm64_ios_macho(2)).unwrap();
+            writer
+                .add_directory("Vault.app/DesignKit_DesignKit.bundle/", dir_opts)
+                .unwrap();
+            writer
+                .start_file(
+                    "Vault.app/DesignKit_DesignKit.bundle/tokens.json",
+                    file_opts,
+                )
+                .unwrap();
+            writer.write_all(br#"{"theme":"dark"}"#).unwrap();
+
+            writer
+                .add_directory("Vault.app/PlugIns/", dir_opts)
+                .unwrap();
+            writer
+                .add_directory("Vault.app/PlugIns/VaultAutoFill.appex/", dir_opts)
+                .unwrap();
+            writer
+                .start_file(
+                    "Vault.app/PlugIns/VaultAutoFill.appex/Info.plist",
+                    file_opts,
+                )
+                .unwrap();
+            writer
+                .write_all(
+                    vault_ext_info_plist(
+                        "com.nckrtl.vault.autofill",
+                        "VaultAutoFill",
+                        "com.apple.authentication-services-credential-provider-ui",
+                        version,
+                        build,
+                        autofill_kc_group,
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            writer
+                .start_file(
+                    "Vault.app/PlugIns/VaultAutoFill.appex/VaultAutoFill",
+                    exec_opts,
+                )
+                .unwrap();
+            writer.write_all(&build_arm64_ios_macho(2)).unwrap();
+            writer
+                .add_directory(
+                    "Vault.app/PlugIns/VaultAutoFill.appex/DesignKit_DesignKit.bundle/",
+                    dir_opts,
+                )
+                .unwrap();
+            writer
+                .start_file(
+                    "Vault.app/PlugIns/VaultAutoFill.appex/DesignKit_DesignKit.bundle/tokens.json",
+                    file_opts,
+                )
+                .unwrap();
+            writer.write_all(br#"{"ext":"autofill"}"#).unwrap();
+
+            writer
+                .add_directory("Vault.app/PlugIns/VaultSafari.appex/", dir_opts)
+                .unwrap();
+            writer
+                .start_file("Vault.app/PlugIns/VaultSafari.appex/Info.plist", file_opts)
+                .unwrap();
+            writer
+                .write_all(
+                    vault_ext_info_plist(
+                        "com.nckrtl.vault.safari",
+                        "VaultSafari",
+                        "com.apple.Safari.web-extension",
+                        version,
+                        build,
+                        safari_kc_group,
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            writer
+                .start_file("Vault.app/PlugIns/VaultSafari.appex/VaultSafari", exec_opts)
+                .unwrap();
+            writer.write_all(&build_arm64_ios_macho(2)).unwrap();
+            writer
+                .add_directory(
+                    "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle/",
+                    dir_opts,
+                )
+                .unwrap();
+            writer
+                .start_file(
+                    "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle/tokens.json",
+                    file_opts,
+                )
+                .unwrap();
+            writer.write_all(br#"{"ext":"safari"}"#).unwrap();
+            for js_name in [
+                "background.js",
+                "content.js",
+                "inline.js",
+                "picker.js",
+                "setup.js",
+            ] {
+                writer
+                    .start_file(
+                        format!("Vault.app/PlugIns/VaultSafari.appex/{js_name}"),
+                        file_opts,
+                    )
+                    .unwrap();
+                writer.write_all(b"console.log('ok');\n").unwrap();
+            }
+
+            for dir in extra_dirs {
+                writer.add_directory(*dir, dir_opts).unwrap();
+            }
+            for &(path, bytes, mode) in extra_files {
+                let opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(mode);
+                writer.start_file(path, opts).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn vault_prepare_stamps_all_plists_allows_designkit_and_safari_js_and_delivers() {
+        let _serial = serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let host = nick_root_host(home_dir);
+        let kc = Some("9SVJ4SYB9B.com.nckrtl.vault.shared");
+        let ci_zip = build_unsigned_vault_ios_zip(
+            "0.36.6",
+            "139",
+            Some(SAMPLE_COMMIT),
+            kc,
+            kc,
+            kc,
+            &[],
+            &[],
+        );
+        let obj_key = "polar-in-vault-0123456789ab-test000001-a0";
+        let objects = FakeObjectChannel::with_object(obj_key, ci_zip.clone());
+        let prep_order = prepare_order_for_app(
+            ApprovedPolarApp::Vault,
+            SAMPLE_COMMIT,
+            5201,
+            1,
+            obj_key,
+            &ci_zip,
+        );
+        let tools = FakePolarTools::new(ToolFaults {
+            polar_installed_build: Some("139".into()),
+            ..ToolFaults::default()
+        });
+
+        let prep_val = run_with_controls(
+            &host,
+            &state_dir,
+            Some(&objects),
+            &tools,
+            &serde_json::to_value(&prep_order).unwrap(),
+            &RunControls::default(),
+        )
+        .expect("vault prepare must succeed");
+        let prep_receipt: PolarReceipt = serde_json::from_value(prep_val).unwrap();
+        prep_receipt
+            .validate_against(&prep_order)
+            .expect("vault prepared receipt valid");
+        let PolarReceipt::Prepared {
+            app,
+            release_id,
+            build_number,
+            unsigned_sha256,
+            evidence_sha256,
+            ..
+        } = prep_receipt
+        else {
+            panic!("expected Prepared receipt");
+        };
+        assert_eq!(app, ApprovedPolarApp::Vault);
+        assert_eq!(release_id, format!("polar-vault-{SAMPLE_COMMIT}"));
+        assert_eq!(
+            build_number, "140",
+            "first auto build above baseline 139 must be 140"
+        );
+
+        let vault_ev_path = state_dir
+            .join("polar-release/apps/vault/releases")
+            .join(&release_id)
+            .join("evidence.json");
+        let ev: Value = serde_json::from_slice(&fs::read(&vault_ev_path).unwrap()).unwrap();
+        assert_eq!(ev["app"], "vault");
+        assert_eq!(ev["source"]["repository"], "hardimpactdev/vault");
+        assert_eq!(ev["source"]["scheme"], "Vault");
+        assert_eq!(ev["source"]["project_path"], "Vault.xcodeproj");
+        assert_eq!(ev["artifact"]["bundle_name"], "Vault.app");
+        assert_eq!(ev["artifact"]["bundle_id"], "com.nckrtl.vault");
+        assert_eq!(ev["artifact"]["build_number"], "140");
+        let ev_files: BTreeSet<&str> = ev["artifact"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert!(ev_files.contains(
+            "Vault.app/PlugIns/VaultAutoFill.appex/DesignKit_DesignKit.bundle/tokens.json"
+        ));
+        assert!(ev_files.contains(
+            "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle/tokens.json"
+        ));
+        assert!(ev_files.contains("Vault.app/PlugIns/VaultSafari.appex/background.js"));
+        assert!(ev_files.contains("Vault.app/PlugIns/VaultSafari.appex/setup.js"));
+
+        // Verify ALL 3 plists carry CFBundleVersion == "140" and intact VaultKeychainGroup.
+        let retained_zip_path = state_dir
+            .join("polar-release/apps/vault/releases")
+            .join(&release_id)
+            .join("unsigned.zip");
+        let mut zf = ZipArchive::new(fs::File::open(&retained_zip_path).unwrap()).unwrap();
+        for plist_rel in [
+            "Vault.app/Info.plist",
+            "Vault.app/PlugIns/VaultAutoFill.appex/Info.plist",
+            "Vault.app/PlugIns/VaultSafari.appex/Info.plist",
+        ] {
+            let mut bytes = Vec::new();
+            zf.by_name(plist_rel)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            let dict = plist_validation::parse_plist_dict(&bytes).unwrap();
+            assert_eq!(
+                dict.get("CFBundleVersion")
+                    .and_then(plist_validation::PlistValue::as_string),
+                Some("140"),
+                "{plist_rel} must be stamped with CFBundleVersion=140"
+            );
+            assert_eq!(
+                dict.get("VaultKeychainGroup")
+                    .and_then(plist_validation::PlistValue::as_string),
+                Some("9SVJ4SYB9B.com.nckrtl.vault.shared"),
+                "{plist_rel} must preserve VaultKeychainGroup"
+            );
+        }
+
+        // Deliver Vault cleanly with `--app vault`.
+        let deliver_order = PolarOrder::Deliver {
+            app: ApprovedPolarApp::Vault,
+            release_id,
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 5201,
+            ci_run_attempt: 1,
+            build_number: "140".into(),
+            unsigned_sha256,
+            evidence_sha256,
+        };
+        let deliv_val = run_with_controls(
+            &host,
+            &state_dir,
+            None,
+            &tools,
+            &serde_json::to_value(&deliver_order).unwrap(),
+            &RunControls::default(),
+        )
+        .expect("vault deliver must succeed");
+        let deliv_receipt: PolarReceipt = serde_json::from_value(deliv_val).unwrap();
+        deliv_receipt
+            .validate_against(&deliver_order)
+            .expect("vault delivered receipt valid");
+        assert_eq!(deliv_receipt.app(), ApprovedPolarApp::Vault);
+    }
+
+    #[test]
+    fn vault_prepare_enforces_keychain_group_designkit_bundle_and_strict_js_allowlist() {
+        let _serial = serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        let host = nick_root_host(home_dir);
+        let obj_key = "polar-in-vault-0123456789ab-neg00001-a0";
+        let kc = Some("9SVJ4SYB9B.com.nckrtl.vault.shared");
+        let macho = build_arm64_ios_macho(2);
+
+        let vault_cases: [(&str, Vec<u8>); 10] = [
+            (
+                "outer VaultKeychainGroup missing TeamID prefix",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    Some("com.nckrtl.vault.shared"),
+                    kc,
+                    kc,
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "VaultAutoFill.appex VaultKeychainGroup missing TeamID prefix",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    Some("com.nckrtl.vault.shared"),
+                    kc,
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "VaultSafari.appex VaultKeychainGroup missing",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    kc,
+                    None,
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "evil.js inside VaultSafari.appex",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    kc,
+                    kc,
+                    &[],
+                    &[(
+                        "Vault.app/PlugIns/VaultSafari.appex/evil.js",
+                        b"alert(1);",
+                        0o644,
+                    )],
+                ),
+            ),
+            (
+                "background.js nested inside VaultSafari.appex/sub/",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    kc,
+                    kc,
+                    &["Vault.app/PlugIns/VaultSafari.appex/sub/"],
+                    &[(
+                        "Vault.app/PlugIns/VaultSafari.appex/sub/background.js",
+                        b"console.log(1);",
+                        0o644,
+                    )],
+                ),
+            ),
+            (
+                "background.js inside VaultAutoFill.appex",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    kc,
+                    kc,
+                    &[],
+                    &[(
+                        "Vault.app/PlugIns/VaultAutoFill.appex/background.js",
+                        b"console.log(1);",
+                        0o644,
+                    )],
+                ),
+            ),
+            (
+                "background.js inside outer Vault.app",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    kc,
+                    kc,
+                    &[],
+                    &[("Vault.app/background.js", b"console.log(1);", 0o644)],
+                ),
+            ),
+            (
+                "Mach-O inside VaultAutoFill DesignKit_DesignKit.bundle",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    kc,
+                    kc,
+                    &[],
+                    &[(
+                        "Vault.app/PlugIns/VaultAutoFill.appex/DesignKit_DesignKit.bundle/smuggled",
+                        &macho,
+                        0o644,
+                    )],
+                ),
+            ),
+            (
+                "_CodeSignature inside VaultSafari DesignKit_DesignKit.bundle",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    kc,
+                    kc,
+                    &[
+                        "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle/_CodeSignature/",
+                    ],
+                    &[(
+                        "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle/_CodeSignature/CodeResources",
+                        b"<plist/>",
+                        0o644,
+                    )],
+                ),
+            ),
+            (
+                "undeclared Other.bundle inside VaultAutoFill.appex",
+                build_unsigned_vault_ios_zip(
+                    "0.36.6",
+                    "139",
+                    Some(SAMPLE_COMMIT),
+                    kc,
+                    kc,
+                    kc,
+                    &["Vault.app/PlugIns/VaultAutoFill.appex/Other.bundle/"],
+                    &[(
+                        "Vault.app/PlugIns/VaultAutoFill.appex/Other.bundle/data.json",
+                        b"{}",
+                        0o644,
+                    )],
+                ),
+            ),
+        ];
+
+        for (label, bad_zip) in vault_cases {
+            let order = prepare_order_for_app(
+                ApprovedPolarApp::Vault,
+                SAMPLE_COMMIT,
+                5202,
+                1,
+                obj_key,
+                &bad_zip,
+            );
+            let err = run_with_controls(
+                &host,
+                &state_dir,
+                Some(&FakeObjectChannel::with_object(obj_key, bad_zip)),
+                &FakePolarTools::new(ToolFaults {
+                    polar_installed_build: Some("139".into()),
+                    ..ToolFaults::default()
+                }),
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code(),
+                error_code::POLICY_VIOLATION,
+                "{label} must fail with POLICY_VIOLATION, got {err:?}"
+            );
+        }
+
+        // DesignKit_DesignKit.bundle inside OperatorKeyboard.appex MUST remain refused.
+        let op_bad_zip = build_unsigned_operator_ios_zip(
+            "0.1.0",
+            "45",
+            Some(SAMPLE_COMMIT),
+            2,
+            true,
+            "com.apple.keyboard-service",
+            &[(
+                "Operator.app/PlugIns/OperatorKeyboard.appex/DesignKit_DesignKit.bundle/tokens.json",
+                b"{}",
+                0o644,
+            )],
+        );
+        let op_order = prepare_order_for_app(
+            ApprovedPolarApp::Operator,
+            SAMPLE_COMMIT,
+            4203,
+            1,
+            "polar-in-operator-0123456789ab-neg00002-a0",
+            &op_bad_zip,
+        );
+        let op_err = run_with_controls(
+            &host,
+            &state_dir,
+            Some(&FakeObjectChannel::with_object(
+                "polar-in-operator-0123456789ab-neg00002-a0",
+                op_bad_zip,
+            )),
+            &FakePolarTools::new(ToolFaults {
+                polar_installed_build: Some("45".into()),
+                ..ToolFaults::default()
+            }),
+            &serde_json::to_value(&op_order).unwrap(),
+            &RunControls::default(),
+        )
+        .unwrap_err();
+        assert_eq!(op_err.code(), error_code::POLICY_VIOLATION);
     }
 }

@@ -15,7 +15,7 @@ pub use signing::{
     ArtifactDownloadError, CHECKS_VERDICT_JOB_NAME, DownloadedArtifactZip,
     OPERATOR_SIGNING_REPOSITORY, PolarRevalidation, ProductContract, ProductDiscovery,
     REQUIRED_CHECKS_JOB_NAME, SigningInspection, SigningProduct, SigningSettledWatermarks,
-    SigningVerificationError, SigningWatermark, VerifiedCiSigningInput,
+    SigningVerificationError, SigningWatermark, VAULT_SIGNING_REPOSITORY, VerifiedCiSigningInput,
     evaluate_commander_ios_revalidation, evaluate_ios_product_revalidation,
 };
 

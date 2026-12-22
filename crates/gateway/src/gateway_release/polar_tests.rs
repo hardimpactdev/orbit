@@ -16,7 +16,7 @@ use orbit_proto::macos_signing::Sha256Hex;
 use orbit_proto::polar_release::{
     APPROVED_REPOSITORY, ApprovedPolarApp, DeliveryStatus, OPERATOR_REPOSITORY,
     POLAR_CI_ARTIFACT_CAPABILITY, POLAR_HOST, POLAR_MULTI_APP_CAPABILITY, PolarOrder, PolarReceipt,
-    error_code,
+    VAULT_REPOSITORY, error_code,
 };
 use orbit_proto::state::KnownRoles;
 use serde_json::{Value, json};
@@ -132,6 +132,7 @@ fn inspection_for(commits: &[&str], candidate: VerifiedCiSigningInput) -> Box<Si
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     })
 }
 
@@ -2982,6 +2983,7 @@ fn operator_inspection_for(
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::Candidate(candidate),
+        vault_ios: ProductDiscovery::None,
     })
 }
 
@@ -3493,7 +3495,281 @@ async fn polar_reconcile_futures_stay_stack_compact(app: Application) {
     let size = std::mem::size_of_val(&fut);
     assert!(
         size < 1024,
-        "reconcile_app_with_options future grew too large for small worker stacks: {size} bytes"
+        "reconcile_app_with_options(Operator) future grew too large for small worker stacks: {size} bytes"
     );
     drop(fut);
+
+    let vault_insp =
+        vault_inspection_for(&[COMMIT_NEW], verified_vault_candidate(COMMIT_NEW, 991, 1));
+    let vault_fut = reconcile_app_with_options(
+        &gateway,
+        ApprovedPolarApp::Vault,
+        Some(AGENT_FRESH),
+        &vault_insp,
+        &opts,
+        || async { Ok(false) },
+    );
+    let vault_size = std::mem::size_of_val(&vault_fut);
+    assert!(
+        vault_size < 1024,
+        "reconcile_app_with_options(Vault) future grew too large for small worker stacks: {vault_size} bytes"
+    );
+    drop(vault_fut);
+}
+
+fn make_inner_vault_ios_zip() -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .unix_permissions(0o644);
+        writer
+            .start_file("Vault.app/Info.plist", opts)
+            .expect("start file");
+        writer
+            .write_all(b"<plist>vault-ios-inner</plist>")
+            .expect("write");
+        writer.finish().expect("finish");
+    }
+    cursor.into_inner()
+}
+
+fn default_outer_vault_ios_zip() -> Vec<u8> {
+    make_outer_operator_ios_zip(
+        "vault-0.36.6-ios-arm64-unsigned.zip",
+        &make_inner_vault_ios_zip(),
+        None,
+    )
+}
+
+fn verified_vault_candidate(commit: &str, run_id: u64, run_attempt: u32) -> VerifiedCiSigningInput {
+    let outer = default_outer_vault_ios_zip();
+    let now = Utc::now();
+    VerifiedCiSigningInput {
+        product: SigningProduct::VaultIos,
+        repository: VAULT_REPOSITORY.into(),
+        repository_id: 109,
+        source_commit: commit.into(),
+        workflow_path: SIGNING_WORKFLOW_PATH.into(),
+        run_id: run_id as i64,
+        run_number: (run_id / 10) as i64,
+        run_attempt,
+        producer_job_id: 5001,
+        producer_job_name: "Apple signing inputs / Build Vault iOS unsigned (ios-arm64)".into(),
+        attest_job_id: 5002,
+        attest_job_name: "Apple signing inputs / Attest Vault iOS unsigned provenance".into(),
+        verify_job_id: 5003,
+        verify_job_name: "Apple signing inputs / Verify Vault iOS unsigned provenance".into(),
+        checks_verdict_job_id: 6001,
+        required_checks_job_id: 6002,
+        artifact_id: 8000 + run_id as i64,
+        artifact_name: format!("apple-signing-verified-vault-ios-arm64-{run_id}-{run_attempt}"),
+        artifact_size_bytes: outer.len() as u64,
+        artifact_digest_sha256: sha256_of(&outer),
+        artifact_created_at: now - TimeDelta::seconds(30),
+        artifact_updated_at: now - TimeDelta::seconds(29),
+    }
+}
+
+fn vault_inspection_for(
+    commits: &[&str],
+    candidate: VerifiedCiSigningInput,
+) -> Box<SigningInspection> {
+    Box::new(SigningInspection {
+        branch_head: commits[0].into(),
+        main_commits: commits.iter().map(|s| (*s).to_owned()).collect(),
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
+        orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
+        operator: ProductDiscovery::None,
+        operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::Candidate(candidate),
+    })
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn vault_ios_prepare_and_deliver_verifies_two_entry_outer_zip_and_gates_multi_app(
+    app: Application,
+) {
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    let inner_zip = make_inner_vault_ios_zip();
+    let expected_inner_sha = sha256_of(&inner_zip);
+    let outer_zip =
+        make_outer_operator_ios_zip("vault-0.36.6-ios-arm64-unsigned.zip", &inner_zip, None);
+
+    // 1. Happy path: exact 2-entry outer ZIP (vault-<ver>-ios-arm64-unsigned.zip + .sha256)
+    //    prepares, stages, delivers, and settles watermark under `auto:vault-ios-arm64:<commit>`.
+    {
+        let raw_params_seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let raw_params_cb = Arc::clone(&raw_params_seen);
+        let agent = Agent::new(move |kind, params| {
+            assert_eq!(kind, action::MACOS_POLAR_RELEASE);
+            raw_params_cb.lock().expect("lock").push(params.clone());
+            let order: PolarOrder =
+                serde_json::from_value(params.clone()).expect("valid PolarOrder");
+            order.validate().expect("order invariants");
+            assert_eq!(order.app(), ApprovedPolarApp::Vault);
+            match &order {
+                PolarOrder::Prepare {
+                    release_id, input, ..
+                } => {
+                    assert_eq!(release_id, &format!("polar-vault-{COMMIT_NEW}"));
+                    assert_eq!(input.sha256, expected_inner_sha);
+                    Ok(ok_prepare_receipt(&order, "140"))
+                }
+                PolarOrder::Deliver { build_number, .. } => {
+                    assert_eq!(build_number, "140");
+                    Ok(ok_deliver_receipt(&order, "140", DeliveryStatus::Installed))
+                }
+            }
+        });
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        setup_nick(
+            &gateway,
+            &agent,
+            true,
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+        )
+        .await;
+
+        let candidate = verified_vault_candidate(COMMIT_NEW, 890, 1);
+        let inspection = vault_inspection_for(&[COMMIT_NEW, COMMIT_OLD], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("vault input");
+        assert_eq!(input.app, ApprovedPolarApp::Vault);
+        assert_eq!(
+            input.idempotency_key,
+            format!("auto:vault-ios-arm64:{COMMIT_NEW}")
+        );
+        let hub = hub_caller(&gateway).await.expect("hub");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+        idb::store(
+            &NewRecord {
+                caller: &hub.idempotency_scope,
+                scope: action::MACOS_POLAR_RELEASE,
+                key: &idempotency_key_for(ApprovedPolarApp::Vault, COMMIT_NEW),
+                fingerprint: &format!("polar-vault:{COMMIT_NEW}"),
+                secret_verifier: None,
+                operation_id: op.id,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("store idb");
+
+        let insp_for_reval = inspection.clone();
+        let cand_for_reval = candidate.clone();
+        let outer_for_dl = outer_zip.clone();
+        let finished = operations::run_and_wait(&gateway, op.clone(), move |state| {
+            run_polar_operation(
+                state,
+                op.id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_commit, _run_id, _attempt, _artifact_id| {
+                    let insp = insp_for_reval.clone();
+                    let cand = cand_for_reval.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
+                },
+                move |_cand| {
+                    let bytes = outer_for_dl.clone();
+                    async move { Ok(write_downloaded_outer_zip(&bytes)) }
+                },
+            )
+        })
+        .await
+        .expect("vault polar operation join");
+
+        assert_eq!(finished.status, Status::Succeeded, "{finished:?}");
+        let delivered: DeliveredStepRecord =
+            serde_json::from_value(finished.result.expect("result")).expect("delivered record");
+        assert_eq!(delivered.app, ApprovedPolarApp::Vault);
+        assert_eq!(delivered.build_number, "140");
+        assert_eq!(delivered.status, DeliveryStatus::Installed);
+        assert!(!delivered.app_launched);
+
+        let wm = settled_watermark_for(ApprovedPolarApp::Vault)
+            .await
+            .expect("vault watermark")
+            .expect("vault watermark present");
+        assert_eq!(wm.source_commit, COMMIT_NEW);
+        assert_eq!(wm.run_id, 890);
+        assert_eq!(wm.run_attempt, 1);
+
+        let seen = raw_params_seen.lock().expect("lock");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["app"], "vault");
+        assert_eq!(seen[1]["app"], "vault");
+
+        let bad_sidecar = make_outer_operator_ios_zip(
+            "vault-0.36.6-ios-arm64-unsigned.zip",
+            &inner_zip,
+            Some((
+                "vault-0.36.6-ios-arm64-unsigned.zip.sha256",
+                format!("{}  vault-0.36.6-ios-arm64-unsigned.zip\n", "0".repeat(64)),
+            )),
+        );
+        let bad_file = write_downloaded_outer_zip(&bad_sidecar);
+        assert!(
+            extract_ios_unsigned_zip(ApprovedPolarApp::Vault, bad_file.file.path()).is_err(),
+            "corrupt Vault .sha256 sidecar must be rejected"
+        );
+        let wrong_prefix =
+            make_outer_operator_ios_zip("operator-0.36.6-ios-arm64-unsigned.zip", &inner_zip, None);
+        let wrong_prefix_file = write_downloaded_outer_zip(&wrong_prefix);
+        assert!(
+            extract_ios_unsigned_zip(ApprovedPolarApp::Vault, wrong_prefix_file.file.path())
+                .is_err(),
+            "operator-prefixed ZIP must be rejected for Vault"
+        );
+    }
+
+    // 2. Rolling-upgrade capability gate: Vault requires `macos.polar_release.multi_app`.
+    let agent = Agent::new(move |_kind, _params| unreachable!());
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+    set_nick_capabilities(&gateway, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
+    assert!(matches!(
+        check_polar_host_ready_for(&gateway, ApprovedPolarApp::Vault, Some(AGENT_FRESH))
+            .await
+            .expect("vault readiness"),
+        PolarHostReadiness::AgentOutdated(msg) if msg.contains(POLAR_MULTI_APP_CAPABILITY)
+    ));
+    set_nick_capabilities(
+        &gateway,
+        vec![
+            POLAR_CI_ARTIFACT_CAPABILITY.into(),
+            POLAR_MULTI_APP_CAPABILITY.into(),
+        ],
+    );
+    assert_eq!(
+        check_polar_host_ready_for(&gateway, ApprovedPolarApp::Vault, Some(AGENT_FRESH))
+            .await
+            .expect("vault readiness upgraded"),
+        PolarHostReadiness::Ready
+    );
 }

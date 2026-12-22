@@ -619,6 +619,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -641,9 +642,10 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                         SigningProduct::CommanderIos
                         | SigningProduct::Annotator
                         | SigningProduct::Operator
-                        | SigningProduct::OperatorIos => {
+                        | SigningProduct::OperatorIos
+                        | SigningProduct::VaultIos => {
                             unreachable!(
-                                "no CommanderIos/Annotator/Operator/OperatorIos in this test"
+                                "no CommanderIos/Annotator/Operator/OperatorIos/VaultIos in this test"
                             )
                         }
                     };
@@ -782,6 +784,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault_ios: ProductDiscovery::None,
             };
             reconcile(
                 &gateway,
@@ -867,6 +870,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -886,8 +890,11 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     SigningProduct::CommanderIos
                     | SigningProduct::Annotator
                     | SigningProduct::Operator
-                    | SigningProduct::OperatorIos => {
-                        unreachable!("no CommanderIos/Annotator/Operator/OperatorIos in this test")
+                    | SigningProduct::OperatorIos
+                    | SigningProduct::VaultIos => {
+                        unreachable!(
+                            "no CommanderIos/Annotator/Operator/OperatorIos/VaultIos in this test"
+                        )
                     }
                 };
                 let dir = dir.to_path_buf();
@@ -925,6 +932,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -1045,6 +1053,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     let outcome = reconcile(
@@ -1109,6 +1118,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile(
         &gateway,
@@ -1450,6 +1460,7 @@ async fn automation_gating_blocks_when_disabled_paused_unadopted_or_during_self_
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let gateway_ref = gateway.clone();
     let db_path_ref = db_path.clone();
@@ -1819,6 +1830,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -1924,6 +1936,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2003,6 +2016,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     reconcile_with_policy(
         &gateway,
@@ -2119,6 +2133,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2161,6 +2176,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2208,6 +2224,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome_0 = reconcile_with_policy(
         &gateway,
@@ -2309,6 +2326,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -2554,6 +2572,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let post_outcome = reconcile_with_policy(
         &gateway,
@@ -3114,6 +3133,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -3211,6 +3231,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault_ios: ProductDiscovery::None,
             };
             reconcile_products(
                 &gateway,
@@ -3270,6 +3291,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         reconcile_products(
             &gateway,
@@ -3318,6 +3340,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         reconcile_products(
             &gateway,
@@ -3452,6 +3475,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 1. No published Chromium record yet:
@@ -3479,7 +3503,8 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
                 | SigningProduct::CommanderIos
                 | SigningProduct::Annotator
                 | SigningProduct::Operator
-                | SigningProduct::OperatorIos => unreachable!(),
+                | SigningProduct::OperatorIos
+                | SigningProduct::VaultIos => unreachable!(),
             };
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -3557,6 +3582,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         let res = reconcile_products(
             &gateway,
@@ -4142,6 +4168,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     const ZERO_SCHEDULE: &[Duration] = &[Duration::from_secs(0)];
@@ -4366,6 +4393,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     let outcome = reconcile_products(
@@ -4428,6 +4456,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let hub = hub_caller(&gateway).await.unwrap();
     let proof_old_key = idempotency_key(SigningProduct::Commander, PROOF_OLD);
@@ -4701,6 +4730,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
@@ -4847,6 +4877,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 2a. Loose permissions (0644) -> terminal OUTPUT_MISMATCH:
@@ -5181,6 +5212,7 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let out = reconcile_products(
         &gateway,
@@ -5272,6 +5304,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 1. Arbitrary legacy/unsigned commit on mini (not 13e0444d and no retained signed record) -> REFUSED.
@@ -5472,6 +5505,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 4. After migration, re-admitting old 13e0444d baseline is PERMANENTLY REFUSED!
@@ -5681,6 +5715,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 1. While tool.status is "updating" or "installing", signing MUST still be blocked.
@@ -5817,6 +5852,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 3. After migration, rolled-back 13e0444d baseline is PERMANENTLY BARRED even with intact confirmed_intent.
@@ -6537,6 +6573,7 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 1. Mini behind `target_agent_sha` (`COMMIT_1` vs `COMMIT_2`) -> WaitForPresence.
@@ -6771,6 +6808,7 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         for _ in 0..2 {
             reconcile(

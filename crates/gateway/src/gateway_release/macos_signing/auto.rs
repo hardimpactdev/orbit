@@ -332,6 +332,10 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         orbit_proto::polar_release::ApprovedPolarApp::Operator,
     )
     .await?;
+    let vault_ios = crate::gateway_release::polar::settled_watermark_for(
+        orbit_proto::polar_release::ApprovedPolarApp::Vault,
+    )
+    .await?;
     Ok(SigningSettledWatermarks {
         agent_station: latest_settled_watermark(
             caller_scope.as_deref(),
@@ -358,6 +362,7 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         operator: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Operator)
             .await?,
         operator_ios,
+        vault_ios,
     })
 }
 
@@ -840,7 +845,7 @@ pub(crate) fn extract_and_bind_artifact_zip(
         }
         SigningProduct::Annotator => extract_annotator_outer_zip(candidate, &mut archive),
         SigningProduct::Operator => extract_operator_outer_zip(candidate, &mut archive),
-        SigningProduct::CommanderIos | SigningProduct::OperatorIos => {
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos | SigningProduct::VaultIos => {
             Err(SignError::PolicyViolation(format!(
                 "{} signing inputs are orchestrated by Polar release, not mini signing",
                 candidate.product.id()
@@ -3710,7 +3715,7 @@ pub(crate) async fn check_signing_fleet_ready(
                 });
             }
         }
-        SigningProduct::CommanderIos | SigningProduct::OperatorIos => {
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos | SigningProduct::VaultIos => {
             return Ok(SigningFleetReadiness::NotConfigured {
                 code: error_code::POLICY_VIOLATION,
                 message: format!(
