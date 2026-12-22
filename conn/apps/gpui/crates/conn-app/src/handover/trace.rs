@@ -7,6 +7,11 @@
 //! [`install_cef_host_diagnostics`] names for the hosts Commander launches; every host session
 //! that ends is noted here as `cef_host_ended clean=… views=… phase=… reason=…`, with the
 //! reason reduced to a short token that carries no path or URL.
+//!
+//! The panel service keeps its own lifecycle log the same way, `logs/panel-service.log`, which
+//! [`install_panel_service_diagnostics`] names for the services Commander starts; every service
+//! connection Commander loses is noted here as `panel_service_lost pid=… reason=… error=…`, both
+//! values drawn from closed sets of fixed labels (never error text).
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -17,6 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_BYTES: u64 = 64 * 1024;
 /// The CEF host's own lifecycle log, beside `handover.log`.
 const CEF_HOST_LOG: &str = "cef-host.log";
+/// The panel service's own lifecycle log, beside `handover.log`.
+const PANEL_SERVICE_LOG: &str = "panel-service.log";
 /// The longest `reason` a `cef_host_ended` line carries.
 const MAX_REASON_CHARS: usize = 96;
 
@@ -78,6 +85,48 @@ fn configure_cef_host_diagnostics(runtime: &conn_web::host_runtime::HostRuntime,
             note_at(&handover, cef_host_ended(ended));
         },
     )));
+}
+
+/// Names `panel-service.log` beside the handover log as the lifecycle log of every panel service
+/// this process starts, and notes every lost service connection in the handover log. Unit tests
+/// change nothing unless `CONN_GPUI_CONFIG_DIR` is set. Nothing connects here: the service still
+/// starts only for a bridge panel, and never where [`conn_panel_browser::panel_service::disabled`]
+/// says so.
+pub(crate) fn install_panel_service_diagnostics() {
+    if let Some(dir) = log_path().as_deref().and_then(Path::parent) {
+        configure_panel_service_diagnostics(conn_panel_browser::panel_service::runtime(), dir);
+    }
+}
+
+/// [`install_panel_service_diagnostics`] for `runtime`, with its logs in `logs_dir`.
+fn configure_panel_service_diagnostics(
+    runtime: &conn_panel_browser::panel_service::PanelServiceRuntime,
+    logs_dir: &Path,
+) {
+    // The service opens its log but never creates its folder.
+    let made = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(logs_dir);
+    if made.is_ok() {
+        runtime.set_service_log_file(Some(logs_dir.join(PANEL_SERVICE_LOG)));
+    }
+    let handover = logs_dir.join("handover.log");
+    runtime.set_lost_hook(Some(Arc::new(
+        move |report: &conn_panel_browser::panel_service::LostReport| {
+            note_at(&handover, panel_service_lost(report));
+        },
+    )));
+}
+
+/// `panel_service_lost pid=<pid> reason=<side> error=<kind>`: fixed labels only.
+fn panel_service_lost(report: &conn_panel_browser::panel_service::LostReport) -> String {
+    format!(
+        "panel_service_lost pid={} reason={} error={}",
+        report.pid,
+        report.side.label(),
+        report.kind.label()
+    )
 }
 
 /// `cef_host_ended clean=<bool> views=<n> phase=<phase> reason=<token>`.
@@ -241,6 +290,79 @@ mod tests {
         // Nothing runs: a lost host of no session changes nothing and notes nothing.
         runtime.host_lost(1, "gone");
         assert!(!logs.join("handover.log").exists());
+    }
+
+    #[test]
+    fn handover_wires_the_panel_service_log_beside_the_handover_log() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let logs = temp.path().join("logs");
+        let runtime = conn_panel_browser::panel_service::PanelServiceRuntime::new();
+        configure_panel_service_diagnostics(&runtime, &logs);
+        assert_eq!(
+            runtime.service_log_file(),
+            Some(logs.join("panel-service.log"))
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&logs).expect("logs").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "the folder the service's log goes in");
+        }
+        // Wiring starts nothing.
+        assert!(!runtime.started());
+    }
+
+    #[test]
+    fn handover_notes_allowlisted_panel_service_lost_lines() {
+        use conn_panel_browser::panel_service::{LinkErrorKind, LostReport, LostSide};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("logs").join("handover.log");
+        let sides = [LostSide::ReaderEnded, LostSide::WriterFailed];
+        let kinds = [
+            LinkErrorKind::Disconnected,
+            LinkErrorKind::TimedOut,
+            LinkErrorKind::Cancelled,
+            LinkErrorKind::Codec,
+            LinkErrorKind::Malformed,
+            LinkErrorKind::Io,
+            LinkErrorKind::Other,
+        ];
+        for side in sides {
+            for kind in kinds {
+                note_at(
+                    &path,
+                    panel_service_lost(&LostReport {
+                        pid: 42,
+                        side,
+                        kind,
+                    }),
+                );
+            }
+        }
+        let text = std::fs::read_to_string(&path).expect("read");
+        const REASONS: [&str; 2] = ["reader_ended", "writer_failed"];
+        const ERRORS: [&str; 7] = [
+            "disconnected",
+            "timed_out",
+            "cancelled",
+            "codec",
+            "malformed",
+            "io",
+            "other",
+        ];
+        let mut lines = 0;
+        for line in text.lines() {
+            lines += 1;
+            let (_, event) = line.split_once(" pid=").expect("pid");
+            let rest = event
+                .split_once(" panel_service_lost pid=42 reason=")
+                .expect("panel_service_lost")
+                .1;
+            let (reason, error) = rest.split_once(" error=").expect("error");
+            assert!(REASONS.contains(&reason), "{line}");
+            assert!(ERRORS.contains(&error), "{line}");
+        }
+        assert_eq!(lines, sides.len() * kinds.len());
     }
 
     #[test]

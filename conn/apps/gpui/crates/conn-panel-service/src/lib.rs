@@ -20,6 +20,8 @@
 //! - [`client`]: Commander's side: [`client::PanelServiceClient::connect_or_start`] attaches to
 //!   the running service, or starts one, replacing a service of another protocol or build.
 //! - [`channel`]: the build channel and the socket directory it implies.
+//! - [`lifelog`]: the service's own lifecycle log (`--log-file`), with no URL, token or error
+//!   text in it.
 //!
 //! The crate links no GPUI and no Chromium, and holds no `unsafe`: the socket, peer
 //! authentication, lock and process spawning are `conn-web`'s.
@@ -34,6 +36,8 @@ pub mod client;
 pub mod daemon;
 #[cfg(target_os = "macos")]
 pub mod http;
+#[cfg(target_os = "macos")]
+pub mod lifelog;
 #[cfg(target_os = "macos")]
 mod mcp;
 #[cfg(target_os = "macos")]

@@ -270,7 +270,7 @@ pub(super) fn target(
     port
 }
 
-fn send_body(url: &str) -> Value {
+pub(super) fn send_body(url: &str) -> Value {
     json!({ "method": "GET", "url": url, "headers": [], "body": null })
 }
 
@@ -366,7 +366,7 @@ fn bridged(upstream: &str) -> SessionConfig {
     config
 }
 
-fn store_config(root: &Path, environment: &str, project: &str) -> SessionConfig {
+pub(super) fn store_config(root: &Path, environment: &str, project: &str) -> SessionConfig {
     let mut config = config(None);
     config.registration_id = Some("api-addon".into());
     config.requests_store_trusted = true;
@@ -501,6 +501,73 @@ pub(super) fn api_send_survives_a_killed_shell_and_observations_follow_their_own
     });
     shutdown(client);
     wait_gone(service_pid, Duration::from_secs(10));
+}
+
+pub(super) fn a_burst_of_api_observations_never_evicts_the_shell() {
+    let dir = scratch();
+    let root = dir.path().join("store");
+    std::fs::create_dir_all(&root).expect("root");
+    let mut observing = store_config(&root, "env-a", "p1");
+    observing.observe_api_responses = true;
+    let mut client = connect(&options(dir.path()));
+    let session = create(&mut client, observing);
+    let echo = target(Duration::ZERO, "200 OK", "", vec![b'o'; 4096]);
+    let url = format!("http://127.0.0.1:{echo}/burst");
+
+    // The shell reads nothing for a moment (well within the write timeout) while the page sends
+    // far more requests than the shell's queue holds notices of.
+    let started = Instant::now();
+    let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let burst: Vec<JoinHandle<()>> = (0..16)
+        .map(|_| {
+            let session = session.clone();
+            let url = url.clone();
+            let completed = std::sync::Arc::clone(&completed);
+            std::thread::spawn(move || {
+                while started.elapsed() < Duration::from_millis(1200)
+                    && completed.load(std::sync::atomic::Ordering::Acquire) < 900
+                {
+                    let (status, _) = call(&session, "POST", "/api/send", &send_body(&url));
+                    assert_eq!(status, 200, "the page is served throughout");
+                    completed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            })
+        })
+        .collect();
+    for thread in burst {
+        thread.join().expect("burst");
+    }
+    let completed = completed.load(std::sync::atomic::Ordering::Acquire);
+    assert!(
+        completed > super::OUTBOUND_QUEUE + 64,
+        "the burst outran the queue ({completed})"
+    );
+
+    // Reading again: what was queued arrives, the overflow was dropped, the shell stayed.
+    let mut observed = 0usize;
+    loop {
+        match client.recv(ReadLimit::new(
+            Instant::now() + Duration::from_millis(700),
+            None,
+        )) {
+            Ok(ServiceToShell::ApiResponseObserved { .. }) => observed += 1,
+            Ok(other) => panic!("unexpected: {other:?}"),
+            Err(ClientError::TimedOut(_)) => break,
+            Err(err) => panic!("the shell was evicted after {observed} notices: {err}"),
+        }
+    }
+    assert!(
+        observed > 0 && observed < completed,
+        "some notices arrived and the overflow was dropped ({observed}/{completed})"
+    );
+    // Still the active shell: it is answered and observes the next response.
+    attach_with(&mut client, session.session_id, None);
+    let (status, _) = call(&session, "POST", "/api/send", &send_body(&url));
+    assert_eq!(status, 200, "answered after the burst");
+    recv_where(&mut client, Duration::from_secs(5), |m| {
+        matches!(m, ServiceToShell::ApiResponseObserved { .. })
+    });
+    shutdown(client);
 }
 
 pub(super) fn api_send_screens_the_hub_and_never_follows_redirects() {

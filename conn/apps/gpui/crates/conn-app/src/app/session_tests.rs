@@ -1151,30 +1151,101 @@ fn host_quit_mode_follows_how_a_handover_ends(cx: &mut TestAppContext) {
     });
 }
 
-/// A link to a pretend panel service that records how it was let go.
+/// A link to a pretend panel service that records how it was let go: `detach` when its
+/// connection is closed without `ShutdownService`, `shutdown` when it was asked to stop and
+/// waited for.
 struct QuitLink(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
 
-impl conn_panel_browser::panel_service::ServiceLink for QuitLink {
-    fn send(
-        &mut self,
-        _command: &conn_panel_browser::panel_service::ShellToService,
-    ) -> Result<(), String> {
-        Ok(())
-    }
+/// The pretend connection both halves and the control share.
+#[derive(Default)]
+struct QuitWire {
+    closed: std::sync::atomic::AtomicBool,
+    asked_to_stop: std::sync::atomic::AtomicBool,
+    reported: std::sync::atomic::AtomicBool,
+}
 
+struct QuitReader(std::sync::Arc<QuitWire>);
+
+impl conn_panel_browser::panel_service::LinkReader for QuitReader {
     fn recv(
         &mut self,
-        wait: std::time::Duration,
     ) -> Result<
         conn_panel_browser::panel_service::ServiceToShell,
         conn_panel_browser::panel_service::LinkError,
     > {
-        std::thread::sleep(wait);
-        Err(conn_panel_browser::panel_service::LinkError::Timeout)
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.0.closed.load(Ordering::Acquire) {
+                return Err(conn_panel_browser::panel_service::LinkError::new(
+                    conn_panel_browser::panel_service::LinkErrorKind::Disconnected,
+                    "closed",
+                ));
+            }
+            // The service answers `ShutdownService` once.
+            if self.0.asked_to_stop.load(Ordering::Acquire)
+                && !self.0.reported.swap(true, Ordering::AcqRel)
+            {
+                return Ok(conn_panel_browser::panel_service::ServiceToShell::ServiceExiting);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+struct QuitWriter(std::sync::Arc<QuitWire>);
+
+impl conn_panel_browser::panel_service::LinkWriter for QuitWriter {
+    fn send(
+        &mut self,
+        command: &conn_panel_browser::panel_service::ShellToService,
+    ) -> Result<(), conn_panel_browser::panel_service::LinkError> {
+        if *command == conn_panel_browser::panel_service::ShellToService::ShutdownService {
+            self.0
+                .asked_to_stop
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+struct QuitControl {
+    wire: std::sync::Arc<QuitWire>,
+    log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl conn_panel_browser::panel_service::LinkControl for QuitControl {
+    fn disconnect(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.wire.closed.swap(true, Ordering::AcqRel)
+            && !self.wire.asked_to_stop.load(Ordering::Acquire)
+        {
+            self.log.lock().expect("log").push("detach");
+        }
     }
 
+    fn wait_exit(&self) {
+        self.disconnect();
+        self.log.lock().expect("log").push("shutdown");
+    }
+}
+
+impl conn_panel_browser::panel_service::ServiceLink for QuitLink {
     fn service_pid(&self) -> u32 {
         1
+    }
+
+    fn split(
+        self: Box<Self>,
+    ) -> Result<
+        conn_panel_browser::panel_service::LinkHalves,
+        conn_panel_browser::panel_service::LinkError,
+    > {
+        let wire = std::sync::Arc::new(QuitWire::default());
+        Ok(conn_panel_browser::panel_service::LinkHalves {
+            reader: Box::new(QuitReader(std::sync::Arc::clone(&wire))),
+            writer: Box::new(QuitWriter(std::sync::Arc::clone(&wire))),
+            control: Box::new(QuitControl { wire, log: self.0 }),
+        })
     }
 
     fn detach(self: Box<Self>) {

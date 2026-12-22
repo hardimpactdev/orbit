@@ -25,7 +25,14 @@
 //!   left, backs that up). `SO_SNDTIMEO` alone would not do: inside one call it restarts
 //!   whenever the peer drains a little, and xnu ignores `MSG_DONTWAIT` here, so a peer reading a
 //!   few bytes at a time could hold a frame forever. A send that runs out of time fails with
-//!   [`IpcError::Disconnected`]; the frame is then cut, so drop the connection.
+//!   [`IpcError::Disconnected`].
+//! - **Poisoning.** A send or receive that fails after the first byte of a frame went out or came
+//!   in leaves the stream mid-frame, where it can never be framed again. The connection is then
+//!   poisoned: it is shut down both ways, the call returns its own error, and every later send or
+//!   receive on it or on any clone ([`Connection::try_clone`]) fails with
+//!   [`IpcError::Poisoned`]. A read that times out or is cancelled before a byte of the frame
+//!   arrived leaves the stream aligned and may be retried; so does a whole frame refused for what
+//!   it holds (reserved header bytes, descriptors that do not match its header).
 //! - Reads can carry an absolute deadline and a cancel flag too ([`ReadLimit`],
 //!   [`Connection::recv_limited`], [`Connection::handshake_limited`]): before every `recvmsg`
 //!   the socket is polled for `POLLIN` in short slices, so neither a peer that never answers nor
@@ -56,6 +63,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -622,6 +630,8 @@ pub struct Connection {
     write_timeout: Option<Duration>,
     /// `SO_SNDTIMEO` may be set on the socket (the option is shared with every clone).
     send_timeout_set: bool,
+    /// Set once a send or receive was cut mid-frame; shared with every clone.
+    poisoned: Arc<AtomicBool>,
 }
 
 /// What a client's first frame asked of the server ([`Connection::accept_preamble`]).
@@ -647,7 +657,31 @@ impl Connection {
             peer,
             write_timeout: None,
             send_timeout_set: false,
+            poisoned: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Whether a send or receive on this connection or a clone was cut mid-frame (see the module
+    /// docs): every later one fails with [`IpcError::Poisoned`].
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    fn check_poisoned(&self) -> Result<(), IpcError> {
+        if self.is_poisoned() {
+            Err(IpcError::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Marks the stream cut mid-frame and shuts it down both ways, so the peer and every clone
+    /// see it end, then hands back `err`, the failure that cut it.
+    fn poison(&self, err: IpcError) -> IpcError {
+        self.poisoned.store(true, Ordering::Release);
+        self.shutdown();
+        err
     }
 
     /// The authenticated peer.
@@ -682,6 +716,7 @@ impl Connection {
             write_timeout: self.write_timeout,
             // The option is shared: the clone cannot know whether it is set.
             send_timeout_set: true,
+            poisoned: Arc::clone(&self.poisoned),
         })
     }
 
@@ -700,7 +735,8 @@ impl Connection {
 
     /// Sets how long each [`Connection::send`] may take in all, from its first write to its
     /// last; `None` waits forever. A send that runs out of time fails with
-    /// [`IpcError::Disconnected`] and leaves the stream cut mid-frame: drop the connection.
+    /// [`IpcError::Disconnected`]; once part of its frame was written, the connection is
+    /// poisoned (see the module docs).
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
         self.write_timeout = timeout;
     }
@@ -727,7 +763,8 @@ impl Connection {
     /// # Errors
     ///
     /// [`IpcError::Codec`] for a payload over the size limit, [`IpcError::Disconnected`] when the
-    /// peer is gone, or the I/O error.
+    /// peer is gone, [`IpcError::Poisoned`] after an earlier cut frame, or the I/O error. A
+    /// failure after part of the frame was written poisons the connection.
     pub fn send(&mut self, payload: &[u8], fd: Option<BorrowedFd<'_>>) -> Result<(), IpcError> {
         let deadline = self.write_timeout.map(|timeout| Instant::now() + timeout);
         self.send_until(payload, fd, deadline)
@@ -740,13 +777,14 @@ impl Connection {
     /// # Errors
     ///
     /// As [`Connection::send`]; [`IpcError::Disconnected`] also when the deadline passes before
-    /// the whole frame is written (the stream is then cut mid-frame: drop the connection).
+    /// the whole frame is written (once part of it was, the connection is poisoned).
     pub fn send_until(
         &mut self,
         payload: &[u8],
         fd: Option<BorrowedFd<'_>>,
         deadline: Option<Instant>,
     ) -> Result<(), IpcError> {
+        self.check_poisoned()?;
         if payload.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::Codec(conn_web_proto::CodecError::TooLarge(
                 payload.len(),
@@ -766,7 +804,9 @@ impl Connection {
             None => {}
             Some(_) => self.send_timeout_set = true,
         }
-        send_frame(&self.stream, &header, payload, raw_fd, deadline)
+        let mut sent = 0usize;
+        send_frame(&self.stream, &header, payload, raw_fd, deadline, &mut sent)
+            .map_err(|err| if sent > 0 { self.poison(err) } else { err })
     }
 
     /// Receives the next message.
@@ -775,7 +815,9 @@ impl Connection {
     ///
     /// [`IpcError::Disconnected`] when the peer closed the connection between messages,
     /// [`IpcError::Malformed`] for a truncated or ill-formed message (its descriptors are closed),
-    /// or the I/O error (a timeout as [`io::ErrorKind::WouldBlock`]).
+    /// [`IpcError::Poisoned`] after an earlier cut frame, or the I/O error (a timeout as
+    /// [`io::ErrorKind::WouldBlock`]). A failure after part of a frame was read poisons the
+    /// connection; a whole frame refused for what it holds leaves it aligned on the next one.
     pub fn recv(&mut self) -> Result<Received, IpcError> {
         self.recv_limited(ReadLimit::default())
     }
@@ -786,12 +828,30 @@ impl Connection {
     /// # Errors
     ///
     /// As [`Connection::recv`]; [`IpcError::TimedOut`] once the deadline passes and
-    /// [`IpcError::Cancelled`] once the flag is set. A frame cut short that way leaves the stream
-    /// mid-frame: drop the connection.
+    /// [`IpcError::Cancelled`] once the flag is set. Before the frame's first byte arrived either
+    /// may be retried; after it, the connection is poisoned. Never resumes a partial frame.
     pub fn recv_limited(&mut self, limit: ReadLimit<'_>) -> Result<Received, IpcError> {
+        self.check_poisoned()?;
+        let mut progress = FrameProgress::default();
+        self.recv_frame(limit, &mut progress).map_err(|err| {
+            if progress.consumed > 0 && !progress.complete {
+                self.poison(err)
+            } else {
+                err
+            }
+        })
+    }
+
+    /// One frame for [`Connection::recv_limited`], recording in `progress` how far it got.
+    fn recv_frame(
+        &self,
+        limit: ReadLimit<'_>,
+        progress: &mut FrameProgress,
+    ) -> Result<Received, IpcError> {
         let mut fds = Vec::new();
         let mut header = [0u8; HEADER_LEN];
-        match recv_exact(self.stream.as_fd(), &mut header, &mut fds, limit)? {
+        let consumed = &mut progress.consumed;
+        match recv_exact(self.stream.as_fd(), &mut header, &mut fds, limit, consumed)? {
             0 => return Err(IpcError::Disconnected),
             n if n < HEADER_LEN => return Err(IpcError::Malformed("truncated header")),
             _ => {}
@@ -805,9 +865,11 @@ impl Connection {
         // Read the whole frame before judging the rest of the header, so a refused message
         // leaves the stream aligned on the next one.
         let mut payload = vec![0u8; len];
-        if recv_exact(self.stream.as_fd(), &mut payload, &mut fds, limit)? < len {
+        if recv_exact(self.stream.as_fd(), &mut payload, &mut fds, limit, consumed)? < len {
             return Err(IpcError::Malformed("truncated payload"));
         }
+        // The whole frame is in: what follows refuses it but leaves the stream aligned.
+        progress.complete = true;
         let declared = header[4];
         if header[5..] != [0, 0, 0] {
             return Err(IpcError::Malformed("reserved header bytes"));
@@ -1023,6 +1085,15 @@ impl AsFd for Connection {
     }
 }
 
+/// How far one [`Connection::recv_limited`] got into its frame.
+#[derive(Default)]
+struct FrameProgress {
+    /// Bytes of the frame taken off the socket.
+    consumed: usize,
+    /// Header and payload were read whole.
+    complete: bool,
+}
+
 /// `CMSG_SPACE` for `count` descriptors.
 fn cmsg_space(count: usize) -> usize {
     let bytes = u32::try_from(count * size_of::<RawFd>()).unwrap_or(u32::MAX);
@@ -1097,6 +1168,7 @@ fn send_frame(
     payload: &[u8],
     fd: Option<RawFd>,
     deadline: Option<Instant>,
+    sent: &mut usize,
 ) -> Result<(), IpcError> {
     let socket = stream.as_fd();
     // With a deadline, each write is cut to what `POLLOUT` promises fits.
@@ -1108,8 +1180,7 @@ fn send_frame(
     // `u64` storage keeps the control buffer aligned for `cmsghdr`.
     let mut control = [0u64; 4];
     let total = HEADER_LEN + payload.len();
-    let mut sent = 0usize;
-    while sent < total {
+    while *sent < total {
         if let Some(deadline) = deadline {
             // Absolute: whatever earlier writes took comes out of what is left.
             if !wait_writable(socket, deadline)? {
@@ -1133,10 +1204,10 @@ fn send_frame(
             },
         ];
         let mut iov_count = 0usize;
-        if sent < HEADER_LEN {
-            let len = (HEADER_LEN - sent).min(budget);
+        if *sent < HEADER_LEN {
+            let len = (HEADER_LEN - *sent).min(budget);
             iov[0] = libc::iovec {
-                iov_base: header[sent..].as_ptr().cast_mut().cast(),
+                iov_base: header[*sent..].as_ptr().cast_mut().cast(),
                 iov_len: len,
             };
             budget -= len;
@@ -1154,7 +1225,7 @@ fn send_frame(
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = iov.as_mut_ptr();
         msg.msg_iovlen = libc::c_int::try_from(iov_count).unwrap_or(0);
-        if let (0, Some(fd)) = (sent, fd) {
+        if let (0, Some(fd)) = (*sent, fd) {
             let space = cmsg_space(1);
             msg.msg_control = control.as_mut_ptr().cast();
             msg.msg_controllen = libc::socklen_t::try_from(space).unwrap_or(0);
@@ -1185,7 +1256,7 @@ fn send_frame(
                 _ => return Err(err.into()),
             }
         }
-        sent += usize::try_from(n).unwrap_or(0);
+        *sent += usize::try_from(n).unwrap_or(0);
     }
     Ok(())
 }
@@ -1232,12 +1303,14 @@ fn wait_readable(socket: BorrowedFd<'_>, limit: ReadLimit<'_>) -> Result<(), Ipc
 }
 
 /// Fills `buf` from the socket, collecting every descriptor that arrives into `fds` (closed on
-/// close-on-exec). Returns the bytes read: less than `buf.len()` only at end of stream.
+/// close-on-exec). Returns the bytes read: less than `buf.len()` only at end of stream. Every
+/// byte taken off the socket is added to `consumed`, also when the call then fails.
 fn recv_exact(
     socket: BorrowedFd<'_>,
     buf: &mut [u8],
     fds: &mut Vec<OwnedFd>,
     limit: ReadLimit<'_>,
+    consumed: &mut usize,
 ) -> Result<usize, IpcError> {
     let mut filled = 0usize;
     while filled < buf.len() {
@@ -1268,6 +1341,8 @@ fn recv_exact(
                 _ => return Err(err.into()),
             }
         }
+        let read = usize::try_from(n).unwrap_or(0);
+        *consumed += read;
         let mut malformed = None;
         // SAFETY: after `recvmsg`, `msg.msg_control`/`msg_controllen` describe the control data
         // the kernel wrote into `control`; `CMSG_FIRSTHDR`/`CMSG_NXTHDR` stay within it. Each
@@ -1299,10 +1374,10 @@ fn recv_exact(
         if let Some(reason) = malformed {
             return Err(IpcError::Malformed(reason));
         }
-        if n == 0 {
+        if read == 0 {
             return Ok(filled);
         }
-        filled += usize::try_from(n).unwrap_or(0);
+        filled += read;
     }
     Ok(filled)
 }

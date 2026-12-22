@@ -57,6 +57,11 @@ pub enum IpcError {
     /// The peer closed the connection between messages.
     #[error("peer disconnected")]
     Disconnected,
+    /// An earlier send or receive on this connection (or a clone of it) failed in the middle of
+    /// a frame, so the stream can no longer be framed: it was shut down, and every later send
+    /// and receive fails with this.
+    #[error("the stream was cut mid-frame")]
+    Poisoned,
     /// The peer sent an ill-formed frame; any descriptors it carried were closed.
     #[error("malformed message: {0}")]
     Malformed(&'static str),

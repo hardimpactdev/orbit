@@ -11,7 +11,9 @@
 //! - **Back-pressure.** The core never waits for a shell: replies go to a bounded queue
 //!   ([`OUTBOUND_QUEUE`]) that the writer thread drains, each message written by an absolute
 //!   [`WRITE_TIMEOUT`]. A full queue or a write past its deadline evicts that shell; its
-//!   sessions start their disconnect grace and the service keeps serving.
+//!   sessions start their disconnect grace and the service keeps serving. Only an
+//!   `ApiResponseObserved` notice that finds the queue full is dropped instead: it is advisory,
+//!   and a burst of page traffic must never evict a shell that reads.
 //! - **Forwarding.** A page's `/conn/*` request goes to the shell attached to its session. While
 //!   none is, it waits in the session's FIFO grace queue ([`RelayLimits`]) with the upstream and
 //!   context keys it was made under; `AttachSession` re-checks the page's grant and both keys
@@ -40,6 +42,7 @@
 
 use crate::channel::channel_name;
 use crate::http::{BridgeServer, HttpLimits, validate_config};
+use crate::lifelog::{ErrorCategory, LostReason, ServiceLog};
 use crate::mcp::McpHost;
 use crate::nodes::Relay;
 use crate::overrides::NodesOverrides;
@@ -115,6 +118,8 @@ pub struct DaemonConfig {
     pub nodes: NodesOverrides,
     /// Polled by the core: `true` stops the service (the `SIGTERM` flag).
     pub terminate_requested: fn() -> bool,
+    /// The lifecycle log (`--log-file`); disabled by default.
+    pub log: ServiceLog,
 }
 
 impl DaemonConfig {
@@ -132,6 +137,7 @@ impl DaemonConfig {
             hub: Arc::new(HubIdentity::default()),
             nodes: NodesOverrides::default(),
             terminate_requested: || false,
+            log: ServiceLog::disabled(),
         }
     }
 
@@ -156,6 +162,19 @@ pub enum ExitReason {
     Terminated,
 }
 
+impl ExitReason {
+    /// The fixed label the lifecycle log carries.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ShutdownRequested => "shutdown_requested",
+            Self::Replaced => "replaced",
+            Self::Idle => "idle",
+            Self::Terminated => "terminated",
+        }
+    }
+}
+
 /// Why the service could not run.
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -174,9 +193,9 @@ enum Event {
     /// A command of the shell of that generation.
     Command(ShellGeneration, ShellToService),
     /// That shell's reader ended: it disconnected or sent something malformed.
-    ReaderEnded(ShellGeneration),
+    ReaderEnded(ShellGeneration, ErrorCategory),
     /// That shell's writer failed or ran out of time.
-    WriterFailed(ShellGeneration),
+    WriterFailed(ShellGeneration, ErrorCategory),
     /// A client asked this service to make way.
     Replaced,
 }
@@ -320,6 +339,15 @@ fn admit(mut connection: Connection, local: &Hello) -> Admission {
     }
 }
 
+/// What a full outbound queue does to the shell ([`Core::enqueue`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnFull {
+    /// Evict it: control replies and forwarded requests must never be lost silently.
+    Evict,
+    /// Drop the message and keep the shell: advisory notices only.
+    Drop,
+}
+
 /// The active shell's outbound side.
 struct Shell {
     generation: ShellGeneration,
@@ -382,17 +410,17 @@ fn write_loop(
         // A response body travels raw beside the metadata, never escaped into it.
         let body = message.take_body();
         let written = match chunker.encode(&message, &body) {
-            Ok(frames) => frames.into_iter().all(|frame| {
+            Ok(frames) => frames.into_iter().try_for_each(|frame| {
                 connection
                     .send_raw_frame_until(&frame, Some(deadline))
-                    .is_ok()
+                    .map_err(|err| ErrorCategory::of_ipc(&err))
             }),
-            Err(_) => false,
+            Err(_) => Err(ErrorCategory::Codec),
         };
-        if !written {
+        if let Err(category) = written {
             connection.shutdown();
             // Never waits: the reader reports the same shell gone if this is lost.
-            let _ = events.try_send(Event::WriterFailed(generation));
+            let _ = events.try_send(Event::WriterFailed(generation, category));
             return;
         }
     }
@@ -404,14 +432,18 @@ fn read_loop(
     events: &mpsc::Sender<Event>,
 ) {
     let mut reassembler = Reassembler::new();
-    while let Ok(frame) = connection.recv_raw_frame_limited(ReadLimit::default()) {
+    let category = loop {
+        let frame = match connection.recv_raw_frame_limited(ReadLimit::default()) {
+            Ok(frame) => frame,
+            Err(err) => break ErrorCategory::of_ipc(&err),
+        };
         let command = match reassembler.push(&frame) {
             Ok(None) => continue,
             Ok(Some(message)) => match message.decode::<ShellToService>() {
                 Ok(command) => command,
-                Err(_) => break,
+                Err(_) => break ErrorCategory::Codec,
             },
-            Err(_) => break,
+            Err(_) => break ErrorCategory::Codec,
         };
         if events
             .blocking_send(Event::Command(generation, command))
@@ -419,9 +451,9 @@ fn read_loop(
         {
             return;
         }
-    }
+    };
     connection.shutdown();
-    let _ = events.blocking_send(Event::ReaderEnded(generation));
+    let _ = events.blocking_send(Event::ReaderEnded(generation, category));
 }
 
 /// A forwarded request waiting for a shell to attach its session.
@@ -486,6 +518,7 @@ struct Core {
     nodes: NodesOverrides,
     /// MCP hosts of closed sessions, stopping their servers.
     teardowns: JoinSet<()>,
+    log: ServiceLog,
 }
 
 impl Core {
@@ -501,6 +534,7 @@ impl Core {
             terminate_requested: config.terminate_requested,
             nodes: config.nodes.clone(),
             teardowns: JoinSet::new(),
+            log: config.log.clone(),
         }
     }
 
@@ -537,17 +571,28 @@ impl Core {
         let now = Instant::now();
         match event {
             Event::ShellArrived(connection) => {
+                let shell_pid = connection.peer().pid;
                 let (generation, superseded) = self.state.connect_shell(now);
-                if superseded.is_some() {
+                if let Some(old) = superseded {
+                    self.log
+                        .shell_lost(old.0, LostReason::Superseded, ErrorCategory::None);
                     self.on_detached();
                 }
                 if let Some(old) = self.shell.take() {
                     drop_shell(old);
                 }
                 match Shell::start(connection, generation, &self.events) {
-                    Ok(shell) => self.shell = Some(shell),
-                    Err(_) => {
+                    Ok(shell) => {
+                        self.log.shell_attached(generation.0, shell_pid);
+                        self.shell = Some(shell);
+                    }
+                    Err(err) => {
                         if self.state.shell_lost(generation, now) {
+                            self.log.shell_lost(
+                                generation.0,
+                                LostReason::ReaderEnded,
+                                ErrorCategory::of_ipc(&err),
+                            );
                             self.on_detached();
                         }
                     }
@@ -560,8 +605,12 @@ impl Core {
                 }
                 self.on_command(command).await
             }
-            Event::ReaderEnded(generation) | Event::WriterFailed(generation) => {
-                self.lose(generation, now);
+            Event::ReaderEnded(generation, category) => {
+                self.lose(generation, now, LostReason::ReaderEnded, category);
+                None
+            }
+            Event::WriterFailed(generation, category) => {
+                self.lose(generation, now, LostReason::WriterFailed, category);
                 None
             }
             Event::Replaced => Some(ExitReason::Replaced),
@@ -576,6 +625,7 @@ impl Core {
         while self.teardowns.try_join_next().is_some() {}
         for entry in self.state.expire(now) {
             let session_id = entry.snapshot.session_id;
+            self.log.session_expired(session_id.0);
             // The bridge closes as the entry drops, and what waited in its queue ends.
             self.close_entry(entry);
             self.send(ServiceToShell::SessionClosed {
@@ -613,8 +663,15 @@ impl Core {
     }
 
     /// The shell of `generation` is gone, if it is the active one.
-    fn lose(&mut self, generation: ShellGeneration, now: Instant) {
+    fn lose(
+        &mut self,
+        generation: ShellGeneration,
+        now: Instant,
+        reason: LostReason,
+        category: ErrorCategory,
+    ) {
         if self.state.shell_lost(generation, now) {
+            self.log.shell_lost(generation.0, reason, category);
             self.on_detached();
             if let Some(shell) = self.shell.take() {
                 drop_shell(shell);
@@ -719,14 +776,35 @@ impl Core {
 
     /// Queues `message` for the active shell; a full queue evicts it.
     fn send(&mut self, message: ServiceToShell) {
+        self.enqueue(message, OnFull::Evict);
+    }
+
+    /// Queues `message` for the active shell. A shell whose writer is gone is lost; a full queue
+    /// evicts it or drops `message`, as `on_full` says.
+    fn enqueue(&mut self, message: ServiceToShell, on_full: OnFull) {
         let Some(shell) = self.shell.as_ref() else {
             return;
         };
         match shell.outbound.try_send(message) {
             Ok(()) => {}
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+            Err(TrySendError::Full(_)) if on_full == OnFull::Drop => {}
+            Err(TrySendError::Full(_)) => {
                 let generation = shell.generation;
-                self.lose(generation, Instant::now());
+                self.lose(
+                    generation,
+                    Instant::now(),
+                    LostReason::QueueFull,
+                    ErrorCategory::None,
+                );
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                let generation = shell.generation;
+                self.lose(
+                    generation,
+                    Instant::now(),
+                    LostReason::WriterFailed,
+                    ErrorCategory::Disconnected,
+                );
             }
         }
     }
@@ -813,12 +891,16 @@ impl Core {
             && capture.context_key == config.context_key
             && capture.registration_id == config.registration_id;
         if still {
-            self.send(ServiceToShell::ApiResponseObserved {
-                session_id,
-                method,
-                url,
-                response,
-            });
+            // Advisory: a full queue drops it rather than evicting a shell that reads.
+            self.enqueue(
+                ServiceToShell::ApiResponseObserved {
+                    session_id,
+                    method,
+                    url,
+                    response,
+                },
+                OnFull::Drop,
+            );
         }
     }
 
