@@ -353,20 +353,18 @@ enum Listener {
     Closed,
 }
 
-/// The listeners of each candidate Router, by node and `address:port`. A probe to an unlisted port of an address the
-/// node lists finds no listener, as on a Router whose Caddy serves only on loopback or an overridden port. Only
-/// `router_set_requires_the_candidate_on_client_facing_port_443` names its own nodes here.
-static LISTENERS: std::sync::Mutex<Vec<(&'static str, &'static str, Listener)>> =
-    std::sync::Mutex::new(Vec::new());
+/// Keep probe faults local to the test Gateway. Concurrent Clusters can use the same Router addresses.
+type Listeners = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, &'static str, Listener)>>>;
 /// The hub refuses the next DNS answer naming this Router address once.
 static REFUSE_DNS_FOR: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 
 /// The candidate's answer to one probe batch, matched on each probe's exact address.
 fn probe_listeners(
+    listeners: &Listeners,
     node: &str,
     probes: &[Value],
 ) -> Option<Result<Value, orbit_proto::ActionError>> {
-    let listeners = LISTENERS.lock().unwrap();
+    let listeners = listeners.lock().unwrap();
     let own: Vec<_> = listeners.iter().filter(|(n, ..)| *n == node).collect();
     if own.is_empty() {
         return None;
@@ -530,7 +528,10 @@ fn router_agent() -> Application {
         atomic::{AtomicBool, Ordering},
     };
 
-    crate::app::testing_with(|state| {
+    let listeners = Listeners::default();
+    let fixture = listeners.clone();
+    crate::app::testing_builder(move |state| {
+        let listeners = listeners.clone();
         let fail_join = AtomicBool::new(true);
         let fail_detach = AtomicBool::new(true);
         let agent = Agent::new_with_node(move |node, kind, params| match kind {
@@ -586,7 +587,7 @@ fn router_agent() -> Application {
             }
             action::CLUSTER_ROUTER_PROBE => {
                 let probes = params["probes"].as_array().unwrap();
-                if let Some(answer) = probe_listeners(node, probes) {
+                if let Some(answer) = probe_listeners(&listeners, node, probes) {
                     return answer;
                 }
                 if refuses_upstream(probes) {
@@ -632,6 +633,10 @@ fn router_agent() -> Application {
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
         Arc::make_mut(&mut state.access_hooks).insert(0, Arc::new(CountingRevoke));
     })
+    .with_services(move |services| {
+        services.instance(fixture);
+    })
+    .create()
 }
 
 async fn web_project(s: &TestState) {
@@ -1561,6 +1566,7 @@ fn probe_targets(run: &crate::bus::fake::Run) -> Vec<(&str, &str)> {
 async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Application) {
     use orbit_proto::action;
 
+    let listeners = app.resolve::<Listeners>().await;
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     let now = Utc::now();
@@ -1677,7 +1683,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
         );
     };
 
-    for (listeners, why) in [
+    for (faults, why) in [
         (
             // router-loopback-only-8444: Caddy answers only on 127.0.0.1:8444, never on a client-facing 443.
             vec![
@@ -1695,7 +1701,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
             "api.prod at 10.44.0.31:443: timed out",
         ),
     ] {
-        *LISTENERS.lock().unwrap() = listeners;
+        *listeners.lock().unwrap() = faults;
         let before = agent.runs().len();
         let refused =
             router_operation(&s, Method::PUT, candidate, None, "cluster.router_set").await;
@@ -1722,7 +1728,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
     }
 
     // Probes pass, then the hub refuses the new answers: the switch is rejected and the prior answers stay.
-    *LISTENERS.lock().unwrap() = vec![
+    *listeners.lock().unwrap() = vec![
         ("edge", "10.44.0.31:443", Listener::Serves),
         ("edge", "192.168.6.31:443", Listener::Unavailable),
     ];
@@ -1784,7 +1790,6 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
             .to_string(),
         "10.44.0.31"
     );
-    LISTENERS.lock().unwrap().clear();
 }
 
 #[laravel::test(app = router_agent)]
@@ -4246,6 +4251,7 @@ async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(ap
     use orbit_proto::action;
 
     let _serial = LAN_TESTS.lock().await;
+    let listeners = app.resolve::<Listeners>().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -4295,7 +4301,7 @@ async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(ap
     assert!(router_change().await.is_none());
 
     // A failed WireGuard listener probe leaves the change pending.
-    LISTENERS
+    listeners
         .lock()
         .unwrap()
         .push(("router", "10.44.0.10:443", Listener::Unavailable));
@@ -4319,19 +4325,9 @@ async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(ap
         owner_sources(&s),
         both(&["10.44.0.10", "192.168.7.10", "192.168.7.20"])
     );
-    LISTENERS
-        .lock()
-        .unwrap()
-        .retain(|(node, ..)| *node != "router");
-    LISTENERS
-        .lock()
-        .unwrap()
-        .extend([("router", "10.44.0.10:443", Listener::Serves)]);
+    *listeners.lock().unwrap() = vec![("router", "10.44.0.10:443", Listener::Serves)];
     let (status, reply) = patch_node(&s, "router", body).await;
-    LISTENERS
-        .lock()
-        .unwrap()
-        .retain(|(node, ..)| *node != "router");
+    listeners.lock().unwrap().clear();
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.20"]));
 
@@ -4446,17 +4442,15 @@ async fn a_gateway_restart_finishes_an_interrupted_router_lan_cutover(app: Appli
 #[laravel::test(app = router_agent)]
 async fn a_full_router_apply_ends_an_unfinished_router_lan_change(app: Application) {
     let _serial = LAN_TESTS.lock().await;
+    let listeners = app.resolve::<Listeners>().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
-    LISTENERS
+    listeners
         .lock()
         .unwrap()
         .push(("router", "10.44.0.10:443", Listener::Closed));
     let (status, reply) = patch_node(&s, "router", json!({"lan_ip": "192.168.7.10"})).await;
-    LISTENERS
-        .lock()
-        .unwrap()
-        .retain(|(node, ..)| *node != "router");
+    listeners.lock().unwrap().clear();
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert!(router_change().await.is_some());
     // Route publication meanwhile keeps the old address admitted.
