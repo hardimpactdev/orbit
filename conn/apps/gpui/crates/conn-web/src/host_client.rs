@@ -1383,7 +1383,7 @@ mod tests {
             matches!(prepare_socket_dir(&dir), Err(WebError::Runtime(_))),
             "a held lock means a host is there"
         );
-        drop(lock);
+        crate::spawn::drop_lock(lock);
         prepare_socket_dir(&dir).expect("free again");
     }
 

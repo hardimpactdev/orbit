@@ -24,6 +24,14 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 pub(crate) static TEST_SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// A concurrent spawn can temporarily own even a close-on-exec descriptor until exec.
+/// Exclude just the spawn syscall while dropping a lock whose release we check immediately.
+#[cfg(test)]
+pub(crate) fn drop_lock<T>(lock: T) {
+    let _guard = TEST_SPAWNS.write().expect("spawn barrier");
+    drop(lock);
+}
+
 /// `POSIX_SPAWN_SETSID` from `<spawn.h>` (not in `libc`).
 const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
 

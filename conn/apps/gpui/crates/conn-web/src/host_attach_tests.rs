@@ -349,7 +349,8 @@ fn an_unheld_profile_times_out_and_never_authorizes_replacement() {
     let command = HostCommand::development(std::env::current_exe().expect("exe"));
     let mut options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
     let server = listen(&options.socket_dir);
-    drop(hold_profile(&options.profile_dir, std::process::id()));
+    let profile = hold_profile(&options.profile_dir, std::process::id());
+    profile.unlock().expect("unheld");
     options.contention_budget = Duration::ZERO;
     let err = connect_or_start(&command, &options, &mut |_| {}).expect_err("budget exhausted");
     assert!(matches!(err.error(), WebError::Runtime(_)), "{err}");

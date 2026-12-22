@@ -173,6 +173,10 @@ pub(crate) fn acquire(profile_dir: &Path) -> Result<File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use crate::spawn::drop_lock;
+    #[cfg(not(target_os = "macos"))]
+    use std::mem::drop as drop_lock;
 
     #[test]
     fn a_second_holder_is_refused_with_the_first_ones_process_id_until_it_lets_go() {
@@ -190,7 +194,7 @@ mod tests {
             refused.contains(&format!("process {}", std::process::id())),
             "{refused}"
         );
-        drop(first);
+        drop_lock(first);
         assert!(acquire(&dir).is_ok(), "the lock frees with its holder");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -214,7 +218,7 @@ mod tests {
         // Another pid is not the holder.
         let why = held_by(&dir, me + 1).expect_err("wrong pid");
         assert!(why.to_string().contains("not"), "{why}");
-        drop(held);
+        drop_lock(held);
         // The same file, not held: refused.
         let why = held_by(&dir, me).expect_err("free");
         assert!(matches!(why, ProfileError::Unheld(_)), "{why}");
@@ -233,7 +237,7 @@ mod tests {
             let file = std::fs::File::open(dir.join(LOCK_FILE)).expect("open");
             file.try_lock().expect("hold");
             assert!(held_by(&dir, me).is_err(), "{bad:?} is refused");
-            drop(file);
+            drop_lock(file);
         }
         // A symlink to a held lock file is never followed.
         let real = tmp.path().join("real");

@@ -1,15 +1,8 @@
 use super::*;
 use crate::official::tests::{MockVerifier, host_plist, release_pins, write_nested_commander};
-use crate::spawn::{InheritFd, spawn_detached};
+use crate::spawn::{InheritFd, drop_lock, spawn_detached};
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
-
-// A concurrent spawn can temporarily own even a close-on-exec descriptor until exec.
-// Exclude just the spawn syscall while dropping a lock whose release we check immediately.
-fn drop_lock<T>(lock: T) {
-    let _guard = crate::spawn::TEST_SPAWNS.write().expect("spawn barrier");
-    drop(lock);
-}
 
 fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
