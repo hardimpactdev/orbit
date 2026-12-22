@@ -1158,7 +1158,7 @@ pub(crate) enum Admission {
 /// Claim a parked VM's original host in the transaction recording its wake. A wake
 /// waiting behind a sleep can already own this slot.
 pub(crate) async fn claim_vm_slot(task: i64, instance: i64, node: &NodeFacts) -> Result<bool> {
-    if !node.online || node.platform != "macos" {
+    if !node.online || node.platform != "macos" || maintenance_held(&node.name).await? {
         return Ok(false);
     }
     let free = slots_held(&node.name).await? < i64::from(node.max_concurrent_vms);
@@ -1229,6 +1229,66 @@ pub(crate) async fn reconcile_parked_slots(node: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The open single-node converge is the reservation. An ordinary converge or
+/// provider CLI install never claims task capacity.
+async fn maintenance_held(host: &str) -> Result<bool> {
+    Ok(sql("SELECT EXISTS(SELECT 1 FROM operations WHERE node = ?1
+        AND kind = 'node.converge' AND status IN ('queued','running')
+        AND json_type(params, '$.provider_template') = 'object')")?
+    .bind(host)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
+/// Called inside the Gateway transaction that records the exclusive converge.
+/// A parked VM still owns its placement, even after returning its running slot.
+/// Include start requests before FIFO entry and legacy hints for other templates.
+pub(crate) async fn provider_template_idle(
+    node: &NodeFacts,
+    template: &str,
+) -> orbit_extension::HostResult<bool> {
+    let target = Runner {
+        hint_node: None,
+        vm_template: template.to_owned(),
+    };
+    if !target.accepts(node)
+        || node.max_concurrent_vms > orbit_proto::role_settings::MAX_CONCURRENT_VMS_LIMIT
+        || node.task_vm_count != 0
+        || maintenance_held(&node.name).await?
+    {
+        return Ok(false);
+    }
+    let busy = sql(
+        "SELECT EXISTS(
+        SELECT 1 FROM task_instances b LEFT JOIN instances i ON i.id = b.instance_id
+        WHERE i.node = ?1 OR (b.host = ?1 AND (b.slot_taken_at IS NOT NULL OR b.instance_id IS NOT NULL
+            OR b.start_requested_at IS NOT NULL OR b.wake_requested_at IS NOT NULL OR b.wake_operation_id IS NOT NULL))
+        UNION ALL SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
+        WHERE i.node = ?1
+        UNION ALL SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
+          AND ((o.node = ?1 AND o.kind IN ('instance.create','instance.wake'))
+            OR EXISTS (SELECT 1 FROM capacity_reservations c WHERE c.operation_id = o.id AND c.node = ?1))
+        )",
+    )?
+    .bind(&node.name)
+    .scalar::<bool>()
+    .await
+    .map_err(crate::database_error)?
+    .unwrap_or(false);
+    if busy {
+        return Ok(false);
+    }
+    Ok(!mac_requests(MacRequests::All)
+        .await?
+        .iter()
+        .any(|(_, _, runner)| {
+            runner
+                .as_ref()
+                .is_some_and(|r| r.hint_node.as_ref() == Some(&node.name) || r.accepts(node))
+        }))
+}
+
 /// Counts the slots held on `host`.
 async fn slots_held(host: &str) -> Result<i64> {
     Ok(
@@ -1248,7 +1308,10 @@ pub(crate) async fn select_mac_task_placement<'a>(
 ) -> Result<Option<&'a str>> {
     let mut best = None;
     for node in nodes {
-        if excluded.contains(&node.name) || !runner.accepts(node) {
+        if excluded.contains(&node.name)
+            || !runner.accepts(node)
+            || maintenance_held(&node.name).await?
+        {
             continue;
         }
         let held = slots_held(&node.name).await?;
@@ -1289,19 +1352,29 @@ pub(crate) async fn spillover(
 /// Resolve the current task override or Project default. An override without a hint never inherits
 /// the Project hint. A changed execution policy must go back through lifecycle validation.
 async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
-    sql("SELECT b.task_id, b.queued_at,
+    mac_requests(MacRequests::Fifo).await
+}
+
+enum MacRequests {
+    Fifo,
+    All,
+}
+
+async fn mac_requests(scope: MacRequests) -> Result<Vec<(i64, String, Option<Runner>)>> {
+    sql("SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
             CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
             CASE WHEN e.execution = 'web_lab' OR (e.execution = 'mac_runner' AND r.vm_template IS NULL)
                  THEN NULL ELSE COALESCE(t.runner_template, r.vm_template) END
          FROM task_instances b JOIN tasks t ON t.id = b.task_id
          LEFT JOIN task_project_runners r ON r.project_id = t.project_id
          LEFT JOIN task_project_execution e ON e.project_id = t.project_id
-         WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
-            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL AND b.instance_id IS NULL AND t.status = 'todo'
+         WHERE b.host IS NULL AND b.instance_id IS NULL AND b.start_requested_at IS NOT NULL
+            AND (t.status = 'todo' OR (?2 AND t.status = 'backlog'))
+            AND (?2 OR (b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL AND b.waiting_code = ?1
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
+                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))))
          ORDER BY b.queued_at, b.task_id")?
-        .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
+        .bind(INSTANCE_VM_LIMIT_REACHED).bind(matches!(scope, MacRequests::All)).select().await?.iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?,r.try_get(3)?))))
         .collect()
 }
@@ -1317,6 +1390,7 @@ pub(crate) async fn revalidate_claim(
     if let Some(node) = nodes
         .iter()
         .find(|node| node.name == host && runner.accepts(node))
+        && !maintenance_held(host).await?
         && slots_held(host).await? <= i64::from(node.max_concurrent_vms)
     {
         return Ok(false);
@@ -1337,6 +1411,10 @@ pub(crate) async fn admit(
             .scalar::<String>()
             .await?
     {
+        // Never move or clear an existing binding to resolve conflicting records.
+        if maintenance_held(&host).await? {
+            return Err(laravel::Error::msg("Mac slot conflicts with template maintenance").into());
+        }
         return Ok(Admission::Slot(host));
     }
     let at =
