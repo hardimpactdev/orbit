@@ -1094,10 +1094,218 @@ impl Host for LaunchdHost {
     }
 }
 
+/// One services job per host, independent of the agent's swap job and process group.
+pub const PROXY_UNIT: &str = "dev.hardimpact.orbit-proxy";
+
+/// The installed plist also records which contents occupied the fixed executable
+/// path at bootstrap. A normal agent restart leaves a matching job alone.
+#[derive(Debug)]
+pub struct ProxyJob {
+    path: PathBuf,
+    plist: String,
+}
+
+impl ProxyJob {
+    /// Only the managed agent may create a system daemon.
+    pub fn new(state: &Path) -> io::Result<Self> {
+        ready(&node(state)).map_err(|e| io::Error::other(e.detail))?;
+        Ok(Self {
+            path: Path::new(LAUNCH_DAEMONS_DIR).join(format!("{PROXY_UNIT}.plist")),
+            plist: Self::definition(state)?,
+        })
+    }
+
+    /// The exact launchd configuration for this agent and state directory.
+    pub fn definition(state: &Path) -> io::Result<String> {
+        let binary = own_exe()?;
+        let digest = runtime::sha256_file(&binary)?;
+        Self::render(state, &binary, &digest)
+    }
+
+    fn render(state: &Path, binary: &Path, digest: &str) -> io::Result<String> {
+        let path = |p: &Path| {
+            p.to_str()
+                .filter(|_| p.is_absolute())
+                .map(xml_escape)
+                .ok_or_else(|| io::Error::other("expected an absolute launchd path"))
+        };
+        let binary = path(binary)?;
+        let state = path(state)?;
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{PROXY_UNIT}</string>
+  <!-- executable sha256 {digest} -->
+  <key>ProgramArguments</key><array>
+    <string>{binary}</string><string>proxy</string>
+    <string>--state-dir</string><string>{state}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>910</integer>
+</dict></plist>
+"#
+        );
+        Ok(plist)
+    }
+
+    fn matches(&self) -> io::Result<bool> {
+        match read_regular_plist(&self.path) {
+            Ok(bytes) => Ok(bytes == self.plist.as_bytes()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the persistent job definition is still present.
+    pub fn installed(&self) -> bool {
+        self.path.is_file()
+    }
+
+    /// The PID that must answer the bridge probe. A missing plist counts as removal.
+    pub fn pid(&self) -> Option<u32> {
+        if !self.installed() {
+            return None;
+        }
+        print(PROXY_UNIT)?.pid
+    }
+
+    /// Whether this launchd job already runs the requested installation.
+    pub fn current(&self) -> io::Result<bool> {
+        Ok(self.matches()? && print(PROXY_UNIT).is_some())
+    }
+
+    /// Install or replace the job. A stopped KeepAlive job is launchd's to respawn.
+    pub fn install(&self) -> io::Result<()> {
+        self.reconcile(true, &SystemProxy)
+    }
+
+    /// Boot out the job and forget its plist.
+    pub fn remove(&self) -> io::Result<()> {
+        self.reconcile(false, &SystemProxy)
+    }
+
+    fn reconcile(&self, install: bool, host: &impl ProxyHost) -> io::Result<()> {
+        let loaded = host.loaded();
+        if install && loaded && self.matches()? {
+            return Ok(());
+        }
+        if loaded {
+            host.bootout()?;
+        }
+        if install {
+            write_launchd_plist_atomic(&self.path, self.plist.as_bytes())?;
+            host.bootstrap(&self.path)
+        } else {
+            match fs::remove_file(&self.path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        }
+    }
+}
+
+trait ProxyHost {
+    fn loaded(&self) -> bool;
+    fn bootout(&self) -> io::Result<()>;
+    fn bootstrap(&self, path: &Path) -> io::Result<()>;
+}
+
+struct SystemProxy;
+
+impl ProxyHost for SystemProxy {
+    fn loaded(&self) -> bool {
+        print(PROXY_UNIT).is_some()
+    }
+
+    fn bootout(&self) -> io::Result<()> {
+        if !quiet("launchctl", &["bootout", &format!("system/{PROXY_UNIT}")]) {
+            return Err(io::Error::other("bootout Orbit Proxy"));
+        }
+        Ok(())
+    }
+
+    fn bootstrap(&self, path: &Path) -> io::Result<()> {
+        let path = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid proxy plist path"))?;
+        for _ in 0..BOOTSTRAP_ATTEMPTS {
+            if quiet("launchctl", &["bootstrap", "system", path]) {
+                return Ok(());
+            }
+            std::thread::sleep(BOOTSTRAP_RETRY_DELAY);
+        }
+        Err(io::Error::other("bootstrap Orbit Proxy"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn proxy_job_plist_install_update_remove() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Fake {
+            starts: Cell<usize>,
+            stops: Cell<usize>,
+        }
+        impl ProxyHost for Fake {
+            fn loaded(&self) -> bool {
+                self.starts.get() > self.stops.get()
+            }
+            fn bootout(&self) -> io::Result<()> {
+                self.stops.set(self.stops.get() + 1);
+                Ok(())
+            }
+            fn bootstrap(&self, path: &Path) -> io::Result<()> {
+                assert!(!self.loaded());
+                assert!(
+                    Command::new(PLUTIL_PATH)
+                        .arg("-lint")
+                        .arg(path)
+                        .output()?
+                        .status
+                        .success()
+                );
+                self.starts.set(self.starts.get() + 1);
+                Ok(())
+            }
+        }
+        let host = Fake::default();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let job = |sha| ProxyJob {
+            path: dir.join(format!("{PROXY_UNIT}.plist")),
+            plist: ProxyJob::render(
+                Path::new("/private/Orbit & state"),
+                Path::new("/opt/orbit-agent/live/bin/orbit-agent"),
+                sha,
+            )
+            .unwrap(),
+        };
+        let first = job("abc");
+        first.reconcile(true, &host).unwrap();
+        first.reconcile(true, &host).unwrap();
+        assert_eq!((host.starts.get(), host.stops.get()), (1, 0));
+        let next = job("def");
+        next.reconcile(true, &host).unwrap();
+        next.reconcile(true, &host).unwrap();
+        assert_eq!((host.starts.get(), host.stops.get()), (2, 1));
+        assert!(next.matches().unwrap());
+        assert!(next.plist.contains("/private/Orbit &amp; state"));
+        assert!(next.plist.contains("<string>proxy</string>"));
+        assert!(!next.plist.contains("EnvironmentVariables"));
+        next.reconcile(false, &host).unwrap();
+        next.reconcile(false, &host).unwrap();
+        assert!(!next.path.exists());
+        assert_eq!(host.stops.get(), 2);
+        fs::remove_dir(dir).unwrap();
+    }
 
     const RUNNING: &str = "system/dev.hardimpact.orbit-agent = {
 \tactive count = 1

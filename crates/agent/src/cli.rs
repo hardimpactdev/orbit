@@ -19,7 +19,9 @@ pub(crate) fn help_text() -> String {
          Commands:\n\
            firewall render [--mode <enforce|coexist>] [--json]\n\
                             Print the planned nftables table without applying it\n";
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let commands = "\nCommands:\n  proxy [--state-dir <path>]  Serve the VMPal bridge\n";
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let commands = "";
     format!(
         "orbit-agent {}\n\
@@ -214,6 +216,7 @@ fn parse_policy_mode(value: &str) -> Result<orbit_proto::firewall::PolicyMode, S
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MacosAction {
+    Proxy(Option<PathBuf>),
     Common(CommonAction),
     AgentInstallSwap(PathBuf),
 }
@@ -227,6 +230,15 @@ pub(crate) fn parse_macos(args: &[OsString]) -> Result<MacosAction, String> {
     let rest = args.get(1..).unwrap_or_default();
     let mode = rest[0].to_str().ok_or_else(|| unexpected_arg(&rest[0]))?;
     let tail = &rest[1..];
+    if mode == "proxy" {
+        return match tail {
+            [] => Ok(MacosAction::Proxy(None)),
+            [flag, path] if flag == "--state-dir" && PathBuf::from(path).is_absolute() => {
+                Ok(MacosAction::Proxy(Some(path.into())))
+            }
+            _ => Err("usage: orbit-agent proxy [--state-dir <absolute path>]".into()),
+        };
+    }
     if mode == orbit_agent_tools::agent_install::SWAP_ARG {
         return match tail {
             [plan] => Ok(MacosAction::AgentInstallSwap(PathBuf::from(plan))),
@@ -258,6 +270,24 @@ mod tests {
 
     fn argv(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn proxy_job_cli_accepts_proxy_on_macos() {
+        assert_eq!(
+            parse_macos(&argv(&["orbit-agent", "proxy"])),
+            Ok(MacosAction::Proxy(None))
+        );
+        assert_eq!(
+            parse_macos(&argv(&[
+                "orbit-agent",
+                "proxy",
+                "--state-dir",
+                "/private/state"
+            ])),
+            Ok(MacosAction::Proxy(Some("/private/state".into())))
+        );
+        assert!(parse_macos(&argv(&["orbit-agent", "proxy", "--seed"])).is_err());
     }
 
     #[test]

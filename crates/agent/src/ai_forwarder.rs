@@ -17,81 +17,17 @@ use std::{
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::{
-    BridgeState, CredentialClient, CredentialDecision, CredentialVerifier, Forwarder,
-    InstanceCredential, PeerIdentity, Pending, Snapshot, TaskGuardClient, TaskGuardDecision,
-    TaskGuards, follow, node_proof,
+    BridgeState, CredentialClient, Forwarder, PeerIdentity, Snapshot, TaskGuardClient, follow,
+    node_proof,
 };
 use orbit_proxy::identity::{self, Identity};
-use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::{UnixListener, UnixStream},
-    sync::watch,
+use tokio::{net::UnixListener, sync::watch};
+
+use crate::{
+    Config, credentials,
+    executor::roles,
+    proxy_checks::{Agent, Checks},
 };
-
-use crate::{Config, credentials, executor::roles};
-
-// The proxy cannot fetch or issue credentials, sign proofs, or send arbitrary
-// NATS requests. Only these three operations cross the local socket.
-#[derive(Serialize, Deserialize)]
-enum Request {
-    Verify(InstanceCredential),
-    Guard {
-        container: String,
-        model: Option<String>,
-    },
-    State,
-}
-
-#[derive(Clone)]
-struct Agent(PathBuf);
-
-impl Agent {
-    async fn ask<T: serde::de::DeserializeOwned>(&self, request: Request) -> Option<T> {
-        let exchange = async {
-            let mut socket = UnixStream::connect(&self.0).await.ok()?;
-            socket
-                .write_all(&serde_json::to_vec(&request).ok()?)
-                .await
-                .ok()?;
-            socket.shutdown().await.ok()?;
-            let mut bytes = Vec::new();
-            socket.read_to_end(&mut bytes).await.ok()?;
-            serde_json::from_slice(&bytes).ok()
-        };
-        tokio::time::timeout(Duration::from_secs(10), exchange)
-            .await
-            .ok()
-            .flatten()
-    }
-}
-
-impl CredentialVerifier for Agent {
-    fn verify<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
-        Box::pin(async move {
-            self.ask(Request::Verify(key.clone()))
-                .await
-                .unwrap_or(CredentialDecision::Unavailable)
-        })
-    }
-}
-
-impl TaskGuards for Agent {
-    fn check<'a>(
-        &'a self,
-        container: &'a str,
-        model: Option<&'a str>,
-    ) -> Pending<'a, TaskGuardDecision> {
-        Box::pin(async move {
-            self.ask(Request::Guard {
-                container: container.into(),
-                model: model.map(str::to_owned),
-            })
-            .await
-            .unwrap_or(TaskGuardDecision::Unavailable)
-        })
-    }
-}
 
 fn socket_path(directory: &Path) -> PathBuf {
     directory.with_extension("checks.sock")
@@ -120,7 +56,7 @@ pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder
     Ok(Forwarder::bridge(agent.clone(), agent.clone(), move || {
         let (agent, dir, policy) = (agent.clone(), dir.clone(), policy.clone());
         Box::pin(async move {
-            let (models, guards): (bool, Option<Snapshot>) = agent.ask(Request::State).await?;
+            let (models, guards): (bool, Option<Snapshot>) = agent.state().await?;
             let proof = tokio::fs::read_to_string(dir.join("node.proof"))
                 .await
                 .ok()?;
@@ -143,35 +79,6 @@ pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder
     .with_peer_identity(peer_resolver(config.owner_dir.clone())))
 }
 
-struct Checks {
-    credentials: CredentialClient,
-    tasks: TaskGuardClient,
-    guards: watch::Receiver<Option<Snapshot>>,
-    settings: roles::Settings,
-}
-
-impl Checks {
-    async fn answer(&self, mut socket: UnixStream) -> anyhow::Result<()> {
-        let mut bytes = Vec::new();
-        (&mut socket)
-            .take(64 * 1024)
-            .read_to_end(&mut bytes)
-            .await?;
-        let answer = match serde_json::from_slice(&bytes)? {
-            Request::Verify(key) => serde_json::to_vec(&self.credentials.check(&key).await)?,
-            Request::Guard { container, model } => {
-                serde_json::to_vec(&self.tasks.check(&container, model.as_deref()).await)?
-            }
-            Request::State => {
-                let active = roles::ai_forwarder::enabled(&self.settings);
-                serde_json::to_vec(&(active, self.guards.borrow().as_ref().filter(|_| active)))?
-            }
-        };
-        socket.write_all(&answer).await?;
-        Ok(())
-    }
-}
-
 pub(crate) async fn run(
     client: async_nats::Client,
     ctx: Arc<crate::executor::Context>,
@@ -190,26 +97,15 @@ pub(crate) async fn run(
     }
     std::fs::rename(socket, path)?;
     let (current, guards) = watch::channel(None);
-    let checks = Arc::new(Checks {
+    let settings = ctx.roles.clone();
+    let checks = Checks {
         credentials: CredentialClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
         tasks: TaskGuardClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
         guards,
-        settings: ctx.roles.clone(),
-    });
-    let serve = async {
-        let slots = Arc::new(tokio::sync::Semaphore::new(512));
-        loop {
-            let slot = slots.clone().acquire_owned().await?;
-            let (socket, _) = listener.accept().await?;
-            let checks = checks.clone();
-            tokio::spawn(async move {
-                let _slot = slot;
-                let _ = tokio::time::timeout(Duration::from_secs(10), checks.answer(socket)).await;
-            });
-        }
+        active: move || std::future::ready(roles::ai_forwarder::enabled(&settings)),
     };
     tokio::select! {
-        result = serve => result,
+        result = checks.serve(listener) => result,
         result = watch_activation(client, ctx, connected, current) => result,
     }
 }
