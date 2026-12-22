@@ -17863,89 +17863,6 @@
             }
           }
         }
-      },
-      "patch": {
-        "operationId": "ai-router-model-pin",
-        "summary": "Pin a model for one AI Router family or clear its pin",
-        "description": "Requires an authenticated WireGuard peer with Gateway access. The change persists and takes effect on success. Set model to a concrete, currently offered member of the provider and family, including an older release, or send null to resume automatic selection. Unknown families, mismatched or unavailable models and missing fields return `422 validation.failed`. A refusal leaves the last good catalog and pins unchanged. Errors never echo submitted values.",
-        "tags": [
-          "Extensions"
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "description": "Change one family. Omitting model is invalid.",
-                "additionalProperties": false,
-                "required": [
-                  "provider",
-                  "family",
-                  "model"
-                ],
-                "properties": {
-                  "provider": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Provider key from the catalog."
-                  },
-                  "family": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Family key within this provider."
-                  },
-                  "model": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "minLength": 1,
-                    "description": "Concrete model ID or explicit null to clear a pin, even when its model is unavailable."
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "The updated model list and catalog.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AiRouterModels"
-                }
-              }
-            }
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "409": {
-            "description": "The extension is off (`extension.disabled`) or AI Router has no setup (`ai_router.disabled`). Another writer may hold the lock (`extension.busy`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "AI Router could not read or persist the snapshot (`ai_router.snapshot_unavailable`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
       }
     },
     "/api/v1/ai-router/task-guard": {
@@ -41732,6 +41649,94 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      }
+    },
+    "pathItems": {
+      "AiRouterModelPin": {
+        "description": "Contract for PATCH /api/v1/ai-router/models. This operation is not yet registered on the Gateway.",
+        "patch": {
+          "operationId": "ai-router-model-pin",
+          "summary": "Pin a model for one AI Router family or clear its pin",
+          "description": "Requires an authenticated WireGuard peer with Gateway access. The change persists and takes effect on success. Set model to a concrete, currently offered member of the provider and family, including an older release, or send null to resume automatic selection. Unknown families, mismatched or unavailable models and missing fields return `422 validation.failed`. A refusal leaves the last good catalog and pins unchanged. Errors never echo submitted values.",
+          "tags": [
+            "Extensions"
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Change one family. Omitting model is invalid.",
+                  "additionalProperties": false,
+                  "required": [
+                    "provider",
+                    "family",
+                    "model"
+                  ],
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Provider key from the catalog."
+                    },
+                    "family": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Family key within this provider."
+                    },
+                    "model": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "description": "Concrete model ID or explicit null to clear a pin, even when its model is unavailable."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The updated model list and catalog.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/AiRouterModels"
+                  }
+                }
+              }
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "409": {
+              "description": "The extension is off (`extension.disabled`) or AI Router has no setup (`ai_router.disabled`). Another writer may hold the lock (`extension.busy`).",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ErrorResponse"
+                  }
+                }
+              }
+            },
+            "422": {
+              "$ref": "#/components/responses/ValidationFailed"
+            },
+            "503": {
+              "description": "AI Router could not read or persist the snapshot (`ai_router.snapshot_unavailable`).",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ErrorResponse"
+                  }
+                }
+              }
+            }
           }
         }
       }

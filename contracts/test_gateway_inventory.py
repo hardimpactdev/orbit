@@ -552,12 +552,15 @@ class AiRouterModels(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         doc = json.loads((HERE.parent / "docs/openapi.json").read_text())
-        cls.path = doc["paths"]["/api/v1/ai-router/models"]
+        cls.list_models = doc["paths"]["/api/v1/ai-router/models"]["get"]
         cls.components = doc["components"]
+        # Move this operation into paths when the Gateway registers it and Swamp exercises it.
+        cls.pin_model = cls.components["pathItems"]["AiRouterModelPin"]["patch"]
         cls.cases = json.loads((HERE / "ai-router-models.json").read_text())
 
     def test_pin_requires_explicit_model_and_uses_the_list_response(self):
-        patch = self.path["patch"]
+        patch = self.pin_model
+        self.assertEqual(patch["operationId"], "ai-router-model-pin")
         body = patch["requestBody"]["content"]["application/json"]["schema"]
         self.assertTrue(patch["requestBody"]["required"])
         self.assertEqual(set(body["required"]), {"provider", "family", "model"})
@@ -568,9 +571,8 @@ class AiRouterModels(unittest.TestCase):
         invalid = self.cases["invalid"]
         self.assertEqual(invalid["answer"]["error"]["code"], "validation.failed")
         self.assertFalse(invalid["request"]["model"] in json.dumps(invalid["answer"]))
-        for method in ("get", "patch"):
-            operation = self.path[method]
-            cases = ["list", "unavailable"] if method == "get" else ["pin", "clear", "invalid"]
+        for operation, cases in ((self.list_models, ["list", "unavailable"]),
+                                 (patch, ["pin", "clear", "invalid"])):
             for name in cases + ["forbidden", "disabled", "snapshot_unavailable"]:
                 case = self.cases[name]
                 response = operation["responses"][str(case["status"])]
