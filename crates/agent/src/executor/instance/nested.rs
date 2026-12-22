@@ -496,7 +496,12 @@ impl Inner {
 
     /// Detaches the volume from the container `name` (when the container is there), so its delete is not refused.
     pub fn detach(&self, name: &str) -> Result<(), ActionError> {
+        self.detach_at(name, None)
+    }
+
+    pub(super) fn detach_at(&self, name: &str, socket: Option<&str>) -> Result<(), ActionError> {
         orbit_incus::device_ensure(&DeviceRequest {
+            socket: socket.map(str::to_owned),
             project: self.project.clone(),
             instance: name.to_owned(),
             device: nested_fleet::DEVICE.to_owned(),
@@ -510,7 +515,12 @@ impl Inner {
 
     /// Deletes the volume with its snapshots; a volume that is gone counts as removed.
     pub fn remove(&self) -> Result<bool, ActionError> {
+        self.remove_at(None)
+    }
+
+    pub(super) fn remove_at(&self, socket: Option<&str>) -> Result<bool, ActionError> {
         let changed = orbit_incus::volume_ensure(&VolumeRequest {
+            socket: socket.map(str::to_owned),
             project: self.project.clone(),
             pool: self.pool.clone(),
             name: self.volume(),
@@ -521,6 +531,93 @@ impl Inner {
         })
         .map_err(incus_error)?;
         Ok(changed > 0)
+    }
+}
+
+/// A capability held only until the create returns. A matching source marker alone never grants it.
+#[derive(Debug)]
+pub(super) struct FreshTask {
+    project: String,
+    name: String,
+    marker: String,
+    uuid: String,
+}
+
+impl FreshTask {
+    pub(super) fn copy(order: &orbit_incus::InstanceRequest) -> Result<Self, String> {
+        let marker = order.source.as_ref().ok_or("missing task source")?.marker();
+        Ok(Self {
+            project: order.project.clone(),
+            name: order.name.clone(),
+            marker,
+            uuid: order.copy_new().map_err(incus_error)?,
+        })
+    }
+
+    pub(super) fn rollback(
+        self,
+        settings: &super::Settings,
+        inner: &Inner,
+        fleet: &NestedFleet,
+        outer: &mut impl Outer,
+        socket: Option<&str>,
+    ) -> Result<(), ActionError> {
+        use orbit_incus::{InstanceQuery, InstanceRead, InstanceRequest, InstanceState, Origin};
+
+        let unsafe_target = || {
+            ActionError::coded(
+                "instance.nested_detach_unsafe",
+                "the failed task copy could not be verified",
+            )
+        };
+        if self.project != inner.project || self.name != super::container_name(inner.id) {
+            return Err(unsafe_target());
+        }
+        let query = InstanceQuery {
+            socket: socket.into(),
+            expanded: true,
+            ..InstanceQuery::new(&self.project, &self.name, 30).map_err(incus_error)?
+        };
+        let verify = || {
+            let InstanceRead::Present {
+                status,
+                config,
+                snapshots,
+                expanded: Some(expanded),
+                ..
+            } = orbit_incus::instance_read(&query).map_err(incus_error)?
+            else {
+                return Err(unsafe_target());
+            };
+            if expanded.kind != "container"
+                || expanded.ephemeral
+                || !snapshots.is_empty()
+                || config.get("volatile.uuid") != Some(&self.uuid)
+                || config.get("user.source_snapshot") != Some(&self.marker)
+                || config.get(super::github::RESTRICTED).map(String::as_str) != Some("true")
+                || !expanded.disks.iter().any(|d| {
+                    d.key == nested_fleet::DEVICE
+                        && d.origin == Origin::Instance
+                        && d.pool.as_ref() == Some(&inner.pool)
+                        && d.source.as_ref() == Some(&inner.volume())
+                        && d.path.as_deref() == Some(nested_fleet::MOUNT)
+                })
+            {
+                return Err(unsafe_target());
+            }
+            Ok(status)
+        };
+        if !matches!(verify()?.as_str(), "Running" | "Stopped")
+            || !quiesce(outer, Some(fleet))?
+            || verify()? != "Stopped"
+        {
+            return Err(unsafe_target());
+        }
+        inner.detach_at(&self.name, socket)?;
+        let order = InstanceRequest::new(&self.project, &self.name, 300, InstanceState::Absent)
+            .map_err(incus_error)?;
+        super::remove_development(settings, inner.id, Some(order), Some(inner), socket)?;
+        Ok(())
     }
 }
 

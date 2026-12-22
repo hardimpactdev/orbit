@@ -115,12 +115,56 @@ pub struct Source {
 }
 
 impl Source {
-    fn marker(&self) -> String {
+    /// The exact source identity recorded on a snapshot copy.
+    #[must_use]
+    pub fn marker(&self) -> String {
         format!("{}/{}/{}", self.project, self.instance, self.snapshot)
     }
 }
 
 impl Input {
+    /// Creates a stopped snapshot copy and returns its Incus UUID. Unlike `instance_ensure`,
+    /// this never converges or stops a target that already exists, even from the same source.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the copy request is invalid, Incus refuses the create or the copy cannot be identified.
+    pub fn copy_new(&self) -> Result<String, Failure> {
+        validate(self)?;
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| invalid("missing source"))?;
+        if self.state != State::Stopped {
+            return Err(invalid("a new copy must be stopped"));
+        }
+        let incus = client(
+            rooted_socket(&self.socket, self.socket_root.as_deref())?,
+            self.socket_root.as_deref(),
+            self.timeout_seconds,
+        )?;
+        // POST without refresh is exclusive. A change count from ensure cannot prove creation.
+        copy(&incus, self, source)?;
+        let url = format!("/1.0/instances/{}?project={}", self.name, self.project);
+        read(&incus, &url)?
+            .filter(|found| {
+                found.status == "Stopped"
+                    && found.source.as_deref() == Some(source.marker().as_str())
+                    && self
+                        .config
+                        .as_ref()
+                        .is_none_or(|config| holds(found, config))
+            })
+            .and_then(|mut found| found.config.remove("volatile.uuid"))
+            .filter(|uuid| uuid::Uuid::try_parse(uuid).is_ok_and(|id| !id.is_nil()))
+            .ok_or_else(|| {
+                Failure::new(
+                    "incus.readback_mismatch",
+                    format!("{url} could not be verified after copy"),
+                )
+            })
+    }
+
     /// A change to a named instance on the node's Incus daemon.
     ///
     /// # Errors

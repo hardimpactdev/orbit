@@ -658,7 +658,8 @@ fn copy_seed(
     name: &str,
     from: &CopyFrom<'_>,
     inner: Option<(&str, String)>,
-) -> Result<(), String> {
+    task: bool,
+) -> Result<Option<nested::FreshTask>, String> {
     if target == from.project && name == from.instance {
         return Err(format!(
             "instance.default_seed_missing: {target}/{name} cannot be its own source"
@@ -677,15 +678,18 @@ fn copy_seed(
         ));
     }
     attach::own_acl(s, instance_id, &BTreeSet::new())?;
-    orbit_incus::instance_ensure(&copy_order(s, target, instance_id, name, from, inner))
-        .map_err(incus::incus_error)?;
+    let order = copy_order(s, target, instance_id, name, from, inner);
+    if task {
+        return nested::FreshTask::copy(&order).map(Some);
+    }
+    orbit_incus::instance_ensure(&order).map_err(incus::incus_error)?;
     // The copy is where the Instance's project says, never beside its source in another one.
     if !incus::exists(target, name)? {
         return Err(format!(
             "instance.container_seed_failed: the copy {target}/{name} is missing after its create"
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The snapshot a container is copied from: its default's seed, or a staged nested default's source pair in another
@@ -1565,47 +1569,72 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
             inner.detach(&name)?;
         }
     }
-    if existed {
-        orbit_incus::instance_ensure(&InstanceRequest {
+    let removal = if existed {
+        Some(InstanceRequest {
             force: true,
             ..InstanceRequest::new(&project, &name, 300, InstanceState::Absent)
                 .map_err(incus::incus_error)?
         })
-        .map_err(incus::incus_error)?;
-    }
-    // The servers the Instance attached go with its container: its own ACL is no longer in use.
-    orbit_incus::acl_ensure(&orbit_incus::AclRequest {
-        project: "default".into(),
-        name: access::instance_acl(s, p.instance_id),
-        state: State::Absent,
-        timeout_ms: 60_000,
-        ..orbit_incus::AclRequest::default()
-    })
-    .map_err(incus::incus_error)?;
-    let inner_removed = match &inner {
-        Some(inner) => Some(inner.remove()?),
-        None => None,
+    } else {
+        None
     };
-    let mirror = mirror(s, p.instance_id);
-    match std::fs::remove_dir_all(&mirror) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("remove mirror: {e}").into()),
-    }
-    let _ = std::fs::remove_file(machine::checkout_lock_path(s, p.instance_id));
-    // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail
-    // record.
-    power_forget(ctx, p.instance_id)?;
-    mail::forget(&s.state, p.instance_id).map_err(|e| format!("remove mail state: {e}"))?;
-    transfer::forget_import_state(&s.state, p.instance_id);
-    // The Instance no longer runs a Conn Server to report or sweep.
-    ctx.deferred_stations.forget(&project, &name);
+    let inner_removed = remove_development(s, p.instance_id, removal, inner.as_ref(), None)?;
+    forget_development(ctx, p.instance_id, &project, &name)?;
     Ok(json!({
         "container": name,
         "removed": existed,
         "inner_removed": inner_removed,
         "teardown": torn_down,
     }))
+}
+
+// Called under the original lifecycle lock, after any inner volume has been safely detached.
+fn remove_development(
+    s: &Settings,
+    id: u64,
+    removal: Option<InstanceRequest>,
+    inner: Option<&nested::Inner>,
+    socket: Option<&str>,
+) -> Result<Option<bool>, ActionError> {
+    if let Some(mut order) = removal {
+        order.socket = socket.into();
+        orbit_incus::instance_ensure(&order).map_err(incus::incus_error)?;
+    }
+    // The servers the Instance attached go with its container: its own ACL is no longer in use.
+    orbit_incus::acl_ensure(&orbit_incus::AclRequest {
+        socket: socket.map(str::to_owned),
+        project: "default".into(),
+        name: access::instance_acl(s, id),
+        state: State::Absent,
+        timeout_ms: 60_000,
+        ..orbit_incus::AclRequest::default()
+    })
+    .map_err(incus::incus_error)?;
+    inner.map(|i| i.remove_at(socket)).transpose()
+}
+
+fn forget_development(
+    ctx: &Context,
+    id: u64,
+    project: &str,
+    name: &str,
+) -> Result<(), ActionError> {
+    let s = &ctx.roles;
+    let mirror = mirror(s, id);
+    match std::fs::remove_dir_all(&mirror) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("remove mirror: {e}").into()),
+    }
+    let _ = std::fs::remove_file(machine::checkout_lock_path(s, id));
+    // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail
+    // record.
+    power_forget(ctx, id)?;
+    mail::forget(&s.state, id).map_err(|e| format!("remove mail state: {e}"))?;
+    transfer::forget_import_state(&s.state, id);
+    // The Instance no longer runs a Conn Server to report or sweep.
+    ctx.deferred_stations.forget(project, name);
+    Ok(())
 }
 
 #[cfg(test)]
