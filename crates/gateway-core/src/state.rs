@@ -525,6 +525,7 @@ impl AppState {
     /// background, so node contact fails as it does for an offline node.
     pub async fn offline() -> Self {
         let nats = async_nats::ConnectOptions::new()
+            .request_timeout(Some(std::time::Duration::from_millis(50)))
             .retry_on_initial_connect()
             .connect("nats://127.0.0.1:1")
             .await
@@ -792,6 +793,17 @@ mod serving_tests {
 mod broker_tests {
     use super::*;
     use crate::db::broker::{BrokerOwner, CREATE_TABLE};
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_nats_requests_time_out_promptly() {
+        let state = AppState::offline().await;
+        let request = state.nats.request("test.offline", Default::default());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), request)
+            .await
+            .expect("offline NATS requests should fail within one second")
+            .expect_err("the offline client cannot receive a reply");
+        assert_eq!(error.kind(), async_nats::RequestErrorKind::TimedOut);
+    }
 
     fn database(dir: &tempfile::TempDir, statements: &[&str]) -> std::path::PathBuf {
         let path = dir.path().join("orbit.db");
