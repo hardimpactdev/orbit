@@ -68,8 +68,8 @@ use chrono::{DateTime, Utc};
 use flate2::bufread::GzDecoder;
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::{
-    ALLOW_JIT_ENTITLEMENT, AUDIO_INPUT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle,
-    ApprovedHelper, BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
+    ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
+    BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES, OutputObjectRef,
     RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding,
     TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, error_code,
@@ -119,8 +119,6 @@ const MAX_TAR_TRAILER_ZERO_BYTES: usize = 64 * 1024;
 const MAX_BINARY_TAR_STREAM_BYTES: u64 = MAX_BINARY_EXTRACTED_BYTES + 128 * 1024;
 /// Hard byte cap on any diagnostic error message returned by `macos.app_sign`.
 const MAX_DIAGNOSTIC_BYTES: usize = 256;
-/// Maximum byte length allowed for an Operator helper relative symlink target (`../Resources/<name>`).
-const MAX_OPERATOR_SYMLINK_TARGET_BYTES: u64 = 256;
 const TOOL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 /// World-traversable parent for private `0700` per-order workspaces owned by `primary_user`.
@@ -672,33 +670,6 @@ fn fstatat_nofollow_cstr(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<libc
 fn fstatat_nofollow(dir_fd: BorrowedFd<'_>, name: &str) -> io::Result<libc::stat> {
     let c_name = validate_single_component(name)?;
     fstatat_nofollow_cstr(dir_fd, &c_name)
-}
-
-fn readlinkat_fd(dir_fd: BorrowedFd<'_>, name: &str, max_bytes: usize) -> io::Result<String> {
-    let c_name = validate_single_component(name)?;
-    let mut buf = vec![0u8; max_bytes + 1];
-    // SAFETY: `dir_fd` is a valid directory fd, `c_name` is NUL-terminated, and `buf` is writable.
-    let rc = unsafe {
-        libc::readlinkat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let len = usize::try_from(rc).map_err(|_| io::Error::other("negative readlinkat length"))?;
-    if len == 0 || len > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "symlink target is empty or exceeds size limit",
-        ));
-    }
-    buf.truncate(len);
-    String::from_utf8(buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "symlink target is not UTF-8"))
 }
 
 pub(crate) fn fchmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
@@ -1594,50 +1565,6 @@ struct ZipCaptureTarget<'a> {
     in_file_name: &'a str,
 }
 
-/// Validates whether a symlink at bundle-relative path `rel` pointing to `target` is permitted
-/// under the closed policy, returning the resolved bundle-relative target path on success.
-///
-/// Symlinks are strictly forbidden for every bundle except [`ApprovedBundle::Operator`]. For
-/// `Operator`, relative symlinks are permitted ONLY at
-/// `<approved_nested_helper_bundle>/Contents/MacOS/<name>` with target strictly equal to
-/// `../Resources/<name>` (no `..` escape, no absolute path, single safe filename `<name>`).
-fn validate_approved_bundle_symlink(
-    bundle: ApprovedBundle,
-    rel: &str,
-    target: &str,
-) -> Option<String> {
-    if bundle != ApprovedBundle::Operator {
-        return None;
-    }
-    for helper in bundle.permitted_helpers() {
-        let Some(nested) = helper.nested_bundle_path() else {
-            continue;
-        };
-        let Some(after_nested) = rel.strip_prefix(nested) else {
-            continue;
-        };
-        let Some(name) = after_nested.strip_prefix("/Contents/MacOS/") else {
-            continue;
-        };
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\\')
-            || name.starts_with("._")
-            || name == ".DS_Store"
-            || name.bytes().any(|b| b <= 0x1f || b == 0x7f)
-        {
-            return None;
-        }
-        if target == format!("../Resources/{name}") {
-            return Some(format!("{nested}/Contents/Resources/{name}"));
-        }
-        return None;
-    }
-    None
-}
-
 /// Checks an immutable ZIP archive under `in/` for structure, entry bounds, local/central header
 /// consistency, Unix modes, and path containment, while streaming every file entry to build an
 /// authoritative baseline inventory directly from the verified archive (never from a user-writable
@@ -1646,7 +1573,6 @@ fn validate_approved_bundle_symlink(
 fn inspect_and_baseline_zip(
     scratch: &SigningScratch,
     in_zip_name: &str,
-    bundle: ApprovedBundle,
     bundle_name: &str,
     expect_signed: bool,
     capture_targets: &[ZipCaptureTarget<'_>],
@@ -1710,15 +1636,8 @@ fn inspect_and_baseline_zip(
     let code_sig_prefix = format!("{bundle_name}/Contents/_CodeSignature");
     let code_resources_path = format!("{code_sig_prefix}/CodeResources");
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ZipEntryType {
-        File,
-        Dir,
-        Symlink,
-    }
-
     for index in 0..entry_count {
-        let (name, entry_type, perm, uncompressed_size) = {
+        let (name, is_dir, perm, uncompressed_size) = {
             let entry = archive
                 .by_index_raw(index)
                 .map_err(|_| ActionError::coded(err_code, "corrupt zip archive entry"))?;
@@ -1750,28 +1669,27 @@ fn inspect_and_baseline_zip(
             // Read raw external_attributes directly: `ZipFile::unix_mode()` clears 0o7000
             // (setuid/setgid/sticky), which we must reject before extraction.
             let unix_mode = entry.external_attributes() >> 16;
+            if entry.is_symlink() {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: symlink zip members are not accepted"),
+                ));
+            }
             let file_type = unix_mode & 0o170_000;
-            let is_symlink = entry.is_symlink() || file_type == 0o120_000;
-            let entry_type = if is_symlink {
-                if bundle != ApprovedBundle::Operator {
+            let is_dir = match file_type {
+                0o100_000 => false,
+                0o040_000 => true,
+                0o120_000 => {
                     return Err(ActionError::coded(
                         err_code,
                         format!("{safe_name}: symlink zip members are not accepted"),
                     ));
                 }
-                ZipEntryType::Symlink
-            } else {
-                match file_type {
-                    0o100_000 => ZipEntryType::File,
-                    0o040_000 => ZipEntryType::Dir,
-                    _ => {
-                        return Err(ActionError::coded(
-                            err_code,
-                            format!(
-                                "{safe_name}: unsupported zip member file type 0o{file_type:o}"
-                            ),
-                        ));
-                    }
+                _ => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!("{safe_name}: unsupported zip member file type 0o{file_type:o}"),
+                    ));
                 }
             };
             let perm = unix_mode & 0o7777;
@@ -1781,41 +1699,29 @@ fn inspect_and_baseline_zip(
                     format!("{safe_name}: setuid/setgid/sticky mode 0o{perm:o} is not accepted"),
                 ));
             }
-            if entry_type != ZipEntryType::Symlink {
-                if perm & 0o022 != 0 {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!(
-                            "{safe_name}: group/world-writable mode 0o{perm:o} is not accepted"
-                        ),
-                    ));
-                }
-                if entry_type == ZipEntryType::File && (perm & 0o444) != 0o444 {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!("{safe_name}: file mode 0o{perm:o} is not readable"),
-                    ));
-                }
+            if perm & 0o022 != 0 {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: group/world-writable mode 0o{perm:o} is not accepted"),
+                ));
+            }
+            if !is_dir && (perm & 0o444) != 0o444 {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: file mode 0o{perm:o} is not readable"),
+                ));
             }
             let size = entry.size();
-            if entry_type == ZipEntryType::Dir && size != 0 {
+            if is_dir && size != 0 {
                 return Err(ActionError::coded(
                     err_code,
                     format!("{safe_name}: directory member carries non-zero data"),
                 ));
             }
-            if entry_type == ZipEntryType::Symlink
-                && (size == 0 || size > MAX_OPERATOR_SYMLINK_TARGET_BYTES)
-            {
+            if !is_dir && raw_name.ends_with('/') {
                 return Err(ActionError::coded(
                     err_code,
-                    format!("{safe_name}: symlink target size {size} is out of bounds"),
-                ));
-            }
-            if entry_type != ZipEntryType::Dir && raw_name.ends_with('/') {
-                return Err(ActionError::coded(
-                    err_code,
-                    format!("{safe_name}: non-directory member ends with '/'"),
+                    format!("{safe_name}: regular file member ends with '/'"),
                 ));
             }
             if entry.enclosed_name().is_none() {
@@ -1824,10 +1730,9 @@ fn inspect_and_baseline_zip(
                     format!("{safe_name}: unsafe zip member path"),
                 ));
             }
-            (raw_name.into_owned(), entry_type, perm, size)
+            (raw_name.into_owned(), is_dir, perm, size)
         };
 
-        let is_dir = entry_type == ZipEntryType::Dir;
         let normalized = validate_member_path(&name, bundle_name, is_dir)
             .map_err(|err| err.with_code(err_code))?;
         if !seen_lower.insert(normalized.to_ascii_lowercase()) {
@@ -1850,7 +1755,7 @@ fn inspect_and_baseline_zip(
                 "unsigned input must not contain _CodeSignature",
             ));
         }
-        if entry_type == ZipEntryType::File && normalized == code_resources_path {
+        if !is_dir && normalized == code_resources_path {
             has_code_resources = true;
         }
 
@@ -1888,7 +1793,7 @@ fn inspect_and_baseline_zip(
         };
 
         // Ensure every implicit parent directory is recorded in `inventory` and never collides
-        // with a regular file or symlink entry.
+        // with a regular file entry.
         let mut cursor = 0usize;
         while let Some(slash) = rel[cursor..].find('/') {
             let parent = &rel[..cursor + slash];
@@ -1901,7 +1806,7 @@ fn inspect_and_baseline_zip(
                     return Err(ActionError::coded(
                         err_code,
                         format!(
-                            "{}: zip entry collides with non-directory at ancestor path",
+                            "{}: zip entry collides with file at ancestor path",
                             bounded_label(rel, 96)
                         ),
                     ));
@@ -1925,159 +1830,92 @@ fn inspect_and_baseline_zip(
             cursor += slash + 1;
         }
 
-        match entry_type {
-            ZipEntryType::Dir => {
-                check_unix_mode(rel, perm, true).map_err(|err| err.with_code(err_code))?;
-                match inventory.get_mut(rel) {
-                    Some(TreeEntry {
-                        kind: EntryKind::Dir,
-                        mode,
-                    }) => *mode = perm,
-                    Some(_) => {
+        if is_dir {
+            check_unix_mode(rel, perm, true).map_err(|err| err.with_code(err_code))?;
+            match inventory.get_mut(rel) {
+                Some(TreeEntry {
+                    kind: EntryKind::Dir,
+                    mode,
+                }) => *mode = perm,
+                Some(_) => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!(
+                            "{}: zip directory collides with regular file",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+                None => {
+                    if inventory.len() >= MAX_ARCHIVE_ENTRIES {
                         return Err(ActionError::coded(
                             err_code,
-                            format!(
-                                "{}: zip directory collides with non-directory entry",
-                                bounded_label(rel, 96)
-                            ),
+                            format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
                         ));
                     }
-                    None => {
-                        if inventory.len() >= MAX_ARCHIVE_ENTRIES {
-                            return Err(ActionError::coded(
-                                err_code,
-                                format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
-                            ));
-                        }
-                        inventory.insert(
-                            rel.to_owned(),
-                            TreeEntry {
-                                kind: EntryKind::Dir,
-                                mode: perm,
-                            },
-                        );
-                    }
-                }
-            }
-            ZipEntryType::Symlink => {
-                if inventory.contains_key(rel) {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!(
-                            "{}: zip symlink collides with existing entry",
-                            bounded_label(rel, 96)
-                        ),
-                    ));
-                }
-                if inventory.len() >= MAX_ARCHIVE_ENTRIES {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
-                    ));
-                }
-                let mut target_bytes =
-                    Vec::with_capacity(usize::try_from(uncompressed_size).unwrap_or(0));
-                (&mut consistent)
-                    .take(MAX_OPERATOR_SYMLINK_TARGET_BYTES.saturating_add(1))
-                    .read_to_end(&mut target_bytes)
-                    .map_err(|_| {
-                        ActionError::coded(err_code, "failed to read zip symlink target")
-                    })?;
-                let actual_size = target_bytes.len() as u64;
-                if actual_size != uncompressed_size
-                    || actual_size == 0
-                    || actual_size > MAX_OPERATOR_SYMLINK_TARGET_BYTES
-                {
-                    return Err(ActionError::coded(
-                        err_code,
-                        "zip symlink target size disagrees with header or exceeds limit",
-                    ));
-                }
-                total_uncompressed =
-                    total_uncompressed.checked_add(actual_size).ok_or_else(|| {
-                        ActionError::coded(err_code, "extracted bundle size overflow")
-                    })?;
-                if total_uncompressed > MAX_EXTRACTED_BYTES {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!("extracted bundle exceeds {MAX_EXTRACTED_BYTES} byte limit"),
-                    ));
-                }
-                let target = String::from_utf8(target_bytes).map_err(|_| {
-                    ActionError::coded(err_code, "zip symlink target is not valid UTF-8")
-                })?;
-                if validate_approved_bundle_symlink(bundle, rel, &target).is_none() {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!(
-                            "{}: symlink path or target is not permitted",
-                            bounded_label(rel, 96)
-                        ),
-                    ));
-                }
-                inventory.insert(
-                    rel.to_owned(),
-                    TreeEntry {
-                        kind: EntryKind::Symlink { target },
-                        mode: 0,
-                    },
-                );
-            }
-            ZipEntryType::File => {
-                check_unix_mode(rel, perm, false).map_err(|err| err.with_code(err_code))?;
-                if inventory.contains_key(rel) {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!(
-                            "{}: zip file collides with existing directory entry",
-                            bounded_label(rel, 96)
-                        ),
-                    ));
-                }
-                if inventory.len() >= MAX_ARCHIVE_ENTRIES {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
-                    ));
-                }
-                let mut capture_file = match capture_targets.iter().find(|t| t.bundle_rel == rel) {
-                    Some(target) => Some(
-                        scratch
-                            .create_in_file(target.in_file_name)
-                            .map_err(|err| ActionError::coded(err_code, err))?,
-                    ),
-                    None => None,
-                };
-                let (actual_size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
-                    &mut consistent,
-                    &mut total_uncompressed,
-                    capture_file.as_mut(),
-                    err_code,
-                )?;
-                if actual_size != uncompressed_size {
-                    return Err(ActionError::coded(
-                        err_code,
-                        "zip member decompressed size disagrees with header",
-                    ));
-                }
-                if let Some(file) = capture_file {
-                    scratch
-                        .seal_in_file_fd(&file)
-                        .map_err(|err| ActionError::coded(err_code, err))?;
-                }
-                inventory.insert(
-                    rel.to_owned(),
-                    TreeEntry {
-                        kind: EntryKind::File {
-                            size: actual_size,
-                            sha256,
-                            is_macho,
-                            is_arm64_macho,
+                    inventory.insert(
+                        rel.to_owned(),
+                        TreeEntry {
+                            kind: EntryKind::Dir,
+                            mode: perm,
                         },
-                        mode: perm,
-                    },
-                );
+                    );
+                }
             }
+        } else {
+            check_unix_mode(rel, perm, false).map_err(|err| err.with_code(err_code))?;
+            if inventory.contains_key(rel) {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!(
+                        "{}: zip file collides with existing directory entry",
+                        bounded_label(rel, 96)
+                    ),
+                ));
+            }
+            if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                ));
+            }
+            let mut capture_file = match capture_targets.iter().find(|t| t.bundle_rel == rel) {
+                Some(target) => Some(
+                    scratch
+                        .create_in_file(target.in_file_name)
+                        .map_err(|err| ActionError::coded(err_code, err))?,
+                ),
+                None => None,
+            };
+            let (actual_size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
+                &mut consistent,
+                &mut total_uncompressed,
+                capture_file.as_mut(),
+                err_code,
+            )?;
+            if actual_size != uncompressed_size {
+                return Err(ActionError::coded(
+                    err_code,
+                    "zip member decompressed size disagrees with header",
+                ));
+            }
+            if let Some(file) = capture_file {
+                scratch
+                    .seal_in_file_fd(&file)
+                    .map_err(|err| ActionError::coded(err_code, err))?;
+            }
+            inventory.insert(
+                rel.to_owned(),
+                TreeEntry {
+                    kind: EntryKind::File {
+                        size: actual_size,
+                        sha256,
+                        is_macho,
+                        is_arm64_macho,
+                    },
+                    mode: perm,
+                },
+            );
         }
     }
 
@@ -2164,9 +2002,6 @@ enum EntryKind {
         is_macho: bool,
         is_arm64_macho: bool,
     },
-    Symlink {
-        target: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2176,13 +2011,11 @@ struct TreeEntry {
 }
 
 /// Walks an extracted bundle directory under `scratch.user_fd` using `openat(..., O_NOFOLLOW)`,
-/// `fdopendir`, `readlinkat`, and `fstat` (refusing unapproved symlinks, hardlinks, special
-/// files, and owner mismatches), returning a deterministic inventory keyed by bundle-relative
-/// POSIX path.
+/// `fdopendir`, and `fstat` (refusing symlinks, hardlinks, special files, and owner mismatches),
+/// returning a deterministic inventory keyed by bundle-relative POSIX path.
 fn scan_user_extracted_bundle(
     scratch: &SigningScratch,
     user_subdir: &str,
-    bundle: Option<ApprovedBundle>,
     bundle_name: &str,
 ) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
     let expected_uid = scratch.expected_user_uid();
@@ -2193,13 +2026,12 @@ fn scan_user_extracted_bundle(
                 "refused unsafe extracted directory in signing workspace",
             )
         })?;
-    scan_extracted_bundle_fd(subdir_fd.as_fd(), bundle, bundle_name, expected_uid)
+    scan_extracted_bundle_fd(subdir_fd.as_fd(), bundle_name, expected_uid)
         .map_err(|err| err.with_code(error_code::VERIFY_FAILED))
 }
 
 fn scan_extracted_bundle_fd(
     extract_fd: BorrowedFd<'_>,
-    bundle: Option<ApprovedBundle>,
     bundle_name: &str,
     expected_uid: Option<u32>,
 ) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
@@ -2238,7 +2070,6 @@ fn scan_extracted_bundle_fd(
     let mut total_bytes = 0u64;
     walk_bundle_dir_fd(
         bundle_fd.as_fd(),
-        bundle,
         "",
         expected_uid,
         &mut inventory,
@@ -2249,7 +2080,6 @@ fn scan_extracted_bundle_fd(
 
 fn walk_bundle_dir_fd(
     dir_fd: BorrowedFd<'_>,
-    bundle: Option<ApprovedBundle>,
     rel_prefix: &str,
     expected_uid: Option<u32>,
     inventory: &mut BTreeMap<String, TreeEntry>,
@@ -2288,42 +2118,10 @@ fn walk_bundle_dir_fd(
         })?;
         match st.st_mode & libc::S_IFMT {
             libc::S_IFLNK => {
-                let Some(approved_bundle) = bundle.filter(|b| *b == ApprovedBundle::Operator)
-                else {
-                    return Err(ActionError::coded(
-                        error_code::ARCHIVE_INVALID,
-                        format!("{rel}: symlinks are not permitted in bundle"),
-                    ));
-                };
-                if let Some(uid) = expected_uid
-                    && st.st_uid != uid
-                {
-                    return Err(ActionError::coded(
-                        error_code::ARCHIVE_INVALID,
-                        format!("{rel}: symlink owner mismatch in bundle"),
-                    ));
-                }
-                let target =
-                    readlinkat_fd(dir_fd, &name, MAX_OPERATOR_SYMLINK_TARGET_BYTES as usize)
-                        .map_err(|_| {
-                            ActionError::coded(
-                                error_code::ARCHIVE_INVALID,
-                                format!("{rel}: failed to read symlink target in bundle"),
-                            )
-                        })?;
-                if validate_approved_bundle_symlink(approved_bundle, &rel, &target).is_none() {
-                    return Err(ActionError::coded(
-                        error_code::ARCHIVE_INVALID,
-                        format!("{rel}: symlink path or target is not permitted in bundle"),
-                    ));
-                }
-                inventory.insert(
-                    rel,
-                    TreeEntry {
-                        kind: EntryKind::Symlink { target },
-                        mode: 0,
-                    },
-                );
+                return Err(ActionError::coded(
+                    error_code::ARCHIVE_INVALID,
+                    format!("{rel}: symlinks are not permitted in bundle"),
+                ));
             }
             libc::S_IFDIR => {
                 let child_fd =
@@ -2345,14 +2143,7 @@ fn walk_bundle_dir_fd(
                         mode,
                     },
                 );
-                walk_bundle_dir_fd(
-                    child_fd.as_fd(),
-                    bundle,
-                    &rel,
-                    expected_uid,
-                    inventory,
-                    total_bytes,
-                )?;
+                walk_bundle_dir_fd(child_fd.as_fd(), &rel, expected_uid, inventory, total_bytes)?;
             }
             libc::S_IFREG => {
                 let (mut file, file_st) =
@@ -2999,8 +2790,6 @@ const fn primary_bundle_display_name(bundle: ApprovedBundle) -> Option<&'static 
     match bundle {
         ApprovedBundle::ConnGpui => Some("Commander"),
         ApprovedBundle::RemoteControl => Some("Orbit Remote Control"),
-        ApprovedBundle::Annotator => Some("Annotator"),
-        ApprovedBundle::Operator => Some("Operator"),
         ApprovedBundle::Station | ApprovedBundle::OrbitAgent | ApprovedBundle::Orbit => None,
     }
 }
@@ -3143,8 +2932,6 @@ fn validate_bundle_policy(
                     || key == cef_keys.archive_bytes;
                 if !is_approved_orbit_key
                     && (lower.starts_with("orbit")
-                        || lower.starts_with("annotator")
-                        || lower.starts_with("operator")
                         || lower.contains("cef")
                         || lower.contains("chromium")
                         || lower.contains("bootstrap"))
@@ -3205,22 +2992,15 @@ fn validate_bundle_policy(
         }
         (false, _, None) => {
             for key in &plist.all_keys {
-                if key == bundle.source_commit_plist_key()
-                    || (bundle == ApprovedBundle::Operator
-                        && matches!(
-                            key.as_str(),
-                            "OperatorBuildDate" | "OperatorDesignKitCommit"
-                        ))
-                {
+                if key == bundle.source_commit_plist_key() {
                     continue;
                 }
                 let lower = key.to_ascii_lowercase();
-                if lower.starts_with("orbit")
-                    || lower.starts_with("annotator")
-                    || lower.starts_with("operator")
-                    || lower.contains("cef")
-                    || lower.contains("chromium")
-                    || lower.contains("bootstrap")
+                if key != bundle.source_commit_plist_key()
+                    && (lower.starts_with("orbit")
+                        || lower.contains("cef")
+                        || lower.contains("chromium")
+                        || lower.contains("bootstrap"))
                 {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
@@ -3255,7 +3035,7 @@ fn validate_bundle_policy(
         match &entry.kind {
             EntryKind::Dir => {
                 if !allowed_nested_bundles.contains(rel.as_str())
-                    && is_disallowed_nested_bundle_dir(rel, &allowed_nested_bundles)
+                    && is_disallowed_nested_bundle_dir(rel)
                 {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
@@ -3264,76 +3044,6 @@ fn validate_bundle_policy(
                             bounded_label(rel, 96)
                         ),
                     ));
-                }
-            }
-            EntryKind::Symlink { target } => {
-                let Some(resolved_rel) = validate_approved_bundle_symlink(bundle, rel, target)
-                else {
-                    return Err(ActionError::coded(
-                        error_code::POLICY_VIOLATION,
-                        format!(
-                            "{}: symlink is outside approved bundle policy",
-                            bounded_label(rel, 96)
-                        ),
-                    ));
-                };
-                match inventory.get(&resolved_rel) {
-                    Some(TreeEntry {
-                        kind: EntryKind::File { is_macho, .. },
-                        mode,
-                    }) => {
-                        let lower = resolved_rel.to_ascii_lowercase();
-                        let is_shared_lib = lower.ends_with(".dylib") || lower.ends_with(".so");
-                        if *is_macho || (mode & 0o111) != 0 || is_shared_lib {
-                            return Err(ActionError::coded(
-                                error_code::POLICY_VIOLATION,
-                                format!(
-                                    "{}: helper symlink target must be non-executable data",
-                                    bounded_label(rel, 96)
-                                ),
-                            ));
-                        }
-                    }
-                    Some(TreeEntry {
-                        kind: EntryKind::Dir,
-                        ..
-                    }) => {
-                        let dir_prefix = format!("{resolved_rel}/");
-                        let has_resource_file = inventory.iter().any(|(path, item)| {
-                            path.starts_with(&dir_prefix)
-                                && matches!(item.kind, EntryKind::File { .. })
-                        });
-                        if !has_resource_file {
-                            return Err(ActionError::coded(
-                                error_code::POLICY_VIOLATION,
-                                format!(
-                                    "{}: helper symlink target directory is empty",
-                                    bounded_label(rel, 96)
-                                ),
-                            ));
-                        }
-                    }
-                    Some(TreeEntry {
-                        kind: EntryKind::Symlink { .. },
-                        ..
-                    }) => {
-                        return Err(ActionError::coded(
-                            error_code::POLICY_VIOLATION,
-                            format!(
-                                "{}: chained symlink target is not permitted",
-                                bounded_label(rel, 96)
-                            ),
-                        ));
-                    }
-                    None => {
-                        return Err(ActionError::coded(
-                            error_code::POLICY_VIOLATION,
-                            format!(
-                                "{}: helper symlink target does not exist inside helper Contents/Resources/",
-                                bounded_label(rel, 96)
-                            ),
-                        ));
-                    }
                 }
             }
             EntryKind::File {
@@ -3449,10 +3159,9 @@ fn validate_bundle_policy(
 
 /// Rejects nested code bundle directories (`.app`, `.xpc`, `.framework`, `.appex`, `.plugin`,
 /// `.kext`, `.qlgenerator`, `.mdimporter`). Pure SwiftPM resource `*.bundle` directories inside
-/// outer `Contents/Resources/` or `<approved_nested_helper_bundle>/Contents/Resources/` are
-/// permitted only when they contain no Mach-O or executable files (enforced on every file member
-/// above).
-fn is_disallowed_nested_bundle_dir(rel: &str, allowed_nested_bundles: &BTreeSet<&str>) -> bool {
+/// `Contents/Resources/` are permitted only when they contain no Mach-O or executable files
+/// (enforced on every file member above).
+fn is_disallowed_nested_bundle_dir(rel: &str) -> bool {
     let last = rel.rsplit('/').next().unwrap_or(rel);
     let lower = last.to_ascii_lowercase();
     const FORBIDDEN_SUFFIXES: &[&str] = &[
@@ -3468,18 +3177,8 @@ fn is_disallowed_nested_bundle_dir(rel: &str, allowed_nested_bundles: &BTreeSet<
     if FORBIDDEN_SUFFIXES.iter().any(|ext| lower.ends_with(ext)) {
         return true;
     }
-    if lower.ends_with(".bundle") {
-        let in_outer_resources = rel
-            .strip_prefix("Contents/Resources/")
-            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
-        let in_helper_resources = allowed_nested_bundles.iter().any(|nested| {
-            rel.strip_prefix(nested)
-                .and_then(|after| after.strip_prefix("/Contents/Resources/"))
-                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-        });
-        if !in_outer_resources && !in_helper_resources {
-            return true;
-        }
+    if lower.ends_with(".bundle") && !rel.starts_with("Contents/Resources/") {
+        return true;
     }
     false
 }
@@ -3520,21 +3219,6 @@ fn verify_signed_tree_diff(
         }
         match (&before.kind, &after.kind) {
             (EntryKind::Dir, EntryKind::Dir) => {}
-            (
-                EntryKind::Symlink {
-                    target: before_target,
-                },
-                EntryKind::Symlink {
-                    target: after_target,
-                },
-            ) => {
-                if before_target != after_target {
-                    return Err(ActionError::coded(
-                        error_code::VERIFY_FAILED,
-                        format!("{rel}: symlink target changed during signing"),
-                    ));
-                }
-            }
             (
                 EntryKind::File {
                     sha256: before_sha, ..
@@ -4445,93 +4129,60 @@ fn verify_designated_requirement(output: &str, expected: &str) -> Result<(), Act
     Ok(())
 }
 
-fn is_closed_policy_entitlement(key: &str) -> bool {
-    matches!(key, ALLOW_JIT_ENTITLEMENT | AUDIO_INPUT_ENTITLEMENT)
-}
-
-fn validate_closed_entitlement_set(
-    entitlements: &[&str],
-) -> Result<BTreeSet<&'static str>, ActionError> {
-    let mut unique: BTreeSet<&'static str> = BTreeSet::new();
-    for &key in entitlements {
-        let canonical = match key {
-            ALLOW_JIT_ENTITLEMENT => ALLOW_JIT_ENTITLEMENT,
-            AUDIO_INPUT_ENTITLEMENT => AUDIO_INPUT_ENTITLEMENT,
-            _ => {
-                return Err(ActionError::coded(
-                    error_code::POLICY_VIOLATION,
-                    "requested entitlement set is outside closed signing policy",
-                ));
-            }
-        };
-        if !unique.insert(canonical) {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "duplicate entitlement key in signing policy",
-            ));
-        }
-    }
-    debug_assert!(unique.iter().all(|k| is_closed_policy_entitlement(k)));
-    Ok(unique)
-}
-
 /// Builds the closed-policy entitlements XML plist for a signing target.
 ///
-/// Only the closed set `{ALLOW_JIT_ENTITLEMENT, AUDIO_INPUT_ENTITLEMENT}` is permitted (still
-/// zero arbitrary entitlements, hardened runtime + macOS Library Validation intact). An empty
-/// slice returns `Ok(None)` so `--entitlements` is omitted, and any key outside the closed set is
-/// rejected fail-closed.
+/// Only `[ALLOW_JIT_ENTITLEMENT]` (`com.apple.security.cs.allow-jit = true`, restricted to
+/// `ApprovedHelper::ConnCefRenderer`) produces a plist; an empty slice returns `Ok(None)` so
+/// `--entitlements` is omitted, and any other entitlement key is rejected fail-closed.
 fn build_entitlements_plist(allowed_entitlements: &[&str]) -> Result<Option<Vec<u8>>, ActionError> {
-    if allowed_entitlements.is_empty() {
-        return Ok(None);
-    }
-    let keys = validate_closed_entitlement_set(allowed_entitlements)?;
-    let mut xml = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+    match allowed_entitlements {
+        [] => Ok(None),
+        [key] if *key == ALLOW_JIT_ENTITLEMENT => Ok(Some(
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-"#,
-    );
-    for key in keys {
-        xml.push_str(&format!("    <key>{key}</key>\n    <true/>\n"));
+    <key>{ALLOW_JIT_ENTITLEMENT}</key>
+    <true/>
+</dict>
+</plist>
+"#
+            )
+            .into_bytes(),
+        )),
+        _ => Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "requested entitlement set is outside closed signing policy",
+        )),
     }
-    xml.push_str("</dict>\n</plist>\n");
-    Ok(Some(xml.into_bytes()))
 }
 
 /// Verifies `codesign -d --entitlements - --xml` stdout matches the exact closed entitlement set
-/// for the signed target (either zero entitlements, or an exact subset of
-/// `{ALLOW_JIT_ENTITLEMENT, AUDIO_INPUT_ENTITLEMENT}` with all values `<true/>`). Library
-/// validation is never disabled.
+/// for the signed target (either zero entitlements, or ONLY `com.apple.security.cs.allow-jit=true`
+/// for `ApprovedHelper::ConnCefRenderer`). Library validation is never disabled.
 fn verify_expected_entitlements(
     stdout: &str,
     expected_entitlements: &[&str],
 ) -> Result<(), ActionError> {
-    if expected_entitlements.is_empty() {
-        return verify_no_entitlements(stdout);
+    match expected_entitlements {
+        [] => verify_no_entitlements(stdout),
+        [key] if *key == ALLOW_JIT_ENTITLEMENT => verify_allow_jit_only_entitlements(stdout),
+        _ => Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "expected entitlement set is outside closed signing policy",
+        )),
     }
-    let expected = validate_closed_entitlement_set(expected_entitlements)?;
-    verify_exact_boolean_entitlements(stdout, &expected)
 }
 
-#[cfg(test)]
+/// Verifies `codesign -d --entitlements - --xml` stdout grants ONLY
+/// `com.apple.security.cs.allow-jit = true` and zero other entitlements.
 fn verify_allow_jit_only_entitlements(stdout: &str) -> Result<(), ActionError> {
-    let expected = BTreeSet::from([ALLOW_JIT_ENTITLEMENT]);
-    verify_exact_boolean_entitlements(stdout, &expected)
-}
-
-/// Verifies `codesign -d --entitlements - --xml` stdout grants ONLY the exact closed boolean
-/// entitlements in `expected` (`<true/>`) and zero other entitlements.
-fn verify_exact_boolean_entitlements(
-    stdout: &str,
-    expected: &BTreeSet<&'static str>,
-) -> Result<(), ActionError> {
     let text = stdout.trim_start_matches('\u{feff}').trim();
     if text.is_empty() {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "signed binary is missing required closed-policy entitlement",
+            format!("signed binary is missing required {ALLOW_JIT_ENTITLEMENT} entitlement"),
         ));
     }
     let Some(plist_pos) = text.find("<plist") else {
@@ -4690,14 +4341,12 @@ fn verify_exact_boolean_entitlements(
         ));
     }
 
-    if entries.len() == expected.len()
-        && expected.iter().all(|key| entries.get(*key) == Some(&true))
-    {
+    if entries.len() == 1 && entries.get(ALLOW_JIT_ENTITLEMENT) == Some(&true) {
         Ok(())
     } else {
         Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "signed binary entitlements did not match exact closed signing policy",
+            format!("signed binary entitlements must contain only {ALLOW_JIT_ENTITLEMENT}=true"),
         ))
     }
 }
@@ -5237,14 +4886,8 @@ fn run_app_sign_body(
             in_file_name,
         });
     }
-    let baseline = inspect_and_baseline_zip(
-        scratch,
-        "input.zip",
-        order.bundle,
-        bundle_name,
-        false,
-        &baseline_captures,
-    )?;
+    let baseline =
+        inspect_and_baseline_zip(scratch, "input.zip", bundle_name, false, &baseline_captures)?;
     for &(role, _, name) in agents.iter().flatten() {
         if !scratch
             .read_in_file(name, RemoteControlLaunchAgent::MAX_BYTES)
@@ -5390,48 +5033,30 @@ fn run_app_sign_body(
         )?;
     }
 
-    let bundle_ent_path =
-        if let Some(plist_bytes) = build_entitlements_plist(order.bundle.allowed_entitlements())? {
-            let in_name = "entitlements-bundle.plist";
-            let mut file = scratch
-                .create_in_file(in_name)
-                .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
-            file.write_all(&plist_bytes).map_err(|_| {
-                ActionError::coded(
-                    error_code::SIGN_FAILED,
-                    "failed to stage immutable bundle entitlements plist",
-                )
-            })?;
-            scratch
-                .seal_in_file_fd(&file)
-                .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
-            Some(scratch.in_file_path(in_name))
-        } else {
-            None
-        };
+    if !order.bundle.allowed_entitlements().is_empty() {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "outer app bundle must never carry signing entitlements",
+        ));
+    }
     let app_str = path_str(&app_dir, error_code::SIGN_FAILED)?;
     let bundle_req = order.bundle.designated_requirement();
     let bundle_req_arg = format!("=designated => {bundle_req}");
-    let mut bundle_sign_args = vec![
-        "--force",
-        "--sign",
-        &identity.sha1,
-        "--options",
-        "runtime",
-        "--timestamp",
-        "--identifier",
-        order.bundle.bundle_id(),
-        "--requirements",
-        &bundle_req_arg,
-    ];
-    if let Some(path) = bundle_ent_path.as_deref() {
-        bundle_sign_args.push("--entitlements");
-        bundle_sign_args.push(path_str(path, error_code::SIGN_FAILED)?);
-    }
-    bundle_sign_args.push(app_str);
     tools.run(
         CODESIGN_PATH,
-        &bundle_sign_args,
+        &[
+            "--force",
+            "--sign",
+            &identity.sha1,
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--identifier",
+            order.bundle.bundle_id(),
+            "--requirements",
+            &bundle_req_arg,
+            app_str,
+        ],
         SIGN_TOOL_TIMEOUT,
         error_code::SIGN_FAILED,
         &format!("codesign bundle {}", order.bundle.bundle_id()),
@@ -5487,14 +5112,8 @@ fn run_app_sign_body(
             in_file_name: in_name.as_str(),
         });
     }
-    let verified_tree = inspect_and_baseline_zip(
-        scratch,
-        "signed.zip",
-        order.bundle,
-        bundle_name,
-        true,
-        &signed_captures,
-    )?;
+    let verified_tree =
+        inspect_and_baseline_zip(scratch, "signed.zip", bundle_name, true, &signed_captures)?;
     if !matches!(
         verified_tree.get("Contents/Info.plist"),
         Some(TreeEntry {
@@ -5591,8 +5210,7 @@ fn run_app_sign_body(
     // symlink/hardlink/owner-safe fd traversal so a substituted `user/verify` tree cannot spoof
     // `codesign --verify` or alter the re-extracted `Contents/Info.plist` (including Commander's
     // pinned `OrbitCef*` metadata) relative to `in/signed-Info.plist`.
-    let verified_on_disk =
-        scan_user_extracted_bundle(scratch, "verify", Some(order.bundle), bundle_name)?;
+    let verified_on_disk = scan_user_extracted_bundle(scratch, "verify", bundle_name)?;
     if verified_on_disk != verified_tree {
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
@@ -6245,15 +5863,6 @@ mod tests {
                 fs::create_dir_all(&target).map_err(|e| e.to_string())?;
                 fs::set_permissions(&target, fs::Permissions::from_mode(perm))
                     .map_err(|e| e.to_string())?;
-            } else if file_type == 0o120_000 {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let mut link_target = String::new();
-                entry
-                    .read_to_string(&mut link_target)
-                    .map_err(|e| e.to_string())?;
-                symlink(&link_target, &target).map_err(|e| e.to_string())?;
             } else if file_type == 0o100_000 {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -6293,14 +5902,6 @@ mod tests {
                     let name = entry.file_name().into_string().map_err(|_| "non-utf8")?;
                     collect(&entry.path(), &format!("{rel}/{name}"), out)?;
                 }
-            } else if meta.file_type().is_symlink() {
-                let link_target = fs::read_link(path).map_err(|e| e.to_string())?;
-                let target_bytes = link_target
-                    .to_str()
-                    .ok_or("non-utf8 symlink target")?
-                    .as_bytes()
-                    .to_vec();
-                out.push((rel.to_owned(), 0o120_755, target_bytes));
             } else if meta.file_type().is_file() {
                 let data = fs::read(path).map_err(|e| e.to_string())?;
                 out.push((rel.to_owned(), 0o100_000 | mode, data));
@@ -7150,13 +6751,6 @@ mod tests {
                                 fs::read_dir(&macos_dir).map_err(|e| fail(e.to_string()))?
                             {
                                 let p = entry.map_err(|e| fail(e.to_string()))?.path();
-                                if fs::symlink_metadata(&p)
-                                    .map_err(|e| fail(e.to_string()))?
-                                    .file_type()
-                                    .is_symlink()
-                                {
-                                    continue;
-                                }
                                 let orig = fs::read(&p).map_err(|e| fail(e.to_string()))?;
                                 let mut resigned = resign_arm64_macho(&orig, &sig_payload);
                                 if self.faults.tamper_executable_code_on_sign {
@@ -11180,789 +10774,6 @@ mod tests {
             &order_json(ApprovedBundle::Station, station_helpers(), &bad_station_zip),
         )
         .expect_err("OrbitAppCommit on Station must still fail policy validation");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-    }
-
-    fn annotator_plist(version: &str, commit: Option<&str>, extra_entries: &str) -> String {
-        let commit_line = commit.map_or_else(String::new, |sha| {
-            format!("\n  <key>AnnotatorCommit</key><string>{sha}</string>")
-        });
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.annotator</string>
-  <key>CFBundleName</key><string>Annotator</string>
-  <key>CFBundleDisplayName</key><string>Annotator</string>
-  <key>CFBundleExecutable</key><string>Annotator</string>
-  <key>CFBundleIconFile</key><string>Annotator</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>{version}</string>
-  <key>CFBundleVersion</key><string>1</string>{commit_line}{extra_entries}
-  <key>LSMinimumSystemVersion</key><string>26.0</string>
-  <key>LSUIElement</key><true/>
-</dict>
-</plist>"#
-        )
-    }
-
-    fn annotator_native_plist(bundle_id: &str) -> String {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key><string>annotator-native</string>
-  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
-  <key>CFBundleName</key><string>Annotator Capture</string>
-  <key>CFBundleIconFile</key><string>Annotator</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>LSUIElement</key><true/>
-</dict>
-</plist>"#
-        )
-    }
-
-    fn annotator_zip(
-        outer_plist: &str,
-        native_plist: &str,
-        include_core: bool,
-        include_native: bool,
-        extra_exec: Option<&str>,
-    ) -> Vec<u8> {
-        let app_exe = fake_macho(b"annotator-main-bin");
-        let core_exe = fake_macho(b"annotator-core-bin");
-        let native_exe = fake_macho(b"annotator-native-bin");
-        let rogue_exe = fake_macho(b"rogue-bin");
-        let mut entries = vec![
-            ZipFixtureEntry {
-                path: "Annotator.app/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/MacOS/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/Resources/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/Info.plist",
-                unix_mode: 0o100_644,
-                data: outer_plist.as_bytes(),
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/MacOS/Annotator",
-                unix_mode: 0o100_755,
-                data: &app_exe,
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/Resources/Annotator.icns",
-                unix_mode: 0o100_644,
-                data: b"icns-annotator-icon",
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/Info.plist",
-                unix_mode: 0o100_644,
-                data: b"<plist version=\"1.0\"><dict/></plist>",
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car",
-                unix_mode: 0o100_644,
-                data: b"BOMStore-assets",
-            },
-            ZipFixtureEntry {
-                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/default.metallib",
-                unix_mode: 0o100_644,
-                data: b"MTLB-shaders",
-            },
-        ];
-        if include_core {
-            entries.push(ZipFixtureEntry {
-                path: "Annotator.app/Contents/Resources/annotator-core",
-                unix_mode: 0o100_755,
-                data: &core_exe,
-            });
-        }
-        if include_native {
-            entries.extend([
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/",
-                    unix_mode: 0o040_755,
-                    data: &[],
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/",
-                    unix_mode: 0o040_755,
-                    data: &[],
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/",
-                    unix_mode: 0o040_755,
-                    data: &[],
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/",
-                    unix_mode: 0o040_755,
-                    data: &[],
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/",
-                    unix_mode: 0o040_755,
-                    data: &[],
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
-                    unix_mode: 0o100_644,
-                    data: native_plist.as_bytes(),
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
-                    unix_mode: 0o100_755,
-                    data: &native_exe,
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/Annotator.icns",
-                    unix_mode: 0o100_644,
-                    data: b"icns-annotator-icon",
-                },
-            ]);
-        }
-        if let Some(path) = extra_exec {
-            entries.push(ZipFixtureEntry {
-                path,
-                unix_mode: 0o100_755,
-                data: &rogue_exe,
-            });
-        }
-        build_zip(&entries)
-    }
-
-    #[test]
-    fn signs_annotator_bundle_inside_out_with_both_helpers_and_rejects_tampering() {
-        let helpers = orbit_proto::macos_signing::ANNOTATOR_HELPERS.to_vec();
-        let valid_outer = annotator_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT), "");
-        let valid_native = annotator_native_plist("com.nckrtl.annotator.native");
-        let valid_zip = annotator_zip(&valid_outer, &valid_native, true, true, None);
-
-        // 1. Valid Annotator.app with AnnotatorCommit, Annotator.icns, annotator-core, and
-        //    AnnotatorNative.app signs inside-out with zero entitlements.
-        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
-        let runner = FakeRunner::new();
-        let params = order_json(ApprovedBundle::Annotator, helpers.clone(), &valid_zip);
-
-        let result = run(&mini_root_host(), &objects, &runner, &params)
-            .expect("Annotator.app signing must succeed");
-        let receipt: AppSignReceipt = serde_json::from_value(result).expect("valid receipt");
-        assert_eq!(receipt.bundle, ApprovedBundle::Annotator);
-        assert_eq!(receipt.bundle_id, "com.nckrtl.annotator");
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
-        assert_eq!(receipt.signed_helpers, helpers);
-        assert!(receipt.signed_cef_runtime.is_none());
-        assert!(objects.out_bucket.borrow().contains_key("sign-out-0000001"));
-
-        assert_eq!(
-            *runner.signed_order.borrow(),
-            vec![
-                (
-                    "annotator-core".to_owned(),
-                    "com.nckrtl.annotator.core".to_owned(),
-                ),
-                (
-                    "AnnotatorNative.app".to_owned(),
-                    "com.nckrtl.annotator.native".to_owned(),
-                ),
-                (
-                    "Annotator.app".to_owned(),
-                    "com.nckrtl.annotator".to_owned(),
-                ),
-            ],
-            "annotator-core and AnnotatorNative.app must be signed inside-out before Annotator.app"
-        );
-        for target_name in ["annotator-core", "AnnotatorNative.app", "Annotator.app"] {
-            assert_eq!(
-                runner.signed_entitlements.borrow().get(target_name),
-                Some(&None),
-                "{target_name} must receive zero entitlements"
-            );
-        }
-
-        // 2. Rejects unexpected Orbit* / CEF keys on Annotator.app.
-        let orbit_key_plist = annotator_plist(
-            SAMPLE_VERSION,
-            Some(SAMPLE_COMMIT),
-            "\n  <key>OrbitAppCommit</key><string>deadbeef</string>",
-        );
-        let bad_zip = annotator_zip(&orbit_key_plist, &valid_native, true, true, None);
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", bad_zip.clone()),
-            &FakeRunner::new(),
-            &order_json(ApprovedBundle::Annotator, helpers.clone(), &bad_zip),
-        )
-        .expect_err("Orbit* key on Annotator.app must fail policy validation");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-
-        // 3. Rejects AnnotatorCommit on Orbit.app (commit key is strictly per-bundle).
-        let orbit_with_annotator_commit = orbit_plist(
-            SAMPLE_VERSION,
-            Some(SAMPLE_COMMIT),
-            &format!("\n  <key>AnnotatorCommit</key><string>{SAMPLE_COMMIT}</string>"),
-        );
-        let bad_orbit_zip = orbit_zip_with_plist(&orbit_with_annotator_commit);
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", bad_orbit_zip.clone()),
-            &FakeRunner::new(),
-            &order_json(ApprovedBundle::Orbit, Vec::new(), &bad_orbit_zip),
-        )
-        .expect_err("AnnotatorCommit on Orbit.app must fail policy validation");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-
-        // 4. Rejects tampered AnnotatorNative.app bundle ID, missing helper, or rogue executable.
-        let wrong_native_plist = annotator_native_plist("com.example.tampered");
-        let bad_native_zip = annotator_zip(&valid_outer, &wrong_native_plist, true, true, None);
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", bad_native_zip.clone()),
-            &FakeRunner::new(),
-            &order_json(ApprovedBundle::Annotator, helpers.clone(), &bad_native_zip),
-        )
-        .expect_err("tampered AnnotatorNative.app bundle ID must fail");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-
-        let missing_core_zip = annotator_zip(&valid_outer, &valid_native, false, true, None);
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", missing_core_zip.clone()),
-            &FakeRunner::new(),
-            &order_json(
-                ApprovedBundle::Annotator,
-                helpers.clone(),
-                &missing_core_zip,
-            ),
-        )
-        .expect_err("missing annotator-core helper must fail");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-
-        let rogue_exec_zip = annotator_zip(
-            &valid_outer,
-            &valid_native,
-            true,
-            true,
-            Some("Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/rogue-helper"),
-        );
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", rogue_exec_zip.clone()),
-            &FakeRunner::new(),
-            &order_json(ApprovedBundle::Annotator, helpers, &rogue_exec_zip),
-        )
-        .expect_err("executable inside DesignKit_DesignKit.bundle must fail");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-
-        // 5. Symlinks remain 100% forbidden on non-Operator bundles (e.g. Annotator).
-        let annotator_with_symlink = {
-            let app_exe = fake_macho(b"annotator-main-bin");
-            let core_exe = fake_macho(b"annotator-core-bin");
-            let native_exe = fake_macho(b"annotator-native-bin");
-            build_zip(&[
-                ZipFixtureEntry {
-                    path: "Annotator.app/",
-                    unix_mode: 0o040_755,
-                    data: &[],
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Info.plist",
-                    unix_mode: 0o100_644,
-                    data: valid_outer.as_bytes(),
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/MacOS/Annotator",
-                    unix_mode: 0o100_755,
-                    data: &app_exe,
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Resources/Annotator.icns",
-                    unix_mode: 0o100_644,
-                    data: b"icns-annotator-icon",
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Resources/annotator-core",
-                    unix_mode: 0o100_755,
-                    data: &core_exe,
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
-                    unix_mode: 0o100_644,
-                    data: valid_native.as_bytes(),
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
-                    unix_mode: 0o100_755,
-                    data: &native_exe,
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/Annotator.icns",
-                    unix_mode: 0o100_644,
-                    data: b"icns-annotator-icon",
-                },
-                ZipFixtureEntry {
-                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/Annotator.icns",
-                    unix_mode: 0o120_755,
-                    data: b"../Resources/Annotator.icns",
-                },
-            ])
-        };
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", annotator_with_symlink.clone()),
-            &FakeRunner::new(),
-            &order_json(
-                ApprovedBundle::Annotator,
-                orbit_proto::macos_signing::ANNOTATOR_HELPERS.to_vec(),
-                &annotator_with_symlink,
-            ),
-        )
-        .expect_err("symlinks must remain forbidden on Annotator");
-        assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
-    }
-
-    fn operator_plist(version: &str, commit: Option<&str>, extra_entries: &str) -> String {
-        let commit_line = commit.map_or_else(String::new, |sha| {
-            format!("\n  <key>OperatorCommit</key><string>{sha}</string>")
-        });
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.operator</string>
-  <key>CFBundleName</key><string>Operator</string>
-  <key>CFBundleDisplayName</key><string>Operator</string>
-  <key>CFBundleExecutable</key><string>operator</string>
-  <key>CFBundleIconFile</key><string>icon</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>{version}</string>
-  <key>CFBundleVersion</key><string>1</string>{commit_line}
-  <key>OperatorBuildDate</key><string>2026-12-22</string>
-  <key>OperatorDesignKitCommit</key><string>74bd1a0</string>{extra_entries}
-  <key>LSMinimumSystemVersion</key><string>27.0</string>
-  <key>LSUIElement</key><true/>
-</dict>
-</plist>"#
-        )
-    }
-
-    fn operator_helper_plist(bundle_id: &str, executable: &str) -> String {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key><string>{executable}</string>
-  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
-  <key>CFBundleName</key><string>{executable}</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
-</dict>
-</plist>"#
-        )
-    }
-
-    fn operator_zip(
-        outer_plist: &str,
-        native_plist: &str,
-        stt_plist: &str,
-        extra_entries: &[(&str, u32, &[u8])],
-    ) -> Vec<u8> {
-        let app_exe = fake_macho(b"operator-main-bin");
-        let native_exe = fake_macho(b"operator-native-bin");
-        let stt_exe = fake_macho(b"operator-stt-bin");
-        let mut entries = vec![
-            ZipFixtureEntry {
-                path: "Operator.app/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/MacOS/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Resources/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Info.plist",
-                unix_mode: 0o100_644,
-                data: outer_plist.as_bytes(),
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/MacOS/operator",
-                unix_mode: 0o100_755,
-                data: &app_exe,
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Resources/icon.icns",
-                unix_mode: 0o100_644,
-                data: b"icns-operator-icon",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Resources/DesignKit_DesignKit.bundle/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Resources/DesignKit_DesignKit.bundle/Info.plist",
-                unix_mode: 0o100_644,
-                data: b"<plist version=\"1.0\"><dict/></plist>",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car",
-                unix_mode: 0o100_644,
-                data: b"BOMStore-assets",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/MacOS/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Info.plist",
-                unix_mode: 0o100_644,
-                data: native_plist.as_bytes(),
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/MacOS/operator-native",
-                unix_mode: 0o100_755,
-                data: &native_exe,
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/OperatorNative_OperatorNative.bundle/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/OperatorNative_OperatorNative.bundle/Info.plist",
-                unix_mode: 0o100_644,
-                data: b"<plist version=\"1.0\"><dict/></plist>",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/silero-vad/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/silero-vad/LICENSE",
-                unix_mode: 0o100_644,
-                data: b"MIT",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorNative.app/Contents/MacOS/silero-vad",
-                unix_mode: 0o120_755,
-                data: b"../Resources/silero-vad",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Info.plist",
-                unix_mode: 0o100_644,
-                data: stt_plist.as_bytes(),
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/operator-stt",
-                unix_mode: 0o100_755,
-                data: &stt_exe,
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/silero-vad/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/silero-vad/LICENSE",
-                unix_mode: 0o100_644,
-                data: b"MIT",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/mlx.metallib",
-                unix_mode: 0o100_644,
-                data: b"MTLB-mlx",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/cohere-kernels.metallib",
-                unix_mode: 0o100_644,
-                data: b"MTLB-cohere",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/gemma-kernels.metallib",
-                unix_mode: 0o100_644,
-                data: b"MTLB-gemma",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/silero-vad",
-                unix_mode: 0o120_755,
-                data: b"../Resources/silero-vad",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/mlx.metallib",
-                unix_mode: 0o120_755,
-                data: b"../Resources/mlx.metallib",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/cohere-kernels.metallib",
-                unix_mode: 0o120_755,
-                data: b"../Resources/cohere-kernels.metallib",
-            },
-            ZipFixtureEntry {
-                path: "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/gemma-kernels.metallib",
-                unix_mode: 0o120_755,
-                data: b"../Resources/gemma-kernels.metallib",
-            },
-        ];
-        for &(path, unix_mode, data) in extra_entries {
-            entries.push(ZipFixtureEntry {
-                path,
-                unix_mode,
-                data,
-            });
-        }
-        build_zip(&entries)
-    }
-
-    #[test]
-    fn signs_operator_bundle_inside_out_with_audio_entitlements_bundles_and_helper_symlinks() {
-        let helpers = orbit_proto::macos_signing::OPERATOR_HELPERS.to_vec();
-        let valid_outer = operator_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT), "");
-        let valid_native = operator_helper_plist("com.nckrtl.operator.native", "operator-native");
-        let valid_stt = operator_helper_plist("com.nckrtl.operator.whisper", "operator-stt");
-        let valid_zip = operator_zip(&valid_outer, &valid_native, &valid_stt, &[]);
-
-        // 1. Valid Operator.app signs inside-out: OperatorNative.app (audio-input),
-        //    OperatorSTT.app (zero entitlements), outer Operator.app (audio-input), preserving
-        //    both SwiftPM resource bundles and all 5 helper relative symlinks.
-        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
-        let runner = FakeRunner::new();
-        let params = order_json(ApprovedBundle::Operator, helpers.clone(), &valid_zip);
-
-        let result = run(&mini_root_host(), &objects, &runner, &params)
-            .expect("Operator.app signing must succeed");
-        let receipt: AppSignReceipt = serde_json::from_value(result).expect("valid receipt");
-        assert_eq!(receipt.bundle, ApprovedBundle::Operator);
-        assert_eq!(receipt.bundle_id, "com.nckrtl.operator");
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
-        assert_eq!(receipt.signed_helpers, helpers);
-        assert!(receipt.signed_cef_runtime.is_none());
-        assert!(objects.out_bucket.borrow().contains_key("sign-out-0000001"));
-
-        assert_eq!(
-            *runner.signed_order.borrow(),
-            vec![
-                (
-                    "OperatorNative.app".to_owned(),
-                    "com.nckrtl.operator.native".to_owned(),
-                ),
-                (
-                    "OperatorSTT.app".to_owned(),
-                    "com.nckrtl.operator.whisper".to_owned(),
-                ),
-                ("Operator.app".to_owned(), "com.nckrtl.operator".to_owned()),
-            ],
-            "OperatorNative.app and OperatorSTT.app must be signed inside-out before Operator.app"
-        );
-        let entitlements = runner.signed_entitlements.borrow();
-        for target_name in ["OperatorNative.app", "Operator.app"] {
-            let xml = entitlements
-                .get(target_name)
-                .and_then(|opt| opt.as_deref())
-                .unwrap_or_else(|| panic!("{target_name} must receive audio-input entitlement"));
-            assert!(xml.contains(AUDIO_INPUT_ENTITLEMENT));
-            assert!(!xml.contains(ALLOW_JIT_ENTITLEMENT));
-        }
-        assert_eq!(
-            entitlements.get("OperatorSTT.app"),
-            Some(&None),
-            "OperatorSTT.app must receive zero entitlements"
-        );
-
-        // 2. Rejects rogue executable inside helper or outer SwiftPM .bundle directories.
-        let rogue_bin = fake_macho(b"rogue-bin");
-        for rogue_path in [
-            "Operator.app/Contents/Resources/DesignKit_DesignKit.bundle/rogue",
-            "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/OperatorNative_OperatorNative.bundle/rogue",
-        ] {
-            let bad_zip = operator_zip(
-                &valid_outer,
-                &valid_native,
-                &valid_stt,
-                &[(rogue_path, 0o100_755, &rogue_bin)],
-            );
-            let err = run(
-                &mini_root_host(),
-                &FakeObjects::with_input("sign-in-00000001", bad_zip.clone()),
-                &FakeRunner::new(),
-                &order_json(ApprovedBundle::Operator, helpers.clone(), &bad_zip),
-            )
-            .expect_err(&format!("rogue executable at {rogue_path} must fail"));
-            assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-        }
-
-        // 3. Rejects escaping symlink, absolute symlink, outer Contents/MacOS symlink, and
-        //    dangling helper symlink.
-        for (label, link_path, link_target, expected_code) in [
-            (
-                "escaping symlink",
-                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/escape",
-                &b"../../etc/passwd"[..],
-                error_code::ARCHIVE_INVALID,
-            ),
-            (
-                "absolute symlink",
-                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/abs",
-                &b"/etc/passwd"[..],
-                error_code::ARCHIVE_INVALID,
-            ),
-            (
-                "outer Contents/MacOS symlink",
-                "Operator.app/Contents/MacOS/icon.icns",
-                &b"../Resources/icon.icns"[..],
-                error_code::ARCHIVE_INVALID,
-            ),
-            (
-                "dangling helper symlink",
-                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/missing.metallib",
-                &b"../Resources/missing.metallib"[..],
-                error_code::POLICY_VIOLATION,
-            ),
-        ] {
-            let bad_zip = operator_zip(
-                &valid_outer,
-                &valid_native,
-                &valid_stt,
-                &[(link_path, 0o120_755, link_target)],
-            );
-            let err = run(
-                &mini_root_host(),
-                &FakeObjects::with_input("sign-in-00000001", bad_zip.clone()),
-                &FakeRunner::new(),
-                &order_json(ApprovedBundle::Operator, helpers.clone(), &bad_zip),
-            )
-            .expect_err(&format!("{label} must fail"));
-            assert_eq!(err.code(), expected_code, "{label}: {err}");
-        }
-
-        // 4. Rejects unexpected Operator* / Orbit* plist key while allowing OperatorBuildDate.
-        let extra_op_plist = operator_plist(
-            SAMPLE_VERSION,
-            Some(SAMPLE_COMMIT),
-            "\n  <key>OperatorExtraSmuggled</key><string>bad</string>",
-        );
-        let bad_plist_zip = operator_zip(&extra_op_plist, &valid_native, &valid_stt, &[]);
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", bad_plist_zip.clone()),
-            &FakeRunner::new(),
-            &order_json(ApprovedBundle::Operator, helpers.clone(), &bad_plist_zip),
-        )
-        .expect_err("unexpected Operator* key must fail");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-
-        // 5. Rejects entitlement drift (e.g., OperatorSTT unexpectedly getting audio-input, or
-        //    outer Operator missing audio-input).
-        let mut faults = Faults::default();
-        faults.override_target_entitlements.insert(
-            "OperatorSTT.app".to_owned(),
-            String::from_utf8(
-                build_entitlements_plist(&[AUDIO_INPUT_ENTITLEMENT])
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap(),
-        );
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", valid_zip.clone()),
-            &FakeRunner::with_faults(faults),
-            &order_json(ApprovedBundle::Operator, helpers.clone(), &valid_zip),
-        )
-        .expect_err("entitlement on OperatorSTT.app must fail verification");
-        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
-
-        let mut faults = Faults::default();
-        faults
-            .override_target_entitlements
-            .insert("Operator.app".to_owned(), String::new());
-        let err = run(
-            &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", valid_zip.clone()),
-            &FakeRunner::with_faults(faults),
-            &order_json(ApprovedBundle::Operator, helpers, &valid_zip),
-        )
-        .expect_err("missing audio-input entitlement on Operator.app must fail verification");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
     }
 }
