@@ -1,7 +1,7 @@
 //! Task Instance lifecycle. Task records own the intent, while the core Instance family owns the container.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
@@ -156,24 +156,28 @@ fn not_allowed(model: &str) -> Refusal {
     )
 }
 
-/// Whether a fixed allowlist (a requested one, or a live guard of unknown origin) rules `model` out. `None` when the
-/// task has no Instance or its guard may take the model.
-async fn fixed_refusal(
-    host: &dyn Host,
-    task: i64,
-    instance: i64,
+/// Only a default guard may gain a model. Keep the store operations lazy so a fixed
+/// guard never writes, even when its live list differs from the original request.
+async fn reconcile_model(
+    origin: Origin,
     model: &str,
-) -> HostResult<Option<Refusal>> {
-    Ok(match origin(task).await? {
-        Origin::Default => None,
-        Origin::Requested(models) => {
-            (!models.iter().any(|m| m == model)).then(|| not_allowed(model))
+    allowed: impl AsyncFnOnce() -> HostResult<Option<BTreeSet<String>>>,
+    widen: impl AsyncFnOnce() -> HostResult<()>,
+) -> HostResult<()> {
+    match origin {
+        Origin::Default => return widen().await,
+        Origin::Requested(models) if !models.iter().any(|m| m == model) => {
+            return Err(not_allowed(model));
         }
-        Origin::Unknown => TaskPolicy::allowed(host, instance)
-            .await?
-            .filter(|allowed| !allowed.contains(model))
-            .map(|_| not_allowed(model)),
-    })
+        Origin::Requested(_) | Origin::Unknown => {}
+    }
+    if allowed()
+        .await?
+        .is_some_and(|models| !models.contains(model))
+    {
+        return Err(not_allowed(model));
+    }
+    Ok(())
 }
 
 async fn instance_of(task: i64) -> HostResult<Option<i64>> {
@@ -188,10 +192,13 @@ pub(crate) async fn policy_allows(host: &dyn Host, task: i64, model: &str) -> Ho
     let Some(instance) = instance_of(task).await? else {
         return Ok(());
     };
-    match fixed_refusal(host, task, instance, model).await? {
-        Some(refusal) => Err(refusal),
-        None => Ok(()),
-    }
+    reconcile_model(
+        origin(task).await?,
+        model,
+        || TaskPolicy::allowed(host, instance),
+        async || Ok(()),
+    )
+    .await
 }
 
 /// Before a relay request: the guard must allow the request's frozen model. A guard from the role models takes it
@@ -203,10 +210,13 @@ pub(crate) async fn allow_dispatch(host: &dyn Host, task: i64, model: &str) -> H
     let Some(instance) = instance_of(task).await? else {
         return Ok(());
     };
-    if let Some(refusal) = fixed_refusal(host, task, instance, model).await? {
-        return Err(refusal);
-    }
-    TaskPolicy::allow(host, instance, model).await?;
+    reconcile_model(
+        origin(task).await?,
+        model,
+        || TaskPolicy::allowed(host, instance),
+        || TaskPolicy::allow(host, instance, model),
+    )
+    .await?;
     // After the guard is reconciled, so the credential's guard tag is the one this turn runs under.
     InstanceCredentials::ready(host, instance).await
 }
@@ -2604,6 +2614,39 @@ mod base_recheck;
 #[cfg(test)]
 mod tests {
     use super::{Start, Trigger, should_rewake_linux_capacity};
+
+    #[tokio::test]
+    async fn hub_task_models_only_default_guards_widen() {
+        use super::{BTreeSet, Origin, reconcile_model};
+        let model = "gpt-6.3-astra";
+        for origin in [
+            Origin::Default,
+            Origin::Requested(vec!["old".into()]),
+            Origin::Unknown,
+            Origin::Requested(vec![model.into()]),
+        ] {
+            let default = matches!(origin, Origin::Default);
+            let mut live = BTreeSet::from(["old".to_owned()]);
+            let snapshot = live.clone();
+            let result = reconcile_model(
+                origin,
+                model,
+                async || Ok(Some(snapshot)),
+                async || {
+                    live.insert(model.into());
+                    Ok(())
+                },
+            )
+            .await;
+            if default {
+                result.unwrap();
+                assert_eq!(live, BTreeSet::from(["old".to_owned(), model.to_owned()]));
+            } else {
+                assert_eq!(result.unwrap_err().code, "tasks.model_not_allowed");
+                assert_eq!(live, BTreeSet::from(["old".to_owned()]));
+            }
+        }
+    }
 
     #[test]
     fn a_start_names_no_node_core_places_every_linux_copy() {

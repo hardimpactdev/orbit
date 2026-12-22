@@ -1274,10 +1274,10 @@ pub struct TaskModelsImplementer {
     pub model: ::std::string::String,
     ///The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID.
     pub provider_instance_id: ::std::string::String,
-    ///`project` for the Project's default, `default` for the built-in default.
+    ///`project` for the Project's default, `default` for the Hub or built-in default.
     pub source: TaskModelsImplementerSource,
 }
-///`project` for the Project's default, `default` for the built-in default.
+///`project` for the Project's default, `default` for the Hub or built-in default.
 #[derive(
     ::serde::Deserialize,
     ::serde::Serialize,
@@ -1342,10 +1342,10 @@ pub struct TaskModelsReviewer {
     pub model: ::std::string::String,
     ///The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID.
     pub provider_instance_id: ::std::string::String,
-    ///`project` for the Project's default, `default` for the built-in default.
+    ///`project` for the Project's default, `default` for the Hub or built-in default.
     pub source: TaskModelsReviewerSource,
 }
-///`project` for the Project's default, `default` for the built-in default.
+///`project` for the Project's default, `default` for the Hub or built-in default.
 #[derive(
     ::serde::Deserialize,
     ::serde::Serialize,
