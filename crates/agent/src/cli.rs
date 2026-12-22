@@ -99,7 +99,6 @@ pub(crate) enum LinuxAction {
     WireguardDown(Vec<OsString>),
     ZramSwap(Vec<OsString>),
     Proxy(Vec<OsString>),
-    AiForwarder,
     AgentInstallSwap(PathBuf),
     NodeRemoveFinish(PathBuf),
 }
@@ -133,13 +132,6 @@ pub(crate) fn parse_linux(args: &[OsString]) -> Result<LinuxAction, String> {
         "wireguard-down" => Ok(LinuxAction::WireguardDown(tail.to_vec())),
         crate::executor::roles::zram_swap::ARG => Ok(LinuxAction::ZramSwap(tail.to_vec())),
         "proxy" => Ok(LinuxAction::Proxy(tail.to_vec())),
-        "ai-forwarder" => {
-            if tail.is_empty() {
-                Ok(LinuxAction::AiForwarder)
-            } else {
-                Err(unexpected_arg(&tail[0]))
-            }
-        }
         orbit_agent_tools::agent_install::SWAP_ARG => match tail {
             [plan] => Ok(LinuxAction::AgentInstallSwap(PathBuf::from(plan))),
             _ => Err(format!(
@@ -375,10 +367,7 @@ mod tests {
                 "10.253.2.0/24",
             ])))
         );
-        assert_eq!(
-            parse_linux(&argv(&["orbit-agent", "ai-forwarder"])),
-            Ok(LinuxAction::AiForwarder)
-        );
+        assert!(parse_linux(&argv(&["orbit-agent", "ai-forwarder"])).is_err());
         assert_eq!(
             parse_linux(&argv(&[
                 "orbit-agent",

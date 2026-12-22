@@ -361,11 +361,18 @@ const SHOW: &str = "--property=Id,UnitFileState,ActiveState,NeedDaemonReload,Exe
 
 /// What `systemctl show` reports for `units`.
 fn read_units(units: &[&str]) -> BTreeMap<String, Unit> {
+    read_units_with_timeout(units, std::time::Duration::from_secs(30))
+}
+
+pub(super) fn read_unit_with_timeout(unit: &str, timeout: std::time::Duration) -> Option<Unit> {
+    read_units_with_timeout(&[unit], timeout).remove(unit)
+}
+
+fn read_units_with_timeout(units: &[&str], timeout: std::time::Duration) -> BTreeMap<String, Unit> {
     if units.is_empty() {
         return BTreeMap::new();
     }
-    let mut command =
-        orbit_command::BoundedCommand::new("systemctl", std::time::Duration::from_secs(30));
+    let mut command = orbit_command::BoundedCommand::new("systemctl", timeout);
     command
         .args(["show", SHOW, "--"])
         .args(units)
@@ -517,6 +524,13 @@ fn instance_host_drift(
             &super::egress::render_proxy_unit(&host.egress, gateway, &cidr),
         ) {
             drifted.push(format!("file {proxy_unit_path}"));
+        }
+        let socket_path = format!("{unit_dir}/{}.socket", host.egress.user);
+        if !check_file(
+            &socket_path,
+            &super::egress::render_socket_unit(&host.egress, gateway),
+        ) {
+            drifted.push(format!("file {socket_path}"));
         }
         let want_no_proxy = super::egress::no_proxy(gateway);
         let want_dev_pkg_cache = if host.isolated {
@@ -1135,6 +1149,9 @@ mod tests {
             &roles::egress::render_proxy_unit(&host.egress, "10.253.2.1", "10.253.2.0/24"),
         );
 
+        let socket_file = unit_dir.join(format!("{}.socket", host.egress.user));
+        let sockets = roles::egress::render_socket_unit(&host.egress, "10.253.2.1");
+        write_0644(&socket_file, &sockets);
         let clock = Clock::now();
         let later = u64::try_from(clock.monotonic_us + 60_000_000).unwrap();
         let healthy = Facts {
@@ -1365,18 +1382,28 @@ mod tests {
             vec![format!("profile {}/default", host.project)]
         );
 
-        // 4. Edited proxy unit file shows as drift.
+        // 4. A missing services listener or edited proxy service shows as drift.
+        write_0644(&socket_file, "[Socket]\nListenStream=10.253.2.1:3128\n");
+        assert_eq!(
+            instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
+            vec![format!("file {}", socket_file.display())]
+        );
+        write_0644(&socket_file, &sockets);
         write_0644(&proxy_unit_file, "# tampered\n");
         assert_eq!(
             instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
             vec![format!("file {}", proxy_unit_file.display())]
         );
 
-        // Watched paths include the proxy unit file and the agent's `current` link.
+        // Watch both proxy unit files and the agent's current link.
         let paths = watched_paths(&[Step::InstanceHost(host.clone())]);
         assert_eq!(
             paths,
-            vec![unit_file(&host.egress.unit), host.egress.current.clone()]
+            vec![
+                unit_file(&host.egress.unit),
+                unit_file("orbit-alt-proxy.socket"),
+                host.egress.current.clone(),
+            ]
         );
 
         fs::remove_dir_all(&dir).unwrap();

@@ -23,9 +23,10 @@ sequenceDiagram
     Note over C,G: Through the host's Orbit-services door<br/>bridge address :8319 · node proof · X-Orbit-Instance
     %%> What it does:
     %%> - Annotator or Factory inside an Instance sends the Instance credential as `Authorization: Bearer` to the host's door; the host forwards only the annotation routes, as the host node, with node proof and `X-Orbit-Instance: <id>`
+    %%> - Linux development Instances keep `ORBIT_SERVICES_URL` and their Hub-issued `ORBIT_MODEL_KEY` even with model forwarding disabled. The Hub still issues and verifies credentials. The proxy uses the Hub origin in the egress snapshot when the model guard snapshot is absent. Only the internet listener applies the public IP filter.
     %%> - Hub narrows the caller to that one Instance: its own environment and the Projects it reaches; `X-Orbit-Instance` without valid node proof is refused
     %%> - the owner and `capture.environment_id` are optional; with no owner, the owner is the Instance's root task thread, and with no active task the answer is `409 annotations.owner_required`
-    %%> - Mac VMs use the door first; Linux containers keep calling the Hub directly until they move to the same door
+    %%> - Mac VMs and Linux development containers use the host door for Hub annotations
   end
   Note over G: Check the body and the environments<br/>owner · capture · reassignment target
   %%> Requirements:

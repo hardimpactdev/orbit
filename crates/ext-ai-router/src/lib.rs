@@ -106,7 +106,12 @@ impl Extension for AiRouter {
         #[cfg(feature = "test-fixtures")]
         services.instance(orbit_gateway_core::testing::CredentialFixture {
             answer: |host, node, payload| {
-                Box::pin(forwarding::credential_decision(host, node, payload))
+                Box::pin(forwarding::credential_decision(
+                    host,
+                    node,
+                    payload,
+                    forwarding::CredentialScope::All,
+                ))
             },
             reissue: |host, id| Box::pin(InstanceCredentials::reissue(host, id)),
         });

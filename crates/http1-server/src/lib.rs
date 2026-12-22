@@ -45,6 +45,8 @@ pub struct Limits {
     pub keep_alive: bool,
     /// Whether a response may upgrade the connection (`CONNECT` tunnels, websockets).
     pub upgrades: bool,
+    /// Wait for all admitted connections, including upgraded tunnels, on shutdown.
+    pub drain: Option<Duration>,
 }
 
 impl Limits {
@@ -57,6 +59,7 @@ impl Limits {
             connection_timeout: None,
             keep_alive: true,
             upgrades: false,
+            drain: None,
         }
     }
 
@@ -79,6 +82,14 @@ impl Limits {
     #[must_use]
     pub const fn with_upgrades(mut self) -> Self {
         self.upgrades = true;
+        self
+    }
+
+    /// Both bridge listeners retire together. The process exits when the last
+    /// slot is released or the fifteen minute drain budget expires.
+    #[must_use]
+    pub const fn drain_on_replacement(mut self) -> Self {
+        self.drain = Some(Duration::from_mins(15));
         self
     }
 
@@ -369,9 +380,11 @@ where
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     let mut backoff = AcceptBackoff::default();
     tokio::pin!(shutdown);
+    let mut drain_deadline = None;
     loop {
         let accepted = tokio::select! {
-            () = &mut shutdown => return Ok(()),
+            biased;
+            () = &mut shutdown => break,
             accepted = listener.accept() => accepted,
         };
         let (stream, addr) = match accepted {
@@ -389,7 +402,8 @@ where
                     let wait = backoff.next_wait();
                     tracing::warn!(%error, ?wait, "accept failed; backing off");
                     tokio::select! {
-                        () = &mut shutdown => return Ok(()),
+                        biased;
+                        () = &mut shutdown => break,
                         () = tokio::time::sleep(wait) => continue,
                     }
                 }
@@ -399,9 +413,20 @@ where
         let Some(peer) = admit(&stream, &addr) else {
             continue;
         };
+        let acquire = Arc::clone(&slots).acquire_owned();
+        tokio::pin!(acquire);
         let permit = tokio::select! {
-            () = &mut shutdown => return Ok(()),
-            permit = Arc::clone(&slots).acquire_owned() => permit,
+            biased;
+            () = &mut shutdown => {
+                let Some(budget) = limits.drain else { break };
+                // This stream has left the shared kernel queue. Serve it here,
+                // charging the slot wait to the same deadline as the drain.
+                let deadline = tokio::time::Instant::now() + budget;
+                drain_deadline = Some(deadline);
+                let Ok(permit) = tokio::time::timeout_at(deadline, acquire).await else { break };
+                permit
+            }
+            permit = &mut acquire => permit,
         };
         let Ok(permit) = permit else {
             // The semaphore is never closed.
@@ -415,7 +440,22 @@ where
                 tracing::debug!(%error, "HTTP/1 connection ended");
             }
         });
+        if drain_deadline.is_some() {
+            break;
+        }
     }
+    drop(listener);
+    if let Some(budget) = limits.drain {
+        let deadline = drain_deadline.unwrap_or_else(|| tokio::time::Instant::now() + budget);
+        let count = u32::try_from(limits.max_connections).map_err(io::Error::other)?;
+        if tokio::time::timeout_at(deadline, slots.acquire_many(count))
+            .await
+            .is_err()
+        {
+            tracing::warn!("proxy drain limit reached");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

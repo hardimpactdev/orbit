@@ -228,7 +228,9 @@ fn publish(cfg: &Config, read: impl FnOnce() -> anyhow::Result<Owners>) -> anyho
         fs::create_dir_all(&policy)?;
         chown(&policy, Some(0), Some(gid))?;
         fs::set_permissions(&policy, fs::Permissions::from_mode(0o750))?;
-        replace(&dir, (0, gid), read)
+        let snapshot = replace(&dir, (0, gid), read)?;
+        crate::ai_forwarder::prepare(&dir, gid)?;
+        Ok(snapshot)
     })
 }
 

@@ -18,20 +18,21 @@ use sha2::Sha256;
 pub use files::{
     CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, CONN_ANTIGRAVITY_API_KEY_SECRET,
     CONN_ANTIGRAVITY_API_KEY_SECRET_FILE, CONN_SETTINGS_REDACTION_MARKER, CREDENTIAL_MAX_LEN,
-    ConnSettingsUpdate, LEGACY_MODEL_ENV, MODEL_ENV, codex_config, conn_antigravity_secret_path,
-    conn_antigravity_uses_managed_key, conn_secrets_dir, conn_settings_path, conn_userdata_dir,
-    is_instance_container, is_orbit_placeholder, is_placeholder_for, model_files,
-    reconcile_conn_settings, without_obsolete_codex_provider,
+    ConnSettingsUpdate, LEGACY_MODEL_ENV, MODEL_ENV, annotation_files, codex_config,
+    conn_antigravity_secret_path, conn_antigravity_uses_managed_key, conn_secrets_dir,
+    conn_settings_path, conn_userdata_dir, is_instance_container, is_orbit_placeholder,
+    is_placeholder_for, model_files, reconcile_conn_settings, without_obsolete_codex_provider,
 };
 pub use http::{
-    Forwarder, PeerIdentity, PeerLookup, container_environment, request_headers, response_headers,
+    BridgeState, Forwarder, PeerIdentity, PeerLookup, container_environment, request_headers,
+    response_headers,
 };
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
 pub use task_guard::{
     CredentialClient, CredentialDecision, CredentialRequest, CredentialVerifier,
     InstanceCredential, Pending, TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest,
-    credential_subject, task_guard_subject,
+    TaskGuards, credential_subject, task_guard_subject,
 };
 pub use watch::{Connection, PermissionRefresh, connection_options, follow, track_connection};
 

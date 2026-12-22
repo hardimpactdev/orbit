@@ -104,6 +104,20 @@ pub trait Host {
     fn managed_proxy(&mut self, _root: &Path) -> Option<ManagedProxy> {
         None
     }
+    /// Replaces the proxy without stopping the current listeners.
+    fn replace_proxy(&mut self, unit: &str) -> bool {
+        self.restart(unit)
+    }
+    /// Release the previous process only after external readiness succeeds.
+    fn commit_proxy(&mut self, _unit: &str) {}
+    /// Restore the previous proxy independently of the unresponsive candidate.
+    fn resume_proxy(&mut self, _unit: &str) -> Option<u32> {
+        None
+    }
+    /// The local services endpoint must identify the serving process.
+    fn services_ready(&mut self, addr: SocketAddr, pid: u32) -> bool {
+        services_ready(addr, pid)
+    }
     /// Whether `addr` accepts a TCP connection right now (proving the proxy listener is ready).
     fn tcp_ready(&mut self, _addr: SocketAddr) -> bool {
         false
@@ -403,9 +417,11 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
                 unit = %proxy.unit,
                 version = %plan.version,
                 listen = %proxy.listen_addr,
-                "restarting managed proxy onto the new binary"
+                "replacing managed proxy onto the new binary"
             );
-            if !proxy_healthy(plan, host, &proxy, &plan.version) {
+            if !host.replace_proxy(&proxy.unit)
+                || !wait_proxy_healthy(plan, host, &proxy, &plan.version, None)
+            {
                 let error = format!(
                     "tool.agent_health_check_failed: managed proxy {} did not become ready on {}",
                     proxy.unit, plan.version
@@ -413,6 +429,7 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
                 tracing::warn!(previous = %plan.previous, %error, "flipping current back");
                 return rollback(plan, host, &error, Some(&proxy));
             }
+            host.commit_proxy(&proxy.unit);
         }
     }
 
@@ -458,7 +475,13 @@ fn rollback(
         );
     }
     let proxy_ok = match proxy {
-        Some(proxy) => proxy_healthy(plan, host, proxy, &plan.previous),
+        Some(proxy) => {
+            let previous = proxy.previous_version.as_deref().unwrap_or(&plan.previous);
+            proxy_already_ready(plan, host, proxy, previous)
+                || host
+                    .resume_proxy(&proxy.unit)
+                    .is_some_and(|pid| wait_proxy_healthy(plan, host, proxy, previous, Some(pid)))
+        }
         None => true,
     };
     let agent_ok = healthy(
@@ -510,6 +533,34 @@ fn rollback(
     }
 }
 
+/// The bridge address of the services door paired with the internet listener.
+pub fn services_addr(internet: SocketAddr) -> SocketAddr {
+    SocketAddr::new(internet.ip(), 8319)
+}
+
+/// The old process can still accept from the shared queue during handover.
+pub fn services_ready(addr: SocketAddr, pid: u32) -> bool {
+    use std::io::{Read as _, Write as _};
+    let probe = || -> std::io::Result<bool> {
+        let limit = Some(Duration::from_millis(500));
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+        stream.set_read_timeout(limit)?;
+        stream.set_write_timeout(limit)?;
+        stream.write_all(
+            b"GET /_orbit/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )?;
+        let mut response = String::new();
+        stream.take(1024).read_to_string(&mut response)?;
+        Ok(response.starts_with("HTTP/1.1 200 ")
+            && response.ends_with(&format!("\r\n\r\norbit-proxy {pid}")))
+    };
+    probe().unwrap_or(false)
+}
+
+fn doors_ready(host: &mut impl Host, proxy: &ManagedProxy, pid: u32) -> bool {
+    host.tcp_ready(proxy.listen_addr) && host.services_ready(services_addr(proxy.listen_addr), pid)
+}
+
 /// Whether `proxy` already executes `version`'s binary, is active, and accepts TCP connections.
 fn proxy_already_ready(
     plan: &Plan,
@@ -529,26 +580,30 @@ fn proxy_already_ready(
             .and_then(|exe| runtime::version_for_root(&plan.root, &exe))
             .as_deref()
             == Some(version)
-        && host.tcp_ready(proxy.listen_addr)
+        && doors_ready(host, proxy, pid)
 }
 
-/// Restarts `proxy` and waits until its main process executes `version`'s binary, accepts TCP
+/// Waits until the proxy main process executes `version`'s binary, accepts TCP
 /// connections on its listen address, and stays the same active, listening process for
 /// [`PROXY_HEALTH_WINDOW`].
-fn proxy_healthy(plan: &Plan, host: &mut impl Host, proxy: &ManagedProxy, version: &str) -> bool {
-    if !host.restart(&proxy.unit) {
-        return false;
-    }
+fn wait_proxy_healthy(
+    plan: &Plan,
+    host: &mut impl Host,
+    proxy: &ManagedProxy,
+    version: &str,
+    restored_pid: Option<u32>,
+) -> bool {
     let deadline = host.now() + PROXY_HEALTH_WAIT;
     let pid = loop {
         if host.active(&proxy.unit)
             && let Some(pid) = host.main_pid(&proxy.unit)
+            && restored_pid.is_none_or(|expected| pid == expected)
             && host
                 .exe(pid)
                 .and_then(|exe| runtime::version_for_root(&plan.root, &exe))
                 .as_deref()
                 == Some(version)
-            && host.tcp_ready(proxy.listen_addr)
+            && doors_ready(host, proxy, pid)
         {
             break pid;
         }
@@ -567,7 +622,7 @@ fn proxy_healthy(plan: &Plan, host: &mut impl Host, proxy: &ManagedProxy, versio
                 .and_then(|exe| runtime::version_for_root(&plan.root, &exe))
                 .as_deref()
                 != Some(version)
-            || !host.tcp_ready(proxy.listen_addr)
+            || !doors_ready(host, proxy, pid)
         {
             return false;
         }
@@ -840,6 +895,7 @@ mod tests {
         proxy_unit: Option<String>,
         proxy_listen: SocketAddr,
         proxy_pid: u32,
+        previous_proxy: Option<(u32, String)>,
         proxy_running: Option<String>,
         proxy_active: bool,
         /// Versions whose proxy binary runs and binds its TCP listener.
@@ -852,6 +908,8 @@ mod tests {
         proxy_drop_after_ready_checks: Option<usize>,
         proxy_ready_checks: usize,
         proxy_restarts: Vec<String>,
+        services_failures: usize,
+        services_checks: usize,
     }
 
     impl Fake {
@@ -874,6 +932,7 @@ mod tests {
                 proxy_unit: None,
                 proxy_listen: "10.253.2.1:3128".parse().unwrap(),
                 proxy_pid: 200,
+                previous_proxy: None,
                 proxy_running: None,
                 proxy_active: false,
                 proxy_good: good_vec,
@@ -882,6 +941,8 @@ mod tests {
                 proxy_drop_after_ready_checks: None,
                 proxy_ready_checks: 0,
                 proxy_restarts: Vec::new(),
+                services_failures: 0,
+                services_checks: 0,
             }
         }
 
@@ -902,9 +963,26 @@ mod tests {
     }
 
     impl Host for Fake {
+        fn resume_proxy(&mut self, unit: &str) -> Option<u32> {
+            assert!(self.is_proxy(unit));
+            let (pid, version) = self.previous_proxy.take()?;
+            self.proxy_pid = pid;
+            self.proxy_active = self.proxy_good.contains(&version);
+            self.proxy_running = Some(version);
+            Some(pid)
+        }
+
         fn restart(&mut self, unit: &str) -> bool {
             let current = self.current();
             if self.is_proxy(unit) {
+                assert!(
+                    self.previous_proxy.is_none(),
+                    "rollback must not reload a stalled proxy"
+                );
+                self.previous_proxy = self
+                    .proxy_running
+                    .clone()
+                    .map(|version| (self.proxy_pid, version));
                 self.proxy_restarts.push(current.clone());
                 self.proxy_pid += 1;
                 self.proxy_ready_checks = 0;
@@ -1000,6 +1078,13 @@ mod tests {
                 listen_addr: self.proxy_listen,
                 previous_version: self.proxy_running.clone(),
             })
+        }
+        fn services_ready(&mut self, addr: SocketAddr, pid: u32) -> bool {
+            assert_eq!(addr, "10.253.2.1:8319".parse().unwrap());
+            assert_eq!(pid, self.proxy_pid);
+            self.services_checks += 1;
+            self.proxy_running.as_ref() != Some(&self.plan.version)
+                || self.services_checks > self.services_failures
         }
         fn tcp_ready(&mut self, addr: SocketAddr) -> bool {
             assert_eq!(addr, self.proxy_listen);
@@ -1362,6 +1447,53 @@ mod tests {
     }
 
     #[test]
+    fn proxy_merge_swap_waits_for_both_ports() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
+        host.services_failures = 3;
+        assert_eq!(
+            run(&plan, &mut host).unwrap().outcome,
+            InstallOutcome::Installed
+        );
+        assert!(host.elapsed >= HEALTH_WINDOW + POLL * 3 + PROXY_HEALTH_WINDOW);
+        assert_eq!(host.proxy_restarts, ["v2"]);
+        clean(&plan);
+    }
+
+    #[test]
+    fn proxy_merge_swap_rolls_back_when_not_ready() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
+        host.services_failures = usize::MAX;
+        assert_eq!(
+            run(&plan, &mut host).unwrap().outcome,
+            InstallOutcome::RolledBack
+        );
+        assert_eq!(host.proxy_restarts, ["v2"]);
+        assert_eq!(host.proxy_pid, 200);
+        assert_eq!(host.current(), "v1");
+        assert!(host.elapsed >= PROXY_HEALTH_WAIT);
+        clean(&plan);
+    }
+
+    #[test]
+    fn proxy_merge_swap_resumes_the_prior_proxy_even_when_it_predates_the_agent() {
+        let plan = plan();
+        seed_version(&plan.root, "v0-proxy");
+        let mut host = Fake::new(&plan, &["v0-proxy", "v1", "v2"]).with_running_proxy("v0-proxy");
+        host.services_failures = usize::MAX;
+        let old_pid = host.proxy_pid;
+        let record = run(&plan, &mut host).unwrap();
+        assert_eq!(record.outcome, InstallOutcome::RolledBack);
+        assert_eq!(host.current(), "v1");
+        assert_eq!(host.proxy_restarts, ["v2"]);
+        assert_eq!(host.proxy_pid, old_pid);
+        assert_eq!(host.proxy_running.as_deref(), Some("v0-proxy"));
+        assert!(host.elapsed >= PROXY_HEALTH_WAIT + PROXY_HEALTH_WINDOW);
+        clean(&plan);
+    }
+
+    #[test]
     fn running_managed_proxy_follows_the_upgraded_binary() {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
@@ -1486,7 +1618,8 @@ mod tests {
         );
         assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
         assert_eq!(host.restarts, ["v2", "v1"]);
-        assert_eq!(host.proxy_restarts, ["v2", "v1"]);
+        assert_eq!(host.proxy_restarts, ["v2"]);
+        assert_eq!(host.proxy_pid, 200);
         assert_eq!(host.running.as_deref(), Some("v1"));
         assert_eq!(host.proxy_running.as_deref(), Some("v1"));
         assert!(host.proxy_active);
@@ -1523,7 +1656,8 @@ mod tests {
             runtime::current(&plan_drop.root).unwrap().as_deref(),
             Some("v1")
         );
-        assert_eq!(drop_host.proxy_restarts, ["v2", "v1"]);
+        assert_eq!(drop_host.proxy_restarts, ["v2"]);
+        assert_eq!(drop_host.proxy_pid, 200);
         assert_eq!(drop_host.proxy_running.as_deref(), Some("v1"));
         clean(&plan_drop);
     }

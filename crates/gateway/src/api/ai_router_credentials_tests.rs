@@ -79,17 +79,7 @@ async fn sibling(source: i64, name: &str) -> i64 {
         .unwrap()
 }
 
-/// Two Linux app-dev nodes, the AI Router enabled and configured, and three Instances on `NODE`; returns the node's
-/// and the other node's credential clients and the Instances.
-async fn fleet(live: &Live, keys: &[KeyPair; 2]) -> ([CredentialClient; 2], (i64, i64, i64)) {
-    let now = Utc::now();
-    for (node, key) in [(NODE, &keys[0]), (OTHER, &keys[1])] {
-        db::insert_node(node, "10.44.0.42", &["app-dev".into()], now)
-            .await
-            .unwrap();
-        db::set_role(node, "app-dev", "active", now).await.unwrap();
-        db::set_nats_key(node, &key.public_key()).await.unwrap();
-    }
+async fn enable_models() {
     let saved = FillValue::<Encrypted<String>>::fill("fixture-cliproxy-client".to_owned())
         .await
         .unwrap();
@@ -103,7 +93,18 @@ async fn fleet(live: &Live, keys: &[KeyPair; 2]) -> ([CredentialClient; 2], (i64
     .await
     .unwrap();
     crate::api::extensions::enable("ai-router").await.unwrap();
+}
 
+/// Two Linux app-dev nodes and three Instances on `NODE`, independent of model activation.
+async fn fleet(live: &Live, keys: &[KeyPair; 2]) -> ([CredentialClient; 2], (i64, i64, i64)) {
+    let now = Utc::now();
+    for (node, key) in [(NODE, &keys[0]), (OTHER, &keys[1])] {
+        db::insert_node(node, "10.44.0.42", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::set_role(node, "app-dev", "active", now).await.unwrap();
+        db::set_nats_key(node, &key.public_key()).await.unwrap();
+    }
     let default =
         orbit_gateway_test_support::instance_on(NODE, "credentials", "laravel-app", "active").await;
     let instances = (
@@ -141,10 +142,29 @@ async fn teardown(id: i64) {
 
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_proxy_merge_disabled_models_keep_linux_credentials() {
+    let (live, app, keys) = hub().await;
+    app.scope(async || {
+        let ([node, _], (id, _, _)) = fleet(&live, &keys).await;
+        // A fresh Gateway must serve Linux credentials before any model setup.
+        crate::extensions::reconcile_runtime("ai-router").await;
+        live.gateway.flush().await.unwrap();
+        let (key, _) = issued(&node, id).await;
+        enable_models().await;
+        assert_eq!(issued(&node, id).await.0, key);
+        crate::api::extensions::disable("ai-router").await.unwrap();
+        assert_eq!(issued(&node, id).await.0, key);
+        assert!(matches!(node.check(&key).await, CredentialDecision::Verified {instance_id, ..} if instance_id == id));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_ai_router_credentials_are_random_per_instance_and_revocation_is_durable() {
     let (live, app, keys) = hub().await;
     app.scope(async || {
         let ([node, other], (default, first, second)) = fleet(&live, &keys).await;
+        enable_models().await;
 
         let (default_key, _) = issued(&node, default).await;
         let (first_key, _) = issued(&node, first).await;
@@ -252,6 +272,7 @@ async fn live_nats_ai_router_credentials_tag_guarded_containers_and_allow_unguar
     let (live, app, keys) = hub().await;
     app.scope(async || {
         let ([node, _], (default, task, guarded)) = fleet(&live, &keys).await;
+        enable_models().await;
         exec(
             "INSERT INTO instance_restricted_guests (instance_id) VALUES (?1)",
             task,

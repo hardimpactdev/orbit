@@ -941,8 +941,24 @@ fn sync_model_files(
     name: &str,
     config: Option<(Ipv4Addr, &str)>,
 ) -> Result<bool, String> {
+    sync_bridge_files(
+        client,
+        project,
+        name,
+        orbit_ai_forwarder::model_files(config),
+        config.map(|(_, token)| token),
+    )
+}
+
+fn sync_bridge_files(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    files: [(&str, Option<String>); 3],
+    model_token: Option<&str>,
+) -> Result<bool, String> {
     let mut changed = false;
-    for (path, contents) in orbit_ai_forwarder::model_files(config) {
+    for (path, contents) in files {
         let file_changed = if let Some(contents) = contents {
             let mode = if path == orbit_ai_forwarder::MODEL_ENV {
                 "0600"
@@ -972,7 +988,7 @@ fn sync_model_files(
         client,
         project,
         name,
-        config.map(|(_, token)| token),
+        model_token,
         Instant::now() + Duration::from_secs(30),
     )?;
     remove_obsolete_codex_provider(
@@ -1025,7 +1041,7 @@ impl CredentialSource for Hub<'_> {
 pub(super) enum Provision {
     /// The Instance's own Hub-issued credential.
     Credential(Zeroizing<String>),
-    /// No credential: forwarding is off, or the Hub revoked or refuses the Instance. Orbit-managed credentials go.
+    /// No credential: the Hub revoked or refuses the Instance. Orbit-managed credentials go.
     Withdrawn,
     /// The Hub could not answer. The container keeps its own credential, and loses any other Instance's.
     Unknown,
@@ -1087,16 +1103,23 @@ fn sync_model_env_from(
     {
         return Ok(false);
     }
-    let (gateway, provision) = if super::super::roles::ai_forwarder::enabled(&s) {
-        let gateway: Ipv4Addr = bridge_gateway(&ctx.roles)?
-            .parse()
-            .map_err(|_| "the Instance bridge must be IPv4")?;
-        (Some(gateway), provision(hub, name))
-    } else {
-        (None, Provision::Withdrawn)
-    };
+    let gateway: Ipv4Addr = bridge_gateway(&ctx.roles)?
+        .parse()
+        .map_err(|_| "the Instance bridge must be IPv4")?;
+    let provision = provision(hub, name);
     let client = orbit_incus::Local::default();
-    sync_provisioned(&client, project, name, gateway, provision)
+    if !super::super::roles::ai_forwarder::enabled(&s)
+        && let Provision::Credential(token) = &provision
+    {
+        return sync_bridge_files(
+            &client,
+            project,
+            name,
+            orbit_ai_forwarder::annotation_files(gateway, token),
+            None,
+        );
+    }
+    sync_provisioned(&client, project, name, Some(gateway), provision)
 }
 
 /// Writes or removes the model files for what the Hub answered. Answers whether Conn Server must restart.
@@ -1142,7 +1165,10 @@ fn holds_foreign_credential(
     let held = Zeroizing::new(held.bytes);
     Ok(held
         .split(|&b| b == b'\n')
-        .filter_map(|line| line.strip_prefix(b"ROUTER_TOKEN="))
+        .filter_map(|line| {
+            line.strip_prefix(b"ROUTER_TOKEN=")
+                .or_else(|| line.strip_prefix(b"ORBIT_MODEL_KEY="))
+        })
         .any(|token| !orbit_ai_forwarder::is_placeholder_for(token, name)))
 }
 
@@ -2387,6 +2413,26 @@ mod tests {
             .expect("policy-only sync"),
             "a policy-only update must not restart conn-server"
         );
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn proxy_merge_annotation_only_copy_cannot_keep_a_foreign_key() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let source = issued_for("instance-1", "default");
+        let files = orbit_ai_forwarder::annotation_files(GATEWAY, &source);
+        let env = files[0].1.as_ref().unwrap();
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env.as_bytes()),
+        );
+        assert!(holds_foreign_credential(&local, "orbit-dev", INST_NAME).unwrap());
         fake.assert_file_exchanges_finished();
     }
 

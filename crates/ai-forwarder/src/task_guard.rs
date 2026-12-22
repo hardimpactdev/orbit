@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The Hub's per-request task guard, behind [`TaskGuardClient`] on a node.
-pub(crate) trait TaskGuards: Send + Sync {
+pub trait TaskGuards: Send + Sync {
     /// The Hub's decision for one model request, or discovery when `model` is `None`.
     fn check<'a>(
         &'a self,

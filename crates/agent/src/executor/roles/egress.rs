@@ -1,5 +1,5 @@
 //! The egress proxy of an Instance container host: `orbit-agent proxy` running as
-//! `<prefix>-proxy` on port 3128 of the Instance bridge's gateway address in its own systemd unit
+//! `<prefix>-proxy` on ports 3128 and 8319 of the Instance bridge gateway in its own systemd unit
 //! (`<prefix>-proxy.service`).
 //!
 //! Process isolation keeps in-flight container downloads (`composer`, `npm`, `apt`) alive across
@@ -13,6 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use orbit_agent_tools::agent_install::ProxyHandover;
 use orbit_host::{FileEnsure, UnitEnsure, UnitState};
 use orbit_proxy::UpstreamProxy;
 
@@ -105,10 +106,13 @@ impl Config {
         }
     }
 
-    /// The paths whose change asks the running proxy to restart: its unit file in `unit_dir` and the agent's
-    /// `current` link, so a self-update also moves the proxy to the new binary.
+    /// Watch both unit files and the agent's current link for proxy drift.
     pub fn restart_paths(&self, unit_dir: &str) -> Vec<String> {
-        vec![format!("{unit_dir}/{}", self.unit), self.current.clone()]
+        vec![
+            format!("{unit_dir}/{}", self.unit),
+            format!("{unit_dir}/{}.socket", self.user),
+            self.current.clone(),
+        ]
     }
 }
 
@@ -124,6 +128,9 @@ pub fn prerequisites(s: &Settings) -> Vec<Step> {
 /// and remove the dedicated system user.
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
+        Step::RemoveUnit {
+            unit: format!("{}.socket", user(s)),
+        },
         Step::RemoveUnit { unit: unit(s) },
         Step::Remove {
             path: format!("/run/{}", user(s)),
@@ -132,7 +139,23 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
     ]
 }
 
-/// Renders the hardened systemd unit running `orbit-agent proxy` on `<gateway>:<port>`.
+/// One socket unit keeps both TCP queues alive across process replacement.
+/// The service pulls it in, so it needs no independent boot enablement.
+pub(super) fn render_socket_unit(cfg: &Config, gateway: &str) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Orbit Instance bridge listeners\n\
+         [Socket]\n\
+         ListenStream={gateway}:{}\n\
+         ListenStream={gateway}:{}\n\
+         FreeBind=yes\n\
+         Backlog=1024\n",
+        cfg.port,
+        orbit_ai_forwarder::PORT,
+    )
+}
+
+/// Renders the hardened systemd unit serving both ports on the bridge gateway.
 pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
     let upstream = match &cfg.upstream_proxy {
         Some(parent) => format!(" --upstream-proxy {parent}"),
@@ -141,6 +164,7 @@ pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
     format!(
         "[Unit]\n\
          Description=Orbit Instance egress proxy\n\
+         Requires={user}.socket\n\
          After=network-online.target incus.service\n\
          Wants=network-online.target incus.service\n\
          StartLimitIntervalSec=0\n\
@@ -148,6 +172,10 @@ pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
          [Service]\n\
          User={user}\n\
          Group={user}\n\
+         NotifyAccess=all\n\
+         ExecReload=/bin/kill -HUP $MAINPID\n\
+         TimeoutStopSec=10s\n\
+         Environment=ORBIT_PROXY_SERVICES={gateway}:{services}\n\
          Environment=ORBIT_PROXY_OWNER_DIR=/run/{user}\n\
          ReadOnlyPaths=-/run/{user}\n\
          ExecStart={binary} proxy --listen {gateway}:{port} --cidr {cidr}{upstream}\n\
@@ -177,6 +205,7 @@ pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
         user = cfg.user,
         binary = cfg.binary,
         port = cfg.port,
+        services = orbit_ai_forwarder::PORT,
     )
 }
 
@@ -310,7 +339,9 @@ where
 
     let started = (ops.unit_ensure)(proxy_unit)?;
     changed |= started;
-    if !started {
+    // Enabling an already running unit also reports a change. It still
+    // needs a reload if the binary or unit changed.
+    if !started || before.as_ref().and_then(|u| u.main_pid).is_some() {
         let is_stale = before
             .as_ref()
             .is_some_and(|u| check::proxy_stale(u, unit_file, current_link, binary, clock));
@@ -323,83 +354,395 @@ where
     Ok(changed)
 }
 
-/// Converges `<prefix>-proxy.service` (cleaning up any legacy `<prefix>-instance-egress*.service`
-/// units on upgraded nodes first), then verifies that `orbit-proxy` is listening on
-/// `<gateway>:<port>` and active.
-pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String> {
-    owners::converge(cfg, gateway, cidr)?;
-    let mut changed = cleanup_legacy(&cfg.prefix)?;
-    let system = orbit_host::NodeSystem::new();
-    let host_err = |f: orbit_host::Failure| format!("{}: {}", f.code, f.detail);
-
-    let proxy_unit_path = format!("/etc/systemd/system/{}", cfg.unit);
-    let unit_changed = runner::write_file(
-        &Owned::root(&proxy_unit_path, 0o644),
-        render_proxy_unit(cfg, gateway, cidr).as_bytes(),
-        None,
-    )?;
-
-    let clock = check::Clock::now();
-    let mut ops = UnitActions {
-        read_unit: check::read_unit,
-        daemon_reload: runner::manager,
-        unit_ensure: |unit: &str| {
-            orbit_host::unit_ensure(
-                &system,
-                &UnitEnsure {
-                    unit: unit.into(),
-                    enabled: true,
-                    state: UnitState::Running,
-                    budget_ms: 60_000,
-                },
-            )
-            .map(orbit_host::Changes::changed)
-            .map_err(host_err)
-        },
-        restart_unit: |unit: &str| runner::command(&["systemctl", "restart", unit]).map(drop),
-    };
-    changed |= converge_unit(
-        &cfg.unit,
-        &proxy_unit_path,
-        &cfg.current,
-        &cfg.binary,
-        unit_changed,
-        &clock,
-        &mut ops,
-    )?;
-
-    wait_listener(gateway, cfg.port, Duration::from_secs(30))?;
-    require_active(&cfg.unit)?;
-    Ok(changed)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handover {
+    StopForwarder,
+    ApplyProxy,
+    Probe,
+    RemoveForwarder,
+    StopCandidate,
+    ResumePrevious,
+    RestoreUnits,
+    StartForwarder,
+    StartProxy,
 }
 
-/// Waits for `<gateway>:<port>` to accept TCP connections.
-fn wait_listener(gateway: &str, port: u16, timeout: Duration) -> Result<(), String> {
-    let ip: Ipv4Addr = gateway
-        .parse()
-        .map_err(|_| format!("invalid bridge gateway IPv4 address: {gateway}"))?;
-    let addr = SocketAddr::new(IpAddr::V4(ip), port);
-    let deadline = Instant::now() + timeout;
-    loop {
-        if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
-            return Ok(());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transition {
+    Cutover,
+    Reload,
+    Start,
+}
+
+/// The legacy process has exclusive ownership of 8319. Keep its file and
+/// enablement intact until the new main PID answers on that address.
+fn handover(
+    transition: Transition,
+    mut run: impl FnMut(Handover) -> Result<(), String>,
+) -> Result<(), String> {
+    use Handover::*;
+    if transition == Transition::Cutover {
+        tracing::warn!(
+            "stopping the old model forwarder for proxy cutover; active streams may close"
+        );
+        run(StopForwarder)?;
+    }
+    if let Err(error) = run(ApplyProxy).and_then(|()| run(Probe)) {
+        tracing::warn!(%error, "rolling back proxy handover");
+        let mut detail = format!("instance.host_unavailable: {error}");
+        let rollback: &[Handover] = match transition {
+            Transition::Reload => &[ResumePrevious, RestoreUnits],
+            Transition::Start => &[StopCandidate, RestoreUnits, StartProxy],
+            Transition::Cutover => &[StopCandidate, RestoreUnits, StartForwarder, StartProxy],
+        };
+        for &step in rollback {
+            if let Err(failure) = run(step) {
+                detail.push_str(&format!("; rollback {step:?}: {failure}"));
+            }
         }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "instance.host_unavailable: egress proxy did not listen on {gateway}:{port} within {}s",
-                timeout.as_secs()
-            ));
+        return Err(detail);
+    }
+    if transition == Transition::Cutover {
+        run(RemoveForwarder)?;
+    }
+    Ok(())
+}
+
+struct Previous {
+    path: String,
+    contents: String,
+    pid: Option<u32>,
+    executable: Option<PathBuf>,
+}
+
+impl Previous {
+    fn capture(unit: &str) -> Result<Option<Self>, String> {
+        let path = format!("/etc/systemd/system/{unit}");
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("read {path}: {error}")),
+        };
+        // An unreadable unit is not evidence that it is stopped. Keep both
+        // old services intact unless their rollback state is known.
+        let pid = check::read_unit(unit)
+            .ok_or_else(|| format!("cannot inspect {unit} before proxy handover"))?
+            .main_pid;
+        let executable = pid
+            .map(|pid| {
+                std::fs::read_link(format!("/proc/{pid}/exe"))
+                    .map_err(|error| format!("read running {unit}: {error}"))
+            })
+            .transpose()?;
+        Ok(Some(Self {
+            path,
+            contents,
+            pid,
+            executable,
+        }))
+    }
+
+    fn can_reload(&self, desired: &str, binary: &str) -> bool {
+        fn command(unit: &str) -> Option<&str> {
+            unit.lines().find(|line| line.starts_with("ExecStart="))
         }
-        std::thread::sleep(Duration::from_millis(200));
+        // An older updater can start a reload-capable binary under the split
+        // unit. Otherwise only an already merged unit understands HUP.
+        command(&self.contents) == command(desired)
+            && (self
+                .contents
+                .lines()
+                .any(|line| line == "ExecReload=/bin/kill -HUP $MAINPID")
+                || self.executable.as_ref().is_some_and(|exe| {
+                    std::fs::canonicalize(binary).is_ok_and(|current| &current == exe)
+                }))
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        runner::write_file(
+            &Owned::root(&self.path, 0o644),
+            self.contents.as_bytes(),
+            None,
+        )
+        .map(drop)
+    }
+
+    fn rollback_start(&self, cfg: &Config) -> Option<String> {
+        let exe = self.executable.as_ref()?;
+        let root = Path::new(&cfg.current).parent()?;
+        orbit_agent_tools::agent_install::runtime::version_for_root(root, exe)?;
+        if std::fs::canonicalize(&cfg.binary).ok().as_ref() == Some(exe) {
+            return None;
+        }
+        let command = self
+            .contents
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))?;
+        command.strip_prefix(&cfg.binary)?.strip_prefix(' ')?;
+        // systemd's @ prefix lets us start the previous executable with the
+        // original argv[0]. A subsequent HUP therefore follows current again.
+        Some(format!(
+            "[Service]\nExecStart=\nExecStart=@{} {command}\n",
+            exe.display()
+        ))
+    }
+
+    fn restart(&self, cfg: &Config, unit: &str) -> Result<(), String> {
+        let start = || runner::command(&["systemctl", "start", unit]).map(drop);
+        let Some(command) = self.rollback_start(cfg) else {
+            return start();
+        };
+        temporary_start(
+            Path::new("/run/systemd/system"),
+            unit,
+            &command,
+            || runner::command(&["systemctl", "daemon-reload"]).map(drop),
+            start,
+        )
     }
 }
 
-fn require_active(proxy_unit: &str) -> Result<(), String> {
-    require_active_with("systemctl", proxy_unit)
+// Never pin the installed unit. A runtime drop-in selects the old binary for
+// this start only, including when the start fails. Reload the original command
+// before returning so updater discovery still sees the managed current path.
+fn temporary_start(
+    root: &Path,
+    unit: &str,
+    command: &str,
+    mut reload: impl FnMut() -> Result<(), String>,
+    start: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let dir = root.join(format!("{unit}.d"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut dropin = tempfile::Builder::new()
+        .prefix("90-rollback-")
+        .suffix(".conf")
+        .tempfile_in(&dir)
+        .map_err(|e| e.to_string())?;
+    dropin
+        .write_all(command.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let result = reload().and_then(|()| start());
+    dropin.close().map_err(|e| e.to_string())?;
+    reload()?;
+    result
 }
 
-fn require_active_with(systemctl: &str, proxy_unit: &str) -> Result<(), String> {
-    let mut command = orbit_command::BoundedCommand::new(systemctl, Duration::from_secs(30));
+/// Converge both listeners as one unit. An unchanged service is probed in
+/// place, including after an agent-only restart.
+pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String> {
+    use Handover::*;
+    owners::converge(cfg, gateway, cidr)?;
+    let mut changed = cleanup_legacy(&cfg.prefix)?;
+    let old_unit = format!("{}-ai-forwarder.service", cfg.prefix);
+    let forwarder = Previous::capture(&old_unit)?;
+    let proxy = Previous::capture(&cfg.unit)?;
+    let socket_unit = format!("{}.socket", cfg.user);
+    let socket = Previous::capture(&socket_unit)?;
+    let socket_path = format!("/etc/systemd/system/{socket_unit}");
+    let old_pid = proxy.as_ref().and_then(|old| old.pid);
+    let path = format!("/etc/systemd/system/{}", cfg.unit);
+    let systemctl =
+        |action: &str, unit: &str| runner::command(&["systemctl", action, unit]).map(drop);
+    let mut modified = false;
+    let mut files_changed = false;
+    let mut restart_previous = false;
+    let mut replacing = None;
+    let mut previous_process = None;
+    let desired = render_proxy_unit(cfg, gateway, cidr);
+    let sockets = render_socket_unit(cfg, gateway);
+    let rebind = socket.as_ref().is_some_and(|old| old.contents != sockets);
+    let reloadable = old_pid.is_some()
+        && !rebind
+        && proxy
+            .as_ref()
+            .is_some_and(|old| old.can_reload(&desired, &cfg.binary));
+    let transition = if forwarder.is_some() {
+        Transition::Cutover
+    } else if reloadable {
+        Transition::Reload
+    } else {
+        Transition::Start
+    };
+    handover(transition, |step| match step {
+        StopForwarder => systemctl("stop", &old_unit),
+        ApplyProxy => {
+            // An exclusive pre-merge listener must vacate 3128 before systemd
+            // can bind it. A live, reloadable process hands down its own queues
+            // until the first cold start under the new socket unit.
+            if rebind {
+                systemctl("stop", &socket_unit)?;
+            }
+            if old_pid.is_some() && !reloadable {
+                systemctl("stop", &cfg.unit)?;
+            }
+            files_changed =
+                runner::write_file(&Owned::root(&socket_path, 0o644), sockets.as_bytes(), None)?;
+            files_changed |=
+                runner::write_file(&Owned::root(&path, 0o644), desired.as_bytes(), None)?;
+            let action = if reloadable { "reload" } else { "restart" };
+            let mut ops = UnitActions {
+                read_unit: check::read_unit,
+                daemon_reload: runner::manager,
+                unit_ensure: |unit: &str| {
+                    orbit_host::unit_ensure(
+                        &orbit_host::NodeSystem::new(),
+                        &UnitEnsure {
+                            unit: unit.into(),
+                            enabled: true,
+                            state: UnitState::Running,
+                            budget_ms: 15_000,
+                        },
+                    )
+                    .map(orbit_host::Changes::changed)
+                    .map_err(|f| format!("{}: {}", f.code, f.detail))
+                },
+                restart_unit: |unit: &str| {
+                    if reloadable && let Some(pid) = old_pid {
+                        let previous = ProxyHandover::open(pid).map_err(|e| e.to_string())?;
+                        if check::read_unit(unit).and_then(|u| u.main_pid) != Some(pid) {
+                            return Err("proxy main process changed before reload".into());
+                        }
+                        previous_process = Some(previous);
+                    }
+                    replacing = old_pid;
+                    systemctl(action, unit)
+                },
+            };
+            modified = converge_unit(
+                &cfg.unit,
+                &path,
+                &cfg.current,
+                &cfg.binary,
+                files_changed,
+                &check::Clock::now(),
+                &mut ops,
+            )?;
+            Ok(())
+        }
+        Probe => {
+            let expected = std::fs::canonicalize(&cfg.binary).map_err(|e| e.to_string())?;
+            wait_listener(cfg, gateway, &expected, |pid| Some(pid) != replacing)?;
+            if let Some(previous) = previous_process.take()
+                && let Err(error) = previous.commit()
+            {
+                tracing::warn!(%error, "previous proxy will retire at its handover deadline");
+            }
+            Ok(())
+        }
+        RemoveForwarder => runner::run(&[Step::RemoveUnit {
+            unit: old_unit.clone(),
+        }])
+        .map(drop),
+        ResumePrevious => {
+            // A live reload shares the queues and cgroup with every earlier
+            // drain. Never stop either unit to roll it back. The previous PID
+            // can reclaim MAINPID even when the candidate cannot process HUP.
+            let Some(previous) = previous_process.take() else {
+                // Failed before dispatching a reload.
+                return Ok(());
+            };
+            let pid = check::read_unit_with_timeout(&cfg.unit, Duration::from_secs(2))
+                .and_then(|u| u.main_pid);
+            if pid != old_pid {
+                previous
+                    .resume()
+                    .map_err(|e| format!("resume previous proxy: {e}"))?;
+            }
+            let exe = proxy
+                .as_ref()
+                .and_then(|old| old.executable.as_deref())
+                .ok_or("missing previous proxy executable")?;
+            wait_listener(cfg, gateway, exe, |pid| Some(pid) == old_pid)
+        }
+        StopCandidate => {
+            let pid = check::read_unit(&cfg.unit).and_then(|u| u.main_pid);
+            // A failed reload leaves the original process accepting. Do not
+            // interrupt it just because the candidate could not bind.
+            restart_previous = old_pid.is_none() || pid != old_pid;
+            if restart_previous {
+                // Stop both in one job so queued clients cannot reactivate a
+                // rejected service before its previous unit is back in place.
+                if Path::new(&socket_path).exists() {
+                    runner::command(&["systemctl", "stop", &cfg.unit, &socket_unit])?;
+                } else {
+                    systemctl("stop", &cfg.unit)?;
+                }
+            }
+            Ok(())
+        }
+        RestoreUnits if files_changed => {
+            if let Some(old) = &proxy {
+                old.restore()?;
+            } else {
+                runner::run(&[Step::RemoveUnit {
+                    unit: cfg.unit.clone(),
+                }])?;
+            }
+            if let Some(old) = &socket {
+                old.restore()?;
+            } else {
+                std::fs::remove_file(&socket_path).map_err(|e| e.to_string())?;
+            }
+            runner::manager()
+        }
+        StartForwarder => match &forwarder {
+            Some(old) if old.pid.is_some() => old.restart(cfg, &old_unit),
+            _ => Ok(()),
+        },
+        StartProxy if restart_previous => match &proxy {
+            Some(old) if old.pid.is_some() => old.restart(cfg, &cfg.unit),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    })?;
+    changed |= modified || forwarder.is_some();
+    Ok(changed)
+}
+
+fn wait_listener(
+    cfg: &Config,
+    gateway: &str,
+    expected: &Path,
+    matches_pid: impl Fn(u32) -> bool,
+) -> Result<(), String> {
+    use orbit_agent_tools::agent_install::swap;
+    let ip: Ipv4Addr = gateway
+        .parse()
+        .map_err(|_| format!("invalid bridge gateway IPv4 address: {gateway}"))?;
+    let addr = SocketAddr::new(IpAddr::V4(ip), cfg.port);
+    let deadline = Instant::now() + swap::PROXY_HEALTH_WAIT;
+    while Instant::now() < deadline {
+        if let Some(pid) = check::read_unit_with_timeout(
+            &cfg.unit,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .filter(|unit| unit.running)
+        .and_then(|unit| unit.main_pid)
+            && matches_pid(pid)
+            && std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .as_deref()
+                == Some(expected)
+            && TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+            && swap::services_ready(swap::services_addr(addr), pid)
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                return require_active_with("systemctl", &cfg.unit, remaining);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(format!(
+        "proxy did not become ready on {addr} and {}",
+        swap::services_addr(addr)
+    ))
+}
+
+fn require_active_with(systemctl: &str, proxy_unit: &str, timeout: Duration) -> Result<(), String> {
+    let mut command = orbit_command::BoundedCommand::new(systemctl, timeout);
     command
         .args(["is-active", proxy_unit])
         .output_limit(64 * 1024);
@@ -419,6 +762,160 @@ fn require_active_with(systemctl: &str, proxy_unit: &str) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::executor::roles::tests::settings;
+
+    #[test]
+    fn proxy_merge_unit_serves_both_ports() {
+        let unit = render_proxy_unit(
+            &Config::from_settings(&settings("test")),
+            "10.1.0.1",
+            "10.1.0.0/24",
+        );
+        let sockets = render_socket_unit(&Config::from_settings(&settings("test")), "10.1.0.1");
+        assert!(unit.contains("Requires=test-proxy.socket\n"));
+        assert!(sockets.contains("ListenStream=10.1.0.1:3128\nListenStream=10.1.0.1:8319\n"));
+        assert!(unit.contains("User=test-proxy\n"));
+        assert!(unit.contains(" proxy --listen 10.1.0.1:3128 "));
+        assert!(unit.contains("ORBIT_PROXY_SERVICES=10.1.0.1:8319"));
+        assert!(unit.contains("ExecReload=/bin/kill -HUP $MAINPID"));
+        assert!(!unit.contains("agent.env"));
+    }
+
+    #[test]
+    fn proxy_merge_unit_and_binary_drift_reload_without_stopping() {
+        let cfg = Config::from_settings(&settings("test"));
+        let desired = render_proxy_unit(&cfg, "10.1.0.1", "10.1.0.0/24");
+        let mut previous = Previous {
+            contents: desired.replace("RestartSec=2", "RestartSec=3"),
+            path: cfg.unit.clone(),
+            executable: Some("/opt/test-agent/v1/bin/orbit-agent".into()),
+            pid: Some(23),
+        };
+        assert!(previous.can_reload(&desired, &cfg.binary));
+        previous.contents = previous
+            .contents
+            .replace("ExecReload=/bin/kill -HUP $MAINPID", "");
+        assert!(!previous.can_reload(&desired, &cfg.binary));
+    }
+
+    #[test]
+    fn proxy_merge_rollback_start_keeps_the_managed_command_for_retries() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for version in ["v1", "v2"] {
+            fs::create_dir_all(root.join(version).join("bin")).unwrap();
+            fs::write(root.join(version).join("bin/orbit-agent"), version).unwrap();
+        }
+        let mut cfg = Config::from_settings(&settings("test"));
+        cfg.current = root.join("current").display().to_string();
+        cfg.binary = format!("{}/bin/orbit-agent", cfg.current);
+        std::os::unix::fs::symlink("v2", &cfg.current).unwrap();
+        let desired = render_proxy_unit(&cfg, "10.1.0.1", "10.1.0.0/24");
+        let v1 = root.join("v1/bin/orbit-agent");
+        let previous = Previous {
+            contents: desired.clone(),
+            path: root.join(&cfg.unit).display().to_string(),
+            executable: Some(v1.clone()),
+            pid: Some(23),
+        };
+        let override_start = previous.rollback_start(&cfg).unwrap();
+        assert!(override_start.starts_with(&format!(
+            "[Service]\nExecStart=\nExecStart=@{} {} proxy --listen ",
+            v1.display(),
+            cfg.binary
+        )));
+        for result in [Ok(()), Err("start failed".to_owned())] {
+            let mut loaded = Vec::new();
+            let start = temporary_start(
+                root,
+                &cfg.unit,
+                &override_start,
+                || {
+                    let mut files = fs::read_dir(root.join(format!("{}.d", cfg.unit))).unwrap();
+                    loaded.push(
+                        files
+                            .next()
+                            .map(|f| fs::read_to_string(f.unwrap().path()).unwrap()),
+                    );
+                    Ok(())
+                },
+                || result.clone(),
+            );
+            assert_eq!(start, result);
+            assert_eq!(loaded, [Some(override_start.clone()), None]);
+            assert!(previous.can_reload(&desired, &cfg.binary));
+        }
+    }
+
+    #[test]
+    fn proxy_merge_handover_removes_old_unit_after_ready() {
+        use Handover::*;
+        let mut log = vec![];
+        handover(Transition::Cutover, |op| {
+            log.push(op);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(log, [StopForwarder, ApplyProxy, Probe, RemoveForwarder]);
+    }
+
+    #[test]
+    fn proxy_merge_failed_readiness_keeps_old_unit() {
+        use Handover::*;
+        let mut removed = false;
+        let result = handover(Transition::Cutover, |op| {
+            removed |= op == RemoveForwarder;
+            if op == Probe {
+                Err("probe refused".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.unwrap_err().contains("probe refused"));
+        assert!(!removed);
+    }
+
+    #[test]
+    fn proxy_merge_converge_reclaims_previous_pid_without_stopping_either_unit() {
+        use Handover::*;
+        let mut log = vec![];
+        let result = handover(Transition::Reload, |step| {
+            log.push(step);
+            if step == Probe {
+                return Err("promoted PID stopped responding".into());
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("promoted PID"));
+        assert_eq!(log, [ApplyProxy, Probe, ResumePrevious, RestoreUnits]);
+    }
+
+    #[test]
+    fn proxy_merge_cutover_rolls_back_when_not_ready() {
+        use Handover::*;
+        let mut log = vec![];
+        let result = handover(Transition::Cutover, |op| {
+            log.push(op);
+            if op == Probe {
+                Err("timeout".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            log,
+            [
+                StopForwarder,
+                ApplyProxy,
+                Probe,
+                StopCandidate,
+                RestoreUnits,
+                StartForwarder,
+                StartProxy
+            ]
+        );
+    }
 
     #[test]
     fn names_use_the_prefix_and_never_collide_with_stock_orbit() {
@@ -721,8 +1218,12 @@ mod tests {
         };
         let active = write_stub("ok", "printf 'active\\n'");
         let failed = write_stub("bad", "printf 'failed\\n'");
-        assert!(require_active_with(&active, "orbit-proxy.service").is_ok());
-        assert!(require_active_with(&failed, "orbit-proxy.service").is_err());
+        assert!(
+            require_active_with(&active, "orbit-proxy.service", Duration::from_secs(5)).is_ok()
+        );
+        assert!(
+            require_active_with(&failed, "orbit-proxy.service", Duration::from_secs(5)).is_err()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

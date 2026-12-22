@@ -8,70 +8,209 @@
 //! secret, so each request must also match the agent-published bridge owner used by the internet proxy.
 
 use std::{
-    net::{IpAddr, Ipv4Addr},
-    path::PathBuf,
+    net::IpAddr,
+    os::unix::fs::{PermissionsExt as _, chown},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::{
-    CredentialClient, Forwarder, PORT, PeerIdentity, PermissionRefresh, TaskGuardClient,
-    connection_options, follow, node_proof,
+    BridgeState, CredentialClient, CredentialDecision, CredentialVerifier, Forwarder,
+    InstanceCredential, PeerIdentity, Pending, Snapshot, TaskGuardClient, TaskGuardDecision,
+    TaskGuards, follow, node_proof,
 };
-use orbit_proto::subject;
 use orbit_proxy::identity::{self, Identity};
-use tokio::{net::TcpListener, sync::watch};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{UnixListener, UnixStream},
+    sync::watch,
+};
 
 use crate::{Config, credentials, executor::roles};
 
-pub(crate) async fn serve() -> anyhow::Result<()> {
-    let config = Config::from_env()?;
-    config.validate()?;
-    let bridge = roles::instances::bridge(&config.roles);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let incus =
-        orbit_incus::Inner::node(None).map_err(|error| anyhow::anyhow!("{}", error.detail))?;
-    let address = incus
-        .network_address(&bridge, deadline)
-        .map_err(|error| anyhow::anyhow!("{}", error.detail))?
-        .context("the Instance bridge has no address")?;
-    let (gateway, _) = address
-        .split_once('/')
-        .context("the Instance bridge has no prefix")?;
-    let gateway: Ipv4Addr = gateway
-        .parse()
-        .context("the Instance bridge must be IPv4")?;
-    let subnet: orbit_proxy::Ipv4Cidr = address.parse()?;
-    let listener = TcpListener::bind((gateway, PORT))
-        .await
-        .context("bind the model forwarder to the Instance bridge")?;
+// The proxy cannot fetch or issue credentials, sign proofs, or send arbitrary
+// NATS requests. Only these three operations cross the local socket.
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Verify(InstanceCredential),
+    Guard {
+        container: String,
+        model: Option<String>,
+    },
+    State,
+}
 
-    let seed = credentials::nats_seed(&config.nats_credentials)?;
+#[derive(Clone)]
+struct Agent(PathBuf);
+
+impl Agent {
+    async fn ask<T: serde::de::DeserializeOwned>(&self, request: Request) -> Option<T> {
+        let exchange = async {
+            let mut socket = UnixStream::connect(&self.0).await.ok()?;
+            socket
+                .write_all(&serde_json::to_vec(&request).ok()?)
+                .await
+                .ok()?;
+            socket.shutdown().await.ok()?;
+            let mut bytes = Vec::new();
+            socket.read_to_end(&mut bytes).await.ok()?;
+            serde_json::from_slice(&bytes).ok()
+        };
+        tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+impl CredentialVerifier for Agent {
+    fn verify<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
+        Box::pin(async move {
+            self.ask(Request::Verify(key.clone()))
+                .await
+                .unwrap_or(CredentialDecision::Unavailable)
+        })
+    }
+}
+
+impl TaskGuards for Agent {
+    fn check<'a>(
+        &'a self,
+        container: &'a str,
+        model: Option<&'a str>,
+    ) -> Pending<'a, TaskGuardDecision> {
+        Box::pin(async move {
+            self.ask(Request::Guard {
+                container: container.into(),
+                model: model.map(str::to_owned),
+            })
+            .await
+            .unwrap_or(TaskGuardDecision::Unavailable)
+        })
+    }
+}
+
+fn socket_path(directory: &Path) -> PathBuf {
+    directory.with_extension("checks.sock")
+}
+
+/// Grant an installed proxy access to its local checks and a signed proof only.
+pub(crate) fn prepare(directory: &Path, gid: u32) -> anyhow::Result<()> {
+    let config = Config::from_env()?;
+    let seed = zeroize::Zeroizing::new(credentials::nats_seed(&config.nats_credentials)?);
     let proof = node_proof(
         &nkeys::KeyPair::from_seed(&seed)?,
         &config.subject_prefix,
         &config.node,
     )?;
-    // The seed authenticates the node to NATS and signs its proof; it never admits a container.
-    let refresh = Arc::<PermissionRefresh>::default();
-    let (options, connection) =
-        connection_options(seed, subject::inbox(&config.node), Arc::clone(&refresh));
-    let client = options
-        .connect(&config.nats_url)
-        .await
-        .context("connect the model forwarder to NATS")?;
-    refresh.attach(&client);
-    let (current, snapshot) = watch::channel(None);
-    let task_guards = TaskGuardClient::new(client.clone(), &config.subject_prefix, &config.node);
-    let credentials = CredentialClient::new(client.clone(), &config.subject_prefix, &config.node);
-    let forwarder = Forwarder::issued(credentials, &proof, snapshot, task_guards)?
-        .with_peer_identity(peer_resolver(roles::egress::owners::directory(
-            &roles::egress::user(&config.roles),
-        )));
+    orbit_atomic_file::Publish::new(0o640)
+        .owner(0, gid)
+        .write_if_changed(&directory.join("node.proof"), proof.as_bytes())?;
+    chown(socket_path(directory), Some(0), Some(gid))?;
+    Ok(())
+}
+
+pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder> {
+    let dir = config.owner_dir.clone();
+    let policy = config.policy_dir.join("egress.json");
+    let agent = Agent(socket_path(&dir));
+    Ok(Forwarder::bridge(agent.clone(), agent.clone(), move || {
+        let (agent, dir, policy) = (agent.clone(), dir.clone(), policy.clone());
+        Box::pin(async move {
+            let (models, guards): (bool, Option<Snapshot>) = agent.ask(Request::State).await?;
+            let proof = tokio::fs::read_to_string(dir.join("node.proof"))
+                .await
+                .ok()?;
+            let origin = if guards.is_none() {
+                let bytes = tokio::fs::read(policy).await.ok();
+                bytes
+                    .and_then(|b| orbit_proto::egress::Snapshot::decode(&b).ok())
+                    .and_then(|s| s.origin)
+            } else {
+                None
+            };
+            Some(BridgeState {
+                models,
+                guards,
+                origin,
+                proof,
+            })
+        })
+    })?
+    .with_peer_identity(peer_resolver(config.owner_dir.clone())))
+}
+
+struct Checks {
+    credentials: CredentialClient,
+    tasks: TaskGuardClient,
+    guards: watch::Receiver<Option<Snapshot>>,
+    settings: roles::Settings,
+}
+
+impl Checks {
+    async fn answer(&self, mut socket: UnixStream) -> anyhow::Result<()> {
+        let mut bytes = Vec::new();
+        (&mut socket)
+            .take(64 * 1024)
+            .read_to_end(&mut bytes)
+            .await?;
+        let answer = match serde_json::from_slice(&bytes)? {
+            Request::Verify(key) => serde_json::to_vec(&self.credentials.check(&key).await)?,
+            Request::Guard { container, model } => {
+                serde_json::to_vec(&self.tasks.check(&container, model.as_deref()).await)?
+            }
+            Request::State => {
+                let active = roles::ai_forwarder::enabled(&self.settings);
+                serde_json::to_vec(&(active, self.guards.borrow().as_ref().filter(|_| active)))?
+            }
+        };
+        socket.write_all(&answer).await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn run(
+    client: async_nats::Client,
+    ctx: Arc<crate::executor::Context>,
+    connected: orbit_ai_forwarder::Connection,
+) -> anyhow::Result<()> {
+    let user = roles::egress::user(&ctx.roles);
+    let path = socket_path(&roles::egress::owners::directory(&user));
+    // Bind privately, then atomically replace the socket left by a previous
+    // agent. The proxy reconnects on every request, including after a restart.
+    let staging = tempfile::tempdir_in("/run")?;
+    let socket = staging.path().join("checks");
+    let listener = UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660))?;
+    if let Ok(gid) = crate::executor::group_id(&user) {
+        chown(&socket, Some(0), Some(gid))?;
+    }
+    std::fs::rename(socket, path)?;
+    let (current, guards) = watch::channel(None);
+    let checks = Arc::new(Checks {
+        credentials: CredentialClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
+        tasks: TaskGuardClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
+        guards,
+        settings: ctx.roles.clone(),
+    });
+    let serve = async {
+        let slots = Arc::new(tokio::sync::Semaphore::new(512));
+        loop {
+            let slot = slots.clone().acquire_owned().await?;
+            let (socket, _) = listener.accept().await?;
+            let checks = checks.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _ = tokio::time::timeout(Duration::from_secs(10), checks.answer(socket)).await;
+            });
+        }
+    };
     tokio::select! {
-        result = follow(&client, &config.subject_prefix, &config.node, connection, current) => result,
-        result = forwarder.serve(listener, |ip| ip != gateway && subnet.contains(ip)) => result.map_err(Into::into),
+        result = serve => result,
+        result = watch_activation(client, ctx, connected, current) => result,
     }
 }
 
@@ -91,10 +230,11 @@ fn peer_resolver(directory: PathBuf) -> impl Fn(IpAddr) -> orbit_ai_forwarder::P
 }
 
 /// Tracks the extension state on the existing agent connection, including after offline changes.
-pub(crate) async fn watch_activation(
+async fn watch_activation(
     client: async_nats::Client,
     ctx: std::sync::Arc<crate::executor::Context>,
     mut connected: orbit_ai_forwarder::Connection,
+    current: watch::Sender<Option<Snapshot>>,
 ) -> anyhow::Result<()> {
     use futures::StreamExt as _;
     use orbit_ai_forwarder::{activation_changed, activation_subject};
@@ -157,16 +297,42 @@ pub(crate) async fn watch_activation(
                 tracing::warn!(%error, "clear model forwarding marker");
             }
         }
+        let connection = connected.clone();
+        let guards = async {
+            if !has_app_dev || !roles::ai_forwarder::enabled(&ctx.roles) {
+                return std::future::pending::<()>().await;
+            }
+            // A failed guard bootstrap only needs a new subscription. Do not
+            // reconfigure the firewall or rewrite all guest files on retries.
+            loop {
+                let result = follow(
+                    &client,
+                    &ctx.subject_prefix,
+                    &ctx.node,
+                    connection.clone(),
+                    current.clone(),
+                )
+                .await;
+                current.send_replace(None);
+                if let Err(error) = result {
+                    tracing::warn!(%error, "guard snapshot unavailable");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        };
         tokio::select! {
+            () = guards => {}
             update = connected.changed() => update?,
             update = updates.next() => { update.context("model forwarding notifications ended")?; }
         }
+        current.send_replace(None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn annotation_door_refuses_a_peer_that_does_not_own_the_credential() {

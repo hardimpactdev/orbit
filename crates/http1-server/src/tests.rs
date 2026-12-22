@@ -346,3 +346,28 @@ async fn an_upgraded_connect_tunnel_holds_its_slot_until_it_closes() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.ends_with("ok"), "{response}");
 }
+
+#[tokio::test]
+async fn proxy_merge_drains_an_accepted_socket_waiting_for_a_slot() {
+    let (script, accepts) = mpsc::unbounded_channel();
+    let (accepted, mut observed) = mpsc::unbounded_channel();
+    let (retire, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve(
+        Scripted(accepts),
+        Limits::new(1, Duration::from_secs(60)).drain_on_replacement(),
+        move |_: &DuplexStream, peer: &&'static str| {
+            accepted.send(*peer).unwrap();
+            Some(*peer)
+        },
+        ok_service,
+        async { shutdown.await.unwrap() },
+    ));
+    let first = connect(&script, "first");
+    let waiting = connect(&script, "waiting");
+    assert_eq!(observed.recv().await, Some("first"));
+    assert_eq!(observed.recv().await, Some("waiting"));
+    retire.send(()).unwrap();
+    assert!(answer(first).await.ends_with("first"));
+    assert!(answer(waiting).await.ends_with("waiting"));
+    server.await.unwrap().unwrap();
+}

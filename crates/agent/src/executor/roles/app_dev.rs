@@ -1,7 +1,7 @@
 //! app-dev: ready to serve development Instances. Caddy in front, and the development runtime
 //! folder (static PHP with FrankenPHP, Composer) that Instances mount, and Mailpit, where every Instance's mail goes.
 
-use super::{Settings, Step, ai_forwarder, caddy, instances, mailpit, runtime};
+use super::{Settings, Step, caddy, instances, mailpit, runtime};
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
@@ -13,13 +13,13 @@ pub fn install(s: &Settings) -> Vec<Step> {
     steps.extend(instances::install(s, runtime::Flavor::Development));
     // After the container host: Mailpit's SMTP listens on the bridge's address.
     steps.extend(mailpit::install(s));
-    steps.extend(ai_forwarder::steps(s));
     steps
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::roles::ai_forwarder;
     use crate::executor::roles::tests::settings;
 
     #[test]
@@ -87,7 +87,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = settings("orbit");
         s.state = dir.path().to_str().unwrap().into();
-        assert!(install(&s).iter().any(|st| matches!(st,
+        assert!(!install(&s).iter().any(|st| matches!(st,
             Step::RemoveUnit { unit } if unit == "orbit-ai-forwarder.service")));
         assert!(!install(&s).iter().any(|st| matches!(st,
             Step::Service { unit, .. } if unit == "orbit-ai-forwarder.service")));
@@ -102,14 +102,8 @@ mod tests {
             .position(|st| matches!(st, Step::MailpitBind(_)))
             .expect("Mailpit");
         assert!(host < bind);
-        let forwarder = steps
-            .iter()
-            .position(|step| {
-                matches!(step, Step::Service { unit, .. }
-            if unit == "orbit-ai-forwarder.service")
-            })
-            .expect("model forwarder");
-        assert!(host < forwarder);
+        assert!(!steps.iter().any(|st| matches!(st,
+            Step::Service { unit, .. } if unit == "orbit-ai-forwarder.service")));
         assert!(steps.iter().any(|st| matches!(st,
             Step::Service { unit, .. } if unit == "orbit-mailpit.service")));
     }

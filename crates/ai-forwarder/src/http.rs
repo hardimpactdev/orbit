@@ -256,6 +256,28 @@ fn filter_models(body: &[u8], allowed: impl Fn(&str) -> bool) -> Option<Vec<u8>>
     found.then(|| serde_json::to_vec(&list).ok()).flatten()
 }
 
+/// Linux obtains these facts from the agent without access to the node's NATS key.
+pub struct BridgeState {
+    /// Model forwarding is independent of the annotation routes.
+    pub models: bool,
+    /// Absent on disconnect and when model forwarding is disabled.
+    pub guards: Option<Snapshot>,
+    /// Private Hub endpoint published with the internet policy.
+    pub origin: Option<SocketAddr>,
+    /// Agent-signed proof read from the protected proxy directory.
+    pub proof: String,
+}
+
+impl std::fmt::Debug for BridgeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeState")
+            .field("models", &self.models)
+            .finish_non_exhaustive()
+    }
+}
+
+type StateReader = Arc<dyn Fn() -> crate::Pending<'static, Option<BridgeState>> + Send + Sync>;
+
 /// The bridge HTTP server. The published policy is withdrawn on NATS disconnect.
 pub struct Forwarder {
     authentication: Authentication,
@@ -267,6 +289,7 @@ pub struct Forwarder {
     body_read_timeout: Duration,
     live: Option<IdentityCheck>,
     peers: Option<PeerResolver>,
+    bridge: Option<StateReader>,
 }
 
 /// Tells whether the Instance identity behind an authenticated placeholder still exists on this node.
@@ -372,7 +395,29 @@ impl Forwarder {
             body_read_timeout: BODY_READ_TIMEOUT,
             live: None,
             peers: None,
+            bridge: None,
         })
+    }
+
+    /// Construct the services door with per-request authorization through the
+    /// local agent. No node secret is needed to bind or probe the listener.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the proof header cannot be initialized.
+    pub fn bridge(
+        credentials: impl CredentialVerifier + 'static,
+        tasks: impl TaskGuards + 'static,
+        read: impl Fn() -> crate::Pending<'static, Option<BridgeState>> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let mut door = Self::with(
+            Authentication::Issued(Arc::new(credentials)),
+            "",
+            watch::channel(None).1,
+            Arc::new(tasks),
+        )?;
+        door.bridge = Some(Arc::new(read));
+        Ok(door)
     }
 
     /// Refuses a placeholder whose Instance `live` no longer accepts, even though its HMAC is valid. A node that
@@ -410,22 +455,55 @@ impl Forwarder {
         listener: TcpListener,
         allowed: impl Fn(IpAddr) -> bool,
     ) -> std::io::Result<()> {
+        self.serve_until(listener, allowed, None, std::future::pending())
+            .await
+    }
+
+    /// The bridge gateway itself may only probe readiness. Other clients still
+    /// pass the subnet check before taking a slot and authenticate per request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fatal accept error if the listener becomes unusable.
+    pub async fn serve_until(
+        self,
+        listener: TcpListener,
+        allowed: impl Fn(IpAddr) -> bool,
+        gateway: Option<IpAddr>,
+        shutdown: impl Future<Output = ()>,
+    ) -> std::io::Result<()> {
         let forwarder = Arc::new(self);
         orbit_http1_server::serve(
             listener,
-            LIMITS,
+            LIMITS.drain_on_replacement(),
             |_: &TcpStream, peer: &SocketAddr| {
                 let peer = peer.ip();
-                allowed(peer).then_some(peer)
+                (Some(peer) == gateway || allowed(peer)).then_some(peer)
             },
             |peer| {
                 let forwarder = Arc::clone(&forwarder);
-                service_fn(move |request| {
+                service_fn(move |request: Request<Incoming>| {
                     let forwarder = Arc::clone(&forwarder);
-                    async move { Ok::<_, Infallible>(forwarder.forward(request, peer).await) }
+                    async move {
+                        let response = if Some(peer) == gateway {
+                            if request.method() == hyper::Method::GET
+                                && request.uri() == "/_orbit/ready"
+                            {
+                                Response::new(full(Bytes::from(format!(
+                                    "orbit-proxy {}",
+                                    std::process::id()
+                                ))))
+                            } else {
+                                refusal(StatusCode::NOT_FOUND, "model_route_not_found")
+                            }
+                        } else {
+                            forwarder.forward(request, peer).await
+                        };
+                        Ok::<_, Infallible>(response)
+                    }
                 })
             },
-            std::future::pending(),
+            shutdown,
         )
         .await
     }
@@ -477,6 +555,8 @@ impl Forwarder {
         parts: hyper::http::request::Parts,
         body: Incoming,
         container: &str,
+        origin: Option<SocketAddr>,
+        proof: HeaderValue,
     ) -> Response<Body> {
         let Some(id) = container
             .strip_prefix("instance-")
@@ -485,7 +565,7 @@ impl Forwarder {
         else {
             return refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
         };
-        let Some(origin) = self.snapshot.borrow().as_ref().and_then(|s| s.origin) else {
+        let Some(origin) = origin else {
             return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
         };
         let Some(path) = parts.uri.path_and_query() else {
@@ -537,7 +617,7 @@ impl Forwarder {
                 "idempotency-key",
             ],
         );
-        headers.insert(NODE_PROOF, self.proof.clone());
+        headers.insert(NODE_PROOF, proof);
         headers.insert("x-orbit-instance", HeaderValue::from(id));
         let response =
             match tokio::time::timeout(deadline, self.annotations.request(upstream)).await {
@@ -562,13 +642,37 @@ impl Forwarder {
 
     async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
         let (parts, body) = request.into_parts();
+        let annotation = annotation_route(&parts.method, &parts.uri);
+        let mut proof = self.proof.clone();
+        let state = if let Some(read) = &self.bridge {
+            let Some(state) = read().await else {
+                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
+            };
+            if !annotation && !state.models {
+                return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
+            }
+            let Ok(value) = HeaderValue::from_str(&state.proof) else {
+                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
+            };
+            proof = value;
+            proof.set_sensitive(true);
+            Some(state)
+        } else {
+            None
+        };
         let (container, verified_tag) = match self.authenticate(&parts.headers, peer).await {
             Ok(admitted) => admitted,
             Err(refused) => return refused,
         };
         let container = container.as_str();
-        if annotation_route(&parts.method, &parts.uri) {
-            return self.forward_annotation(parts, body, container).await;
+        let guards = state.as_ref().and_then(|s| s.guards.as_ref());
+        if annotation {
+            let origin = guards
+                .or(self.snapshot.borrow().as_ref())
+                .map_or_else(|| state.as_ref().and_then(|s| s.origin), |s| s.origin);
+            return self
+                .forward_annotation(parts, body, container, origin, proof)
+                .await;
         }
         let Some(route) = route(&parts.method, &parts.uri) else {
             return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
@@ -593,7 +697,7 @@ impl Forwarder {
         };
         let (target, guarded) = {
             let current = self.snapshot.borrow();
-            let Some(snapshot) = current.as_ref() else {
+            let Some(snapshot) = guards.or(current.as_ref()) else {
                 return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
             };
             let guarded = verified_tag || snapshot.guards.tagged(container);
@@ -636,9 +740,7 @@ impl Forwarder {
         *upstream.uri_mut() = uri;
         *upstream.method_mut() = parts.method;
         *upstream.headers_mut() = request_headers(&parts.headers);
-        upstream
-            .headers_mut()
-            .insert(NODE_PROOF, self.proof.clone());
+        upstream.headers_mut().insert(NODE_PROOF, proof);
         let Ok(response) = self.relay.request(upstream).await else {
             return refusal(StatusCode::BAD_GATEWAY, "model_relay_unavailable");
         };
@@ -652,7 +754,7 @@ impl Forwarder {
         };
         let filtered = {
             let current = self.snapshot.borrow();
-            let Some(snapshot) = current.as_ref() else {
+            let Some(snapshot) = guards.or(current.as_ref()) else {
                 return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
             };
             filter_models(&body.to_bytes(), |model| {

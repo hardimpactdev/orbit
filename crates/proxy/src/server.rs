@@ -160,7 +160,9 @@ pub async fn serve_listener(
         dialer,
     });
 
-    let limits = Limits::new(config.max_connections, HEADER_READ_TIMEOUT).with_upgrades();
+    let limits = Limits::new(config.max_connections, HEADER_READ_TIMEOUT)
+        .with_upgrades()
+        .drain_on_replacement();
     let admit = |_: &TcpStream, peer: &SocketAddr| {
         if state.client_cidr.contains(peer.ip()) {
             Some(peer.ip())

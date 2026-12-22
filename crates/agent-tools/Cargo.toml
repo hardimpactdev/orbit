@@ -23,6 +23,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-redact = { path = "../redact" }
+rustix = { version = "1", features = ["process"] }
 
 # Safety lints are scoped to production code in the crate root.
 [lints]
