@@ -889,6 +889,13 @@ fn respond(mut stream: TcpStream) {
             "<!doctype html><html><head><title>cursor</title></head>\
              <body style=\"margin:0;height:100vh;cursor:pointer\">cursor</body></html>",
         ),
+        // The host lifecycle tests distinguish the fixture's paint from a blank startup
+        // frame, and a real resize from old pixels copied into a smaller frame ring.
+        "/host-paint" => (
+            "200 OK",
+            "<!doctype html><style>html { background: lime } \
+             @media (max-width: 500px) { html { background: blue } }</style>",
+        ),
         "/plain" | "/slow" => (
             "200 OK",
             "<!doctype html><html><head><title>plain</title></head>\
@@ -5608,6 +5615,9 @@ fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
     let again = connect_or_start(&command, &options);
     assert!(again.is_attached(), "a current copy is attached to");
     assert_eq!(again.pid(), old, "the same host");
+    let (page, _, _) = open_painted_page(again.proxy(), &session.site_a, "before-reboot");
+    assert_no_native_windows(&page, "the original staged host");
+    page.close().expect("close");
     drop(again);
 
     // The source bundle moves on: the staged copy is stale.
@@ -5638,8 +5648,7 @@ fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
         process_path(new).is_some_and(|exe| exe.starts_with(&staged)),
         "the new host runs from the new staged copy"
     );
-    let url = format!("{}/plain?rebooted", session.site_a);
-    let (page, document) = open_page(session_b.proxy(), &url);
+    let (page, document, _) = open_painted_page(session_b.proxy(), &session.site_a, "rebooted");
     assert_eq!(
         value(&page, document, &session.site_a, &main_world(), "1 + 1"),
         json!(2),
@@ -5649,6 +5658,20 @@ fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
     page.close().expect("close");
     let status = session_b.shutdown().expect("our child");
     assert!(status.success(), "{status}");
+}
+
+/// A document can commit before its first paint. Wait for the green page itself
+/// before resizing, replacing or shutting down a short-lived host.
+fn open_painted_page(
+    proxy: &HostProxy,
+    origin: &str,
+    query: &str,
+) -> (PageHandle, DocumentId, conn_web::FrameSnapshot) {
+    let (mut page, document) = open_page(proxy, &format!("{origin}/host-paint?{query}"));
+    let first = wait_snapshot(&mut page, |s| {
+        (s.width, s.height) == (WIDTH, HEIGHT) && s.bgra[1] > 200 && s.bgra[0] < 128
+    });
+    (page, document, first)
 }
 
 /// Waits for the next frame snapshot of `page` that `want` accepts.
@@ -5699,27 +5722,7 @@ fn a_host_session_child_streams_snapshots_and_is_reaped(session: &mut Session) {
     let pid = child.pid();
     assert_ne!(pid, session.daemon.id(), "its own child");
 
-    let url = format!("{}/plain?host-session", session.site_a);
-    let mut page = child
-        .proxy()
-        .create_page(PageRequest {
-            url: url.clone(),
-            profile: ProfileSelector::Shared,
-            policy: PagePolicy::default(),
-            width: WIDTH,
-            height: HEIGHT,
-            scale_milli: 1000,
-        })
-        .expect("create page in the child");
-    wait_event(child.proxy(), |event| match event {
-        HostToClient::DocumentCommitted(commit)
-            if commit.page == page.id() && commit.url == url =>
-        {
-            Some(())
-        }
-        _ => None,
-    });
-    let before = wait_snapshot(&mut page, |s| (s.width, s.height) == (WIDTH, HEIGHT));
+    let (mut page, _, before) = open_painted_page(child.proxy(), &session.site_a, "host-session");
     assert_eq!(
         before.bgra.len(),
         WIDTH as usize * HEIGHT as usize * 4,
@@ -5727,7 +5730,10 @@ fn a_host_session_child_streams_snapshots_and_is_reaped(session: &mut Session) {
     );
     let (width, height) = (WIDTH / 2 + 4, HEIGHT / 2 + 2);
     page.resize(width, height, 1000).expect("resize");
-    let after = wait_snapshot(&mut page, |s| (s.width, s.height) == (width, height));
+    // The narrower viewport switches the fixture to blue.
+    let after = wait_snapshot(&mut page, |s| {
+        (s.width, s.height) == (width, height) && s.bgra[0] > 200 && s.bgra[1] < 128
+    });
     assert!(
         after.generation > before.generation,
         "generations rise across the ring swap ({} -> {})",
@@ -5890,11 +5896,10 @@ fn a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies(session:
     let dir = root.join("order-ns");
     let profile = root.join("order-profile");
     let origin = session.site_a.clone();
-    let url = format!("{origin}/plain?order");
 
     let mut first = LiveHost::start(&dir, &profile, &[]);
     let proxy = connect(&dir);
-    let (page, document) = open_page(&proxy, &url);
+    let (page, document, _) = open_painted_page(&proxy, &origin, "order");
     let set = value(
         &page,
         document,
@@ -5946,7 +5951,7 @@ fn a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies(session:
     let (status, _) = first.wait_exit(Duration::from_secs(20));
     assert!(status.success(), "the first host: a clean exit: {status}");
     let proxy = connect(&dir);
-    let (page, document) = open_page(&proxy, &format!("{origin}/plain?order-again"));
+    let (page, document, _) = open_painted_page(&proxy, &origin, "order-again");
     let cookies = value(&page, document, &origin, &main_world(), "document.cookie");
     assert!(
         cookies
