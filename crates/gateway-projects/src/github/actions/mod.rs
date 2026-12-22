@@ -46,7 +46,7 @@ const RUN_PAGES: usize = PAGES;
 /// Pages of an attempt's jobs read before the read reports itself incomplete.
 const JOB_PAGES: usize = PAGES;
 
-/// The most of a job log read before the read stops: the tail of what was read is kept.
+/// The most of a job log searched for the last Actions error.
 const LOG_DOWNLOAD_LIMIT: usize = 8 * 1024 * 1024;
 
 /// The longest log tail [`ActionsClient::job_log_tail`] returns.
@@ -358,9 +358,10 @@ impl ActionsClient {
         Ok(jobs)
     }
 
-    /// The redacted end of one job's log (`GET /repositories/{id}/actions/jobs/{job_id}/logs`): at most `max_bytes`,
-    /// itself at most [`MAX_LOG_TAIL`], starting on a whole line when the log is longer. GitHub answers with a redirect
-    /// to its log storage, which drops the token on the way; the download stops after 8 MiB.
+    /// A redacted excerpt of one job's log ending at the last `##[error]` line or, without one, the end of the download.
+    /// The excerpt is at most `max_bytes`, itself at most [`MAX_LOG_TAIL`]. GitHub redirects
+    /// `GET /repositories/{id}/actions/jobs/{job_id}/logs` to its log storage, dropping the token on the way.
+    /// The download stops after 8 MiB.
     ///
     /// # Errors
     ///
@@ -409,22 +410,16 @@ impl ActionsClient {
             }
             return Err(refusal);
         }
-        let max = max_bytes.clamp(1, MAX_LOG_TAIL);
+        let mut tail = JobLogTail::new(max_bytes);
         let mut chunks = answer.chunks();
-        let (mut kept, mut read) = (Vec::with_capacity(2 * max), 0_usize);
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk.map_err(|_| ReadError::Unavailable)?;
-            let take = chunk.len().min(LOG_DOWNLOAD_LIMIT - read);
-            kept.extend_from_slice(&chunk[..take]);
-            read += take;
-            if kept.len() > 2 * max {
-                kept.drain(..kept.len() - max);
-            }
-            if read == LOG_DOWNLOAD_LIMIT {
+            tail.push(&chunk);
+            if tail.read == LOG_DOWNLOAD_LIMIT {
                 break;
             }
         }
-        Ok(log_tail(&kept, max, read))
+        Ok(tail.finish())
     }
 
     async fn runs(&self, filter: Vec<(&'static str, String)>) -> Result<Vec<Run>> {
@@ -518,6 +513,91 @@ impl ActionsClient {
     }
 }
 
+/// Keep a rolling tail and one snapshot so post-job cleanup cannot displace the failure.
+struct JobLogTail {
+    max: usize,
+    read: usize,
+    kept: Vec<u8>,
+    last_error: Vec<u8>,
+    in_error_line: bool,
+}
+
+impl JobLogTail {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max: max_bytes.min(MAX_LOG_TAIL),
+            read: 0,
+            kept: Vec::new(),
+            last_error: Vec::new(),
+            in_error_line: false,
+        }
+    }
+
+    /// Allow for lines that shrink during credential redaction.
+    fn raw_limit(&self) -> usize {
+        2 * self.max
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        const ERROR: &[u8] = b"##[error]";
+        let take = chunk.len().min(LOG_DOWNLOAD_LIMIT - self.read);
+        self.read += take;
+        // Keep the byte before the window to recognize an exact line boundary.
+        let window = (self.raw_limit() + 1).max(ERROR.len());
+        for block in chunk[..take].chunks(window) {
+            let previous = self.kept.len();
+            self.kept.extend_from_slice(block);
+            // Include just enough of the previous block to find a marker split across reads.
+            let from = previous.saturating_sub(ERROR.len() - 1);
+            let marker = self.kept[from..]
+                .windows(ERROR.len())
+                .rposition(|bytes| bytes == ERROR)
+                .map(|offset| from + offset);
+            if let Some(start) = marker.or(self.in_error_line.then_some(previous)) {
+                let newline = self.kept[start..].iter().position(|&byte| byte == b'\n');
+                self.in_error_line = newline.is_none();
+                if let Some(offset) = newline {
+                    let end = start + offset + 1;
+                    self.last_error.clear();
+                    self.last_error
+                        .extend_from_slice(&self.kept[end.saturating_sub(window)..end]);
+                }
+            }
+            if self.kept.len() > 2 * window {
+                self.kept.drain(..self.kept.len() - window);
+            }
+        }
+    }
+
+    fn finish(self) -> String {
+        let error = if self.in_error_line {
+            &self.kept
+        } else if !self.last_error.is_empty() {
+            &self.last_error
+        } else {
+            return log_tail(&self.kept, self.max, self.read);
+        };
+        let text = redact_log(&error[whole_line_start(error, self.raw_limit())..]);
+        text[whole_line_start(text.as_bytes(), self.max)..].to_owned()
+    }
+}
+
+/// Include a line that fits exactly. If even the error line is too long, omit it instead of exposing a fragment.
+fn whole_line_start(bytes: &[u8], max: usize) -> usize {
+    if bytes.len() <= max {
+        return 0;
+    }
+    let before = bytes.len() - max - 1;
+    bytes[before..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(bytes.len(), |offset| before + offset + 1)
+}
+
+fn redact_log(bytes: &[u8]) -> String {
+    orbit_redact::redact_credentials(&String::from_utf8_lossy(bytes))
+}
+
 /// The notice that opens a tail of a log the read stopped at [`LOG_DOWNLOAD_LIMIT`].
 const LOG_LIMIT_NOTICE: &str = "[The log passed 8 MiB: this is the end of its first 8 MiB.]\n";
 
@@ -532,7 +612,7 @@ fn log_tail(kept: &[u8], max: usize, read: usize) -> String {
         tail = &tail[newline + 1..];
     }
     // Redaction and lossy decoding can lengthen the text, so the bound applies to what is returned.
-    let text = orbit_redact::redact_credentials(&String::from_utf8_lossy(tail));
+    let text = redact_log(tail);
     let notice = if read >= LOG_DOWNLOAD_LIMIT && LOG_LIMIT_NOTICE.len() <= max {
         LOG_LIMIT_NOTICE
     } else {
@@ -556,7 +636,7 @@ fn text_end(text: &str, max: usize) -> &str {
     }
 }
 
-/// The redacted end of job `job_id`'s log on `repository`, whose GitHub repository ID is `repository_id`, read with an
+/// The redacted excerpt of job `job_id`'s log on `repository`, whose GitHub repository ID is `repository_id`, read with an
 /// `actions: read` token of the App's installation on it. The ID must name that repository.
 ///
 /// # Errors
