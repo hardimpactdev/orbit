@@ -1323,8 +1323,18 @@ async fn provision(
         )
         .await;
     }
+    let mac_epoch = if runner.is_some() {
+        queue::mac_epoch().await
+    } else {
+        0
+    };
     let mut placement = if let Some(runner) = runner {
-        match admit_slot(&**host, &task, &binding, &attempt, runner, &start).await? {
+        let (admission, drain) =
+            admit_slot(&**host, &task, &binding, &attempt, runner, &start, reserved).await?;
+        if drain {
+            queue::redrain(host).await;
+        }
+        match admission {
             SlotAdmission::Admitted(node) => Some(runner.target(node)),
             SlotAdmission::Waiting(waiting) => return Ok(Provisioned::Waiting(waiting)),
             SlotAdmission::Released(refusal) => {
@@ -1465,6 +1475,27 @@ async fn provision(
                     *owner = Owner::Released;
                     // The reservation held the slot: the Mac FIFO can use it now.
                     queue::wake(host).await;
+                } else if refusal.code == "instance.placement_conflict"
+                    && let Some(mac) = &placement
+                {
+                    // A failed copy can pin its name to a different Mac. Core made
+                    // no VM here. Keep the name, and never free the original VM's slot.
+                    let released = fenced(id, &attempt, async {
+                        if host
+                            .instance_named(project, &name)
+                            .await?
+                            .is_some_and(|copy| {
+                                copy.restricted && copy.status == "failed" && copy.node != mac.node
+                            })
+                        {
+                            return Ok(store::drop_slot(id).await?);
+                        }
+                        Ok(false)
+                    })
+                    .await?;
+                    if released {
+                        queue::wake(host).await;
+                    }
                 }
                 return Err(refusal);
             }
@@ -1480,7 +1511,13 @@ async fn provision(
                     mac.node = node;
                     continue;
                 }
-                Spillover::Waiting(waiting) => return Ok(Provisioned::Waiting(waiting)),
+                Spillover::Waiting(waiting) => {
+                    // A release during spillover may have drained while we still held a slot.
+                    if queue::mac_epoch().await != mac_epoch {
+                        queue::redrain(host).await;
+                    }
+                    return Ok(Provisioned::Waiting(waiting));
+                }
             }
         }
         let Some(finished) = finished else {
@@ -1931,7 +1968,7 @@ async fn probe(
         return Ok(Reserved::Absent);
     };
     let runner = target.runner();
-    // A previous capacity refusal can leave a rolled-back core record on another
+    // A previous clone failure can leave a rolled-back core record on another
     // Mac. Core checks its create outcome before allowing the name to move.
     let mut identity = binding.clone();
     if copy.status == "failed"
@@ -2148,7 +2185,8 @@ async fn admit_slot(
     attempt: &store::Attempt,
     runner: &runner::Runner,
     start: &Start,
-) -> HostResult<SlotAdmission> {
+    reserved: Reserved,
+) -> HostResult<(SlotAdmission, bool)> {
     let id = task.id;
     let stored = start.stored_text();
     fenced(id, attempt, async {
@@ -2164,13 +2202,21 @@ async fn admit_slot(
                 }
                 store::release_reservation(id).await?;
                 tasks::publish(tasks::UPDATED, id).await?;
-                return Ok(SlotAdmission::Released(refusal));
+                return Ok((SlotAdmission::Released(refusal), false));
             }
             Err(error) => return Err(error),
         };
         let now = Utc::now();
+        let freed = if reserved == Reserved::Absent
+            && binding.slot_held
+            && let Some(node) = &binding.host
+        {
+            store::revalidate_claim(id, node, runner, &nodes).await?
+        } else {
+            false
+        };
         match store::admit(id, runner, &nodes, now).await? {
-            Admission::Slot(node) => Ok(SlotAdmission::Admitted(node)),
+            Admission::Slot(node) => Ok((SlotAdmission::Admitted(node), freed)),
             Admission::Queued { position } => {
                 let message = format!(
                     "Waiting for a free Mac slot with template {} (place {position}).",
@@ -2185,10 +2231,18 @@ async fn admit_slot(
                 )
                 .await?;
                 tasks::publish(tasks::UPDATED, id).await?;
-                Ok(SlotAdmission::Waiting(WaitingView {
-                    code: INSTANCE_VM_LIMIT_REACHED,
-                    message,
-                }))
+                // Free compatible slots withheld for older waiters need a drain too.
+                let drain = freed
+                    || store::select_mac_task_placement(runner, &nodes, &[])
+                        .await?
+                        .is_some();
+                Ok((
+                    SlotAdmission::Waiting(WaitingView {
+                        code: INSTANCE_VM_LIMIT_REACHED,
+                        message,
+                    }),
+                    drain,
+                ))
             }
         }
     })

@@ -31,6 +31,7 @@ struct HostQueue {
 /// One worker per platform, shared by every host.
 #[derive(Default)]
 pub(crate) struct Queues {
+    mac_capacity: AtomicU64,
     mac: Mutex<Option<Arc<HostQueue>>>,
     linux: Mutex<Option<Arc<HostQueue>>>,
 }
@@ -61,10 +62,33 @@ impl Queues {
 
 /// Sends the typed wake signal for the Mac FIFO. Call it only after the change that may free a slot has committed.
 pub(crate) async fn wake(host: &Arc<dyn Host>) {
+    notify_mac(host, MacWake::CapacityChanged).await;
+}
+
+pub(crate) async fn mac_epoch() -> u64 {
+    laravel::resolve::<Queues>()
+        .await
+        .map_or(0, |queues| queues.mac_capacity.load(Ordering::SeqCst))
+}
+
+/// Redrain a missed wake without announcing new capacity to other in-flight attempts.
+pub(crate) async fn redrain(host: &Arc<dyn Host>) {
+    notify_mac(host, MacWake::Redrain).await;
+}
+
+enum MacWake {
+    CapacityChanged,
+    Redrain,
+}
+
+async fn notify_mac(host: &Arc<dyn Host>, reason: MacWake) {
     let Ok(queues) = laravel::resolve::<Queues>().await else {
         tracing::warn!("the task VM queues are not registered");
         return;
     };
+    if matches!(reason, MacWake::CapacityChanged) {
+        queues.mac_capacity.fetch_add(1, Ordering::SeqCst);
+    }
     let (queue, created) = Queues::queue(&queues.mac);
     queue.requested.fetch_add(1, Ordering::SeqCst);
     if created {

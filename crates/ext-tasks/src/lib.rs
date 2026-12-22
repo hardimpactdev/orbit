@@ -507,7 +507,22 @@ impl Extension for Tasks {
             if let Some(value) = changes.get(check::SETTING) {
                 check::set_command(project, value).await?;
             }
-            runner::set_project(project, &changes).await
+            runner::set_project(project, &changes).await?;
+            if changes.contains_key(runner::EXECUTION)
+                || changes.contains_key(runner::PROJECT_SETTING)
+            {
+                let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                    .await
+                    .map_err(database_error)?
+                    .into();
+                laravel::db::after_commit(move || async move {
+                    queue::wake(&host).await;
+                    Ok(())
+                })
+                .await
+                .map_err(database_error)?;
+            }
+            Ok(())
         })
     }
 

@@ -1170,7 +1170,7 @@ async fn slots_held(host: &str) -> Result<i64> {
 }
 
 /// Rank only free, compatible hosts. The caller holds the same transaction through the slot write.
-async fn select_mac_task_placement<'a>(
+pub(crate) async fn select_mac_task_placement<'a>(
     runner: &Runner,
     nodes: &'a [NodeFacts],
     excluded: &[String],
@@ -1233,6 +1233,24 @@ async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
         .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?,r.try_get(3)?))))
         .collect()
+}
+
+/// Only an absent copy may give up a stale preclaim. Count this claim against
+/// the current limit, keeping its FIFO place if it needs to move.
+pub(crate) async fn revalidate_claim(
+    task: i64,
+    host: &str,
+    runner: &Runner,
+    nodes: &[NodeFacts],
+) -> Result<bool> {
+    if let Some(node) = nodes
+        .iter()
+        .find(|node| node.name == host && runner.accepts(node))
+        && slots_held(host).await? <= i64::from(node.max_concurrent_vms)
+    {
+        return Ok(false);
+    }
+    give_back_slot(task).await
 }
 
 /// Preserve a preclaimed slot. Older starts have first claim on any Mac they can use.

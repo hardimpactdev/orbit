@@ -29,6 +29,12 @@ use crate::db;
 fn answering(state: &mut crate::AppState) {
     let agent = Agent::new_with_node(|node, kind, params| match kind {
         action::INSTANCE_CREATE => match params["vm_template"]["name"].as_str() {
+            Some("retry") if node == "studio" => {
+                Err(ActionError::coded("instance.clone_failed", "clone failed"))
+            }
+            Some("ports") if node == MAC => {
+                Err(ActionError::coded(INSTANCE_VM_LIMIT_REACHED, "full"))
+            }
             Some("mac-fail") => Err(ActionError::coded("instance.clone_failed", "clone failed")),
             Some("spill") if node == "studio" => {
                 Err(ActionError::coded(INSTANCE_VM_LIMIT_REACHED, "full"))
@@ -315,21 +321,15 @@ async fn tasks_a_host_at_its_own_vm_limit_requeues_at_the_original_place(app: Ap
     };
     let original = place(limited.clone()).await;
 
-    // A start that asks later queues behind it, even with a slot free: nothing wakes the queue yet.
+    // A later start queues behind the older one and schedules a drain of the free slots.
     let record = begin(&app, &s, &later).await;
     assert_eq!(record.status, db::Status::Succeeded, "{record:?}");
-    queued_at(&s, &later, 2).await;
-    crate::extensions::settle_background().await;
-    assert_eq!(creates(&s).len(), 1);
-
-    // A lower cap sends no wake; a raised one does. The queue drains oldest first: the limited start asks again and
-    // goes back to its place, and the next start runs in the free slot.
-    assert_eq!(set_cap(&s, json!(1)).await.0, StatusCode::OK);
-    crate::extensions::settle_background().await;
-    assert_eq!(creates(&s).len(), 1);
-    assert_eq!(set_cap(&s, json!(2)).await.0, StatusCode::OK);
+    assert_eq!(
+        record.result.unwrap()["waiting"]["code"],
+        INSTANCE_VM_LIMIT_REACHED
+    );
     created(&s, 3).await;
-    // Operations 2 and 3 are the raise's drain: the limited start (ended, requeued) and the later one. The drain gives
+    // Operations 2 and 3 are the FIFO drain: the limited start (ended, requeued) and the later one. The drain gives
     // out slots oldest first, and both starts then run at once, so their create orders may go out in either order.
     provision_ended(&app, 2).await;
     let drained: Vec<_> = creates(&s)[1..]
@@ -535,7 +535,7 @@ async fn pool(app: &Application) -> (TestState, i64) {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        report(&s, name, &["base", "spill", "mac-limit"]).await;
+        report(&s, name, &["base", "spill", "mac-limit", "retry", "ports"]).await;
     }
     let (status, body) = set_project_runner(&s, json!({"vm_template":"base"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -622,4 +622,119 @@ async fn only_an_exact_report_or_reconnect_wakes_a_compatible_waiter(app: Applic
     report(&s, "studio", &["missing"]).await;
     created(&s, 2).await;
     assert_eq!(creates(&s)[1].node, "studio");
+}
+
+#[laravel::test(app = mac_app)]
+async fn retry_of_a_failed_clone_releases_the_unused_slot_on_another_mac(app: Application) {
+    let (s, project) = pool(&app).await;
+    let retry = todo(&s, project, json!({"runner":{"vm_template":"retry"}})).await;
+    assert_eq!(begin(&app, &s, &retry).await.status, db::Status::Failed);
+    assert_eq!(slots().await, 0);
+    for n in 2..=3 {
+        let task = todo(&s, project, json!({})).await;
+        assert_eq!(start(&s, &task).await.0, StatusCode::ACCEPTED);
+        created(&s, n).await;
+        assert_eq!(creates(&s)[n - 1].node, "studio");
+    }
+    let failed = begin(&app, &s, &retry).await;
+    assert_eq!(failed.status, db::Status::Failed);
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("instance.placement_conflict")
+    );
+    assert_eq!(slots().await, 2);
+    assert_eq!(reserved(&retry["id"]).await.unwrap(), ordered(&s, 0));
+    assert_eq!(set_cap(&s, json!(1)).await.0, StatusCode::OK);
+    let next = todo(&s, project, json!({})).await;
+    assert_eq!(start(&s, &next).await.0, StatusCode::ACCEPTED);
+    created(&s, 4).await;
+    assert_eq!(creates(&s)[3].node, MAC);
+    assert_eq!(slots().await, 3);
+}
+
+#[laravel::test(app = mac_app)]
+async fn correcting_inherited_template_drains_without_another_start(app: Application) {
+    let (s, project) = pool(&app).await;
+    assert_eq!(
+        set_project_runner(&s, json!({"vm_template":"missing"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    crate::extensions::settle_background().await;
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(
+        set_project_runner(&s, json!({"vm_template":"base"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    created(&s, 1).await;
+    assert_eq!(creates(&s)[0].params["vm_template"]["name"], "base");
+}
+
+#[laravel::test(app = mac_app)]
+async fn restart_moves_an_unmaterialized_claim_to_a_matching_mac(app: Application) {
+    let (s, project) = pool(&app).await;
+    report(&s, "studio", &["other"]).await;
+    let task = todo(&s, project, json!({})).await;
+    db::sql("INSERT INTO task_instances (task_id,name,host,queued_at,start_requested_at,slot_taken_at,waiting_code)
+        VALUES (?1,'task-preclaimed','studio',?2,?2,?2,?3)").unwrap()
+        .bind(task["id"].as_i64().unwrap()).bind("2026-01-01T00:00:00Z").bind(INSTANCE_VM_LIMIT_REACHED)
+        .statement().await.unwrap();
+    crate::extensions::reconcile_runtime("tasks").await;
+    created(&s, 1).await;
+    assert_eq!(creates(&s)[0].node, MAC);
+    assert_eq!(slots().await, 1);
+}
+
+fn limited_ports_app() -> Application {
+    crate::app::testing_with(|state| {
+        answering(state);
+        state.conn_ports = (3800, 3801);
+    })
+}
+
+#[laravel::test(app = limited_ports_app)]
+async fn release_during_spillover_redrains_after_the_second_mac_refuses(app: Application) {
+    let (s, project) = pool(&app).await;
+    let other =
+        orbit_gateway_test_support::instance_on("studio", "blog", "laravel-app", "active").await;
+    db::conn::reserve(
+        other,
+        "studio",
+        "10.44.0.20",
+        s.conn_ports,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let task = todo(&s, project, json!({"runner":{"vm_template":"ports"}})).await;
+    let agent = Arc::clone(s.bus.agent().unwrap());
+    agent.hold_kind(action::INSTANCE_CREATE);
+    assert_eq!(start(&s, &task).await.0, StatusCode::ACCEPTED);
+    agent.wait_for_held_receipt().await;
+    assert_eq!(creates(&s)[0].node, MAC);
+    let (status, body) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/instances/{other}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "instance.destroy").await;
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{done:?}"
+    );
+    crate::extensions::settle_background().await;
+    s.bus.release_held();
+    created(&s, 2).await;
+    assert_eq!(creates(&s)[1].node, "studio");
+    assert_eq!(slots().await, 1);
 }
