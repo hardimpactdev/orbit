@@ -15,8 +15,8 @@ use super::{
     Author, CheckRun, CommitStatus, Error, Host, HostLock, HostResult, PullRequest, QueueState,
     Refusal, Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge, auto_merge_enabled,
     auto_merge_projects, ci_green, ci_not_green, conflicted, connected_repository,
-    dependency_group, enqueue, github_error, green_ci, merge_queue_unavailable, outside_author,
-    outside_task, queue_state,
+    dependency_group, direct_merge, enqueue, github_error, green_ci, merge_queue_unavailable,
+    outside_author, outside_task, queue_state,
     red_ci::{Checked, Red, RedCi, TrustedReviewers},
     resolve_services, reviewed_head, state,
     state::FirstCi,
@@ -24,7 +24,7 @@ use super::{
 use crate::github::{Review, workflow_run};
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-const RECORDED: [&str; 13] = [
+const RECORDED: [&str; 14] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -33,6 +33,7 @@ const RECORDED: [&str; 13] = [
     "tasks.pr_merge.review_required",
     "tasks.pr_merge.failed_check",
     "tasks.pr_merge.manually_dequeued",
+    "tasks.pr_merge.direct_merge_refused",
     "tasks.pr_merge.dequeue_pending",
     "tasks.pr_merge.ci_not_green",
     "tasks.pr_merge.dependency_waiting",
@@ -782,14 +783,14 @@ impl Admission<'_> {
         };
         let task = *target;
         let head = self.admissible(&repository, task, &pull).await?;
-        match queue_state(&repository, &pull, &head).await? {
+        let queue = queue_state(&repository, &pull, &head).await?;
+        match queue {
             QueueState::Queued => {
                 reviews.set_admission_refusal(task, None).await?;
                 return Ok(false);
             }
-            // Refused before the operation starts, so no tick spends a `tasks.pr_merge` on a branch without a queue.
-            QueueState::Unavailable => return Err(merge_queue_unavailable()),
-            QueueState::Available => {}
+            QueueState::Unavailable if pull.mergeable.is_none() => return Ok(false),
+            QueueState::Unavailable | QueueState::Available => {}
         }
         auto_merge_enabled(&**host, project).await?;
         let worker = Arc::clone(host);
@@ -798,7 +799,11 @@ impl Admission<'_> {
             kind,
             lock,
             Box::pin(async move {
-                let result = enqueue(&*worker, &repository, &pull, head).await;
+                let result = if queue == QueueState::Unavailable {
+                    direct_merge(&*worker, &repository, &pull, &head).await
+                } else {
+                    enqueue(&*worker, &repository, &pull, head).await
+                };
                 match &result {
                     Ok(()) => recorder.set_admission_refusal(task, None).await?,
                     Err(refusal) if RECORDED.contains(&refusal.code) => {
